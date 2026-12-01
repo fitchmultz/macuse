@@ -84,7 +84,7 @@ extension CGRect {
     return local.isMeasurable ? local : nil
   }
 }
-fileprivate struct AXProjection: Equatable {
+private struct AXProjection: Equatable {
   let compact: Bool, interactiveOnly: Bool, includeBounds: Bool, query: String?, maxDepth: Int,
     maxElements: Int
 
@@ -98,7 +98,7 @@ fileprivate struct AXProjection: Equatable {
     self.maxElements = maxElements
   }
 }
-fileprivate struct ObservedElement {
+private struct ObservedElement {
   let ref: String, stored: StoredElement, fields: Object
   var record: Object { fields.merging(["ref": ref]) { _, ref in ref } }
 
@@ -140,7 +140,9 @@ struct WindowSnapshot {
   fileprivate func diff(from baseline: Self, id: String) -> (data: Object, text: String) {
     let previous = Dictionary(uniqueKeysWithValues: baseline.records.map { ($0.stored.el, $0) })
     let current = Set(records.map { $0.stored.el })
-    var added = [Object](), changed = [Object](), changedRefs = [String]()
+    var added = [Object]()
+    var changed = [Object]()
+    var changedRefs = [String]()
     for item in records {
       if let before = previous[item.stored.el] {
         let changes = item.changes(from: before)
@@ -295,15 +297,50 @@ final class SnapshotStore {
     return count
   }
 }
+struct WaitPredicate {
+  let kind: String, role: String?, title: String?, text: String?, value: Any?, ref: AXUIElement?
+
+  init(_ condition: Object, kind: String, ref: AXUIElement?) throws {
+    self.kind = kind
+    self.ref = ref
+    role = try condition["role"].map { _ in try condition.string("role") }
+    title = try condition["title"].map { _ in try condition.string("title") }
+    text = condition["text"] as? String
+    value = condition["value"]
+    if kind == "element_value", value == nil {
+      throw RPCError(.invalidArgument, "element_value needs value.")
+    }
+  }
+
+  func accepts(_ el: AXUIElement, role: String) -> Bool {
+    (self.role == nil || self.role == role) && (ref.map { CFEqual($0, el) } ?? true)
+  }
+
+  func matches(title: String?, desc: String?, id: String?, value: Any?, enabled: Bool?) -> Bool {
+    if let wanted = self.title, wanted != title { return false }
+    if let text,
+      ![title, desc, id, value as? String].contains(where: { $0?.contains(text) == true })
+    {
+      return false
+    }
+    if kind == "element_value", let expected = self.value { return sameValue(expected, value) }
+    return kind != "element_enabled" || enabled == true
+  }
+}
+
 private struct Tree {
   let projection: AXProjection, focused: AXUIElement?, menu: Bool, renderLines: Bool
   let markWindow: (root: AXUIElement, origin: CGPoint)?
+  var predicate: WaitPredicate?
+  private(set) var projectedCount = 0
   var records = [ObservedElement](), lines = [String](), seen = Set<AXUIElement>(),
     marks = [ScreenshotMark]()
   var focusedRef: String?, truncated = false, emptyWebArea = false
+  private var stopped: Bool { predicate != nil && !records.isEmpty }
   mutating func walk(_ el: AXUIElement, depth: Int, indent: Int, web: Bool) {
+    guard !stopped else { return }
     let visitLimit = max(projection.maxElements * 12, 8000)
-    guard records.count < projection.maxElements, seen.count < visitLimit else {
+    guard projectedCount < projection.maxElements, seen.count < visitLimit else {
       truncated = true
       return
     }
@@ -319,14 +356,46 @@ private struct Tree {
     let children = rawChildren as? [AXUIElement] ?? []
     let inWeb = web || role == "AXWebArea"
     if role == "AXWebArea" && children.isEmpty { emptyWebArea = true }
+    let visible = project(el, role: role, inWeb: inWeb, childCount: children.count, indent: indent)
+    if stopped { return }
+    if depth == projection.maxDepth {
+      if !children.isEmpty { truncated = true }
+      return
+    }
+    for child in children {
+      if stopped { break }
+      if projectedCount >= projection.maxElements || seen.count >= visitLimit {
+        truncated = true
+        break
+      }
+      walk(child, depth: depth + 1, indent: indent + (visible ? 1 : 0), web: inWeb)
+    }
+  }
+
+  private mutating func project(
+    _ el: AXUIElement, role: String, inWeb: Bool, childCount: Int,
+    indent: Int
+  ) -> Bool {
+    // The wait projection counts every valid role, just like a non-compact snapshot.
+    if let predicate {
+      projectedCount += 1
+      if !predicate.accepts(el, role: role) { return true }
+    }
     let title = ax(el, kAXTitleAttribute) as? String
     let desc = ax(el, kAXDescriptionAttribute) as? String
     let id = ax(el, kAXIdentifierAttribute) as? String
     let secure = isSecure(el)
     let value = secure ? nil : axScalar(el)
+    let enabled = ax(el, kAXEnabledAttribute) as? Bool
+    if let predicate,
+      !predicate.matches(
+        title: title, desc: desc, id: id,
+        value: value, enabled: enabled)
+    {
+      return true
+    }
     let actions = actionNames(el)
     let settable = !secure && isSettable(el, kAXValueAttribute)
-    let enabled = ax(el, kAXEnabledAttribute) as? Bool
     let isFocused =
       focused.map { CFEqual($0, el) } == true || ax(el, kAXFocusedAttribute) as? Bool == true
     let interactive =
@@ -337,7 +406,7 @@ private struct Tree {
       ].contains(role)
     let anonymous = [title, desc, id].allSatisfy { $0?.isEmpty != false } && value == nil
     let wrapper =
-      projection.compact && children.count == 1 && anonymous && !interactive && !isFocused
+      projection.compact && childCount == 1 && anonymous && !interactive && !isFocused
       && ["AXGroup", "AXSplitGroup", "AXScrollArea"].contains(role)
     let strings = [title, desc, id, role, value.map { String(describing: $0) }].compactMap { $0 }
     let visible =
@@ -345,6 +414,7 @@ private struct Tree {
       && (projection.query.map { q in strings.contains { $0.localizedCaseInsensitiveContains(q) } }
         ?? true)
     if visible {
+      if predicate == nil { projectedCount += 1 }
       let ref = "e\(records.count + 1)"
       let markOrigin: CGPoint? =
         interactive ? markWindow.flatMap { CFEqual(el, $0.root) ? nil : $0.origin } : nil
@@ -383,19 +453,45 @@ private struct Tree {
         lines.append(String(repeating: "  ", count: indent) + parts.joined(separator: " "))
       }
     }
-    if depth == projection.maxDepth {
-      if !children.isEmpty { truncated = true }
-      return
-    }
-    for child in children {
-      if records.count >= projection.maxElements || seen.count >= visitLimit {
-        truncated = true
-        break
-      }
-      walk(child, depth: depth + 1, indent: indent + (visible ? 1 : 0), web: inWeb)
-    }
+    return visible
   }
 }
+extension Tree {
+  fileprivate func collect(root: AXUIElement, window: NativeWindow, web: Bool, manual: Bool) -> Self
+  {
+    func enable() {
+      _ = AXUIElementSetAttributeValue(
+        appAX(window.pid), "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    }
+    if manual { enable() }
+    var tree = self
+    tree.walk(root, depth: 0, indent: 0, web: web)
+    if !manual && tree.emptyWebArea,
+      let frameworks = window.app.bundleURL?.appendingPathComponent("Contents/Frameworks"),
+      (try? FileManager.default.contentsOfDirectory(atPath: frameworks.path))?.contains(where: {
+        $0.contains("Chromium") || $0.contains("Electron") || $0.contains("Chrome Framework")
+      }) == true
+    {
+      enable()
+      tree = self
+      tree.walk(root, depth: 0, indent: 0, web: web)
+    }
+    return tree
+  }
+}
+
+func waitMatch(_ predicate: WaitPredicate, in w: NativeWindow) throws -> (
+  fields: Object?, el: AXUIElement?, truncated: Bool
+) {
+  let tree = try Tree(
+    projection: AXProjection(["compact": false]), focused: nil, menu: false,
+    renderLines: false, markWindow: nil, predicate: predicate
+  )
+  .collect(root: w.el, window: w, web: false, manual: false)
+  let first = tree.records.first
+  return (first?.fields, first?.stored.el, tree.truncated)
+}
+
 func extrasSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object {
   guard p["windowId"] == nil, p["displayId"] == nil, try !p.flag("screenshot"), try !p.flag("ocr")
   else {
@@ -527,23 +623,7 @@ func snapshot(
   let base = Tree(
     projection: projection, focused: axElement(app, kAXFocusedUIElementAttribute),
     menu: menu, renderLines: baseline == nil, markWindow: markWindow)
-  func enable() {
-    _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-  }
-  let manual = try p.flag("enableManualAX")
-  if manual { enable() }
-  var tree = base
-  tree.walk(root, depth: 0, indent: 0, web: web)
-  let frameworks = w.app.bundleURL?.appendingPathComponent("Contents/Frameworks")
-  if !manual && tree.emptyWebArea, let frameworks,
-    (try? FileManager.default.contentsOfDirectory(atPath: frameworks.path))?.contains(where: {
-      $0.contains("Chromium") || $0.contains("Electron") || $0.contains("Chrome Framework")
-    }) == true
-  {
-    enable()
-    tree = base
-    tree.walk(root, depth: 0, indent: 0, web: web)
-  }
+  let tree = try base.collect(root: root, window: w, web: web, manual: p.flag("enableManualAX"))
   let observed = WindowSnapshot(
     pid: w.pid, birthToken: w.birth, windowId: wid,
     windowDocument: w.document, windowFrame: w.frame,

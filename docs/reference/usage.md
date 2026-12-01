@@ -139,6 +139,7 @@ Execute one action (`action`) or a sequential batch of 1–25 actions (`actions`
 | `windowId` / `pid` / `app` | int/str | —            | Target window/app. If `windowId` is omitted and `snapshotId` is set, inherits from snapshot. |
 | `snapshotId`               | string  | For refs     | Required whenever any step uses `ref`, `fromRef`, or `toRef`.                                |
 | `allowFocus`               | boolean | No (`false`) | Opt in only when raising the target or changing key focus is explicitly authorized.          |
+| `settleMs`                 | integer | No (`0`)     | Wait for a quiet period before an after-observation (`0`–`5000` ms).                         |
 | `observeAfter`             | boolean | No (`false`) | Capture a fresh AX snapshot after the batch completes.                                       |
 | `screenshotAfter`          | boolean | No (`false`) | Capture a screenshot after the batch completes.                                              |
 | `ocrAfter`                 | boolean | No (`false`) | Run Vision OCR after the batch completes.                                                    |
@@ -196,16 +197,18 @@ For an extra, pass its fresh `snapshotId` with `{"type": "press", "ref": "e1"}` 
 
 Within a batch, the first window-targeted step pins the exact process birth token and `AXUIElement` window. If the target changes mid-batch, or any step fails, execution stops immediately and returns `steps`, `completedCount`, `totalCount`, `focusBefore`, `focusAfter`, `focusChanged`, and `isError: true`. Pointer and keyboard steps report `dispatched: true, verified: false` because OS event queues do not guarantee UI effect; use `observeAfter: true` or `macuse_wait` to verify.
 
+With an after-observation and `settleMs` greater than zero, the helper waits for that many milliseconds without a delivered Accessibility change, up to twice the requested duration. `settle.elapsedMs` reports the actual wait; `settle.reason` is `quiet`, `deadline` (changes continued), or `timer_only` (no supported notification). None guarantees the app has finished rendering. If the pinned target disappears, the observation fails but completed action steps remain in the result. Do not replay them.
+
 ## 4. `macuse_wait`
 
-Poll for a window or Accessibility condition without mutating state, returning fresh observation/screenshot/OCR once matched.
+Check a window or Accessibility condition immediately and return the requested observation when it matches. Supported notifications can trigger an earlier check. Bursts are coalesced; the fallback poll still checks apps that omit notifications.
 
 | Parameter                  | Type    | Default  | Notes                                                                       |
 | -------------------------- | ------- | -------- | --------------------------------------------------------------------------- |
 | `windowId` / `pid` / `app` | int/str | —        | Target window/app (inherits from `condition.snapshotId` when `ref` is set). |
 | `condition`                | object  | required | `{ kind, text?, role?, title?, value?, ref?, snapshotId? }`                 |
 | `timeoutMs`                | integer | `10000`  | Wait deadline (`1`–`120000` ms).                                            |
-| `intervalMs`               | integer | `150`    | Poll interval (`50`–`5000` ms).                                             |
+| `intervalMs`               | integer | `150`    | Fallback polling interval (`50`–`5000` ms).                                 |
 | `includeAx`                | boolean | `true`   | Return fresh AX snapshot when matched.                                      |
 | `screenshot`               | boolean | `false`  | Capture screenshot when matched.                                            |
 | `ocr`                      | boolean | `false`  | Run Vision OCR when matched.                                                |

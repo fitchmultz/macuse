@@ -141,6 +141,48 @@ function changedValue(observation, identifier, { beforeRef, before, after }) {
   assert.equal(typeof change.element.ref, "string");
   return change.element.ref;
 }
+/**
+ * @param {Pinned["target"]} target
+ * @param {string} identifier
+ * @param {string} value
+ * @param {() => Promise<void>} change
+ */
+async function waitForFieldChange(target, identifier, value, change) {
+  // Each helper serializes requests. Let a second helper change the fixture while the first waits.
+  const watcher = new MacuseSession();
+  try {
+    await checked(watcher, "macuse_wait", {
+      ...target,
+      condition: { kind: "window_present" },
+      includeAx: false,
+    });
+    const [read, write] = await Promise.allSettled([
+      checked(watcher, "macuse_wait", {
+        ...target,
+        intervalMs: 5000,
+        timeoutMs: 7000,
+        includeAx: false,
+        condition: { kind: "element_value", text: identifier, value },
+      }),
+      delay(300).then(change),
+    ]);
+    if (write.status === "rejected") {
+      throw new Error("Fixture field change failed", { cause: write.reason });
+    }
+    if (read.status === "rejected") {
+      throw new Error("Fixture wait failed", { cause: read.reason });
+    }
+    const wait = read.value;
+    assert.equal(wait.matched, true);
+    assert.ok(
+      typeof wait.elapsedMs === "number" && wait.elapsedMs < 5000,
+      "Notification must beat the fallback poll",
+    );
+  } finally {
+    await watcher.stop();
+  }
+}
+
 /** @param {MacuseSession} session @param {Pinned} pinned @param {Fixture} fixture */
 async function observationDiffs(session, pinned, fixture) {
   const identifier = "agent-input";
@@ -164,17 +206,25 @@ async function observationDiffs(session, pinned, fixture) {
 
   /** @param {unknown} snapshotId @param {unknown} ref @param {string} value */
   const setValue = async (snapshotId, ref, value) => {
-    await checked(session, "macuse_act", {
+    const result = await checked(session, "macuse_act", {
       ...pinned.target,
       snapshotId,
       allowMutating: true,
       safetyNote: "Only set or restore the text in Window B's disposable fixture field.",
       action: { type: "set_value", ref, value },
+      observeAfter: true,
+      settleMs: 80,
     });
+    assert.ok(isObject(result.settle) && typeof result.settle.elapsedMs === "number");
+    assert.ok(result.settle.elapsedMs >= 80);
+    assert.ok(result.settle.reason === "quiet" || result.settle.reason === "deadline");
+    assert.equal(records(result.elements).find((el) => el.identifier === identifier)?.value, value);
     await waitState(fixture, (state) => state.windowB.agentInputValue === value);
   };
   try {
-    await setValue(full.snapshotId, field.ref, marker);
+    await waitForFieldChange(pinned.target, identifier, marker, () =>
+      setValue(full.snapshotId, field.ref, marker),
+    );
     const delta = await observe({
       diffFromSnapshotId: full.snapshotId,
       compact: true,

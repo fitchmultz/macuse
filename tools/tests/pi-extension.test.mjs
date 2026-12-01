@@ -143,11 +143,19 @@ nodeTest(
           assert.fail(`missing tool: ${spec.name}`);
         }
         assert.deepEqual(JSON.parse(JSON.stringify(tool.parameters)), spec.inputSchema);
+        assert.equal(tool.parameters.type, "object");
+        assert.equal(tool.parameters.anyOf, undefined);
+        assert.equal(tool.parameters.oneOf, undefined);
         assert.equal(tool.executionMode, "sequential");
         assert.deepEqual(tool.constrainedSampling, { type: "json_schema", strict: "prefer" });
         const deferred = /^(event_stream|computer_history)_/.test(spec.name);
         assert.equal(tool.exposure, deferred ? "deferred" : "direct", spec.name);
       }
+      assert.equal(
+        f.tools.get("macuse_wait")?.parameters.properties?.intervalMs?.description,
+        "Fallback polling interval in milliseconds. Accessibility notifications can trigger an earlier check; bursts are coalesced.",
+      );
+      assert.equal(f.tools.get("macuse_act")?.parameters.properties?.settleMs?.default, 0);
       assert.deepEqual([...f.commands.keys()], ["macuse-status", "macuse-stop", "macuse-reset"]);
     };
     const verifyToolResultFlag = () => {
@@ -411,6 +419,22 @@ nodeTest("menu cards show the requested title path and the matched result path",
     );
     assert.match(card, requested);
     assert.match(card, /select_menu File › Export › PDF…/);
+  }
+});
+
+nodeTest("action cards show a non-quiet settle reason alongside successful steps", () => {
+  for (const reason of ["quiet", "deadline", "timer_only"]) {
+    const card = renderCard(
+      "macuse_act",
+      {},
+      {
+        content: [],
+        isError: false,
+        details: { macuse: { settle: { reason }, steps: [{ type: "press", status: "ok" }] } },
+      },
+    );
+    assert.match(card, /✓ completed/u);
+    assert.equal(card.includes(`[settle: ${reason}]`), reason !== "quiet");
   }
 });
 
