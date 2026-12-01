@@ -53,6 +53,7 @@ Inspect a pinned window's Accessibility tree, an app's menu bar, menu bar extras
 | `query`                  | string  | —          | Case-insensitive substring filter over `title`, `description`, `identifier`, `role`, `value`.         |
 | `rootRef`                | string  | —          | Scope the AX walk to a subtree from an earlier `snapshotId` (requires `snapshotId`).                  |
 | `snapshotId`             | string  | —          | Previous snapshot ID for `rootRef` or `cropRef`.                                                      |
+| `diffFromSnapshotId`     | string  | —          | Compare fresh window or menu bar AX records with those from this retained snapshot.                   |
 | `maxDepth`               | integer | `24`       | Maximum AX walk depth (`1`–`60`).                                                                     |
 | `maxElements`            | integer | `600`      | Maximum returned AX refs or visited browser scan elements (`1`–`2000`).                               |
 | `enableManualAX`         | boolean | `false`    | Sets `AXManualAccessibility` on the target app (auto-enabled on empty Chromium/Electron `AXWebArea`). |
@@ -80,6 +81,30 @@ Inspect a pinned window's Accessibility tree, an app's menu bar, menu bar extras
 **App menu bar:** Observe the target window with `scope: "menubar"` to get localized menu titles. Menu items can include shortcut metadata from macOS Accessibility: `cmdChar`, `cmdModifiers`, `cmdVirtualKey`, and `cmdGlyph`, when available.
 
 **Menu bar extras:** `{"scope": "extras"}` lists status items exposed by Accessibility. Optionally filter by owner `pid` or `app`. The result includes a `snapshotId` and `elements` with refs, owner information, and supported actions. `unavailable` lists owners that could not be read. This scope does not accept `windowId`, `displayId`, `screenshot: true`, `ocr: true`, or `saveImagePath`.
+
+### Compare two AX observations
+
+After a full `macuse_observe`, pass its `snapshotId` as `diffFromSnapshotId` on a new call for the same window, scope, and AX projection. Reuse `compact`, `interactiveOnly`, `includeBounds`, `query`, `maxDepth`, and `maxElements`; omitted defaults match their explicit values. For a subtree, `rootRef` and `snapshotId` must resolve to the same AX element as the baseline root, even if its ref was renumbered. Diffs are unavailable for `scope: "extras"`, display observations (including `displayId`), or `includeAx: false`.
+
+The helper walks the tree again and returns the new `window`, `snapshotId`, `focusedRef`, and `truncated`. `diff` replaces `elements`:
+
+- `fromSnapshotId` and `baselineTruncated` identify the baseline and whether its tree was truncated.
+- `added` and `removed` contain complete element records. Added refs belong to the new snapshot; removed refs belong to the baseline.
+- Each `changed` entry contains `beforeRef`, the new `element`, and `changes`, keyed by field with `{ "before": ..., "after": ... }`. An absent field has a `null` side.
+
+Macuse matches elements by native Accessibility identity. Ref renumbering and movement alone do not count as changes. A removed element may still exist outside the query, depth, or size limits. Check both `baselineTruncated` and `truncated` before assuming the diff covers the whole projection. The new snapshot retains unchanged elements too, but refs belong to their individual snapshots; use refs confirmed in the new snapshot for actions. If you need the full list with current refs, observe without `diffFromSnapshotId`.
+
+Navigation within the same pinned window can appear in a diff. Action checks still reject document or target drift under their usual rules. An unknown or evicted baseline returns `stale_snapshot`; a different pinned window or menu bar returns `target_changed`; different projection settings or subtree roots return `invalid_argument`.
+
+```json
+{
+  "windowId": 412,
+  "interactiveOnly": true,
+  "diffFromSnapshotId": "snapshot-id-from-earlier-observe"
+}
+```
+
+### Snapshot retention and OCR
 
 **Snapshot retention:** `MacuseHelper.app` retains the 16 most recent snapshots per session. Window snapshots store the window's `pid`, `processBirthToken`, `windowId`, `AXUIElement`, `document` (when present), and `frame` (`windowFrame`), plus element refs (`e1..eN`) — tolerating live window-title updates during a batch. Extras snapshots pin each ref to the item and its owning process instead of a window.
 

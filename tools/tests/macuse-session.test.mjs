@@ -167,6 +167,65 @@ nodeTest("act and wait do not accept observe image geometry", async () => {
   assert.deepEqual(calls, []);
 });
 
+nodeTest("observe forwards AX diffs and preserves the full records for consumers", async () => {
+  const diff = {
+    fromSnapshotId: "baseline",
+    baselineTruncated: false,
+    added: [{ ref: "e1", role: "AXButton" }],
+    removed: [{ ref: "e3", role: "AXTextField" }],
+    changed: [
+      {
+        beforeRef: "e1",
+        element: { ref: "e2", title: "New" },
+        changes: { title: { before: null, after: "New" } },
+      },
+    ],
+  };
+  const { session, calls } = fixture({
+    window: { windowId: 7 },
+    snapshotId: "fresh",
+    focusedRef: "e2",
+    truncated: true,
+    diff,
+    axText: "AX diff: 1 added, 1 removed, 1 changed\nChanged refs: e2",
+  });
+  const params = { windowId: 7, scope: "menubar", diffFromSnapshotId: "baseline" };
+  const result = await session.callTool("macuse_observe", params);
+  assert.equal(result.isError, false);
+  assert.deepEqual(calls, [{ method: "observe", params }]);
+  assert.equal(result.details.macuse.snapshotId, "fresh");
+  assert.equal(result.details.macuse.focusedRef, "e2");
+  assert.equal(result.details.macuse.truncated, true);
+  assert.deepEqual(result.details.macuse.diff, diff);
+  assert.ok(!("elements" in result.details.macuse));
+  const footer = result.content.at(-1);
+  assert.ok(footer?.type === "text");
+  const metadata = /** @type {unknown} */ (JSON.parse(footer.text));
+  assert.deepEqual(metadata, result.details.macuse);
+});
+
+nodeTest("observe rejects AX diffs on extras, displays and non-AX observations", async () => {
+  const { session, calls } = fixture({});
+  for (const input of [
+    { scope: "extras" },
+    { scope: "display" },
+    { displayId: 1 },
+    { scope: "window", displayId: 1, windowId: 7 },
+    { includeAx: false, windowId: 7 },
+  ]) {
+    const result = await session.callTool("macuse_observe", {
+      ...input,
+      diffFromSnapshotId: "baseline",
+    });
+    assert.equal(result.isError, true, JSON.stringify(input));
+    assert.equal(result.details.macuse.dispatched, false);
+    const failure = result.content[0];
+    assert.ok(failure?.type === "text");
+    assert.match(failure.text, /diffFromSnapshotId/);
+  }
+  assert.deepEqual(calls, []);
+});
+
 nodeTest("the session forwards select_menu without rewriting path titles", async () => {
   const { session, calls } = fixture({ steps: [{ status: "ok" }] });
   const action = { type: "select_menu", path: ["File", "Export", "PDF..."] };

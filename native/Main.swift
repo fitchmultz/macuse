@@ -40,9 +40,25 @@ private struct ObserveGeometry {
   }
 }
 
+private func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
+  id: String, snapshot: WindowSnapshot
+)? {
+  guard p["diffFromSnapshotId"] != nil else { return nil }
+  let id = try p.string("diffFromSnapshotId")
+  let scope = try p["scope"] == nil ? "window" : p.string("scope")
+  guard (scope == "window" || scope == "menubar"), p["displayId"] == nil,
+    try p.flag("includeAx", true)
+  else {
+    throw RPCError(
+      .invalidArgument, "diffFromSnapshotId requires a window or menu bar AX observation.")
+  }
+  return (id, try store.get(id).requireWindow())
+}
+
 @MainActor private func observe(
   _ p: Object, _ store: SnapshotStore, geometry: ObserveGeometry? = nil
 ) async throws -> Object {
+  let baseline = try diffBaseline(p, store)
   let scope = p["scope"] as? String ?? "window"
   let display = scope == "display" || p["displayId"] != nil
   let includeBrowserMetadata = try p.flag("includeBrowserMetadata")
@@ -70,7 +86,8 @@ private struct ObserveGeometry {
     let browser = try includeBrowserMetadata ? browserMetadata(p, w) : nil
     result["window"] = w.json
     if try p.flag("includeAx", true) {
-      result = try snapshot(p, w, store, collectMarks: annotate ? { marks = $0 } : nil)
+      result = try snapshot(
+        p, w, store, collectMarks: annotate ? { marks = $0 } : nil, baseline: baseline)
       result["axText"] = result.removeValue(forKey: "text")
     }
     if let browser, var window = result["window"] as? Object {
@@ -389,8 +406,9 @@ private func matchesElement(_ condition: Object, _ item: Object, _ kind: String)
   case "list": return try list(params)
   case "observe": return try await observe(params, store, geometry: ObserveGeometry(params))
   case "snapshot":
+    let baseline = try diffBaseline(params, store)
     if params["scope"] as? String == "extras" { return try extrasSnapshot(params, store) }
-    return try snapshot(params, Discovery().resolveWindow(params), store)
+    return try snapshot(params, Discovery().resolveWindow(params), store, baseline: baseline)
   case "screenshot":
     let w =
       try params["scope"] as? String == "display" || params["displayId"] != nil

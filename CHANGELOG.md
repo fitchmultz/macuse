@@ -13,6 +13,8 @@
 - Select a command by its localized app menu path with `select_menu`, with a focus check for the target window (MAC-204). Menu bar observation includes shortcut metadata when available.
 - Observe menu bar status items with `scope: "extras"` and use a fresh ref to act on the identified item's owner without a window target (MAC-205).
 - Crop screenshots by target-local rectangle or window Accessibility ref, and label window screenshots with current Accessibility refs (MAC-206).
+- Read opt-in browser URL and tab metadata on window observations via `includeBrowserMetadata: true` (`window.browser`, MAC-207).
+- Compare fresh window or app menu bar Accessibility observations with a retained snapshot using `diffFromSnapshotId` (MAC-208). The result reports added, removed, and changed elements and retains the complete new snapshot.
 - Require Pi 1.7.0 or later (PEA-240).
 
 - Restore original macuse screenshot bytes on GPT-6.2 Astra (`gpt-6.2-astra`) as on GPT-6 Astra, on the native OpenAI Responses and Codex Responses APIs. Its `auto` image detail also means original resolution.

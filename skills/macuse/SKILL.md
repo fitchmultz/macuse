@@ -34,6 +34,8 @@ If primary tools are deferred by host `toolExposure`, load them via `tool_search
 
 For native browser chrome, pass `includeBrowserMetadata: true` with the exact `windowId` to read `window.browser`. Use `includeAx: false` when you only need metadata. Tab URLs are `null` unless the tab itself exposes one. Treat `truncated: true` inside `window.browser` as an incomplete scan.
 
+To see what changed in a window or app menu bar, repeat an AX observation with `diffFromSnapshotId` set to a retained `snapshotId`. Use the same pinned window, scope, AX filters, limits, and resolved root. The result keeps a fresh `snapshotId` and returns `diff.added`, `diff.removed`, and `diff.changed` instead of `elements`. Removed refs are from the baseline; added and changed refs are new. Removed can mean an element fell outside the projection. Check `diff.baselineTruncated` and `truncated`. If you need the current ref for an unchanged control, observe without the diff option. Extras, displays, and `includeAx: false` do not support diffs.
+
 ```json
 // 1. Discover windows
 { "app": "Notes", "includeApps": false }

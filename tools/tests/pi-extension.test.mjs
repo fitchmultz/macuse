@@ -461,6 +461,38 @@ nodeTest("observe card previews browser metadata and expands its tab evidence", 
   assert.match(expanded, /"url": null/);
 });
 
+nodeTest("AX diff cards show counts and changed refs without printing the raw records", () => {
+  const meta = {
+    tool: "macuse_observe",
+    isError: false,
+    diff: {
+      fromSnapshotId: "baseline",
+      baselineTruncated: false,
+      added: [],
+      removed: [],
+      changed: [{ element: { ref: "e5", value: "a large element record" } }],
+    },
+  };
+  for (const expanded of [false, true]) {
+    const card = renderCard(
+      "macuse_observe",
+      { windowId: 7, diffFromSnapshotId: "baseline" },
+      {
+        content: [
+          { type: "text", text: "AX diff: 0 added, 0 removed, 1 changed\nChanged refs: e5" },
+          { type: "text", text: JSON.stringify(meta) },
+        ],
+        details: { macuse: meta },
+        isError: false,
+      },
+      { expanded },
+    );
+    assert.match(card, /0 added, 0 removed, 1 changed/);
+    assert.match(card, /Changed refs: e5/);
+    assert.doesNotMatch(card, /large element record/);
+  }
+});
+
 for (const toolName of [
   "macuse_observe",
   "macuse_act",

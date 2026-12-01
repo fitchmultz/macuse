@@ -96,6 +96,128 @@ async function backgroundActions(pinned, fixture) {
     "Selected text must reach Window B",
   );
 }
+/** @param {Awaited<ReturnType<typeof checked>>} observation */
+function diffOf({ diff }) {
+  assert.ok(isObject(diff));
+  return diff;
+}
+/** @param {MacuseSession} session @param {Pinned} pinned */
+async function observationDiffValidation(session, { target, windowA }) {
+  const observe = (/** @type {Record<string, unknown>} */ params) =>
+    checked(session, "macuse_observe", { ...target, ...params });
+  const limited = await observe({ maxElements: 1 });
+  const limitedDiff = await observe({ maxElements: 1, diffFromSnapshotId: limited.snapshotId });
+  assert.equal(diffOf(limitedDiff).baselineTruncated, true);
+  assert.equal(limitedDiff.truncated, true);
+  const { snapshotId } = await observe({ scope: "menubar" });
+  const menu = await observe({ scope: "menubar", diffFromSnapshotId: snapshotId });
+  assert.equal(diffOf(menu).fromSnapshotId, snapshotId);
+  for (const [input, code] of /** @type {const} */ ([
+    [{ diffFromSnapshotId: "missing" }, "stale_snapshot"],
+    [{ diffFromSnapshotId: snapshotId }, "target_changed"],
+    [{ diffFromSnapshotId: snapshotId, scope: "menubar", ...windowA }, "target_changed"],
+    [{ diffFromSnapshotId: snapshotId, scope: "menubar", includeBounds: true }, "invalid_argument"],
+  ])) {
+    const result = await session.callTool("macuse_observe", { ...target, ...input });
+    const { error } = result.details.macuse;
+    assert.ok(result.isError && isObject(error));
+    assert.equal(error.code, code);
+  }
+}
+/**
+ * @param {Awaited<ReturnType<typeof checked>>} observation
+ * @param {string} identifier
+ * @param {{beforeRef: unknown, before: string, after: string}} expected
+ */
+function changedValue(observation, identifier, { beforeRef, before, after }) {
+  const change = records(diffOf(observation).changed).find(
+    ({ element }) => isObject(element) && element.identifier === identifier,
+  );
+  assert.ok(change && isObject(change.element) && isObject(change.changes));
+  assert.equal(change.beforeRef, beforeRef);
+  assert.equal(change.element.value, after);
+  assert.deepEqual(change.changes.value, { before, after });
+  assert.equal(change.changes.ref, undefined);
+  assert.equal(typeof change.element.ref, "string");
+  return change.element.ref;
+}
+/** @param {MacuseSession} session @param {Pinned} pinned @param {Fixture} fixture */
+async function observationDiffs(session, pinned, fixture) {
+  const identifier = "agent-input";
+  const marker = "MAC-208 fixture value";
+  const original = (await fixture.readState()).windowB.agentInputValue;
+  /** @param {Record<string, unknown>} [params] */
+  const observe = (params = {}) =>
+    checked(session, "macuse_observe", { ...pinned.target, ...params });
+  const full = await observe();
+  const field = records(full.elements).find((element) => element.identifier === identifier);
+  assert.ok(field && typeof field.ref === "string");
+  assert.equal(field.value, original);
+  const subtree = await observe({ snapshotId: full.snapshotId, rootRef: field.ref });
+  const filtered = await observe({ query: identifier });
+  const renumbered = records(filtered.elements).find(
+    (element) => element.identifier === identifier,
+  );
+  assert.ok(renumbered && typeof renumbered.ref === "string");
+  assert.notEqual(renumbered.ref, field.ref);
+  const filteredOut = await observe({ query: marker });
+
+  /** @param {unknown} snapshotId @param {unknown} ref @param {string} value */
+  const setValue = async (snapshotId, ref, value) => {
+    await checked(session, "macuse_act", {
+      ...pinned.target,
+      snapshotId,
+      allowMutating: true,
+      safetyNote: "Only set or restore the text in Window B's disposable fixture field.",
+      action: { type: "set_value", ref, value },
+    });
+    await waitState(fixture, (state) => state.windowB.agentInputValue === value);
+  };
+  try {
+    await setValue(full.snapshotId, field.ref, marker);
+    const delta = await observe({
+      diffFromSnapshotId: full.snapshotId,
+      compact: true,
+      interactiveOnly: false,
+      includeBounds: false,
+      maxDepth: 24,
+      maxElements: 600,
+    });
+    assert.notEqual(delta.snapshotId, full.snapshotId);
+    assert.ok(isObject(delta.window) && delta.window.windowId === pinned.target.windowId);
+    assert.equal(delta.elements, undefined);
+    assert.equal(diffOf(delta).fromSnapshotId, full.snapshotId);
+    assert.deepEqual([diffOf(delta).baselineTruncated, delta.truncated], [false, false]);
+    const values = { before: original, after: marker };
+    const newRef = changedValue(delta, identifier, { ...values, beforeRef: field.ref });
+
+    const scoped = await observe({
+      diffFromSnapshotId: subtree.snapshotId,
+      snapshotId: filtered.snapshotId,
+      rootRef: renumbered.ref,
+    });
+    changedValue(scoped, identifier, { ...values, beforeRef: "e1" });
+    const entered = await observe({ diffFromSnapshotId: filteredOut.snapshotId, query: marker });
+    const added = records(diffOf(entered).added).find(
+      (element) => element.identifier === identifier,
+    );
+    assert.ok(added && typeof added.ref === "string");
+    assert.equal(added.value, marker);
+
+    // A diff that reports no changes still retains every fresh element for actions.
+    const empty = await observe({ diffFromSnapshotId: delta.snapshotId });
+    const { added: appeared, removed, changed } = diffOf(empty);
+    assert.deepEqual([appeared, removed, changed], [[], [], []]);
+    await setValue(empty.snapshotId, newRef, original);
+    const left = await observe({ diffFromSnapshotId: entered.snapshotId, query: marker });
+    assert.deepEqual(diffOf(left).removed, [added]);
+  } finally {
+    if ((await fixture.readState()).windowB.agentInputValue !== original) {
+      await setValue(full.snapshotId, field.ref, original);
+    }
+  }
+  assert.equal((await fixture.readState()).windowA.isKey, true);
+}
 /** @param {Pinned} pinned @param {Fixture} fixture */
 async function refusals(pinned, fixture) {
   const before = await fixture.readState();
@@ -290,6 +412,8 @@ export async function liveFixture({ skipCapture = false } = {}) {
     const pinned = await discover(session, fixture);
     await backgroundActions(pinned, fixture);
     await refusals(pinned, fixture);
+    await observationDiffs(session, pinned, fixture);
+    await observationDiffValidation(session, pinned);
     const waited = await checked(session, "macuse_wait", {
       ...pinned.target,
       condition: { kind: "title_contains", text: fixture.windowB.title },
@@ -322,6 +446,7 @@ export async function liveFixture({ skipCapture = false } = {}) {
       windows: 2,
       backgroundActions: 4,
       focusRefusals: 7,
+      observationDiffs: true,
       menuCommand: true,
       extras,
       wait: true,

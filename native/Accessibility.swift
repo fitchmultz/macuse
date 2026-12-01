@@ -84,46 +84,123 @@ extension CGRect {
     return local.isMeasurable ? local : nil
   }
 }
+fileprivate struct AXProjection: Equatable {
+  let compact: Bool, interactiveOnly: Bool, includeBounds: Bool, query: String?, maxDepth: Int,
+    maxElements: Int
+
+  init(_ p: Object) throws {
+    self.compact = try p.flag("compact", true)
+    self.interactiveOnly = try p.flag("interactiveOnly")
+    self.includeBounds = try p.flag("includeBounds")
+    self.query = p["query"] as? String
+    let (maxDepth, maxElements) = try axWalkLimits(p)
+    self.maxDepth = maxDepth
+    self.maxElements = maxElements
+  }
+}
+fileprivate struct ObservedElement {
+  let ref: String, stored: StoredElement, fields: Object
+  var record: Object { fields.merging(["ref": ref]) { _, ref in ref } }
+
+  func changes(from before: Self) -> Object {
+    var changes: Object = [:]
+    for key in Set(before.fields.keys).union(fields.keys) {
+      let old = (before.fields[key] ?? NSNull()) as CFTypeRef
+      let new = (fields[key] ?? NSNull()) as CFTypeRef
+      // Foundation can compare numeric 1 and true as equal; their JSON types differ.
+      if CFGetTypeID(old) != CFGetTypeID(new) || !CFEqual(old, new) {
+        changes[key] = ["before": old, "after": new]
+      }
+    }
+    return changes
+  }
+}
 struct WindowSnapshot {
   let pid: pid_t, birthToken: String, windowId: CGWindowID,
     windowDocument: String?, windowFrame: CGRect?
   let windowElement: AXUIElement, menuBar: AXUIElement?, elements: [String: StoredElement]
+  fileprivate let root: AXUIElement, projection: AXProjection, records: [ObservedElement],
+    truncated: Bool
+
+  private func pins(_ w: NativeWindow) -> Bool {
+    w.pid == pid && w.birth == birthToken && w.id == windowId && CFEqual(w.el, windowElement)
+  }
   func validate(_ w: NativeWindow) throws {
-    guard w.pid == pid, w.birth == birthToken, w.id == windowId, CFEqual(w.el, windowElement),
-      windowDocument == nil || w.document == windowDocument
-    else {
+    guard pins(w), windowDocument == nil || w.document == windowDocument else {
       throw RPCError(
         .targetChanged, "Snapshot window, document or process identity changed. Observe again.")
+    }
+  }
+  fileprivate func validateDiffTarget(_ w: NativeWindow, menuRoot: AXUIElement?) throws {
+    // The same pinned window can navigate or move between observations.
+    guard pins(w), menuBar == menuRoot else {
+      throw RPCError(.targetChanged, "Diff window, process or menu bar changed. Observe again.")
+    }
+  }
+  fileprivate func diff(from baseline: Self, id: String) -> (data: Object, text: String) {
+    let previous = Dictionary(uniqueKeysWithValues: baseline.records.map { ($0.stored.el, $0) })
+    let current = Set(records.map { $0.stored.el })
+    var added = [Object](), changed = [Object](), changedRefs = [String]()
+    for item in records {
+      if let before = previous[item.stored.el] {
+        let changes = item.changes(from: before)
+        if !changes.isEmpty {
+          changed.append(["beforeRef": before.ref, "element": item.record, "changes": changes])
+          changedRefs.append(item.ref)
+        }
+      } else {
+        added.append(item.record)
+      }
+    }
+    let removed = baseline.records.filter { !current.contains($0.stored.el) }.map(\.record)
+    var lines = [
+      "AX diff: \(added.count) added, \(removed.count) removed, \(changed.count) changed"
+    ]
+    if !changedRefs.isEmpty { lines.append("Changed refs: " + changedRefs.joined(separator: ", ")) }
+    if baseline.truncated { lines.append("Baseline AX snapshot was truncated.") }
+    if truncated { lines.append("New AX snapshot was truncated.") }
+    return (
+      [
+        "fromSnapshotId": id, "baselineTruncated": baseline.truncated,
+        "added": added, "removed": removed, "changed": changed,
+      ], lines.joined(separator: "\n")
+    )
+  }
+  fileprivate func element(_ ref: String) throws -> StoredElement {
+    guard let e = elements[ref] else {
+      throw RPCError(.staleSnapshot, "Unknown element reference \(ref).")
+    }
+    return e
+  }
+  fileprivate func validateMembership(_ el: AXUIElement, _ w: NativeWindow) throws {
+    let belongs: Bool
+    if let menuBar {
+      guard let live = axElement(appAX(w.pid), kAXMenuBarAttribute), CFEqual(live, menuBar) else {
+        throw RPCError(.targetChanged, "Menu bar changed.")
+      }
+      belongs = isDescendant(el, of: live)
+    } else if CFEqual(el, w.el) {
+      belongs = true
+    } else if let owner = axElement(el, kAXWindowAttribute) {
+      belongs = CFEqual(owner, w.el)
+    } else {
+      belongs = isDescendant(el, of: w.el)
+    }
+    guard belongs else {
+      throw RPCError(.targetChanged, "Element no longer belongs to the observed target.")
     }
   }
   func resolve(_ ref: String, _ w: NativeWindow, enabledRequired: Bool = true) throws
     -> StoredElement
   {
     try validate(w)
-    guard let e = elements[ref] else {
-      throw RPCError(.staleSnapshot, "Unknown element reference \(ref).")
-    }
+    let e = try element(ref)
     var pid: pid_t = 0
     guard AXUIElementGetPid(e.el, &pid) == .success, pid == w.pid,
       ax(e.el, kAXRoleAttribute) as? String == e.role,
       ax(e.el, kAXEnabledAttribute) as? Bool == e.enabled, isSecure(e.el) == e.secure
     else { throw RPCError(.targetChanged, "Element role, security or enabled state changed.") }
-    let belongs: Bool
-    if let menuBar {
-      guard let live = axElement(appAX(pid), kAXMenuBarAttribute), CFEqual(live, menuBar) else {
-        throw RPCError(.targetChanged, "Menu bar changed.")
-      }
-      belongs = isDescendant(e.el, of: live)
-    } else if CFEqual(e.el, w.el) {
-      belongs = true
-    } else if let owner = axElement(e.el, kAXWindowAttribute) {
-      belongs = CFEqual(owner, w.el)
-    } else {
-      belongs = isDescendant(e.el, of: w.el)
-    }
-    guard belongs else {
-      throw RPCError(.targetChanged, "Element no longer belongs to the observed target.")
-    }
+    try validateMembership(e.el, w)
     if enabledRequired && e.enabled == false {
       throw RPCError(.unsupportedAction, "Element is disabled.")
     }
@@ -219,15 +296,14 @@ final class SnapshotStore {
   }
 }
 private struct Tree {
-  let compact: Bool, interactiveOnly: Bool, includeBounds: Bool, query: String?, maxDepth: Int,
-    maxElements: Int, focused: AXUIElement?, menu: Bool
+  let projection: AXProjection, focused: AXUIElement?, menu: Bool, renderLines: Bool
   let markWindow: (root: AXUIElement, origin: CGPoint)?
-  var records = [Object](), refs = [String: StoredElement](), lines = [String](),
-    seen = Set<AXUIElement>(), marks = [ScreenshotMark]()
+  var records = [ObservedElement](), lines = [String](), seen = Set<AXUIElement>(),
+    marks = [ScreenshotMark]()
   var focusedRef: String?, truncated = false, emptyWebArea = false
   mutating func walk(_ el: AXUIElement, depth: Int, indent: Int, web: Bool) {
-    let visitLimit = max(maxElements * 12, 8000)
-    guard refs.count < maxElements, seen.count < visitLimit else {
+    let visitLimit = max(projection.maxElements * 12, 8000)
+    guard records.count < projection.maxElements, seen.count < visitLimit else {
       truncated = true
       return
     }
@@ -261,55 +337,58 @@ private struct Tree {
       ].contains(role)
     let anonymous = [title, desc, id].allSatisfy { $0?.isEmpty != false } && value == nil
     let wrapper =
-      compact && children.count == 1 && anonymous && !interactive && !isFocused
+      projection.compact && children.count == 1 && anonymous && !interactive && !isFocused
       && ["AXGroup", "AXSplitGroup", "AXScrollArea"].contains(role)
     let strings = [title, desc, id, role, value.map { String(describing: $0) }].compactMap { $0 }
     let visible =
-      !wrapper && (!interactiveOnly || interactive)
-      && (query.map { q in strings.contains { $0.localizedCaseInsensitiveContains(q) } } ?? true)
+      !wrapper && (!projection.interactiveOnly || interactive)
+      && (projection.query.map { q in strings.contains { $0.localizedCaseInsensitiveContains(q) } }
+        ?? true)
     if visible {
-      let ref = "e\(refs.count + 1)"
+      let ref = "e\(records.count + 1)"
       let markOrigin: CGPoint? =
         interactive ? markWindow.flatMap { CFEqual(el, $0.root) ? nil : $0.origin } : nil
-      let frame = includeBounds || markOrigin != nil ? axFrame(el) : nil
+      let frame = projection.includeBounds || markOrigin != nil ? axFrame(el) : nil
       if let markOrigin, let bounds = frame?.measuredRelative(to: markOrigin) {
         marks.append(ScreenshotMark(ref: ref, frame: bounds))
       }
-      refs[ref] = StoredElement(
+      let stored = StoredElement(
         el: el, role: role, enabled: enabled, secure: secure, inWebArea: inWeb)
       var item: Object = [
-        "ref": ref, "role": role, "actions": actions, "settable": settable, "secure": secure,
+        "role": role, "actions": actions, "settable": settable, "secure": secure,
         "inWebArea": inWeb, "enabled": nullable(enabled),
       ]
       item["title"] = title
       item["description"] = desc
       item["identifier"] = id
       item["value"] = value
-      if includeBounds { item["frame"] = frame?.json }
+      if projection.includeBounds { item["frame"] = frame?.json }
       if menu && role == kAXMenuItemRole {
         item["cmdChar"] = ax(el, kAXMenuItemCmdCharAttribute) as? String
         item["cmdModifiers"] = ax(el, kAXMenuItemCmdModifiersAttribute) as? NSNumber
         item["cmdVirtualKey"] = ax(el, kAXMenuItemCmdVirtualKeyAttribute) as? NSNumber
         item["cmdGlyph"] = ax(el, kAXMenuItemCmdGlyphAttribute) as? NSNumber
       }
-      records.append(item)
+      records.append(ObservedElement(ref: ref, stored: stored, fields: item))
       if isFocused { focusedRef = ref }
-      var parts = ["[\(ref)] \(role)"]
-      if let label = title.flatMap({ $0.isEmpty ? nil : $0 }) ?? desc {
-        parts.append(label.debugDescription)
+      if renderLines {
+        var parts = ["[\(ref)] \(role)"]
+        if let label = title.flatMap({ $0.isEmpty ? nil : $0 }) ?? desc {
+          parts.append(label.debugDescription)
+        }
+        if let value { parts.append("value=" + String(describing: value).debugDescription) }
+        let flags = actions + (settable ? ["settable"] : []) + (secure ? ["secure"] : [])
+        if !flags.isEmpty { parts.append("(" + flags.joined(separator: ", ") + ")") }
+        if projection.includeBounds, let frame { parts.append("bounds=\(frame)") }
+        lines.append(String(repeating: "  ", count: indent) + parts.joined(separator: " "))
       }
-      if let value { parts.append("value=" + String(describing: value).debugDescription) }
-      let flags = actions + (settable ? ["settable"] : []) + (secure ? ["secure"] : [])
-      if !flags.isEmpty { parts.append("(" + flags.joined(separator: ", ") + ")") }
-      if includeBounds, let frame { parts.append("bounds=\(frame)") }
-      lines.append(String(repeating: "  ", count: indent) + parts.joined(separator: " "))
     }
-    if depth == maxDepth {
+    if depth == projection.maxDepth {
       if !children.isEmpty { truncated = true }
       return
     }
     for child in children {
-      if refs.count >= maxElements || seen.count >= visitLimit {
+      if records.count >= projection.maxElements || seen.count >= visitLimit {
         truncated = true
         break
       }
@@ -399,25 +478,36 @@ func axWalkLimits(_ p: Object) throws -> (maxDepth: Int, maxElements: Int) {
 }
 func snapshot(
   _ p: Object, _ w: NativeWindow, _ store: SnapshotStore,
-  collectMarks: (([ScreenshotMark]) -> Void)? = nil
+  collectMarks: (([ScreenshotMark]) -> Void)? = nil,
+  baseline: (id: String, snapshot: WindowSnapshot)? = nil
 ) throws -> Object {
   guard let wid = w.id else { throw RPCError(.targetChanged, "No verified window ID.") }
   let app = appAX(w.pid)
   let menu = p["scope"] as? String == "menubar"
   let menuRoot = menu ? axElement(app, kAXMenuBarAttribute) : nil
-  if menu && menuRoot == nil { throw RPCError(.targetNotFound, "Menu bar unavailable.") }
+  try baseline?.snapshot.validateDiffTarget(w, menuRoot: menuRoot)
+  if menu && menuRoot == nil {
+    throw RPCError(baseline == nil ? .targetNotFound : .targetChanged, "Menu bar unavailable.")
+  }
   var root = menuRoot ?? w.el
   var web = false
   if p["rootRef"] != nil {
     let old = try store.get(p.string("snapshotId")).requireWindow()
-    let entry = try old.resolve(p.string("rootRef"), w, enabledRequired: false)
-    guard menu == (old.menuBar != nil) else {
-      throw RPCError(.targetChanged, "Root scope changed.")
+    let ref = try p.string("rootRef")
+    let entry: StoredElement
+    if baseline != nil {
+      try old.validateDiffTarget(w, menuRoot: menuRoot)
+      entry = try old.element(ref)
+      try old.validateMembership(entry.el, w)
+    } else {
+      entry = try old.resolve(ref, w, enabledRequired: false)
+      guard menu == (old.menuBar != nil) else {
+        throw RPCError(.targetChanged, "Root scope changed.")
+      }
     }
     root = entry.el
     web = entry.inWebArea
   }
-  let (maxDepth, limit) = try axWalkLimits(p)
   let markWindow: (root: AXUIElement, origin: CGPoint)?
   if collectMarks != nil {
     guard let frame = w.frame, frame.isMeasurable else {
@@ -427,11 +517,16 @@ func snapshot(
   } else {
     markWindow = nil
   }
-  let base = try Tree(
-    compact: p.flag("compact", true), interactiveOnly: p.flag("interactiveOnly"),
-    includeBounds: p.flag("includeBounds"), query: p["query"] as? String,
-    maxDepth: maxDepth, maxElements: limit, focused: axElement(app, kAXFocusedUIElementAttribute),
-    menu: menu, markWindow: markWindow)
+  let projection = try AXProjection(p)
+  if let before = baseline?.snapshot,
+    before.projection != projection || !CFEqual(before.root, root)
+  {
+    throw RPCError(
+      .invalidArgument, "Diff projection changed. Use the baseline filters, limits and root.")
+  }
+  let base = Tree(
+    projection: projection, focused: axElement(app, kAXFocusedUIElementAttribute),
+    menu: menu, renderLines: baseline == nil, markWindow: markWindow)
   func enable() {
     _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
   }
@@ -449,19 +544,28 @@ func snapshot(
     tree = base
     tree.walk(root, depth: 0, indent: 0, web: web)
   }
-  let id = store.retain(
-    .window(
-      WindowSnapshot(
-        pid: w.pid, birthToken: w.birth, windowId: wid,
-        windowDocument: w.document, windowFrame: w.frame,
-        windowElement: w.el, menuBar: menuRoot, elements: tree.refs)))
+  let observed = WindowSnapshot(
+    pid: w.pid, birthToken: w.birth, windowId: wid,
+    windowDocument: w.document, windowFrame: w.frame,
+    windowElement: w.el, menuBar: menuRoot,
+    elements: Dictionary(uniqueKeysWithValues: tree.records.map { ($0.ref, $0.stored) }),
+    root: root, projection: projection, records: tree.records, truncated: tree.truncated)
+  let id = store.retain(.window(observed))
   collectMarks?(tree.marks)
   let header =
     "\(w.app.localizedName ?? "App") pid=\(w.pid) windowId=\(wid) \((w.title ?? "").debugDescription)"
     + (w.document.map { " document=\($0.debugDescription)" } ?? "")
-  return [
-    "window": w.json, "snapshotId": id, "elements": tree.records,
+  var result: Object = [
+    "window": w.json, "snapshotId": id,
     "focusedRef": nullable(tree.focusedRef), "truncated": tree.truncated,
-    "text": ([header] + tree.lines).joined(separator: "\n"),
   ]
+  if let baseline {
+    let diff = observed.diff(from: baseline.snapshot, id: baseline.id)
+    result["diff"] = diff.data
+    result["text"] = header + "\n" + diff.text
+  } else {
+    result["elements"] = tree.records.map(\.record)
+    result["text"] = ([header] + tree.lines).joined(separator: "\n")
+  }
+  return result
 }
