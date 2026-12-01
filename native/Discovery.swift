@@ -51,12 +51,13 @@ func requireAX() throws {
     throw RPCError(.permissionDenied, "Accessibility access is required for Macuse Helper.")
   }
 }
-func permissions(prompt: Bool) -> Object {
-  [
-    "accessibility": AXIsProcessTrustedWithOptions(
-      [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary),
-    "screenCapture": CGPreflightScreenCaptureAccess(),
-  ]
+func permissions(promptAccessibility: Bool, promptScreenCapture: Bool = false) -> Object {
+  let accessibility = AXIsProcessTrustedWithOptions(
+    [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: promptAccessibility]
+      as CFDictionary)
+  let screenCapture =
+    promptScreenCapture ? CGRequestScreenCaptureAccess() : CGPreflightScreenCaptureAccess()
+  return ["accessibility": accessibility, "screenCapture": screenCapture]
 }
 
 struct CGEntry {
@@ -275,7 +276,9 @@ func listDisplays() -> [Object] {
   }
 }
 func list(_ p: Object) throws -> Object {
-  let access = try permissions(prompt: p.flag("promptAccessibility"))
+  let access = try permissions(
+    promptAccessibility: p.flag("promptAccessibility"),
+    promptScreenCapture: p.flag("promptScreenCapture"))
   let discovery = Discovery()
   let kind = p["kind"] as? String
   let apps = try p["app"] != nil || p["pid"] != nil ? [discovery.resolveApp(p)] : discovery.apps

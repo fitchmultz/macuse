@@ -39,6 +39,7 @@ Signing with a persistent local Apple certificate allows macOS to preserve Acces
      ```
    - Approve **Macuse Helper** in **System Settings → Privacy & Security → Accessibility**.
 2. **Grant Screen Recording (when screenshots or OCR are needed):**
+   - From Pi/MCP/CLI, call `macuse_list` with `{"promptScreenCapture": true}`, or run `node tools/macuse-doctor.mjs --prompt`.
    - Enable **Macuse Helper** in **System Settings → Privacy & Security → Screen & System Audio Recording**.
    - If a helper was already running when Screen Recording was toggled, call `macuse_reset` with `{"restart": true}` so a fresh helper process picks up the grant.
 3. **Verify permissions:** Call `macuse_list` with `{"includeApps": false, "includeWindows": false}` and check `permissions.accessibility` and `permissions.screenCapture`.
