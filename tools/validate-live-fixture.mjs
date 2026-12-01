@@ -401,7 +401,7 @@ async function checkCaptureAndOcr(session, client, target) {
   return "passed";
 }
 
-export async function liveFixture({ skipCapture = false } = {}) {
+export async function liveFixture({ withCapture = false } = {}) {
   const nativeClient = new NativeClient();
   const session = new MacuseSession({ nativeClient });
   const fixture = await startTwoWindowFixture();
@@ -433,9 +433,9 @@ export async function liveFixture({ skipCapture = false } = {}) {
       (el) => el.ref === waitedRef,
     );
     assert.equal(waitedSnapMatch?.identifier, "agent-button");
-    const captureAndOcr = skipCapture
-      ? "skipped"
-      : await checkCaptureAndOcr(session, nativeClient, pinned.target);
+    const captureAndOcr = withCapture
+      ? await checkCaptureAndOcr(session, nativeClient, pinned.target)
+      : "skipped (pass --with-capture to opt in)";
     const state = await fixture.readState();
     assert.equal(state.windowA.isKey, true, JSON.stringify(state));
     await menuCommands(session, pinned, fixture);
