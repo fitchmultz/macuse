@@ -66,17 +66,14 @@ private func pngDimensions(_ data: Data) throws -> Object {
   return ["width": image.width, "height": image.height]
 }
 
-// KVC boxes the NSInteger getter, without requiring the macOS 15.4 SDK to compile.
 private func accessBehavior(_ board: NSPasteboard) -> String {
-  guard board.responds(to: NSSelectorFromString("accessBehavior")),
-    let value = board.value(forKey: "accessBehavior") as? NSNumber
-  else { return "unavailable" }
-  switch value.intValue {
-  case 0: return "default"
-  case 1: return "ask"
-  case 2: return "always_allow"
-  case 3: return "always_deny"
-  default: return "unavailable"
+  guard #available(macOS 15.4, *) else { return "unavailable" }
+  switch board.accessBehavior {
+  case .default: return "default"
+  case .ask: return "ask"
+  case .alwaysAllow: return "always_allow"
+  case .alwaysDeny: return "always_deny"
+  @unknown default: return "unavailable"
   }
 }
 
