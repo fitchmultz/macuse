@@ -72,7 +72,7 @@ Inspect a pinned window's Accessibility tree, an app's menu bar, or a display, w
 }
 ```
 
-**Snapshot retention:** `MacuseHelper.app` retains the 16 most recent snapshots per session. Each snapshot stores the window's `pid`, `processBirthToken`, `windowId`, `AXUIElement`, `title`, `document`, and `frame` (`windowFrame`), plus element refs (`e1..eN`).
+**Snapshot retention:** `MacuseHelper.app` retains the 16 most recent snapshots per session. Each snapshot stores the window's `pid`, `processBirthToken`, `windowId`, `AXUIElement`, `document` (when present), and `frame` (`windowFrame`), plus element refs (`e1..eN`) — tolerating live window-title updates during a batch.
 
 **Vision OCR coordinates:** Setting `ocr: true` captures the window or display even if `screenshot` is `false` and returns text boxes with `frame` (`x`, `y`, `width`, `height`) and `center` (`x`, `y`) in top-left **window-local logical points** — ready to pass directly into `macuse_act` `click`, `drag`, or `scroll`.
 
