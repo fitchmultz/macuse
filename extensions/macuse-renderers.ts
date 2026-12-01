@@ -68,10 +68,17 @@ const actionLabel = (
   return path === "" ? type : `${type} ${path}`;
 };
 
+const scopeLabel = (args: Evidence | undefined): string => {
+  if (args?.scope === "clipboard") {
+    return `clipboard · ${stringField(recordField(args, "clipboard"), "format") ?? "read"}`;
+  }
+  return stringField(args, "scope") === "extras" ? "menu bar extras" : "";
+};
+
 const callOperation = (args: Evidence | undefined, action: Evidence | undefined): string => {
   const batch = arrayField(args, "actions");
   const [first] = batch;
-  if (batch.length === 1 && isRecord(first) && first.type === "select_menu") {
+  if (batch.length === 1 && isRecord(first)) {
     return actionLabel(first, "path") ?? "";
   }
   const operation =
@@ -85,7 +92,7 @@ const callOperation = (args: Evidence | undefined, action: Evidence | undefined)
   if (stringField(args, "diffFromSnapshotId") !== undefined) {
     return "AX diff";
   }
-  return stringField(args, "scope") === "extras" ? "menu bar extras" : "";
+  return scopeLabel(args);
 };
 
 const formatCall = (name: string, args: Evidence | undefined, theme: Theme): string => {
@@ -241,11 +248,37 @@ const evidenceFooter = (block: string, name: string): Evidence | undefined => {
   }
 };
 
+const expandedFooter = (evidence: Evidence): string => {
+  const diff = recordField(evidence, "diff");
+  const preview =
+    diff === undefined
+      ? evidence
+      : {
+          ...evidence,
+          diff: { fromSnapshotId: diff.fromSnapshotId, baselineTruncated: diff.baselineTruncated },
+        };
+  return JSON.stringify(preview, null, 2);
+};
+
+const clipboardSummary = (meta: Evidence | undefined, args: unknown): string | undefined => {
+  if (meta?.scope === "clipboard") {
+    return `Clipboard · ${stringField(meta, "format") ?? "read"}`;
+  }
+  if (isRecord(args) && args.scope === "clipboard") {
+    return scopeLabel(args);
+  }
+  return undefined;
+};
+
 const resultText = (
   result: AgentToolResult<unknown>,
   name: string,
-  expanded: boolean,
+  { expanded, isError, args }: { expanded: boolean; isError: boolean; args: unknown },
 ): string[] => {
+  const clipboard = clipboardSummary(extractMacuseMeta(result.details), args);
+  if (clipboard !== undefined && !expanded && !isError) {
+    return [clipboard];
+  }
   const blocks = extractTextBlocks(result.content);
   if (!name.startsWith("macuse_")) {
     return blocks;
@@ -256,19 +289,7 @@ const resultText = (
     const evidence = block === undefined ? undefined : evidenceFooter(block, name);
     if (evidence !== undefined) {
       if (expanded) {
-        const diff = recordField(evidence, "diff");
-        // The AX text already summarizes the diff. Leave the full records in the tool result.
-        const preview =
-          diff === undefined
-            ? evidence
-            : {
-                ...evidence,
-                diff: {
-                  fromSnapshotId: diff.fromSnapshotId,
-                  baselineTruncated: diff.baselineTruncated,
-                },
-              };
-        blocks[index] = JSON.stringify(preview, null, 2);
+        blocks[index] = expandedFooter(evidence);
       } else {
         blocks.splice(index, 1);
       }
@@ -294,12 +315,18 @@ const missingError = (
   return undefined;
 };
 
+const touchesClipboard = (args: Evidence | undefined): boolean =>
+  args?.scope === "clipboard" ||
+  recordField(args, "action")?.type === "clipboard_write" ||
+  arrayField(args, "actions").some((step) => isRecord(step) && step.type === "clipboard_write");
+
 export const renderersForTool = (name: string): ToolRenderers => ({
   renderCall(args: unknown, theme: Theme, context: RenderContext): Component {
     const component = resetContainer(context.lastComponent);
     const input = isRecord(args) ? args : undefined;
     component.addChild(new Text(formatCall(name, input, theme), 0, 0));
-    const note = stringField(input, "safetyNote");
+    const note =
+      !context.expanded && touchesClipboard(input) ? undefined : stringField(input, "safetyNote");
     if (note !== undefined && note.trim() !== "") {
       component.addChild(
         new Text(theme.fg("muted", `note: ${clipInline(note, context.expanded ? 200 : 64)}`), 0, 0),
@@ -330,7 +357,11 @@ export const renderersForTool = (name: string): ToolRenderers => ({
         });
       }
     }
-    const blocks = resultText(result, name, options.expanded);
+    const blocks = resultText(result, name, {
+      expanded: options.expanded,
+      isError: context.isError,
+      args: context.args,
+    });
     const error = missingError(meta, blocks, steps);
     if (error !== undefined) {
       blocks.unshift(error);

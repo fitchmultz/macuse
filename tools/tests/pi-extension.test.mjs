@@ -438,6 +438,52 @@ nodeTest("action cards show a non-quiet settle reason alongside successful steps
   }
 });
 
+nodeTest("clipboard cards omit payloads in previews but preserve read failures", () => {
+  const data = "<script>private clipboard text</script>";
+  const args = {
+    scope: "clipboard",
+    clipboard: { format: "html" },
+    safetyNote: `Read only the fixture that contains ${data}.`,
+  };
+  const meta = { tool: "macuse_observe", scope: "clipboard", format: "html", isError: false };
+  const result = {
+    details: { macuse: meta },
+    isError: false,
+    content: [
+      { type: "text", text: JSON.stringify({ clipboardData: data }) },
+      { type: "text", text: JSON.stringify(meta) },
+    ],
+  };
+  const collapsed = renderCard("macuse_observe", args, result);
+  assert.match(collapsed, /clipboard · html/iu);
+  assert.doesNotMatch(collapsed, /private clipboard/u);
+  assert.doesNotMatch(
+    renderCard("macuse_observe", args, { ...result, details: undefined }),
+    /private clipboard/u,
+  );
+  assert.match(
+    renderCard("macuse_observe", args, result, { expanded: true }),
+    /private clipboard/u,
+  );
+  const failure = {
+    ...result,
+    isError: true,
+    details: { macuse: { ...meta, isError: true } },
+    content: [{ type: "text", text: "Cannot retrieve clipboard items." }],
+  };
+  assert.match(renderCard("macuse_observe", args, failure), /Cannot retrieve clipboard items/u);
+  const action = { type: "clipboard_write", items: [{ text: data, html: data }] };
+  for (const input of [{ action }, { actions: [action] }]) {
+    const card = renderCard(
+      "macuse_act",
+      { ...input, safetyNote: `Write ${data} only.` },
+      { content: [], isError: false },
+    );
+    assert.match(card, /clipboard_write/u);
+    assert.doesNotMatch(card, /private clipboard/u);
+  }
+});
+
 nodeTest("extras cards show the scope, item count, and owner without window metadata", () => {
   const scope = "extras";
   const owner = { appName: "Fixture", pid: 42 };

@@ -37,14 +37,14 @@ Always inspect `permissions` (`accessibility`, `screenCapture`) and pin the exac
 
 ## 2. `macuse_observe`
 
-Inspect a pinned window's Accessibility tree, an app's menu bar, menu bar extras, or a display. Pass `windowId`, `pid`, `app`, `displayId`, or set `scope` to `"display"` or `"extras"`. Window observations can include browser metadata.
+Inspect a pinned window's Accessibility tree, an app's menu bar, menu bar extras, a display, or one explicitly requested clipboard representation. Pass `windowId`, `pid`, `app`, `displayId`, or set `scope` to `"display"` or `"extras"`. Window observations can include browser metadata.
 
 | Parameter                | Type    | Default    | Notes                                                                                                 |
 | ------------------------ | ------- | ---------- | ----------------------------------------------------------------------------------------------------- |
 | `windowId`               | integer | —          | Preferred exact window target.                                                                        |
 | `pid` / `app`            | int/str | —          | Target app (fails with `ambiguous_target` if multiple apps or windows match).                         |
 | `displayId`              | integer | main       | Target a specific display. `scope: "display"` without an ID uses the main display.                    |
-| `scope`                  | string  | `"window"` | `"window"`, `"menubar"`, `"display"`, or `"extras"`.                                                  |
+| `scope`                  | string  | `"window"` | `"window"`, `"menubar"`, `"display"`, `"extras"`, or `"clipboard"`.                                   |
 | `includeAx`              | boolean | `true`     | Walk the AX tree and retain a `snapshotId` with `e1..eN` refs.                                        |
 | `includeBrowserMetadata` | boolean | `false`    | Return `window.browser` for a window only. Works with `includeAx: false`.                             |
 | `compact`                | boolean | `true`     | Collapse anonymous single-child `AXGroup`/`AXSplitGroup`/`AXScrollArea` wrappers.                     |
@@ -81,6 +81,22 @@ Inspect a pinned window's Accessibility tree, an app's menu bar, menu bar extras
 **App menu bar:** Observe the target window with `scope: "menubar"` to get localized menu titles. Menu items can include shortcut metadata from macOS Accessibility: `cmdChar`, `cmdModifiers`, `cmdVirtualKey`, and `cmdGlyph`, when available.
 
 **Menu bar extras:** `{"scope": "extras"}` lists status items exposed by Accessibility. Optionally filter by owner `pid` or `app`. The result includes a `snapshotId` and `elements` with refs, owner information, and supported actions. `unavailable` lists owners that could not be read. This scope does not accept `windowId`, `displayId`, `screenshot: true`, `ocr: true`, or `saveImagePath`.
+
+### Read one clipboard format
+
+```json
+{
+  "scope": "clipboard",
+  "clipboard": { "format": "text" },
+  "safetyNote": "Read only the copied text for the requested translation."
+}
+```
+
+Use only `scope`, `clipboard`, `safetyNote`, and optional `timeoutMs` for a clipboard read. The helper reads only the requested representation, without AX, screenshots or a window. `clipboard.itemIndex` is zero-based. Text, HTML, RTF and PNG default to item 0. Without an index, `fileURLs` returns ordered URL/path references from all file items without opening them.
+
+Text, HTML, and file references arrive as a separate JSON text block (`clipboardData`), outside the evidence footer. For `rtf` and `png`, provide `clipboard.outputPath` as an absolute or tilde-prefixed path in an existing directory. The helper exports exact bytes to a new private file; `artifact` reports its path, byte count, SHA-256, and (PNG only) dimensions.
+
+Metadata includes `changeCount`, `itemCount`, and macOS clipboard `accessBehavior`: `default`, `ask`, `always_allow`, `always_deny`, or `unavailable`. A denied read returns `permission_denied`; a missing representation returns `target_not_found`; failed retrieval returns `action_failed`; a concurrent clipboard change returns `target_changed`.
 
 ### Compare two AX observations
 
@@ -148,7 +164,7 @@ Execute one action (`action`) or a sequential batch of 1–25 actions (`actions`
 | `saveImagePath`            | string  | No           | Save post-action screenshot to a private (`0o600`) file without overwriting.                 |
 | `timeoutMs`                | integer | No           | Optional RPC deadline in milliseconds (`>= 1`).                                              |
 
-### Supported action types (20)
+### Supported action types (24)
 
 | Category                   | `type`              | Fields                                                                                                   | Behavior & focus contract                                                                                                                                                                                                                                                                                                        |
 | -------------------------- | ------------------- | -------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -171,7 +187,15 @@ Execute one action (`action`) or a sequential batch of 1–25 actions (`actions`
 |                            | `window_minimize`   | optional `minimized` (`true`)                                                                            | Sets `AXMinimized`.                                                                                                                                                                                                                                                                                                              |
 |                            | `window_close`      | —                                                                                                        | Presses the window's `AXCloseButton`.                                                                                                                                                                                                                                                                                            |
 |                            | `window_focus`      | —                                                                                                        | Requires `allowFocus: true`. Activates app, raises window, sets `AXMain`, verifies key focus.                                                                                                                                                                                                                                    |
+| **Clipboard**              | `clipboard_write`   | `items`: nonempty array of objects                                                                       | One object per item: combine `text`, `html`, `rtfPath`, `pngPath`, and/or `fileURL` as alternate representations. All are prepared before the clipboard is cleared. No paste or restoration.                                                                                                                                     |
+| **Workspace**              | `open_url`          | `url`; optional `application`                                                                            | Open an absolute non-file URL (including a custom scheme).                                                                                                                                                                                                                                                                       |
+|                            | `open_file`         | `path`; optional `application`                                                                           | Open an existing local path with the default or explicitly selected app.                                                                                                                                                                                                                                                         |
+| **Shortcuts**              | `run_shortcut`      | `shortcut`; optional `inputPaths`, `outputPath`, `outputType`                                            | Run the named shortcut or identifier with existing input files. Specify an output type as a UTI. A requested output is published privately without overwrite and reported as `artifact` with path, bytes and SHA-256.                                                                                                            |
 | **Timing**                 | `sleep`             | `ms`                                                                                                     | Clamped to `0`–`5000` ms. Prefer `macuse_wait` for UI state changes.                                                                                                                                                                                                                                                             |
+
+For these clipboard, Workspace and Shortcuts actions, use absolute or tilde-prefixed filesystem paths. A clipboard `fileURL` can also be a local file URL. For example, `{"type":"clipboard_write","items":[{"text":"Hello","html":"<b>Hello</b>"}]}` writes one item with two representations.
+
+`open_url` and `open_file` request no activation or system prompts. A named app, bundle ID or explicit app path that cannot be resolved is an error, never a fallback to the default handler. Success reports the receiving PID, bundle ID, focus evidence, and `verified: false`; verify the effect separately. Global-only batches cannot request post-action observation, screenshot or OCR unless their final step is `launch_app`. Mixed batches preserve the original window pin.
 
 ### Menu commands and extras
 

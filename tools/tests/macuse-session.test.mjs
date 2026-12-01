@@ -127,6 +127,150 @@ nodeTest("observe requires a target unless using the default display", async () 
   assert.deepEqual(calls, [{ method: "observe", params: { scope: "display" } }]);
 });
 
+const clipboardRead = {
+  scope: "clipboard",
+  clipboard: { format: "text" },
+  safetyNote: "Read only the requested fixture representation.",
+};
+
+nodeTest(
+  "clipboard reads require a note, a single representation and no window or image fields",
+  async () => {
+    const { session, calls } = fixture({});
+    for (const invalid of [
+      { safetyNote: "" },
+      { safetyNote: " " },
+      { safetyNote: undefined },
+      { clipboard: undefined },
+      { windowId: 3 },
+      { pid: 4 },
+      { app: "Fixture" },
+      { displayId: 2 },
+      { screenshot: false },
+      { ocr: false },
+      { rootRef: "e1" },
+      { diffFromSnapshotId: "s" },
+      { includeBrowserMetadata: false },
+      { annotate: false },
+      { cropRef: "e1" },
+      { cropRect: { x: 0, y: 0, width: 1, height: 1 } },
+      { saveImagePath: "im.png" },
+      { scope: "display" },
+      { clipboard: { format: "png" } },
+      { clipboard: { format: "rtf" } },
+      { clipboard: { format: "text", outputPath: "/tmp/unused" } },
+      { clipboard: { format: "html", itemIndex: -1 } },
+    ]) {
+      const result = await session.callTool("macuse_observe", { ...clipboardRead, ...invalid });
+      assert.equal(result.details.macuse.outcome, "not_dispatched", JSON.stringify(invalid));
+    }
+    assert.deepEqual(calls, []);
+  },
+);
+
+nodeTest(
+  "clipboard data reaches the model as inert JSON separate from the evidence footer",
+  async () => {
+    for (const format of ["text", "html", "fileURLs"]) {
+      const value =
+        format === "fileURLs"
+          ? [{ path: "/tmp/private", url: "file:///tmp/private" }]
+          : "<b>private</b>";
+      const { session, calls } = fixture({
+        scope: "clipboard",
+        format,
+        accessBehavior: "ask",
+        clipboardData: value,
+      });
+      const params = { ...clipboardRead, clipboard: { format, itemIndex: 0 } };
+      const result = await session.callTool("macuse_observe", params);
+      assert.deepEqual(calls, [{ method: "observe", params }]);
+      assert.equal(result.isError, false);
+      assert.ok(
+        result.content.some(
+          (block) =>
+            block.type === "text" && block.text === JSON.stringify({ clipboardData: value }),
+        ),
+      );
+      assert.doesNotMatch(JSON.stringify(result.content.at(-1)), /private/u);
+      assert.doesNotMatch(JSON.stringify(result.details), /private/u);
+    }
+  },
+);
+
+nodeTest(
+  "global actions dispatch without a window and preserve targets in mixed batches",
+  async () => {
+    const actions = [
+      {
+        type: "clipboard_write",
+        items: [{ text: "one", html: "<p>one</p>" }, { fileURL: "/tmp/two" }],
+      },
+      { type: "open_url", url: "example:hello" },
+      { type: "open_file", path: "/tmp/document", application: "fixture.id" },
+      {
+        type: "run_shortcut",
+        shortcut: "Fixture",
+        inputPaths: ["/tmp/in"],
+        outputPath: "/tmp/out",
+      },
+    ];
+    const { session, calls } = fixture({});
+    assert.equal((await session.callTool("macuse_act", { ...approval, actions })).isError, false);
+    assert.deepEqual(calls[0]?.params, {
+      allowMutating: true,
+      safetyNote: approval.safetyNote.trim(),
+      actions,
+    });
+    const mixed = [press, ...actions, press];
+    const target = { windowId: 3, snapshotId: "pinned", observeAfter: true };
+    assert.equal(
+      (await session.callTool("macuse_act", { ...approval, ...target, actions: mixed })).isError,
+      false,
+    );
+    assert.deepEqual(calls[1]?.params, {
+      allowMutating: true,
+      safetyNote: approval.safetyNote.trim(),
+      ...target,
+      actions: mixed,
+    });
+  },
+);
+
+nodeTest(
+  "global-only follow-up observation and invalid clipboard items are refused before dispatch",
+  async () => {
+    const { session, calls } = fixture({});
+    const action = { type: "clipboard_write", items: [{ text: "private" }] };
+    for (const invalid of [
+      { action, observeAfter: true },
+      { action, screenshotAfter: true },
+      { action, ocrAfter: true },
+      { actions: [action, { type: "clipboard_write", items: [{}] }] },
+      { action: { type: "clipboard_write", items: [] } },
+      { action: { type: "run_shortcut" } },
+      { action: { type: "open_file" } },
+      { action: { type: "open_url" } },
+    ]) {
+      const result = await session.callTool("macuse_act", { ...approval, ...invalid });
+      assert.equal(result.details.macuse.outcome, "not_dispatched");
+      assert.doesNotMatch(JSON.stringify(result.content), /private/u);
+    }
+    assert.deepEqual(calls, []);
+    const launch = { type: "launch_app", app: "Fixture" };
+    assert.equal(
+      (
+        await session.callTool("macuse_act", {
+          ...approval,
+          actions: [action, launch],
+          observeAfter: true,
+        })
+      ).isError,
+      false,
+    );
+  },
+);
+
 const cropRect = { x: -0.5, y: 8, width: 20.5, height: 10 };
 
 nodeTest("observe forwards window and display image geometry to the helper", async () => {
