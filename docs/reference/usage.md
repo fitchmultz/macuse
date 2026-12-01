@@ -43,7 +43,7 @@ Inspect a pinned window's Accessibility tree, an app's menu bar, menu bar extras
 | ------------------- | ------- | ---------- | ----------------------------------------------------------------------------------------------------- |
 | `windowId`          | integer | —          | Preferred exact window target.                                                                        |
 | `pid` / `app`       | int/str | —          | Target app (fails with `ambiguous_target` if multiple apps or windows match).                         |
-| `displayId`         | integer | main       | Display ID for `scope: "display"` (defaults to `CGMainDisplayID()`).                                  |
+| `displayId`         | integer | main       | Target a specific display. `scope: "display"` without an ID uses the main display.                    |
 | `scope`             | string  | `"window"` | `"window"`, `"menubar"`, `"display"`, or `"extras"`.                                                  |
 | `includeAx`         | boolean | `true`     | Walk the AX tree and retain a `snapshotId` with `e1..eN` refs.                                        |
 | `compact`           | boolean | `true`     | Collapse anonymous single-child `AXGroup`/`AXSplitGroup`/`AXScrollArea` wrappers.                     |
@@ -51,11 +51,14 @@ Inspect a pinned window's Accessibility tree, an app's menu bar, menu bar extras
 | `includeBounds`     | boolean | `false`    | Include `frame` (`{ x, y, width, height }`) on each element record and text line.                     |
 | `query`             | string  | —          | Case-insensitive substring filter over `title`, `description`, `identifier`, `role`, `value`.         |
 | `rootRef`           | string  | —          | Scope the AX walk to a subtree from an earlier `snapshotId` (requires `snapshotId`).                  |
-| `snapshotId`        | string  | —          | Snapshot ID paired with `rootRef`.                                                                    |
+| `snapshotId`        | string  | —          | Previous snapshot ID for `rootRef` or `cropRef`.                                                      |
 | `maxDepth`          | integer | `24`       | Maximum AX walk depth (`1`–`60`).                                                                     |
 | `maxElements`       | integer | `600`      | Maximum visited AX elements (`1`–`2000`). Sets `truncated: true` if hit.                              |
 | `enableManualAX`    | boolean | `false`    | Sets `AXManualAccessibility` on the target app (auto-enabled on empty Chromium/Electron `AXWebArea`). |
 | `screenshot`        | boolean | `false`    | Capture via ScreenCaptureKit without raising the window (`showsCursor = false`).                      |
+| `cropRef`           | string  | —          | Crop to a ref from an earlier window `snapshotId`. Can be used with `includeAx: false`.               |
+| `cropRect`          | object  | —          | Crop to `{ x, y, width, height }` in top-left window- or display-local logical points.                |
+| `annotate`          | boolean | `false`    | Label interactive controls with refs from the new window AX tree. Requires AX in this observation.    |
 | `screenshotFormat`  | string  | `"jpeg"`   | `"jpeg"` or `"png"`.                                                                                  |
 | `screenshotQuality` | number  | `0.85`     | JPEG compression quality (`0.1`–`1`).                                                                 |
 | `maxImageDimension` | integer | `1920`     | Maximum pixel width/height (`256`–`4096`).                                                            |
@@ -67,7 +70,7 @@ Inspect a pinned window's Accessibility tree, an app's menu bar, menu bar extras
 {
   "windowId": 412,
   "interactiveOnly": true,
-  "screenshot": true,
+  "annotate": true,
   "ocr": true,
   "saveImagePath": ".scratch/window-412.jpg"
 }
@@ -79,7 +82,13 @@ Inspect a pinned window's Accessibility tree, an app's menu bar, menu bar extras
 
 **Snapshot retention:** `MacuseHelper.app` retains the 16 most recent snapshots per session. Window snapshots store the window's `pid`, `processBirthToken`, `windowId`, `AXUIElement`, `document` (when present), and `frame` (`windowFrame`), plus element refs (`e1..eN`) — tolerating live window-title updates during a batch. Extras snapshots pin each ref to the item and its owning process instead of a window.
 
-**Vision OCR coordinates:** Setting `ocr: true` captures the window or display even if `screenshot` is `false` and returns text boxes with `frame` (`x`, `y`, `width`, `height`) and `center` (`x`, `y`) in top-left **window-local logical points** — ready to pass directly into `macuse_act` `click`, `drag`, or `scroll`.
+**Crops and labels:** Pass either `cropRect` or `cropRef`. `cropRect` accepts numeric coordinates with positive width and height. For example, `{"displayId": 2, "cropRect": {"x": 0, "y": 0, "width": 300, "height": 200}}` captures the upper-left portion of that display. `screenshot.cropRect` reports the rectangle actually delivered, after clipping to the target. A crop that misses the target fails with `capture_unavailable`.
+
+For `cropRef`, pass the original window target and an earlier window `snapshotId` with the ref. The window frame must still match that snapshot and stay fixed during capture. `annotate: true` labels interactive controls from the current AX result; it does not add public element bounds unless you also pass `includeBounds: true`. `screenshot.marksDrawn` and `screenshot.marksOmitted` count drawn and omitted labels among controls with measurable bounds.
+
+A crop, `annotate: true`, or `ocr: true` requests an image even with `screenshot: false`. Crop and annotation options are only for `macuse_observe`; they cannot be used for app menu bars or extras. Display observations support `cropRect` and do not support AX refs or annotations.
+
+**Vision OCR coordinates:** OCR runs on the captured region without the annotation labels. Its `frame` and `center` use top-left logical points relative to the full window or display, even when the image is cropped. For a window, pass these coordinates directly to `macuse_act` `click`, `drag`, or `scroll`.
 
 ## 3. `macuse_act`
 
@@ -215,7 +224,7 @@ Pass `saveImagePath` to `macuse_observe`, `macuse_act`, or `macuse_wait` wheneve
 | `stale_snapshot`      | Unknown/expired `snapshotId` (>16 snapshots old) or unknown `ref`.                                            | Call `macuse_observe` to capture a fresh snapshot.                                                          |
 | `target_changed`      | Process birth token, PID, window, document, frame, element, or pasteboard drifted.                            | Re-observe with `macuse_observe` and verify the new target before acting.                                   |
 | `focus_required`      | Action would leak into another key window, `ref` is not focused, or `window_focus` lacked `allowFocus: true`. | Use pure AX (`press`/`set_value`), `agent_browser` for web pages, or pass `allowFocus: true` if authorized. |
-| `capture_unavailable` | Window is minimized, off-display, missing, scaled thumbnail, or ScreenCaptureKit timed out (10s).             | Restore/unminimize the window or confirm it intersects a display.                                           |
+| `capture_unavailable` | Capture failed, the crop has no measurable area on the target, or the window moved during annotation.         | Inspect the error. Verify the target is capturable and the crop intersects it.                              |
 | `unsupported_action`  | Element is disabled, attribute not settable, action unlisted, or `AXSecureTextField` write.                   | Inspect listed `actions`/`settable` flags; hand off secure/password entry.                                  |
 | `invalid_argument`    | Bad argument type/range, point outside target window, or unknown key/modifier/condition.                      | Fix the request parameters against the schema above.                                                        |
 | `action_failed`       | AX error, CGEvent failure, app refused activation, or pre-dispatch cancellation.                              | Inspect the error and current state before retrying.                                                        |

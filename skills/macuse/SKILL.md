@@ -89,7 +89,9 @@ Use `macuse_observe` with `screenshot: true` and/or `ocr: true` for Canvas, Elec
 
 - `ScreenCaptureKit` captures the exact desktop-independent window even when occluded behind other windows, without raising it or showing the cursor.
 - Minimized, off-display, or scaled-thumbnail windows fail closed with `capture_unavailable` rather than returning bogus pixels.
-- `ocr: true` runs accurate Vision text recognition and returns `{ text, confidence, frame, center }` in window-local logical coordinates — feed `center.x`/`center.y` directly into `click` or `scroll`.
+- Use `cropRect: { x, y, width, height }` to capture part of a window or display in top-left target-local logical points. Use `cropRef` with the same window and an earlier `snapshotId` to crop to an AX element. Choose only one crop option and check `screenshot.cropRect` for the region actually delivered.
+- Use `annotate: true` to label interactive controls with refs from the new window AX tree. Keep `includeAx` enabled and use the new `snapshotId` with those refs. A crop or `annotate: true` requests an image even with `screenshot: false`. App menu bars and extras do not support cropping or annotation.
+- `ocr: true` runs Vision text recognition on the captured region without annotation labels. `frame` and `center` are top-left logical coordinates relative to the full window or display, even for a crop. For a window, feed `center.x`/`center.y` directly into `click` or `scroll`.
 - Chromium/Electron `AXManualAccessibility` auto-enables when an `AXWebArea` is empty, or force it with `enableManualAX: true`.
 - Pass `saveImagePath` on `macuse_observe`, `macuse_act`, or `macuse_wait` to save a verified private (`0o600`) PNG/JPEG without overwriting; inspect `savedImage` before claiming a file was written.
 

@@ -1,7 +1,48 @@
 import AppKit
 import Darwin
 
-@MainActor private func observe(_ p: Object, _ store: SnapshotStore) async throws -> Object {
+private struct ObserveGeometry {
+  let cropRef: String?, cropRect: CGRect?, annotate: Bool
+
+  init(_ p: Object) throws {
+    cropRef = try p["cropRef"].map { _ in try p.string("cropRef") }
+    cropRect = try p["cropRect"].map { raw in
+      guard let rect = raw as? Object, rect.count == 4 else {
+        throw RPCError(.invalidArgument, "cropRect requires x, y, width and height.")
+      }
+      let width = try rect.number("width")
+      let height = try rect.number("height")
+      guard width > 0, height > 0 else {
+        throw RPCError(.invalidArgument, "cropRect width and height must be positive.")
+      }
+      return try CGRect(x: rect.number("x"), y: rect.number("y"), width: width, height: height)
+    }
+    annotate = try p.flag("annotate")
+    guard cropRef == nil || cropRect == nil else {
+      throw RPCError(.invalidArgument, "Pass only one of cropRef or cropRect.")
+    }
+    let scope = p["scope"] as? String
+    if scope == "menubar" || scope == "extras", cropRef != nil || cropRect != nil || annotate {
+      throw RPCError(.invalidArgument, "Menu bar and extras scopes do not support image geometry.")
+    }
+    if scope == "display" || p["displayId"] != nil, cropRef != nil || annotate {
+      throw RPCError(.invalidArgument, "cropRef and annotate: true require a window target.")
+    }
+    if let cropRef {
+      guard !cropRef.isEmpty, let id = p["snapshotId"] as? String, !id.isEmpty else {
+        throw RPCError(
+          .invalidArgument, "cropRef and a previous window snapshotId must be nonempty.")
+      }
+    }
+    if annotate, try !p.flag("includeAx", true) {
+      throw RPCError(.invalidArgument, "annotate: true requires includeAx: true.")
+    }
+  }
+}
+
+@MainActor private func observe(
+  _ p: Object, _ store: SnapshotStore, geometry: ObserveGeometry? = nil
+) async throws -> Object {
   if p["scope"] as? String == "extras" {
     var result = try extrasSnapshot(p, store)
     result["axText"] = result.removeValue(forKey: "text")
@@ -9,16 +50,28 @@ import Darwin
   }
   let display = p["scope"] as? String == "display" || p["displayId"] != nil
   let w = try display ? nil : Discovery().resolveWindow(p)
+  let annotate = geometry?.annotate == true
+  let cropRef = geometry?.cropRef
+  var crop = geometry?.cropRect
+  var marks: [ScreenshotMark]?
   var result: Object = [:]
   if let w {
+    if let cropRef {
+      // Resolve before the new AX snapshot can evict the previous one.
+      let prior = try store.get(p.string("snapshotId")).requireWindow()
+      crop = try prior.cropBounds(cropRef, w)
+    }
     result["window"] = w.json
     if try p.flag("includeAx", true) {
-      result = try snapshot(p, w, store)
+      result = try snapshot(p, w, store, collectMarks: annotate ? { marks = $0 } : nil)
       result["axText"] = result.removeValue(forKey: "text")
     }
   }
-  if try display || p.flag("screenshot") || p.flag("ocr") {
-    let image = try await screenshot(p, w)
+  if try display || crop != nil || annotate || p.flag("screenshot") || p.flag("ocr") {
+    let image = try await screenshot(p, w, crop: crop, marks: marks)
+    if cropRef != nil, let w, axFrame(w.el) != w.frame {
+      throw RPCError(.targetChanged, "Window frame changed while capturing cropRef. Observe again.")
+    }
     result["screenshot"] = image
     result["ocr"] = image["ocr"]
   }
@@ -323,7 +376,7 @@ private func matchesElement(_ condition: Object, _ item: Object, _ kind: String)
       promptAccessibility: params.flag("promptAccessibility"),
       promptScreenCapture: params.flag("promptScreenCapture"))
   case "list": return try list(params)
-  case "observe": return try await observe(params, store)
+  case "observe": return try await observe(params, store, geometry: ObserveGeometry(params))
   case "snapshot":
     if params["scope"] as? String == "extras" { return try extrasSnapshot(params, store) }
     return try snapshot(params, Discovery().resolveWindow(params), store)

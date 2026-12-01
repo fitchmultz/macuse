@@ -73,6 +73,17 @@ func resolveMenuCommand(path: [String], pid: pid_t) throws -> (
 struct StoredElement {
   let el: AXUIElement, role: String, enabled: Bool?, secure: Bool, inWebArea: Bool
 }
+extension CGRect {
+  fileprivate var isMeasurable: Bool {
+    origin.x.isFinite && origin.y.isFinite && size.width.isFinite && size.height.isFinite
+      && size.width > 0 && size.height > 0
+  }
+  fileprivate func measuredRelative(to origin: CGPoint) -> CGRect? {
+    guard isMeasurable else { return nil }
+    let local = offsetBy(dx: -origin.x, dy: -origin.y)
+    return local.isMeasurable ? local : nil
+  }
+}
 struct WindowSnapshot {
   let pid: pid_t, birthToken: String, windowId: CGWindowID,
     windowDocument: String?, windowFrame: CGRect?
@@ -117,6 +128,20 @@ struct WindowSnapshot {
       throw RPCError(.unsupportedAction, "Element is disabled.")
     }
     return e
+  }
+  func cropBounds(_ ref: String, _ w: NativeWindow) throws -> CGRect {
+    guard menuBar == nil else {
+      throw RPCError(.invalidArgument, "cropRef cannot use a menu bar snapshot.")
+    }
+    let entry = try resolve(ref, w, enabledRequired: false)
+    guard windowFrame == w.frame else {
+      throw RPCError(
+        .targetChanged, "Window frame changed since the cropRef snapshot. Observe again.")
+    }
+    guard let frame = w.frame, frame.isMeasurable,
+      let crop = axFrame(entry.el)?.measuredRelative(to: frame.origin)
+    else { throw RPCError(.captureUnavailable, "Window or cropRef has no measurable bounds.") }
+    return crop
   }
 }
 private func isDescendant(_ el: AXUIElement, of root: AXUIElement) -> Bool {
@@ -196,8 +221,9 @@ final class SnapshotStore {
 private struct Tree {
   let compact: Bool, interactiveOnly: Bool, includeBounds: Bool, query: String?, maxDepth: Int,
     maxElements: Int, focused: AXUIElement?, menu: Bool
+  let markWindow: (root: AXUIElement, origin: CGPoint)?
   var records = [Object](), refs = [String: StoredElement](), lines = [String](),
-    seen = Set<AXUIElement>()
+    seen = Set<AXUIElement>(), marks = [ScreenshotMark]()
   var focusedRef: String?, truncated = false, emptyWebArea = false
   mutating func walk(_ el: AXUIElement, depth: Int, indent: Int, web: Bool) {
     let visitLimit = max(maxElements * 12, 8000)
@@ -243,7 +269,12 @@ private struct Tree {
       && (query.map { q in strings.contains { $0.localizedCaseInsensitiveContains(q) } } ?? true)
     if visible {
       let ref = "e\(refs.count + 1)"
-      let frame = includeBounds ? axFrame(el) : nil
+      let markOrigin: CGPoint? =
+        interactive ? markWindow.flatMap { CFEqual(el, $0.root) ? nil : $0.origin } : nil
+      let frame = includeBounds || markOrigin != nil ? axFrame(el) : nil
+      if let markOrigin, let bounds = frame?.measuredRelative(to: markOrigin) {
+        marks.append(ScreenshotMark(ref: ref, frame: bounds))
+      }
       refs[ref] = StoredElement(
         el: el, role: role, enabled: enabled, secure: secure, inWebArea: inWeb)
       var item: Object = [
@@ -254,7 +285,7 @@ private struct Tree {
       item["description"] = desc
       item["identifier"] = id
       item["value"] = value
-      item["frame"] = frame?.json
+      if includeBounds { item["frame"] = frame?.json }
       if menu && role == kAXMenuItemRole {
         item["cmdChar"] = ax(el, kAXMenuItemCmdCharAttribute) as? String
         item["cmdModifiers"] = ax(el, kAXMenuItemCmdModifiersAttribute) as? NSNumber
@@ -270,7 +301,7 @@ private struct Tree {
       if let value { parts.append("value=" + String(describing: value).debugDescription) }
       let flags = actions + (settable ? ["settable"] : []) + (secure ? ["secure"] : [])
       if !flags.isEmpty { parts.append("(" + flags.joined(separator: ", ") + ")") }
-      if let frame { parts.append("bounds=\(frame)") }
+      if includeBounds, let frame { parts.append("bounds=\(frame)") }
       lines.append(String(repeating: "  ", count: indent) + parts.joined(separator: " "))
     }
     if depth == maxDepth {
@@ -357,7 +388,10 @@ func extrasSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object {
   return result
 }
 
-func snapshot(_ p: Object, _ w: NativeWindow, _ store: SnapshotStore) throws -> Object {
+func snapshot(
+  _ p: Object, _ w: NativeWindow, _ store: SnapshotStore,
+  collectMarks: (([ScreenshotMark]) -> Void)? = nil
+) throws -> Object {
   guard let wid = w.id else { throw RPCError(.targetChanged, "No verified window ID.") }
   let app = appAX(w.pid)
   let menu = p["scope"] as? String == "menubar"
@@ -380,11 +414,20 @@ func snapshot(_ p: Object, _ w: NativeWindow, _ store: SnapshotStore) throws -> 
     throw RPCError(
       .invalidArgument, "maxDepth must be nonnegative and maxElements must be 1...2000.")
   }
+  let markWindow: (root: AXUIElement, origin: CGPoint)?
+  if collectMarks != nil {
+    guard let frame = w.frame, frame.isMeasurable else {
+      throw RPCError(.captureUnavailable, "Window has no measurable bounds for annotation.")
+    }
+    markWindow = (w.el, frame.origin)
+  } else {
+    markWindow = nil
+  }
   let base = try Tree(
     compact: p.flag("compact", true), interactiveOnly: p.flag("interactiveOnly"),
     includeBounds: p.flag("includeBounds"), query: p["query"] as? String,
     maxDepth: maxDepth, maxElements: limit, focused: axElement(app, kAXFocusedUIElementAttribute),
-    menu: menu)
+    menu: menu, markWindow: markWindow)
   func enable() {
     _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
   }
@@ -408,6 +451,7 @@ func snapshot(_ p: Object, _ w: NativeWindow, _ store: SnapshotStore) throws -> 
         pid: w.pid, birthToken: w.birth, windowId: wid,
         windowDocument: w.document, windowFrame: w.frame,
         windowElement: w.el, menuBar: menuRoot, elements: tree.refs)))
+  collectMarks?(tree.marks)
   let header =
     "\(w.app.localizedName ?? "App") pid=\(w.pid) windowId=\(wid) \((w.title ?? "").debugDescription)"
     + (w.document.map { " document=\($0.debugDescription)" } ?? "")
