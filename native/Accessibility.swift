@@ -388,6 +388,15 @@ func extrasSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object {
   return result
 }
 
+func axWalkLimits(_ p: Object) throws -> (maxDepth: Int, maxElements: Int) {
+  let maxDepth = try p.int("maxDepth", 24)
+  let maxElements = try p.int("maxElements", 600)
+  guard maxDepth >= 0, (1...2000).contains(maxElements) else {
+    throw RPCError(
+      .invalidArgument, "maxDepth must be nonnegative and maxElements must be 1...2000.")
+  }
+  return (maxDepth, maxElements)
+}
 func snapshot(
   _ p: Object, _ w: NativeWindow, _ store: SnapshotStore,
   collectMarks: (([ScreenshotMark]) -> Void)? = nil
@@ -408,12 +417,7 @@ func snapshot(
     root = entry.el
     web = entry.inWebArea
   }
-  let maxDepth = try p.int("maxDepth", 24)
-  let limit = try p.int("maxElements", 600)
-  guard maxDepth >= 0, (1...2000).contains(limit) else {
-    throw RPCError(
-      .invalidArgument, "maxDepth must be nonnegative and maxElements must be 1...2000.")
-  }
+  let (maxDepth, limit) = try axWalkLimits(p)
   let markWindow: (root: AXUIElement, origin: CGPoint)?
   if collectMarks != nil {
     guard let frame = w.frame, frame.isMeasurable else {

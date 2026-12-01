@@ -270,6 +270,48 @@ nodeTest(
   },
 );
 
+nodeTest("browser metadata is forwarded for the pinned window without an AX snapshot", async () => {
+  const browser = {
+    url: "https://example.com/",
+    urlSource: "AXDocument",
+    webAreaUrls: ["https://example.com/"],
+    tabs: [
+      { title: "Example", selected: true, url: null },
+      { title: "Another tab", selected: false, url: null },
+    ],
+    truncated: false,
+  };
+  const { session, calls } = fixture({ window: { windowId: 7, browser } });
+  const params = { windowId: 7, includeAx: false, includeBrowserMetadata: true };
+  const result = await session.callTool("macuse_observe", params);
+  assert.equal(result.isError, false, JSON.stringify(result.content));
+  assert.deepEqual(calls, [{ method: "observe", params }]);
+  assert.deepEqual(result.details.macuse.window, { windowId: 7, browser });
+  assert.equal(result.details.macuse.snapshotId, undefined);
+  const footer = result.content.at(-1);
+  assert.equal(footer?.type, "text");
+  assert.deepEqual(JSON.parse(footer.text), result.details.macuse);
+});
+
+nodeTest("browser metadata refuses non-window observation before native dispatch", async () => {
+  const { session, calls } = fixture({});
+  for (const target of [
+    { scope: "menubar", pid: 7 },
+    { scope: "display" },
+    { scope: "extras" },
+    { scope: "window", windowId: 7, displayId: 1 },
+  ]) {
+    const result = await session.callTool("macuse_observe", {
+      ...target,
+      includeBrowserMetadata: true,
+    });
+    assert.equal(result.isError, true);
+    assert.equal(result.details.macuse.dispatched, false);
+    assert.match(result.content[0]?.type === "text" ? result.content[0].text : "", /window scope/);
+  }
+  assert.deepEqual(calls, []);
+});
+
 nodeTest("partial and transport failures preserve evidence without replay", async () => {
   const steps = [{ status: "ok" }, { status: "failed", dispatched: true, outcome: "unknown" }];
   const batch = fixture({ steps, completedCount: 1 });

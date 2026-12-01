@@ -153,6 +153,19 @@ const extrasSummary = ({ scope, elements }: Evidence): string => {
   return owner === undefined ? count : `${count} · ${owner}`;
 };
 
+const browserSummary = (window: Evidence | undefined): string => {
+  const browser = recordField(window, "browser");
+  if (browser === undefined) {
+    return "";
+  }
+  const url = clipInline(stringField(browser, "url") ?? "", 72);
+  const tabs = arrayField(browser, "tabs").length;
+  const incomplete = browser.truncated === true ? "; scan incomplete" : "";
+  return [url, `[${tabs} tab${tabs === 1 ? "" : "s"} shown${incomplete}]`]
+    .filter(Boolean)
+    .join(" ");
+};
+
 const resultHeader = (
   meta: Evidence,
   theme: Theme,
@@ -162,10 +175,12 @@ const resultHeader = (
   const window =
     recordField(meta, "window") ?? recordField(recordField(meta, "observation"), "window");
   const target = window === undefined ? extrasSummary(meta) : targetLabel(window);
+  const browser = browserSummary(window);
   return [
     resultStatus(meta, theme, context.isError),
     target === "" ? "" : theme.fg("accent", target),
     meta.focusChanged === true ? theme.fg("warning", "[focus changed]") : "",
+    browser === "" ? "" : theme.fg("muted", browser),
     ...mediaSummary(meta, imageCount).map((part) => theme.fg("muted", part)),
   ]
     .filter(Boolean)

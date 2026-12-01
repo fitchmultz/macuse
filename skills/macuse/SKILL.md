@@ -32,6 +32,8 @@ If primary tools are deferred by host `toolExposure`, load them via `tool_search
 3. **Act in the background:** Call `macuse_act` with `windowId`, `snapshotId` (required for `ref` actions), `allowMutating: true`, and a concrete `safetyNote`. Pass either `action` or an `actions` array of 1–25 steps, never both. Add `observeAfter: true` (or `screenshotAfter` / `ocrAfter`) to verify in one round trip.
 4. **Wait for async UI:** Use `macuse_wait` instead of blind `sleep` loops whenever a window, title, document, or control changes asynchronously.
 
+For native browser chrome, pass `includeBrowserMetadata: true` with the exact `windowId` to read `window.browser`. Use `includeAx: false` when you only need metadata. Tab URLs are `null` unless the tab itself exposes one. Treat `truncated: true` inside `window.browser` as an incomplete scan.
+
 ```json
 // 1. Discover windows
 { "app": "Notes", "includeApps": false }

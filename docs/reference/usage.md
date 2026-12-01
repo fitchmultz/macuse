@@ -37,34 +37,35 @@ Always inspect `permissions` (`accessibility`, `screenCapture`) and pin the exac
 
 ## 2. `macuse_observe`
 
-Inspect a pinned window's Accessibility tree, an app's menu bar, menu bar extras, or a display. Pass `windowId`, `pid`, `app`, `displayId`, or set `scope` to `"display"` or `"extras"`.
+Inspect a pinned window's Accessibility tree, an app's menu bar, menu bar extras, or a display. Pass `windowId`, `pid`, `app`, `displayId`, or set `scope` to `"display"` or `"extras"`. Window observations can include browser metadata.
 
-| Parameter           | Type    | Default    | Notes                                                                                                 |
-| ------------------- | ------- | ---------- | ----------------------------------------------------------------------------------------------------- |
-| `windowId`          | integer | —          | Preferred exact window target.                                                                        |
-| `pid` / `app`       | int/str | —          | Target app (fails with `ambiguous_target` if multiple apps or windows match).                         |
-| `displayId`         | integer | main       | Target a specific display. `scope: "display"` without an ID uses the main display.                    |
-| `scope`             | string  | `"window"` | `"window"`, `"menubar"`, `"display"`, or `"extras"`.                                                  |
-| `includeAx`         | boolean | `true`     | Walk the AX tree and retain a `snapshotId` with `e1..eN` refs.                                        |
-| `compact`           | boolean | `true`     | Collapse anonymous single-child `AXGroup`/`AXSplitGroup`/`AXScrollArea` wrappers.                     |
-| `interactiveOnly`   | boolean | `false`    | Keep only interactive controls (buttons, inputs, links, tabs, menu items, etc.).                      |
-| `includeBounds`     | boolean | `false`    | Include `frame` (`{ x, y, width, height }`) on each element record and text line.                     |
-| `query`             | string  | —          | Case-insensitive substring filter over `title`, `description`, `identifier`, `role`, `value`.         |
-| `rootRef`           | string  | —          | Scope the AX walk to a subtree from an earlier `snapshotId` (requires `snapshotId`).                  |
-| `snapshotId`        | string  | —          | Previous snapshot ID for `rootRef` or `cropRef`.                                                      |
-| `maxDepth`          | integer | `24`       | Maximum AX walk depth (`1`–`60`).                                                                     |
-| `maxElements`       | integer | `600`      | Maximum visited AX elements (`1`–`2000`). Sets `truncated: true` if hit.                              |
-| `enableManualAX`    | boolean | `false`    | Sets `AXManualAccessibility` on the target app (auto-enabled on empty Chromium/Electron `AXWebArea`). |
-| `screenshot`        | boolean | `false`    | Capture via ScreenCaptureKit without raising the window (`showsCursor = false`).                      |
-| `cropRef`           | string  | —          | Crop to a ref from an earlier window `snapshotId`. Can be used with `includeAx: false`.               |
-| `cropRect`          | object  | —          | Crop to `{ x, y, width, height }` in top-left window- or display-local logical points.                |
-| `annotate`          | boolean | `false`    | Label interactive controls with refs from the new window AX tree. Requires AX in this observation.    |
-| `screenshotFormat`  | string  | `"jpeg"`   | `"jpeg"` or `"png"`.                                                                                  |
-| `screenshotQuality` | number  | `0.85`     | JPEG compression quality (`0.1`–`1`).                                                                 |
-| `maxImageDimension` | integer | `1920`     | Maximum pixel width/height (`256`–`4096`).                                                            |
-| `ocr`               | boolean | `false`    | Run Apple Vision OCR (`.accurate`); returns `{ text, confidence, frame, center }` in logical points.  |
-| `saveImagePath`     | string  | —          | Save the returned PNG/JPEG to a private (`0o600`) file without overwriting.                           |
-| `timeoutMs`         | integer | —          | Optional RPC deadline in milliseconds (`>= 1`).                                                       |
+| Parameter                | Type    | Default    | Notes                                                                                                 |
+| ------------------------ | ------- | ---------- | ----------------------------------------------------------------------------------------------------- |
+| `windowId`               | integer | —          | Preferred exact window target.                                                                        |
+| `pid` / `app`            | int/str | —          | Target app (fails with `ambiguous_target` if multiple apps or windows match).                         |
+| `displayId`              | integer | main       | Target a specific display. `scope: "display"` without an ID uses the main display.                    |
+| `scope`                  | string  | `"window"` | `"window"`, `"menubar"`, `"display"`, or `"extras"`.                                                  |
+| `includeAx`              | boolean | `true`     | Walk the AX tree and retain a `snapshotId` with `e1..eN` refs.                                        |
+| `includeBrowserMetadata` | boolean | `false`    | Return `window.browser` for a window only. Works with `includeAx: false`.                             |
+| `compact`                | boolean | `true`     | Collapse anonymous single-child `AXGroup`/`AXSplitGroup`/`AXScrollArea` wrappers.                     |
+| `interactiveOnly`        | boolean | `false`    | Keep only interactive controls (buttons, inputs, links, tabs, menu items, etc.).                      |
+| `includeBounds`          | boolean | `false`    | Include `frame` (`{ x, y, width, height }`) on each element record and text line.                     |
+| `query`                  | string  | —          | Case-insensitive substring filter over `title`, `description`, `identifier`, `role`, `value`.         |
+| `rootRef`                | string  | —          | Scope the AX walk to a subtree from an earlier `snapshotId` (requires `snapshotId`).                  |
+| `snapshotId`             | string  | —          | Previous snapshot ID for `rootRef` or `cropRef`.                                                      |
+| `maxDepth`               | integer | `24`       | Maximum AX walk depth (`1`–`60`).                                                                     |
+| `maxElements`            | integer | `600`      | Maximum returned AX refs or visited browser scan elements (`1`–`2000`).                               |
+| `enableManualAX`         | boolean | `false`    | Sets `AXManualAccessibility` on the target app (auto-enabled on empty Chromium/Electron `AXWebArea`). |
+| `screenshot`             | boolean | `false`    | Capture via ScreenCaptureKit without raising the window (`showsCursor = false`).                      |
+| `cropRef`                | string  | —          | Crop to a ref from an earlier window `snapshotId`. Can be used with `includeAx: false`.               |
+| `cropRect`               | object  | —          | Crop to `{ x, y, width, height }` in top-left window- or display-local logical points.                |
+| `annotate`               | boolean | `false`    | Label interactive controls with refs from the new window AX tree. Requires AX in this observation.    |
+| `screenshotFormat`       | string  | `"jpeg"`   | `"jpeg"` or `"png"`.                                                                                  |
+| `screenshotQuality`      | number  | `0.85`     | JPEG compression quality (`0.1`–`1`).                                                                 |
+| `maxImageDimension`      | integer | `1920`     | Maximum pixel width/height (`256`–`4096`).                                                            |
+| `ocr`                    | boolean | `false`    | Run Apple Vision OCR (`.accurate`); returns `{ text, confidence, frame, center }` in logical points.  |
+| `saveImagePath`          | string  | —          | Save the returned PNG/JPEG to a private (`0o600`) file without overwriting.                           |
+| `timeoutMs`              | integer | —          | Optional RPC deadline in milliseconds (`>= 1`).                                                       |
 
 ```json
 {
@@ -87,6 +88,17 @@ Inspect a pinned window's Accessibility tree, an app's menu bar, menu bar extras
 For `cropRef`, pass the original window target and an earlier window `snapshotId` with the ref. The window frame must still match that snapshot and stay fixed during capture. `annotate: true` labels interactive controls from the current AX result; it does not add public element bounds unless you also pass `includeBounds: true`. `screenshot.marksDrawn` and `screenshot.marksOmitted` count drawn and omitted labels among controls with measurable bounds.
 
 A crop, `annotate: true`, or `ocr: true` requests an image even with `screenshot: false`. Crop and annotation options are only for `macuse_observe`; they cannot be used for app menu bars or extras. Display observations support `cropRect` and do not support AX refs or annotations.
+
+**Browser metadata:** Call `macuse_observe` with `{"windowId":412,"includeAx":false,"includeBrowserMetadata":true}` for a read-only scan without AX refs. The scan requires Accessibility permission and reads the resolved window. It uses `maxDepth` and `maxElements`, independently of AX snapshot filters such as `query` and `rootRef`. It does not read the address bar or descend into web content.
+
+| `window.browser` field | Meaning                                                                                                                                                                                                                                   |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `url`, `urlSource`     | The window's absolute `AXDocument` URL, with source `"AXDocument"`. Without one, the scan uses `"AXURL"` only if it completed and the top-level web areas agree on an absolute URL. Both fields are `null` when no URL can be determined. |
+| `webAreaUrls`          | Distinct absolute URLs exposed by top-level web areas, including any found before truncation.                                                                                                                                             |
+| `tabs`                 | Tabs exposed by the window's AX chrome, as `{title, selected, url}` records. Unavailable fields are `null`. A tab's URL comes only from its own `AXURL`, even for the selected tab.                                                       |
+| `truncated`            | Whether the browser scan could not complete, for example because it reached a depth or element limit. Separate from the AX snapshot's `truncated` flag.                                                                                   |
+
+Apps vary in what they expose. An empty tab list means no tabs were found in this scan. For ordinary page DOM work, prefer browser/CDP tools.
 
 **Vision OCR coordinates:** OCR runs on the captured region without the annotation labels. Its `frame` and `center` use top-left logical points relative to the full window or display, even when the image is cropped. For a window, pass these coordinates directly to `macuse_act` `click`, `drag`, or `scroll`.
 

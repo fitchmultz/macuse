@@ -43,12 +43,18 @@ private struct ObserveGeometry {
 @MainActor private func observe(
   _ p: Object, _ store: SnapshotStore, geometry: ObserveGeometry? = nil
 ) async throws -> Object {
-  if p["scope"] as? String == "extras" {
+  let scope = p["scope"] as? String ?? "window"
+  let display = scope == "display" || p["displayId"] != nil
+  let includeBrowserMetadata = try p.flag("includeBrowserMetadata")
+  if includeBrowserMetadata && (scope != "window" || display) {
+    throw RPCError(
+      .invalidArgument, "includeBrowserMetadata requires window scope without displayId.")
+  }
+  if scope == "extras" {
     var result = try extrasSnapshot(p, store)
     result["axText"] = result.removeValue(forKey: "text")
     return result
   }
-  let display = p["scope"] as? String == "display" || p["displayId"] != nil
   let w = try display ? nil : Discovery().resolveWindow(p)
   let annotate = geometry?.annotate == true
   let cropRef = geometry?.cropRef
@@ -61,10 +67,15 @@ private struct ObserveGeometry {
       let prior = try store.get(p.string("snapshotId")).requireWindow()
       crop = try prior.cropBounds(cropRef, w)
     }
+    let browser = try includeBrowserMetadata ? browserMetadata(p, w) : nil
     result["window"] = w.json
     if try p.flag("includeAx", true) {
       result = try snapshot(p, w, store, collectMarks: annotate ? { marks = $0 } : nil)
       result["axText"] = result.removeValue(forKey: "text")
+    }
+    if let browser, var window = result["window"] as? Object {
+      window["browser"] = browser
+      result["window"] = window
     }
   }
   if try display || crop != nil || annotate || p.flag("screenshot") || p.flag("ocr") {
