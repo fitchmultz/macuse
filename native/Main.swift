@@ -58,6 +58,19 @@ private func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
 @MainActor private func observe(
   _ p: Object, _ store: SnapshotStore, geometry: ObserveGeometry? = nil, pinned: NativeWindow? = nil
 ) async throws -> Object {
+  if p["scope"] as? String == "clipboard" {
+    guard let note = p["safetyNote"] as? String,
+      !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    else { throw RPCError(.permissionDenied, "Clipboard reads require a concrete safetyNote.") }
+    guard Set(p.keys).isSubset(of: ["scope", "clipboard", "safetyNote", "timeoutMs"]),
+      let request = p["clipboard"] as? Object
+    else {
+      throw RPCError(
+        .invalidArgument,
+        "Clipboard scope requires clipboard options and no window or image parameters.")
+    }
+    return try readClipboard(request, from: .general)
+  }
   let baseline = try diffBaseline(p, store)
   let scope = p["scope"] as? String ?? "window"
   let display = scope == "display" || p["displayId"] != nil
@@ -198,6 +211,16 @@ private let actionChanges =
       target["scope"] = "extras"
     }
   }
+  let hasTarget =
+    target["windowId"] != nil || target["pid"] != nil || target["app"] != nil
+    || target["displayId"] != nil || extras != nil
+  if captureAfter, !hasTarget, typedActions.allSatisfy({ GlobalAction(rawValue: $0.0) != nil }),
+    !typedActions.contains(where: { $0.0 == GlobalAction.launchApp.rawValue })
+  {
+    throw RPCError(
+      .invalidArgument,
+      "Targetless global actions have no post-action window to observe. Pass windowId, pid, app, or snapshotId.")
+  }
   func report(completed: Int) -> Object {
     let before = steps.first?["focusBefore"] as? Object
     let after = steps.last?["focusAfter"] as? Object
@@ -235,7 +258,7 @@ private let actionChanges =
         details = try dispatchExtra(kind, action, extra)
       } else {
         var w: NativeWindow?
-        if kind != "sleep" && kind != "launch_app" {
+        if GlobalAction(rawValue: kind) == nil {
           let live = try Discovery().resolveWindow(target)
           if let pinned, !sameWindow(live, pinned) {
             throw RPCError(.targetChanged, "Target window changed during batch.")
@@ -268,11 +291,13 @@ private let actionChanges =
     } catch {
       let e = errorFor(error)
       let after = focusState(pid)
-      steps.append([
+      var failure: Object = [
         "type": kind, "status": failedStep(e), "error": e.json, "focusBefore": nullable(before),
         "focusAfter": after,
         "focusChanged": nullable(before.map { !NSDictionary(dictionary: $0).isEqual(to: after) }),
-      ])
+      ]
+      failure["dispatched"] = (e.details as? Object)?["dispatched"]
+      steps.append(failure)
       return report(completed: steps.count - 1).merging([
         "isError": true, "error": e.json, "summary": e.message,
       ]) { a, _ in a }
@@ -514,7 +539,7 @@ private func lines(_ fd: Int32) -> AsyncStream<Data> {
       while true {
         let n = Darwin.read(fd, &bytes, bytes.count)
         if n < 0 && errno == EINTR { continue }
-        guard n > 0 else { exit(0) }
+        guard n > 0 else { Shortcut.disconnect() }
         buffer.append(contentsOf: bytes[..<n])
         while let newline = buffer.firstIndex(of: 10) {
           continuation.yield(Data(buffer[..<newline]))
@@ -543,6 +568,10 @@ private func emit(_ response: Object, _ fd: Int32) {
 @main enum MacuseHelper {
   @MainActor static func main() {
     signal(SIGPIPE, SIG_IGN)
+    signal(SIGTERM, SIG_IGN)
+    let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+    termination.setEventHandler { Shortcut.disconnect() }
+    termination.resume()
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     let args = CommandLine.arguments
@@ -575,6 +604,6 @@ private func emit(_ response: Object, _ fd: Int32) {
         } catch { emit(["id": id, "ok": false, "error": errorFor(error).json], output) }
       }
     }
-    app.run()
+    withExtendedLifetime(termination) { app.run() }
   }
 }

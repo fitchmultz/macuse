@@ -17,6 +17,7 @@ export type ToolSpec = {
     openWorldHint: boolean;
   };
 };
+export function isGlobalAction(kind: unknown): boolean;
 export const primaryTools: ToolSpec[];
 export const auxiliaryTools: ToolSpec[];
 export const tools: ToolSpec[];

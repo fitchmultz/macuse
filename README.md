@@ -140,7 +140,7 @@ Use `node tools/macuse.mjs session` (one JSON `{ "tool": "...", "input": { ... }
 
 ## Further reading
 
-- [Tool & action reference](docs/reference/usage.md) — all 5 native tools, 20 actions, 8 wait conditions, error codes, OCR, and CLI/session usage.
+- [Tool & action reference](docs/reference/usage.md) — all 5 native tools, 24 actions, 8 wait conditions, error codes, OCR, and CLI/session usage.
 - [Architecture](docs/reference/architecture.md) — `MacuseHelper.app` Swift helper, LaunchServices transport, focus guards, ScreenCaptureKit, and Vision OCR.
 - [Safety policy](docs/reference/safety-policy.md) — authorization boundaries, focus reporting, failure recovery, and recording/privacy gates.
 - [Local installation & permissions](docs/reference/local-install.md) — macOS 14+ setup, code signing, Accessibility/Screen Recording, Pi/SDK selection, and troubleshooting.

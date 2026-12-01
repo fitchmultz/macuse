@@ -142,7 +142,10 @@ private func keyPair(
     throw RPCError(.invalidArgument, "Unknown paste format.")
   }
   let original = pb.changeCount
-  let saved = try (pb.pasteboardItems ?? []).map { item in
+  guard let existingItems = pb.pasteboardItems else {
+    throw RPCError(.actionFailed, "Cannot retrieve existing clipboard items for restoration.")
+  }
+  let saved = try existingItems.map { item in
     let copy = NSPasteboardItem()
     for type in item.types {
       guard let data = item.data(forType: type), copy.setData(data, forType: type) else {
@@ -299,16 +302,15 @@ private struct PointerTarget {
   }
 }
 
-private func launch(_ p: Object) async throws -> Object {
-  let selector = try p.string("app")
+private func applicationURL(_ selector: String) throws -> URL {
   let ws = NSWorkspace.shared
   var url: URL?
-  do { url = try Discovery().resolveApp(["app": selector]).bundleURL } catch let e as RPCError
-    where e.code == .targetNotFound
-  {
-    if selector.hasPrefix("/") {
-      url = URL(fileURLWithPath: selector)
-    } else {
+  if selector.hasPrefix("/") || selector.hasPrefix("~") {
+    url = try localPath(selector)
+  } else {
+    do { url = try Discovery().resolveApp(["app": selector]).bundleURL } catch let e as RPCError
+      where e.code == .targetNotFound
+    {
       url =
         ws.urlForApplication(withBundleIdentifier: selector)
         ?? ws.fullPath(forApplication: selector).map { URL(fileURLWithPath: $0) }
@@ -317,22 +319,76 @@ private func launch(_ p: Object) async throws -> Object {
   guard let url, url.pathExtension == "app", Bundle(url: url)?.executableURL != nil else {
     throw RPCError(.targetNotFound, "Cannot resolve application bundle.")
   }
+  return url
+}
+
+private func launch(_ p: Object) async throws -> Object {
+  let url = try applicationURL(p.string("app"))
   let config = NSWorkspace.OpenConfiguration()
   config.activates = try p.flag("activate")
   config.createsNewApplicationInstance = try p.flag("newInstance")
-  let running = try await ws.openApplication(at: url, configuration: config)
+  let running = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
   return ["pid": running.processIdentifier, "app": nullable(running.localizedName)]
+}
+
+enum GlobalAction: String {
+  case sleep
+  case launchApp = "launch_app"
+  case clipboardWrite = "clipboard_write"
+  case openURL = "open_url"
+  case openFile = "open_file"
+  case runShortcut = "run_shortcut"
+
+  @MainActor func dispatch(_ p: Object) async throws -> Object {
+    switch self {
+    case .launchApp: return try await launch(p)
+    case .sleep:
+      try await delay(ms: min(5000, max(0, try p.integer("ms"))))
+      return [:]
+    case .clipboardWrite: return try writeClipboard(p, to: .general)
+    case .runShortcut: return try await Shortcut.run(p)
+    case .openURL, .openFile:
+      let url: URL
+      if self == .openFile {
+        url = try existingPath(p.string("path"))
+      } else {
+        guard let parsed = try URL(string: p.string("url"), encodingInvalidCharacters: false),
+          let scheme = parsed.scheme?.lowercased(), scheme != "file",
+          !["http", "https"].contains(scheme) || parsed.host?.isEmpty == false
+        else { throw RPCError(.invalidArgument, "Expected an absolute non-file URL.") }
+        url = parsed
+      }
+      let config = NSWorkspace.OpenConfiguration()
+      config.activates = false
+      config.promptsUserIfNeeded = false
+      let application = try p["application"].map { _ in try applicationURL(p.string("application"))
+      }
+      let running: NSRunningApplication
+      do {
+        if let application {
+          config.allowsRunningApplicationSubstitution = false
+          running = try await NSWorkspace.shared.open(
+            [url], withApplicationAt: application, configuration: config)
+        } else {
+          running = try await NSWorkspace.shared.open(url, configuration: config)
+        }
+      } catch {
+        throw RPCError(
+          .actionFailed, "Workspace could not open the target: \(error.localizedDescription)")
+      }
+      return [
+        "dispatched": true, "verified": false, "pid": running.processIdentifier,
+        "bundleId": nullable(running.bundleIdentifier),
+      ]
+    }
+  }
 }
 
 @MainActor func dispatchAction(
   _ kind: String, _ p: Object, _ w: NativeWindow?, _ store: SnapshotStore,
   onElement: (AXUIElement) -> Void
 ) async throws -> Object {
-  if kind == "launch_app" { return try await launch(p) }
-  if kind == "sleep" {
-    try await delay(ms: min(5000, max(0, try p.integer("ms"))))
-    return [:]
-  }
+  if let global = GlobalAction(rawValue: kind) { return try await global.dispatch(p) }
   guard let w else { throw RPCError(.invalidArgument, "Action needs an exact window target.") }
   let prior = try (p["snapshotId"] as? String).map { try store.get($0).requireWindow() }
   try prior?.validate(w)

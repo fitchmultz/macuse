@@ -18,6 +18,7 @@
 - Crop screenshots by target-local rectangle or window Accessibility ref, and label window screenshots with current Accessibility refs (MAC-206).
 - Read opt-in browser URL and tab metadata on window observations via `includeBrowserMetadata: true` (`window.browser`, MAC-207).
 - Compare fresh window or app menu bar Accessibility observations with a retained snapshot using `diffFromSnapshotId` (MAC-208). The result reports added, removed, and changed elements and retains the complete new snapshot.
+- Read one clipboard format or replace the clipboard with structured items. Open a URL or local file without requesting activation, or run a named macOS shortcut (MAC-211). Paste now refuses to clear a clipboard it cannot back up.
 - Require Pi 1.7.0 or later (PEA-240).
 
 - Restore original macuse screenshot bytes on GPT-6.2 Astra (`gpt-6.2-astra`) as on GPT-6 Astra, on the native OpenAI Responses and Codex Responses APIs. Its `auto` image detail also means original resolution.
