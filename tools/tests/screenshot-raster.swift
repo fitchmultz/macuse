@@ -114,6 +114,19 @@ import ImageIO
         center["x"] == frame["x"]! + frame["width"]! / 2
           && center["y"] == frame["y"]! + frame["height"]! / 2)
     }
+    let control = CGRect(x: 110, y: 116, width: 145, height: 28)
+    let label = [ScreenshotMark(ref: "e1234", frame: control)]
+    let png: Object = ["format": "png"]
+    let tight = try raster.result(png, crop: control, maxDimension: 315, marks: label)
+    let unmarked = try raster.result(png, crop: control, maxDimension: 315, marks: nil)
+    precondition(
+      tight["marksDrawn"] as! Int == 0 && tight["marksOmitted"] as! Int == 1,
+      "A control filling the crop must not be covered by its badge.")
+    precondition(tight["base64"] as! String == unmarked["base64"] as! String)
+    let roomBelow = CGRect(x: 110, y: 116, width: 145, height: 50)
+    let below = try raster.result(png, crop: roomBelow, maxDimension: 315, marks: label)
+    precondition(below["marksDrawn"] as! Int == 1 && below["marksOmitted"] as! Int == 0)
+    precondition(pixel(decode(below), x: 1, y: 57) == [0, 0, 0, 255])
     let plain = try raster.result(["format": "png"], crop: nil, maxDimension: 1920, marks: nil)
     let empty = try raster.result(["format": "png"], crop: nil, maxDimension: 1920, marks: [])
     precondition(

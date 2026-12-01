@@ -83,10 +83,13 @@ struct ScreenshotRaster {
       let top =
         bounds.height
         - floor((visible.minY - logicalRect.minY) * bounds.height / logicalRect.height)
+      let bottom =
+        bounds.height
+        - ceil((visible.maxY - logicalRect.minY) * bounds.height / logicalRect.height)
       let height = ceil(ascent + descent) + 4
-      // Put the badge against the control's top edge, outside the control when space permits.
+      // Anchor outside the visible control, above it when possible and otherwise below it.
       let badge = CGRect(
-        x: left, y: top + height <= bounds.height ? top : top - height,
+        x: left, y: top + height <= bounds.height ? top : bottom - height,
         width: ceil(width) + 6, height: height)
       guard bounds.contains(badge), !occupied.contains(where: { $0.intersects(badge) }) else {
         continue
