@@ -258,16 +258,21 @@ nodeTest(
     }
     assert.deepEqual(calls, []);
     const launch = { type: "launch_app", app: "Fixture" };
-    assert.equal(
-      (
-        await session.callTool("macuse_act", {
-          ...approval,
-          actions: [action, launch],
-          observeAfter: true,
-        })
-      ).isError,
-      false,
-    );
+    for (const batch of [
+      [action, launch],
+      [launch, { type: "sleep", ms: 10 }],
+    ]) {
+      assert.equal(
+        (
+          await session.callTool("macuse_act", {
+            ...approval,
+            actions: batch,
+            observeAfter: true,
+          })
+        ).isError,
+        false,
+      );
+    }
     for (const targeted of [
       { windowId: 7, action: { type: "sleep", ms: 10 }, observeAfter: true },
       { windowId: 7, action, screenshotAfter: true },

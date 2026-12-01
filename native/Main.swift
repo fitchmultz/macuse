@@ -215,7 +215,7 @@ private let actionChanges =
     target["windowId"] != nil || target["pid"] != nil || target["app"] != nil
     || target["displayId"] != nil || extras != nil
   if captureAfter, !hasTarget, typedActions.allSatisfy({ GlobalAction(rawValue: $0.0) != nil }),
-    typedActions.last?.0 != GlobalAction.launchApp.rawValue
+    !typedActions.contains(where: { $0.0 == GlobalAction.launchApp.rawValue })
   {
     throw RPCError(
       .invalidArgument,
