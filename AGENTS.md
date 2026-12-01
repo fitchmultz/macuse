@@ -10,7 +10,7 @@ Follow [docs/reference/engineering-standard.md](docs/reference/engineering-stand
 
 ## Canonical paths
 
-- Native Swift helper: `native/Protocol.swift`, `native/Discovery.swift`, `native/BrowserMetadata.swift`, `native/Accessibility.swift`, `native/Screenshot.swift`, `native/ScreenshotRaster.swift`, `native/Input.swift`, `native/Main.swift`
+- Native Swift helper: `native/Protocol.swift`, `native/Discovery.swift`, `native/BrowserMetadata.swift`, `native/Accessibility.swift`, `native/Observer.swift`, `native/Screenshot.swift`, `native/ScreenshotRaster.swift`, `native/Input.swift`, `native/Main.swift`
 - Helper build, signing & transport: `lib/helper-bundle.mjs`, `lib/helper-install.swift`, `lib/native-client.mjs`
 - Public schemas, session & image handling: `lib/tools.mjs`, `lib/macuse-session.mjs`, `lib/image-save.mjs`, `lib/pi-images.mjs`, `lib/pi-image-resize.mjs`
 - Pi extension & TUI renderers: `extensions/macuse.ts`, `extensions/macuse-renderers.ts`, `extensions/macuse-render-utils.ts`

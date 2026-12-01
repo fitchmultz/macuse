@@ -1,0 +1,73 @@
+import Foundation
+
+@main struct ObserverWakeTests {
+  @MainActor static func main() async throws {
+    let clock = ContinuousClock()
+    let wake = AXWake()
+    defer { wake.invalidate() }
+
+    let before = wake.revision
+    wake.signal(axChange: false)
+    precondition(wake.revision != before && wake.lastAXChange == nil)
+    let fallback = clock.now + .seconds(2)
+    try await wake.wait(after: before, until: fallback)
+    precondition(clock.now < fallback, "Lost the pre-suspension signal")
+
+    let seen = wake.revision
+    for _ in 0..<100 { wake.signal() }
+    let floor = clock.now + .milliseconds(30)
+    try await wake.wait(after: seen, notBefore: floor, until: fallback)
+    precondition(clock.now >= floor && clock.now < fallback)
+    let poll = clock.now + .milliseconds(30)
+    try await wake.wait(after: wake.revision, until: poll)
+    precondition(clock.now >= poll, "A stale burst triggered another check")
+
+    let isolated = AXWake()
+    defer { isolated.invalidate() }
+    let unsupported = try await isolated.settle(milliseconds: 25)
+    precondition(unsupported["reason"] as? String == "timer_only")
+    precondition((unsupported["elapsedMs"] as? Int64 ?? 0) >= 25)
+
+    let change = Task { @MainActor in
+      try await clock.sleep(for: .milliseconds(50))
+      wake.signal()
+    }
+    let extended = try await wake.settle(milliseconds: 160)
+    try await change.value
+    precondition(extended["reason"] as? String == "quiet")
+    guard let delivered = wake.lastAXChange else { preconditionFailure("Missing AX change") }
+    precondition(clock.now >= delivered + .milliseconds(160))
+    precondition((extended["elapsedMs"] as? Int64 ?? 0) > 160)
+
+    let noise = Task { @MainActor in
+      while !Task.isCancelled {
+        try await clock.sleep(for: .milliseconds(5))
+        wake.signal()
+      }
+    }
+    defer { noise.cancel() }
+    let capped = try await wake.settle(milliseconds: 80)
+    noise.cancel()
+    precondition(capped["reason"] as? String == "deadline")
+    let elapsed = capped["elapsedMs"] as? Int64 ?? 0
+    precondition(elapsed >= 160 && elapsed < 1000)
+
+    for cancel in [true, false] {
+      let pending = AXWake()
+      let waiting = Task { @MainActor in
+        try await pending.wait(after: pending.revision, until: clock.now + .seconds(10))
+      }
+      await Task.yield()
+      if cancel { waiting.cancel() } else { pending.invalidate() }
+      do {
+        try await waiting.value
+        preconditionFailure("Wait was not cancelled")
+      } catch is CancellationError {}
+      pending.invalidate()
+      pending.invalidate()
+      pending.signal()
+      precondition(pending.revision == 0)
+    }
+    print("Passed AX wake, coalescing, fallback, quiet window, deadline, cancellation and teardown")
+  }
+}

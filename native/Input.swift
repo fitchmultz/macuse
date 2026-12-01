@@ -325,7 +325,8 @@ private func launch(_ p: Object) async throws -> Object {
 }
 
 @MainActor func dispatchAction(
-  _ kind: String, _ p: Object, _ w: NativeWindow?, _ store: SnapshotStore
+  _ kind: String, _ p: Object, _ w: NativeWindow?, _ store: SnapshotStore,
+  onElement: (AXUIElement) -> Void
 ) async throws -> Object {
   if kind == "launch_app" { return try await launch(p) }
   if kind == "sleep" {
@@ -337,7 +338,9 @@ private func launch(_ p: Object) async throws -> Object {
   try prior?.validate(w)
   func reference(_ key: String) throws -> StoredElement {
     guard let prior else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }
-    return try prior.resolve(p.string(key), w)
+    let entry = try prior.resolve(p.string(key), w)
+    onElement(entry.el)
+    return entry
   }
   let allow = try p.flag("allowFocus")
   switch kind {
@@ -347,6 +350,7 @@ private func launch(_ p: Object) async throws -> Object {
     }
     try await checkRecipient(w, allowFocus: allow)
     let cmd = try resolveMenuCommand(path: path, pid: w.pid)
+    onElement(cmd.el)
     try await checkRecipient(w, allowFocus: false)
     try performAX(cmd.el, kAXPressAction)
     return ["matchedPath": cmd.matchedPath, "dispatched": true, "verified": false]

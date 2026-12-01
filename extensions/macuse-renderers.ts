@@ -181,10 +181,14 @@ const resultHeader = (
     recordField(meta, "window") ?? recordField(recordField(meta, "observation"), "window");
   const target = window === undefined ? extrasSummary(meta) : targetLabel(window);
   const browser = browserSummary(window);
+  const settle = stringField(recordField(meta, "settle"), "reason");
   return [
     resultStatus(meta, theme, context.isError),
     target === "" ? "" : theme.fg("accent", target),
     meta.focusChanged === true ? theme.fg("warning", "[focus changed]") : "",
+    settle === "deadline" || settle === "timer_only"
+      ? theme.fg("muted", `[settle: ${settle}]`)
+      : "",
     browser === "" ? "" : theme.fg("muted", browser),
     ...mediaSummary(meta, imageCount).map((part) => theme.fg("muted", part)),
   ]

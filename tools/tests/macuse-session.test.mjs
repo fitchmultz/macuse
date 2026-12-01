@@ -87,6 +87,27 @@ nodeTest(
   },
 );
 
+nodeTest("act forwards the quiet window and retains the helper's settle evidence", async () => {
+  const settle = { reason: "deadline", elapsedMs: 10000 };
+  const { session, calls } = fixture({ settle });
+  for (const settleMs of [-1, 5001, 1.5, "50", null, true]) {
+    const invalid = await session.callTool("macuse_act", { ...approval, action: press, settleMs });
+    assert.equal(invalid.details.macuse.outcome, "not_dispatched");
+  }
+  assert.equal(calls.length, 0);
+  for (const settleMs of [0, 5000]) {
+    const result = await session.callTool("macuse_act", {
+      ...approval,
+      action: press,
+      settleMs,
+      observeAfter: true,
+    });
+    assert.equal(result.isError, false);
+    assert.equal(calls.at(-1)?.params.settleMs, settleMs);
+    assert.deepEqual(result.details.macuse.settle, settle);
+  }
+});
+
 nodeTest("observe requires a target unless using the default display", async () => {
   const { session, calls } = fixture({});
   for (const input of [

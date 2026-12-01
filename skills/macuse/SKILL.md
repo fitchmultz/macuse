@@ -20,7 +20,7 @@ Primary native tools (5, active by default in Pi unless deferred by host `toolEx
 - `macuse_list` — List apps, windows (with `windowId`, `pid`, bounds, z-order), displays, and permission status.
 - `macuse_observe` — Read a pinned window's Accessibility tree (`snapshotId` + `e1..eN` refs), app menu bar, menu bar extras, or display. Window and display capture can include `screenshot` and Vision `ocr`.
 - `macuse_act` — Execute 1–25 authorized actions sequentially with `allowMutating: true` and `safetyNote`, plus optional post-action observation/screenshot/OCR.
-- `macuse_wait` — Poll for a window or AX condition (`window_present`, `window_absent`, `title_contains`, `document_contains`, `element_present`, `element_absent`, `element_value`, `element_enabled`) without mutating state.
+- `macuse_wait` — Wait for a window or AX condition (`window_present`, `window_absent`, `title_contains`, `document_contains`, `element_present`, `element_absent`, `element_value`, `element_enabled`) without mutating state.
 - `macuse_reset` — Clear held snapshots (or `restart: true` to restart `MacuseHelper.app`). Never undoes GUI actions.
 
 If primary tools are deferred by host `toolExposure`, load them via `tool_search` or call them from `codemode` before reporting `macuse` unavailable. Eight optional Record & Replay and Computer History tools are registered with `deferred` exposure in Pi (exposed directly in MCP).
@@ -29,8 +29,8 @@ If primary tools are deferred by host `toolExposure`, load them via `tool_search
 
 1. **Discover & pin:** Call `macuse_list` (filter with `app` or `pid` when known) and pin the exact `windowId`. Pass `promptAccessibility: true` or `promptScreenCapture: true` only when the corresponding macOS permission is missing and prompting is appropriate.
 2. **Observe before acting:** Call `macuse_observe` with `windowId`. Use `interactiveOnly: true`, `query`, `rootRef` (+ `snapshotId`), `maxDepth`, or `maxElements` to keep large trees tight. Add `screenshot: true` or `ocr: true` when visual layout or non-AX surfaces matter.
-3. **Act in the background:** Call `macuse_act` with `windowId`, `snapshotId` (required for `ref` actions), `allowMutating: true`, and a concrete `safetyNote`. Pass either `action` or an `actions` array of 1–25 steps, never both. Add `observeAfter: true` (or `screenshotAfter` / `ocrAfter`) to verify in one round trip.
-4. **Wait for async UI:** Use `macuse_wait` instead of blind `sleep` loops whenever a window, title, document, or control changes asynchronously.
+3. **Act in the background:** Call `macuse_act` with `windowId`, `snapshotId` (required for `ref` actions), `allowMutating: true`, and a concrete `safetyNote`. Pass either `action` or an `actions` array of 1–25 steps, never both. Add `observeAfter: true` (or `screenshotAfter` / `ocrAfter`) to verify in one round trip. For an updating UI, set `settleMs` (0–5000, default 0) to wait for a quiet period before observing, capped at twice that duration. `deadline` and `timer_only` describe the wait; inspect the observation to verify the effect.
+4. **Wait for async UI:** Use `macuse_wait` instead of blind `sleep` loops whenever a window, title, document, or control changes asynchronously. AX notifications can wake the first recheck early; `intervalMs` controls fallback polling and coalesces bursts.
 
 For native browser chrome, pass `includeBrowserMetadata: true` with the exact `windowId` to read `window.browser`. Use `includeAx: false` when you only need metadata. Tab URLs are `null` unless the tab itself exposes one. Treat `truncated: true` inside `window.browser` as an incomplete scan.
 
