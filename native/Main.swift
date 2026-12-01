@@ -181,6 +181,7 @@ private func matchesElement(_ condition: Object, _ item: Object, _ kind: String)
   while true {
     var observation: Object = [:]
     var matched = false
+    var matchedAx: AXUIElement?
     var window: NativeWindow?
     do { window = try Discovery().resolveWindow(target) } catch let e as RPCError
       where e.code == .targetNotFound
@@ -215,7 +216,14 @@ private func matchesElement(_ condition: Object, _ item: Object, _ kind: String)
           }
           return try matchesElement(condition, item, kind)
         }
-        observation["element"] = nullable(item)
+        if var found = item {
+          if let ref = found.removeValue(forKey: "ref") as? String {
+            matchedAx = s.elements[ref]?.el
+          }
+          observation["element"] = found
+        } else {
+          observation["element"] = NSNull()
+        }
         matched =
           kind == "element_absent"
           ? (item == nil && scan["truncated"] as? Bool == false) : item != nil
@@ -228,6 +236,18 @@ private func matchesElement(_ condition: Object, _ item: Object, _ kind: String)
     {
       do {
         observation.merge(try await observe(target, store)) { _, new in new }
+        if let matchedAx, let postId = observation["snapshotId"] as? String,
+          let postSnap = try? store.get(postId),
+          let postItems = observation["elements"] as? [Object],
+          let rebound = postItems.first(where: { item in
+            guard let ref = item["ref"] as? String, let actual = postSnap.elements[ref] else {
+              return false
+            }
+            return CFEqual(actual.el, matchedAx)
+          })
+        {
+          observation["element"] = rebound
+        }
       } catch {
         observationError = errorFor(error).json
         observation["error"] = observationError

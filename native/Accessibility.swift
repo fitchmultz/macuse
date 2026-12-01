@@ -24,7 +24,7 @@ struct StoredElement {
 }
 struct Snapshot {
   let snapshotId: String, pid: pid_t, birthToken: String, windowId: CGWindowID,
-    windowTitle: String?, windowDocument: String?, windowFrame: CGRect?
+    windowDocument: String?, windowFrame: CGRect?
   let windowElement: AXUIElement, menuBar: AXUIElement?, elements: [String: StoredElement]
   func validate(_ w: NativeWindow) throws {
     guard w.pid == pid, w.birth == birthToken, w.id == windowId, CFEqual(w.el, windowElement),
@@ -87,6 +87,7 @@ final class SnapshotStore {
   }
   func retain(_ snapshot: Snapshot) {
     snapshots.append(snapshot)
+    // Bound retained AXUIElement IPC handles in long sessions while keeping recent multi-window snapshots alive.
     if snapshots.count > 16 { snapshots.removeFirst() }
   }
   func clear() -> Int {
@@ -229,7 +230,7 @@ func snapshot(_ p: Object, _ w: NativeWindow, _ store: SnapshotStore) throws -> 
   let id = UUID().uuidString
   store.retain(
     Snapshot(
-      snapshotId: id, pid: w.pid, birthToken: w.birth, windowId: wid, windowTitle: w.title,
+      snapshotId: id, pid: w.pid, birthToken: w.birth, windowId: wid,
       windowDocument: w.document, windowFrame: w.frame,
       windowElement: w.el, menuBar: menuRoot, elements: tree.refs))
   let header =

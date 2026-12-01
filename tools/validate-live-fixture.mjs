@@ -135,6 +135,20 @@ export async function liveFixture() {
       condition: { kind: "title_contains", text: fixture.windowB.title },
     });
     assert.equal(waited.matched, true);
+    const waitedEl = await checked(session, "macuse_wait", {
+      ...pinned.target,
+      condition: { kind: "element_present", role: "AXButton", text: "agent-button" },
+    });
+    assert.equal(waitedEl.matched, true);
+    assert.ok(isObject(waitedEl.observation) && isObject(waitedEl.observation.element));
+    const waitedRef = waitedEl.observation.element.ref;
+    const waitedSnapId = waitedEl.observation.snapshotId;
+    assert.equal(typeof waitedRef, "string");
+    assert.equal(typeof waitedSnapId, "string");
+    const waitedSnapMatch = records(waitedEl.observation.elements).find(
+      (el) => el.ref === waitedRef,
+    );
+    assert.equal(waitedSnapMatch?.identifier, "agent-button");
     const access = await nativeClient.call("permissions");
     assert.ok(isObject(access));
     if (access.screenCapture === true) {

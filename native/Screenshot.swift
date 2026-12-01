@@ -7,8 +7,10 @@ import Vision
 
 private struct Capture { let image: CGImage, logicalSize: CGSize }
 
-// ScreenCaptureKit may never call its completion handler. A structured task group would
-// wait for its uncooperative child even after the deadline. Settle the caller exactly once.
+// ScreenCaptureKit XPC callbacks (SCShareableContent/SCScreenshotManager) can stall indefinitely
+// on minimized, off-Space, or Stage Manager windows. A structured task group waits for cancelled
+// children, so race an unstructured completion against a 10s deadline (well below the 30s RPC
+// timeout so the persistent helper and its retained AX snapshots survive a stuck capture).
 private final class CaptureCompletion: @unchecked Sendable {
   private let lock = NSLock()
   private var continuation: CheckedContinuation<Capture, Error>?
