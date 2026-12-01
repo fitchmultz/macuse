@@ -1,377 +1,236 @@
-import {
-  Spacer,
-  Text,
-  truncateToWidth,
-  type Component,
-  type Container,
-} from "@earendil-works/pi-tui";
+import { Spacer, Text, type Component } from "@earendil-works/pi-tui";
 import type {
   AgentToolResult,
   Theme,
   ToolRenderResultOptions,
   ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
-import { MACUSE_API_DOC } from "../lib/cua-banner.mjs";
 import {
   addPreviewText,
   arrayField,
   booleanField,
   clipInline,
   countImageBlocks,
-  expandHint,
   extractMacuseMeta,
   extractTextBlocks,
   isRecord,
   numberField,
-  renderFallbackBody,
+  recordField,
   resetContainer,
-  sanitizeMultilineText,
   stringField,
   styleOutputBlocks,
   type RenderContext,
 } from "./macuse-render-utils";
 
-const CODE_PREVIEW_LINES = 6;
-const OUTPUT_PREVIEW_LINES = 6;
-const ACTION_PREVIEW_COUNT = 6;
-const OBSERVATION_PREVIEW_COUNT = 3;
+type Evidence = Record<string, unknown>;
+const previewLines = 6;
 
-const formatMacuseCallHeader = (args: unknown, theme: Theme): string => {
-  const record = isRecord(args) ? args : undefined;
-  const parts = [theme.fg("toolTitle", theme.bold("macuse"))];
-  const apps = arrayField(record, "apps")
-    .filter((app): app is string => typeof app === "string")
-    .map((app) => clipInline(app, 36))
-    .filter((app) => app !== "");
-  if (apps.length > 0) {
-    parts.push(theme.fg("accent", truncateToWidth(apps.join(", "), 64, "...")));
-  }
-  if (booleanField(record, "allowMutating") === true) {
-    parts.push(theme.fg("warning", "[mutating]"));
-  }
-  const timeoutMs = numberField(record, "timeoutMs");
-  if (timeoutMs !== undefined && timeoutMs !== 90_000) {
-    parts.push(theme.fg("muted", `(${Math.max(1, Math.round(timeoutMs / 1000))}s)`));
-  }
-  if (record !== undefined && "code" in record && record.code !== undefined) {
-    if (typeof record.code !== "string") {
-      parts.push(theme.fg("error", "[invalid arg]"));
-    }
-  }
-  return parts.join(" ");
+const targetLabel = (target: Evidence | undefined): string => {
+  const app =
+    stringField(target, "appName") ?? stringField(target, "bundleId") ?? stringField(target, "app");
+  const pid = numberField(target, "pid");
+  const windowId = numberField(target, "windowId");
+  const displayId = numberField(target, "displayId");
+  return [
+    clipInline(app ?? "", 42),
+    pid === undefined ? "" : `PID ${pid}`,
+    windowId === undefined ? "" : `window #${windowId}`,
+    displayId === undefined ? "" : `display #${displayId}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 };
 
-const formatMacuseCallMetadata = (
-  args: unknown,
-  theme: Theme,
-  expanded: boolean,
-): string | undefined => {
-  if (!isRecord(args)) {
-    return undefined;
-  }
-  const metaParts: string[] = [];
-  const safetyNote = stringField(args, "safetyNote");
-  if (safetyNote !== undefined && safetyNote.trim() !== "") {
-    metaParts.push(`note: ${clipInline(safetyNote, expanded ? 200 : 64)}`);
-  }
-  const saveImagePath = stringField(args, "saveImagePath");
-  if (saveImagePath !== undefined && saveImagePath.trim() !== "") {
-    metaParts.push(`save: ${clipInline(saveImagePath, 48)}`);
-  }
-  return metaParts.length > 0 ? theme.fg("muted", metaParts.join(" · ")) : undefined;
+const callBadges = (args: Evidence | undefined, theme: Theme): string[] => {
+  const flags = [
+    ["allowMutating", "mutating"],
+    ["allowFocus", "focus"],
+    ["allowRecording", "recording"],
+    ["allowPrivacyChange", "privacy change"],
+    ["restart", "restart helper"],
+  ] as const;
+  return flags.flatMap(([flag, label]) =>
+    booleanField(args, flag) === true ? [theme.fg("warning", `[${label}]`)] : [],
+  );
 };
 
-const statusBadge = (meta: Record<string, unknown>, theme: Theme, isError: boolean): string => {
-  if (
-    booleanField(meta, "dispatched") === false ||
-    stringField(meta, "outcome") === "not_dispatched"
-  ) {
+const formatCall = (name: string, args: Evidence | undefined, theme: Theme): string => {
+  const action = recordField(args, "action");
+  const target = targetLabel(args);
+  const targetText = target !== "" ? target : targetLabel(action);
+  const actionType = stringField(action, "type");
+  const condition = stringField(recordField(args, "condition"), "kind");
+  const count = arrayField(args, "actions").length;
+  const operation = actionType ?? condition ?? (count > 0 ? `${count} actions` : "");
+  return [
+    theme.fg("toolTitle", theme.bold(name)),
+    targetText === "" ? "" : theme.fg("accent", targetText),
+    operation === "" ? "" : theme.fg("muted", clipInline(operation, 36)),
+    ...callBadges(args, theme),
+  ]
+    .filter(Boolean)
+    .join(" ");
+};
+
+const resultStatus = (meta: Evidence, theme: Theme, isError: boolean): string => {
+  const outcome = stringField(meta, "outcome");
+  if (booleanField(meta, "dispatched") === false || outcome === "not_dispatched") {
     return theme.fg("error", "✗ refused (not dispatched)");
   }
-  const rawStatus = stringField(meta, "status");
-  if (rawStatus === "unknown") {
+  if (outcome === "unknown") {
     return theme.fg("warning", "? unknown outcome");
   }
-  if (rawStatus === "failed" || isError) {
+  if (isError) {
     return theme.fg("error", "✗ failed");
   }
-  if (rawStatus === "running") {
-    return theme.fg("warning", "… running");
+  if (booleanField(meta, "matched") === false) {
+    return theme.fg("warning", "Condition not met");
   }
-  return theme.fg("success", "✓ completed");
+  return theme.fg(
+    "success",
+    booleanField(meta, "matched") === true ? "✓ condition met" : "✓ completed",
+  );
 };
 
-const formatStatusLine = (
-  meta: Record<string, unknown>,
+const screenshotSummary = (meta: Evidence, imageCount: number): string => {
+  const screenshot = recordField(meta, "screenshot");
+  if (imageCount === 0) {
+    return "";
+  }
+  const width = numberField(screenshot, "width");
+  const height = numberField(screenshot, "height");
+  return width === undefined || height === undefined
+    ? `${imageCount} screenshot${imageCount === 1 ? "" : "s"}`
+    : `screenshot ${width}×${height}`;
+};
+
+const mediaSummary = (meta: Evidence, imageCount: number): string[] => {
+  const image = screenshotSummary(meta, imageCount);
+  const ocr =
+    meta.ocr ?? recordField(meta, "observation")?.ocr ?? recordField(meta, "screenshot")?.ocr;
+  const savedPath = stringField(recordField(meta, "savedImage"), "path");
+  return [
+    image === "" ? "" : `[${image}]`,
+    Array.isArray(ocr) ? `[OCR: ${ocr.length} lines]` : "",
+    savedPath === undefined ? "" : `saved: ${clipInline(savedPath, 48)}`,
+  ].filter(Boolean);
+};
+
+const resultHeader = (
+  meta: Evidence,
   theme: Theme,
   context: RenderContext,
   imageCount: number,
 ): string => {
-  const parts = [statusBadge(meta, theme, context.isError)];
-  if (booleanField(meta, "kernelReset") === true) {
-    const interruption = stringField(meta, "interruption");
-    const suffix =
-      interruption !== undefined && interruption !== "" ? ` (${clipInline(interruption, 24)})` : "";
-    parts.push(theme.fg("warning", `[kernel reset${suffix}]`));
-  }
-  const savedImage = isRecord(meta.savedImage) ? meta.savedImage : undefined;
-  const savedPath = stringField(savedImage, "path");
-  if (savedPath !== undefined && savedPath !== "") {
-    parts.push(theme.fg("muted", `saved: ${clipInline(savedPath, 48)}`));
-  }
-  if (!context.showImages && imageCount > 0) {
-    parts.push(theme.fg("muted", `[${imageCount} screenshot(s)]`));
-  }
-  return parts.join(" ");
+  const window =
+    recordField(meta, "window") ?? recordField(recordField(meta, "observation"), "window");
+  const target = targetLabel(window);
+  return [
+    resultStatus(meta, theme, context.isError),
+    target === "" ? "" : theme.fg("accent", target),
+    meta.focusChanged === true ? theme.fg("warning", "[focus changed]") : "",
+    ...mediaSummary(meta, imageCount).map((part) => theme.fg("muted", part)),
+  ]
+    .filter(Boolean)
+    .join(" ");
 };
 
-const formatActionTarget = (target: Record<string, unknown>): string => {
-  const role = clipInline(stringField(target, "role") ?? "element", 24);
-  const name = clipInline(stringField(target, "name") ?? "", 32);
-  const index = stringField(target, "index") ?? "";
-  const named = name !== "" && name !== role ? ` "${name}"` : "";
-  const at = index !== "" ? ` #${clipInline(index, 12)}` : "";
-  return `${role}${named}${at}`;
+const stepLine = (step: Evidence, theme: Theme, expanded: boolean): string => {
+  const status = stringField(step, "status") ?? "status unavailable";
+  const colors = { ok: "success", unknown: "warning" } as const;
+  const color = status === "ok" || status === "unknown" ? colors[status] : "error";
+  const type = clipInline(stringField(step, "type") ?? "action", 28);
+  const error = stringField(recordField(step, "error"), "message");
+  return [
+    theme.fg("toolTitle", type),
+    theme.fg(color, clipInline(status, 24)),
+    step.focusChanged === true ? theme.fg("warning", "[focus changed]") : "",
+    error === undefined ? "" : theme.fg("error", clipInline(error, expanded ? 200 : 72)),
+  ]
+    .filter(Boolean)
+    .join(" ");
 };
 
-const actionStatusIcon = (
-  outcome: string | undefined,
-  error: string | undefined,
-  theme: Theme,
-): string => {
-  if ((error !== undefined && error !== "") || outcome === "not_dispatched") {
-    return theme.fg("error", "✗");
-  }
-  if (outcome === "unknown") {
-    return theme.fg("warning", "?");
-  }
-  return theme.fg("success", "✓");
-};
-
-const actionErrorSegment = (
-  rawAction: Record<string, unknown>,
-  theme: Theme,
-  expanded: boolean,
-): string | undefined => {
-  const error = stringField(rawAction, "error");
-  if (error === undefined || error === "") {
-    return undefined;
-  }
-  return theme.fg("error", clipInline(error, expanded ? 200 : 72));
-};
-
-const actionVerificationSegment = (
-  rawAction: Record<string, unknown>,
-  theme: Theme,
-): string | undefined => {
-  const verification = stringField(rawAction, "verification");
-  if (verification === undefined || verification === "" || verification === "none") {
-    return undefined;
-  }
-  return theme.fg("dim", `[${clipInline(verification, 28)}]`);
-};
-
-const formatActionLine = (
-  rawAction: unknown,
-  theme: Theme,
-  expanded: boolean,
-): string | undefined => {
-  if (!isRecord(rawAction)) {
-    return undefined;
-  }
-  const method = clipInline(stringField(rawAction, "method") ?? "action", 28);
-  const app = clipInline(stringField(rawAction, "app") ?? "", 32);
-  const icon = actionStatusIcon(
-    stringField(rawAction, "outcome"),
-    stringField(rawAction, "error"),
-    theme,
+const listLines = (meta: Evidence): string[] => {
+  const groups = ["windows", "apps", "displays"].flatMap((key) => {
+    const entries = meta[key];
+    return Array.isArray(entries) ? [{ key, entries: entries.filter(isRecord) }] : [];
+  });
+  const counts = groups.map(({ key, entries }) => `${entries.length} ${key}`).join(" · ");
+  const lines = groups.flatMap(({ entries }) =>
+    entries.map((entry) => {
+      const name = clipInline(stringField(entry, "name") ?? stringField(entry, "title") ?? "", 56);
+      return [targetLabel(entry), name].filter(Boolean).join(" — ");
+    }),
   );
-  const segments = [`${icon} ${theme.fg("toolTitle", method)}`];
-  if (app !== "") {
-    segments.push(theme.fg("accent", app));
-  }
-  if (isRecord(rawAction.target)) {
-    segments.push(theme.fg("muted", formatActionTarget(rawAction.target)));
-  }
-  const verification = actionVerificationSegment(rawAction, theme);
-  if (verification !== undefined) {
-    segments.push(verification);
-  }
-  const error = actionErrorSegment(rawAction, theme, expanded);
-  if (error !== undefined) {
-    segments.push(error);
-  }
-  return segments.join(" ");
+  return counts === "" ? lines : [counts, ...lines];
 };
 
-const focusedSummary = (focused: Record<string, unknown>): string => {
-  const role = clipInline(stringField(focused, "role") ?? "element", 20);
-  const name = clipInline(stringField(focused, "name") ?? "", 28);
-  const label = name !== "" && name !== role ? `${role} "${name}"` : role;
-  return `[focus: ${label}]`;
-};
-
-const formatObservationLine = (rawObservation: unknown, theme: Theme): string | undefined => {
-  if (!isRecord(rawObservation)) {
+const evidenceFooter = (block: string, name: string): Evidence | undefined => {
+  if (!block.startsWith("{")) {
     return undefined;
-  }
-  const app = clipInline(stringField(rawObservation, "app") ?? "app", 32);
-  const parts = [`Observed ${theme.fg("accent", app)}`];
-  const title = stringField(rawObservation, "title");
-  if (title !== undefined && title !== "") {
-    parts.push(theme.fg("muted", `— "${clipInline(title, 48)}"`));
-  }
-  const url = stringField(rawObservation, "url");
-  if (url !== undefined && url !== "") {
-    parts.push(theme.fg("dim", `(${clipInline(url, 48)})`));
-  }
-  if (isRecord(rawObservation.focused)) {
-    parts.push(theme.fg("dim", focusedSummary(rawObservation.focused)));
-  }
-  return parts.join(" ");
-};
-
-const focusFrontmostSuffix = (focus: Record<string, unknown>): string => {
-  const after = isRecord(focus.after) ? focus.after : undefined;
-  const frontmost = isRecord(after?.frontmost) ? after.frontmost : undefined;
-  const frontmostName = stringField(frontmost, "name");
-  if (frontmostName === undefined || frontmostName === "") {
-    return "";
-  }
-  return ` (frontmost: ${clipInline(frontmostName, 32)})`;
-};
-
-const formatFocusLine = (
-  focus: Record<string, unknown>,
-  theme: Theme,
-  expanded: boolean,
-): string | undefined => {
-  const observationError = stringField(focus, "observationError");
-  if (observationError !== undefined && observationError !== "") {
-    return theme.fg("warning", `Focus tracking: ${clipInline(observationError, 72)}`);
-  }
-  if (booleanField(focus, "observationAvailable") !== true) {
-    return undefined;
-  }
-  const transitions = arrayField(focus, "transitions");
-  if (!expanded && transitions.length === 0) {
-    return undefined;
-  }
-  return theme.fg(
-    "muted",
-    `Focus transitions: ${transitions.length}${focusFrontmostSuffix(focus)}`,
-  );
-};
-
-const isActionSummaryJson = (block: string, actionCount: number): boolean => {
-  if (actionCount === 0 || !block.startsWith("{")) {
-    return false;
   }
   try {
-    const parsed: unknown = JSON.parse(block);
-    return (
-      isRecord(parsed) && typeof parsed.actionCount === "number" && Array.isArray(parsed.actions)
-    );
+    const data: unknown = JSON.parse(block);
+    return isRecord(data) && data.tool === name && typeof data.isError === "boolean"
+      ? data
+      : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 };
 
-const filterCollapsedTextBlocks = (
-  blocks: string[],
-  meta: Record<string, unknown> | undefined,
-  actionCount: number,
+const resultText = (
+  result: AgentToolResult<unknown>,
+  name: string,
+  expanded: boolean,
 ): string[] => {
-  const hasFocus = isRecord(meta?.focus);
-  return blocks.filter((block) => {
-    if (block === MACUSE_API_DOC) {
-      return false;
+  const blocks = extractTextBlocks(result.content);
+  if (!name.startsWith("macuse_")) {
+    return blocks;
+  }
+  // Native results end with JSON evidence; macuse_act can append a replay warning.
+  for (const index of [blocks.length - 1, blocks.length - 2]) {
+    const block = blocks[index];
+    const evidence = block === undefined ? undefined : evidenceFooter(block, name);
+    if (evidence !== undefined) {
+      if (expanded) {
+        blocks[index] = JSON.stringify(evidence, null, 2);
+      } else {
+        blocks.splice(index, 1);
+      }
+      break;
     }
-    if (isActionSummaryJson(block, actionCount)) {
-      return false;
-    }
-    if (hasFocus && block.startsWith("Focus observation:")) {
-      return false;
-    }
-    return true;
-  });
+  }
+  return blocks;
 };
 
-const appendProvisionalActions = (
-  component: Container,
-  provisionalActions: unknown[],
-  theme: Theme,
-): void => {
-  const shown = provisionalActions.slice(-4);
-  const lines = shown.filter(isRecord).map((item) => {
-    const method = clipInline(stringField(item, "method") ?? "action", 28);
-    const app = clipInline(stringField(item, "app") ?? "", 32);
-    return theme.fg("muted", `… ${method}${app !== "" ? ` ${app}` : ""}`);
-  });
-  if (lines.length > 0) {
-    component.addChild(new Text(lines.join("\n"), 0, 0));
+const missingError = (
+  meta: Evidence | undefined,
+  blocks: string[],
+  steps: Evidence[],
+): string | undefined => {
+  const message = stringField(recordField(meta, "error"), "message");
+  if (
+    message !== undefined &&
+    !blocks.includes(message) &&
+    !steps.some((step) => stringField(recordField(step, "error"), "message") === message)
+  ) {
+    return message;
   }
+  return undefined;
 };
 
-const appendStructuredSections = (
-  component: Container,
-  meta: Record<string, unknown>,
-  renderOptions: { options: ToolRenderResultOptions; theme: Theme; context: RenderContext },
-): number => {
-  const { options, theme, context } = renderOptions;
-  const actionLines = arrayField(meta, "actions")
-    .map((item) => formatActionLine(item, theme, options.expanded))
-    .filter((line): line is string => line !== undefined);
-  if (actionLines.length > 0) {
-    const shown = options.expanded ? actionLines : actionLines.slice(-ACTION_PREVIEW_COUNT);
-    if (shown.length < actionLines.length) {
-      shown.unshift(
-        expandHint(theme, actionLines.length - shown.length, "earlier actions", context),
-      );
-    }
-    component.addChild(new Text(shown.join("\n"), 0, 0));
-  }
-  const obsLines = arrayField(meta, "observations")
-    .map((item) => formatObservationLine(item, theme))
-    .filter((line): line is string => line !== undefined);
-  if (obsLines.length > 0) {
-    const shown = options.expanded ? obsLines : obsLines.slice(0, OBSERVATION_PREVIEW_COUNT);
-    if (shown.length < obsLines.length) {
-      shown.push(
-        theme.fg("muted", `... (+${obsLines.length - shown.length} more observed app(s))`),
-      );
-    }
-    component.addChild(new Text(shown.join("\n"), 0, 0));
-  }
-  if (isRecord(meta.focus)) {
-    const focusLine = formatFocusLine(meta.focus, theme, options.expanded);
-    if (focusLine !== undefined) {
-      component.addChild(new Text(focusLine, 0, 0));
-    }
-  }
-  return actionLines.length;
-};
-
-export const macuseToolRenderers: ToolRenderers = {
+export const renderersForTool = (name: string): ToolRenderers => ({
   renderCall(args: unknown, theme: Theme, context: RenderContext): Component {
     const component = resetContainer(context.lastComponent);
-    component.addChild(new Text(formatMacuseCallHeader(args, theme), 0, 0));
-    const metadata = formatMacuseCallMetadata(args, theme, context.expanded);
-    if (metadata !== undefined) {
-      component.addChild(new Text(metadata, 0, 0));
-    }
-    const rawCode = isRecord(args) ? stringField(args, "code") : undefined;
-    if (rawCode !== undefined && rawCode.trim() !== "") {
-      const styledCode = sanitizeMultilineText(rawCode.trimEnd())
-        .split("\n")
-        .map((line) => theme.fg("toolOutput", line))
-        .join("\n");
-      addPreviewText(component, styledCode, {
-        expanded: context.expanded,
-        maxVisualLines: CODE_PREVIEW_LINES,
-        theme,
-        context,
-      });
+    const input = isRecord(args) ? args : undefined;
+    component.addChild(new Text(formatCall(name, input, theme), 0, 0));
+    const note = stringField(input, "safetyNote");
+    if (note !== undefined && note.trim() !== "") {
+      component.addChild(
+        new Text(theme.fg("muted", `note: ${clipInline(note, context.expanded ? 200 : 64)}`), 0, 0),
+      );
     }
     return component;
   },
@@ -384,121 +243,36 @@ export const macuseToolRenderers: ToolRenderers = {
   ): Component {
     const component = resetContainer(context.lastComponent);
     const meta = extractMacuseMeta(result.details);
-    if (meta === undefined) {
-      renderFallbackBody(component, result, {
-        options,
-        theme,
-        context,
-        maxVisualLines: OUTPUT_PREVIEW_LINES,
-      });
-      return component;
-    }
     const imageCount = countImageBlocks(result.content);
+    const steps = arrayField(meta, "steps").filter(isRecord);
+    const preview = { expanded: options.expanded, maxVisualLines: previewLines, theme, context };
     component.addChild(new Spacer(1));
-    component.addChild(new Text(formatStatusLine(meta, theme, context, imageCount), 0, 0));
-    if (options.isPartial) {
-      appendProvisionalActions(component, arrayField(meta, "provisionalActions"), theme);
-      const partialStyled = styleOutputBlocks(
-        extractTextBlocks(result.content),
-        theme,
-        context.isError,
-      );
-      if (partialStyled !== "") {
-        addPreviewText(component, partialStyled, {
-          expanded: options.expanded,
-          maxVisualLines: OUTPUT_PREVIEW_LINES,
-          theme,
-          context,
+    if (meta !== undefined) {
+      component.addChild(new Text(resultHeader(meta, theme, context, imageCount), 0, 0));
+      if (steps.length > 0) {
+        const lines = steps.map((step) => stepLine(step, theme, options.expanded));
+        addPreviewText(component, lines.join("\n"), {
+          ...preview,
+          keep: "end",
         });
       }
-      return component;
     }
-    const actionCount = appendStructuredSections(component, meta, { options, theme, context });
-    const rawBlocks = extractTextBlocks(result.content);
-    const visibleBlocks = options.expanded
-      ? rawBlocks
-      : filterCollapsedTextBlocks(rawBlocks, meta, actionCount);
-    const styled = styleOutputBlocks(visibleBlocks, theme, context.isError);
+    const blocks = resultText(result, name, options.expanded);
+    const error = missingError(meta, blocks, steps);
+    if (error !== undefined) {
+      blocks.unshift(error);
+    }
+    if (meta !== undefined && name === "macuse_list") {
+      blocks.unshift(...listLines(meta));
+    }
+    const styled = styleOutputBlocks(blocks, theme, context.isError);
     if (styled !== "") {
-      component.addChild(new Spacer(1));
-      addPreviewText(component, styled, {
-        expanded: options.expanded,
-        maxVisualLines: OUTPUT_PREVIEW_LINES,
-        theme,
-        context,
-      });
-    }
-    return component;
-  },
-};
-
-export const macuseResetToolRenderers: ToolRenderers = {
-  renderCall(_args: unknown, theme: Theme, context: RenderContext): Component {
-    const component = resetContainer(context.lastComponent);
-    component.addChild(new Text(theme.fg("toolTitle", theme.bold("macuse_reset")), 0, 0));
-    return component;
-  },
-
-  renderResult(
-    result: AgentToolResult<unknown>,
-    options: ToolRenderResultOptions,
-    theme: Theme,
-    context: RenderContext,
-  ): Component {
-    const component = resetContainer(context.lastComponent);
-    renderFallbackBody(component, result, { options, theme, context, maxVisualLines: 4 });
-    return component;
-  },
-};
-
-export const auxiliaryToolRenderers = (name: string): ToolRenderers => ({
-  renderCall(args: unknown, theme: Theme, context: RenderContext): Component {
-    const component = resetContainer(context.lastComponent);
-    const record = isRecord(args) ? args : undefined;
-    const header = [theme.fg("toolTitle", theme.bold(name))];
-    if (booleanField(record, "allowRecording") === true) {
-      header.push(theme.fg("warning", "[recording]"));
-    }
-    if (booleanField(record, "allowPrivacyChange") === true) {
-      header.push(theme.fg("warning", "[privacy change]"));
-    }
-    component.addChild(new Text(header.join(" "), 0, 0));
-    const safetyNote = stringField(record, "safetyNote");
-    if (safetyNote !== undefined && safetyNote.trim() !== "") {
+      addPreviewText(component, styled, preview);
+    } else if (meta === undefined) {
       component.addChild(
-        new Text(
-          theme.fg("muted", `note: ${clipInline(safetyNote, context.expanded ? 200 : 64)}`),
-          0,
-          0,
-        ),
+        new Text(theme.fg("muted", options.isPartial ? "Running…" : "(no output)"), 0, 0),
       );
     }
-    return component;
-  },
-
-  renderResult(
-    result: AgentToolResult<unknown>,
-    options: ToolRenderResultOptions,
-    theme: Theme,
-    context: RenderContext,
-  ): Component {
-    const component = resetContainer(context.lastComponent);
-    const meta = extractMacuseMeta(result.details);
-    if (meta !== undefined && booleanField(meta, "dispatched") === false) {
-      component.addChild(new Spacer(1));
-      component.addChild(new Text(theme.fg("error", "✗ refused (not dispatched)"), 0, 0));
-    }
-    renderFallbackBody(component, result, { options, theme, context, maxVisualLines: 5 });
     return component;
   },
 });
-
-export const renderersForTool = (name: string): ToolRenderers => {
-  if (name === "macuse") {
-    return macuseToolRenderers;
-  }
-  if (name === "macuse_reset") {
-    return macuseResetToolRenderers;
-  }
-  return auxiliaryToolRenderers(name);
-};

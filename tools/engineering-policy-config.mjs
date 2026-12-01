@@ -103,7 +103,6 @@ const requiredGates = [
   // Mirrors compat-gates.mjs: the host probe drives the macuse Pi tool, which registers only on macOS.
   ...(process.platform === "darwin" ? [piHostGate] : []),
   ["package", "npm", ["run", "pack:check"]],
-  ["proof-help", "node", ["tools/qualify-independent-proof.mjs", "--help"]],
 ];
 
 function checkScripts() {

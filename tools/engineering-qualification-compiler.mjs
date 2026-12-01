@@ -54,9 +54,9 @@ function controls() {
       name: "public native consumer",
       path: "tools/qualification-consumer.mjs",
       valid:
-        "import { MacOSNative } from './macos-native.mjs'; await new MacOSNative().inspectApp(1);\n",
+        "import { NativeClient } from '../lib/native-client.mjs'; await new NativeClient().call('ping');\n",
       invalid:
-        "import { MacOSNative } from './macos-native.mjs'; await new MacOSNative().inspectApp('bad');\n",
+        "import { NativeClient } from '../lib/native-client.mjs'; await new NativeClient().call(1);\n",
       args: ["--noEmit"],
       diagnostic: "TS2345",
     },

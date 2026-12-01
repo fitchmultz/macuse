@@ -1,0 +1,73 @@
+import CoreGraphics
+import Foundation
+
+typealias Object = [String: Any]
+
+enum ErrorCode: String {
+  case permissionDenied = "permission_denied"
+  case ambiguousTarget = "ambiguous_target"
+  case targetNotFound = "target_not_found"
+  case staleSnapshot = "stale_snapshot"
+  case targetChanged = "target_changed"
+  case focusRequired = "focus_required"
+  case captureUnavailable = "capture_unavailable"
+  case unsupportedAction = "unsupported_action"
+  case invalidArgument = "invalid_argument"
+  case actionFailed = "action_failed"
+  case verificationFailed = "verification_failed"
+  case unknownOutcome = "unknown_outcome"
+}
+
+struct RPCError: Error {
+  let code: ErrorCode, message: String, details: Any?
+  init(_ code: ErrorCode, _ message: String, _ details: Any? = nil) {
+    self.code = code
+    self.message = message
+    self.details = details
+  }
+  var json: Object {
+    var object: Object = ["code": code.rawValue, "message": message]
+    object["details"] = details
+    return object
+  }
+}
+
+extension Dictionary where Key == String, Value == Any {
+  func string(_ key: String) throws -> String {
+    guard let value = self[key] as? String else {
+      throw RPCError(.invalidArgument, "Expected a string for \(key).")
+    }
+    return value
+  }
+  func number(_ key: String) throws -> Double {
+    guard let n = self[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+      n.doubleValue.isFinite
+    else {
+      throw RPCError(.invalidArgument, "Expected a finite number for \(key).")
+    }
+    return n.doubleValue
+  }
+  func integer<T: FixedWidthInteger>(_ key: String, as: T.Type = T.self) throws -> T {
+    guard let i = T(exactly: try number(key)) else {
+      throw RPCError(.invalidArgument, "Invalid integer for \(key).")
+    }
+    return i
+  }
+  func int(_ key: String, _ fallback: Int) throws -> Int {
+    try self[key] == nil ? fallback : integer(key)
+  }
+  func flag(_ key: String, _ fallback: Bool = false) throws -> Bool {
+    guard let raw = self[key] else { return fallback }
+    guard let n = raw as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else {
+      throw RPCError(.invalidArgument, "Expected a boolean for \(key).")
+    }
+    return n.boolValue
+  }
+}
+
+func nullable<T>(_ value: T?) -> Any { value.map { $0 as Any } ?? NSNull() }
+extension CGRect {
+  var json: Object { ["x": origin.x, "y": origin.y, "width": width, "height": height] }
+}
+
+func delay(ms: Int) async throws { try await Task.sleep(for: .milliseconds(ms)) }

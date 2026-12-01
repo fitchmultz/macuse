@@ -1,0 +1,83 @@
+# Architecture
+
+`macuse` v1.0 is a self-contained native macOS automation system. Primary desktop inspection and control run directly against macOS frameworks inside an owned, signed Swift helper (`MacuseHelper.app`), with zero dependency on ChatGPT, Codex Computer Use, or vendor Sky.
+
+## System overview
+
+```text
+Pi extension (extensions/macuse.ts)
+CLI (tools/macuse.mjs)              ──▶ MacuseSession (lib/macuse-session.mjs)
+MCP server (tools/macuse-mcp.mjs)         │
+                                          ├── 5 primary tools (lazy)
+                                          │     └── NativeClient (lib/native-client.mjs)
+                                          │           └── lib/helper-bundle.mjs (build, sign, LaunchServices)
+                                          │                 └── Unix socket (or --stdio)
+                                          │                       └── MacuseHelper.app (native/*.swift)
+                                          │                             ├── Accessibility (AXUIElement)
+                                          │                             ├── CoreGraphics / Quartz (CGEvent)
+                                          │                             ├── ScreenCaptureKit (window/display)
+                                          │                             ├── Vision (VNRecognizeTextRequest)
+                                          │                             └── AppKit (NSWorkspace, NSPasteboard)
+                                          │
+                                          └── 8 deferred auxiliary tools (lazy, optional)
+                                                └── AuxiliaryRuntime (lib/auxiliary-runtime.mjs)
+                                                      └── Optional Codex app-server (event-stream, computer-history)
+```
+
+## Native Swift helper (`native/*.swift`)
+
+The native helper consists of six focused Swift modules compiled into one optimized binary:
+
+| File                         | Responsibility                                                                                                                                                                                                                                                                                                                       |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `native/Protocol.swift`      | 12 typed `ErrorCode` cases, `RPCError`, strict JSON argument extractors, `CGRect` encoding, `delay`.                                                                                                                                                                                                                                 |
+| `native/Discovery.swift`     | Running app inventory (`.regular` + `.accessory`), `processBirthToken`, `_AXUIElementGetWindow`, `CGWindowListCopyWindowInfo` z-order/bounds fallback, `resolveApp`, `resolveWindow`, `listDisplays`, `permissions`.                                                                                                                 |
+| `native/Accessibility.swift` | `SnapshotStore` (16 retained snapshots), `Snapshot` identity validation, AX tree walk (`compact`, `interactiveOnly`, `query`, `rootRef`, `maxDepth`, `maxElements`), `AXSecureTextField` redaction, Chromium/Electron `AXManualAccessibility` auto-enable.                                                                           |
+| `native/Screenshot.swift`    | `ScreenCaptureKit` desktop-independent window & display capture, minimized/off-display/thumbnail guards, 10-second `CaptureCompletion` single-settlement timeout, JPEG/PNG encoding, Apple Vision OCR (`VNRecognizeTextRequest` `.accurate`).                                                                                        |
+| `native/Input.swift`         | `focusState` telemetry, pure AX actions, exact `set_value` readback, `focusWindow` verified activation, `PointerTarget` window-local Quartz routing (`CGEventSetWindowLocation` + `postToPid`), Unicode `type` + `key`, `NSPasteboard.general` snapshot/restore `paste`, `launch_app`, window geometry, and `focus_required` guards. |
+| `native/Main.swift`          | `@main MacuseHelper` (`NSApplication.shared`, `.prohibited` activation policy), Unix socket / `--stdio` newline-delimited JSON RPC loop, `observe`/`act`/`waitFor`/`dispatch` orchestration, auto-exit on EOF.                                                                                                                       |
+
+## Build, signing, and LaunchServices transport (`lib/helper-bundle.mjs`)
+
+1. **Lazy compilation:** On the first native tool call, `ensureHelperBundle()` hashes the target (`<arch>-apple-macosx14.0`), linked frameworks (`AppKit`, `ApplicationServices`, `CoreGraphics`, `ScreenCaptureKit`, `Vision`, `CoreImage`, `UniformTypeIdentifiers`), `Info.plist`, signing identity, compiler flags (`-O`, `-parse-as-library`), and sorted `native/*.swift` file contents.
+2. **Content-addressed cache:** Built bundles live at `~/Library/Application Support/macuse/bundles/<sha256>/MacuseHelper.app` (override base directory with `MACUSE_HELPER_DIR`). Compilation runs atomically into a `.build-*` staging directory and renames into place.
+3. **Code signing & identity:** `Info.plist` sets `CFBundleIdentifier = com.fitchmultz.macuse.helper`, `CFBundleName = Macuse Helper`, and `LSUIElement = true`. Signing selects:
+   - `MACUSE_HELPER_SIGN_IDENTITY` if configured (`mode: "configured"`), else
+   - First local `Developer ID Application` identity (with `--options runtime`), else
+   - First local `Apple Development` identity (with `--options runtime`), else
+   - Ad-hoc (`-`, `mode: "adhoc"`).
+4. **LaunchServices socket transport:** `launchHelperSession()` opens a temporary Unix domain socket (`mu-*/s.sock`), runs `/usr/bin/open -n -g -W <appPath> --args --socket <path>`, and hands off the accepted socket. Launching via LaunchServices ensures macOS attributes Accessibility and Screen Recording TCC grants to `Macuse Helper` once across Pi, CLI, and MCP hosts rather than separately to each terminal or editor. If LaunchServices fails (or `stdio: true`), it falls back to spawning `MacuseHelper --stdio`.
+5. **Zero-daemon cleanup:** When the parent closes the socket or stdin, `MacuseHelper`'s reader receives EOF and calls `exit(0)` immediately. On the Node side, `NativeClient` unrefs the child process and socket between requests so idle sessions never block process exit.
+
+## Identity pinning and drift protection
+
+`macuse` defends against PID reuse, window replacement, and UI drift at every layer:
+
+- **Process birth token:** `proc_pidinfo(pid, PROC_PIDTBSDINFO, ...)` records `pbi_start_tvsec:pbi_start_tvusec`. A recycled PID fails validation with `target_changed`.
+- **Window pinning:** `resolveWindow` maps `windowId` via `CGWindowListCopyWindowInfo` and `_AXUIElementGetWindow` (falling back to unique layer-0 frame matching only if `_AXUIElementGetWindow` returns nil for all windows of an app). Multiple matching processes or windows return `ambiguous_target` with explicit candidates.
+- **Snapshot validation:** `SnapshotStore` keeps the latest 16 snapshots. Before any ref-based action, `Snapshot.resolve` verifies PID, process birth token, `windowId`, `CFEqual(w.el, windowElement)`, `title`, `document`, menu bar identity (when scoped to `menubar`), element PID, role, enabled state, secure-field state, and element ancestry. Pointer actions additionally verify unchanged `windowFrame`.
+- **Batch pinning:** In `macuse_act`, the first window-targeted step pins the window's birth token and `AXUIElement`; every later step in the batch rejects drift with `target_changed`. `macuse_wait` pins the same identity across polls.
+
+## Background-first dispatch and focus guards
+
+1. **Pure AX actions:** `press`, `action`, `set_value`, `set_selected_text`, `focus_element`, and `scroll_to_visible` call `AXUIElementPerformAction` / `AXUIElementSetAttributeValue` directly on the pinned `AXUIElement` — never moving the mouse or activating the app. `set_value` verifies exact UTF-16 string or CFType-matched numeric readback (waiting 50ms when `inWebArea` is true).
+2. **Window-local Quartz pointer routing:** `PointerTarget` creates `NSEvent.mouseEvent` (or `CGEvent(scrollWheelEvent2Source:)`) with window-local coordinates, applies `CGEventSetWindowLocation`, tags `mouseEventWindowUnderMousePointer` and `mouseEventWindowUnderMousePointerThatCanHandleThisEvent` with the pinned `CGWindowID`, and dispatches via `CGEvent.postToPid(w.pid)`. It never warps the hardware cursor.
+   - **Same-app frontmost guard:** When `drag` or left `click` targets a non-key window of the _currently frontmost_ application, macOS may still promote that window to key. `Input.swift` therefore refuses with `focus_required` unless `allowFocus: true`. Right/middle clicks, scrolls, and clicks on backgrounded apps proceed without focus theft.
+3. **Focus-guarded keyboard & paste:** `type` (Unicode via `keyboardSetUnicodeString`), `key` (HIToolbox virtual keys + modifiers), and `paste` (atomic `NSPasteboard.general` backup/write/Cmd+V/150ms/restore verified by `changeCount`) post via `CGEvent.postToPid`. Because macOS routes keyboard events to an app's key window, `Input.swift` checks `kAXFocusedWindowAttribute`: if the app has a different focused window, it refuses with `focus_required` unless `allowFocus: true` (in which case `focusWindow` activates, raises, sets `AXMain`, and verifies key focus for up to 250ms before posting). If `ref` is supplied, `kAXFocusedUIElementAttribute` must also equal that element.
+4. **Per-step focus telemetry:** Every step in `macuse_act` captures `focusBefore` and `focusAfter` (`frontmostPid`, `frontmostApp`, `frontmostWindowId`, `targetFocusedWindowId`) and reports `focusChanged`.
+
+## Occlusion-proof capture and Vision OCR (`native/Screenshot.swift`)
+
+- **Desktop-independent capture:** Window screenshots use `SCContentFilter(desktopIndependentWindow: sc)` with `showsCursor = false` and `ignoreShadowsSingleWindow = true`, capturing occluded background windows cleanly without raising them.
+- **Fail-closed guards:** Refuses minimized windows (`capture_unavailable`), missing/off-display windows (`!sc.isOnScreen` or not intersecting any display), or windows whose ScreenCaptureKit frame differs by more than 1 point from the AX frame (preventing scaled thumbnail captures). A `CaptureCompletion` lock guarantees ScreenCaptureKit's async callbacks settle exactly once within a 10-second deadline.
+- **Apple Vision OCR:** `VNRecognizeTextRequest` runs at `.accurate` level with language correction enabled, projecting normalized Vision boxes (bottom-left origin) into top-left window/display logical coordinates (`frame` and `center`).
+
+## Session serialization, cancellation, and image hooks
+
+- **`MacuseSession` (`lib/macuse-session.mjs`):** Validates primary inputs with AJV against `lib/tools.mjs` schemas and auxiliary inputs against `lib/auxiliary-schema.mjs`, serializes tool calls per session in a FIFO queue, exports `saveImagePath` via `lib/image-save.mjs` (`0o600`, `flag: "wx"`, SHA-256 + PNG/JPEG header dimension checks), and attaches structured `details.macuse` metadata plus a JSON summary footer.
+- **Cancellation vs. unknown outcome (`lib/native-client.mjs`):** Aborts before writing the JSON RPC line return `outcome: "not_dispatched"`. Once an `act` RPC has been written, any disconnect or timeout closes the helper connection and raises `NativeRpcError("unknown_outcome", ..., { outcome: "unknown", dispatched: true })` so callers inspect fresh state instead of replaying.
+- **Pi integration (`extensions/macuse.ts`, `lib/pi-images.mjs`):** Registers the 5 primary tools (active by default) and 8 auxiliary tools (`exposure: "deferred"`) on macOS only, activates `tool_search` when registered and not removed on the branch, resets owned sessions on `session_start`/`session_tree`/`session_shutdown`, and restores original macuse image bytes for `macuse_observe`/`macuse_act`/`macuse_wait` on `gpt-6-astra` and `gpt-6.2-astra` only when Pi resized matching retained outputs.
+
+## Optional lazy `AuxiliaryRuntime` (`lib/auxiliary-runtime.mjs`)
+
+The 8 Record & Replay and Computer History tools remain isolated in `AuxiliaryRuntime`. It is imported and started only when one of those deferred tools is called, disabling inherited MCP servers/plugins and the `apps` feature while preserving existing authentication and `CODEX_HOME`. Unavailability of auxiliary software never affects any of the 5 primary native tools.

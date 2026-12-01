@@ -7,8 +7,7 @@ import { tools } from "../lib/tools.mjs";
 import { VERSION } from "./macuse-utils.mjs";
 
 const session = new MacuseSession({ cwd: process.env.MACUSE_CWD ?? process.cwd() });
-// The low-level Server exposes the shared JSON Schemas directly. McpServer's
-// registerTool accepts Zod schemas, which would duplicate the public schema.
+// The low-level Server publishes the shared JSON Schemas, including action unions.
 // oxlint-disable-next-line typescript/no-deprecated -- QX-002: SDK reserves Server for low-level operations.
 const server = new Server({ name: "macuse", version: VERSION }, { capabilities: { tools: {} } });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
@@ -35,22 +34,50 @@ server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
     };
   }
 });
-// Protocol exposes onclose as a plain callback property, not an EventTarget,
-// so addEventListener is not available here.
+const signals = /** @type {const} */ (["SIGINT", "SIGTERM", "SIGHUP"]);
+/** @type {Promise<void> | undefined} */
+let stopping;
+
+async function stop() {
+  try {
+    await server.close();
+  } finally {
+    try {
+      await session.stop();
+    } finally {
+      process.stdin.off("end", shutdown);
+      process.stdin.off("close", shutdown);
+      for (const signal of signals) {
+        process.off(signal, shutdown);
+      }
+    }
+  }
+}
+
+function shutdown() {
+  // Assign the shared promise before server.close() can call onclose again.
+  stopping ??= Promise.resolve()
+    .then(stop)
+    .catch((/** @type {unknown} */ error) => {
+      process.stderr.write(`macuse shutdown failed: ${String(error)}\n`);
+      process.exitCode = 1;
+    });
+}
+
 // oxlint-disable-next-line unicorn/prefer-add-event-listener -- QX-003: SDK Protocol exposes a callback property.
 server.onclose = () => {
-  session.stop().catch((/** @type {unknown} */ error) => {
-    process.stderr.write(`macuse session stop failed: ${String(error)}\n`);
-  });
+  shutdown();
 };
-for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.once(signal, () => {
-    (async () => {
-      await session.stop();
-      await server.close();
-    })().catch((/** @type {unknown} */ error) => {
-      process.stderr.write(`macuse shutdown failed: ${String(error)}\n`);
-    });
-  });
+for (const signal of signals) {
+  process.on(signal, shutdown);
 }
-await server.connect(new StdioServerTransport());
+// StdioServerTransport does not turn stdin EOF into a transport close.
+process.stdin.on("end", shutdown);
+process.stdin.on("close", shutdown);
+try {
+  await server.connect(new StdioServerTransport());
+} catch (error) {
+  shutdown();
+  await stopping;
+  throw error;
+}

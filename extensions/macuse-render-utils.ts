@@ -1,6 +1,5 @@
 import {
   Container,
-  Spacer,
   Text,
   replaceControlCharacters,
   stripTerminalSequences,
@@ -9,9 +8,7 @@ import {
 } from "@earendil-works/pi-tui";
 import {
   truncateToVisualLines,
-  type AgentToolResult,
   type Theme,
-  type ToolRenderResultOptions,
   type ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 
@@ -49,6 +46,14 @@ export const arrayField = (record: Record<string, unknown> | undefined, key: str
   return Array.isArray(value) ? value : [];
 };
 
+export const recordField = (
+  record: Record<string, unknown> | undefined,
+  key: string,
+): Record<string, unknown> | undefined => {
+  const value = record?.[key];
+  return isRecord(value) ? value : undefined;
+};
+
 /** Remove terminal escape sequences and C0/C1 control characters from single-line labels/notices. */
 export const sanitizeInlineText = (value: string): string =>
   replaceControlCharacters(stripTerminalSequences(value)).trim();
@@ -64,21 +69,13 @@ export const sanitizeMultilineText = (value: string): string =>
 export const clipInline = (value: string, maxWidth = 72): string =>
   truncateToWidth(sanitizeInlineText(value), maxWidth, "...");
 
-export const expandHint = (
-  theme: Theme,
-  hidden: number,
-  noun: string,
-  context: RenderContext,
-): string =>
-  `${theme.fg("muted", `... (${hidden} more ${noun},`)} ${context.keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
-
-export class VisualPreview implements Component {
+class VisualPreview implements Component {
   readonly #text: string;
   readonly #maxVisualLines: number;
   readonly #keep: "start" | "end";
   readonly #formatHint: (hidden: number) => string;
   #cachedWidth: number | undefined;
-  #cachedLines: readonly string[] | undefined;
+  #cachedLines: string[] | undefined;
 
   constructor(options: {
     text: string;
@@ -92,7 +89,7 @@ export class VisualPreview implements Component {
     this.#formatHint = options.formatHint;
   }
 
-  render(width: number): readonly string[] {
+  render(width: number): string[] {
     if (this.#cachedLines === undefined || this.#cachedWidth !== width) {
       const preview = truncateToVisualLines(this.#text, this.#maxVisualLines, width, 0, this.#keep);
       if (preview.skippedCount > 0) {
@@ -100,7 +97,7 @@ export class VisualPreview implements Component {
         this.#cachedLines =
           this.#keep === "start" ? [...preview.visualLines, hint] : [hint, ...preview.visualLines];
       } else {
-        this.#cachedLines = preview.visualLines;
+        this.#cachedLines = [...preview.visualLines];
       }
       this.#cachedWidth = width;
     }
@@ -169,6 +166,7 @@ export const addPreviewText = (
   options: {
     expanded: boolean;
     maxVisualLines: number;
+    keep?: "start" | "end";
     theme: Theme;
     context: RenderContext;
   },
@@ -181,38 +179,9 @@ export const addPreviewText = (
     new VisualPreview({
       text: styled,
       maxVisualLines: options.maxVisualLines,
-      keep: "start",
-      formatHint: (hidden) => expandHint(options.theme, hidden, "lines", options.context),
+      keep: options.keep ?? "start",
+      formatHint: (hidden) =>
+        `${options.theme.fg("muted", `… (${hidden} more lines,`)} ${options.context.keyHint("app.tools.expand", "to expand")}${options.theme.fg("muted", ")")}`,
     }),
   );
-};
-
-export const renderFallbackBody = (
-  component: Container,
-  result: AgentToolResult<unknown>,
-  renderOptions: {
-    options: ToolRenderResultOptions;
-    theme: Theme;
-    context: RenderContext;
-    maxVisualLines: number;
-  },
-): void => {
-  const { options, theme, context, maxVisualLines } = renderOptions;
-  const styled = styleOutputBlocks(extractTextBlocks(result.content), theme, context.isError);
-  if (styled !== "") {
-    component.addChild(new Spacer(1));
-    addPreviewText(component, styled, {
-      expanded: options.expanded,
-      maxVisualLines,
-      theme,
-      context,
-    });
-    return;
-  }
-  const imageCount = countImageBlocks(result.content);
-  const placeholder = options.isPartial ? "Running..." : "(no output)";
-  const fallback =
-    !context.showImages && imageCount > 0 ? `[${imageCount} screenshot(s)]` : placeholder;
-  component.addChild(new Spacer(1));
-  component.addChild(new Text(theme.fg("muted", fallback), 0, 0));
 };

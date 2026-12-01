@@ -1,285 +1,243 @@
 #!/usr/bin/env node
-import { existsSync, realpathSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import {
-  firstText,
-  REPO_ROOT,
-  VERSION,
-  ensureDir,
-  markdownTable,
-  parseJsonOutput,
-  runCommand,
-  writeJsonFile,
-} from "./macuse-utils.mjs";
+import { isObject } from "../lib/auxiliary-schema.mjs";
+import { NativeClient } from "../lib/native-client.mjs";
+import { resolveVendorCodex } from "../lib/vendor-installation.mjs";
+import { firstText, markdownTable, runCommand, VERSION, writeJsonFile } from "./macuse-utils.mjs";
 
-/**
- * @param {string} name
- * @param {string} command
- * @param {string[]} [args]
- * @param {import("./macuse-utils.mjs").RunCommandOptions} [options]
- */
-function commandCheck(name, command, args, options = {}) {
-  const result = runCommand(name, command, args, options);
-  return {
-    result,
-    check: {
-      name,
-      status: result.ok ? "pass" : "fail",
-      summary: result.ok
-        ? result.stdout.trim().slice(0, 500)
-        : (
-            firstText([result.error, result.stderr, result.stdout]) ??
-            `exit ${String(result.status)}`
-          )
-            .trim()
-            .slice(0, 500),
-      durationMs: result.durationMs,
-    },
-  };
+/** @typedef {{ name: string, status: "pass" | "fail" | "warn" | "skip", summary: string, optional?: true }} Check */
+
+/** @param {unknown} error */
+const errorMessage = (error) => (error instanceof Error ? error.message : String(error));
+
+/** @param {string} name @param {boolean} ok @param {string} summary @returns {Check} */
+function check(name, ok, summary) {
+  return { name, status: ok ? "pass" : "fail", summary };
 }
 
-// Read-only by default; pass { prompt: true } (via `--prompt`) to request macOS Accessibility access.
-/**
- * @param {boolean} prompt
- */
-function probeNativeAccessibilityTrust(prompt) {
-  const probe = `import { MacOSNative } from ${JSON.stringify(new URL("./macos-native.mjs", import.meta.url).href)};
-const native = new MacOSNative();
-try {
-  ${prompt ? "await native.ensureAccessibility({ prompt: true });" : ""}
-  const state = await native.inspectApp(process.pid);
-  console.log(JSON.stringify({ accessibilityTrusted: state.accessibilityTrusted }));
-} finally { await native.stop(); }`;
-  const trust = commandCheck(
-    "Native helper Accessibility trust",
-    process.execPath,
-    ["--input-type=module", "-e", probe],
-    { timeoutMs: 60000 },
-  );
-  if (!trust.result.ok) {
-    return {
-      ...trust.check,
-      summary: `Native helper unavailable; Accessibility trust unknown: ${trust.check.summary}`,
-    };
-  }
-  let trusted;
+/** @param {string} name @param {string} executable @param {string[]} args */
+function commandCheck(name, executable, args) {
+  const result = runCommand(name, executable, args);
+  const summary = firstText([result.error, result.stderr.trim(), result.stdout.trim()]);
+  return check(name, result.ok, summary ?? `Exit status ${String(result.status)}.`);
+}
+
+/** @returns {Check} */
+function auxiliaryCheck() {
+  const name = "Codex (optional: Record & Replay and Computer History only)";
   try {
-    const report = parseJsonOutput("native helper trust", trust.result.stdout);
-    if (typeof report === "object" && report !== null && "accessibilityTrusted" in report) {
-      trusted = report.accessibilityTrusted;
-    }
-  } catch {
-    /* Unknown remains unknown. */
+    const codex = process.env.CODEX_BIN;
+    const path = codex === undefined || codex === "" ? resolveVendorCodex().path : codex;
+    const result = commandCheck(name, path, ["--version"]);
+    return { ...result, status: result.status === "pass" ? "pass" : "warn", optional: true };
+  } catch (error) {
+    return { name, status: "warn", summary: errorMessage(error), optional: true };
   }
-  return {
-    ...trust.check,
-    status: trusted === true ? "pass" : "fail",
-    summary: trustSummary(trusted, prompt),
-  };
 }
 
-/**
- * @param {{ prompt?: boolean | undefined }} [options]
- */
-export function nativeRequirementChecks({ prompt = false } = {}) {
-  if (process.platform !== "darwin") {
+/** @param {NativeClient} native */
+async function pingHelper(native) {
+  try {
+    const reply = await native.call("ping");
+    if (
+      !isObject(reply) ||
+      reply.pong !== true ||
+      typeof reply.pid !== "number" ||
+      typeof reply.version !== "string"
+    ) {
+      throw new Error("Macuse Helper returned an invalid ping reply.");
+    }
+    return check(
+      "Helper launch and ping",
+      true,
+      `Macuse Helper ${reply.version}, PID ${reply.pid} (${native.status().transport ?? "unknown transport"}).`,
+    );
+  } catch (error) {
+    return check("Helper launch and ping", false, errorMessage(error));
+  }
+}
+
+/** @param {ReturnType<NativeClient["status"]>} status @returns {Check[]} */
+function bundleChecks({ bundlePath, signingMode }) {
+  if (bundlePath === undefined) {
     return [
-      {
-        status: "fail",
-        name: "Native Accessibility helper",
-        summary: "Native Accessibility requires macOS.",
-      },
+      check(
+        "MacuseHelper.app build",
+        false,
+        "The helper bundle was not available. See the ping error.",
+      ),
     ];
   }
-  const compiler = commandCheck(
-    "Native helper Swift compiler",
-    "/usr/bin/xcrun",
-    ["--find", "swiftc"],
-    { timeoutMs: 10000 },
-  );
+  const signing = commandCheck("Helper code signing", "/usr/bin/codesign", [
+    "--verify",
+    "--strict",
+    bundlePath,
+  ]);
+  const identity = signingMode === "adhoc" ? "ad-hoc" : (signingMode ?? "unknown identity");
+  if (signing.status === "pass") {
+    signing.summary = `Valid signature (${identity}).`;
+  }
+  return [check("MacuseHelper.app build", true, bundlePath), signing];
+}
+
+/** @param {NativeClient} native @param {boolean} prompt @param {Check[]} checks */
+async function checkPermissions(native, prompt, checks) {
+  try {
+    const reply = await native.call("permissions", { promptAccessibility: prompt });
+    if (
+      !isObject(reply) ||
+      typeof reply.accessibility !== "boolean" ||
+      typeof reply.screenCapture !== "boolean"
+    ) {
+      throw new Error("Macuse Helper returned an invalid permissions reply.");
+    }
+    const granted = "Granted to Macuse Helper.";
+    const accessibilityHelp = prompt
+      ? "Not granted. Approve Macuse Helper in System Settings > Privacy & Security > Accessibility."
+      : "Not granted. Run macuse-doctor --prompt to request Accessibility for Macuse Helper.";
+    checks.push(
+      check(
+        "Accessibility permission",
+        reply.accessibility,
+        reply.accessibility ? granted : accessibilityHelp,
+      ),
+      check(
+        "Screen Recording permission",
+        reply.screenCapture,
+        reply.screenCapture
+          ? granted
+          : "Not granted. Enable Macuse Helper in System Settings > Privacy & Security > Screen & System Audio Recording.",
+      ),
+    );
+    return reply.accessibility;
+  } catch (error) {
+    checks.push(check("Helper permissions", false, errorMessage(error)));
+    return false;
+  }
+}
+
+/** @param {NativeClient} native @param {boolean} includeWindows @returns {Promise<Check[]>} */
+async function checkDiscovery(native, includeWindows) {
+  try {
+    const reply = await native.call("list", {
+      includeApps: false,
+      includeDisplays: true,
+      includeWindows,
+    });
+    if (!isObject(reply) || !Array.isArray(reply.displays)) {
+      throw new Error("Macuse Helper returned an invalid discovery reply.");
+    }
+    const count = Array.isArray(reply.windows) ? reply.windows.length : undefined;
+    const unavailable = Array.isArray(reply.unavailable) ? reply.unavailable.length : 0;
+    const windows = includeWindows
+      ? check(
+          "Window discovery",
+          count !== undefined,
+          count === undefined
+            ? "Window count is missing."
+            : `${count} windows; ${unavailable} apps could not be inspected.`,
+        )
+      : {
+          name: "Window discovery",
+          status: /** @type {const} */ ("skip"),
+          summary: "Accessibility permission not confirmed.",
+        };
+    return [check("Display discovery", true, `${reply.displays.length} displays.`), windows];
+  } catch (error) {
+    return [check("Display and window discovery", false, errorMessage(error))];
+  }
+}
+
+/** @param {boolean} prompt @returns {Promise<Check[]>} */
+async function nativeChecks(prompt) {
+  const isMac = process.platform === "darwin";
   const checks = [
-    {
-      ...compiler.check,
-      summary: compiler.result.ok
-        ? `swiftc: ${compiler.result.stdout.trim()}`
-        : `Native helper compiler unavailable: ${compiler.check.summary}`,
-    },
+    check(
+      "macOS platform",
+      isMac,
+      isMac ? "macOS" : `macOS is required (found ${process.platform}).`,
+    ),
   ];
-  if (!compiler.result.ok) {
-    return [
-      ...checks,
-      {
-        status: "warn",
-        name: "Native helper Accessibility trust",
-        summary: "Unknown: compiler unavailable; native helper trust was not checked.",
-      },
-    ];
+  if (!isMac) {
+    return checks;
   }
-  checks.push(probeNativeAccessibilityTrust(prompt));
+  const compiler = commandCheck("Swift compiler (xcrun swiftc)", "/usr/bin/xcrun", [
+    "--find",
+    "swiftc",
+  ]);
+  checks.push(
+    check("Apple silicon", process.arch === "arm64", `Node architecture: ${process.arch}.`),
+    compiler,
+  );
+  if (compiler.status === "fail") {
+    return checks;
+  }
+  const native = new NativeClient();
+  try {
+    const ping = await pingHelper(native);
+    checks.push(...bundleChecks(native.status()), ping);
+    if (ping.status === "pass") {
+      const trusted = await checkPermissions(native, prompt, checks);
+      checks.push(...(await checkDiscovery(native, trusted)));
+    }
+  } finally {
+    await native.stop();
+  }
   return checks;
 }
 
-/**
- * @param {unknown} trusted
- * @param {boolean} [prompted]
- * @returns {string}
- */
-function trustSummary(trusted, prompted = false) {
-  if (trusted === true) {
-    return "accessibilityTrusted=true for Macuse Helper (com.fitchmultz.macuse.helper). Covers all Pi/CLI/MCP hosts.";
-  }
-  if (trusted === false) {
-    return prompted
-      ? "accessibilityTrusted=false for Macuse Helper (com.fitchmultz.macuse.helper). System prompt requested; approve it once in System Settings > Privacy & Security > Accessibility."
-      : "accessibilityTrusted=false for Macuse Helper (com.fitchmultz.macuse.helper): AX inspection/insertion unavailable. Run `node tools/macuse-doctor.mjs --prompt` or use `macuse` interactively to trigger the OS prompt.";
-  }
-  return "Native helper trust is unknown.";
-}
-
-/** @typedef {{ out?: string | undefined, json?: boolean | undefined, full?: boolean | undefined, prompt?: boolean | undefined, app: string, "tool-timeout-ms": string, help?: boolean | undefined }} DoctorValues */
-
-/**
- * @returns {DoctorValues | { help: true }}
- */
-function parseDoctorArgs() {
-  const { values } = parseArgs({
-    options: {
-      out: { type: "string" },
-      json: { type: "boolean" },
-      full: { type: "boolean" },
-      prompt: { type: "boolean" },
-      app: { type: "string", default: "Activity Monitor" },
-      "tool-timeout-ms": { type: "string", default: "90000" },
-      help: { type: "boolean", short: "h" },
-    },
-  });
-  return values;
-}
-
-/**
- * Run the validation, auxiliary-status, and optional full checks.
- * @param {DoctorValues} values
- * @param {Array<Record<string, unknown>>} checks
- * @returns {unknown}
- */
-function runDoctorChecks(values, checks) {
-  const validation = commandCheck(
-    "Native runtime and app observation",
-    process.execPath,
-    [
-      "tools/validate-macuse.mjs",
-      "read-only",
-      "--json",
-      "--app",
-      values.app,
-      "--tool-timeout-ms",
-      values["tool-timeout-ms"],
-    ],
-    { timeoutMs: 300000 },
-  );
-  checks.push({
-    ...validation.check,
-    summary: validation.result.ok
-      ? "Persistent native JavaScript, computer-only inventory, app state and screenshot passed."
-      : validation.check.summary,
-  });
-  let runtime;
-  if (validation.result.ok) {
-    runtime = parseJsonOutput("runtime validation", validation.result.stdout);
-  }
-  // Optional recording/history services never gate ordinary Computer Use readiness.
-  const auxiliary = commandCheck(
-    "Recording/history status",
-    process.execPath,
-    ["tools/macuse.mjs", "call", "computer_history_status", "{}"],
-    { timeoutMs: 120000 },
-  );
-  checks.push({
-    ...auxiliary.check,
-    status: auxiliary.result.ok ? "pass" : "warn",
-    summary: auxiliary.result.ok
-      ? "Read-only Computer History status returned through its separate authenticated transport."
-      : `Auxiliary service unavailable: ${auxiliary.check.summary}`,
-  });
-  if (values.full === true) {
-    runFullModeChecks(checks);
-  }
-  return runtime;
-}
-
-/**
- * @param {Array<Record<string, unknown>>} checks
- */
-function runFullModeChecks(checks) {
-  for (const mode of ["focus", "mcp"]) {
-    const check = commandCheck(
-      `${mode} validation`,
-      process.execPath,
-      ["tools/validate-macuse.mjs", mode, "--json"],
-      { timeoutMs: 420000 },
-    );
-    checks.push({
-      ...check.check,
-      summary: check.result.ok
-        ? "Passed; see command output for scoped evidence."
-        : check.check.summary,
-    });
-  }
-}
-
-/**
- * Write the report artifacts and print the outcome.
- * @param {DoctorValues} values
- * @param {unknown} runtime
- * @param {Array<{ status: string, name: string, summary: string }>} checks
- */
-function reportDoctor(values, runtime, checks) {
+/** @param {Check[]} checks @param {{ out?: string | undefined, json?: boolean | undefined }} options */
+function reportDoctor(checks, options) {
   const report = {
-    ok: checks.every((c) => c.status !== "fail"),
+    ok: checks.every(({ status }) => status !== "fail"),
     version: VERSION,
     generatedAt: new Date().toISOString(),
-    repoRoot: REPO_ROOT,
-    full: Boolean(values.full),
     checks,
-    runtime,
   };
-  const markdown = `# macuse doctor\n\n${report.ok ? "Checks passed." : "Attention required."} These checks do not certify every app or guarantee uninterrupted input.\n\n${markdownTable(
+  const table = markdownTable(
     ["Status", "Check", "Result"],
-    checks.map((c) => [c.status, c.name, c.summary]),
-  )}\n`;
-  if (values.out !== undefined && values.out !== "") {
-    ensureDir(values.out);
-    writeJsonFile(resolve(values.out, "doctor.json"), report);
-    writeFileSync(resolve(values.out, "doctor.md"), markdown);
+    checks.map(({ status, name, summary }) => [status, name, summary]),
+  );
+  const markdown = `# macuse doctor\n\n${report.ok ? "Checks passed." : "Attention required."}\n\n${table}\n`;
+  if (options.out !== undefined) {
+    writeJsonFile(resolve(options.out, "doctor.json"), report);
+    writeFileSync(resolve(options.out, "doctor.md"), markdown);
   }
-  console.log(values.json === true ? JSON.stringify(report, null, 2) : markdown);
+  process.stdout.write(options.json === true ? `${JSON.stringify(report, null, 2)}\n` : markdown);
   if (!report.ok) {
     process.exitCode = 1;
   }
 }
 
 async function main() {
-  const values = parseDoctorArgs();
+  const { values } = parseArgs({
+    options: {
+      out: { type: "string" },
+      json: { type: "boolean" },
+      prompt: { type: "boolean" },
+      help: { type: "boolean", short: "h" },
+    },
+  });
   if (values.help === true) {
-    console.log(
-      `macuse doctor ${VERSION}\n\n--out <dir> --json --prompt --full --app <name> --tool-timeout-ms <ms>\nDefault checks are read-only. --prompt triggers the macOS Accessibility prompt if Macuse Helper is not yet trusted.\n--full also switches/restores Activity Monitor tabs and checks the MCP wrapper.\nNo installs, privacy changes, or recording starts.`,
+    process.stdout.write(
+      `macuse doctor ${VERSION}\n\nUsage: macuse-doctor [--out <dir>] [--json] [--prompt]\n\nChecks the native MacuseHelper.app without changing app state or privacy settings.\n--prompt requests macOS Accessibility permission if the helper is not yet trusted.\nCodex is optional and checked only for Record & Replay and Computer History.\n`,
     );
     return;
   }
-  const checks = nativeRequirementChecks({ prompt: values.prompt === true });
-  const runtime = runDoctorChecks(values, checks);
-  reportDoctor(values, runtime, checks);
+  const checks = await nativeChecks(values.prompt === true);
+  if (process.platform === "darwin") {
+    checks.push(auxiliaryCheck());
+  }
+  reportDoctor(checks, values);
 }
-if (
-  process.argv[1] !== undefined &&
-  process.argv[1] !== "" &&
-  existsSync(process.argv[1]) &&
-  pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url
-) {
-  main().catch((/** @type {unknown} */ error) => {
-    console.error(error instanceof Error ? error.message : String(error));
+
+if (import.meta.main) {
+  try {
+    await main();
+  } catch (error) {
+    process.stderr.write(`macuse-doctor: ${errorMessage(error)}\n`);
     process.exitCode = 1;
-  });
+  }
 }

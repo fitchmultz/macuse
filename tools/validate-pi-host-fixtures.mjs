@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { primaryTools, auxiliaryTools } from "../lib/tools.mjs";
+import { isObject as isRecord, isUnknownArray } from "../lib/auxiliary-schema.mjs";
 import { crc32, deflateSync } from "node:zlib";
 
 /** @typedef {typeof import("@earendil-works/pi-coding-agent")} PiPublic */
@@ -61,9 +63,9 @@ export const details = {
 /** @type {FauxToolCall} */
 export const call = {
   type: "toolCall",
-  name: "macuse",
+  name: "macuse_observe",
   id: "call_image|fc_image",
-  arguments: { code: "synthetic fixture only" },
+  arguments: { windowId: 42, screenshot: true },
 };
 
 /** A later hook's redacted replacement output. */
@@ -80,3 +82,43 @@ if (image === undefined || image.type !== "image") {
 
 /** The oversized original image content part. */
 export const originalImage = image;
+
+/** @param {import("@earendil-works/pi-coding-agent").ToolDefinition[]} tools */
+export function checkRegisteredTools(tools) {
+  assert.deepEqual(
+    tools
+      .filter((t) => t.exposure === "direct")
+      .map((t) => t.name)
+      .sort(),
+    primaryTools.map((t) => t.name).sort(),
+  );
+  assert.deepEqual(
+    tools
+      .filter((t) => t.exposure === "deferred")
+      .map((t) => t.name)
+      .sort(),
+    auxiliaryTools.map((t) => t.name).sort(),
+  );
+}
+/** @param {unknown} toolsPayload @param {string} api */
+export function checkResponsesTools(toolsPayload, api) {
+  assert.ok(isUnknownArray(toolsPayload) && toolsPayload.every(isRecord));
+  // Pi's strict:prefer keeps unsupported union/condition schemas intact instead of narrowing them.
+  assert.equal(toolsPayload.length, primaryTools.length);
+  for (const spec of primaryTools) {
+    /** @type {Record<string, unknown> | undefined} */
+    const wire = toolsPayload.find((t) => t.name === spec.name);
+    assert.ok(wire !== undefined, `Missing Responses definition for ${spec.name}`);
+    const strict = spec.name === "macuse_list" || spec.name === "macuse_reset";
+    const nonStrict = api === "openai-codex-responses" ? null : false;
+    assert.equal(wire.strict, strict ? true : nonStrict, spec.name);
+    if (!strict) {
+      assert.deepEqual(wire.parameters, spec.inputSchema, spec.name);
+    }
+  }
+  assert.equal(
+    JSON.stringify(toolsPayload).includes("uniqueItems"),
+    false,
+    "OpenAI rejects uniqueItems in strict tool schemas",
+  );
+}

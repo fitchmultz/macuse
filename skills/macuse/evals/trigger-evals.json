@@ -5,34 +5,34 @@
     "reason": "Native macOS inspection with explicit macuse routing; report focus limits honestly."
   },
   {
-    "query": "Dogfood Computer Use on Finder and report pain points.",
+    "query": "Dogfood macuse on Finder in the background and report pain points.",
     "should_trigger": true,
-    "reason": "Native app QA through the Computer Use interface."
+    "reason": "Native app QA through macuse's background-first desktop automation tools."
   },
   {
-    "query": "Use macuse JavaScript to switch Activity Monitor tabs and restore the original tab.",
+    "query": "Use macuse to switch Activity Monitor tabs in the background and restore the original tab.",
     "should_trigger": true,
-    "reason": "Guarded native app actions with persistent code and restoration."
+    "reason": "Guarded native app actions with pinned windowId targeting and state restoration."
   },
   {
-    "query": "Inspect Calendar with cua.getApp and summarize its visible controls.",
+    "query": "Inspect Calendar with macuse_observe and summarize its visible controls.",
     "should_trigger": true,
-    "reason": "Native app state inspection through the installed cua API."
+    "reason": "Native app Accessibility and OCR inspection through the v1.0 macuse tool surface."
   },
   {
-    "query": "Paste Unicode text at the current TextEdit selection with macuse.",
+    "query": "Insert or paste Unicode text at the current TextEdit selection with macuse.",
     "should_trigger": true,
-    "reason": "Native app text input at the selection."
+    "reason": "Native app Unicode text input via set_selected_text, type, or clipboard-restoring paste."
   },
   {
     "query": "Use macuse to check Computer History settings without changing them.",
     "should_trigger": true,
-    "reason": "Requested auxiliary status/settings workflow."
+    "reason": "Requested optional auxiliary status/settings workflow."
   },
   {
     "query": "Open this website and fill the signup form in the browser DOM.",
     "should_trigger": false,
-    "reason": "Ordinary web-page automation belongs to browser tooling."
+    "reason": "Ordinary web-page automation belongs to browser/CDP tooling."
   },
   {
     "query": "Change the Pi extension lifecycle code and package metadata.",
@@ -40,9 +40,9 @@
     "reason": "Generic extension development is outside this tool-use skill."
   },
   {
-    "query": "Probe raw SkyComputerUseClient MCP and compare protocol messages.",
+    "query": "Debug the Swift compiler flags in MacuseHelper.app's build script.",
     "should_trigger": false,
-    "reason": "Raw protocol research is separate from macuse app operation."
+    "reason": "Native helper build debugging is repo engineering, not macuse app operation."
   },
   {
     "query": "Use Peekaboo to inspect Finder's toolbar.",
