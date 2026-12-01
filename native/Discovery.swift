@@ -219,9 +219,10 @@ struct Discovery {
     }
     return matches[0]
   }
-  func windows(
-    _ app: NativeApp, maxBfsDepth: Int = 8, maxBfsNodes: Int = 500
-  ) throws -> [NativeWindow] {
+  func windows(_ app: NativeApp) throws -> [NativeWindow] {
+    // Align fallback surface scan bounds with Tree.walk's documented defaults (maxDepth: 24, maxElements: 600).
+    let maxBfsDepth = 24
+    let maxBfsNodes = 600
     let pid = app.processIdentifier
     let a = appAX(pid)
     let birth = try processBirthToken(pid: pid)
@@ -482,12 +483,14 @@ struct Discovery {
     var unavailable = [Object]()
     for app in targets {
       let found: [NativeWindow]
-      do { found = try windows(app, maxBfsDepth: 16, maxBfsNodes: 2000) } catch let e as RPCError {
+      do { found = try windows(app) } catch let e as RPCError {
         if targets.count == 1 { throw e }
         unavailable.append(["pid": app.processIdentifier, "error": e.json])
         continue
       }
-      matches += found.filter { w in id.map { w.id == $0 } ?? !w.minimized }
+      matches += found.filter { w in
+        id.map { w.id == $0 } ?? (!w.minimized && w.role == kAXWindowRole)
+      }
     }
     if matches.isEmpty && !unavailable.isEmpty {
       throw RPCError(

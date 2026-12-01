@@ -650,7 +650,7 @@ nodeTest("importing tool schemas does not load the auxiliary transport", () => {
   );
 });
 
-nodeTest("primary tool schemas remain plain root objects with the 7 observe scopes", async () => {
+nodeTest("primary tool schemas remain plain root objects with the 8 observe scopes", async () => {
   const { primaryTools, tools } = await import("../../lib/tools.mjs");
   assert.equal(primaryTools.length, 5);
   assert.equal(tools.length, 13);
@@ -662,7 +662,7 @@ nodeTest("primary tool schemas remain plain root objects with the 7 observe scop
   const observe = primaryTools.find((spec) => spec.name === "macuse_observe");
   assert.deepEqual(observe?.inputSchema.properties.scope, {
     type: "string",
-    enum: ["window", "menubar", "display", "extras", "dock", "notifications", "menus"],
+    enum: ["window", "menubar", "display", "extras", "dock", "notifications", "menus", "clipboard"],
     default: "window",
   });
 });

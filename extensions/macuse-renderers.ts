@@ -292,7 +292,7 @@ const clipboardSummary = (meta: Evidence | undefined, args: unknown): string | u
     return `Clipboard · ${stringField(meta, "format") ?? "read"}`;
   }
   if (isRecord(args) && args.scope === "clipboard") {
-    return scopeLabel(args);
+    return observeOperation(args);
   }
   return undefined;
 };
