@@ -77,6 +77,7 @@ nodeTest(
       { ...approval, actions: [press, { type: "window_focus" }] },
       { ...approval, actions: [press, { type: "unknown" }] },
       { ...approval, action: press, actions: [press] },
+      approval,
     ]) {
       const result = await session.callTool("macuse_act", input);
       assert.equal(result.isError, true);
@@ -85,6 +86,17 @@ nodeTest(
     assert.deepEqual(calls, []);
   },
 );
+nodeTest("observe requires a target unless using the default display", async () => {
+  const { session, calls } = fixture({});
+  for (const input of [{}, { scope: "menubar" }]) {
+    const result = await session.callTool("macuse_observe", input);
+    assert.equal(result.details.macuse.outcome, "not_dispatched");
+  }
+  assert.deepEqual(calls, []);
+  const result = await session.callTool("macuse_observe", { scope: "display" });
+  assert.equal(result.isError, false);
+  assert.deepEqual(calls, [{ method: "observe", params: { scope: "display" } }]);
+});
 nodeTest("partial and transport failures preserve evidence without replay", async () => {
   const steps = [{ status: "ok" }, { status: "failed", dispatched: true, outcome: "unknown" }];
   const batch = fixture({ steps, completedCount: 1 });

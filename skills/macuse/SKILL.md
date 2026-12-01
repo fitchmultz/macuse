@@ -29,7 +29,7 @@ If primary tools are deferred by host `toolExposure`, load them via `tool_search
 
 1. **Discover & pin:** Call `macuse_list` (filter with `app` or `pid` when known) and pin the exact `windowId`. Pass `promptAccessibility: true` or `promptScreenCapture: true` only when the corresponding macOS permission is missing and prompting is appropriate.
 2. **Observe before acting:** Call `macuse_observe` with `windowId`. Use `interactiveOnly: true`, `query`, `rootRef` (+ `snapshotId`), `maxDepth`, or `maxElements` to keep large trees tight. Add `screenshot: true` or `ocr: true` when visual layout or non-AX surfaces matter.
-3. **Act in the background:** Call `macuse_act` with `windowId`, `snapshotId` (required for `ref` actions), `allowMutating: true`, a concrete `safetyNote`, and `action` (or `actions` array of 1–25 steps). Add `observeAfter: true` (or `screenshotAfter` / `ocrAfter`) to verify in one round trip.
+3. **Act in the background:** Call `macuse_act` with `windowId`, `snapshotId` (required for `ref` actions), `allowMutating: true`, and a concrete `safetyNote`. Pass either `action` or an `actions` array of 1–25 steps, never both. Add `observeAfter: true` (or `screenshotAfter` / `ocrAfter`) to verify in one round trip.
 4. **Wait for async UI:** Use `macuse_wait` instead of blind `sleep` loops whenever a window, title, document, or control changes asynchronously.
 
 ```json

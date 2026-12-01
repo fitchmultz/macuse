@@ -9,6 +9,7 @@
 
 ## Unreleased
 
+- Fix Gemini requests failing with macuse enabled. The session still requires an observation target and exactly one of `action` or `actions` before dispatch.
 - Require Pi 1.7.0 or later (PEA-240).
 
 - Restore original macuse screenshot bytes on GPT-6.2 Astra (`gpt-6.2-astra`) as on GPT-6 Astra, on the native OpenAI Responses and Codex Responses APIs. Its `auto` image detail also means original resolution.

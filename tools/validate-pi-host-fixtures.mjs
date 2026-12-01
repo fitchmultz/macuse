@@ -109,7 +109,7 @@ export function checkResponsesTools(toolsPayload, api) {
     /** @type {Record<string, unknown> | undefined} */
     const wire = toolsPayload.find((t) => t.name === spec.name);
     assert.ok(wire !== undefined, `Missing Responses definition for ${spec.name}`);
-    const strict = spec.name === "macuse_list" || spec.name === "macuse_reset";
+    const strict = ["macuse_list", "macuse_observe", "macuse_reset"].includes(spec.name);
     const nonStrict = api === "openai-codex-responses" ? null : false;
     assert.equal(wire.strict, strict ? true : nonStrict, spec.name);
     if (!strict) {
