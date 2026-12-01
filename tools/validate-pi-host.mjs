@@ -480,7 +480,7 @@ try {
       }
       assert.equal(
         changedImage.image_url,
-        `data:image/png;base64,${normalizedImageData}`,
+        `data:${resizedImage.mimeType};base64,${normalizedImageData}`,
         "Different full result identity must not restore originals",
       );
     };
