@@ -1,21 +1,22 @@
 # macuse documentation
 
-macuse v0.6.1 uses the installed native Computer Use JavaScript runtime for macOS app control. Pi, CLI, and MCP share the same guarded session. Recording and history use a separate lazy auxiliary transport.
+`macuse` v1.0 provides background-first native macOS desktop automation for Pi, CLI, and MCP clients through its own lazily compiled, signed Swift helper (`MacuseHelper.app`). Optional Record & Replay and Computer History tools run through a separate lazy auxiliary transport only when invoked.
 
-- [Install and first use](../README.md) — Git-installed Pi prerelease, tool surface, and short examples.
-- [Tool and session reference](reference/usage.md) — complete examples, tool selection and discovery, lifecycle, text input, screenshots, and runtime boundaries.
-- [Local requirements](reference/codex-computer-use-local-install.md) — vendor runtime, host compatibility, macOS permissions, and restart requirements.
-- [Runtime and migration](reference/codex-computer-use-external-harness.md) — native/auxiliary boundaries, current paths, and dated investigation findings.
-- [Independence qualification](reference/independence-qualification.md) — experimental native proof, independent execution requirements, and release gates; not a replacement-backend certification.
-- [Safety policy](reference/codex-computer-use-safety-policy.md) — authorization, targeting, text insertion, recording, and uncertain outcomes.
-- [MCP setup](reference/cursor-mcp-setup.md) — Cursor and other standard MCP clients.
-- [Validation and diagnostics](reference/demo-and-doctor.md) — offline/live check scopes, doctor, demo, and permission troubleshooting.
-- [Pi host qualification](pi-1.0-qualification.md) — image behavior, historical evidence, current hosted checks, and live-check limits.
-- [Independent executor proof](isolated-executor-proof.md) — opt-in source-owned JSC/OS sandbox research, capability authority, interruption evidence, and production gaps.
-- [Owned-fixture session proof](independent-session-proof.md) — trusted executor/actuator integration, exact operator-owned target, parent image transport, and native outcome semantics.
-- [Independent core qualification](reference/independent-proof-qualification.md) — research-only owned-fixture checks through CLI, MCP, and exact Pi hosts; not complete independence or a production backend switch.
-- [Agent usage skill](../skills/macuse/SKILL.md) — tool routing and task workflow.
-- [Opt-in independent proof transports](independent-proof-transports.md) — explicit research-only Pi/CLI/MCP entrypoints; not the production backend.
-- [Changelog](../CHANGELOG.md) — breaking v0.5.0 migration and earlier releases.
+## Start here
 
-This is an experimental, unsupported integration with proprietary vendor interfaces. Documentation describes the interface and verification procedure; passing evidence belongs to the actual run and host that produced it.
+- [Install & quickstart](../README.md) — overview, 5 native tools, quick examples, and CLI/MCP install.
+- [Agent usage skill](../skills/macuse/SKILL.md) — concise operating playbook and background-first action ladder for agents.
+
+## Core reference
+
+- [Tool & session reference](reference/usage.md) — complete schemas and examples for `macuse_list`, `macuse_observe`, `macuse_act` (19 actions), `macuse_wait` (8 conditions), `macuse_reset`, Vision OCR, `saveImagePath`, error codes, Pi tool selection, and CLI/session mode.
+- [Architecture](reference/architecture.md) — `MacuseHelper.app` Swift compilation and signing, LaunchServices Unix socket transport, window/process-birth identity pinning, background dispatch and focus guards, occlusion-proof ScreenCaptureKit capture, Vision OCR, and optional `AuxiliaryRuntime`.
+- [Safety policy](reference/safety-policy.md) — user authorization boundaries, mutation gates, focus guards, secure-field exclusions, unknown-outcome recovery, and recording/privacy rules.
+- [Local installation & permissions](reference/local-install.md) — macOS 14+ requirements, `xcrun swiftc`, code signing, Accessibility and Screen Recording grants, Pi/SDK tool selection, and troubleshooting.
+- [MCP setup](reference/cursor-mcp-setup.md) — Cursor, Claude Desktop, and standard stdio MCP client setup.
+
+## Engineering standard & history
+
+- [Engineering standard](reference/engineering-standard.md) — strict Oxlint, Oxfmt, TypeScript, and verification standard.
+- [Engineering standard records](reference/engineering-standard-records.md) — repository quality exception records and compliance inventory.
+- [Changelog](../CHANGELOG.md) — release history and breaking changes.

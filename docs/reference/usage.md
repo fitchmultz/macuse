@@ -1,138 +1,246 @@
 # Tool and session reference
 
-This reference contains the detailed examples and runtime behavior for macuse's Pi, CLI, and MCP interfaces. Start with the [README](../../README.md) for installation and first use, and review the [safety policy](codex-computer-use-safety-policy.md) before acting on apps.
-
-## Start with an observation
-
-Call `macuse` to discover apps and read the runtime's emitted documentation:
-
-```json
-{ "code": "await cua.getState()" }
-```
-
-Or bind a known app and receive its first state:
-
-```json
-{ "code": "var app = await cua.getApp(\"Activity Monitor\")", "apps": ["Activity Monitor"] }
-```
-
-Bindings persist in that session. The next call can use them:
-
-```json
-{ "code": "await app.getAXStateAndScreenshot()", "apps": ["Activity Monitor"] }
-```
-
-`getAXState()`, `getScreenshot()`, and `getAXStateAndScreenshot()` emit their results automatically. Do not print or emit them again. Use short adaptive programs, await every action, and inspect the resulting state before deciding the next action. Prefer available purpose-built APIs or browser tools for ordinary web pages. `agent_browser` is supplied separately by `pi-agent-browser-native`; use it only when actually available. If no suitable browser capability is available, state that limitation rather than assuming one is installed.
-
-## Tools
-
-| Tool           | Purpose                                                                              |
-| -------------- | ------------------------------------------------------------------------------------ |
-| `macuse`       | Run code against the installed `cua` computer API in a persistent sandboxed session. |
-| `macuse_reset` | Clear JavaScript bindings and app observations; it does not undo GUI actions.        |
-
-On macOS, the two entry tools (`macuse` and `macuse_reset`) start active on Pi by default, and host `toolExposure` settings may defer them (or give them `codemode` exposure) as well; when either is not declared directly, load it via `tool_search` or call it from `codemode` before reporting macuse unavailable. On other platforms the Pi extension registers no tools, commands, or prompt section. Eight auxiliary tools register with Pi's native `deferred` exposure: `event_stream_start`, `event_stream_status`, `event_stream_stop`, `computer_history_pause`, `computer_history_resume`, `computer_history_status`, `computer_history_get_settings`, and `computer_history_update_settings`. A deferred tool stays out of the model's declared tool list until `tool_search` loads it, and `codemode` scripts can call it without loading. macuse activates a registered `tool_search` at session start and after `/tree` navigation, as Pi's own MCP extension does at session start, unless the current branch recorded removing it. Loading starts no recording. The MCP server exposes all ten tools directly.
-
-On macOS, a run that starts with `macuse` declared to the model gets one short `macos` section in the system prompt: bootstrap, mutation authorization, unknown-outcome rules, and the names of the deferred tools with their gates. A run that starts without `macuse` declared gets no `macos` section. The same text is the `macuse` tool's prompt guideline, so it arrives with the tool: `codemode` returns it when a script lists or looks up `macuse`, and Pi adds it to the prompt's rules when `tool_search` loads `macuse` during a run. `tool_search` loads `macuse` only in a session whose settings give it `deferred` or `codemode` exposure (the `toolExposure` setting of the fitchmultz/pi fork). A `macuse` that is turned off keeps its `direct` exposure, and `tool_search` cannot load it. The next run that starts with `macuse` declared has the `macos` section. This skill and the [safety policy](codex-computer-use-safety-policy.md) hold the full operating rules.
-
-For example, in Pi load a status read, then call `event_stream_status` with `{}`:
-
-```json
-{ "query": "event_stream_status" }
-```
-
-Record & Replay start and Computer History resume require exact user intent, `allowRecording:true`, and a non-empty `safetyNote`. Settings changes require exact approval, `allowPrivacyChange:true`, a safety note, and the complete `observation` copied from a fresh settings read with every unchanged field preserved. Stop/pause need no allow flag. Status/settings reads can reveal activity, artifact, and privacy metadata.
+`macuse` v1.0 exposes 5 primary native macOS tools and 8 optional deferred Record & Replay / Computer History tools across Pi, CLI, and MCP.
 
 ## Tool selection
 
-Pi's native tool selection owns activation; macuse never selects its own tools. Its one selection is activating `tool_search`, described above. The rules that apply:
+In Pi on macOS:
 
-- `defaultTools` entries such as `+computer_history_status` select a deferred tool at startup, and `/reload` activates entries newly added to that setting.
-- First installation into an existing session activates the two entry tools on reload, resume, or fork, next to whatever that session already declares.
-- A tool the transcript recorded as removed stays inactive on resume, fork, tree navigation, and compaction. A tool the branch never mentioned counts as newly registered.
-- Host allowlists, exclusions, and `noTools` are never widened. Explicit `--tools` and SDK `tools` selections take precedence over saved declarations; SDK callers replacing a saved selection apply it after binding extensions, see [SDK selection](codex-computer-use-local-install.md#sdk-tool-selection).
-- Owned runtime bindings and observations reset at every lifecycle boundary regardless of the selection.
-- When neither `tool_search` nor `codemode` is active as a run starts, nothing can reach the deferred tools that are not selected; macuse warns once instead of leaving them silently unreachable. The check runs after every extension's `session_start` handler, because a later extension, such as Pi's MCP extension, can still activate one of them.
+- The **5 primary native tools** (`macuse_list`, `macuse_observe`, `macuse_act`, `macuse_wait`, `macuse_reset`) start active by default, unless host `toolExposure` defers them (or puts them in `codemode`). If a primary tool is not declared directly, load it via `tool_search` or call it from `codemode` before reporting `macuse` unavailable.
+- The **8 auxiliary tools** (`event_stream_*` and `computer_history_*`) register with native `deferred` exposure. Load one on demand via `tool_search`, call it directly from `codemode`, or opt in at startup with `defaultTools` (for example `+computer_history_status`).
+- `macuse` activates a registered `tool_search` at session start and after `/tree` navigation unless the branch recorded removing it. It never alters other tool selections.
+- Off macOS, the Pi extension registers no tools, commands, or prompt guidance.
+- Pi slash commands: `/macuse-status` (inspect runtime status without starting anything), `/macuse-stop` (stop this session's helper/auxiliary processes), `/macuse-reset` (clear held snapshots without undoing GUI actions).
 
-To reach an entry tool deferred by `toolExposure`, load it via `tool_search` or call it from `codemode`. To bring a deselected `direct` entry tool back, use the host's tool selector or `defaultTools`; a new session is another option.
+In MCP (`tools/macuse-mcp.mjs`), all **13 tools** are exposed directly. Starting the server starts neither `MacuseHelper.app` nor `AuxiliaryRuntime`; each starts lazily on first call.
 
-## Act within the approved task
+## 1. `macuse_list`
 
-`macuse` accepts `code`, optional `apps`, `allowMutating`, `safetyNote`, `timeoutMs`, `trackFocus`, and `saveImagePath`. A mutation requires an exact `apps` scope matching the identifiers used in code, `allowMutating:true`, a concrete safety note, and a prior same-app observation. A safety note names the target, intended effect, and stop boundary; mutation notes must be nonempty. Flags record authorization; they do not create user permission.
+List running applications (`.regular` and `.accessory`, including Dock, Control Center, Notification Center, Menu Bar extras, and Spotlight), Accessibility windows, displays, and permission status.
 
-`timeoutMs` accepts 1–2,147,468,647 milliseconds and defaults to 90,000. The upper bound accounts for Node's maximum timer delay and the MCP request's 15-second settlement allowance; the native execution deadline is passed through unchanged.
+| Parameter             | Type    | Default | Notes                                                                              |
+| --------------------- | ------- | ------- | ---------------------------------------------------------------------------------- |
+| `includeApps`         | boolean | `true`  | Include running app metadata (`pid`, `name`, `bundleId`, `path`, `windowCount`).   |
+| `includeWindows`      | boolean | `true`  | Include AX windows sorted by `zOrder` (`windowId`, `pid`, `title`, `frame`, etc.). |
+| `includeDisplays`     | boolean | `false` | Include displays (`displayId`, `frame`, `visibleFrame`, `scaleFactor`, `isMain`).  |
+| `includeMinimized`    | boolean | `true`  | Include minimized windows in `windows`.                                            |
+| `app`                 | string  | —       | Filter to one app by bundle ID, bundle path, or localized name.                    |
+| `pid`                 | integer | —       | Filter to one process ID.                                                          |
+| `promptAccessibility` | boolean | `false` | Trigger the macOS Accessibility prompt if `Macuse Helper` is not yet trusted.      |
 
-For an approved dismissal of Activity Monitor's current transient UI, after inspecting it:
+```json
+{ "app": "TextEdit", "includeApps": false, "includeDisplays": true }
+```
+
+Always inspect `permissions` (`accessibility`, `screenCapture`) and pin the exact `windowId` returned in `windows`. If unfiltered window enumeration hits an app whose AX tree is unavailable, `unavailable` lists the affected PIDs and errors without failing the rest of the list.
+
+## 2. `macuse_observe`
+
+Inspect a pinned window's Accessibility tree, an app's menu bar, or a display, with optional occlusion-proof screenshots and Apple Vision OCR. At least one of `windowId`, `pid`, `app`, `displayId`, or `scope: "display"` is required.
+
+| Parameter           | Type    | Default    | Notes                                                                                                 |
+| ------------------- | ------- | ---------- | ----------------------------------------------------------------------------------------------------- |
+| `windowId`          | integer | —          | Preferred exact window target.                                                                        |
+| `pid` / `app`       | int/str | —          | Target app (fails with `ambiguous_target` if multiple apps or windows match).                         |
+| `displayId`         | integer | main       | Display ID for `scope: "display"` (defaults to `CGMainDisplayID()`).                                  |
+| `scope`             | string  | `"window"` | `"window"`, `"menubar"`, or `"display"`.                                                              |
+| `includeAx`         | boolean | `true`     | Walk the AX tree and retain a `snapshotId` with `e1..eN` refs.                                        |
+| `compact`           | boolean | `true`     | Collapse anonymous single-child `AXGroup`/`AXSplitGroup`/`AXScrollArea` wrappers.                     |
+| `interactiveOnly`   | boolean | `false`    | Keep only interactive controls (buttons, inputs, links, tabs, menu items, etc.).                      |
+| `includeBounds`     | boolean | `false`    | Include `frame` (`{ x, y, width, height }`) on each element record and text line.                     |
+| `query`             | string  | —          | Case-insensitive substring filter over `title`, `description`, `identifier`, `role`, `value`.         |
+| `rootRef`           | string  | —          | Scope the AX walk to a subtree from an earlier `snapshotId` (requires `snapshotId`).                  |
+| `snapshotId`        | string  | —          | Snapshot ID paired with `rootRef`.                                                                    |
+| `maxDepth`          | integer | `24`       | Maximum AX walk depth (`1`–`60`).                                                                     |
+| `maxElements`       | integer | `600`      | Maximum visited AX elements (`1`–`2000`). Sets `truncated: true` if hit.                              |
+| `enableManualAX`    | boolean | `false`    | Sets `AXManualAccessibility` on the target app (auto-enabled on empty Chromium/Electron `AXWebArea`). |
+| `screenshot`        | boolean | `false`    | Capture via ScreenCaptureKit without raising the window (`showsCursor = false`).                      |
+| `screenshotFormat`  | string  | `"jpeg"`   | `"jpeg"` or `"png"`.                                                                                  |
+| `screenshotQuality` | number  | `0.85`     | JPEG compression quality (`0.1`–`1`).                                                                 |
+| `maxImageDimension` | integer | `1920`     | Maximum pixel width/height (`256`–`4096`).                                                            |
+| `ocr`               | boolean | `false`    | Run Apple Vision OCR (`.accurate`); returns `{ text, confidence, frame, center }` in logical points.  |
+| `saveImagePath`     | string  | —          | Save the returned PNG/JPEG to a private (`0o600`) file without overwriting.                           |
+| `timeoutMs`         | integer | —          | Optional RPC deadline in milliseconds (`>= 1`).                                                       |
 
 ```json
 {
-  "code": "await app.pressKey(\"Escape\"); await app.getAXState()",
-  "apps": ["Activity Monitor"],
+  "windowId": 412,
+  "interactiveOnly": true,
+  "screenshot": true,
+  "ocr": true,
+  "saveImagePath": ".scratch/window-412.jpg"
+}
+```
+
+**Snapshot retention:** `MacuseHelper.app` retains the 16 most recent snapshots per session. Each snapshot stores the window's `pid`, `processBirthToken`, `windowId`, `AXUIElement`, `document` (when present), and `frame` (`windowFrame`), plus element refs (`e1..eN`) — tolerating live window-title updates during a batch.
+
+**Vision OCR coordinates:** Setting `ocr: true` captures the window or display even if `screenshot` is `false` and returns text boxes with `frame` (`x`, `y`, `width`, `height`) and `center` (`x`, `y`) in top-left **window-local logical points** — ready to pass directly into `macuse_act` `click`, `drag`, or `scroll`.
+
+## 3. `macuse_act`
+
+Execute one action (`action`) or a sequential batch of 1–25 actions (`actions`) against an authorized target.
+
+| Parameter                  | Type    | Required     | Notes                                                                                        |
+| -------------------------- | ------- | ------------ | -------------------------------------------------------------------------------------------- |
+| `allowMutating`            | `true`  | Yes          | Must be literal `true`.                                                                      |
+| `safetyNote`               | string  | Yes          | Non-empty note naming the authorized target, intended effect, and stop boundary.             |
+| `action` / `actions`       | obj/arr | One          | Single action object or array of 1–25 action objects executed in order.                      |
+| `windowId` / `pid` / `app` | int/str | —            | Target window/app. If `windowId` is omitted and `snapshotId` is set, inherits from snapshot. |
+| `snapshotId`               | string  | For refs     | Required whenever any step uses `ref`, `fromRef`, or `toRef`.                                |
+| `allowFocus`               | boolean | No (`false`) | Opt in only when raising the target or changing key focus is explicitly authorized.          |
+| `observeAfter`             | boolean | No (`false`) | Capture a fresh AX snapshot after the batch completes.                                       |
+| `screenshotAfter`          | boolean | No (`false`) | Capture a screenshot after the batch completes.                                              |
+| `ocrAfter`                 | boolean | No (`false`) | Run Vision OCR after the batch completes.                                                    |
+| `screenshotFormat`         | string  | No           | `"jpeg"` or `"png"` for post-action capture.                                                 |
+| `maxImageDimension`        | integer | No           | Max pixel dimension for post-action capture.                                                 |
+| `saveImagePath`            | string  | No           | Save post-action screenshot to a private (`0o600`) file without overwriting.                 |
+| `timeoutMs`                | integer | No           | Optional RPC deadline in milliseconds (`>= 1`).                                              |
+
+### Supported action types (19)
+
+| Category                   | `type`              | Fields                                                                                                   | Behavior & focus contract                                                                                                                                                                                                                                                                                                        |
+| -------------------------- | ------------------- | -------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Pure AX (background)**   | `press`             | `ref`                                                                                                    | Performs `AXPress`. No cursor, no focus change.                                                                                                                                                                                                                                                                                  |
+|                            | `action`            | `ref`, `name`                                                                                            | Performs `AXPress` or any action listed on the element.                                                                                                                                                                                                                                                                          |
+|                            | `set_value`         | `ref`, `value` (string/number)                                                                           | Replaces `AXValue` and verifies exact readback (50ms settle in `AXWebArea`). Refuses `AXSecureTextField`.                                                                                                                                                                                                                        |
+|                            | `set_selected_text` | `ref`, `text`                                                                                            | Replaces `AXSelectedText`. Refuses `AXSecureTextField`.                                                                                                                                                                                                                                                                          |
+|                            | `focus_element`     | `ref`                                                                                                    | Sets `AXFocused = true` on element inside the window.                                                                                                                                                                                                                                                                            |
+|                            | `scroll_to_visible` | `ref`                                                                                                    | Performs `AXScrollToVisible`.                                                                                                                                                                                                                                                                                                    |
+| **Window-targeted Quartz** | `click`             | `ref` or `x`,`y`; optional `button` (`left`\|`right`\|`middle`), `clickCount`, `modifiers`, `durationMs` | Window-local `CGEvent.postToPid`; zero cursor warp. Left click on a non-key window of the _frontmost_ app requires `allowFocus: true`.                                                                                                                                                                                           |
+|                            | `drag`              | `fromRef` or `fromX`,`fromY`; `toRef` or `toX`,`toY`; optional `durationMs` (default `150`)              | Window-local mouse down → drag → up. Non-key window of the _frontmost_ app requires `allowFocus: true`.                                                                                                                                                                                                                          |
+|                            | `scroll`            | `ref` or `x`,`y`; `direction` (`up`\|`down`\|`left`\|`right`); optional `amount` (default `120` px)      | Window-local pixel scroll event via `postToPid`.                                                                                                                                                                                                                                                                                 |
+| **Keyboard & paste**       | `type`              | `text`; optional `ref`                                                                                   | Full Unicode via `keyboardSetUnicodeString` per character. Refuses with `focus_required` if another window of the app is key (unless `allowFocus: true`) or if `ref` is not `AXFocusedUIElement`.                                                                                                                                |
+|                            | `key`               | `key`, optional `modifiers`, `durationMs`                                                                | Named keys (`return`/`enter`, `tab`, `space`, `backspace`/`delete`, `forwarddelete`, `escape`/`esc`, `left`/`right`/`up`/`down`, `home`, `end`, `pageup`, `pagedown`, `f1`–`f12`) or ANSI single characters; modifiers: `cmd`/`command`, `shift`, `alt`/`option`, `ctrl`/`control`, `fn`/`function`. Same focus guard as `type`. |
+|                            | `paste`             | `text`; optional `format` (`text`\|`md`\|`html`), `ref`                                                  | Saves `NSPasteboard.general`, pastes via Cmd+V, waits 150ms, restores clipboard if `changeCount` is unchanged (`pasteboardRestored`). Same focus guard as `type`.                                                                                                                                                                |
+| **App & window**           | `launch_app`        | `app`; optional `activate` (`false`), `newInstance` (`false`)                                            | Launches by running app, `.app` path, bundle ID, or name; returns `pid` and `app`.                                                                                                                                                                                                                                               |
+|                            | `window_move`       | `x`, `y`                                                                                                 | Sets `AXPosition`.                                                                                                                                                                                                                                                                                                               |
+|                            | `window_resize`     | `width`, `height`                                                                                        | Sets `AXSize` (`width > 0`, `height > 0`).                                                                                                                                                                                                                                                                                       |
+|                            | `window_minimize`   | optional `minimized` (`true`)                                                                            | Sets `AXMinimized`.                                                                                                                                                                                                                                                                                                              |
+|                            | `window_close`      | —                                                                                                        | Presses the window's `AXCloseButton`.                                                                                                                                                                                                                                                                                            |
+|                            | `window_focus`      | —                                                                                                        | Requires `allowFocus: true`. Activates app, raises window, sets `AXMain`, verifies key focus.                                                                                                                                                                                                                                    |
+| **Timing**                 | `sleep`             | `ms`                                                                                                     | Clamped to `0`–`5000` ms. Prefer `macuse_wait` for UI state changes.                                                                                                                                                                                                                                                             |
+
+### Batch example
+
+```json
+{
+  "windowId": 412,
+  "snapshotId": "uuid-from-observe",
   "allowMutating": true,
-  "safetyNote": "Activity Monitor only: dismiss the inspected transient UI; do not stop or modify processes."
+  "safetyNote": "Notes window 412 only: replace the title field and press Done.",
+  "actions": [
+    { "type": "set_value", "ref": "e4", "value": "Meeting Notes — Café" },
+    { "type": "press", "ref": "e9" }
+  ],
+  "observeAfter": true
 }
 ```
 
-Use native element indexes from the latest observation and the methods documented by the runtime. The guard refreshes full app state before each action, checks the document and target, and rebinds indexes internally. It tracks only app identities resolved by the native service, so a binding's native app path still matches the original exact `apps` identifier. It does not add fuzzy aliases or a selector API. Prefer accessibility `Press`, listed secondary actions, intended full-field `setValue`, keys, and element-targeted scroll. Primary `Press` may be omitted from Sky's secondary-action list; that omission alone does not require pointer fallback. Pointer clicks/drags and coordinate scrolling use the same scoped mutation authorization; coordinates use the returned screenshot's pixel space, without an inferred Retina or OS-point conversion.
+Within a batch, the first window-targeted step pins the exact process birth token and `AXUIElement` window. If the target changes mid-batch, or any step fails, execution stops immediately and returns `steps`, `completedCount`, `totalCount`, `focusBefore`, `focusAfter`, `focusChanged`, and `isError: true`. Pointer and keyboard steps report `dispatched: true, verified: false` because OS event queues do not guarantee UI effect; use `observeAfter: true` or `macuse_wait` to verify.
 
-Controls with the same role and name can be distinguished by their observed context and descendants when those identify one target in both snapshots. `setValue` can verify such a field when its context identifies it after editing; if context is shared, unchanged descendants can disambiguate it. A field unique before and after can also be verified when its surrounding structure changes. Snapshot evidence does not prove native object continuity; indistinguishable or changed targets remain blocked.
+## 4. `macuse_wait`
 
-A refused indexed action names its cause. `Target identity not confirmed` means the guard did not find exactly one matching element: the index is not in the last observation, several elements look alike, the target is gone, or its descendants or surroundings changed. For look-alikes the message gives their count. While the current state still holds them, a new observation does not separate them, so act on a unique element, use the keyboard, or click at screenshot coordinates. When the state has changed since, observe again. `Target identity confirmed, but` means the element was found and is disabled, or its name, value, or containing cell value changed. A changed name or value is shown, cut to 80 characters. After a change, observe again; when the app keeps changing, observe and act in the same script.
+Poll for a window or Accessibility condition without mutating state, returning fresh observation/screenshot/OCR once matched.
 
-For a sole standard window with document URLs, the guard compares the full window and top-level page URLs rather than the changing title; embedded frame navigation does not change the parent document. Matching URLs do not prove native window continuity, so inspect the intended window and target before acting. Without document URLs, title changes require a fresh observation.
+| Parameter                  | Type    | Default  | Notes                                                                       |
+| -------------------------- | ------- | -------- | --------------------------------------------------------------------------- |
+| `windowId` / `pid` / `app` | int/str | —        | Target window/app (inherits from `condition.snapshotId` when `ref` is set). |
+| `condition`                | object  | required | `{ kind, text?, role?, title?, value?, ref?, snapshotId? }`                 |
+| `timeoutMs`                | integer | `10000`  | Wait deadline (`1`–`120000` ms).                                            |
+| `intervalMs`               | integer | `150`    | Poll interval (`50`–`5000` ms).                                             |
+| `includeAx`                | boolean | `true`   | Return fresh AX snapshot when matched.                                      |
+| `screenshot`               | boolean | `false`  | Capture screenshot when matched.                                            |
+| `ocr`                      | boolean | `false`  | Run Vision OCR when matched.                                                |
+| `saveImagePath`            | string  | —        | Save matched screenshot to a private (`0o600`) file without overwriting.    |
 
-For Unicode text at the current selection, observe the intended app and already-focused field, then use native paste: `await app.paste("Hello — café")` supports Unicode and restores the previous clipboard. Pass `{format:"md"}` or `{format:"html"}` as the second argument for Markdown or HTML; the default is `text`. Paste shortcuts are also supported. Observe afterward to verify the result. When Sky omits a focused-field marker, macuse joins fresh native AX evidence only to a unique stable field ID in the same observed document. `app.setValue(index, value)` replaces an entire field and verifies that field exactly. Raw `app.typeText` is ASCII-only.
+Supported `condition.kind` values (8):
 
-Text input and keyboard chords, including non-modifier keys held during a click, check the observed focused field. Modifier-only clicks do not require a focused field. After a successful indexed click or `select_text` on a settable control, or an exact `setValue` readback, the next keyboard action can use that target (with later carriers replacing earlier ones) when a fresh snapshot confirms the same field is focused and its value and descendants remain unchanged. If a click leaves the previously observed field focused, that field remains usable. After an indexed click on a non-settable control or an AX Press, a following `pressKey` can also use an identified ancestor of that target when fresh state shows focus returned there in the same document. Otherwise, without prior focus evidence, editing, formatting, link, and submission keys fail before dispatch. Bare Escape and directional keys (Left, Right, Up, Down) can operate without a focus marker; they still check known focus for drift. Tab and modified navigation keys require focused-field evidence. Standard Command shortcuts for Save, Close, New, Open, Print, Quit, Hide, and Minimize (including Shift/Option variants) do not require that field's text to remain unchanged; document checks still apply.
-
-For native macOS pointer input, `app.click(target, {key, durationMs})` can hold a key chord and control the mouse-down duration. `app.pressKey(key, {durationMs})` controls the key hold. The native binding accepts integer durations from 0 to 30,000 milliseconds.
-
-Never automatically replay a dispatched or unknown-outcome mutation. Timeout/abort interrupts JavaScript through the vendor's reset operation and waits for settlement; it does not undo or prove cancellation of a GUI action. Inspect partial `dispatched`/`outcome` evidence and fresh app state before continuing. Programs are not transactions, and a reset can prevent JavaScript cleanup from running.
-
-Focus tracking defaults on. Native activation/window observations report their coverage honestly; they do not attribute input or guarantee uninterrupted keyboard/mouse use. macuse never warps the user's cursor. On GPT-6 Astra and GPT-6.2 Astra, a scoped Pi hook restores original macuse screenshot bytes only when Pi resized a matching retained tool output. Astra's `auto` already means original; other models, filtered outputs, and compacted-away outputs are left alone. No host patch or settings change is needed.
-
-To save a screenshot from the bound app:
+- `window_present` — Target window resolves.
+- `window_absent` — Target window is not found.
+- `title_contains` — Window `title` contains `condition.text`.
+- `document_contains` — Window `document` contains `condition.text`.
+- `element_present` — An element matches `role`/`title`/`text` (and `ref` + `snapshotId` if provided).
+- `element_absent` — No element matches (requires a non-truncated AX scan).
+- `element_value` — Matching element's scalar value equals `condition.value`.
+- `element_enabled` — Matching element has `enabled === true`.
 
 ```json
 {
-  "code": "await app.getScreenshot()",
-  "apps": ["Activity Monitor"],
-  "saveImagePath": ".scratch/activity-monitor.jpg"
+  "windowId": 412,
+  "condition": { "kind": "element_enabled", "role": "AXButton", "title": "Export" },
+  "timeoutMs": 15000,
+  "intervalMs": 200,
+  "includeAx": true
 }
 ```
 
-macuse saves the first emitted image at the exact requested path, resolves relative paths against the session working directory, expands `~`, and refuses to overwrite a file. Check the returned `savedImage` path, bytes, SHA-256, actual MIME type, and available dimensions before claiming an artifact was saved. Native text and images are returned to the host; host output handling may apply. Guards use the complete native app state.
+Returns `matched` (`true`/`false`), `elapsedMs`, and `observation` (plus `axText` and optional image/OCR on match).
 
-## CLI and MCP
+## 5. `macuse_reset`
+
+```json
+{ "restart": false }
+```
+
+Cancels queued/active session calls and clears all held snapshots in `MacuseHelper.app`. Pass `restart: true` to stop, relaunch, and ping a fresh `MacuseHelper.app` process. Never undoes or replays GUI actions.
+
+## Screenshots and `saveImagePath`
+
+Pass `saveImagePath` to `macuse_observe`, `macuse_act`, or `macuse_wait` whenever you need a saved PNG/JPEG artifact:
+
+- Paths resolve relative to the session working directory (`MACUSE_CWD` in MCP) and expand `~`.
+- Writes with `flag: "wx"` and mode `0o600` (never overwrites an existing file).
+- Verifies base64 integrity, PNG/JPEG header dimensions against metadata, and exact written bytes; returns `savedImage: { path, bytes, sha256, mimeType, width, height }` in `details.macuse` and the JSON footer.
+- On `gpt-6-astra` and `gpt-6.2-astra` (`openai-responses` / `openai-codex-responses`), `lib/pi-images.mjs` restores original macuse image bytes for `macuse_observe`, `macuse_act`, and `macuse_wait` only when Pi resized a matching retained tool output.
+
+## Native error codes
+
+| Error code            | Meaning                                                                                                       | Recommended recovery                                                                                        |
+| --------------------- | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `permission_denied`   | Missing Accessibility or Screen Recording grant, AX `apiDisabled`, or missing mutation gate.                  | Grant permission to `Macuse Helper` in System Settings, or supply valid gates.                              |
+| `ambiguous_target`    | Multiple running processes or windows matched; candidates are returned in `error.details`.                    | Pin one `pid` or `windowId` from the returned candidates.                                                   |
+| `target_not_found`    | App, window, menu bar, display, or `.app` bundle does not exist.                                              | Call `macuse_list` to verify live targets.                                                                  |
+| `stale_snapshot`      | Unknown/expired `snapshotId` (>16 snapshots old) or unknown `ref`.                                            | Call `macuse_observe` to capture a fresh snapshot.                                                          |
+| `target_changed`      | Process birth token, PID, window, document, frame, element, or pasteboard drifted.                            | Re-observe with `macuse_observe` and verify the new target before acting.                                   |
+| `focus_required`      | Action would leak into another key window, `ref` is not focused, or `window_focus` lacked `allowFocus: true`. | Use pure AX (`press`/`set_value`), `agent_browser` for web pages, or pass `allowFocus: true` if authorized. |
+| `capture_unavailable` | Window is minimized, off-display, missing, scaled thumbnail, or ScreenCaptureKit timed out (10s).             | Restore/unminimize the window or confirm it intersects a display.                                           |
+| `unsupported_action`  | Element is disabled, attribute not settable, action unlisted, or `AXSecureTextField` write.                   | Inspect listed `actions`/`settable` flags; hand off secure/password entry.                                  |
+| `invalid_argument`    | Bad argument type/range, point outside target window, or unknown key/modifier/condition.                      | Fix the request parameters against the schema above.                                                        |
+| `action_failed`       | AX error, CGEvent failure, app refused activation, or pre-dispatch cancellation.                              | Inspect the error and current state before retrying.                                                        |
+| `verification_failed` | `set_value` readback differed or `focusWindow` could not verify key focus.                                    | Observe fresh state to see what actually changed.                                                           |
+| `unknown_outcome`     | AX `.cannotComplete`, pasteboard restore failed, or helper disconnected after `act` dispatch.                 | Inspect fresh state with `macuse_observe`; **never** automatically replay.                                  |
+
+## Optional deferred tools (Record & Replay / Computer History)
+
+Load in Pi via `tool_search` (for example `{ "query": "event_stream_status" }`) or call from `codemode`:
+
+- `event_stream_start` — Start Record & Replay (up to 30 minutes). Requires exact user intent, `allowRecording: true`, and non-empty `safetyNote`.
+- `event_stream_status` — Read recording status and artifact paths (exposes activity metadata).
+- `event_stream_stop` — Stop Record & Replay (no allow flag).
+- `computer_history_pause` — Pause Computer History (no allow flag).
+- `computer_history_resume` — Resume Computer History. Requires exact user intent, `allowRecording: true`, and non-empty `safetyNote`.
+- `computer_history_status` — Read Computer History status and paths (exposes activity metadata).
+- `computer_history_get_settings` — Read full Computer History observation settings (exposes privacy metadata).
+- `computer_history_update_settings` — Replace all observation settings. Requires exact approval, `allowPrivacyChange: true`, non-empty `safetyNote`, and the complete `observation` (`defaultApplicationBehavior`, `defaultURLBehavior`, `allowlist`, `blocklist`) copied from an immediate fresh `computer_history_get_settings` read with all unchanged fields preserved.
+
+## CLI and session mode
 
 ```bash
+# Inspect JSON schemas for all tools
 node tools/macuse.mjs tools --pretty
-node tools/macuse.mjs call macuse '{"code":"await cua.getState()"}'
-node tools/macuse.mjs call macuse '{}' --file script.js
-node tools/macuse.mjs session
+
+# One-shot calls: inline JSON, --file <path>, or omit both for {}
+node tools/macuse.mjs call macuse_list
+node tools/macuse.mjs call macuse_list '{"includeDisplays":true}'
+node tools/macuse.mjs call macuse_observe --file .scratch/observe-args.json
+
+# Persistent JSONL session (shares snapshots across calls in one helper process)
+node tools/macuse.mjs session <<'EOF'
+{"tool":"macuse_list","input":{"app":"Activity Monitor","includeApps":false}}
+{"tool":"macuse_observe","input":{"app":"Activity Monitor","interactiveOnly":true}}
+EOF
 ```
 
-`session` reads one JSON object per line, such as `{"tool":"macuse","input":{"code":"await cua.getState()"}}`. Bindings and observations persist within that process; separate `call` invocations start separate sessions.
+Supported CLI commands are `tools [--pretty]`, `call <tool> [json] [--file path]`, `session`, and `--help` (`--pretty` applies only to `tools`).
 
-Generate configuration for Cursor or another MCP client:
-
-```bash
-node tools/macuse-config.mjs cursor --pretty
-```
-
-The server is `macuse`, its entrypoint is `tools/macuse-mcp.mjs`, and its working-directory variable is `MACUSE_CWD`. See [MCP setup](cursor-mcp-setup.md).
-
-## Runtime and checks
-
-The primary GUI path uses the installed `@oai/cua-repl`, computer-only and Sky-only, through a configured trusted guard service in the normal vendor sandbox. It has no Codex app-server dependency. A separate lazy app-server hosts only Record & Replay and Computer History, preserving existing authentication and `CODEX_HOME`. macuse adds no separate evaluator or module-loader tool, and enables no browser/audio or Messages service. JavaScript runs inside the vendor runtime's sandbox.
-
-```bash
-# Offline extension checks; no live desktop access.
-node tools/validate-macuse.mjs extension
-
-# Live checks; review the scope before running.
-node tools/macuse-doctor.mjs --out .scratch/doctor
-node tools/validate-macuse.mjs read-only
-```
-
-Doctor is read-only unless `--full` is explicitly requested. The demo and mutating/focus checks use controlled Activity Monitor tab changes and restore the observed original tab in `finally`. A validation command is not a claim that this host passed it. See [validation and diagnostics](demo-and-doctor.md) for all modes and [the documentation index](../README.md) for architecture and migration details.
+Snapshots live inside the `MacuseHelper.app` process owned by a `MacuseSession`. Separate `macuse call` invocations start separate sessions and cannot share `snapshotId`s; use `macuse session`, Pi, or MCP for multi-step `observe` → `act` flows.

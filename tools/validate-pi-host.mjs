@@ -7,7 +7,15 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
-import { call, content, details, originalImage, redacted } from "./validate-pi-host-fixtures.mjs";
+import {
+  call,
+  content,
+  details,
+  originalImage,
+  redacted,
+  checkRegisteredTools,
+  checkResponsesTools,
+} from "./validate-pi-host-fixtures.mjs";
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
   console.log(
@@ -208,14 +216,11 @@ try {
   for (const tool of collectHostTools(resourceLoader.getExtensions().extensions)) {
     tools.push(tool);
     // Replace only desktop execution; the selected host loads real hooks and image helpers.
-    if (tool.name === "macuse") {
+    if (tool.name === "macuse_observe") {
       tool.execute = async () => structuredClone({ content, details });
     }
   }
-  assert.ok(
-    tools.some((tool) => tool.name === "macuse"),
-    "Selected host must load the macuse extension",
-  );
+  checkRegisteredTools(tools);
   const sm = SessionManager.inMemory(scratch);
   ({ session } = await createAgentSession({
     cwd: scratch,
@@ -224,7 +229,7 @@ try {
     model: faux.getModel(),
     resourceLoader,
     sessionManager: sm,
-    tools: ["macuse"],
+    tools: ["macuse_observe"],
     settingsManager: SettingsManager.inMemory({
       images: { autoResize: true },
       compaction: { enabled: false },
@@ -238,7 +243,7 @@ try {
   });
   await session.prompt("Return the controlled synthetic image.");
   const normalized = session.messages.find(
-    (message) => message.role === "toolResult" && message.toolName === "macuse",
+    (message) => message.role === "toolResult" && message.toolName === "macuse_observe",
   );
   assert.ok(normalized !== undefined, "Native tool execution must produce a result");
   assert.ok(
@@ -366,7 +371,7 @@ try {
         current,
         normalizeContext({
           systemPrompt: "Offline test",
-          tools: tools.filter((t) => ["macuse", "macuse_reset"].includes(t.name)),
+          tools: tools.filter((t) => t.exposure === "direct"),
           messages: convertToLlm(contextMessages),
         }),
         {
@@ -416,17 +421,7 @@ try {
     if (payload === undefined) {
       assert.fail("Fixture request missing");
     }
-    const toolsPayload = payload.tools;
-    assert.ok(
-      Array.isArray(toolsPayload) &&
-        toolsPayload.every((tool) => isRecord(tool) && tool.strict === true),
-      "Responses tool schemas must be strict",
-    );
-    assert.equal(
-      JSON.stringify(toolsPayload).includes("uniqueItems"),
-      false,
-      "OpenAI rejects uniqueItems in strict tool schemas",
-    );
+    checkResponsesTools(payload.tools, api);
     const output = callOutputItem(payload);
     const outputImage = itemBlocks(output).find((p) => p.type === "input_image");
     if (outputImage === undefined) {
@@ -485,7 +480,7 @@ try {
       }
       assert.equal(
         changedImage.image_url,
-        `data:image/png;base64,${normalizedImageData}`,
+        `data:${resizedImage.mimeType};base64,${normalizedImageData}`,
         "Different full result identity must not restore originals",
       );
     };
@@ -567,7 +562,7 @@ try {
         "later tool_result image/text redactions preserved",
         "full call ID and timestamp correlation",
         "both Responses adapters restore matching original bytes",
-        "strict code schema",
+        "all five native schemas preserved with provider-supported strict sampling",
         "image-removal policy and persisted edit honored",
         "branch/resume exact-byte restoration",
         "post-handler retain-none compaction",

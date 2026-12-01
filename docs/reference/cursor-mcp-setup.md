@@ -1,23 +1,33 @@
 # MCP setup
 
-The standard MCP server shares macuse's native runtime, guards, focus observations, and auxiliary recording/history tools. Use it for Cursor or another MCP-capable client. See [local requirements](codex-computer-use-local-install.md) first.
+`tools/macuse-mcp.mjs` exposes all 13 `macuse` tools over standard stdio MCP, backed by the same signed native Swift helper (`MacuseHelper.app`), identity pinning, focus guards, Vision OCR, and optional lazy auxiliary runtime used by Pi and the CLI.
 
-## Configure the client
+See [local installation and permissions](local-install.md) first (macOS 14+, `xcrun swiftc`, Node 24.22.3+/26.13.1+, and Accessibility/Screen Recording grants for `Macuse Helper`; no ChatGPT app is required for native GUI control).
 
-Generate configuration from the installed checkout:
+## Generate client configuration
+
+From your cloned and installed `macuse` checkout (`npm ci --ignore-scripts`):
 
 ```bash
 node tools/macuse-config.mjs cursor --pretty
+node tools/macuse-config.mjs generic --pretty
 node tools/macuse-config.mjs claude-desktop --pretty
 ```
 
-Both emit the standard `mcpServers` shape. The generator supports `--out`, `--server`, and `--cwd`; its default server name is `macuse`. A path-adjusted example:
+All three emit the standard `mcpServers` JSON shape using the active `node` executable (`process.execPath`). Options:
+
+- `--out <path>` — write JSON to a file instead of stdout.
+- `--server <name>` — server key name (default: `macuse`).
+- `--cwd <path>` — working directory passed via `MACUSE_CWD` (default: repo root; used to resolve relative `saveImagePath` values).
+- `--pretty` — pretty-print JSON.
+
+Example configuration:
 
 ```json
 {
   "mcpServers": {
     "macuse": {
-      "command": "node",
+      "command": "/path/to/node",
       "args": ["/Users/yourname/Projects/macuse/tools/macuse-mcp.mjs"],
       "env": {
         "MACUSE_CWD": "/Users/yourname/Projects/macuse"
@@ -27,40 +37,47 @@ Both emit the standard `mcpServers` shape. The generator supports `--out`, `--se
 }
 ```
 
-Use the actual absolute checkout path and a Node executable available to the client. Restart the MCP process after changing code or dependencies. Starting a server exposes tools; it does not start recording.
+Optional environment variables you can add to `env`:
 
-## Use the tools
+- `MACUSE_HELPER_DIR` — custom cache directory for compiled `MacuseHelper.app` bundles.
+- `MACUSE_HELPER_SIGN_IDENTITY` — explicit code-signing identity for `MacuseHelper.app`.
 
-The server exposes ten tools: `macuse`, `macuse_reset`, and the eight `event_stream_*` / `computer_history_*` tools listed in the [safety policy](codex-computer-use-safety-policy.md).
+Keep the checkout in place because the config references its absolute paths, and ensure `node` resolves to Node 24.22.3+ (24.x) or 26.13.1+ in your MCP client's environment. Restart the MCP server after updating code, dependencies, or `native/*.swift`.
 
-Call `macuse` with:
+## Exposed MCP tools (13)
 
-```json
-{ "code": "await cua.getState()" }
-```
+Starting the MCP server registers all 13 tools immediately without launching `MacuseHelper.app` or `AuxiliaryRuntime` until a tool is actually called:
 
-Then bind the chosen app:
+- **Primary native tools (5):** `macuse_list`, `macuse_observe`, `macuse_act`, `macuse_wait`, `macuse_reset`
+- **Optional auxiliary tools (8):** `event_stream_start`, `event_stream_status`, `event_stream_stop`, `computer_history_pause`, `computer_history_resume`, `computer_history_status`, `computer_history_get_settings`, `computer_history_update_settings`
 
-```json
-{ "code": "var app = await cua.getApp(\"Activity Monitor\")", "apps": ["Activity Monitor"] }
-```
+## First MCP workflow
 
-Bindings and observations persist for that server process. Read the emitted documentation/state, await every action, and use `await app.getAXState()` or `await app.getAXStateAndScreenshot()` for subsequent observations. These methods emit automatically.
+1. **Check permissions and list windows** (`macuse_list`):
+   ```json
+   { "includeApps": true, "includeWindows": true }
+   ```
+   If `permissions.accessibility` is `false`, call `macuse_list` once with `{"promptAccessibility": true}` and approve **Macuse Helper** in **System Settings → Privacy & Security → Accessibility**.
+2. **Observe a pinned window** (`macuse_observe`):
+   ```json
+   { "windowId": 412, "interactiveOnly": true, "screenshot": true, "ocr": true }
+   ```
+3. **Act in the background** (`macuse_act`):
+   ```json
+   {
+     "windowId": 412,
+     "snapshotId": "uuid-from-observe",
+     "allowMutating": true,
+     "safetyNote": "Activity Monitor window 412 only: press the Memory tab; do not modify processes.",
+     "action": { "type": "press", "ref": "e14" },
+     "observeAfter": true
+   }
+   ```
+4. **Wait for async state** (`macuse_wait`) or **clear snapshots / restart helper** (`macuse_reset`).
 
-Mutations require exact `apps` scope, `allowMutating:true`, and a concrete `safetyNote`, plus a prior same-app observation. Pointer actions use the same scoped mutation authorization. The server refreshes full state before each action, validates document/target identity, and verifies full-field `setValue` exactly. Native element indexes come from the observed state; there is no additional selector language.
+## Safety reminders
 
-Raw `typeText` is ASCII-only. Native `app.paste(text)` inserts Unicode at the selection and restores the previous clipboard; an optional second argument `{format:"md"}` or `{format:"html"}` selects Markdown or HTML instead of plain text. Paste shortcuts are supported. Verify the result with a fresh observation.
-
-Tool results contain text/images and `isError`; structured macuse evidence is in MCP `_meta`. Inspect partial `dispatched`/`outcome` evidence. Timeout/abort resets JavaScript and awaits settlement, but a GUI effect may already have happened. Never automatically replay an uncertain action. `macuse_reset({})` clears bindings/observations without undoing GUI state.
-
-## Scope and diagnostics
-
-Primary GUI calls use installed `@oai/cua-repl`, computer-only and Sky-only in the normal vendor sandbox. Only recording/history calls start the separate app-server, with existing auth and `CODEX_HOME`. macuse adds no separate evaluator or module-loader tool, and enables no browser/audio or Messages service.
-
-Recording starts/history resume and settings replacement retain their explicit approval flags and safety notes. Read-only status/settings calls can expose private metadata. Flags do not create permission.
-
-```bash
-node tools/validate-macuse.mjs mcp
-```
-
-Review [validation scopes](demo-and-doctor.md) before running live checks. macOS permissions apply to the responsible client launcher; a working terminal session does not prove that Cursor has the same grants.
+- Every `macuse_act` call requires `allowMutating: true` and a concrete non-empty `safetyNote`.
+- `window_focus` and focus-promoting overrides require `allowFocus: true`.
+- Never automatically replay a dispatched or `unknown_outcome` mutation after an error, timeout, or cancellation; re-observe fresh state first.
+- Screenshots and AX snapshots may contain private content from open windows; keep captures local unless sharing is authorized. See the [safety policy](safety-policy.md) and [tool reference](usage.md) for complete rules.

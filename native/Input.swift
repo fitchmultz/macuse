@@ -1,0 +1,420 @@
+import AppKit
+import ApplicationServices
+import Carbon.HIToolbox
+
+private func focusedWindow(_ pid: pid_t) -> CGWindowID? {
+  axElement(appAX(pid), kAXFocusedWindowAttribute).flatMap { axWindowId(for: $0) }
+}
+func focusState(_ target: pid_t?) -> Object {
+  let app = NSWorkspace.shared.frontmostApplication
+  return [
+    "frontmostPid": nullable(app?.processIdentifier), "frontmostApp": nullable(app?.localizedName),
+    "frontmostWindowId": nullable(app.flatMap { focusedWindow($0.processIdentifier) }),
+    "targetFocusedWindowId": nullable(target.flatMap(focusedWindow)),
+  ]
+}
+private func checkAX(_ rc: AXError, _ label: String) throws {
+  guard rc != .success else { return }
+  let code: ErrorCode
+  switch rc {
+  case .cannotComplete: code = .unknownOutcome
+  case .apiDisabled: code = .permissionDenied
+  case .actionUnsupported, .attributeUnsupported, .notImplemented: code = .unsupportedAction
+  default: code = .actionFailed
+  }
+  throw RPCError(code, "\(label) returned AX error \(rc.rawValue).")
+}
+private func setAX(_ el: AXUIElement, _ key: String, _ value: CFTypeRef) throws {
+  guard isSettable(el, key) else { throw RPCError(.unsupportedAction, "\(key) is not settable.") }
+  try checkAX(AXUIElementSetAttributeValue(el, key as CFString, value), key)
+}
+private func performAX(_ el: AXUIElement, _ name: String) throws {
+  try checkAX(AXUIElementPerformAction(el, name as CFString), name)
+}
+func sameValue(_ a: Any?, _ b: Any?) -> Bool {
+  if let x = a as? String, let y = b as? String { return x.utf16.elementsEqual(y.utf16) }
+  if let x = a as? NSNumber, let y = b as? NSNumber {
+    return CFGetTypeID(x) == CFGetTypeID(y) && x == y
+  }
+  return false
+}
+@MainActor private func focusWindow(_ w: NativeWindow) async throws {
+  guard w.app.running?.activate(options: []) == true else {
+    throw RPCError(.actionFailed, "Application refused activation.")
+  }
+  try performAX(w.el, kAXRaiseAction)
+  if isSettable(w.el, kAXMainAttribute) { try setAX(w.el, kAXMainAttribute, kCFBooleanTrue) }
+  for _ in 0..<10 {
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid,
+      let key = axElement(appAX(w.pid), kAXFocusedWindowAttribute), CFEqual(key, w.el)
+    {
+      return
+    }
+    try await delay(ms: 25)
+  }
+  throw RPCError(
+    .verificationFailed, "Could not verify key focus on target; no keyboard input posted.")
+}
+private func modifiers(_ p: Object) throws -> NSEvent.ModifierFlags {
+  guard let raw = p["modifiers"] else { return [] }
+  guard let names = raw as? [String] else {
+    throw RPCError(.invalidArgument, "Expected modifier names.")
+  }
+  var flags: NSEvent.ModifierFlags = []
+  for name in names {
+    switch name.lowercased() {
+    case "cmd", "command": flags.insert(.command)
+    case "shift": flags.insert(.shift)
+    case "alt", "option": flags.insert(.option)
+    case "ctrl", "control": flags.insert(.control)
+    case "fn", "function": flags.insert(.function)
+    default: throw RPCError(.invalidArgument, "Unknown modifier \(name).")
+    }
+  }
+  return flags
+}
+private let namedKeys: [String: Int] = [
+  "return": kVK_Return, "enter": kVK_Return, "tab": kVK_Tab, "space": kVK_Space,
+  "backspace": kVK_Delete, "delete": kVK_Delete, "forwarddelete": kVK_ForwardDelete,
+  "escape": kVK_Escape, "esc": kVK_Escape, "left": kVK_LeftArrow, "right": kVK_RightArrow,
+  "up": kVK_UpArrow, "down": kVK_DownArrow, "home": kVK_Home, "end": kVK_End,
+  "pageup": kVK_PageUp, "pagedown": kVK_PageDown, "f1": kVK_F1, "f2": kVK_F2, "f3": kVK_F3,
+  "f4": kVK_F4, "f5": kVK_F5, "f6": kVK_F6, "f7": kVK_F7, "f8": kVK_F8, "f9": kVK_F9,
+  "f10": kVK_F10, "f11": kVK_F11, "f12": kVK_F12,
+]
+private func keyCode(_ name: String) throws -> CGKeyCode {
+  let lower = name.lowercased()
+  if let code = namedKeys[lower] { return CGKeyCode(code) }
+  // ANSI virtual-key positions from HIToolbox/Events.h. Unicode text uses a separate path.
+  let keys = Array("asdfhgzxcv§bqweryt123465=97-80]ou[ip\rlj'k;\\,/nm.\t `")
+  if lower.count == 1, let char = lower.first, let i = keys.firstIndex(of: char) {
+    return CGKeyCode(i)
+  }
+  throw RPCError(.invalidArgument, "Unknown key \(name). Use type for Unicode text.")
+}
+private func keyPair(
+  _ code: CGKeyCode, pid: pid_t, flags: NSEvent.ModifierFlags = [], text: String? = nil,
+  duration: Int = 0
+) async throws {
+  guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+    let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
+  else { throw RPCError(.actionFailed, "Cannot construct key event.") }
+  for e in [down, up] {
+    e.flags = CGEventFlags(rawValue: UInt64(flags.rawValue))
+    if let text {
+      let units = Array(text.utf16)
+      e.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+    }
+  }
+  down.postToPid(pid)
+  defer { up.postToPid(pid) }
+  if duration > 0 { try await delay(ms: duration) }
+}
+@MainActor private func paste(_ p: Object, _ pid: pid_t) async throws -> Object {
+  let text = try p.string("text")
+  let format = p["format"] as? String ?? "text"
+  let pb = NSPasteboard.general
+  guard ["text", "md", "html"].contains(format) else {
+    throw RPCError(.invalidArgument, "Unknown paste format.")
+  }
+  let original = pb.changeCount
+  let saved = try (pb.pasteboardItems ?? []).map { item in
+    let copy = NSPasteboardItem()
+    for type in item.types {
+      guard let data = item.data(forType: type), copy.setData(data, forType: type) else {
+        throw RPCError(.actionFailed, "Cannot preserve pasteboard type \(type.rawValue).")
+      }
+    }
+    return copy
+  }
+  let incoming = NSPasteboardItem()
+  guard incoming.setString(text, forType: .string) else {
+    throw RPCError(.actionFailed, "Cannot prepare text.")
+  }
+  if format != "text" {
+    guard
+      incoming.setString(
+        text,
+        forType: format == "html"
+          ? .html : NSPasteboard.PasteboardType("net.daringfireball.markdown"))
+    else { throw RPCError(.actionFailed, "Cannot prepare rich pasteboard data.") }
+  }
+  guard pb.changeCount == original else {
+    throw RPCError(.targetChanged, "Pasteboard changed while saving it.")
+  }
+  pb.clearContents()
+  let cleared = pb.changeCount
+  guard pb.writeObjects([incoming]) else {
+    if pb.changeCount == cleared && !saved.isEmpty { _ = pb.writeObjects(saved) }
+    throw RPCError(.actionFailed, "Cannot write temporary pasteboard.")
+  }
+  let owned = pb.changeCount
+  func restore() throws -> Bool {
+    guard pb.changeCount == owned else { return false }
+    pb.clearContents()
+    guard saved.isEmpty || pb.writeObjects(saved) else {
+      throw RPCError(.unknownOutcome, "Could not restore the saved pasteboard.")
+    }
+    return true
+  }
+  do {
+    try await keyPair(CGKeyCode(kVK_ANSI_V), pid: pid, flags: .command)
+    try await delay(ms: 150)
+  } catch {
+    _ = try restore()
+    throw error
+  }
+  return ["pasteboardRestored": try restore()]
+}
+private typealias SetLocal = @convention(c) (CGEvent, CGPoint) -> Void
+private let setWindowLocation = dlsym(
+  UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation"
+).map { unsafeBitCast($0, to: SetLocal.self) }
+private struct PointerTarget {
+  let w: NativeWindow, id: CGWindowID, frame: CGRect, setLocal: SetLocal
+  init(_ w: NativeWindow) throws {
+    guard let id = w.id, let frame = w.frame, !frame.isEmpty, let setLocal = setWindowLocation
+    else { throw RPCError(.unsupportedAction, "Native window-local event routing unavailable.") }
+    self.w = w
+    self.id = id
+    self.frame = frame
+    self.setLocal = setLocal
+  }
+  func route(_ e: CGEvent, _ pt: CGPoint) {
+    e.location = CGPoint(x: frame.minX + pt.x, y: frame.minY + pt.y)
+    setLocal(e, pt)
+    e.setIntegerValueField(.eventSourceUnixProcessID, value: Int64(getpid()))
+    e.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(w.pid))
+    if let windowField = CGEventField(rawValue: 51) {
+      e.setIntegerValueField(windowField, value: Int64(id))
+    }
+    e.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(id))
+    e.setIntegerValueField(
+      .mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(id))
+  }
+  func mouse(_ type: NSEvent.EventType, _ pt: CGPoint, _ flags: NSEvent.ModifierFlags, _ count: Int)
+    throws -> CGEvent
+  {
+    guard
+      let e = NSEvent.mouseEvent(
+        with: type, location: CGPoint(x: pt.x, y: frame.height - pt.y), modifierFlags: flags,
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: Int(id), context: nil,
+        eventNumber: 0, clickCount: count, pressure: 1)?.cgEvent
+    else { throw RPCError(.actionFailed, "Cannot construct window-local mouse event.") }
+    route(e, pt)
+    return e
+  }
+  func point(_ p: Object, _ prefix: String, _ ref: (String) throws -> StoredElement) throws
+    -> CGPoint
+  {
+    let pt: CGPoint
+    let key = prefix.isEmpty ? "ref" : prefix + "Ref"
+    if p[key] != nil {
+      let el = try ref(key)
+      guard let rect = axFrame(el.el), !rect.isEmpty else {
+        throw RPCError(.targetChanged, "Referenced element has no bounds.")
+      }
+      pt = CGPoint(x: rect.midX - frame.minX, y: rect.midY - frame.minY)
+    } else {
+      pt = try CGPoint(
+        x: p.number(prefix.isEmpty ? "x" : prefix + "X"),
+        y: p.number(prefix.isEmpty ? "y" : prefix + "Y"))
+    }
+    guard CGRect(origin: .zero, size: frame.size).contains(pt) else {
+      throw RPCError(.invalidArgument, "Pointer point is outside target window.")
+    }
+    return pt
+  }
+  @MainActor func pointer(_ action: String, _ p: Object, _ ref: (String) throws -> StoredElement)
+    async throws
+  {
+    let from = try point(p, action == "drag" ? "from" : "", ref)
+    let flags = try modifiers(p)
+    if action == "scroll" {
+      let direction = try p.string("direction")
+      let amount = try p["amount"] == nil ? 120.0 : p.number("amount")
+      guard ["up", "down", "left", "right"].contains(direction), amount > 0,
+        let delta = Int32(exactly: amount.rounded()), delta > 0
+      else { throw RPCError(.invalidArgument, "Invalid scroll direction or amount.") }
+      let vertical: Int32 = direction == "up" ? delta : (direction == "down" ? -delta : 0)
+      let horizontal: Int32 = direction == "left" ? delta : (direction == "right" ? -delta : 0)
+      let primer = try mouse(.mouseMoved, from, flags, 0)
+      primer.postToPid(w.pid)
+      guard
+        let e = CGEvent(
+          scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: vertical,
+          wheel2: horizontal, wheel3: 0)
+      else { throw RPCError(.actionFailed, "Cannot construct scroll event.") }
+      route(e, from)
+      e.postToPid(w.pid)
+      return
+    }
+    let duration = try p.int("durationMs", action == "drag" ? 150 : 0)
+    let count = try p.int("clickCount", 1)
+    let button = p["button"] as? String ?? "left"
+    guard duration >= 0, count > 0, ["left", "right", "middle"].contains(button) else {
+      throw RPCError(.invalidArgument, "Invalid click count, button or duration.")
+    }
+    let to = try action == "drag" ? point(p, "to", ref) : from
+    let down: NSEvent.EventType =
+      button == "left" ? .leftMouseDown : (button == "right" ? .rightMouseDown : .otherMouseDown)
+    let up: NSEvent.EventType =
+      button == "left" ? .leftMouseUp : (button == "right" ? .rightMouseUp : .otherMouseUp)
+    for n in 1...count {
+      let start = try mouse(down, from, flags, n)
+      let end = try mouse(up, to, flags, n)
+      let drag = try action == "drag" ? mouse(.leftMouseDragged, to, flags, n) : nil
+      if button == "middle" {
+        for e in [start, end] { e.setIntegerValueField(.mouseEventButtonNumber, value: 2) }
+      }
+      start.postToPid(w.pid)
+      defer { end.postToPid(w.pid) }
+      if duration > 0 { try await delay(ms: duration) }
+      drag?.postToPid(w.pid)
+    }
+  }
+}
+
+private func launch(_ p: Object) async throws -> Object {
+  let selector = try p.string("app")
+  let ws = NSWorkspace.shared
+  var url: URL?
+  do { url = try Discovery().resolveApp(["app": selector]).bundleURL } catch let e as RPCError
+    where e.code == .targetNotFound
+  {
+    if selector.hasPrefix("/") {
+      url = URL(fileURLWithPath: selector)
+    } else {
+      url =
+        ws.urlForApplication(withBundleIdentifier: selector)
+        ?? ws.fullPath(forApplication: selector).map { URL(fileURLWithPath: $0) }
+    }
+  }
+  guard let url, url.pathExtension == "app", Bundle(url: url)?.executableURL != nil else {
+    throw RPCError(.targetNotFound, "Cannot resolve application bundle.")
+  }
+  let config = NSWorkspace.OpenConfiguration()
+  config.activates = try p.flag("activate")
+  config.createsNewApplicationInstance = try p.flag("newInstance")
+  let running = try await ws.openApplication(at: url, configuration: config)
+  return ["pid": running.processIdentifier, "app": nullable(running.localizedName)]
+}
+
+@MainActor func dispatchAction(
+  _ kind: String, _ p: Object, _ w: NativeWindow?, _ store: SnapshotStore
+) async throws -> Object {
+  if kind == "launch_app" { return try await launch(p) }
+  if kind == "sleep" {
+    try await delay(ms: min(5000, max(0, try p.integer("ms"))))
+    return [:]
+  }
+  guard let w else { throw RPCError(.invalidArgument, "Action needs an exact window target.") }
+  let prior = try (p["snapshotId"] as? String).map(store.get)
+  try prior?.validate(w)
+  func reference(_ key: String) throws -> StoredElement {
+    guard let prior else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }
+    return try prior.resolve(p.string(key), w)
+  }
+  let allow = try p.flag("allowFocus")
+  switch kind {
+  case "press", "action", "set_value", "set_selected_text", "focus_element", "scroll_to_visible":
+    let ref = try reference("ref")
+    let el = ref.el
+    switch kind {
+    case "press": try performAX(el, kAXPressAction)
+    case "action":
+      let name = try p.string("name")
+      guard name == kAXPressAction || actionNames(el).contains(name) else {
+        throw RPCError(.unsupportedAction, "Unlisted AX action.")
+      }
+      try performAX(el, name)
+    case "focus_element": try setAX(el, kAXFocusedAttribute, kCFBooleanTrue)
+    case "scroll_to_visible": try performAX(el, "AXScrollToVisible")
+    case "set_selected_text":
+      guard !ref.secure else { throw RPCError(.unsupportedAction, "Secure field.") }
+      try setAX(el, kAXSelectedTextAttribute, p.string("text") as CFString)
+    default:
+      guard !ref.secure else { throw RPCError(.unsupportedAction, "Secure field.") }
+      guard let value = p["value"], value is String || value is NSNumber else {
+        throw RPCError(.invalidArgument, "Expected a scalar AX value.")
+      }
+      try setAX(el, kAXValueAttribute, value as CFTypeRef)
+      if ref.inWebArea { try await delay(ms: 50) }
+      guard sameValue(value, axScalar(el)) else {
+        throw RPCError(.verificationFailed, "Exact AX value readback differed after writing.")
+      }
+    }
+  case "click", "drag", "scroll":
+    if let prior, prior.windowFrame != w.frame {
+      throw RPCError(.targetChanged, "Window frame changed since snapshot.")
+    }
+    if kind == "drag" || (kind == "click" && (p["button"] as? String ?? "left") == "left"),
+      NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid,
+      focusedWindow(w.pid) != w.id, !allow
+    {
+      throw RPCError(
+        .focusRequired,
+        "Left mouse input may change this app's key window. Use press or allowFocus: true.")
+    }
+    try await PointerTarget(w).pointer(kind, p, reference)
+    return ["dispatched": true, "verified": false]
+  case "type", "key", "paste":
+    let appEl = appAX(w.pid)
+    let keyWindow = axElement(appEl, kAXFocusedWindowAttribute) ?? axElement(appEl, kAXMainWindowAttribute)
+    let ambiguousKey =
+      keyWindow == nil && ((try? Discovery().windows(w.app).count) ?? 2) > 1
+    if ambiguousKey || (keyWindow.map { !CFEqual($0, w.el) } == true) {
+      guard allow else {
+        throw RPCError(
+          .focusRequired,
+          "Keyboard input goes to another key window. Use set_value/set_selected_text, agent_browser for web pages, or allowFocus: true."
+        )
+      }
+      try await focusWindow(w)
+    }
+    if p["ref"] != nil {
+      let ref = try reference("ref")
+      guard let focused = axElement(appAX(w.pid), kAXFocusedUIElementAttribute),
+        CFEqual(focused, ref.el)
+      else { throw RPCError(.focusRequired, "Referenced element is not the keyboard target.") }
+    }
+    if kind == "paste" {
+      return try await paste(p, w.pid).merging(["dispatched": true, "verified": false]) { a, _ in a
+      }
+    }
+    if kind == "key" {
+      let duration = try p.int("durationMs", 0)
+      guard duration >= 0 else { throw RPCError(.invalidArgument, "Negative key duration.") }
+      try await keyPair(
+        keyCode(p.string("key")), pid: w.pid, flags: modifiers(p), duration: duration)
+    } else {
+      for c in try p.string("text") { try await keyPair(0, pid: w.pid, text: String(c)) }
+    }
+    return ["dispatched": true, "verified": false]
+  case "window_focus":
+    guard allow else { throw RPCError(.focusRequired, "window_focus requires allowFocus: true.") }
+    try await focusWindow(w)
+  case "window_close":
+    guard let button = axElement(w.el, kAXCloseButtonAttribute) else {
+      throw RPCError(.unsupportedAction, "No close button.")
+    }
+    try performAX(button, kAXPressAction)
+  case "window_minimize":
+    try setAX(
+      w.el, kAXMinimizedAttribute, p.flag("minimized", true) ? kCFBooleanTrue : kCFBooleanFalse)
+  case "window_move":
+    var pt = try CGPoint(x: p.number("x"), y: p.number("y"))
+    guard let v = AXValueCreate(.cgPoint, &pt) else {
+      throw RPCError(.invalidArgument, "Invalid position.")
+    }
+    try setAX(w.el, kAXPositionAttribute, v)
+  case "window_resize":
+    var size = try CGSize(width: p.number("width"), height: p.number("height"))
+    guard size.width > 0, size.height > 0, let v = AXValueCreate(.cgSize, &size) else {
+      throw RPCError(.invalidArgument, "Invalid size.")
+    }
+    try setAX(w.el, kAXSizeAttribute, v)
+  default: throw RPCError(.unsupportedAction, "Unsupported action \(kind).")
+  }
+  return [:]
+}

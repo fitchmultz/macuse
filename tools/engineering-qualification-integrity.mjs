@@ -42,8 +42,8 @@ function checkDirectiveFaults(ws) {
   }
   policyMutation(
     ws,
-    "tools/independent-proof-mcp.mjs",
-    ["server.onclose = shutdown;", "server.onclose = () => { shutdown(); };"],
+    "tools/macuse-mcp.mjs",
+    ["server.onclose = () => {", "server.onclose = function closed() {"],
     "Directive inventory mismatch",
   );
   const unused = "tools/qualification-unused.mjs";

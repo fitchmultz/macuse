@@ -27,5 +27,4 @@ export const compatGates = [
     ? [{ name: "pi-host", command: "node", args: ["tools/validate-pi-host.mjs"] }]
     : []),
   { name: "package", command: "npm", args: ["run", "pack:check"] },
-  { name: "proof-help", command: "node", args: ["tools/qualify-independent-proof.mjs", "--help"] },
 ];

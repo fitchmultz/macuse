@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.0
+
+- Replaced the Sky JavaScript runtime with a signed Swift helper and five structured tools: list, observe, act, wait, and reset.
+- Target a specific window in the background, even when another window of the same app is key (MAC-203). Window IDs, process birth tokens, and Accessibility element identity prevent acting on a replacement target (MAC-201).
+- Load native and auxiliary transports only on first use. Text-only turns take a synchronous image-hook fast path (MAC-202).
+- The helper exits on socket or stdin EOF, including when a CLI or MCP client disconnects.
+
 ## Unreleased
 
 - Require Pi 1.7.0 or later (PEA-240).

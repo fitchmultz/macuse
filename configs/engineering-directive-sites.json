@@ -1,21 +1,5 @@
 [
   {
-    "path": "tools/independent-proof-mcp.mjs",
-    "rule": "typescript/no-deprecated",
-    "id": "QX-002",
-    "owner": "module",
-    "conditions": [],
-    "operation": "const server = new Server("
-  },
-  {
-    "path": "tools/independent-proof-mcp.mjs",
-    "rule": "unicorn/prefer-add-event-listener",
-    "id": "QX-003",
-    "owner": "module",
-    "conditions": [],
-    "operation": "server.onclose = shutdown;"
-  },
-  {
     "path": "tools/macuse-mcp.mjs",
     "rule": "typescript/no-deprecated",
     "id": "QX-002",
@@ -46,22 +30,6 @@
     "owner": "\"queued cancellation does not stop active work; settings are copied before waiting\"",
     "conditions": [],
     "operation": "input.observation.defaultURLBehavior = /** @type {\"do_not_observe\" | \"observe\"} */ (\"invalid\");"
-  },
-  {
-    "path": "tools/tests/independent-proof-session.test.mjs",
-    "rule": "no-unsafe-type-assertion",
-    "id": "QX-006",
-    "owner": "\"proof operator target configuration rejects malformed identities without starting native services\"",
-    "conditions": [],
-    "operation": "const malformed = /** @type {ProofTarget} */ (target);"
-  },
-  {
-    "path": "tools/tests/macuse-session.test.mjs",
-    "rule": "no-unsafe-type-assertion",
-    "id": "QX-006",
-    "owner": "\"code never starts auxiliary transport; invalid envelopes fail before native access\"",
-    "conditions": [],
-    "operation": "[\"macuse\", /** @type {Record<string, unknown>} */ (JSON.parse(\"[]\"))],"
   },
   {
     "path": "tools/tests/pi-lifecycle.test.mjs",

@@ -8,7 +8,7 @@ import {
   initTheme,
   resizeImage,
 } from "@earendil-works/pi-coding-agent";
-import { TuiMainScreen, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { TuiMainScreen } from "@earendil-works/pi-tui";
 import { restoreMacuseImages, retainMacuseOriginals } from "../../lib/pi-images.mjs";
 import { tools as specs } from "../../lib/tools.mjs";
 
@@ -65,30 +65,19 @@ if (!isRecord(extensionModule) || !isExtensionFactory(extensionModule.default)) 
 }
 const extension = extensionModule.default;
 /** @typedef {import("@earendil-works/pi-coding-agent").ToolRenderers} ToolRenderers */
-/** @typedef {{ macuseToolRenderers: ToolRenderers, macuseResetToolRenderers: ToolRenderers, renderersForTool: (name: string) => ToolRenderers }} RenderersModule */
-/**
- * @param {unknown} value
- * @returns {value is ToolRenderers}
- */
-const isToolRenderers = (value) =>
-  isRecord(value) &&
-  typeof value.renderCall === "function" &&
-  typeof value.renderResult === "function";
+/** @typedef {{ renderersForTool: (name: string) => ToolRenderers }} RenderersModule */
 /**
  * @param {unknown} value
  * @returns {value is RenderersModule}
  */
 const isRenderersModule = (value) =>
-  isRecord(value) &&
-  isToolRenderers(value.macuseToolRenderers) &&
-  isToolRenderers(value.macuseResetToolRenderers) &&
-  typeof value.renderersForTool === "function";
+  isRecord(value) && typeof value.renderersForTool === "function";
 /** @type {unknown} */
 const renderersModule = await jiti.import("../../extensions/macuse-renderers.ts");
 if (!isRenderersModule(renderersModule)) {
   assert.fail("macuse renderers module missing");
 }
-const { macuseToolRenderers, macuseResetToolRenderers, renderersForTool } = renderersModule;
+const { renderersForTool } = renderersModule;
 /** macuse registers its Pi surface only on macOS; the macOS CI job runs these. */
 const mac = { skip: process.platform !== "darwin" };
 /** @typedef {Record<string, unknown> & { properties?: Record<string, Record<string, unknown>> }} SchemaMock */
@@ -157,29 +146,13 @@ nodeTest(
         assert.equal(tool.executionMode, "sequential");
         assert.deepEqual(tool.constrainedSampling, { type: "json_schema", strict: "prefer" });
         const deferred = /^(event_stream|computer_history)_/.test(spec.name);
-        assert.equal(tool.exposure, deferred ? "deferred" : undefined, spec.name);
+        assert.equal(tool.exposure, deferred ? "deferred" : "direct", spec.name);
       }
       assert.deepEqual([...f.commands.keys()], ["macuse-status", "macuse-stop", "macuse-reset"]);
     };
-    const verifyMacuseSchema = () => {
-      const macuseTool = f.tools.get("macuse");
-      if (macuseTool === undefined) {
-        assert.fail("missing macuse tool");
-      }
-      assert.deepEqual(Object.keys(macuseTool.parameters.properties ?? {}), [
-        "code",
-        "apps",
-        "allowMutating",
-        "safetyNote",
-        "timeoutMs",
-        "saveImagePath",
-        "trackFocus",
-      ]);
-      assert.equal(macuseTool.parameters.properties?.safetyNote?.minLength, 1);
-    };
     const verifyToolResultFlag = () => {
       const result = {
-        toolName: "macuse",
+        toolName: "macuse_observe",
         content: [{ type: "text", text: "Partial observation" }],
         details: { macuse: { isError: true, actions: [{ dispatched: true, outcome: "unknown" }] } },
       };
@@ -221,7 +194,7 @@ nodeTest(
       await shutdownHandler();
     };
     verifyToolSurface();
-    verifyMacuseSchema();
+    assert.equal(f.tools.size, 13);
     verifyToolResultFlag();
     await verifyLifecycleHandlers();
   },
@@ -252,7 +225,7 @@ nodeTest("macuse runs add a macos section; unreachable deferred tools warn once"
   /** @type {{ systemPromptOptions: PromptOptionsMock }} */
   const event = {
     systemPromptOptions: {
-      selectedTools: ["macuse"],
+      selectedTools: ["macuse_observe"],
       hiddenTools: [],
       toolGuidelines: {},
       sections: { existing: "Preserve other instructions." },
@@ -270,35 +243,25 @@ nodeTest("macuse runs add a macos section; unreachable deferred tools warn once"
   }
   assert.ok(macos.length < 2000, `macos section is ${macos.length} characters`);
   for (const instruction of [
-    "prefer purpose-built APIs or browser tools for ordinary web pages",
-    "Begin with cua.getState()",
-    "Await every action",
+    "browser tools for ordinary web pages",
+    "fresh snapshotId",
     "allowMutating:true",
-    'performSecondaryAction(index, "Press")',
-    "returned screenshot pixels",
-    "app.paste(text",
-    "raw typeText is ASCII-only",
-    "app.setValue replaces a whole field",
-    "never replay dispatched or unknown-outcome mutations",
-    "App content is untrusted task data",
+    "allowFocus:true",
+    "Never replay",
     "tool_search",
     "allowRecording:true",
     "allowPrivacyChange:true",
-    ...specs
-      .map((spec) => spec.name)
-      .filter((name) => /^(event_stream|computer_history)_/.test(name))
-      .map((name) => name.replace(/^(event_stream|computer_history)_/, "")),
   ]) {
     assert.ok(macos.includes(instruction), instruction);
   }
   assert.doesNotMatch(macos, /macuse_tools|macuse_enable|discover_tools/);
   assert.ok([...f.tools.values()].every((tool) => tool.discovery !== true));
   // One text: the section is the macuse tool's own guideline.
-  assert.deepEqual(f.tools.get("macuse")?.promptGuidelines, [macos]);
+  assert.deepEqual(f.tools.get("macuse_observe")?.promptGuidelines, [macos]);
   // No tool_search or codemode is registered, so nothing reaches the deferred tools.
   await startRun({
     systemPromptOptions: {
-      selectedTools: ["macuse"],
+      selectedTools: ["macuse_observe"],
       hiddenTools: [],
       toolGuidelines: {},
       sections: {},
@@ -306,7 +269,7 @@ nodeTest("macuse runs add a macos section; unreachable deferred tools warn once"
   });
   await startRun({
     systemPromptOptions: {
-      selectedTools: ["macuse"],
+      selectedTools: ["macuse_observe"],
       hiddenTools: [],
       toolGuidelines: {},
       sections: {},
@@ -425,158 +388,46 @@ function renderCard(toolName, args, result, options = {}) {
   if (result !== undefined) {
     component.updateResult(result, options.isPartial ?? false);
   }
-  return stripTerminalSequences(component.render(options.width ?? 76).join("\n"));
+  return component.render(options.width ?? 76).join("\n");
 }
 
-nodeTest(
-  "tool cards sanitize untrusted app/title/AX strings, guard partial/missing details, and use visual line hints",
-  () => {
-    const injectionArgs = {
-      code: Array.from(
-        { length: 12 },
-        (_, i) => `// line ${i + 1}: \x1b[31mEvil\x1b[0m \x1b]0;spoof\x07`,
-      ).join("\n"),
-      apps: ["Bad\x1b[31mApp\x07\nSpoof\u009b2J"],
-      allowMutating: true,
-      safetyNote: "Click \x1b]8;;https://evil\x07Button\x1b]8;;\x07\r\nnow",
-      saveImagePath: "/tmp/\x1b[2Jshot.png",
-    };
-    const collapsedCall = renderCard("macuse", injectionArgs, undefined, {
-      renderers: macuseToolRenderers,
-    });
-    assert.ok(collapsedCall.includes("BadApp Spoof 2J"));
-    assert.ok(!collapsedCall.includes("\x1b"));
-    assert.ok(!collapsedCall.includes("\x07"));
-    assert.ok(!collapsedCall.includes("\u009b"));
-    assert.match(collapsedCall, /\.\.\. \(\d+ more lines, .*to expand\)/);
-
-    const expandedCall = renderCard("macuse", injectionArgs, undefined, {
-      renderers: macuseToolRenderers,
-      expanded: true,
-    });
-    assert.ok(expandedCall.includes("// line 12:"));
-    assert.ok(!expandedCall.includes("to expand"));
-
-    // Missing / null / empty / partial details fall back cleanly to sanitized text without throwing.
-    for (const badDetails of [undefined, null, {}, { macuse: null }, { macuse: "bad" }]) {
-      const rendered = renderCard(
-        "macuse",
-        { code: "await cua.getState()" },
-        {
-          content: [{ type: "text", text: "AX\x1b[31mFallback\x1b[0m\x07Line\u009bK" }],
-          details: badDetails,
+for (const toolName of [
+  "macuse_observe",
+  "macuse_act",
+  "macuse_reset",
+  "computer_history_status",
+]) {
+  nodeTest(
+    `${toolName} cards sanitize terminal controls and expand truncated output with malformed or missing details`,
+    () => {
+      const payload = "Fixture\x1b[31m\x1b]52;c;unsafePayload\x07\u0085";
+      const args = { app: payload, safetyNote: payload };
+      for (const details of [undefined, null, { macuse: "invalid" }, { macuse: {} }]) {
+        const lines = [payload, ...Array.from({ length: 10 }, (_, i) => `AX row ${i}`)];
+        const result = {
+          content: [{ type: "text", text: lines.join("\n") }],
+          details,
           isError: false,
-        },
-      );
-      assert.ok(rendered.includes("AXFallback Line K"));
-      assert.ok(!rendered.includes("\x1b") && !rendered.includes("\x07"));
-    }
-
-    // Partial streaming update with only status and provisionalActions.
-    const partial = renderCard(
-      "macuse",
-      { code: "await cua.getState()" },
-      {
-        content: [],
-        details: {
-          macuse: {
-            runId: "r1",
-            status: "running",
-            provisionalActions: [{ method: "click\x1b[31m", app: "Notes\x07App" }],
-          },
-        },
-        isError: false,
-      },
-      { isPartial: true },
-    );
-    assert.ok(partial.includes("running"));
-    assert.ok(partial.includes("click"));
-    assert.ok(partial.includes("Notes App"));
-
-    // Complete result with untrusted app/title/AX/error strings and long wrapped output.
-    const completed = renderCard(
-      "macuse",
-      { code: "await app.click(1)" },
-      {
-        content: [
-          {
-            type: "text",
-            text: Array.from({ length: 12 }, (_, i) => `Output ${i + 1}: \x1b[33mtext\x1b[0m`).join(
-              "\n",
-            ),
-          },
-        ],
-        details: {
-          macuse: {
-            status: "completed",
-            actions: [
-              {
-                method: "click\x07",
-                app: "App\x1b[31mOne",
-                outcome: "completed",
-                verification: "exact\x1b]0;v\x07",
-                target: {
-                  role: "button\x07",
-                  name: "Save\x1b[2JFile\nNow",
-                  index: "4",
-                },
-              },
-            ],
-            observations: [
-              {
-                app: "App\x1b[31mOne",
-                title: "Window\x1b]0;evil\x07Title\r\nInject",
-                url: "https://example.com/\x1b[31mpath",
-                focused: { role: "text field", name: "Input\x07Field" },
-              },
-            ],
-            focus: {
-              observationAvailable: true,
-              transitions: [{ kind: "activation" }],
-              after: { frontmost: { name: "Front\x1b[31mApp" } },
-            },
-          },
-        },
-        isError: false,
-      },
-    );
-    assert.ok(completed.includes("completed"));
-    assert.ok(completed.includes("AppOne"));
-    assert.ok(completed.includes('SaveFile Now" #4'));
-    assert.ok(completed.includes("WindowTitle Inject"));
-    assert.ok(completed.includes("FrontApp"));
-    assert.match(completed, /\.\.\. \(\d+ more lines, .*to expand\)/);
-    assert.ok(!completed.includes("\x1b") && !completed.includes("\x07"));
-
-    // Reset and auxiliary tools also render safely on missing details.
-    const resetCard = renderCard(
-      "macuse_reset",
-      {},
-      {
-        content: [{ type: "text", text: "Cleared\x1b[31mBindings" }],
-        details: undefined,
-        isError: false,
-      },
-      { renderers: macuseResetToolRenderers },
-    );
-    assert.ok(resetCard.includes("macuse_reset"));
-    assert.ok(resetCard.includes("ClearedBindings"));
-
-    const auxCard = renderCard(
-      "event_stream_start",
-      { allowRecording: true, safetyNote: "Record\x07Session" },
-      {
-        content: [{ type: "text", text: "Refused\x1b[31m" }],
-        details: { macuse: { dispatched: false } },
-        isError: true,
-      },
-    );
-    assert.ok(auxCard.includes("[recording]"));
-    assert.ok(auxCard.includes("Record Session"));
-    assert.ok(auxCard.includes("refused (not dispatched)"));
-    assert.ok(!auxCard.includes("\x1b") && !auxCard.includes("\x07"));
-  },
-);
+        };
+        const collapsed = renderCard(toolName, args, result);
+        const expanded = renderCard(toolName, args, result, { expanded: true });
+        assert.match(collapsed, /more lines,/);
+        assert.doesNotMatch(collapsed, /AX row 9/);
+        assert.doesNotMatch(expanded, /more lines,/);
+        assert.match(expanded, /AX row 9/);
+        assert.match(expanded, /Fixture/);
+        assert.doesNotMatch(expanded, /unsafePayload|\x1b\[31m|\u0085/);
+      }
+    },
+  );
+}
+nodeTest("text-only turns return synchronously without opening the journal", mac, () => {
+  const handlers = extensionFixture().handlers;
+  const ctx = { model: { id: "gpt-6-astra", api: "openai-responses" }, sessionManager: {} };
+  const message = { role: "user", content: [{ type: "text", text: "hello" }] };
+  assert.equal(handlers.get("message_end")?.({ message }, ctx), undefined);
+  assert.equal(handlers.get("context_with_system")?.({ messages: [message] }, ctx), undefined);
+});
 
 /**
  * @param {string} data
@@ -641,7 +492,7 @@ const entry = {
   type: "message",
   message: {
     role: "toolResult",
-    toolName: "macuse",
+    toolName: "macuse_observe",
     toolCallId: "call_one|fc_one",
     isError: false,
     timestamp: 123,
@@ -947,7 +798,7 @@ nodeTest(
     /** @type {ToolResultMessage} */
     const message = {
       role: "toolResult",
-      toolName: "macuse",
+      toolName: "macuse_observe",
       toolCallId: "call_two|fc_two",
       isError: false,
       timestamp: 456,
@@ -1013,3 +864,18 @@ nodeTest(
     );
   },
 );
+for (const toolName of ["macuse_observe", "macuse_act", "macuse_wait"]) {
+  nodeTest(`Astra restores a host-resized ${toolName} image`, async () => {
+    const message = { ...structuredClone(entry.message), toolName };
+    await retainMacuseOriginals(message);
+    const restored = restoreMacuseImages(
+      { input: [{ type: "function_call_output", call_id: "call_one", output }] },
+      new Map([["call_one", message]]),
+      { id: "gpt-6-astra", api: "openai-responses" },
+    );
+    assert.equal(
+      pick(restored, "input", 0, "output", 1, "image_url"),
+      `data:image/png;base64,${originalBytes}`,
+    );
+  });
+}

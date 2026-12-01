@@ -1,8 +1,8 @@
 {
   "name": "macuse",
-  "version": "0.6.1",
+  "version": "1.0.0",
   "private": true,
-  "description": "Guarded native macOS Computer Use with persistent JavaScript for Pi and MCP clients.",
+  "description": "Background-first native macOS desktop automation for Pi, CLI, and MCP clients.",
   "type": "module",
   "author": "Mitch Fultz (https://github.com/fitchmultz)",
   "license": "MIT",
@@ -20,6 +20,7 @@
   "files": [
     "extensions",
     "lib",
+    "native",
     "tools",
     "configs",
     "docs",
@@ -32,8 +33,6 @@
     "macuse": "tools/macuse.mjs",
     "macuse-mcp": "tools/macuse-mcp.mjs",
     "macuse-doctor": "tools/macuse-doctor.mjs",
-    "macuse-repair": "tools/macuse-repair.mjs",
-    "macuse-demo": "tools/macuse-demo.mjs",
     "macuse-config": "tools/macuse-config.mjs"
   },
   "pi": {
@@ -52,22 +51,18 @@
     "format:check": "oxfmt --check .",
     "qualify:engineering": "node tools/qualify-engineering-standard.mjs",
     "doctor": "node tools/macuse-doctor.mjs",
-    "doctor:full": "node tools/macuse-doctor.mjs --full",
-    "repair": "node tools/macuse-repair.mjs",
-    "repair:apply": "node tools/macuse-repair.mjs --apply",
-    "demo": "node tools/macuse-demo.mjs",
     "config:cursor": "node tools/macuse-config.mjs cursor --pretty",
     "validate": "node tools/validate-macuse.mjs quick",
     "validate:read-only": "node tools/validate-macuse.mjs read-only",
-    "validate:mutating": "node tools/validate-macuse.mjs mutating",
-    "validate:focus": "node tools/validate-macuse.mjs focus",
     "validate:mcp": "node tools/validate-macuse.mjs mcp",
     "check": "node tools/check-compat.mjs",
     "check:compat": "node tools/check-compat.mjs",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.declarations.json",
     "test": "node --test tools/tests/*.test.mjs",
     "ci": "npm run check:compat && node tools/validate-macuse.mjs quick",
-    "pack:check": "npm pack --dry-run"
+    "pack:check": "npm pack --dry-run",
+    "validate:live-fixture": "node tools/validate-macuse.mjs live-fixture",
+    "validate:extension": "node tools/validate-macuse.mjs extension"
   },
   "engines": {
     "node": "^24.22.3 || >=26.13.1"
@@ -109,5 +104,9 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.1"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2",
+    "minimatch": "11.0.9"
   }
 }

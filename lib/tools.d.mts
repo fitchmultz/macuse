@@ -3,7 +3,8 @@ import type { JsonSchemaType } from "@modelcontextprotocol/sdk/validation";
 export type ToolSpec = {
   name: string;
   description: string;
-  inputSchema: {
+  exposure?: "deferred";
+  inputSchema: JsonSchemaType & {
     type: "object";
     properties: Record<string, JsonSchemaType>;
     required: string[];
@@ -17,4 +18,6 @@ export type ToolSpec = {
   };
 };
 export const primaryTools: ToolSpec[];
+export const auxiliaryTools: ToolSpec[];
 export const tools: ToolSpec[];
+export const toolByName: Map<string, ToolSpec>;
