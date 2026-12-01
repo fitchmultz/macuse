@@ -189,11 +189,6 @@ private let actionChanges =
   }
   guard !actions.isEmpty else { throw RPCError(.invalidArgument, "Empty actions.") }
   let typedActions = try actions.map { action in (try action.string("type"), action) }
-  if captureAfter, typedActions.allSatisfy({ GlobalAction(rawValue: $0.0) != nil }),
-    typedActions.last?.0 != GlobalAction.launchApp.rawValue
-  {
-    throw RPCError(.invalidArgument, "Global actions have no post-action window to observe.")
-  }
   var steps = [Object]()
   var target = p
   var pinned: NativeWindow?
@@ -215,6 +210,16 @@ private let actionChanges =
       extras = snapshot
       target["scope"] = "extras"
     }
+  }
+  let hasTarget =
+    target["windowId"] != nil || target["pid"] != nil || target["app"] != nil
+    || target["displayId"] != nil || extras != nil
+  if captureAfter, !hasTarget, typedActions.allSatisfy({ GlobalAction(rawValue: $0.0) != nil }),
+    typedActions.last?.0 != GlobalAction.launchApp.rawValue
+  {
+    throw RPCError(
+      .invalidArgument,
+      "Targetless global actions have no post-action window to observe. Pass windowId, pid, app, or snapshotId.")
   }
   func report(completed: Int) -> Object {
     let before = steps.first?["focusBefore"] as? Object

@@ -195,7 +195,7 @@ Execute one action (`action`) or a sequential batch of 1–25 actions (`actions`
 
 For these clipboard, Workspace and Shortcuts actions, use absolute or tilde-prefixed filesystem paths. A clipboard `fileURL` can also be a local file URL. For example, `{"type":"clipboard_write","items":[{"text":"Hello","html":"<b>Hello</b>"}]}` writes one item with two representations.
 
-`open_url` and `open_file` request no activation or system prompts. A named app, bundle ID or explicit app path that cannot be resolved is an error, never a fallback to the default handler. Success reports the receiving PID, bundle ID, focus evidence, and `verified: false`; verify the effect separately. Global-only batches cannot request post-action observation, screenshot or OCR unless their final step is `launch_app`. Mixed batches preserve the original window pin.
+`open_url` and `open_file` request no activation or system prompts. A named app, bundle ID or explicit app path that cannot be resolved is an error, never a fallback to the default handler. Success reports the receiving PID, bundle ID, focus evidence, and `verified: false`; verify the effect separately. Targetless global-only batches cannot request post-action observation, screenshot or OCR unless their final step is `launch_app`; passing an explicit `windowId`, `pid`, `app`, or window `snapshotId` still allows post-action observation. Mixed batches preserve the original window pin.
 
 ### Menu commands and extras
 

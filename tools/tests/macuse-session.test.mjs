@@ -268,6 +268,16 @@ nodeTest(
       ).isError,
       false,
     );
+    for (const targeted of [
+      { windowId: 7, action: { type: "sleep", ms: 10 }, observeAfter: true },
+      { windowId: 7, action, screenshotAfter: true },
+      { snapshotId: "snap-1", action, ocrAfter: true },
+    ]) {
+      assert.equal(
+        (await session.callTool("macuse_act", { ...approval, ...targeted })).isError,
+        false,
+      );
+    }
   },
 );
 
