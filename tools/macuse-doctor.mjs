@@ -85,7 +85,10 @@ function bundleChecks({ bundlePath, signingMode }) {
 /** @param {NativeClient} native @param {boolean} prompt @param {Check[]} checks */
 async function checkPermissions(native, prompt, checks) {
   try {
-    const reply = await native.call("permissions", { promptAccessibility: prompt });
+    const reply = await native.call("permissions", {
+      promptAccessibility: prompt,
+      promptScreenCapture: prompt,
+    });
     if (
       !isObject(reply) ||
       typeof reply.accessibility !== "boolean" ||
@@ -97,6 +100,9 @@ async function checkPermissions(native, prompt, checks) {
     const accessibilityHelp = prompt
       ? "Not granted. Approve Macuse Helper in System Settings > Privacy & Security > Accessibility."
       : "Not granted. Run macuse-doctor --prompt to request Accessibility for Macuse Helper.";
+    const screenHelp = prompt
+      ? "Not granted. Approve Macuse Helper in System Settings > Privacy & Security > Screen & System Audio Recording."
+      : "Not granted. Run macuse-doctor --prompt to request Screen Recording for Macuse Helper.";
     checks.push(
       check(
         "Accessibility permission",
@@ -106,9 +112,7 @@ async function checkPermissions(native, prompt, checks) {
       check(
         "Screen Recording permission",
         reply.screenCapture,
-        reply.screenCapture
-          ? granted
-          : "Not granted. Enable Macuse Helper in System Settings > Privacy & Security > Screen & System Audio Recording.",
+        reply.screenCapture ? granted : screenHelp,
       ),
     );
     return reply.accessibility;
@@ -222,7 +226,7 @@ async function main() {
   });
   if (values.help === true) {
     process.stdout.write(
-      `macuse doctor ${VERSION}\n\nUsage: macuse-doctor [--out <dir>] [--json] [--prompt]\n\nChecks the native MacuseHelper.app without changing app state or privacy settings.\n--prompt requests macOS Accessibility permission if the helper is not yet trusted.\nCodex is optional and checked only for Record & Replay and Computer History.\n`,
+      `macuse doctor ${VERSION}\n\nUsage: macuse-doctor [--out <dir>] [--json] [--prompt]\n\nChecks the native MacuseHelper.app without changing app state or privacy settings.\n--prompt requests macOS Accessibility and Screen Recording permissions if the helper does not yet have them.\nCodex is optional and checked only for Record & Replay and Computer History.\n`,
     );
     return;
   }

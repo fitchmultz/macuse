@@ -27,6 +27,7 @@ List running applications (`.regular` and `.accessory`, including Dock, Control 
 | `app`                 | string  | —       | Filter to one app by bundle ID, bundle path, or localized name.                    |
 | `pid`                 | integer | —       | Filter to one process ID.                                                          |
 | `promptAccessibility` | boolean | `false` | Trigger the macOS Accessibility prompt if `Macuse Helper` is not yet trusted.      |
+| `promptScreenCapture` | boolean | `false` | Trigger the macOS Screen Recording prompt if `Macuse Helper` is not yet granted.   |
 
 ```json
 { "app": "TextEdit", "includeApps": false, "includeDisplays": true }

@@ -279,7 +279,10 @@ private func matchesElement(_ condition: Object, _ item: Object, _ kind: String)
 {
   switch method {
   case "ping": return ["pong": true, "pid": getpid(), "version": "1.0"]
-  case "permissions": return try permissions(prompt: params.flag("promptAccessibility"))
+  case "permissions":
+    return try permissions(
+      promptAccessibility: params.flag("promptAccessibility"),
+      promptScreenCapture: params.flag("promptScreenCapture"))
   case "list": return try list(params)
   case "observe": return try await observe(params, store)
   case "snapshot": return try snapshot(params, Discovery().resolveWindow(params), store)
