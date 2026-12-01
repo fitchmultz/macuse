@@ -79,7 +79,7 @@ Inspect a pinned window's Accessibility tree, an app's menu bar, or a display, w
 
 ## 3. `macuse_act`
 
-Execute one action (`action`) or a sequential batch of 1–25 actions (`actions`) against an authorized target.
+Execute one action (`action`) or a sequential batch of 1–25 actions (`actions`) against an authorized target. The session rejects requests with both fields or neither before dispatch.
 
 | Parameter                  | Type    | Required     | Notes                                                                                        |
 | -------------------------- | ------- | ------------ | -------------------------------------------------------------------------------------------- |
