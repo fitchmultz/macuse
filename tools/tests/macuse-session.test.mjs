@@ -103,7 +103,43 @@ nodeTest("partial and transport failures preserve evidence without replay", asyn
   assert.deepEqual(error.details.macuse.error, { code: "unknown_outcome", message: "Lost reply" });
   assert.equal(error.details.macuse.dispatched, true);
   assert.equal(error.details.macuse.outcome, "unknown");
+  assert.ok(
+    error.content.some((p) => p.type === "text" && p.text.includes("Never automatically replay")),
+  );
   assert.equal(lost.calls.length, 1);
+  const stale = fixture(new NativeRpcError("stale_snapshot", "Unknown snapshotId."));
+  const preDispatch = await stale.session.callTool("macuse_act", { ...approval, action: press });
+  assert.equal(preDispatch.isError, true);
+  assert.deepEqual(preDispatch.details.macuse.error, {
+    code: "stale_snapshot",
+    message: "Unknown snapshotId.",
+  });
+  assert.equal(preDispatch.details.macuse.dispatched, false);
+  assert.equal(preDispatch.details.macuse.outcome, "not_dispatched");
+  assert.equal(
+    preDispatch.content.some(
+      (p) => p.type === "text" && p.text.includes("Never automatically replay"),
+    ),
+    false,
+  );
+  const waitObsError = fixture({
+    matched: true,
+    elapsedMs: 12,
+    isError: true,
+    error: { code: "permission_denied", message: "Screen Recording is not granted." },
+    observation: { window: { windowId: 7 } },
+  });
+  const waited = await waitObsError.session.callTool("macuse_wait", {
+    windowId: 7,
+    condition: { kind: "window_present" },
+    screenshot: true,
+  });
+  assert.equal(waited.isError, true);
+  assert.equal(waited.details.macuse.matched, true);
+  assert.deepEqual(waited.details.macuse.error, {
+    code: "permission_denied",
+    message: "Screen Recording is not granted.",
+  });
 });
 nodeTest("saveImagePath exports a private verified image and refuses overwrite", async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), "macuse-export-"));

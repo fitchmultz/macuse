@@ -222,10 +222,16 @@ private func matchesElement(_ condition: Object, _ item: Object, _ kind: String)
       }
     default: throw RPCError(.invalidArgument, "Unknown wait condition \(kind).")
     }
+    var observationError: Object?
     if matched, window != nil,
       try p.flag("includeAx", true) || p.flag("screenshot") || p.flag("ocr")
     {
-      observation.merge(try await observe(target, store)) { _, new in new }
+      do {
+        observation.merge(try await observe(target, store)) { _, new in new }
+      } catch {
+        observationError = errorFor(error).json
+        observation["error"] = observationError
+      }
     }
     let now = clock.now
     let duration = start.duration(to: now).components
@@ -235,6 +241,10 @@ private func matchesElement(_ condition: Object, _ item: Object, _ kind: String)
         "elapsedMs": duration.seconds * 1000 + duration.attoseconds / 1_000_000_000_000_000,
         "observation": observation,
       ]
+      if let observationError {
+        result["isError"] = true
+        result["error"] = observationError
+      }
       result["screenshot"] = observation.removeValue(forKey: "screenshot")
       result["observation"] = observation
       result["axText"] = observation["axText"]
