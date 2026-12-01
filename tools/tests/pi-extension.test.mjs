@@ -391,6 +391,46 @@ function renderCard(toolName, args, result, options = {}) {
   return component.render(options.width ?? 76).join("\n");
 }
 
+nodeTest("menu cards show the requested title path and the matched result path", () => {
+  const path = ["File", "Export", "PDF..."];
+  const action = { type: "select_menu", path };
+  const requested = /select_menu File › Export › PDF\.\.\./;
+  for (const input of [{ action }, { actions: [action] }]) {
+    const card = renderCard(
+      "macuse_act",
+      { windowId: 7, ...input },
+      {
+        content: [],
+        details: {
+          macuse: {
+            steps: [{ type: "select_menu", status: "ok", matchedPath: ["File", "Export", "PDF…"] }],
+          },
+        },
+        isError: false,
+      },
+    );
+    assert.match(card, requested);
+    assert.match(card, /select_menu File › Export › PDF…/);
+  }
+});
+
+nodeTest("extras cards show the scope, item count, and owner without window metadata", () => {
+  const scope = "extras";
+  const owner = { appName: "Fixture", pid: 42 };
+  const elements = [
+    { ...owner, ref: "e1", title: "First" },
+    { ...owner, ref: "e2", title: "Second" },
+  ];
+  const card = renderCard(
+    "macuse_observe",
+    { scope },
+    { content: [], details: { macuse: { scope, elements } }, isError: false },
+  );
+  assert.match(card, /menu bar extras/);
+  assert.match(card, /2 menu bar extras · Fixture · PID 42/);
+  assert.doesNotMatch(card, /window #/);
+});
+
 for (const toolName of [
   "macuse_observe",
   "macuse_act",

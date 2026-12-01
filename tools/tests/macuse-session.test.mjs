@@ -86,10 +86,12 @@ nodeTest(
     assert.deepEqual(calls, []);
   },
 );
+
 nodeTest("observe requires a target unless using the default display", async () => {
   const { session, calls } = fixture({});
-  for (const input of [{}, { scope: "menubar" }]) {
+  for (const input of [{}, { scope: "window" }, { scope: "menubar" }]) {
     const result = await session.callTool("macuse_observe", input);
+    assert.equal(result.isError, true);
     assert.equal(result.details.macuse.outcome, "not_dispatched");
   }
   assert.deepEqual(calls, []);
@@ -97,6 +99,108 @@ nodeTest("observe requires a target unless using the default display", async () 
   assert.equal(result.isError, false);
   assert.deepEqual(calls, [{ method: "observe", params: { scope: "display" } }]);
 });
+
+nodeTest("the session forwards select_menu without rewriting path titles", async () => {
+  const { session, calls } = fixture({ steps: [{ status: "ok" }] });
+  const action = { type: "select_menu", path: ["File", "Export", "PDF..."] };
+  const result = await session.callTool("macuse_act", {
+    windowId: 7,
+    allowMutating: true,
+    safetyNote: "Fixture window 7: select File › Export › PDF... once.",
+    action,
+  });
+  assert.equal(result.isError, false, JSON.stringify(result.content));
+  assert.deepEqual(calls, [
+    {
+      method: "act",
+      params: {
+        windowId: 7,
+        allowMutating: true,
+        safetyNote: "Fixture window 7: select File › Export › PDF... once.",
+        actions: [action],
+      },
+    },
+  ]);
+});
+
+nodeTest("an invalid select_menu path refuses the whole batch before dispatch", async () => {
+  const { session, calls } = fixture({});
+  for (const path of [["File"], ["File", ""], ["File", 7], "File › Export"]) {
+    const result = await session.callTool("macuse_act", {
+      ...approval,
+      windowId: 7,
+      actions: [press, { type: "select_menu", path }],
+    });
+    assert.equal(result.isError, true, JSON.stringify(path));
+    assert.equal(result.details.macuse.dispatched, false);
+    assert.equal(result.details.macuse.outcome, "not_dispatched");
+  }
+  assert.deepEqual(calls, []);
+});
+
+nodeTest(
+  "the session forwards extras observations without a target or with an owner filter",
+  async () => {
+    const { session, calls } = fixture({
+      scope: "extras",
+      elements: [],
+      snapshotId: "extras-snapshot",
+    });
+    const inputs = [
+      { scope: "extras", screenshot: false, ocr: false },
+      { scope: "extras", app: "Fixture" },
+      { scope: "extras", pid: 42 },
+    ];
+    for (const input of inputs) {
+      const result = await session.callTool("macuse_observe", input);
+      assert.equal(result.isError, false, JSON.stringify(result.content));
+      assert.equal(result.details.macuse.snapshotId, "extras-snapshot");
+    }
+    assert.deepEqual(
+      calls,
+      inputs.map((params) => ({ method: "observe", params })),
+    );
+  },
+);
+
+nodeTest(
+  "extras observations refuse a window, display, or image request before dispatch",
+  async () => {
+    const { session, calls } = fixture({});
+    for (const [field, value] of /** @type {const} */ ([
+      ["windowId", 7],
+      ["displayId", 1],
+      ["screenshot", true],
+      ["ocr", true],
+      ["saveImagePath", "extras.png"],
+    ])) {
+      const result = await session.callTool("macuse_observe", { scope: "extras", [field]: value });
+      assert.equal(result.isError, true, field);
+      assert.equal(result.details.macuse.dispatched, false);
+      assert.equal(result.details.macuse.outcome, "not_dispatched");
+      assert.ok(result.content.some((line) => line.type === "text" && line.text.includes(field)));
+    }
+    assert.deepEqual(calls, []);
+  },
+);
+
+nodeTest(
+  "the session forwards extras press and action without window or owner arguments",
+  async () => {
+    const { session, calls } = fixture({ steps: [{ status: "ok" }] });
+    const actions = [press, { type: "action", ref: "e2", name: "AXPress" }];
+    const params = { snapshotId: "extras-snapshot", ...approval, actions };
+    const result = await session.callTool("macuse_act", params);
+    assert.equal(result.isError, false, JSON.stringify(result.content));
+    assert.deepEqual(calls, [
+      {
+        method: "act",
+        params: { ...params, safetyNote: params.safetyNote.trim() },
+      },
+    ]);
+  },
+);
+
 nodeTest("partial and transport failures preserve evidence without replay", async () => {
   const steps = [{ status: "ok" }, { status: "failed", dispatched: true, outcome: "unknown" }];
   const batch = fixture({ steps, completedCount: 1 });

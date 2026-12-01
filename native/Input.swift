@@ -55,6 +55,30 @@ func sameValue(_ a: Any?, _ b: Any?) -> Bool {
   throw RPCError(
     .verificationFailed, "Could not verify key focus on target; no keyboard input posted.")
 }
+@MainActor private func checkRecipient(
+  _ w: NativeWindow, allowFocus: Bool,
+  refusal: String =
+    "Menu command targets another key window. Use allowFocus: true to authorize focus."
+) async throws {
+  let app = appAX(w.pid)
+  let recipient =
+    axElement(app, kAXFocusedWindowAttribute) ?? axElement(app, kAXMainWindowAttribute)
+  let ambiguous = recipient == nil && ((try? Discovery().windows(w.app).count) ?? 2) > 1
+  if ambiguous || recipient.map({ !CFEqual($0, w.el) }) == true {
+    guard allowFocus else {
+      throw RPCError(.focusRequired, refusal)
+    }
+    try await focusWindow(w)
+  }
+}
+func dispatchExtra(_ kind: String, _ p: Object, _ extra: Extra) throws -> Object {
+  let name = try kind == "press" ? kAXPressAction : p.string("name")
+  guard actionNames(extra.stored.el).contains(name) else {
+    throw RPCError(.unsupportedAction, "Extras item does not advertise \(name).")
+  }
+  try performAX(extra.stored.el, name)
+  return ["dispatched": true, "verified": false]
+}
 private func modifiers(_ p: Object) throws -> NSEvent.ModifierFlags {
   guard let raw = p["modifiers"] else { return [] }
   guard let names = raw as? [String] else {
@@ -309,7 +333,7 @@ private func launch(_ p: Object) async throws -> Object {
     return [:]
   }
   guard let w else { throw RPCError(.invalidArgument, "Action needs an exact window target.") }
-  let prior = try (p["snapshotId"] as? String).map(store.get)
+  let prior = try (p["snapshotId"] as? String).map { try store.get($0).requireWindow() }
   try prior?.validate(w)
   func reference(_ key: String) throws -> StoredElement {
     guard let prior else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }
@@ -317,17 +341,33 @@ private func launch(_ p: Object) async throws -> Object {
   }
   let allow = try p.flag("allowFocus")
   switch kind {
-  case "press", "action", "set_value", "set_selected_text", "focus_element", "scroll_to_visible":
+  case "select_menu":
+    guard let path = p["path"] as? [String], path.count >= 2 else {
+      throw RPCError(.invalidArgument, "Expected a menu path with at least two titles.")
+    }
+    try await checkRecipient(w, allowFocus: allow)
+    let cmd = try resolveMenuCommand(path: path, pid: w.pid)
+    try await checkRecipient(w, allowFocus: false)
+    try performAX(cmd.el, kAXPressAction)
+    return ["matchedPath": cmd.matchedPath, "dispatched": true, "verified": false]
+  case "press", "action":
+    var ref = try reference("ref")
+    let menuCommand =
+      try prior?.menuBar != nil && ref.role == kAXMenuItemRole && submenu(of: ref.el) == nil
+    if menuCommand {
+      try await checkRecipient(w, allowFocus: allow)
+      ref = try reference("ref")
+    }
+    let name = try kind == "press" ? kAXPressAction : p.string("name")
+    guard name == kAXPressAction || actionNames(ref.el).contains(name) else {
+      throw RPCError(.unsupportedAction, "Unlisted AX action.")
+    }
+    if menuCommand { try await checkRecipient(w, allowFocus: false) }
+    try performAX(ref.el, name)
+  case "set_value", "set_selected_text", "focus_element", "scroll_to_visible":
     let ref = try reference("ref")
     let el = ref.el
     switch kind {
-    case "press": try performAX(el, kAXPressAction)
-    case "action":
-      let name = try p.string("name")
-      guard name == kAXPressAction || actionNames(el).contains(name) else {
-        throw RPCError(.unsupportedAction, "Unlisted AX action.")
-      }
-      try performAX(el, name)
     case "focus_element": try setAX(el, kAXFocusedAttribute, kCFBooleanTrue)
     case "scroll_to_visible": try performAX(el, "AXScrollToVisible")
     case "set_selected_text":
@@ -359,19 +399,11 @@ private func launch(_ p: Object) async throws -> Object {
     try await PointerTarget(w).pointer(kind, p, reference)
     return ["dispatched": true, "verified": false]
   case "type", "key", "paste":
-    let appEl = appAX(w.pid)
-    let keyWindow = axElement(appEl, kAXFocusedWindowAttribute) ?? axElement(appEl, kAXMainWindowAttribute)
-    let ambiguousKey =
-      keyWindow == nil && ((try? Discovery().windows(w.app).count) ?? 2) > 1
-    if ambiguousKey || (keyWindow.map { !CFEqual($0, w.el) } == true) {
-      guard allow else {
-        throw RPCError(
-          .focusRequired,
-          "Keyboard input goes to another key window. Use set_value/set_selected_text, agent_browser for web pages, or allowFocus: true."
-        )
-      }
-      try await focusWindow(w)
-    }
+    try await checkRecipient(
+      w, allowFocus: allow,
+      refusal:
+        "Keyboard input goes to another key window. Use set_value/set_selected_text, agent_browser for web pages, or allowFocus: true."
+    )
     if p["ref"] != nil {
       let ref = try reference("ref")
       guard let focused = axElement(appAX(w.pid), kAXFocusedUIElementAttribute),
