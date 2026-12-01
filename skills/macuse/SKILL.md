@@ -18,7 +18,7 @@ Operate native macOS apps and desktop surfaces in the background without moving 
 Primary native tools (5, active by default in Pi unless deferred by host `toolExposure`; exposed directly in MCP):
 
 - `macuse_list` — List apps, windows (with `windowId`, `pid`, bounds, z-order), displays, and permission status.
-- `macuse_observe` — Read a pinned window's Accessibility tree (`snapshotId` + `e1..eN` refs), app menu bar, or display, with optional `screenshot` and Vision `ocr`.
+- `macuse_observe` — Read a pinned window's Accessibility tree (`snapshotId` + `e1..eN` refs), app menu bar, menu bar extras, or display. Window and display capture can include `screenshot` and Vision `ocr`.
 - `macuse_act` — Execute 1–25 authorized actions sequentially with `allowMutating: true` and `safetyNote`, plus optional post-action observation/screenshot/OCR.
 - `macuse_wait` — Poll for a window or AX condition (`window_present`, `window_absent`, `title_contains`, `document_contains`, `element_present`, `element_absent`, `element_value`, `element_enabled`) without mutating state.
 - `macuse_reset` — Clear held snapshots (or `restart: true` to restart `MacuseHelper.app`). Never undoes GUI actions.
@@ -96,7 +96,9 @@ Use `macuse_observe` with `screenshot: true` and/or `ocr: true` for Canvas, Elec
 ### 5. System-wide surfaces & window geometry
 
 - **Background app launch:** `launch_app` (`{ type: "launch_app", app, activate: false, newInstance: false }`) opens apps in the background by default; set `newInstance: true` to isolate a fresh app instance from one the user is actively using.
-- **System UI:** `macuse_list` includes `.accessory` apps (Dock, Control Center, Notification Center, Menu Bar extras, Spotlight). Use `scope: "menubar"` in `macuse_observe` to inspect an app's menu bar, or `scope: "display"` (with optional `displayId`) to capture a full display.
+- **App menu commands:** Observe the pinned window with `scope: "menubar"`, then use `{ "type": "select_menu", "path": ["File", "Export", "PDF…"] }` with the same window. Copy the localized menu titles. A menu command can affect the app's key window, so it fails with `focus_required` if macuse cannot route it to the intended window without an authorized focus change. Verify the effect after dispatch. Menu items may include shortcut metadata (`cmdChar`, `cmdModifiers`, `cmdVirtualKey`, `cmdGlyph`).
+- **Menu bar extras:** Observe with `{ "scope": "extras" }`, optionally filtered by owner `app` or `pid`. Inspect the item's owner and use its fresh `snapshotId` and `ref` with `press` or a listed `action`; no `windowId` is needed. This scope is Accessibility only: no screenshots, OCR, or `saveImagePath`.
+- **Displays:** Use `scope: "display"` (with optional `displayId`) to capture a full display.
 - **Window geometry:** `window_move` (`x`, `y`), `window_resize` (`width`, `height`), `window_minimize` (`minimized`), `window_close` (presses `AXCloseButton`), and `window_focus` (requires `allowFocus: true`). `sleep` pauses `0`–`5000` ms inside a batch.
 
 ## Safety, errors & recovery

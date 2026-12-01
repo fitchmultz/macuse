@@ -8,12 +8,14 @@ struct LaunchConfig {
     var bundleId: String
     var titlePrefix: String
     var twoWindows: Bool
+    var statusItemTitle: String?
 
     static func parse(arguments: [String]) -> LaunchConfig {
         var stateFile: String?
         var bundleId = Bundle.main.bundleIdentifier ?? "com.macuse.actuator-fixture"
         var titlePrefix = "MAC-203 Fixture"
         var twoWindows = true
+        var statusItemTitle: String?
 
         var index = 1
         while index < arguments.count {
@@ -36,6 +38,11 @@ struct LaunchConfig {
                 }
             case "--two-windows":
                 twoWindows = true
+            case "--status-item":
+                if index + 1 < arguments.count {
+                    statusItemTitle = arguments[index + 1]
+                    index += 1
+                }
             case "--single-window":
                 twoWindows = false
             default:
@@ -47,7 +54,8 @@ struct LaunchConfig {
             stateFile: stateFile,
             bundleId: bundleId,
             titlePrefix: titlePrefix,
-            twoWindows: twoWindows
+            twoWindows: twoWindows,
+            statusItemTitle: statusItemTitle
         )
     }
 }
@@ -74,6 +82,9 @@ struct WindowBState: Encodable {
 struct FixtureState: Encodable {
     let pid: Int32
     let bundleId: String
+    let menuInvocations: Int
+    let lastMenuCommand: String
+    let lastMenuWindowTitle: String
     let windowA: WindowAState
     let windowB: WindowBState
 }
@@ -179,6 +190,10 @@ final class TrackedScrollView: NSScrollView {
 final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate {
     private let config: LaunchConfig
     private var signalSources: [DispatchSourceSignal] = []
+    private var statusItem: NSStatusItem?
+    private var menuInvocations = 0
+    private var lastMenuCommand = ""
+    private var lastMenuWindowTitle = ""
 
     // Legacy single-window state
     private var legacyWindow: NSWindow?
@@ -211,10 +226,20 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installSignalHandlers()
-        if config.twoWindows {
-            setupTwoWindows()
+        if let title = config.statusItemTitle {
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            item.button?.title = title
+            item.button?.setAccessibilityTitle(title)
+            item.button?.target = self
+            item.button?.action = #selector(invoked(_:))
+            statusItem = item
         } else {
-            setupSingleWindow()
+            installMenu()
+            if config.twoWindows {
+                setupTwoWindows()
+            } else {
+                setupSingleWindow()
+            }
         }
         writeState()
         print("{\"ready\":true,\"pid\":\(ProcessInfo.processInfo.processIdentifier)}")
@@ -222,6 +247,31 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    private func installMenu() {
+        let main = NSMenu()
+        let appMenu = main.addItem(withTitle: "Application", action: nil, keyEquivalent: "")
+        appMenu.submenu = NSMenu()
+        let fixture = NSMenu(title: "Fixture")
+        fixture.autoenablesItems = false
+        main.addItem(withTitle: fixture.title, action: nil, keyEquivalent: "").submenu = fixture
+        let export = NSMenu(title: "Export")
+        fixture.addItem(withTitle: export.title, action: nil, keyEquivalent: "").submenu = export
+        export.addItem(withTitle: "PDF…", action: #selector(invoked(_:)), keyEquivalent: "p").target = self
+        for title in ["Disabled Item", "Duplicate", "Duplicate"] {
+            let item = fixture.addItem(withTitle: title, action: #selector(invoked(_:)), keyEquivalent: "")
+            item.target = self
+            item.isEnabled = title != "Disabled Item"
+        }
+        NSApp.mainMenu = main
+    }
+
+    @objc private func invoked(_ sender: AnyObject) {
+        menuInvocations += 1
+        lastMenuCommand = (sender as? NSMenuItem)?.title ?? statusItem?.button?.title ?? ""
+        lastMenuWindowTitle = NSApp.keyWindow?.title ?? ""
+        writeState()
+    }
 
     private func installSignalHandlers() {
         for sig in [SIGTERM, SIGINT] {
@@ -554,6 +604,9 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         let snapshot = FixtureState(
             pid: ProcessInfo.processInfo.processIdentifier,
             bundleId: config.bundleId,
+            menuInvocations: menuInvocations,
+            lastMenuCommand: lastMenuCommand,
+            lastMenuWindowTitle: lastMenuWindowTitle,
             windowA: WindowAState(
                 title: windowA?.title ?? "\(config.titlePrefix) User Active",
                 isKey: windowA?.isKeyWindow ?? false,

@@ -37,14 +37,14 @@ Always inspect `permissions` (`accessibility`, `screenCapture`) and pin the exac
 
 ## 2. `macuse_observe`
 
-Inspect a pinned window's Accessibility tree, an app's menu bar, or a display, with optional occlusion-proof screenshots and Apple Vision OCR. At least one of `windowId`, `pid`, `app`, `displayId`, or `scope: "display"` is required.
+Inspect a pinned window's Accessibility tree, an app's menu bar, menu bar extras, or a display. Pass `windowId`, `pid`, `app`, `displayId`, or set `scope` to `"display"` or `"extras"`.
 
 | Parameter           | Type    | Default    | Notes                                                                                                 |
 | ------------------- | ------- | ---------- | ----------------------------------------------------------------------------------------------------- |
 | `windowId`          | integer | —          | Preferred exact window target.                                                                        |
 | `pid` / `app`       | int/str | —          | Target app (fails with `ambiguous_target` if multiple apps or windows match).                         |
 | `displayId`         | integer | main       | Display ID for `scope: "display"` (defaults to `CGMainDisplayID()`).                                  |
-| `scope`             | string  | `"window"` | `"window"`, `"menubar"`, or `"display"`.                                                              |
+| `scope`             | string  | `"window"` | `"window"`, `"menubar"`, `"display"`, or `"extras"`.                                                  |
 | `includeAx`         | boolean | `true`     | Walk the AX tree and retain a `snapshotId` with `e1..eN` refs.                                        |
 | `compact`           | boolean | `true`     | Collapse anonymous single-child `AXGroup`/`AXSplitGroup`/`AXScrollArea` wrappers.                     |
 | `interactiveOnly`   | boolean | `false`    | Keep only interactive controls (buttons, inputs, links, tabs, menu items, etc.).                      |
@@ -73,7 +73,11 @@ Inspect a pinned window's Accessibility tree, an app's menu bar, or a display, w
 }
 ```
 
-**Snapshot retention:** `MacuseHelper.app` retains the 16 most recent snapshots per session. Each snapshot stores the window's `pid`, `processBirthToken`, `windowId`, `AXUIElement`, `document` (when present), and `frame` (`windowFrame`), plus element refs (`e1..eN`) — tolerating live window-title updates during a batch.
+**App menu bar:** Observe the target window with `scope: "menubar"` to get localized menu titles. Menu items can include shortcut metadata from macOS Accessibility: `cmdChar`, `cmdModifiers`, `cmdVirtualKey`, and `cmdGlyph`, when available.
+
+**Menu bar extras:** `{"scope": "extras"}` lists status items exposed by Accessibility. Optionally filter by owner `pid` or `app`. The result includes a `snapshotId` and `elements` with refs, owner information, and supported actions. `unavailable` lists owners that could not be read. This scope does not accept `windowId`, `displayId`, `screenshot: true`, `ocr: true`, or `saveImagePath`.
+
+**Snapshot retention:** `MacuseHelper.app` retains the 16 most recent snapshots per session. Window snapshots store the window's `pid`, `processBirthToken`, `windowId`, `AXUIElement`, `document` (when present), and `frame` (`windowFrame`), plus element refs (`e1..eN`) — tolerating live window-title updates during a batch. Extras snapshots pin each ref to the item and its owning process instead of a window.
 
 **Vision OCR coordinates:** Setting `ocr: true` captures the window or display even if `screenshot` is `false` and returns text boxes with `frame` (`x`, `y`, `width`, `height`) and `center` (`x`, `y`) in top-left **window-local logical points** — ready to pass directly into `macuse_act` `click`, `drag`, or `scroll`.
 
@@ -97,7 +101,7 @@ Execute one action (`action`) or a sequential batch of 1–25 actions (`actions`
 | `saveImagePath`            | string  | No           | Save post-action screenshot to a private (`0o600`) file without overwriting.                 |
 | `timeoutMs`                | integer | No           | Optional RPC deadline in milliseconds (`>= 1`).                                              |
 
-### Supported action types (19)
+### Supported action types (20)
 
 | Category                   | `type`              | Fields                                                                                                   | Behavior & focus contract                                                                                                                                                                                                                                                                                                        |
 | -------------------------- | ------------------- | -------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -107,6 +111,7 @@ Execute one action (`action`) or a sequential batch of 1–25 actions (`actions`
 |                            | `set_selected_text` | `ref`, `text`                                                                                            | Replaces `AXSelectedText`. Refuses `AXSecureTextField`.                                                                                                                                                                                                                                                                          |
 |                            | `focus_element`     | `ref`                                                                                                    | Sets `AXFocused = true` on element inside the window.                                                                                                                                                                                                                                                                            |
 |                            | `scroll_to_visible` | `ref`                                                                                                    | Performs `AXScrollToVisible`.                                                                                                                                                                                                                                                                                                    |
+| **App menu command**       | `select_menu`       | `path` (at least two non-empty titles)                                                                   | Presses the named menu command using Accessibility. Requires an exact window target and checks which window will receive the command.                                                                                                                                                                                            |
 | **Window-targeted Quartz** | `click`             | `ref` or `x`,`y`; optional `button` (`left`\|`right`\|`middle`), `clickCount`, `modifiers`, `durationMs` | Window-local `CGEvent.postToPid`; zero cursor warp. Left click on a non-key window of the _frontmost_ app requires `allowFocus: true`.                                                                                                                                                                                           |
 |                            | `drag`              | `fromRef` or `fromX`,`fromY`; `toRef` or `toX`,`toY`; optional `durationMs` (default `150`)              | Window-local mouse down → drag → up. Non-key window of the _frontmost_ app requires `allowFocus: true`.                                                                                                                                                                                                                          |
 |                            | `scroll`            | `ref` or `x`,`y`; `direction` (`up`\|`down`\|`left`\|`right`); optional `amount` (default `120` px)      | Window-local pixel scroll event via `postToPid`.                                                                                                                                                                                                                                                                                 |
@@ -120,6 +125,12 @@ Execute one action (`action`) or a sequential batch of 1–25 actions (`actions`
 |                            | `window_close`      | —                                                                                                        | Presses the window's `AXCloseButton`.                                                                                                                                                                                                                                                                                            |
 |                            | `window_focus`      | —                                                                                                        | Requires `allowFocus: true`. Activates app, raises window, sets `AXMain`, verifies key focus.                                                                                                                                                                                                                                    |
 | **Timing**                 | `sleep`             | `ms`                                                                                                     | Clamped to `0`–`5000` ms. Prefer `macuse_wait` for UI state changes.                                                                                                                                                                                                                                                             |
+
+### Menu commands and extras
+
+After observing an app's menu bar, use `{"type": "select_menu", "path": ["File", "Export", "PDF…"]}` with the pinned window. Copy the localized titles in order, from the top-level menu to the command. A trailing `...` can match `…` when there is no exact match. Missing, ambiguous, disabled, or submenu-only commands are refused. `select_menu` (and `press` or `action` on a menu command ref) can return `focus_required` if the command cannot reach the pinned window; use `allowFocus: true` only if changing key focus is authorized. A successful `select_menu` reports the actual `matchedPath`, `dispatched: true`, and `verified: false`. Observe or wait for the expected effect.
+
+For an extra, pass its fresh `snapshotId` with `{"type": "press", "ref": "e1"}` or a named `action` advertised by that item. Omit `windowId`; an optional owner `pid` or `app` must match the item. `observeAfter: true` reads extras again; image capture is unavailable.
 
 ### Batch example
 

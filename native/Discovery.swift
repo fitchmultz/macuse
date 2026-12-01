@@ -13,9 +13,31 @@ func processBirthToken(pid: pid_t) throws -> String {
   return "\(info.pbi_start_tvsec):\(info.pbi_start_tvusec)"
 }
 
-func ax(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+func axResult(_ element: AXUIElement, _ key: String) -> (AXError, CFTypeRef?) {
   var result: CFTypeRef?
-  return AXUIElementCopyAttributeValue(element, key as CFString, &result) == .success ? result : nil
+  let rc = AXUIElementCopyAttributeValue(element, key as CFString, &result)
+  return (rc, result)
+}
+func ax(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+  let (rc, value) = axResult(element, key)
+  return rc == .success ? value : nil
+}
+func readAX(_ element: AXUIElement, _ key: String) throws -> CFTypeRef? {
+  let (rc, value) = axResult(element, key)
+  if rc == .attributeUnsupported || rc == .noValue { return nil }
+  guard rc == .success else {
+    throw RPCError(
+      rc == .apiDisabled ? .permissionDenied : .actionFailed,
+      "Reading \(key) returned AX error \(rc.rawValue).")
+  }
+  return value
+}
+func childrenAX(_ el: AXUIElement) throws -> [AXUIElement] {
+  guard let value = try readAX(el, kAXChildrenAttribute) else { return [] }
+  guard let children = value as? [AXUIElement] else {
+    throw RPCError(.actionFailed, "AXChildren did not contain elements.")
+  }
+  return children
 }
 func axElement(_ element: AXUIElement, _ key: String) -> AXUIElement? {
   guard let v = ax(element, key), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
@@ -122,6 +144,25 @@ struct NativeWindow {
   }
 }
 
+struct ExtrasOwner {
+  let pid: pid_t, birth: String, bundleId: String?, appName: String?, root: AXUIElement
+}
+func extrasItems(under root: AXUIElement) throws -> [AXUIElement] {
+  var items = [AXUIElement]()
+  var seen: Set<AXUIElement> = [root]
+  func collect(_ parent: AXUIElement) throws {
+    for child in try childrenAX(parent) where seen.insert(child).inserted {
+      switch try readAX(child, kAXRoleAttribute) as? String {
+      case kAXMenuBarItemRole: items.append(child)
+      case kAXGroupRole: try collect(child)
+      default: break
+      }
+    }
+  }
+  try collect(root)
+  return items
+}
+
 struct Discovery {
   let apps = NSWorkspace.shared.runningApplications.filter {
     !$0.isTerminated && [.regular, .accessory].contains($0.activationPolicy)
@@ -213,6 +254,28 @@ struct Discovery {
         focused: focused.map { CFEqual($0, el) } ?? false,
         main: ax(el, kAXMainAttribute) as? Bool ?? false)
     }
+  }
+  func extrasOwners(_ p: Object) throws -> (owners: [ExtrasOwner], unavailable: [Object]) {
+    let targets = try p["pid"] != nil || p["app"] != nil ? [resolveApp(p)] : apps
+    var owners = [ExtrasOwner]()
+    var unavailable = [Object]()
+    for app in targets {
+      let pid = app.processIdentifier
+      do {
+        guard let value = try readAX(appAX(pid), kAXExtrasMenuBarAttribute) else { continue }
+        guard CFGetTypeID(value) == AXUIElementGetTypeID() else {
+          throw RPCError(.actionFailed, "Invalid AXExtrasMenuBar root.")
+        }
+        owners.append(
+          try ExtrasOwner(
+            pid: pid, birth: processBirthToken(pid: pid),
+            bundleId: app.bundleIdentifier, appName: app.localizedName, root: value as! AXUIElement)
+        )
+      } catch let error as RPCError {
+        unavailable.append(["pid": pid, "error": error.json])
+      }
+    }
+    return (owners, unavailable)
   }
   func resolveWindow(_ p: Object) throws -> NativeWindow {
     try requireAX()

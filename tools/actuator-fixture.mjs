@@ -32,6 +32,9 @@ import { fileURLToPath } from "node:url";
  * @typedef {{
  *   pid: number,
  *   bundleId: string,
+ *   menuInvocations: number,
+ *   lastMenuCommand: string,
+ *   lastMenuWindowTitle: string,
  *   windowA: FixtureWindowAState,
  *   windowB: FixtureWindowBState,
  * }} FixtureState
@@ -40,6 +43,7 @@ import { fileURLToPath } from "node:url";
 /**
  * @typedef {{
  *   twoWindows?: boolean | undefined,
+ *   statusItemTitle?: string | undefined,
  *   titlePrefix?: string | undefined,
  *   bundleId?: string | undefined,
  * }} StartActuatorFixtureOptions
@@ -111,6 +115,9 @@ export function isFixtureState(value) {
     isRecord(value) &&
     typeof value.pid === "number" &&
     typeof value.bundleId === "string" &&
+    typeof value.menuInvocations === "number" &&
+    typeof value.lastMenuCommand === "string" &&
+    typeof value.lastMenuWindowTitle === "string" &&
     isWindowAState(value.windowA) &&
     isWindowBState(value.windowB)
   );
@@ -233,7 +240,7 @@ function buildInfoPlist(bundleId) {
 
 /**
  * Build CLI arguments for the fixture binary.
- * @param {{ twoWindows: boolean, stateFile: string, bundleId: string, titlePrefix: string }} config
+ * @param {{ twoWindows: boolean, stateFile: string, bundleId: string, titlePrefix: string, statusItemTitle: string | undefined }} config
  * @returns {string[]}
  */
 function buildLaunchArgs(config) {
@@ -245,6 +252,7 @@ function buildLaunchArgs(config) {
     config.bundleId,
     "--title-prefix",
     config.titlePrefix,
+    ...(config.statusItemTitle === undefined ? [] : ["--status-item", config.statusItemTitle]),
   ];
 }
 
@@ -312,7 +320,13 @@ export async function startActuatorFixture(options = {}) {
     await mkdir(join(contents, "MacOS"), { recursive: true });
     await writeFile(join(contents, "Info.plist"), buildInfoPlist(app));
     await compileFixture(binary);
-    const args = buildLaunchArgs({ twoWindows, stateFile, bundleId: app, titlePrefix });
+    const args = buildLaunchArgs({
+      twoWindows,
+      stateFile,
+      bundleId: app,
+      titlePrefix,
+      statusItemTitle: options.statusItemTitle,
+    });
     child = spawn(await realpath(binary), args, { stdio: ["ignore", "pipe", "pipe"] });
     const proc = child;
     let stderr = "";
@@ -358,4 +372,9 @@ export async function startTwoWindowFixture(options = {}) {
     titlePrefix: options.titlePrefix,
     bundleId: options.bundleId,
   });
+}
+
+/** @param {string} title */
+export function startStatusItemFixture(title) {
+  return startActuatorFixture({ statusItemTitle: title });
 }

@@ -10,7 +10,7 @@ This policy governs `macuse` v1.0 across Pi, CLI, and MCP clients.
 - The user's request or standing authorization supplies permission for the operations it covers, including authorized setup and access needed for the task. Do not ask repeatedly for steps already covered.
 - **Exact user authorization is required** for purchases, sends/posts, deletes, installs, and account, security, or privacy changes. Ask whenever authority is missing or the target, effect, or risk materially changes.
 - **Hand off to the user** for credential or authentication entry/changes, security-warning bypasses, consequential financial transactions, and high-impact sensitive-domain decisions. Do not infer authority from an already-signed-in session or an exposed button.
-- **Never act in an ambiguous window.** If `macuse_list` or `macuse_observe` returns `ambiguous_target` or uncertain identity, inspect and pin an exact `windowId` before acting.
+- **Never act on an ambiguous target.** Pin an exact `windowId` for a window or app menu command. For a menu bar extra, inspect the item's owner, then use its fresh `snapshotId` and `ref`.
 
 ## Observe, pin, act, verify
 
@@ -28,6 +28,7 @@ This policy governs `macuse` v1.0 across Pi, CLI, and MCP clients.
 
 - `macuse` never warps the hardware cursor and never silently restores focus to hide an interruption.
 - `window_focus` and focus-promoting overrides require explicit `allowFocus: true`. Use `allowFocus: true` only when raising the target or changing key focus is covered by the user's authorization.
+- App menu commands (`select_menu` or acting on a menu command ref) check that the intended window can receive the command. Use the exact observed menu path and verify the effect after dispatch. For extras, use `press` or a named action advertised by the observed item; a status item may open system or privacy controls, and the user's authorization still determines what may change.
 - Every `macuse_act` step reports `focusBefore`, `focusAfter`, and `focusChanged`. Report observed focus changes honestly; equal before/after endpoints alone do not prove no transient interruption occurred, and macuse makes no universal focus-isolation guarantee across every macOS app.
 
 ## Secure fields, text input, and clipboard safety

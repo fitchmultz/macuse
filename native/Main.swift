@@ -2,6 +2,11 @@ import AppKit
 import Darwin
 
 @MainActor private func observe(_ p: Object, _ store: SnapshotStore) async throws -> Object {
+  if p["scope"] as? String == "extras" {
+    var result = try extrasSnapshot(p, store)
+    result["axText"] = result.removeValue(forKey: "text")
+    return result
+  }
   let display = p["scope"] as? String == "display" || p["displayId"] != nil
   let w = try display ? nil : Discovery().resolveWindow(p)
   var result: Object = [:]
@@ -53,10 +58,24 @@ private func failedStep(_ error: RPCError) -> String {
   var steps = [Object]()
   var target = p
   var pinned: NativeWindow?
-  if target["windowId"] == nil, let id = p["snapshotId"] as? String {
-    let prior = try store.get(id)
-    target["windowId"] = prior.windowId
-    if target["pid"] == nil { target["pid"] = prior.pid }
+  var extras: ExtrasSnapshot?
+  if let id = p["snapshotId"] as? String {
+    switch try store.get(id) {
+    case .window(let prior):
+      if target["windowId"] == nil {
+        target["windowId"] = prior.windowId
+        if target["pid"] == nil { target["pid"] = prior.pid }
+      }
+    case .extras(let snapshot):
+      guard target["windowId"] == nil, target["displayId"] == nil,
+        try !p.flag("screenshotAfter"), try !p.flag("ocrAfter")
+      else {
+        throw RPCError(
+          .invalidArgument, "Extras actions cannot target a window or capture a screenshot.")
+      }
+      extras = snapshot
+      target["scope"] = "extras"
+    }
   }
   func report(completed: Int) -> Object {
     let before = steps.first?["focusBefore"] as? Object
@@ -71,26 +90,44 @@ private func failedStep(_ error: RPCError) -> String {
     ]
   }
   for (kind, action) in typedActions {
-    var w: NativeWindow?
+    var pid: pid_t?
     var before: Object?
     do {
-      if kind != "sleep" && kind != "launch_app" {
-        w = try Discovery().resolveWindow(target)
-        if let w {
-          if let pinned, w.birth != pinned.birth || !CFEqual(w.el, pinned.el) {
+      let details: Object
+      if let extras {
+        guard ["press", "action"].contains(kind) else {
+          throw RPCError(
+            .invalidArgument, "Extras support only press or action on an observed ref.")
+        }
+        let ref = try action.string("ref")
+        pid = extras.elements[ref]?.owner.pid
+        before = focusState(pid)
+        let filter: pid_t? = try p["pid"] == nil ? nil : p.integer("pid")
+        let extra = try extras.resolveExtra(ref, pidFilter: filter)
+        if let app = p["app"] {
+          _ = try Discovery().resolveApp(["app": app, "pid": extra.owner.pid])
+        }
+        details = try dispatchExtra(kind, action, extra)
+      } else {
+        var w: NativeWindow?
+        if kind != "sleep" && kind != "launch_app" {
+          let live = try Discovery().resolveWindow(target)
+          if let pinned, live.birth != pinned.birth || !CFEqual(live.el, pinned.el) {
             throw RPCError(.targetChanged, "Target window changed during batch.")
           }
-          pinned = w
-          target["pid"] = w.pid
-          target["windowId"] = w.id
+          w = live
+          pinned = live
+          pid = live.pid
+          target["pid"] = live.pid
+          target["windowId"] = live.id
         }
+        before = focusState(pid)
+        var args = action
+        args["allowFocus"] = p["allowFocus"]
+        args["snapshotId"] = p["snapshotId"]
+        details = try await dispatchAction(kind, args, w, store)
       }
-      before = focusState(w?.pid)
-      var args = action
-      args["allowFocus"] = p["allowFocus"]
-      args["snapshotId"] = p["snapshotId"]
-      let details = try await dispatchAction(kind, args, w, store)
-      let after = focusState(w?.pid)
+      let after = focusState(pid)
       steps.append(
         details.merging([
           "type": kind, "status": "ok", "focusBefore": nullable(before), "focusAfter": after,
@@ -98,7 +135,7 @@ private func failedStep(_ error: RPCError) -> String {
         ]) { a, _ in a })
     } catch {
       let e = errorFor(error)
-      let after = focusState(w?.pid)
+      let after = focusState(pid)
       steps.append([
         "type": kind, "status": failedStep(e), "error": e.json, "focusBefore": nullable(before),
         "focusAfter": after,
@@ -164,9 +201,11 @@ private func matchesElement(_ condition: Object, _ item: Object, _ kind: String)
   guard timeout >= 0 else { throw RPCError(.invalidArgument, "Negative timeout.") }
   let deadline = start.advanced(by: .milliseconds(timeout))
   let transient = SnapshotStore()
-  var expected: (Snapshot, StoredElement)?
+  if let id = p["snapshotId"] as? String { _ = try store.get(id).requireWindow() }
+  if let id = condition["snapshotId"] as? String { _ = try store.get(id).requireWindow() }
+  var expected: (WindowSnapshot, StoredElement)?
   if condition["ref"] != nil {
-    let s = try store.get(condition.string("snapshotId"))
+    let s = try store.get(condition.string("snapshotId")).requireWindow()
     guard let e = try s.elements[condition.string("ref")] else {
       throw RPCError(.staleSnapshot, "Unknown condition ref.")
     }
@@ -206,7 +245,7 @@ private func matchesElement(_ condition: Object, _ item: Object, _ kind: String)
       if let w = window {
         if let expected { try expected.0.validate(w) }
         let scan = try snapshot(["compact": false], w, transient)
-        let s = try transient.get(scan.string("snapshotId"))
+        let s = try transient.get(scan.string("snapshotId")).requireWindow()
         let items = scan["elements"] as? [Object] ?? []
         let item = try items.first { item in
           if let expected {
@@ -237,7 +276,7 @@ private func matchesElement(_ condition: Object, _ item: Object, _ kind: String)
       do {
         observation.merge(try await observe(target, store)) { _, new in new }
         if let matchedAx, let postId = observation["snapshotId"] as? String,
-          let postSnap = try? store.get(postId),
+          let postSnap = try? store.get(postId).requireWindow(),
           let postItems = observation["elements"] as? [Object],
           let rebound = postItems.first(where: { item in
             guard let ref = item["ref"] as? String, let actual = postSnap.elements[ref] else {
@@ -285,7 +324,9 @@ private func matchesElement(_ condition: Object, _ item: Object, _ kind: String)
       promptScreenCapture: params.flag("promptScreenCapture"))
   case "list": return try list(params)
   case "observe": return try await observe(params, store)
-  case "snapshot": return try snapshot(params, Discovery().resolveWindow(params), store)
+  case "snapshot":
+    if params["scope"] as? String == "extras" { return try extrasSnapshot(params, store) }
+    return try snapshot(params, Discovery().resolveWindow(params), store)
   case "screenshot":
     let w =
       try params["scope"] as? String == "display" || params["displayId"] != nil

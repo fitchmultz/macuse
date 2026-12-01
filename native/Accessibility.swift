@@ -19,11 +19,62 @@ func axScalar(_ el: AXUIElement) -> Any? {
   if let n = v as? NSNumber { return n }
   return nil
 }
+func submenu(of item: AXUIElement) throws -> AXUIElement? {
+  try childrenAX(item).first { try readAX($0, kAXRoleAttribute) as? String == kAXMenuRole }
+}
+func resolveMenuCommand(path: [String], pid: pid_t) throws -> (
+  el: AXUIElement, matchedPath: [String]
+) {
+  guard path.count >= 2 else { throw RPCError(.invalidArgument, "Specify a menu and command.") }
+  guard let root = try readAX(appAX(pid), kAXMenuBarAttribute),
+    CFGetTypeID(root) == AXUIElementGetTypeID()
+  else { throw RPCError(.targetNotFound, "Menu bar unavailable for pid \(pid).") }
+  func ellipsis(_ title: String) -> String {
+    title.hasSuffix("...") ? String(title.dropLast(3)) + "…" : title
+  }
+  var el = (root as! AXUIElement)
+  var matched = [String]()
+  for (index, segment) in path.enumerated() {
+    let role = index == 0 ? kAXMenuBarItemRole : kAXMenuItemRole
+    let container = try index == 0 ? el : submenu(of: el)
+    var titles = [(el: AXUIElement, title: String)]()
+    for child in try container.map(childrenAX) ?? [] {
+      if try readAX(child, kAXRoleAttribute) as? String == role,
+        let title = try readAX(child, kAXTitleAttribute) as? String
+      {
+        titles.append((child, title))
+      }
+    }
+    var matches = titles.filter { $0.title == segment }
+    if matches.isEmpty { matches = titles.filter { ellipsis($0.title) == ellipsis(segment) } }
+    let parent = matched.last ?? "menu bar"
+    guard let item = matches.first else {
+      throw RPCError(
+        .targetNotFound, "No \(segment.debugDescription) under \(parent.debugDescription).")
+    }
+    guard matches.count == 1 else {
+      throw RPCError(
+        .ambiguousTarget,
+        "Multiple commands match \(segment.debugDescription) under \(parent.debugDescription).",
+        matches.map { $0.title })
+    }
+    matched.append(item.title)
+    el = item.el
+  }
+  guard try submenu(of: el) == nil, try readAX(el, kAXEnabledAttribute) as? Bool != false,
+    actionNames(el).contains(kAXPressAction)
+  else {
+    throw RPCError(
+      .unsupportedAction, "Command is disabled, a submenu, or does not advertise AXPress.")
+  }
+  return (el, matched)
+}
+
 struct StoredElement {
   let el: AXUIElement, role: String, enabled: Bool?, secure: Bool, inWebArea: Bool
 }
-struct Snapshot {
-  let snapshotId: String, pid: pid_t, birthToken: String, windowId: CGWindowID,
+struct WindowSnapshot {
+  let pid: pid_t, birthToken: String, windowId: CGWindowID,
     windowDocument: String?, windowFrame: CGRect?
   let windowElement: AXUIElement, menuBar: AXUIElement?, elements: [String: StoredElement]
   func validate(_ w: NativeWindow) throws {
@@ -77,18 +128,64 @@ private func isDescendant(_ el: AXUIElement, of root: AXUIElement) -> Bool {
   }
   return false
 }
+struct Extra {
+  let owner: ExtrasOwner, stored: StoredElement, subrole: String?
+}
+struct ExtrasSnapshot {
+  let elements: [String: Extra]
+
+  func resolveExtra(_ ref: String, pidFilter: pid_t?) throws -> Extra {
+    guard let extra = elements[ref] else {
+      throw RPCError(.staleSnapshot, "Unknown extras ref \(ref).")
+    }
+    let owner = extra.owner
+    let entry = extra.stored
+    guard pidFilter == nil || pidFilter == owner.pid else {
+      throw RPCError(.targetChanged, "Extras item belongs to a different process.")
+    }
+    guard let app = NSRunningApplication(processIdentifier: owner.pid), !app.isTerminated,
+      (try? processBirthToken(pid: owner.pid)) == owner.birth,
+      let root = axElement(appAX(owner.pid), kAXExtrasMenuBarAttribute), CFEqual(root, owner.root),
+      try extrasItems(under: root).contains(where: { CFEqual($0, entry.el) })
+    else { throw RPCError(.targetChanged, "Extras item or its owner changed. Observe again.") }
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(entry.el, &pid) == .success, pid == owner.pid,
+      try readAX(entry.el, kAXRoleAttribute) as? String == entry.role,
+      try readAX(entry.el, kAXSubroleAttribute) as? String == extra.subrole,
+      try readAX(entry.el, kAXEnabledAttribute) as? Bool == entry.enabled,
+      isSecure(entry.el) == entry.secure
+    else { throw RPCError(.targetChanged, "Extras element identity or state changed.") }
+    guard entry.enabled != false else {
+      throw RPCError(.unsupportedAction, "Extras item is disabled.")
+    }
+    return extra
+  }
+}
+enum Snapshot {
+  case window(WindowSnapshot)
+  case extras(ExtrasSnapshot)
+
+  func requireWindow() throws -> WindowSnapshot {
+    guard case .window(let w) = self else {
+      throw RPCError(.invalidArgument, "Window operation cannot use an extras snapshot.")
+    }
+    return w
+  }
+}
 final class SnapshotStore {
-  private var snapshots: [Snapshot] = []
+  private var snapshots: [(id: String, target: Snapshot)] = []
   func get(_ id: String) throws -> Snapshot {
-    guard let s = snapshots.first(where: { $0.snapshotId == id }) else {
+    guard let s = snapshots.first(where: { $0.id == id }) else {
       throw RPCError(.staleSnapshot, "Snapshot expired or unknown. Observe again.")
     }
-    return s
+    return s.target
   }
-  func retain(_ snapshot: Snapshot) {
-    snapshots.append(snapshot)
+  func retain(_ snapshot: Snapshot) -> String {
+    let id = UUID().uuidString
+    snapshots.append((id, snapshot))
     // Bound retained AXUIElement IPC handles in long sessions while keeping recent multi-window snapshots alive.
     if snapshots.count > 16 { snapshots.removeFirst() }
+    return id
   }
   func clear() -> Int {
     let count = snapshots.count
@@ -98,7 +195,7 @@ final class SnapshotStore {
 }
 private struct Tree {
   let compact: Bool, interactiveOnly: Bool, includeBounds: Bool, query: String?, maxDepth: Int,
-    maxElements: Int, focused: AXUIElement?
+    maxElements: Int, focused: AXUIElement?, menu: Bool
   var records = [Object](), refs = [String: StoredElement](), lines = [String](),
     seen = Set<AXUIElement>()
   var focusedRef: String?, truncated = false, emptyWebArea = false
@@ -158,6 +255,12 @@ private struct Tree {
       item["identifier"] = id
       item["value"] = value
       item["frame"] = frame?.json
+      if menu && role == kAXMenuItemRole {
+        item["cmdChar"] = ax(el, kAXMenuItemCmdCharAttribute) as? String
+        item["cmdModifiers"] = ax(el, kAXMenuItemCmdModifiersAttribute) as? NSNumber
+        item["cmdVirtualKey"] = ax(el, kAXMenuItemCmdVirtualKeyAttribute) as? NSNumber
+        item["cmdGlyph"] = ax(el, kAXMenuItemCmdGlyphAttribute) as? NSNumber
+      }
       records.append(item)
       if isFocused { focusedRef = ref }
       var parts = ["[\(ref)] \(role)"]
@@ -183,6 +286,77 @@ private struct Tree {
     }
   }
 }
+func extrasSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object {
+  guard p["windowId"] == nil, p["displayId"] == nil, try !p.flag("screenshot"), try !p.flag("ocr")
+  else {
+    throw RPCError(
+      .invalidArgument, "Extras observations cannot target a window, display, screenshot or OCR.")
+  }
+  try requireAX()
+  let limit = try p.int("maxElements", 600)
+  let bounds = try p.flag("includeBounds")
+  guard (1...2000).contains(limit) else {
+    throw RPCError(.invalidArgument, "maxElements must be 1...2000.")
+  }
+  let query = p["query"] as? String
+  var (owners, unavailable) = try Discovery().extrasOwners(p)
+  var records = [Object]()
+  var refs = [String: Extra]()
+  var lines = ["Extras"]
+  var truncated = false
+  inventory: for owner in owners {
+    do {
+      for el in try extrasItems(under: owner.root) {
+        let role = kAXMenuBarItemRole
+        let title = try readAX(el, kAXTitleAttribute) as? String
+        let description = try readAX(el, kAXDescriptionAttribute) as? String
+        let identifier = try readAX(el, kAXIdentifierAttribute) as? String
+        let subrole = try readAX(el, kAXSubroleAttribute) as? String
+        if let query,
+          ![title, description, identifier, role, subrole, owner.appName, owner.bundleId]
+            .contains(where: { $0?.localizedCaseInsensitiveContains(query) == true })
+        {
+          continue
+        }
+        guard records.count < limit else {
+          truncated = true
+          break inventory
+        }
+        let enabled = try readAX(el, kAXEnabledAttribute) as? Bool
+        let actions = actionNames(el)
+        let ref = "e\(records.count + 1)"
+        refs[ref] = Extra(
+          owner: owner,
+          stored: StoredElement(
+            el: el, role: role, enabled: enabled, secure: isSecure(el), inWebArea: false),
+          subrole: subrole)
+        var record: Object = [
+          "ref": ref, "pid": owner.pid, "bundleId": nullable(owner.bundleId),
+          "appName": nullable(owner.appName),
+          "role": role, "subrole": nullable(subrole), "title": nullable(title),
+          "description": nullable(description),
+          "identifier": nullable(identifier), "enabled": nullable(enabled), "actions": actions,
+        ]
+        if bounds { record["frame"] = axFrame(el)?.json }
+        records.append(record)
+        let label = [title, description, identifier].compactMap { $0 }.first { !$0.isEmpty } ?? ""
+        lines.append(
+          "[\(ref)] \(owner.appName ?? role) pid=\(owner.pid) \(label.debugDescription) (\(actions.joined(separator: ", ")))"
+        )
+      }
+    } catch let error as RPCError {
+      unavailable.append(["pid": owner.pid, "error": error.json])
+    }
+  }
+  let id = store.retain(.extras(ExtrasSnapshot(elements: refs)))
+  var result: Object = [
+    "scope": "extras", "snapshotId": id, "elements": records,
+    "text": lines.joined(separator: "\n"), "truncated": truncated,
+  ]
+  if !unavailable.isEmpty { result["unavailable"] = unavailable }
+  return result
+}
+
 func snapshot(_ p: Object, _ w: NativeWindow, _ store: SnapshotStore) throws -> Object {
   guard let wid = w.id else { throw RPCError(.targetChanged, "No verified window ID.") }
   let app = appAX(w.pid)
@@ -192,7 +366,7 @@ func snapshot(_ p: Object, _ w: NativeWindow, _ store: SnapshotStore) throws -> 
   var root = menuRoot ?? w.el
   var web = false
   if p["rootRef"] != nil {
-    let old = try store.get(p.string("snapshotId"))
+    let old = try store.get(p.string("snapshotId")).requireWindow()
     let entry = try old.resolve(p.string("rootRef"), w, enabledRequired: false)
     guard menu == (old.menuBar != nil) else {
       throw RPCError(.targetChanged, "Root scope changed.")
@@ -209,7 +383,8 @@ func snapshot(_ p: Object, _ w: NativeWindow, _ store: SnapshotStore) throws -> 
   let base = try Tree(
     compact: p.flag("compact", true), interactiveOnly: p.flag("interactiveOnly"),
     includeBounds: p.flag("includeBounds"), query: p["query"] as? String,
-    maxDepth: maxDepth, maxElements: limit, focused: axElement(app, kAXFocusedUIElementAttribute))
+    maxDepth: maxDepth, maxElements: limit, focused: axElement(app, kAXFocusedUIElementAttribute),
+    menu: menu)
   func enable() {
     _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
   }
@@ -227,12 +402,12 @@ func snapshot(_ p: Object, _ w: NativeWindow, _ store: SnapshotStore) throws -> 
     tree = base
     tree.walk(root, depth: 0, indent: 0, web: web)
   }
-  let id = UUID().uuidString
-  store.retain(
-    Snapshot(
-      snapshotId: id, pid: w.pid, birthToken: w.birth, windowId: wid,
-      windowDocument: w.document, windowFrame: w.frame,
-      windowElement: w.el, menuBar: menuRoot, elements: tree.refs))
+  let id = store.retain(
+    .window(
+      WindowSnapshot(
+        pid: w.pid, birthToken: w.birth, windowId: wid,
+        windowDocument: w.document, windowFrame: w.frame,
+        windowElement: w.el, menuBar: menuRoot, elements: tree.refs)))
   let header =
     "\(w.app.localizedName ?? "App") pid=\(w.pid) windowId=\(wid) \((w.title ?? "").debugDescription)"
     + (w.document.map { " document=\($0.debugDescription)" } ?? "")

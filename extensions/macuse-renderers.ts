@@ -54,14 +54,40 @@ const callBadges = (args: Evidence | undefined, theme: Theme): string[] => {
   );
 };
 
+const actionLabel = (
+  action: Evidence | undefined,
+  pathKey: "path" | "matchedPath",
+): string | undefined => {
+  const type = stringField(action, "type");
+  if (type !== "select_menu") {
+    return type;
+  }
+  const path = arrayField(action, pathKey)
+    .filter((segment) => typeof segment === "string")
+    .join(" › ");
+  return path === "" ? type : `${type} ${path}`;
+};
+
+const callOperation = (args: Evidence | undefined, action: Evidence | undefined): string => {
+  const batch = arrayField(args, "actions");
+  const [first] = batch;
+  if (batch.length === 1 && isRecord(first) && first.type === "select_menu") {
+    return actionLabel(first, "path") ?? "";
+  }
+  const condition = stringField(recordField(args, "condition"), "kind");
+  const scope = stringField(args, "scope") === "extras" ? "menu bar extras" : "";
+  return (
+    actionLabel(action, "path") ??
+    condition ??
+    (batch.length > 0 ? `${batch.length} actions` : scope)
+  );
+};
+
 const formatCall = (name: string, args: Evidence | undefined, theme: Theme): string => {
   const action = recordField(args, "action");
   const target = targetLabel(args);
   const targetText = target !== "" ? target : targetLabel(action);
-  const actionType = stringField(action, "type");
-  const condition = stringField(recordField(args, "condition"), "kind");
-  const count = arrayField(args, "actions").length;
-  const operation = actionType ?? condition ?? (count > 0 ? `${count} actions` : "");
+  const operation = callOperation(args, action);
   return [
     theme.fg("toolTitle", theme.bold(name)),
     targetText === "" ? "" : theme.fg("accent", targetText),
@@ -116,6 +142,17 @@ const mediaSummary = (meta: Evidence, imageCount: number): string[] => {
   ].filter(Boolean);
 };
 
+const extrasSummary = ({ scope, elements }: Evidence): string => {
+  if (scope !== "extras" || !Array.isArray(elements)) {
+    return "";
+  }
+  const items = elements.filter(isRecord);
+  const owners = [...new Set(items.map(targetLabel).filter(Boolean))];
+  const count = `${items.length} menu bar extra${items.length === 1 ? "" : "s"}`;
+  const owner = owners.length > 1 ? `${owners.length} owners` : owners[0];
+  return owner === undefined ? count : `${count} · ${owner}`;
+};
+
 const resultHeader = (
   meta: Evidence,
   theme: Theme,
@@ -124,7 +161,7 @@ const resultHeader = (
 ): string => {
   const window =
     recordField(meta, "window") ?? recordField(recordField(meta, "observation"), "window");
-  const target = targetLabel(window);
+  const target = window === undefined ? extrasSummary(meta) : targetLabel(window);
   return [
     resultStatus(meta, theme, context.isError),
     target === "" ? "" : theme.fg("accent", target),
@@ -139,10 +176,10 @@ const stepLine = (step: Evidence, theme: Theme, expanded: boolean): string => {
   const status = stringField(step, "status") ?? "status unavailable";
   const colors = { ok: "success", unknown: "warning" } as const;
   const color = status === "ok" || status === "unknown" ? colors[status] : "error";
-  const type = clipInline(stringField(step, "type") ?? "action", 28);
+  const action = clipInline(actionLabel(step, "matchedPath") ?? "action", expanded ? 200 : 72);
   const error = stringField(recordField(step, "error"), "message");
   return [
-    theme.fg("toolTitle", type),
+    theme.fg("toolTitle", action),
     theme.fg(color, clipInline(status, 24)),
     step.focusChanged === true ? theme.fg("warning", "[focus changed]") : "",
     error === undefined ? "" : theme.fg("error", clipInline(error, expanded ? 200 : 72)),

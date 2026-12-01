@@ -120,17 +120,23 @@ async function liveMcp() {
 async function main() {
   const { positionals, values } = parseArgs({
     allowPositionals: true,
-    options: { "mcp-only": { type: "boolean" }, help: { type: "boolean", short: "h" } },
+    options: {
+      "mcp-only": { type: "boolean" },
+      "skip-capture": { type: "boolean" },
+      help: { type: "boolean", short: "h" },
+    },
   });
   const [mode = "quick"] = positionals;
   if (values.help === true) {
     console.log(
-      "Usage: validate-macuse.mjs extension [--mcp-only] | quick | read-only | live-fixture | mcp",
+      "Usage: validate-macuse.mjs extension [--mcp-only] | quick | read-only | live-fixture [--skip-capture] | mcp",
     );
     return;
   }
   assert.ok(
-    positionals.length <= 1 && (values["mcp-only"] !== true || mode === "extension"),
+    positionals.length <= 1 &&
+      (values["mcp-only"] !== true || mode === "extension") &&
+      (values["skip-capture"] !== true || mode === "live-fixture"),
     "Invalid validation arguments",
   );
   switch (mode) {
@@ -165,7 +171,7 @@ async function main() {
       console.log(await liveMcp());
       break;
     case "live-fixture":
-      console.log(await liveFixture());
+      console.log(await liveFixture({ skipCapture: values["skip-capture"] === true }));
       break;
     default:
       throw new Error(`Unknown validation mode: ${mode}`);

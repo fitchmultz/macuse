@@ -10,6 +10,8 @@
 ## Unreleased
 
 - Fix Gemini requests failing with macuse enabled. The session still requires an observation target and exactly one of `action` or `actions` before dispatch.
+- Select a command by its localized app menu path with `select_menu`, with a focus check for the target window (MAC-204). Menu bar observation includes shortcut metadata when available.
+- Observe menu bar status items with `scope: "extras"` and use a fresh ref to act on the identified item's owner without a window target (MAC-205).
 - Require Pi 1.7.0 or later (PEA-240).
 
 - Restore original macuse screenshot bytes on GPT-6.2 Astra (`gpt-6.2-astra`) as on GPT-6 Astra, on the native OpenAI Responses and Codex Responses APIs. Its `auto` image detail also means original resolution.
