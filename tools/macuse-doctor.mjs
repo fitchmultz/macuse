@@ -226,7 +226,7 @@ async function main() {
   });
   if (values.help === true) {
     process.stdout.write(
-      `macuse doctor ${VERSION}\n\nUsage: macuse-doctor [--out <dir>] [--json] [--prompt]\n\nChecks the native MacuseHelper.app without changing app state or privacy settings.\n--prompt requests macOS Accessibility permission if the helper is not yet trusted.\nCodex is optional and checked only for Record & Replay and Computer History.\n`,
+      `macuse doctor ${VERSION}\n\nUsage: macuse-doctor [--out <dir>] [--json] [--prompt]\n\nChecks the native MacuseHelper.app without changing app state or privacy settings.\n--prompt requests macOS Accessibility and Screen Recording permissions if the helper does not yet have them.\nCodex is optional and checked only for Record & Replay and Computer History.\n`,
     );
     return;
   }
