@@ -77,6 +77,13 @@ struct WindowBState: Encodable {
     let rightClickCount: Int
     let scrollCount: Int
     let scrollOffset: Double
+    let sheetOpen: Bool
+    let sheetConfirmCount: Int
+    let sheetInputValue: String
+    let popoverOpen: Bool
+    let popoverActionCount: Int
+    let popupMenuCount: Int
+    let lastPopupCommand: String
 }
 
 struct FixtureState: Encodable {
@@ -187,7 +194,7 @@ final class TrackedScrollView: NSScrollView {
 }
 
 @MainActor
-final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate {
+final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate, NSPopoverDelegate {
     private let config: LaunchConfig
     private var signalSources: [DispatchSourceSignal] = []
     private var statusItem: NSStatusItem?
@@ -207,6 +214,11 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private var agentStatusLabel: NSTextField?
     private var agentCheckbox: NSButton?
     private var agentScrollView: TrackedScrollView?
+    private var activeSheet: NSWindow?
+    private var sheetInput: TrackedTextField?
+    private var activePopover: NSPopover?
+    private var popoverButton: NSButton?
+    private var menuButton: NSButton?
 
     private var userInputValue = ""
     private var windowABecameKeyCount = 0
@@ -218,6 +230,13 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private var scrollCount = 0
     private var scrollOffset: Double = 0
     private var sawBoundsChangeDuringScrollWheel = false
+    private var sheetOpen = false
+    private var sheetConfirmCount = 0
+    private var sheetInputValue = ""
+    private var popoverOpen = false
+    private var popoverActionCount = 0
+    private var popupMenuCount = 0
+    private var lastPopupCommand = ""
 
     init(config: LaunchConfig) {
         self.config = config
@@ -407,7 +426,7 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
 
     private func buildWindowB() -> NSWindow {
         let window = NSWindow(
-            contentRect: NSRect(x: 170, y: 170, width: 500, height: 480),
+            contentRect: NSRect(x: 170, y: 170, width: 500, height: 520),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
@@ -487,6 +506,39 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         }
         stack.addArrangedSubview(clickTarget)
 
+        let surfaceRow = NSStackView()
+        surfaceRow.orientation = .horizontal
+        surfaceRow.spacing = 10
+        let openSheet = NSButton(
+            title: "Open Sheet",
+            target: self,
+            action: #selector(openSheetPressed(_:))
+        )
+        openSheet.identifier = NSUserInterfaceItemIdentifier("agent-sheet-button")
+        openSheet.setAccessibilityIdentifier("agent-sheet-button")
+        surfaceRow.addArrangedSubview(openSheet)
+
+        let openPopover = NSButton(
+            title: "Open Popover",
+            target: self,
+            action: #selector(openPopoverPressed(_:))
+        )
+        openPopover.identifier = NSUserInterfaceItemIdentifier("agent-popover-button")
+        openPopover.setAccessibilityIdentifier("agent-popover-button")
+        popoverButton = openPopover
+        surfaceRow.addArrangedSubview(openPopover)
+
+        let openMenu = NSButton(
+            title: "Open Menu",
+            target: self,
+            action: #selector(openMenuPressed(_:))
+        )
+        openMenu.identifier = NSUserInterfaceItemIdentifier("agent-menu-button")
+        openMenu.setAccessibilityIdentifier("agent-menu-button")
+        menuButton = openMenu
+        surfaceRow.addArrangedSubview(openMenu)
+        stack.addArrangedSubview(surfaceRow)
+
         if let contentView = window.contentView {
             contentView.addSubview(stack)
             NSLayoutConstraint.activate([
@@ -556,6 +608,150 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         writeState()
     }
 
+    @objc private func openSheetPressed(_ sender: NSButton) {
+        guard let parent = windowB, activeSheet == nil else { return }
+        let sheet = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 140),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        sheet.title = "Fixture Sheet"
+        sheet.isReleasedWhenClosed = false
+        sheet.appearance = NSAppearance(named: .aqua)
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let input = TrackedTextField(string: "")
+        input.placeholderString = "Sheet input"
+        input.identifier = NSUserInterfaceItemIdentifier("sheet-input")
+        input.setAccessibilityIdentifier("sheet-input")
+        input.delegate = self
+        input.widthAnchor.constraint(equalToConstant: 260).isActive = true
+        input.onValueChange = { [weak self] value in
+            self?.sheetInputValue = value
+            self?.writeState()
+        }
+        sheetInput = input
+        stack.addArrangedSubview(input)
+
+        let confirm = NSButton(
+            title: "Confirm Sheet",
+            target: self,
+            action: #selector(confirmSheetPressed(_:))
+        )
+        confirm.identifier = NSUserInterfaceItemIdentifier("sheet-confirm-button")
+        confirm.setAccessibilityIdentifier("sheet-confirm-button")
+        stack.addArrangedSubview(confirm)
+
+        if let content = sheet.contentView {
+            content.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+                stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
+            ])
+        }
+        activeSheet = sheet
+        sheetOpen = true
+        parent.beginSheet(sheet) { [weak self] _ in
+            self?.activeSheet = nil
+            self?.sheetInput = nil
+            self?.sheetOpen = false
+            self?.writeState()
+        }
+        writeState()
+    }
+
+    @objc private func confirmSheetPressed(_ sender: NSButton) {
+        sheetConfirmCount += 1
+        if let parent = windowB, let sheet = activeSheet {
+            parent.endSheet(sheet)
+        }
+        activeSheet = nil
+        sheetInput = nil
+        sheetOpen = false
+        writeState()
+    }
+
+    @objc private func openPopoverPressed(_ sender: NSButton) {
+        guard activePopover?.isShown != true else { return }
+        let popover = NSPopover()
+        popover.behavior = .semitransient
+        popover.delegate = self
+        let controller = NSViewController()
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 80))
+        let action = NSButton(
+            title: "Popover Action",
+            target: self,
+            action: #selector(popoverActionPressed(_:))
+        )
+        action.identifier = NSUserInterfaceItemIdentifier("popover-action-button")
+        action.setAccessibilityIdentifier("popover-action-button")
+        action.frame = NSRect(x: 20, y: 24, width: 160, height: 32)
+        view.addSubview(action)
+        controller.view = view
+        popover.contentViewController = controller
+        popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+        activePopover = popover
+        popoverOpen = true
+        writeState()
+    }
+
+    @objc private func popoverActionPressed(_ sender: NSButton) {
+        popoverActionCount += 1
+        activePopover?.close()
+        activePopover = nil
+        popoverOpen = false
+        writeState()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        activePopover = nil
+        popoverOpen = false
+        writeState()
+    }
+
+    @objc private func openMenuPressed(_ sender: NSButton) {
+        DispatchQueue.main.async { [weak self, weak sender] in
+            guard let self, let sender else { return }
+            let menu = NSMenu(title: "Fixture Popup")
+            menu.autoenablesItems = false
+            let primary = menu.addItem(
+                withTitle: "Popup Action",
+                action: #selector(self.popupItemInvoked(_:)),
+                keyEquivalent: "k"
+            )
+            primary.target = self
+            let disabled = menu.addItem(
+                withTitle: "Popup Disabled",
+                action: #selector(self.popupItemInvoked(_:)),
+                keyEquivalent: ""
+            )
+            disabled.target = self
+            disabled.isEnabled = false
+            let subHolder = menu.addItem(withTitle: "Popup Submenu", action: nil, keyEquivalent: "")
+            let subMenu = NSMenu(title: "Popup Submenu")
+            let subItem = subMenu.addItem(
+                withTitle: "Submenu Action",
+                action: #selector(self.popupItemInvoked(_:)),
+                keyEquivalent: ""
+            )
+            subItem.target = self
+            subHolder.submenu = subMenu
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height), in: sender)
+        }
+    }
+
+    @objc private func popupItemInvoked(_ sender: NSMenuItem) {
+        popupMenuCount += 1
+        lastPopupCommand = sender.title
+        writeState()
+    }
+
     @objc private func notesBoundsDidChange(_ notification: Notification) {
         guard let scrollView = agentScrollView else { return }
         let newOffset = Double(scrollView.contentView.bounds.origin.y)
@@ -594,6 +790,9 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         } else if field === agentInput {
             agentInputValue = field.stringValue
             writeState()
+        } else if field === sheetInput {
+            sheetInputValue = field.stringValue
+            writeState()
         }
     }
 
@@ -622,7 +821,14 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
                 mouseClickCount: mouseClickCount,
                 rightClickCount: rightClickCount,
                 scrollCount: scrollCount,
-                scrollOffset: scrollOffset
+                scrollOffset: scrollOffset,
+                sheetOpen: sheetOpen,
+                sheetConfirmCount: sheetConfirmCount,
+                sheetInputValue: sheetInputValue,
+                popoverOpen: popoverOpen,
+                popoverActionCount: popoverActionCount,
+                popupMenuCount: popupMenuCount,
+                lastPopupCommand: lastPopupCommand
             )
         )
         let encoder = JSONEncoder()

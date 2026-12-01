@@ -68,11 +68,26 @@ const actionLabel = (
   return path === "" ? type : `${type} ${path}`;
 };
 
-const scopeLabel = (args: Evidence | undefined): string => {
-  if (args?.scope === "clipboard") {
+const surfaceLabels: Record<string, { call: string; singular: string; plural: string }> = {
+  extras: { call: "menu bar extras", singular: "menu bar extra", plural: "menu bar extras" },
+  dock: { call: "Dock", singular: "Dock item", plural: "Dock items" },
+  notifications: {
+    call: "Notification Center",
+    singular: "notification element",
+    plural: "notification elements",
+  },
+  menus: { call: "open menus", singular: "menu element", plural: "menu elements" },
+};
+
+const observeOperation = (args: Evidence | undefined): string => {
+  if (stringField(args, "diffFromSnapshotId") !== undefined) {
+    return "AX diff";
+  }
+  const scope = stringField(args, "scope");
+  if (scope === "clipboard") {
     return `clipboard · ${stringField(recordField(args, "clipboard"), "format") ?? "read"}`;
   }
-  return stringField(args, "scope") === "extras" ? "menu bar extras" : "";
+  return scope === undefined ? "" : (surfaceLabels[scope]?.call ?? "");
 };
 
 const callOperation = (args: Evidence | undefined, action: Evidence | undefined): string => {
@@ -86,13 +101,7 @@ const callOperation = (args: Evidence | undefined, action: Evidence | undefined)
   if (operation !== undefined) {
     return operation;
   }
-  if (batch.length > 0) {
-    return `${batch.length} actions`;
-  }
-  if (stringField(args, "diffFromSnapshotId") !== undefined) {
-    return "AX diff";
-  }
-  return scopeLabel(args);
+  return batch.length > 0 ? `${batch.length} actions` : observeOperation(args);
 };
 
 const formatCall = (name: string, args: Evidence | undefined, theme: Theme): string => {
@@ -154,13 +163,20 @@ const mediaSummary = (meta: Evidence, imageCount: number): string[] => {
   ].filter(Boolean);
 };
 
-const extrasSummary = ({ scope, elements }: Evidence): string => {
-  if (scope !== "extras" || !Array.isArray(elements)) {
+const surfaceSummary = ({ scope, elements }: Evidence): string => {
+  if (typeof scope !== "string" || !Array.isArray(elements)) {
+    return "";
+  }
+  const label = surfaceLabels[scope];
+  if (label === undefined) {
     return "";
   }
   const items = elements.filter(isRecord);
+  const count = `${items.length} ${items.length === 1 ? label.singular : label.plural}`;
+  if (scope === "dock" || scope === "notifications") {
+    return count;
+  }
   const owners = [...new Set(items.map(targetLabel).filter(Boolean))];
-  const count = `${items.length} menu bar extra${items.length === 1 ? "" : "s"}`;
   const owner = owners.length > 1 ? `${owners.length} owners` : owners[0];
   return owner === undefined ? count : `${count} · ${owner}`;
 };
@@ -186,7 +202,7 @@ const resultHeader = (
 ): string => {
   const window =
     recordField(meta, "window") ?? recordField(recordField(meta, "observation"), "window");
-  const target = window === undefined ? extrasSummary(meta) : targetLabel(window);
+  const target = window === undefined ? surfaceSummary(meta) : targetLabel(window);
   const browser = browserSummary(window);
   const settle = stringField(recordField(meta, "settle"), "reason");
   return [
@@ -219,6 +235,16 @@ const stepLine = (step: Evidence, theme: Theme, expanded: boolean): string => {
     .join(" ");
 };
 
+const surfaceRoleTag = (entry: Evidence): string => {
+  const role = stringField(entry, "role");
+  if (role !== "AXSheet" && role !== "AXPopover") {
+    return "";
+  }
+  const kind = role === "AXSheet" ? "sheet" : "popover";
+  const parentId = numberField(entry, "parentWindowId");
+  return parentId === undefined ? `[${kind}]` : `[${kind} of #${parentId}]`;
+};
+
 const listLines = (meta: Evidence): string[] => {
   const groups = ["windows", "apps", "displays"].flatMap((key) => {
     const entries = meta[key];
@@ -228,7 +254,8 @@ const listLines = (meta: Evidence): string[] => {
   const lines = groups.flatMap(({ entries }) =>
     entries.map((entry) => {
       const name = clipInline(stringField(entry, "name") ?? stringField(entry, "title") ?? "", 56);
-      return [targetLabel(entry), name].filter(Boolean).join(" — ");
+      const prefix = [targetLabel(entry), surfaceRoleTag(entry)].filter(Boolean).join(" ");
+      return [prefix, name].filter(Boolean).join(" — ");
     }),
   );
   return counts === "" ? lines : [counts, ...lines];

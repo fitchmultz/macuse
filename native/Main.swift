@@ -22,8 +22,12 @@ private struct ObserveGeometry {
       throw RPCError(.invalidArgument, "Pass only one of cropRef or cropRect.")
     }
     let scope = p["scope"] as? String
-    if scope == "menubar" || scope == "extras", cropRef != nil || cropRect != nil || annotate {
-      throw RPCError(.invalidArgument, "Menu bar and extras scopes do not support image geometry.")
+    if scope == "menubar" || scope.flatMap(SurfaceScope.init(rawValue:)) != nil,
+      cropRef != nil || cropRect != nil || annotate
+    {
+      throw RPCError(
+        .invalidArgument,
+        "Menu bar and non-window surface scopes do not support image geometry.")
     }
     if scope == "display" || p["displayId"] != nil, cropRef != nil || annotate {
       throw RPCError(.invalidArgument, "cropRef and annotate: true require a window target.")
@@ -72,17 +76,20 @@ private func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
     return try readClipboard(request, from: .general)
   }
   let baseline = try diffBaseline(p, store)
-  let scope = p["scope"] as? String ?? "window"
+  let scope = try p["scope"] == nil ? "window" : p.string("scope")
   let display = scope == "display" || p["displayId"] != nil
   let includeBrowserMetadata = try p.flag("includeBrowserMetadata")
   if includeBrowserMetadata && (scope != "window" || display) {
     throw RPCError(
       .invalidArgument, "includeBrowserMetadata requires window scope without displayId.")
   }
-  if scope == "extras" {
-    var result = try extrasSnapshot(p, store)
+  if let surfaceScope = SurfaceScope(rawValue: scope) {
+    var result = try surfaceSnapshot(surfaceScope, p, store)
     result["axText"] = result.removeValue(forKey: "text")
     return result
+  }
+  guard ["window", "menubar", "display"].contains(scope) else {
+    throw RPCError(.invalidArgument, "Unknown observe scope \(scope).")
   }
   let w = try display ? nil : Discovery().resolveWindow(p)
   if let pinned, let w, !sameWindow(w, pinned) {
@@ -173,7 +180,7 @@ private let actionChanges =
     for el in elements { watches.formUnion(AXWatch.on(pid, el, actionChanges)) }
     wake.setWatches(Array(watches))
   }
-  var extrasOwners = [pid_t: String]()
+  var surfaceOwners = [pid_t: String]()
   var lastLaunch: (pid: pid_t, birth: String?)?
   let actions: [Object]
   if let batch = p["actions"] as? [Object] {
@@ -192,7 +199,7 @@ private let actionChanges =
   var steps = [Object]()
   var target = p
   var pinned: NativeWindow?
-  var extras: ExtrasSnapshot?
+  var surface: SurfaceSnapshot?
   if let id = p["snapshotId"] as? String {
     switch try store.get(id) {
     case .window(let prior):
@@ -200,20 +207,29 @@ private let actionChanges =
         target["windowId"] = prior.windowId
         if target["pid"] == nil { target["pid"] = prior.pid }
       }
-    case .extras(let snapshot):
+    case .surface(let snapshot):
       guard target["windowId"] == nil, target["displayId"] == nil,
+        p["saveImagePath"] == nil,
         try !p.flag("screenshotAfter"), try !p.flag("ocrAfter")
       else {
         throw RPCError(
-          .invalidArgument, "Extras actions cannot target a window or capture a screenshot.")
+          .invalidArgument,
+          "Surface actions cannot target a window, display, or capture a screenshot.")
       }
-      extras = snapshot
-      target["scope"] = "extras"
+      if (snapshot.scope == .dock || snapshot.scope == .notifications)
+        && (p["pid"] != nil || p["app"] != nil)
+      {
+        throw RPCError(
+          .invalidArgument,
+          "scope: \"\(snapshot.scope.rawValue)\" actions do not take app or pid.")
+      }
+      surface = snapshot
+      target["scope"] = snapshot.scope.rawValue
     }
   }
   let hasTarget =
     target["windowId"] != nil || target["pid"] != nil || target["app"] != nil
-    || target["displayId"] != nil || extras != nil
+    || target["displayId"] != nil || surface != nil
   if captureAfter, !hasTarget, typedActions.allSatisfy({ GlobalAction(rawValue: $0.0) != nil }),
     !typedActions.contains(where: { $0.0 == GlobalAction.launchApp.rawValue })
   {
@@ -238,24 +254,40 @@ private let actionChanges =
     var before: Object?
     do {
       let details: Object
-      if let extras {
-        guard ["press", "action"].contains(kind) else {
-          throw RPCError(
-            .invalidArgument, "Extras support only press or action on an observed ref.")
+      if let surface {
+        if kind == "sleep" {
+          before = focusState(nil)
+          try await delay(ms: min(5000, max(0, try action.integer("ms"))))
+          details = [:]
+        } else {
+          let allowed: Set<String> =
+            surface.scope == .notifications
+            ? [
+              "press", "action", "set_value", "set_selected_text", "focus_element",
+              "scroll_to_visible",
+            ]
+            : ["press", "action"]
+          guard allowed.contains(kind) else {
+            throw RPCError(
+              .invalidArgument,
+              surface.scope == .notifications
+                ? "Notifications support only press, action, set_value, set_selected_text, focus_element, scroll_to_visible, or sleep."
+                : "Surface scope \(surface.scope.rawValue) supports only press, action, or sleep.")
+          }
+          let ref = try action.string("ref")
+          pid = surface.elements[ref]?.owner.pid
+          before = focusState(pid)
+          let filter: pid_t? = try p["pid"] == nil ? nil : p.integer("pid")
+          let item = try surface.resolve(ref, pidFilter: filter)
+          if let app = p["app"] {
+            _ = try Discovery().resolveApp(["app": app, "pid": item.owner.pid])
+          }
+          if captureAfter { surfaceOwners[item.owner.pid] = item.owner.birth }
+          if wake != nil {
+            arm(item.owner.pid, [item.owner.root, item.stored.el, appAX(item.owner.pid)])
+          }
+          details = try await dispatchSurfaceAction(kind, action, item)
         }
-        let ref = try action.string("ref")
-        pid = extras.elements[ref]?.owner.pid
-        before = focusState(pid)
-        let filter: pid_t? = try p["pid"] == nil ? nil : p.integer("pid")
-        let extra = try extras.resolveExtra(ref, pidFilter: filter)
-        if let app = p["app"] {
-          _ = try Discovery().resolveApp(["app": app, "pid": extra.owner.pid])
-        }
-        if captureAfter { extrasOwners[extra.owner.pid] = extra.owner.birth }
-        if wake != nil {
-          arm(extra.owner.pid, [extra.owner.root, extra.stored.el, appAX(extra.owner.pid)])
-        }
-        details = try dispatchExtra(kind, action, extra)
       } else {
         var w: NativeWindow?
         if GlobalAction(rawValue: kind) == nil {
@@ -310,7 +342,7 @@ private let actionChanges =
       if pinned == nil, let lastLaunch { target["pid"] = lastLaunch.pid }
       if let wake {
         // A sleep-only batch has no action recipient; pin the observation before settling.
-        if pinned == nil && extras == nil && lastLaunch == nil {
+        if pinned == nil && surface == nil && lastLaunch == nil {
           let live = try Discovery().resolveWindow(target)
           pinned = live
           target["windowId"] = live.id
@@ -325,7 +357,7 @@ private let actionChanges =
           throw RPCError(.targetChanged, "Launched process identity changed before observation.")
         }
       }
-      for (pid, birth) in extrasOwners where (try? processBirthToken(pid: pid)) != birth {
+      for (pid, birth) in surfaceOwners where (try? processBirthToken(pid: pid)) != birth {
         throw RPCError(.targetChanged, "Post-action process identity changed.")
       }
       target["includeAx"] = observeAfter
@@ -502,7 +534,9 @@ private func waitWatches(_ kind: String, pid: pid_t, window: NativeWindow?, ref:
   case "observe": return try await observe(params, store, geometry: ObserveGeometry(params))
   case "snapshot":
     let baseline = try diffBaseline(params, store)
-    if params["scope"] as? String == "extras" { return try extrasSnapshot(params, store) }
+    if let raw = params["scope"] as? String, let surface = SurfaceScope(rawValue: raw) {
+      return try surfaceSnapshot(surface, params, store)
+    }
     return try snapshot(params, Discovery().resolveWindow(params), store, baseline: baseline)
   case "screenshot":
     let w =

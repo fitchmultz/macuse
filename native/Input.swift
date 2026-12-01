@@ -38,15 +38,39 @@ func sameValue(_ a: Any?, _ b: Any?) -> Bool {
   }
   return false
 }
+private func hasKeyFocus(_ w: NativeWindow, in app: AXUIElement) -> Bool {
+  guard let key = axElement(app, kAXFocusedWindowAttribute) else { return false }
+  if CFEqual(key, w.el) { return true }
+  if let parent = w.parentEl, CFEqual(key, parent),
+    let focusedEl = axElement(app, kAXFocusedUIElementAttribute),
+    isDescendant(focusedEl, of: w.el)
+  {
+    return true
+  }
+  return false
+}
 @MainActor private func focusWindow(_ w: NativeWindow) async throws {
   guard w.app.running?.activate(options: []) == true else {
     throw RPCError(.actionFailed, "Application refused activation.")
   }
-  try performAX(w.el, kAXRaiseAction)
-  if isSettable(w.el, kAXMainAttribute) { try setAX(w.el, kAXMainAttribute, kCFBooleanTrue) }
+  do {
+    try performAX(w.el, kAXRaiseAction)
+  } catch {
+    if let parent = w.parentEl {
+      try performAX(parent, kAXRaiseAction)
+    } else {
+      throw error
+    }
+  }
+  if isSettable(w.el, kAXMainAttribute) {
+    try setAX(w.el, kAXMainAttribute, kCFBooleanTrue)
+  } else if let parent = w.parentEl, isSettable(parent, kAXMainAttribute) {
+    try setAX(parent, kAXMainAttribute, kCFBooleanTrue)
+  }
+  let app = appAX(w.pid)
   for _ in 0..<10 {
     if NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid,
-      let key = axElement(appAX(w.pid), kAXFocusedWindowAttribute), CFEqual(key, w.el)
+      hasKeyFocus(w, in: app)
     {
       return
     }
@@ -61,6 +85,7 @@ func sameValue(_ a: Any?, _ b: Any?) -> Bool {
     "Menu command targets another key window. Use allowFocus: true to authorize focus."
 ) async throws {
   let app = appAX(w.pid)
+  if hasKeyFocus(w, in: app) { return }
   let recipient =
     axElement(app, kAXFocusedWindowAttribute) ?? axElement(app, kAXMainWindowAttribute)
   let ambiguous = recipient == nil && ((try? Discovery().windows(w.app).count) ?? 2) > 1
@@ -71,13 +96,43 @@ func sameValue(_ a: Any?, _ b: Any?) -> Bool {
     try await focusWindow(w)
   }
 }
-func dispatchExtra(_ kind: String, _ p: Object, _ extra: Extra) throws -> Object {
-  let name = try kind == "press" ? kAXPressAction : p.string("name")
-  guard actionNames(extra.stored.el).contains(name) else {
-    throw RPCError(.unsupportedAction, "Extras item does not advertise \(name).")
+@MainActor func dispatchSurfaceAction(_ kind: String, _ p: Object, _ item: SurfaceItem)
+  async throws -> Object
+{
+  let ref = item.stored
+  let el = ref.el
+  switch kind {
+  case "press", "action":
+    let name = try kind == "press" ? kAXPressAction : p.string("name")
+    guard actionNames(el).contains(name) else {
+      throw RPCError(.unsupportedAction, "Surface element does not advertise \(name).")
+    }
+    try performAX(el, name)
+    return ["dispatched": true, "verified": false]
+  case "focus_element":
+    try setAX(el, kAXFocusedAttribute, kCFBooleanTrue)
+    return [:]
+  case "scroll_to_visible":
+    try performAX(el, "AXScrollToVisible")
+    return [:]
+  case "set_selected_text":
+    guard !ref.secure else { throw RPCError(.unsupportedAction, "Secure field.") }
+    try setAX(el, kAXSelectedTextAttribute, p.string("text") as CFString)
+    return [:]
+  case "set_value":
+    guard !ref.secure else { throw RPCError(.unsupportedAction, "Secure field.") }
+    guard let value = p["value"], value is String || value is NSNumber else {
+      throw RPCError(.invalidArgument, "Expected a scalar AX value.")
+    }
+    try setAX(el, kAXValueAttribute, value as CFTypeRef)
+    if ref.inWebArea { try await delay(ms: 50) }
+    guard sameValue(value, axScalar(el)) else {
+      throw RPCError(.verificationFailed, "Exact AX value readback differed after writing.")
+    }
+    return [:]
+  default:
+    throw RPCError(.unsupportedAction, "Unsupported surface action \(kind).")
   }
-  try performAX(extra.stored.el, name)
-  return ["dispatched": true, "verified": false]
 }
 private func modifiers(_ p: Object) throws -> NSEvent.ModifierFlags {
   guard let raw = p["modifiers"] else { return [] }
@@ -450,7 +505,7 @@ enum GlobalAction: String {
     }
     if kind == "drag" || (kind == "click" && (p["button"] as? String ?? "left") == "left"),
       NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid,
-      focusedWindow(w.pid) != w.id, !allow
+      !hasKeyFocus(w, in: appAX(w.pid)), !allow
     {
       throw RPCError(
         .focusRequired,

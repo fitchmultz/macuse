@@ -122,7 +122,9 @@ struct NativeApp {
 }
 struct NativeWindow {
   let app: NativeApp, birth: String, el: AXUIElement, id: CGWindowID?, cg: CGEntry?
-  let title: String?, document: String?, frame: CGRect?, minimized: Bool, focused: Bool, main: Bool
+  let role: String?, title: String?, document: String?, frame: CGRect?
+  let minimized: Bool, focused: Bool, main: Bool
+  let parentWindowId: CGWindowID?, parentEl: AXUIElement?
   var pid: pid_t { app.processIdentifier }
   var candidate: Object {
     [
@@ -135,16 +137,17 @@ struct NativeWindow {
     candidate.merging([
       "processBirthToken": birth, "appName": nullable(app.localizedName),
       "bundleId": nullable(app.bundleIdentifier),
-      "role": nullable(ax(el, kAXRoleAttribute) as? String),
+      "role": nullable(role),
       "subrole": nullable(ax(el, kAXSubroleAttribute) as? String),
       "frame": nullable(frame?.json), "isOnScreen": nullable(cg?.onScreen),
       "zOrder": nullable(cg?.zOrder), "layer": nullable(cg?.layer),
       "isFrontmostApp": pid == NSWorkspace.shared.frontmostApplication?.processIdentifier,
+      "parentWindowId": nullable(parentWindowId),
     ]) { a, _ in a }
   }
 }
 
-struct ExtrasOwner {
+struct SurfaceOwner {
   let pid: pid_t, birth: String, bundleId: String?, appName: String?, root: AXUIElement
 }
 func extrasItems(under root: AXUIElement) throws -> [AXUIElement] {
@@ -216,11 +219,13 @@ struct Discovery {
     }
     return matches[0]
   }
-  func windows(_ app: NativeApp) throws -> [NativeWindow] {
+  func windows(
+    _ app: NativeApp, maxBfsDepth: Int = 8, maxBfsNodes: Int = 500
+  ) throws -> [NativeWindow] {
     let pid = app.processIdentifier
     let a = appAX(pid)
     let birth = try processBirthToken(pid: pid)
-    func read(_ key: String) throws -> [AXUIElement] {
+    func readAppList(_ key: String) throws -> [AXUIElement] {
       var raw: CFTypeRef?
       let rc = AXUIElementCopyAttributeValue(a, key as CFString, &raw)
       if rc == .attributeUnsupported || rc == .noValue { return [] }
@@ -229,35 +234,211 @@ struct Discovery {
       }
       return items
     }
-    var elements = try read(kAXWindowsAttribute)
-    for el in try read(kAXChildrenAttribute)
-    where ax(el, kAXRoleAttribute) as? String == "AXWindow"
-      && !elements.contains(where: { CFEqual($0, el) })
-    { elements.append(el) }
-    let ids = elements.map { axWindowId(for: $0) }
-    let fallback = ids.allSatisfy { $0 == nil }
-    let frames = elements.map(axFrame)
-    let entries = cg.filter { $0.pid == pid }
-    let focused = axElement(a, kAXFocusedWindowAttribute)
-    return elements.enumerated().map { index, el in
-      let frame = frames[index]
-      var id = ids[index]
-      if fallback, let frame, frames.filter({ $0 == frame }).count == 1 {
-        let candidates = entries.filter { $0.layer == 0 && $0.frame == frame }
-        if candidates.count == 1 { id = candidates[0].id }
-      }
-      return NativeWindow(
-        app: app, birth: birth, el: el, id: id, cg: entries.first { $0.id == id },
-        title: ax(el, kAXTitleAttribute) as? String,
-        document: (ax(el, kAXDocumentAttribute) as? String), frame: frame,
-        minimized: ax(el, kAXMinimizedAttribute) as? Bool ?? false,
-        focused: focused.map { CFEqual($0, el) } ?? false,
-        main: ax(el, kAXMainAttribute) as? Bool ?? false)
+    func readOptionalList(_ el: AXUIElement, _ key: String) -> [AXUIElement] {
+      let (rc, raw) = axResult(el, key)
+      if rc == .attributeUnsupported || rc == .noValue { return [] }
+      guard rc == .success, let items = raw as? [AXUIElement] else { return [] }
+      return items
     }
+    let surfaceRoles: Set<String> = [kAXWindowRole, kAXSheetRole, kAXPopoverRole]
+    let childSurfaceRoles: Set<String> = [kAXSheetRole, kAXPopoverRole]
+    let extrasChildRoles: Set<String> = [kAXWindowRole, kAXPopoverRole]
+
+    struct Candidate {
+      let el: AXUIElement
+      let role: String?
+      var parentEl: AXUIElement?
+    }
+    var candidates = [Candidate]()
+    func addCandidate(_ el: AXUIElement, role: String? = nil, parentEl: AXUIElement? = nil) {
+      let safeParent = parentEl.flatMap { CFEqual($0, el) ? nil : $0 }
+      if let idx = candidates.firstIndex(where: { CFEqual($0.el, el) }) {
+        if candidates[idx].parentEl == nil, let safeParent {
+          candidates[idx].parentEl = safeParent
+        }
+        return
+      }
+      candidates.append(
+        Candidate(
+          el: el, role: role ?? (ax(el, kAXRoleAttribute) as? String), parentEl: safeParent))
+    }
+
+    for el in try readAppList(kAXWindowsAttribute) { addCandidate(el) }
+    for el in try readAppList(kAXChildrenAttribute) {
+      if let role = ax(el, kAXRoleAttribute) as? String, surfaceRoles.contains(role) {
+        addCandidate(el, role: role)
+      }
+    }
+
+    let topWindows = candidates.filter { $0.role == kAXWindowRole }.map(\.el)
+    for win in topWindows {
+      for sheet in readOptionalList(win, "AXSheets") {
+        addCandidate(sheet, parentEl: win)
+      }
+      for child in readOptionalList(win, kAXChildrenAttribute) {
+        if let role = ax(child, kAXRoleAttribute) as? String, childSurfaceRoles.contains(role) {
+          addCandidate(child, role: role, parentEl: win)
+        }
+      }
+    }
+
+    var statusItems = [AXUIElement]()
+    if let extrasRoot = axElement(a, kAXExtrasMenuBarAttribute),
+      let items = try? extrasItems(under: extrasRoot)
+    {
+      statusItems = items
+      for item in items {
+        for child in readOptionalList(item, kAXChildrenAttribute) {
+          if let role = ax(child, kAXRoleAttribute) as? String, extrasChildRoles.contains(role) {
+            addCandidate(child, role: role)
+          }
+        }
+      }
+    }
+
+    let entries = cg.filter { $0.pid == pid }
+    let knownIds = Set(
+      candidates.compactMap { axWindowId(for: $0.el) }
+        + statusItems.compactMap { axWindowId(for: $0) })
+    var unmatchedCG = Set(
+      entries.filter { $0.onScreen && $0.frame.width > 0 && $0.frame.height > 0 }.map(\.id)
+    ).subtracting(knownIds)
+
+    if !unmatchedCG.isEmpty && maxBfsDepth > 0 && maxBfsNodes > 0 {
+      let skipRoles: Set<String> = ["AXWebArea", kAXMenuBarRole, kAXTableRole, kAXOutlineRole]
+      var visited = Set<AXUIElement>()
+      var queue: [(el: AXUIElement, depth: Int, ownerWindow: AXUIElement?)] = []
+      for win in topWindows where visited.insert(win).inserted {
+        queue.append((win, 0, win))
+      }
+      for item in statusItems where visited.insert(item).inserted {
+        queue.append((item, 0, nil))
+      }
+      var head = 0
+      while head < queue.count && !unmatchedCG.isEmpty {
+        let (node, depth, ownerWindow) = queue[head]
+        head += 1
+        let nodeRole = ax(node, kAXRoleAttribute) as? String
+        if depth > 0 {
+          if let nodeRole, surfaceRoles.contains(nodeRole) {
+            addCandidate(node, role: nodeRole, parentEl: ownerWindow)
+            if let wid = axWindowId(for: node) {
+              unmatchedCG.remove(wid)
+              if unmatchedCG.isEmpty { break }
+            }
+          }
+          if let nodeRole, skipRoles.contains(nodeRole) { continue }
+        }
+        if depth >= maxBfsDepth { continue }
+        let nextOwner = nodeRole == kAXWindowRole ? node : ownerWindow
+        var nextChildren = readOptionalList(node, kAXChildrenAttribute)
+        if nodeRole == kAXWindowRole {
+          nextChildren += readOptionalList(node, "AXSheets")
+        }
+        for child in nextChildren {
+          if visited.count >= maxBfsNodes { break }
+          if visited.insert(child).inserted {
+            queue.append((child, depth + 1, nextOwner))
+          }
+        }
+      }
+    }
+
+    let knownWindows = candidates.filter { $0.role == kAXWindowRole }.map(\.el)
+    for idx in candidates.indices
+    where candidates[idx].parentEl == nil && childSurfaceRoles.contains(candidates[idx].role ?? "")
+    {
+      var cursor = axElement(candidates[idx].el, kAXParentAttribute)
+      var seenParents = Set<AXUIElement>()
+      while let node = cursor, seenParents.insert(node).inserted {
+        if let match = knownWindows.first(where: { CFEqual($0, node) }) {
+          candidates[idx].parentEl = match
+          break
+        }
+        cursor = axElement(node, kAXParentAttribute)
+      }
+    }
+
+    let ids = candidates.map { axWindowId(for: $0.el) }
+    let fallback = ids.allSatisfy { $0 == nil }
+    let frames = candidates.map { axFrame($0.el) }
+    var resolvedIds = [CGWindowID?](repeating: nil, count: candidates.count)
+    for index in candidates.indices {
+      var id = ids[index]
+      if fallback, candidates[index].role == kAXWindowRole, let frame = frames[index],
+        frames.filter({ $0 == frame }).count == 1
+      {
+        let matching = entries.filter { $0.layer == 0 && $0.frame == frame }
+        if matching.count == 1 { id = matching[0].id }
+      }
+      resolvedIds[index] = id
+    }
+    let windowIds = Set(
+      candidates.indices.compactMap { i -> CGWindowID? in
+        candidates[i].role == kAXWindowRole ? resolvedIds[i] : nil
+      })
+
+    let focused = axElement(a, kAXFocusedWindowAttribute)
+    var results = [NativeWindow]()
+    for (index, cand) in candidates.enumerated() {
+      let id = resolvedIds[index]
+      let parentWindowId: CGWindowID? = cand.parentEl.flatMap { parent in
+        if let pIdx = candidates.firstIndex(where: { CFEqual($0.el, parent) }) {
+          return resolvedIds[pIdx]
+        }
+        return axWindowId(for: parent)
+      }
+      if let role = cand.role, childSurfaceRoles.contains(role) {
+        guard let id else { continue }
+        if let parentWindowId, id == parentWindowId { continue }
+        if windowIds.contains(id) { continue }
+      }
+      results.append(
+        NativeWindow(
+          app: app, birth: birth, el: cand.el, id: id, cg: entries.first { $0.id == id },
+          role: cand.role,
+          title: ax(cand.el, kAXTitleAttribute) as? String,
+          document: ax(cand.el, kAXDocumentAttribute) as? String, frame: frames[index],
+          minimized: ax(cand.el, kAXMinimizedAttribute) as? Bool ?? false,
+          focused: focused.map { CFEqual($0, cand.el) } ?? false,
+          main: ax(cand.el, kAXMainAttribute) as? Bool ?? false,
+          parentWindowId: parentWindowId, parentEl: cand.parentEl))
+    }
+    return results
   }
-  func extrasOwners(_ p: Object) throws -> (owners: [ExtrasOwner], unavailable: [Object]) {
+  func dockApp() throws -> NativeApp {
+    guard
+      let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock")
+        .first(where: { !$0.isTerminated })
+    else {
+      throw RPCError(.targetNotFound, "Dock (com.apple.dock) is not running.")
+    }
+    return NativeApp(dock)
+  }
+  func notificationCenterApp() throws -> NativeApp {
+    for bundleId in ["com.apple.notificationcenterui", "com.apple.NotificationCenter"] {
+      if let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+        .first(where: { !$0.isTerminated })
+      {
+        return NativeApp(running)
+      }
+    }
+    throw RPCError(.targetNotFound, "Notification Center is not running.")
+  }
+  func menuTargets(_ p: Object) throws -> [NativeApp] {
+    if p["pid"] != nil || p["app"] != nil { return [try resolveApp(p)] }
+    var targets = apps
+    if let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock")
+      .first(where: { !$0.isTerminated }),
+      !targets.contains(where: { $0.processIdentifier == dock.processIdentifier })
+    {
+      targets.append(NativeApp(dock))
+    }
+    return targets
+  }
+  func extrasOwners(_ p: Object) throws -> (owners: [SurfaceOwner], unavailable: [Object]) {
     let targets = try p["pid"] != nil || p["app"] != nil ? [resolveApp(p)] : apps
-    var owners = [ExtrasOwner]()
+    var owners = [SurfaceOwner]()
     var unavailable = [Object]()
     for app in targets {
       let pid = app.processIdentifier
@@ -267,7 +448,7 @@ struct Discovery {
           throw RPCError(.actionFailed, "Invalid AXExtrasMenuBar root.")
         }
         owners.append(
-          try ExtrasOwner(
+          try SurfaceOwner(
             pid: pid, birth: processBirthToken(pid: pid),
             bundleId: app.bundleIdentifier, appName: app.localizedName, root: value as! AXUIElement)
         )
@@ -301,7 +482,7 @@ struct Discovery {
     var unavailable = [Object]()
     for app in targets {
       let found: [NativeWindow]
-      do { found = try windows(app) } catch let e as RPCError {
+      do { found = try windows(app, maxBfsDepth: 16, maxBfsNodes: 2000) } catch let e as RPCError {
         if targets.count == 1 { throw e }
         unavailable.append(["pid": app.processIdentifier, "error": e.json])
         continue

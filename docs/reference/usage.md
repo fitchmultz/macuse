@@ -18,16 +18,16 @@ In MCP (`tools/macuse-mcp.mjs`), all **13 tools** are exposed directly. Starting
 
 List running applications (`.regular` and `.accessory`, including Dock, Control Center, Notification Center, Menu Bar extras, and Spotlight), Accessibility windows, displays, and permission status.
 
-| Parameter             | Type    | Default | Notes                                                                              |
-| --------------------- | ------- | ------- | ---------------------------------------------------------------------------------- |
-| `includeApps`         | boolean | `true`  | Include running app metadata (`pid`, `name`, `bundleId`, `path`, `windowCount`).   |
-| `includeWindows`      | boolean | `true`  | Include AX windows sorted by `zOrder` (`windowId`, `pid`, `title`, `frame`, etc.). |
-| `includeDisplays`     | boolean | `false` | Include displays (`displayId`, `frame`, `visibleFrame`, `scaleFactor`, `isMain`).  |
-| `includeMinimized`    | boolean | `true`  | Include minimized windows in `windows`.                                            |
-| `app`                 | string  | —       | Filter to one app by bundle ID, bundle path, or localized name.                    |
-| `pid`                 | integer | —       | Filter to one process ID.                                                          |
-| `promptAccessibility` | boolean | `false` | Trigger the macOS Accessibility prompt if `Macuse Helper` is not yet trusted.      |
-| `promptScreenCapture` | boolean | `false` | Trigger the macOS Screen Recording prompt if `Macuse Helper` is not yet granted.   |
+| Parameter             | Type    | Default | Notes                                                                                                                                                    |
+| --------------------- | ------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `includeApps`         | boolean | `true`  | Include running app metadata (`pid`, `name`, `bundleId`, `path`, `windowCount`).                                                                         |
+| `includeWindows`      | boolean | `true`  | Include AX windows, sheets (`AXSheet`), and popovers (`AXPopover`) with distinct `windowId`s sorted by `zOrder` (including `role` and `parentWindowId`). |
+| `includeDisplays`     | boolean | `false` | Include displays (`displayId`, `frame`, `visibleFrame`, `scaleFactor`, `isMain`).                                                                        |
+| `includeMinimized`    | boolean | `true`  | Include minimized windows in `windows`.                                                                                                                  |
+| `app`                 | string  | —       | Filter to one app by bundle ID, bundle path, or localized name.                                                                                          |
+| `pid`                 | integer | —       | Filter to one process ID.                                                                                                                                |
+| `promptAccessibility` | boolean | `false` | Trigger the macOS Accessibility prompt if `Macuse Helper` is not yet trusted.                                                                            |
+| `promptScreenCapture` | boolean | `false` | Trigger the macOS Screen Recording prompt if `Macuse Helper` is not yet granted.                                                                         |
 
 ```json
 { "app": "TextEdit", "includeApps": false, "includeDisplays": true }
@@ -37,14 +37,14 @@ Always inspect `permissions` (`accessibility`, `screenCapture`) and pin the exac
 
 ## 2. `macuse_observe`
 
-Inspect a pinned window's Accessibility tree, an app's menu bar, menu bar extras, a display, or one explicitly requested clipboard representation. Pass `windowId`, `pid`, `app`, `displayId`, or set `scope` to `"display"` or `"extras"`. Window observations can include browser metadata.
+Inspect a pinned window (including sheets and popovers), an app's menu bar, a display, a non-window Accessibility surface, or one explicitly requested clipboard representation. Pass `windowId`, `pid`, `app`, `displayId`, or set `scope` to `"display"`, `"extras"`, `"dock"`, `"notifications"`, `"menus"`, or `"clipboard"`. Window observations can include browser metadata.
 
 | Parameter                | Type    | Default    | Notes                                                                                                 |
 | ------------------------ | ------- | ---------- | ----------------------------------------------------------------------------------------------------- |
 | `windowId`               | integer | —          | Preferred exact window target.                                                                        |
 | `pid` / `app`            | int/str | —          | Target app (fails with `ambiguous_target` if multiple apps or windows match).                         |
 | `displayId`              | integer | main       | Target a specific display. `scope: "display"` without an ID uses the main display.                    |
-| `scope`                  | string  | `"window"` | `"window"`, `"menubar"`, `"display"`, `"extras"`, or `"clipboard"`.                                   |
+| `scope`                  | string  | `"window"` | `"window"`, `"menubar"`, `"display"`, `"extras"`, `"dock"`, `"notifications"`, `"menus"`, or `"clipboard"`. |
 | `includeAx`              | boolean | `true`     | Walk the AX tree and retain a `snapshotId` with `e1..eN` refs.                                        |
 | `includeBrowserMetadata` | boolean | `false`    | Return `window.browser` for a window only. Works with `includeAx: false`.                             |
 | `compact`                | boolean | `true`     | Collapse anonymous single-child `AXGroup`/`AXSplitGroup`/`AXScrollArea` wrappers.                     |
@@ -80,7 +80,12 @@ Inspect a pinned window's Accessibility tree, an app's menu bar, menu bar extras
 
 **App menu bar:** Observe the target window with `scope: "menubar"` to get localized menu titles. Menu items can include shortcut metadata from macOS Accessibility: `cmdChar`, `cmdModifiers`, `cmdVirtualKey`, and `cmdGlyph`, when available.
 
-**Menu bar extras:** `{"scope": "extras"}` lists status items exposed by Accessibility. Optionally filter by owner `pid` or `app`. The result includes a `snapshotId` and `elements` with refs, owner information, and supported actions. `unavailable` lists owners that could not be read. This scope does not accept `windowId`, `displayId`, `screenshot: true`, `ocr: true`, or `saveImagePath`.
+**Non-window Accessibility surfaces:** All four non-window AX scopes (`"extras"`, `"dock"`, `"notifications"`, `"menus"`) are Accessibility-only and reject `windowId`, `displayId`, `screenshot: true`, `ocr: true`, `saveImagePath`, `cropRef`, `cropRect`, `annotate: true`, `diffFromSnapshotId`, and `includeBrowserMetadata: true`.
+
+- **`scope: "extras"`:** Lists menu bar status items exposed by Accessibility; optionally filter by owner `pid` or `app`. Returns `snapshotId`, `elements` (with owner info and actions), and `unavailable` for unreadable owners.
+- **`scope: "dock"`:** Lists `com.apple.dock` `AXDockItem` entries with `role`, `subrole`, `title`, `badge` (`AXStatusLabel`, preserving `""` for dot badges and `null` when absent), `isRunning`, `url`, `hasShownMenu`, `enabled`, `actions`, and optional `frame`. Rejects `app` and `pid`.
+- **`scope: "notifications"`:** Walks active `com.apple.notificationcenterui` windows with `AXAttributedDescription` fallback and `subrole` preservation (never collapsing `AXNotificationCenter*` containers under `compact: true`). Returns `elements: []` with a retained `snapshotId` when idle. Rejects `app` and `pid`.
+- **`scope: "menus"`:** Finds currently open `AXMenu`s (context menus, popup menus, Dock item menus, status item menus, and open menu bar menus) across running apps plus `com.apple.dock`, or filtered by `app`/`pid`. Walks open menus and open submenus emitting `AXMenu` and `AXMenuItem` records (`markChar`, `cmdChar`/`cmdModifiers`/`cmdVirtualKey`/`cmdGlyph`, `hasSubmenu`, owner `pid`/`bundleId`/`appName`). Returns `elements: []` cleanly when no menus are open.
 
 ### Read one clipboard format
 
@@ -100,7 +105,7 @@ Metadata includes `changeCount`, `itemCount`, and macOS clipboard `accessBehavio
 
 ### Compare two AX observations
 
-After a full `macuse_observe`, pass its `snapshotId` as `diffFromSnapshotId` on a new call for the same window, scope, and AX projection. Reuse `compact`, `interactiveOnly`, `includeBounds`, `query`, `maxDepth`, and `maxElements`; omitted defaults match their explicit values. For a subtree, `rootRef` and `snapshotId` must resolve to the same AX element as the baseline root, even if its ref was renumbered. Diffs are unavailable for `scope: "extras"`, display observations (including `displayId`), or `includeAx: false`.
+After a full `macuse_observe`, pass its `snapshotId` as `diffFromSnapshotId` on a new call for the same window, scope, and AX projection. Reuse `compact`, `interactiveOnly`, `includeBounds`, `query`, `maxDepth`, and `maxElements`; omitted defaults match their explicit values. For a subtree, `rootRef` and `snapshotId` must resolve to the same AX element as the baseline root, even if its ref was renumbered. Diffs are unavailable for non-window AX scopes (`extras`, `dock`, `notifications`, `menus`), display observations (including `displayId`), or `includeAx: false`.
 
 The helper walks the tree again and returns the new `window`, `snapshotId`, `focusedRef`, and `truncated`. `diff` replaces `elements`:
 
@@ -122,13 +127,13 @@ Navigation within the same pinned window can appear in a diff. Action checks sti
 
 ### Snapshot retention and OCR
 
-**Snapshot retention:** `MacuseHelper.app` retains the 16 most recent snapshots per session. Window snapshots store the window's `pid`, `processBirthToken`, `windowId`, `AXUIElement`, `document` (when present), and `frame` (`windowFrame`), plus element refs (`e1..eN`) — tolerating live window-title updates during a batch. Extras snapshots pin each ref to the item and its owning process instead of a window.
+**Snapshot retention:** `MacuseHelper.app` retains the 16 most recent snapshots per session. Window snapshots store the window's `pid`, `processBirthToken`, `windowId`, `AXUIElement`, `document` (when present), and `frame` (`windowFrame`), plus element refs (`e1..eN`) — tolerating live window-title updates during a batch. Non-window surface snapshots (`extras`, `dock`, `notifications`, `menus`) pin each ref to the item, its surface root, and its owning process instead of a window.
 
 **Crops and labels:** Pass either `cropRect` or `cropRef`. `cropRect` accepts numeric coordinates with positive width and height. For example, `{"displayId": 2, "cropRect": {"x": 0, "y": 0, "width": 300, "height": 200}}` captures the upper-left portion of that display. `screenshot.cropRect` reports the rectangle actually delivered, after clipping to the target. A crop that misses the target fails with `capture_unavailable`.
 
 For `cropRef`, pass the original window target and an earlier window `snapshotId` with the ref. The window frame must still match that snapshot and stay fixed during capture. `annotate: true` labels interactive controls from the current AX result; it does not add public element bounds unless you also pass `includeBounds: true`. `screenshot.marksDrawn` and `screenshot.marksOmitted` count drawn and omitted labels among controls with measurable bounds.
 
-A crop, `annotate: true`, or `ocr: true` requests an image even with `screenshot: false`. Crop and annotation options are only for `macuse_observe`; they cannot be used for app menu bars or extras. Display observations support `cropRect` and do not support AX refs or annotations.
+A crop, `annotate: true`, or `ocr: true` requests an image even with `screenshot: false`. Crop and annotation options are only for `macuse_observe`; they cannot be used for app menu bars or non-window AX scopes (`extras`, `dock`, `notifications`, `menus`). Display observations support `cropRect` and do not support AX refs or annotations.
 
 **Browser metadata:** Call `macuse_observe` with `{"windowId":412,"includeAx":false,"includeBrowserMetadata":true}` for a read-only scan without AX refs. The scan requires Accessibility permission and reads the resolved window. It uses `maxDepth` and `maxElements`, independently of AX snapshot filters such as `query` and `rootRef`. It does not read the address bar or descend into web content.
 
@@ -197,11 +202,11 @@ For these clipboard, Workspace and Shortcuts actions, use absolute or tilde-pref
 
 `open_url` and `open_file` request no activation or system prompts. A named app, bundle ID or explicit app path that cannot be resolved is an error, never a fallback to the default handler. Success reports the receiving PID, bundle ID, focus evidence, and `verified: false`; verify the effect separately. Targetless global-only batches cannot request post-action observation, screenshot or OCR unless they include `launch_app`; passing an explicit `windowId`, `pid`, `app`, or window `snapshotId` still allows post-action observation. Mixed batches preserve the original window pin.
 
-### Menu commands and extras
+### Menu commands and non-window surfaces
 
 After observing an app's menu bar, use `{"type": "select_menu", "path": ["File", "Export", "PDF…"]}` with the pinned window. Copy the localized titles in order, from the top-level menu to the command. A trailing `...` can match `…` when there is no exact match. Missing, ambiguous, disabled, or submenu-only commands are refused. `select_menu` (and `press` or `action` on a menu command ref) can return `focus_required` if the command cannot reach the pinned window; use `allowFocus: true` only if changing key focus is authorized. A successful `select_menu` reports the actual `matchedPath`, `dispatched: true`, and `verified: false`. Observe or wait for the expected effect.
 
-For an extra, pass its fresh `snapshotId` with `{"type": "press", "ref": "e1"}` or a named `action` advertised by that item. Omit `windowId`; an optional owner `pid` or `app` must match the item. `observeAfter: true` reads extras again; image capture is unavailable.
+For a non-window surface snapshot (`extras`, `dock`, `notifications`, or `menus`), pass its fresh `snapshotId` and omit `windowId`, `displayId`, `screenshotAfter`, `ocrAfter`, and `saveImagePath`. `extras`, `dock`, and `menus` allow `press`, `action`, and `sleep`; `notifications` also allows `set_value`, `set_selected_text`, `focus_element`, and `scroll_to_visible`. Optional owner `pid` or `app` is accepted only on `extras` and `menus` and must match the item. `observeAfter: true` re-reads the same surface scope.
 
 ### Batch example
 

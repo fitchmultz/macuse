@@ -649,3 +649,113 @@ nodeTest("importing tool schemas does not load the auxiliary transport", () => {
     "13",
   );
 });
+
+nodeTest("primary tool schemas remain plain root objects with the 7 observe scopes", async () => {
+  const { primaryTools, tools } = await import("../../lib/tools.mjs");
+  assert.equal(primaryTools.length, 5);
+  assert.equal(tools.length, 13);
+  for (const spec of tools) {
+    assert.equal(spec.inputSchema.type, "object", spec.name);
+    assert.equal("anyOf" in spec.inputSchema, false, spec.name);
+    assert.equal("oneOf" in spec.inputSchema, false, spec.name);
+  }
+  const observe = primaryTools.find((spec) => spec.name === "macuse_observe");
+  assert.deepEqual(observe?.inputSchema.properties.scope, {
+    type: "string",
+    enum: ["window", "menubar", "display", "extras", "dock", "notifications", "menus"],
+    default: "window",
+  });
+});
+
+nodeTest("the session forwards dock, notifications, and menus surface observations", async () => {
+  const { session, calls } = fixture({
+    scope: "menus",
+    elements: [],
+    snapshotId: "surface-snapshot",
+  });
+  const inputs = [
+    { scope: "dock", includeBounds: true, query: "Finder" },
+    { scope: "notifications", compact: true, maxDepth: 12 },
+    { scope: "menus", screenshot: false, ocr: false },
+    { scope: "menus", app: "Fixture" },
+    { scope: "menus", pid: 42 },
+  ];
+  for (const input of inputs) {
+    const result = await session.callTool("macuse_observe", input);
+    assert.equal(result.isError, false, JSON.stringify(result.content));
+    assert.equal(result.details.macuse.snapshotId, "surface-snapshot");
+  }
+  assert.deepEqual(
+    calls,
+    inputs.map((params) => ({ method: "observe", params })),
+  );
+});
+
+nodeTest(
+  "all four non-window AX scopes refuse window, display, capture, geometry, diff, and browser options",
+  async () => {
+    const { session, calls } = fixture({});
+    for (const scope of ["extras", "dock", "notifications", "menus"]) {
+      for (const invalid of [
+        { windowId: 7 },
+        { displayId: 1 },
+        { screenshot: true },
+        { ocr: true },
+        { saveImagePath: "surface.png" },
+        { cropRect },
+        { cropRef: "e1", snapshotId: "s" },
+        { annotate: true },
+        { diffFromSnapshotId: "baseline" },
+        { includeBrowserMetadata: true },
+      ]) {
+        const result = await session.callTool("macuse_observe", { scope, ...invalid });
+        assert.equal(result.isError, true, `${scope} ${JSON.stringify(invalid)}`);
+        assert.equal(result.details.macuse.dispatched, false);
+        assert.equal(result.details.macuse.outcome, "not_dispatched");
+      }
+    }
+    assert.deepEqual(calls, []);
+  },
+);
+
+nodeTest("dock and notifications refuse app and pid owner filters before dispatch", async () => {
+  const { session, calls } = fixture({});
+  for (const scope of ["dock", "notifications"]) {
+    for (const filter of [{ app: "Finder" }, { pid: 42 }]) {
+      const result = await session.callTool("macuse_observe", { scope, ...filter });
+      assert.equal(result.isError, true, `${scope} ${JSON.stringify(filter)}`);
+      assert.equal(result.details.macuse.dispatched, false);
+      assert.equal(result.details.macuse.outcome, "not_dispatched");
+      assert.match(
+        result.content[0]?.type === "text" ? result.content[0].text : "",
+        /does not take pid or app/,
+      );
+    }
+  }
+  assert.deepEqual(calls, []);
+});
+
+nodeTest("the session forwards surface actions with snapshotId without windowId", async () => {
+  const { session, calls } = fixture({ steps: [{ status: "ok" }] });
+  const surfaceActions = [
+    [press, { type: "sleep", ms: 25 }],
+    [
+      { type: "set_value", ref: "e3", value: "Reply text" },
+      { type: "set_selected_text", ref: "e3", text: "!" },
+      { type: "focus_element", ref: "e3" },
+      { type: "scroll_to_visible", ref: "e3" },
+      { type: "action", ref: "e4", name: "AXPress" },
+    ],
+  ];
+  for (const actions of surfaceActions) {
+    const result = await session.callTool("macuse_act", {
+      snapshotId: "surface-snapshot",
+      ...approval,
+      actions,
+    });
+    assert.equal(result.isError, false, JSON.stringify(result.content));
+  }
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0]?.params.actions, surfaceActions[0]);
+  assert.deepEqual(calls[1]?.params.actions, surfaceActions[1]);
+});

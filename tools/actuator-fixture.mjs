@@ -25,6 +25,13 @@ import { fileURLToPath } from "node:url";
  *   rightClickCount: number,
  *   scrollCount: number,
  *   scrollOffset: number,
+ *   sheetOpen: boolean,
+ *   sheetConfirmCount: number,
+ *   sheetInputValue: string,
+ *   popoverOpen: boolean,
+ *   popoverActionCount: number,
+ *   popupMenuCount: number,
+ *   lastPopupCommand: string,
  * }} FixtureWindowBState
  */
 
@@ -87,6 +94,40 @@ function isWindowAState(value) {
   );
 }
 
+/** @param {Record<string, unknown>} value */
+function hasWindowBSurfaceFields(value) {
+  return (
+    typeof value.sheetOpen === "boolean" &&
+    typeof value.sheetConfirmCount === "number" &&
+    typeof value.sheetInputValue === "string" &&
+    typeof value.popoverOpen === "boolean" &&
+    typeof value.popoverActionCount === "number" &&
+    typeof value.popupMenuCount === "number" &&
+    typeof value.lastPopupCommand === "string"
+  );
+}
+
+/** @param {Record<string, unknown>} value */
+function hasWindowBCoreFields(value) {
+  return (
+    typeof value.title === "string" &&
+    typeof value.isKey === "boolean" &&
+    typeof value.pressCount === "number" &&
+    typeof value.agentInputValue === "string" &&
+    typeof value.checkboxState === "boolean"
+  );
+}
+
+/** @param {Record<string, unknown>} value */
+function hasWindowBPointerFields(value) {
+  return (
+    typeof value.mouseClickCount === "number" &&
+    typeof value.rightClickCount === "number" &&
+    typeof value.scrollCount === "number" &&
+    typeof value.scrollOffset === "number"
+  );
+}
+
 /**
  * @param {unknown} value
  * @returns {value is FixtureWindowBState}
@@ -94,15 +135,9 @@ function isWindowAState(value) {
 function isWindowBState(value) {
   return (
     isRecord(value) &&
-    typeof value.title === "string" &&
-    typeof value.isKey === "boolean" &&
-    typeof value.pressCount === "number" &&
-    typeof value.agentInputValue === "string" &&
-    typeof value.checkboxState === "boolean" &&
-    typeof value.mouseClickCount === "number" &&
-    typeof value.rightClickCount === "number" &&
-    typeof value.scrollCount === "number" &&
-    typeof value.scrollOffset === "number"
+    hasWindowBCoreFields(value) &&
+    hasWindowBPointerFields(value) &&
+    hasWindowBSurfaceFields(value)
   );
 }
 

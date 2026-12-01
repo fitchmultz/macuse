@@ -19,6 +19,26 @@ func axScalar(_ el: AXUIElement) -> Any? {
   if let n = v as? NSNumber { return n }
   return nil
 }
+func axDescription(_ el: AXUIElement) -> String? {
+  let plain = ax(el, kAXDescriptionAttribute) as? String
+  if let plain, !plain.isEmpty { return plain }
+  if let attr = ax(el, "AXAttributedDescription") as? NSAttributedString, !attr.string.isEmpty {
+    return attr.string
+  }
+  return plain
+}
+private func axURLString(_ el: AXUIElement) -> String? {
+  guard let raw = ax(el, kAXURLAttribute) else { return nil }
+  if let url = raw as? URL { return url.absoluteString }
+  if let s = raw as? String { return s }
+  return nil
+}
+private func dockBadge(_ el: AXUIElement) -> String? {
+  guard let raw = ax(el, "AXStatusLabel") else { return nil }
+  if let s = raw as? String { return s }
+  if let n = raw as? NSNumber { return n.stringValue }
+  return String(describing: raw)
+}
 func submenu(of item: AXUIElement) throws -> AXUIElement? {
   try childrenAX(item).first { try readAX($0, kAXRoleAttribute) as? String == kAXMenuRole }
 }
@@ -74,7 +94,7 @@ struct StoredElement {
   let el: AXUIElement, role: String, enabled: Bool?, secure: Bool, inWebArea: Bool
 }
 extension CGRect {
-  fileprivate var isMeasurable: Bool {
+  var isMeasurable: Bool {
     origin.x.isFinite && origin.y.isFinite && size.width.isFinite && size.height.isFinite
       && size.width > 0 && size.height > 0
   }
@@ -183,8 +203,12 @@ struct WindowSnapshot {
       belongs = isDescendant(el, of: live)
     } else if CFEqual(el, w.el) {
       belongs = true
-    } else if let owner = axElement(el, kAXWindowAttribute) {
-      belongs = CFEqual(owner, w.el)
+    } else if let top = axElement(el, kAXTopLevelUIElementAttribute), CFEqual(top, w.el) {
+      belongs = true
+    } else if w.role == kAXWindowRole, let owner = axElement(el, kAXWindowAttribute),
+      CFEqual(owner, w.el)
+    {
+      belongs = true
     } else {
       belongs = isDescendant(el, of: w.el)
     }
@@ -223,7 +247,7 @@ struct WindowSnapshot {
     return crop
   }
 }
-private func isDescendant(_ el: AXUIElement, of root: AXUIElement) -> Bool {
+func isDescendant(_ el: AXUIElement, of root: AXUIElement) -> Bool {
   var cursor: AXUIElement? = el
   var seen = Set<AXUIElement>()
   while let node = cursor, seen.insert(node).inserted {
@@ -232,46 +256,95 @@ private func isDescendant(_ el: AXUIElement, of root: AXUIElement) -> Bool {
   }
   return false
 }
-struct Extra {
-  let owner: ExtrasOwner, stored: StoredElement, subrole: String?
-}
-struct ExtrasSnapshot {
-  let elements: [String: Extra]
 
-  func resolveExtra(_ ref: String, pidFilter: pid_t?) throws -> Extra {
-    guard let extra = elements[ref] else {
-      throw RPCError(.staleSnapshot, "Unknown extras ref \(ref).")
+enum SurfaceScope: String {
+  case extras, dock, notifications, menus
+}
+struct SurfaceItem {
+  let owner: SurfaceOwner, stored: StoredElement, subrole: String?
+}
+private func processAlive(_ pid: pid_t, birth: String) -> Bool {
+  guard pid > 0, kill(pid, 0) == 0 || errno == EPERM else { return false }
+  if let app = NSRunningApplication(processIdentifier: pid), app.isTerminated { return false }
+  return (try? processBirthToken(pid: pid)) == birth
+}
+struct SurfaceSnapshot {
+  let scope: SurfaceScope
+  let elements: [String: SurfaceItem]
+
+  func resolve(_ ref: String, pidFilter: pid_t?, enabledRequired: Bool = true) throws -> SurfaceItem {
+    guard let item = elements[ref] else {
+      throw RPCError(.staleSnapshot, "Unknown \(scope.rawValue) ref \(ref).")
     }
-    let owner = extra.owner
-    let entry = extra.stored
+    let owner = item.owner
+    let entry = item.stored
     guard pidFilter == nil || pidFilter == owner.pid else {
-      throw RPCError(.targetChanged, "Extras item belongs to a different process.")
+      throw RPCError(.targetChanged, "Surface item belongs to a different process.")
     }
-    guard let app = NSRunningApplication(processIdentifier: owner.pid), !app.isTerminated,
-      (try? processBirthToken(pid: owner.pid)) == owner.birth,
-      let root = axElement(appAX(owner.pid), kAXExtrasMenuBarAttribute), CFEqual(root, owner.root),
-      try extrasItems(under: root).contains(where: { CFEqual($0, entry.el) })
-    else { throw RPCError(.targetChanged, "Extras item or its owner changed. Observe again.") }
+    guard processAlive(owner.pid, birth: owner.birth) else {
+      throw RPCError(.targetChanged, "Surface owner process changed or exited. Observe again.")
+    }
+    switch scope {
+    case .extras:
+      guard let root = axElement(appAX(owner.pid), kAXExtrasMenuBarAttribute),
+        CFEqual(root, owner.root),
+        try extrasItems(under: root).contains(where: { CFEqual($0, entry.el) })
+      else {
+        throw RPCError(.targetChanged, "Extras item or its owner changed. Observe again.")
+      }
+    case .dock:
+      let lists = try childrenAX(appAX(owner.pid))
+      guard lists.contains(where: { CFEqual($0, owner.root) }),
+        try childrenAX(owner.root).contains(where: { CFEqual($0, entry.el) })
+          || isDescendant(entry.el, of: owner.root)
+      else {
+        throw RPCError(.targetChanged, "Dock item or Dock list changed. Observe again.")
+      }
+    case .notifications:
+      let ncApp = appAX(owner.pid)
+      let ncWindows =
+        ((try? readAX(ncApp, kAXWindowsAttribute) as? [AXUIElement]) ?? [])
+        + ((try? childrenAX(ncApp)) ?? [])
+      guard ncWindows.contains(where: { CFEqual($0, owner.root) }),
+        CFEqual(entry.el, owner.root) || isDescendant(entry.el, of: owner.root)
+      else {
+        throw RPCError(.targetChanged, "Notification Center surface changed. Observe again.")
+      }
+    case .menus:
+      guard ax(owner.root, kAXRoleAttribute) as? String == kAXMenuRole,
+        axFrame(owner.root)?.isMeasurable == true,
+        CFEqual(entry.el, owner.root) || isDescendant(entry.el, of: owner.root)
+      else {
+        throw RPCError(.targetChanged, "Menu closed or changed. Observe again.")
+      }
+      if !CFEqual(entry.el, owner.root),
+        let parentMenu = axElement(entry.el, kAXParentAttribute),
+        ax(parentMenu, kAXRoleAttribute) as? String == kAXMenuRole,
+        axFrame(parentMenu)?.isMeasurable != true
+      {
+        throw RPCError(.targetChanged, "Submenu closed or changed. Observe again.")
+      }
+    }
     var pid: pid_t = 0
     guard AXUIElementGetPid(entry.el, &pid) == .success, pid == owner.pid,
       try readAX(entry.el, kAXRoleAttribute) as? String == entry.role,
-      try readAX(entry.el, kAXSubroleAttribute) as? String == extra.subrole,
+      try readAX(entry.el, kAXSubroleAttribute) as? String == item.subrole,
       try readAX(entry.el, kAXEnabledAttribute) as? Bool == entry.enabled,
       isSecure(entry.el) == entry.secure
-    else { throw RPCError(.targetChanged, "Extras element identity or state changed.") }
-    guard entry.enabled != false else {
-      throw RPCError(.unsupportedAction, "Extras item is disabled.")
+    else { throw RPCError(.targetChanged, "Surface element identity or state changed.") }
+    if enabledRequired && entry.enabled == false {
+      throw RPCError(.unsupportedAction, "Surface element is disabled.")
     }
-    return extra
+    return item
   }
 }
 enum Snapshot {
   case window(WindowSnapshot)
-  case extras(ExtrasSnapshot)
+  case surface(SurfaceSnapshot)
 
   func requireWindow() throws -> WindowSnapshot {
     guard case .window(let w) = self else {
-      throw RPCError(.invalidArgument, "Window operation cannot use an extras snapshot.")
+      throw RPCError(.invalidArgument, "Window operation cannot use a surface snapshot.")
     }
     return w
   }
@@ -333,14 +406,32 @@ private struct Tree {
   let markWindow: (root: AXUIElement, origin: CGPoint)?
   var predicate: WaitPredicate?
   private(set) var projectedCount = 0
+  let refOffset: Int, maxRecords: Int
   var records = [ObservedElement](), lines = [String](), seen = Set<AXUIElement>(),
     marks = [ScreenshotMark]()
   var focusedRef: String?, truncated = false, emptyWebArea = false
   private var stopped: Bool { predicate != nil && !records.isEmpty }
+
+  init(
+    projection: AXProjection, focused: AXUIElement?, menu: Bool, renderLines: Bool,
+    markWindow: (root: AXUIElement, origin: CGPoint)?,
+    predicate: WaitPredicate? = nil,
+    refOffset: Int = 0, maxRecords: Int? = nil
+  ) {
+    self.projection = projection
+    self.focused = focused
+    self.menu = menu
+    self.renderLines = renderLines
+    self.markWindow = markWindow
+    self.predicate = predicate
+    self.refOffset = refOffset
+    self.maxRecords = maxRecords ?? projection.maxElements
+  }
+
   mutating func walk(_ el: AXUIElement, depth: Int, indent: Int, web: Bool) {
     guard !stopped else { return }
     let visitLimit = max(projection.maxElements * 12, 8000)
-    guard projectedCount < projection.maxElements, seen.count < visitLimit else {
+    guard projectedCount < maxRecords, seen.count < visitLimit else {
       truncated = true
       return
     }
@@ -364,7 +455,7 @@ private struct Tree {
     }
     for child in children {
       if stopped { break }
-      if projectedCount >= projection.maxElements || seen.count >= visitLimit {
+      if projectedCount >= maxRecords || seen.count >= visitLimit {
         truncated = true
         break
       }
@@ -382,7 +473,8 @@ private struct Tree {
       if !predicate.accepts(el, role: role) { return true }
     }
     let title = ax(el, kAXTitleAttribute) as? String
-    let desc = ax(el, kAXDescriptionAttribute) as? String
+    let subrole = ax(el, kAXSubroleAttribute) as? String
+    let desc = axDescription(el)
     let id = ax(el, kAXIdentifierAttribute) as? String
     let secure = isSecure(el)
     let value = secure ? nil : axScalar(el)
@@ -405,17 +497,20 @@ private struct Tree {
         "AXMenuItem", "AXSlider", "AXPopUpButton", "AXComboBox",
       ].contains(role)
     let anonymous = [title, desc, id].allSatisfy { $0?.isEmpty != false } && value == nil
+    let notificationContainer = subrole?.hasPrefix("AXNotificationCenter") == true
     let wrapper =
       projection.compact && childCount == 1 && anonymous && !interactive && !isFocused
+      && !notificationContainer
       && ["AXGroup", "AXSplitGroup", "AXScrollArea"].contains(role)
-    let strings = [title, desc, id, role, value.map { String(describing: $0) }].compactMap { $0 }
+    let strings = [title, desc, id, role, subrole, value.map { String(describing: $0) }]
+      .compactMap { $0 }
     let visible =
       !wrapper && (!projection.interactiveOnly || interactive)
       && (projection.query.map { q in strings.contains { $0.localizedCaseInsensitiveContains(q) } }
         ?? true)
     if visible {
       if predicate == nil { projectedCount += 1 }
-      let ref = "e\(records.count + 1)"
+      let ref = "e\(refOffset + records.count + 1)"
       let markOrigin: CGPoint? =
         interactive ? markWindow.flatMap { CFEqual(el, $0.root) ? nil : $0.origin } : nil
       let frame = projection.includeBounds || markOrigin != nil ? axFrame(el) : nil
@@ -428,6 +523,7 @@ private struct Tree {
         "role": role, "actions": actions, "settable": settable, "secure": secure,
         "inWebArea": inWeb, "enabled": nullable(enabled),
       ]
+      item["subrole"] = subrole
       item["title"] = title
       item["description"] = desc
       item["identifier"] = id
@@ -443,6 +539,7 @@ private struct Tree {
       if isFocused { focusedRef = ref }
       if renderLines {
         var parts = ["[\(ref)] \(role)"]
+        if notificationContainer, let subrole { parts.append(subrole) }
         if let label = title.flatMap({ $0.isEmpty ? nil : $0 }) ?? desc {
           parts.append(label.debugDescription)
         }
@@ -492,13 +589,32 @@ func waitMatch(_ predicate: WaitPredicate, in w: NativeWindow) throws -> (
   return (first?.fields, first?.stored.el, tree.truncated)
 }
 
-func extrasSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object {
-  guard p["windowId"] == nil, p["displayId"] == nil, try !p.flag("screenshot"), try !p.flag("ocr")
+private func validateSurfaceObserveArgs(_ scope: SurfaceScope, _ p: Object) throws {
+  guard p["windowId"] == nil, p["displayId"] == nil, try !p.flag("screenshot"), try !p.flag("ocr"),
+    p["saveImagePath"] == nil
   else {
     throw RPCError(
-      .invalidArgument, "Extras observations cannot target a window, display, screenshot or OCR.")
+      .invalidArgument,
+      "scope: \"\(scope.rawValue)\" cannot target a window, display, screenshot or OCR.")
   }
+  if (scope == .dock || scope == .notifications) && (p["app"] != nil || p["pid"] != nil) {
+    throw RPCError(
+      .invalidArgument, "scope: \"\(scope.rawValue)\" does not take app or pid.")
+  }
+}
+
+func surfaceSnapshot(_ scope: SurfaceScope, _ p: Object, _ store: SnapshotStore) throws -> Object {
+  try validateSurfaceObserveArgs(scope, p)
   try requireAX()
+  switch scope {
+  case .extras: return try extrasSnapshot(p, store)
+  case .dock: return try dockSnapshot(p, store)
+  case .notifications: return try notificationsSnapshot(p, store)
+  case .menus: return try menusSnapshot(p, store)
+  }
+}
+
+private func extrasSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object {
   let limit = try p.int("maxElements", 600)
   let bounds = try p.flag("includeBounds")
   guard (1...2000).contains(limit) else {
@@ -507,7 +623,7 @@ func extrasSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object {
   let query = p["query"] as? String
   var (owners, unavailable) = try Discovery().extrasOwners(p)
   var records = [Object]()
-  var refs = [String: Extra]()
+  var refs = [String: SurfaceItem]()
   var lines = ["Extras"]
   var truncated = false
   inventory: for owner in owners {
@@ -515,7 +631,7 @@ func extrasSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object {
       for el in try extrasItems(under: owner.root) {
         let role = kAXMenuBarItemRole
         let title = try readAX(el, kAXTitleAttribute) as? String
-        let description = try readAX(el, kAXDescriptionAttribute) as? String
+        let description = axDescription(el)
         let identifier = try readAX(el, kAXIdentifierAttribute) as? String
         let subrole = try readAX(el, kAXSubroleAttribute) as? String
         if let query,
@@ -531,7 +647,7 @@ func extrasSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object {
         let enabled = try readAX(el, kAXEnabledAttribute) as? Bool
         let actions = actionNames(el)
         let ref = "e\(records.count + 1)"
-        refs[ref] = Extra(
+        refs[ref] = SurfaceItem(
           owner: owner,
           stored: StoredElement(
             el: el, role: role, enabled: enabled, secure: isSecure(el), inWebArea: false),
@@ -554,9 +670,369 @@ func extrasSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object {
       unavailable.append(["pid": owner.pid, "error": error.json])
     }
   }
-  let id = store.retain(.extras(ExtrasSnapshot(elements: refs)))
+  let id = store.retain(.surface(SurfaceSnapshot(scope: .extras, elements: refs)))
   var result: Object = [
-    "scope": "extras", "snapshotId": id, "elements": records,
+    "scope": SurfaceScope.extras.rawValue, "snapshotId": id, "elements": records,
+    "text": lines.joined(separator: "\n"), "truncated": truncated,
+  ]
+  if !unavailable.isEmpty { result["unavailable"] = unavailable }
+  return result
+}
+
+private func dockSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object {
+  let limit = try p.int("maxElements", 600)
+  let bounds = try p.flag("includeBounds")
+  let interactiveOnly = try p.flag("interactiveOnly")
+  guard (1...2000).contains(limit) else {
+    throw RPCError(.invalidArgument, "maxElements must be 1...2000.")
+  }
+  let query = p["query"] as? String
+  let dock = try Discovery().dockApp()
+  let pid = dock.processIdentifier
+  let birth = try processBirthToken(pid: pid)
+  let lists = try childrenAX(appAX(pid)).filter {
+    try readAX($0, kAXRoleAttribute) as? String == kAXListRole
+  }
+  var records = [Object]()
+  var refs = [String: SurfaceItem]()
+  var lines = ["Dock"]
+  var truncated = false
+  inventory: for list in lists {
+    let owner = SurfaceOwner(
+      pid: pid, birth: birth, bundleId: dock.bundleIdentifier, appName: dock.localizedName,
+      root: list)
+    for el in try childrenAX(list) {
+      guard try readAX(el, kAXRoleAttribute) as? String == kAXDockItemRole else { continue }
+      let role = kAXDockItemRole
+      let subrole = try readAX(el, kAXSubroleAttribute) as? String
+      let title = try readAX(el, kAXTitleAttribute) as? String
+      let badge = dockBadge(el)
+      let isRunning = ax(el, kAXIsApplicationRunningAttribute) as? Bool
+      let url = axURLString(el)
+      let hasShownMenu = axElement(el, kAXShownMenuUIElementAttribute) != nil
+      let enabled = try readAX(el, kAXEnabledAttribute) as? Bool
+      let actions = actionNames(el)
+      if interactiveOnly && actions.isEmpty { continue }
+      if let query,
+        ![title, subrole, role, badge, url]
+          .contains(where: { $0?.localizedCaseInsensitiveContains(query) == true })
+      {
+        continue
+      }
+      guard records.count < limit else {
+        truncated = true
+        break inventory
+      }
+      let ref = "e\(records.count + 1)"
+      refs[ref] = SurfaceItem(
+        owner: owner,
+        stored: StoredElement(
+          el: el, role: role, enabled: enabled, secure: isSecure(el), inWebArea: false),
+        subrole: subrole)
+      let frame = bounds ? axFrame(el) : nil
+      var record: Object = [
+        "ref": ref, "role": role, "subrole": nullable(subrole), "title": nullable(title),
+        "badge": nullable(badge), "isRunning": nullable(isRunning), "url": nullable(url),
+        "hasShownMenu": hasShownMenu, "enabled": nullable(enabled), "actions": actions,
+      ]
+      if bounds { record["frame"] = frame?.json }
+      records.append(record)
+      var parts = ["[\(ref)] \(title ?? subrole ?? role)"]
+      if isRunning == true { parts.append("running") }
+      if let badge { parts.append("badge=\(badge.debugDescription)") }
+      if hasShownMenu { parts.append("menu") }
+      if !actions.isEmpty { parts.append("(\(actions.joined(separator: ", ")))") }
+      if bounds, let frame { parts.append("bounds=\(frame)") }
+      lines.append(parts.joined(separator: " "))
+    }
+  }
+  let id = store.retain(.surface(SurfaceSnapshot(scope: .dock, elements: refs)))
+  return [
+    "scope": SurfaceScope.dock.rawValue, "snapshotId": id, "elements": records,
+    "text": lines.joined(separator: "\n"), "truncated": truncated,
+  ]
+}
+
+private func notificationsSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object {
+  let projection = try AXProjection(p)
+  let nc = try Discovery().notificationCenterApp()
+  let pid = nc.processIdentifier
+  let birth = try processBirthToken(pid: pid)
+  let ncApp = appAX(pid)
+  var windows = [AXUIElement]()
+  func addWindow(_ el: AXUIElement) {
+    if !windows.contains(where: { CFEqual($0, el) }) { windows.append(el) }
+  }
+  if let wins = try readAX(ncApp, kAXWindowsAttribute) as? [AXUIElement] {
+    for win in wins { addWindow(win) }
+  }
+  for child in try childrenAX(ncApp)
+  where ax(child, kAXRoleAttribute) as? String == kAXWindowRole {
+    addWindow(child)
+  }
+
+  let focused = axElement(ncApp, kAXFocusedUIElementAttribute)
+  var records = [Object]()
+  var refs = [String: SurfaceItem]()
+  var lines = ["Notifications"]
+  var truncated = false
+  for win in windows {
+    let remaining = projection.maxElements - records.count
+    if remaining <= 0 {
+      truncated = true
+      break
+    }
+    let owner = SurfaceOwner(
+      pid: pid, birth: birth, bundleId: nc.bundleIdentifier, appName: nc.localizedName, root: win)
+    var tree = Tree(
+      projection: projection, focused: focused, menu: false, renderLines: true, markWindow: nil,
+      refOffset: records.count, maxRecords: remaining)
+    tree.walk(win, depth: 0, indent: 0, web: false)
+    if tree.truncated { truncated = true }
+    for obs in tree.records {
+      refs[obs.ref] = SurfaceItem(
+        owner: owner, stored: obs.stored, subrole: obs.fields["subrole"] as? String)
+      records.append(obs.record)
+    }
+    lines += tree.lines
+  }
+  let id = store.retain(.surface(SurfaceSnapshot(scope: .notifications, elements: refs)))
+  return [
+    "scope": SurfaceScope.notifications.rawValue, "snapshotId": id, "elements": records,
+    "text": lines.joined(separator: "\n"), "truncated": truncated,
+  ]
+}
+
+private func openMenus(for app: NativeApp) throws -> [AXUIElement] {
+  let pid = app.processIdentifier
+  let appEl = appAX(pid)
+  var found = [AXUIElement]()
+  func consider(_ candidate: AXUIElement?) {
+    guard let el = candidate,
+      ax(el, kAXRoleAttribute) as? String == kAXMenuRole,
+      axFrame(el)?.isMeasurable == true,
+      !found.contains(where: { CFEqual($0, el) })
+    else { return }
+    found.append(el)
+  }
+  func optionalChildren(_ el: AXUIElement) -> [AXUIElement] {
+    (ax(el, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+  }
+
+  // Direct app AXMenu children
+  for child in try childrenAX(appEl) { consider(child) }
+
+  // Direct window AXMenu children
+  var windows = (ax(appEl, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+  for child in optionalChildren(appEl) {
+    let role = ax(child, kAXRoleAttribute) as? String
+    if [kAXWindowRole, kAXSheetRole, kAXPopoverRole].contains(role ?? ""),
+      !windows.contains(where: { CFEqual($0, child) })
+    {
+      windows.append(child)
+    }
+  }
+  for win in windows {
+    for child in optionalChildren(win) { consider(child) }
+  }
+
+  // AXShownMenuUIElement on app and focused element
+  consider(axElement(appEl, kAXShownMenuUIElementAttribute))
+  if let focused = axElement(appEl, kAXFocusedUIElementAttribute) {
+    consider(axElement(focused, kAXShownMenuUIElementAttribute))
+    if ax(focused, kAXRoleAttribute) as? String == kAXMenuRole { consider(focused) }
+  }
+
+  // Dock items' AXShownMenuUIElement
+  if app.bundleIdentifier == "com.apple.dock" {
+    for child in optionalChildren(appEl) where ax(child, kAXRoleAttribute) as? String == kAXListRole {
+      for dockItem in optionalChildren(child)
+      where ax(dockItem, kAXRoleAttribute) as? String == kAXDockItemRole {
+        consider(axElement(dockItem, kAXShownMenuUIElementAttribute))
+        for sub in optionalChildren(dockItem) { consider(sub) }
+      }
+    }
+  }
+
+  // Extras items' AXShownMenuUIElement and direct AXMenu children
+  if let extrasRoot = axElement(appEl, kAXExtrasMenuBarAttribute),
+    let items = try? extrasItems(under: extrasRoot)
+  {
+    for item in items {
+      consider(axElement(item, kAXShownMenuUIElementAttribute))
+      for sub in optionalChildren(item) { consider(sub) }
+    }
+  }
+
+  // Menu bar items' AXShownMenuUIElement and open AXMenu children
+  if let menuBar = axElement(appEl, kAXMenuBarAttribute) {
+    for item in optionalChildren(menuBar) {
+      consider(axElement(item, kAXShownMenuUIElementAttribute))
+      for sub in optionalChildren(item) { consider(sub) }
+    }
+  }
+
+  // Drop submenus that are already descendants of another discovered open AXMenu
+  return found.filter { menu in
+    !found.contains { other in !CFEqual(menu, other) && isDescendant(menu, of: other) }
+  }
+}
+
+private func menusSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object {
+  let (maxDepth, limit) = try axWalkLimits(p)
+  let bounds = try p.flag("includeBounds")
+  let interactiveOnly = try p.flag("interactiveOnly")
+  let query = p["query"] as? String
+  let discovery = Discovery()
+  let targets = try discovery.menuTargets(p)
+  let singleTarget = p["pid"] != nil || p["app"] != nil
+  var records = [Object]()
+  var refs = [String: SurfaceItem]()
+  var lines = ["Menus"]
+  var unavailable = [Object]()
+  var truncated = false
+  var seen = Set<AXUIElement>()
+
+  func walkMenu(_ menuEl: AXUIElement, owner: SurfaceOwner, depth: Int, indent: Int) {
+    guard seen.insert(menuEl).inserted else { return }
+    let menuTitle = ax(menuEl, kAXTitleAttribute) as? String
+    let menuDesc = axDescription(menuEl)
+    let menuId = ax(menuEl, kAXIdentifierAttribute) as? String
+    let menuSubrole = ax(menuEl, kAXSubroleAttribute) as? String
+    let menuEnabled = ax(menuEl, kAXEnabledAttribute) as? Bool
+    let menuActions = actionNames(menuEl)
+    let menuMatchesQuery =
+      query.map { q in
+        [menuTitle, menuDesc, menuId, kAXMenuRole, menuSubrole, owner.appName, owner.bundleId]
+          .contains { $0?.localizedCaseInsensitiveContains(q) == true }
+      } ?? true
+    if !interactiveOnly && menuMatchesQuery {
+      if records.count >= limit {
+        truncated = true
+        return
+      }
+      let ref = "e\(records.count + 1)"
+      refs[ref] = SurfaceItem(
+        owner: owner,
+        stored: StoredElement(
+          el: menuEl, role: kAXMenuRole, enabled: menuEnabled, secure: isSecure(menuEl),
+          inWebArea: false),
+        subrole: menuSubrole)
+      let frame = bounds ? axFrame(menuEl) : nil
+      var record: Object = [
+        "ref": ref, "pid": owner.pid, "bundleId": nullable(owner.bundleId),
+        "appName": nullable(owner.appName), "role": kAXMenuRole,
+        "subrole": nullable(menuSubrole), "title": nullable(menuTitle),
+        "description": nullable(menuDesc), "identifier": nullable(menuId),
+        "enabled": nullable(menuEnabled), "actions": menuActions,
+      ]
+      if bounds { record["frame"] = frame?.json }
+      records.append(record)
+      var parts = ["[\(ref)] \(kAXMenuRole) \(owner.appName ?? "App") pid=\(owner.pid)"]
+      if let menuTitle, !menuTitle.isEmpty { parts.append(menuTitle.debugDescription) }
+      if bounds, let frame { parts.append("bounds=\(frame)") }
+      lines.append(String(repeating: "  ", count: indent) + parts.joined(separator: " "))
+    }
+    if depth >= maxDepth {
+      if ((ax(menuEl, kAXChildrenAttribute) as? [AXUIElement]) ?? []).isEmpty == false {
+        truncated = true
+      }
+      return
+    }
+    let children = (ax(menuEl, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+    for child in children {
+      guard seen.insert(child).inserted else { continue }
+      guard ax(child, kAXRoleAttribute) as? String == kAXMenuItemRole else { continue }
+      let title = ax(child, kAXTitleAttribute) as? String
+      let desc = axDescription(child)
+      let id = ax(child, kAXIdentifierAttribute) as? String
+      let subrole = ax(child, kAXSubroleAttribute) as? String
+      let enabled = ax(child, kAXEnabledAttribute) as? Bool
+      let actions = actionNames(child)
+      let markChar = ax(child, kAXMenuItemMarkCharAttribute) as? String
+      let cmdChar = ax(child, kAXMenuItemCmdCharAttribute) as? String
+      let cmdModifiers = ax(child, kAXMenuItemCmdModifiersAttribute) as? NSNumber
+      let cmdVirtualKey = ax(child, kAXMenuItemCmdVirtualKeyAttribute) as? NSNumber
+      let cmdGlyph = ax(child, kAXMenuItemCmdGlyphAttribute) as? NSNumber
+      let subMenu =
+        (try? submenu(of: child)) ?? axElement(child, kAXShownMenuUIElementAttribute).flatMap {
+          ax($0, kAXRoleAttribute) as? String == kAXMenuRole ? $0 : nil
+        }
+      let hasSubmenu = subMenu != nil
+      let isInteractive = !actions.isEmpty || enabled != false
+      let matchesQuery =
+        query.map { q in
+          [
+            title, desc, id, kAXMenuItemRole, subrole, owner.appName, owner.bundleId, markChar,
+            cmdChar,
+          ].contains { $0?.localizedCaseInsensitiveContains(q) == true }
+        } ?? true
+      if (!interactiveOnly || isInteractive) && matchesQuery {
+        if records.count >= limit {
+          truncated = true
+          return
+        }
+        let ref = "e\(records.count + 1)"
+        refs[ref] = SurfaceItem(
+          owner: owner,
+          stored: StoredElement(
+            el: child, role: kAXMenuItemRole, enabled: enabled, secure: isSecure(child),
+            inWebArea: false),
+          subrole: subrole)
+        let frame = bounds ? axFrame(child) : nil
+        var record: Object = [
+          "ref": ref, "pid": owner.pid, "bundleId": nullable(owner.bundleId),
+          "appName": nullable(owner.appName), "role": kAXMenuItemRole,
+          "subrole": nullable(subrole), "title": nullable(title),
+          "description": nullable(desc), "identifier": nullable(id),
+          "enabled": nullable(enabled), "actions": actions, "hasSubmenu": hasSubmenu,
+        ]
+        if let markChar { record["markChar"] = markChar }
+        if let cmdChar { record["cmdChar"] = cmdChar }
+        if let cmdModifiers { record["cmdModifiers"] = cmdModifiers }
+        if let cmdVirtualKey { record["cmdVirtualKey"] = cmdVirtualKey }
+        if let cmdGlyph { record["cmdGlyph"] = cmdGlyph }
+        if bounds { record["frame"] = frame?.json }
+        records.append(record)
+        let label = [title, desc, id].compactMap { $0 }.first { !$0.isEmpty } ?? ""
+        var parts = ["[\(ref)] \(kAXMenuItemRole) \(label.debugDescription)"]
+        if let markChar, !markChar.isEmpty { parts.append("mark=\(markChar.debugDescription)") }
+        if hasSubmenu { parts.append("submenu") }
+        if !actions.isEmpty { parts.append("(\(actions.joined(separator: ", ")))") }
+        if bounds, let frame { parts.append("bounds=\(frame)") }
+        lines.append(String(repeating: "  ", count: indent + 1) + parts.joined(separator: " "))
+      }
+      if let subMenu, axFrame(subMenu)?.isMeasurable == true {
+        walkMenu(subMenu, owner: owner, depth: depth + 1, indent: indent + 2)
+      }
+    }
+  }
+
+  for app in targets {
+    let pid = app.processIdentifier
+    do {
+      let menus = try openMenus(for: app)
+      guard !menus.isEmpty else { continue }
+      let birth = try processBirthToken(pid: pid)
+      for menuEl in menus {
+        if records.count >= limit {
+          truncated = true
+          break
+        }
+        let owner = SurfaceOwner(
+          pid: pid, birth: birth, bundleId: app.bundleIdentifier, appName: app.localizedName,
+          root: menuEl)
+        walkMenu(menuEl, owner: owner, depth: 0, indent: 0)
+      }
+    } catch let error as RPCError {
+      if singleTarget { throw error }
+      unavailable.append(["pid": pid, "error": error.json])
+    }
+  }
+
+  let id = store.retain(.surface(SurfaceSnapshot(scope: .menus, elements: refs)))
+  var result: Object = [
+    "scope": SurfaceScope.menus.rawValue, "snapshotId": id, "elements": records,
     "text": lines.joined(separator: "\n"), "truncated": truncated,
   ]
   if !unavailable.isEmpty { result["unavailable"] = unavailable }
