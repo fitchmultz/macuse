@@ -41,15 +41,16 @@ The native Swift sources compile into one optimized binary:
 
 ## Build, signing, and LaunchServices transport (`lib/helper-bundle.mjs`)
 
-1. **Lazy compilation:** On the first native tool call, `ensureHelperBundle()` hashes the target (`<arch>-apple-macosx14.0`), linked frameworks (`AppKit`, `ApplicationServices`, `CoreGraphics`, `ScreenCaptureKit`, `Vision`, `CoreImage`, `UniformTypeIdentifiers`), `Info.plist`, signing identity, compiler flags (`-O`, `-parse-as-library`), and sorted `native/*.swift` file contents.
-2. **Content-addressed cache:** Built bundles live at `~/Library/Application Support/macuse/bundles/<sha256>/MacuseHelper.app` (override base directory with `MACUSE_HELPER_DIR`). Compilation runs atomically into a `.build-*` staging directory and renames into place.
-3. **Code signing & identity:** `Info.plist` sets `CFBundleIdentifier = com.fitchmultz.macuse.helper`, `CFBundleName = Macuse Helper`, and `LSUIElement = true`. Signing selects:
+1. **Lazy compilation:** On the first native tool call, `ensureHelperBundle()` hashes the target (`<arch>-apple-macosx14.0`), linked frameworks (`AppKit`, `ApplicationServices`, `CoreGraphics`, `ScreenCaptureKit`, `Vision`, `CoreImage`, `UniformTypeIdentifiers`), `Info.plist`, signing identity, compiler flags (`-O`, `-parse-as-library`), the sorted `native/*.swift` file contents, and `lib/helper-install.swift`.
+2. **Content-addressed cache:** Built bundles live at `~/Library/Application Support/macuse/bundles/<sha256>/MacuseHelper.app` (override base directory with `MACUSE_HELPER_DIR`). The build writes the signed bundle and the installer executable into a `.build-*` staging directory before renaming it into the cache.
+3. **Code signing & identity:** `Info.plist` sets `CFBundleIdentifier = com.fitchmultz.macuse.helper`, `CFBundleName = Macuse Helper`, `LSUIElement = true`, and `NSScreenCaptureUsageDescription`. Signing selects:
    - `MACUSE_HELPER_SIGN_IDENTITY` if configured (`mode: "configured"`), else
    - First local `Developer ID Application` identity (with `--options runtime`), else
    - First local `Apple Development` identity (with `--options runtime`), else
    - Ad-hoc (`-`, `mode: "adhoc"`).
-4. **LaunchServices socket transport:** `launchHelperSession()` opens a temporary Unix domain socket (`mu-*/s.sock`), runs `/usr/bin/open -n -g -W <appPath> --args --socket <path>`, and hands off the accepted socket. Launching via LaunchServices ensures macOS attributes Accessibility and Screen Recording TCC grants to `Macuse Helper` once across Pi, CLI, and MCP hosts rather than separately to each terminal or editor. If LaunchServices fails (or `stdio: true`), it falls back to spawning `MacuseHelper --stdio`.
-5. **Zero-daemon cleanup:** When the parent closes the socket or stdin, `MacuseHelper`'s reader receives EOF and calls `exit(0)` immediately. On the Node side, `NativeClient` unrefs the child process and socket between requests so idle sessions never block process exit.
+4. **Stable launch path:** The installer takes an exclusive file lock and checks the build-hash stamp on `~/Library/Application Support/macuse/MacuseHelper.app`. If the build differs, it copies the cached bundle with `ditto`, stamps and verifies the copy, then atomically swaps it into place. The launch path is a real directory. On macOS versions that bind direct ScreenCaptureKit approvals to the bundle URL, rebuilding no longer changes that URL.
+5. **LaunchServices socket transport:** `launchHelperSession()` opens a temporary Unix domain socket (`mu-*/s.sock`), runs `/usr/bin/open -n -g -W <appPath> --args --socket <path>`, and hands off the accepted socket. Launching via LaunchServices ensures macOS attributes Accessibility and Screen Recording TCC grants to `Macuse Helper` once across Pi, CLI, and MCP hosts rather than separately to each terminal or editor. If LaunchServices fails (or `stdio: true`), it falls back to spawning `MacuseHelper --stdio`.
+6. **Zero-daemon cleanup:** When the parent closes the socket or stdin, `MacuseHelper`'s reader receives EOF and calls `exit(0)` immediately. On the Node side, `NativeClient` unrefs the child process and socket between requests so idle sessions never block process exit.
 
 ## Identity pinning and drift protection
 

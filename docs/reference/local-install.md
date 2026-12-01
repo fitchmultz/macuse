@@ -20,7 +20,13 @@ On the first native tool call, `lib/helper-bundle.mjs` compiles `native/*.swift`
 ~/Library/Application Support/macuse/bundles/<sha256>/MacuseHelper.app
 ```
 
-- Set `MACUSE_HELPER_DIR` to override the base cache directory.
+After building or reusing the cached bundle, macuse installs it as a signed bundle at a stable path:
+
+```text
+~/Library/Application Support/macuse/MacuseHelper.app
+```
+
+- Set `MACUSE_HELPER_DIR` to override the base directory for both paths. The volume must support extended attributes and atomic directory swaps, as APFS does.
 - `MacuseHelper.app` declares bundle ID `com.fitchmultz.macuse.helper`, `LSUIElement: true`, and `.prohibited` activation policy (no Dock icon, no menu bar, never activates itself).
 - **Code signing order:**
   1. `MACUSE_HELPER_SIGN_IDENTITY` environment variable (if set)
@@ -28,7 +34,7 @@ On the first native tool call, `lib/helper-bundle.mjs` compiles `native/*.swift`
   3. First valid local `Apple Development` certificate in your keychain (with `--options runtime`)
   4. Ad-hoc signature (`-`) if no local Apple certificate is installed
 
-Signing with a persistent local Apple certificate allows macOS to preserve Accessibility and Screen Recording grants across helper rebuilds. Because `lib/helper-bundle.mjs` launches `MacuseHelper.app` via LaunchServices (`open -n -g -W ... --args --socket`), one permission grant covers Pi, CLI, and MCP hosts uniformly.
+macuse launches the installed bundle through LaunchServices so Pi, CLI, and MCP share the helper's macOS permissions. Use a persistent signing identity and keep the installed path unchanged to preserve permissions across rebuilds. macOS may ask once for ScreenCaptureKit approval at the new path if you previously approved a cached build.
 
 ## Granting macOS permissions
 
@@ -99,11 +105,11 @@ Leaving these unconfigured has zero effect on the 5 primary native tools.
 
 ## Troubleshooting
 
-| Symptom / Error                                          | Cause & fix                                                                                                                                                                                      |
-| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `xcrun: error: unable to find utility "swiftc"`          | Install Xcode Command Line Tools (`xcode-select --install`).                                                                                                                                     |
-| `permission_denied`: Accessibility access is required    | Approve **Macuse Helper** in **System Settings → Privacy & Security → Accessibility** (`macuse_list` with `promptAccessibility: true` or `node tools/macuse-doctor.mjs --prompt`).               |
-| `permission_denied`: Screen Recording access is required | Approve **Macuse Helper** in **System Settings → Privacy & Security → Screen & System Audio Recording**, then call `macuse_reset` with `{"restart": true}`.                                      |
-| Permission re-prompts after helper rebuilds              | Helper is ad-hoc signed. Install a local `Apple Development` or `Developer ID Application` signing identity, or set `MACUSE_HELPER_SIGN_IDENTITY`.                                               |
-| `capture_unavailable` on a background window             | Window is minimized, off-display, or represented as a scaled thumbnail. Unminimize or move it onto an active display.                                                                            |
-| Diagnostics check                                        | Run `node tools/macuse-doctor.mjs --out .scratch/doctor` (`[--out <dir>] [--json] [--prompt]`; read-only, checks helper build/signing, permissions, discovery, and optional Codex availability). |
+| Symptom / Error                                          | Cause & fix                                                                                                                                                                                       |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `xcrun: error: unable to find utility "swiftc"`          | Install Xcode Command Line Tools (`xcode-select --install`).                                                                                                                                      |
+| `permission_denied`: Accessibility access is required    | Approve **Macuse Helper** in **System Settings → Privacy & Security → Accessibility** (`macuse_list` with `promptAccessibility: true` or `node tools/macuse-doctor.mjs --prompt`).                |
+| `permission_denied`: Screen Recording access is required | Approve **Macuse Helper** in **System Settings → Privacy & Security → Screen & System Audio Recording**, then call `macuse_reset` with `{"restart": true}`.                                       |
+| Permission re-prompts after helper rebuilds              | Keep `MACUSE_HELPER_DIR` unchanged between runs. If the helper is ad-hoc signed, install a local `Apple Development` or `Developer ID Application` identity or set `MACUSE_HELPER_SIGN_IDENTITY`. |
+| `capture_unavailable` on a background window             | Window is minimized, off-display, or represented as a scaled thumbnail. Unminimize or move it onto an active display.                                                                             |
+| Diagnostics check                                        | Run `node tools/macuse-doctor.mjs --out .scratch/doctor` (`[--out <dir>] [--json] [--prompt]`; read-only, checks helper build/signing, permissions, discovery, and optional Codex availability).  |

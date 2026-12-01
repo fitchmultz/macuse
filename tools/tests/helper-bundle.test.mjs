@@ -1,0 +1,112 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import nodeTest from "node:test";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import { parseValidationArgs } from "../validate-macuse.mjs";
+
+const execute = promisify(execFile);
+const appName = "MacuseHelper.app";
+const executable = join("Contents", "MacOS", "MacuseHelper");
+const bundleId = "com.fitchmultz.macuse.helper";
+
+/** @param {string} root */
+async function cachedHashes(root) {
+  const names = await readdir(join(root, "bundles"));
+  for (const name of names) {
+    assert.match(name, /^[a-f0-9]{64}$/u);
+    assert.ok((await lstat(join(root, "bundles", name, appName))).isDirectory());
+  }
+  return names;
+}
+
+nodeTest(
+  "builds stay cached and replace one signed helper at a stable path",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "macuse-helper-test-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const lib = join(dir, "lib");
+    const native = join(dir, "native");
+    const source = join(native, "Main.swift");
+    const root = join(dir, "helper home");
+    const appPath = join(root, appName);
+    await cp(new URL("../../lib/", import.meta.url), lib, { recursive: true });
+    await mkdir(native);
+
+    // Use two small Swift inputs to exercise real compilation and signing without launching an app.
+    /** @param {number} revision */
+    const writeRevision = (revision) =>
+      writeFile(
+        source,
+        `@main struct Main { static func main() { print("revision ${revision}") } }\n`,
+      );
+    const ensure = async () => {
+      const { stdout } = await execute(
+        process.execPath,
+        [
+          "--input-type=module",
+          "--eval",
+          "const { ensureHelperBundle } = await import(process.argv[1]); console.log(JSON.stringify(await ensureHelperBundle()));",
+          pathToFileURL(join(lib, "helper-bundle.mjs")).href,
+        ],
+        { env: { ...process.env, MACUSE_HELPER_DIR: root, MACUSE_HELPER_SIGN_IDENTITY: "-" } },
+      );
+      assert.deepEqual(JSON.parse(stdout), { appPath, bundleId, signingMode: "configured" });
+      const installed = await lstat(appPath);
+      assert.ok(installed.isDirectory(), "The launch path must be a real app directory");
+      return installed.ino;
+    };
+    const verify = () => execute("/usr/bin/codesign", ["--verify", "--deep", "--strict", appPath]);
+
+    await writeRevision(1);
+    const firstInode = await ensure();
+    const [firstHash, ...otherHashes] = await cachedHashes(root);
+    assert.ok(firstHash !== undefined && otherHashes.length === 0);
+    const firstBuild = join(root, "bundles", firstHash, appName);
+    const cachedInode = (await lstat(firstBuild)).ino;
+    assert.notEqual(firstInode, cachedInode);
+    const { stdout: description } = await execute("/usr/bin/plutil", [
+      "-extract",
+      "NSScreenCaptureUsageDescription",
+      "raw",
+      "-o",
+      "-",
+      join(appPath, "Contents", "Info.plist"),
+    ]);
+    assert.match(description, /screenshots.*Vision OCR/u);
+    await verify();
+
+    await writeRevision(2);
+    const secondInode = await ensure();
+    assert.notEqual(secondInode, firstInode);
+    const hashes = await cachedHashes(root);
+    const secondHash = hashes.find((hash) => hash !== firstHash);
+    assert.ok(hashes.length === 2 && hashes.includes(firstHash) && secondHash !== undefined);
+    const secondBuild = join(root, "bundles", secondHash, appName);
+    const installedBinary = await readFile(join(appPath, executable));
+    assert.deepEqual(installedBinary, await readFile(join(secondBuild, executable)));
+    assert.notDeepEqual(installedBinary, await readFile(join(firstBuild, executable)));
+    await verify();
+
+    assert.deepEqual(await Promise.all([ensure(), ensure()]), [secondInode, secondInode]);
+    await writeRevision(1);
+    await ensure();
+    assert.deepEqual(
+      await readFile(join(appPath, executable)),
+      await readFile(join(firstBuild, executable)),
+    );
+    assert.equal((await lstat(firstBuild)).ino, cachedInode);
+  },
+);
+
+nodeTest("live fixture capture requires an explicit opt-in", () => {
+  assert.equal(parseValidationArgs(["live-fixture"]).withCapture, false);
+  assert.equal(parseValidationArgs(["live-fixture", "--skip-capture"]).withCapture, false);
+  assert.equal(parseValidationArgs(["live-fixture", "--with-capture"]).withCapture, true);
+  assert.throws(() => parseValidationArgs(["live-fixture", "--with-capture", "--skip-capture"]));
+  assert.throws(() => parseValidationArgs(["quick", "--with-capture"]));
+});

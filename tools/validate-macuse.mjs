@@ -126,28 +126,41 @@ async function liveMcp() {
     await closed;
   }
 }
-async function main() {
+/** @param {string[]} args */
+export function parseValidationArgs(args) {
   const { positionals, values } = parseArgs({
+    args,
     allowPositionals: true,
     options: {
       "mcp-only": { type: "boolean" },
+      "with-capture": { type: "boolean" },
       "skip-capture": { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });
   const [mode = "quick"] = positionals;
+  const withCapture = values["with-capture"] === true;
+  const skipCapture = values["skip-capture"] === true;
+  if (values.help !== true) {
+    assert.ok(
+      positionals.length <= 1 &&
+        (values["mcp-only"] !== true || mode === "extension") &&
+        (!(withCapture || skipCapture) || mode === "live-fixture") &&
+        !(withCapture && skipCapture),
+      "Invalid validation arguments",
+    );
+  }
+  return { mode, values, withCapture };
+}
+
+async function main() {
+  const { mode, values, withCapture } = parseValidationArgs(process.argv.slice(2));
   if (values.help === true) {
     console.log(
-      "Usage: validate-macuse.mjs extension [--mcp-only] | quick | read-only | live-fixture [--skip-capture] | mcp",
+      "Usage: validate-macuse.mjs extension [--mcp-only] | quick | read-only | live-fixture [--with-capture | --skip-capture] | mcp",
     );
     return;
   }
-  assert.ok(
-    positionals.length <= 1 &&
-      (values["mcp-only"] !== true || mode === "extension") &&
-      (values["skip-capture"] !== true || mode === "live-fixture"),
-    "Invalid validation arguments",
-  );
   switch (mode) {
     case "extension": {
       const count = await offlineMcp();
@@ -180,10 +193,12 @@ async function main() {
       console.log(await liveMcp());
       break;
     case "live-fixture":
-      console.log(await liveFixture({ skipCapture: values["skip-capture"] === true }));
+      console.log(await liveFixture({ withCapture }));
       break;
     default:
       throw new Error(`Unknown validation mode: ${mode}`);
   }
 }
-await main();
+if (import.meta.main) {
+  await main();
+}

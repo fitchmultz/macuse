@@ -39,7 +39,7 @@ Example configuration:
 
 Optional environment variables you can add to `env`:
 
-- `MACUSE_HELPER_DIR` — custom cache directory for compiled `MacuseHelper.app` bundles.
+- `MACUSE_HELPER_DIR` — custom base directory for the helper build cache and installed `MacuseHelper.app`.
 - `MACUSE_HELPER_SIGN_IDENTITY` — explicit code-signing identity for `MacuseHelper.app`.
 
 Keep the checkout in place because the config references its absolute paths, and ensure `node` resolves to Node 24.22.3+ (24.x) or 26.13.1+ in your MCP client's environment. Restart the MCP server after updating code, dependencies, or `native/*.swift`.
