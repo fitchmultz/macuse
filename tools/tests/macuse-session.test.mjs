@@ -89,7 +89,13 @@ nodeTest(
 
 nodeTest("observe requires a target unless using the default display", async () => {
   const { session, calls } = fixture({});
-  for (const input of [{}, { scope: "window" }, { scope: "menubar" }]) {
+  for (const input of [
+    {},
+    { scope: "window" },
+    { scope: "menubar" },
+    { annotate: true },
+    { cropRef: "e2", snapshotId: "s" },
+  ]) {
     const result = await session.callTool("macuse_observe", input);
     assert.equal(result.isError, true);
     assert.equal(result.details.macuse.outcome, "not_dispatched");
@@ -98,6 +104,126 @@ nodeTest("observe requires a target unless using the default display", async () 
   const result = await session.callTool("macuse_observe", { scope: "display" });
   assert.equal(result.isError, false);
   assert.deepEqual(calls, [{ method: "observe", params: { scope: "display" } }]);
+});
+
+const cropRect = { x: -0.5, y: 8, width: 20.5, height: 10 };
+
+nodeTest("observe forwards window and display image geometry to the helper", async () => {
+  const { session, calls } = fixture({});
+  const inputs = [
+    { windowId: 7, cropRef: "e2", snapshotId: "s", includeAx: false, screenshot: false },
+    { windowId: 7, cropRect, annotate: true },
+    { windowId: 7, annotate: true, screenshot: false },
+    { scope: "display", cropRect },
+    { displayId: 2, cropRect, screenshot: false },
+  ];
+  for (const input of inputs) {
+    const result = await session.callTool("macuse_observe", input);
+    assert.equal(result.isError, false, JSON.stringify(result.content));
+  }
+  assert.deepEqual(
+    calls,
+    inputs.map((params) => ({ method: "observe", params })),
+  );
+});
+
+nodeTest("observe rejects invalid image geometry before dispatch", async () => {
+  const { session, calls } = fixture({});
+  for (const input of [
+    { cropRef: "e2" },
+    { cropRef: "e2", snapshotId: "" },
+    { cropRef: "", snapshotId: "s" },
+    { cropRef: "e2", snapshotId: "s", cropRect },
+    { cropRect: { x: 0, y: 0, width: 10 } },
+    { cropRect: { ...cropRect, x: false } },
+    { cropRect: { ...cropRect, y: Infinity } },
+    { cropRect: { ...cropRect, width: 0 } },
+    { cropRect: { ...cropRect, height: -1 } },
+    { annotate: "true" },
+    { annotate: true, includeAx: false },
+    { scope: "display", cropRef: "e2", snapshotId: "s" },
+    { displayId: 2, annotate: true },
+    { scope: "menubar", cropRect },
+    { scope: "menubar", annotate: true },
+  ]) {
+    const result = await session.callTool("macuse_observe", { windowId: 7, ...input });
+    assert.equal(result.isError, true, JSON.stringify(input));
+    assert.equal(result.details.macuse.outcome, "not_dispatched");
+  }
+  assert.deepEqual(calls, []);
+});
+
+nodeTest("act and wait do not accept observe image geometry", async () => {
+  const { session, calls } = fixture({});
+  for (const geometry of [{ cropRect }, { cropRef: "e2" }, { annotate: true }]) {
+    const acted = await session.callTool("macuse_act", { ...approval, action: press, ...geometry });
+    const waited = await session.callTool("macuse_wait", {
+      condition: { kind: "window_present" },
+      ...geometry,
+    });
+    assert.equal(acted.details.macuse.outcome, "not_dispatched");
+    assert.equal(waited.details.macuse.outcome, "not_dispatched");
+  }
+  assert.deepEqual(calls, []);
+});
+
+nodeTest("observe forwards AX diffs and preserves the full records for consumers", async () => {
+  const diff = {
+    fromSnapshotId: "baseline",
+    baselineTruncated: false,
+    added: [{ ref: "e1", role: "AXButton" }],
+    removed: [{ ref: "e3", role: "AXTextField" }],
+    changed: [
+      {
+        beforeRef: "e1",
+        element: { ref: "e2", title: "New" },
+        changes: { title: { before: null, after: "New" } },
+      },
+    ],
+  };
+  const { session, calls } = fixture({
+    window: { windowId: 7 },
+    snapshotId: "fresh",
+    focusedRef: "e2",
+    truncated: true,
+    diff,
+    axText: "AX diff: 1 added, 1 removed, 1 changed\nChanged refs: e2",
+  });
+  const params = { windowId: 7, scope: "menubar", diffFromSnapshotId: "baseline" };
+  const result = await session.callTool("macuse_observe", params);
+  assert.equal(result.isError, false);
+  assert.deepEqual(calls, [{ method: "observe", params }]);
+  assert.equal(result.details.macuse.snapshotId, "fresh");
+  assert.equal(result.details.macuse.focusedRef, "e2");
+  assert.equal(result.details.macuse.truncated, true);
+  assert.deepEqual(result.details.macuse.diff, diff);
+  assert.ok(!("elements" in result.details.macuse));
+  const footer = result.content.at(-1);
+  assert.ok(footer?.type === "text");
+  const metadata = /** @type {unknown} */ (JSON.parse(footer.text));
+  assert.deepEqual(metadata, result.details.macuse);
+});
+
+nodeTest("observe rejects AX diffs on extras, displays and non-AX observations", async () => {
+  const { session, calls } = fixture({});
+  for (const input of [
+    { scope: "extras" },
+    { scope: "display" },
+    { displayId: 1 },
+    { scope: "window", displayId: 1, windowId: 7 },
+    { includeAx: false, windowId: 7 },
+  ]) {
+    const result = await session.callTool("macuse_observe", {
+      ...input,
+      diffFromSnapshotId: "baseline",
+    });
+    assert.equal(result.isError, true, JSON.stringify(input));
+    assert.equal(result.details.macuse.dispatched, false);
+    const failure = result.content[0];
+    assert.ok(failure?.type === "text");
+    assert.match(failure.text, /diffFromSnapshotId/);
+  }
+  assert.deepEqual(calls, []);
 });
 
 nodeTest("the session forwards select_menu without rewriting path titles", async () => {
@@ -173,6 +299,8 @@ nodeTest(
       ["screenshot", true],
       ["ocr", true],
       ["saveImagePath", "extras.png"],
+      ["cropRect", cropRect],
+      ["annotate", true],
     ])) {
       const result = await session.callTool("macuse_observe", { scope: "extras", [field]: value });
       assert.equal(result.isError, true, field);
@@ -200,6 +328,48 @@ nodeTest(
     ]);
   },
 );
+
+nodeTest("browser metadata is forwarded for the pinned window without an AX snapshot", async () => {
+  const browser = {
+    url: "https://example.com/",
+    urlSource: "AXDocument",
+    webAreaUrls: ["https://example.com/"],
+    tabs: [
+      { title: "Example", selected: true, url: null },
+      { title: "Another tab", selected: false, url: null },
+    ],
+    truncated: false,
+  };
+  const { session, calls } = fixture({ window: { windowId: 7, browser } });
+  const params = { windowId: 7, includeAx: false, includeBrowserMetadata: true };
+  const result = await session.callTool("macuse_observe", params);
+  assert.equal(result.isError, false, JSON.stringify(result.content));
+  assert.deepEqual(calls, [{ method: "observe", params }]);
+  assert.deepEqual(result.details.macuse.window, { windowId: 7, browser });
+  assert.equal(result.details.macuse.snapshotId, undefined);
+  const footer = result.content.at(-1);
+  assert.equal(footer?.type, "text");
+  assert.deepEqual(JSON.parse(footer.text), result.details.macuse);
+});
+
+nodeTest("browser metadata refuses non-window observation before native dispatch", async () => {
+  const { session, calls } = fixture({});
+  for (const target of [
+    { scope: "menubar", pid: 7 },
+    { scope: "display" },
+    { scope: "extras" },
+    { scope: "window", windowId: 7, displayId: 1 },
+  ]) {
+    const result = await session.callTool("macuse_observe", {
+      ...target,
+      includeBrowserMetadata: true,
+    });
+    assert.equal(result.isError, true);
+    assert.equal(result.details.macuse.dispatched, false);
+    assert.match(result.content[0]?.type === "text" ? result.content[0].text : "", /window scope/);
+  }
+  assert.deepEqual(calls, []);
+});
 
 nodeTest("partial and transport failures preserve evidence without replay", async () => {
   const steps = [{ status: "ok" }, { status: "failed", dispatched: true, outcome: "unknown" }];
@@ -262,19 +432,26 @@ nodeTest("saveImagePath exports a private verified image and refuses overwrite",
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const data =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/R1sAAAAASUVORK5CYII=";
-  const { session, calls } = fixture(
-    { screenshot: { base64: data, mimeType: "image/png", width: 1, height: 1 } },
-    cwd,
-  );
+  const metadata = {
+    mimeType: "image/png",
+    width: 1,
+    height: 1,
+    cropRect: { x: 4, y: 2, width: 1, height: 1 },
+    marksDrawn: 0,
+    marksOmitted: 1,
+  };
+  const { session, calls } = fixture({ screenshot: { base64: data, ...metadata } }, cwd);
   const observe = () =>
     session.callTool("macuse_observe", {
       windowId: 7,
-      screenshot: true,
+      cropRect: { x: 4, y: 2, width: 3, height: 1 },
+      annotate: true,
       saveImagePath: "image.png",
     });
   const result = await observe();
   assert.equal(result.isError, false);
   assert.ok(result.content.some((p) => p.type === "image" && p.data === data));
+  assert.deepEqual(result.details.macuse.screenshot, metadata);
   const path = join(cwd, "image.png");
   assert.equal((await stat(path)).mode & 0o777, 0o600);
   assert.deepEqual(await readFile(path), Buffer.from(data, "base64"));

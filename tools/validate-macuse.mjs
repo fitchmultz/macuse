@@ -66,6 +66,15 @@ async function offlineMcp() {
       assert.equal(r.isError, true);
       assert.ok(isObject(r._meta?.macuse) && r._meta.macuse.dispatched === false);
     }
+    const browserOnDisplay = await client.callTool({
+      name: "macuse_observe",
+      arguments: { scope: "display", includeBrowserMetadata: true },
+    });
+    assert.equal(browserOnDisplay.isError, true);
+    assert.ok(
+      isObject(browserOnDisplay._meta?.macuse) &&
+        browserOnDisplay._meta.macuse.dispatched === false,
+    );
     return list.tools.length;
   } finally {
     await client.close();

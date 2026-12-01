@@ -431,6 +431,68 @@ nodeTest("extras cards show the scope, item count, and owner without window meta
   assert.doesNotMatch(card, /window #/);
 });
 
+nodeTest("observe card previews browser metadata and expands its tab evidence", () => {
+  const args = { windowId: 7, includeAx: false, includeBrowserMetadata: true };
+  const macuse = {
+    tool: "macuse_observe",
+    isError: false,
+    window: {
+      windowId: 7,
+      browser: {
+        url: "https://example.com/",
+        urlSource: "AXDocument",
+        webAreaUrls: [],
+        tabs: [{ title: "Background tab", selected: false, url: null }],
+        truncated: true,
+      },
+    },
+  };
+  const result = {
+    content: [{ type: "text", text: JSON.stringify(macuse) }],
+    details: { macuse },
+    isError: false,
+  };
+  const collapsed = renderCard("macuse_observe", args, result);
+  assert.match(collapsed, /https:\/\/example\.com\//);
+  assert.match(collapsed, /1 tab shown; scan incomplete/);
+  assert.doesNotMatch(collapsed, /Background tab/);
+  const expanded = renderCard("macuse_observe", args, result, { expanded: true });
+  assert.match(expanded, /Background tab/);
+  assert.match(expanded, /"url": null/);
+});
+
+nodeTest("AX diff cards show counts and changed refs without printing the raw records", () => {
+  const meta = {
+    tool: "macuse_observe",
+    isError: false,
+    diff: {
+      fromSnapshotId: "baseline",
+      baselineTruncated: false,
+      added: [],
+      removed: [],
+      changed: [{ element: { ref: "e5", value: "a large element record" } }],
+    },
+  };
+  for (const expanded of [false, true]) {
+    const card = renderCard(
+      "macuse_observe",
+      { windowId: 7, diffFromSnapshotId: "baseline" },
+      {
+        content: [
+          { type: "text", text: "AX diff: 0 added, 0 removed, 1 changed\nChanged refs: e5" },
+          { type: "text", text: JSON.stringify(meta) },
+        ],
+        details: { macuse: meta },
+        isError: false,
+      },
+      { expanded },
+    );
+    assert.match(card, /0 added, 0 removed, 1 changed/);
+    assert.match(card, /Changed refs: e5/);
+    assert.doesNotMatch(card, /large element record/);
+  }
+});
+
 for (const toolName of [
   "macuse_observe",
   "macuse_act",

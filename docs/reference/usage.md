@@ -37,37 +37,42 @@ Always inspect `permissions` (`accessibility`, `screenCapture`) and pin the exac
 
 ## 2. `macuse_observe`
 
-Inspect a pinned window's Accessibility tree, an app's menu bar, menu bar extras, or a display. Pass `windowId`, `pid`, `app`, `displayId`, or set `scope` to `"display"` or `"extras"`.
+Inspect a pinned window's Accessibility tree, an app's menu bar, menu bar extras, or a display. Pass `windowId`, `pid`, `app`, `displayId`, or set `scope` to `"display"` or `"extras"`. Window observations can include browser metadata.
 
-| Parameter           | Type    | Default    | Notes                                                                                                 |
-| ------------------- | ------- | ---------- | ----------------------------------------------------------------------------------------------------- |
-| `windowId`          | integer | —          | Preferred exact window target.                                                                        |
-| `pid` / `app`       | int/str | —          | Target app (fails with `ambiguous_target` if multiple apps or windows match).                         |
-| `displayId`         | integer | main       | Display ID for `scope: "display"` (defaults to `CGMainDisplayID()`).                                  |
-| `scope`             | string  | `"window"` | `"window"`, `"menubar"`, `"display"`, or `"extras"`.                                                  |
-| `includeAx`         | boolean | `true`     | Walk the AX tree and retain a `snapshotId` with `e1..eN` refs.                                        |
-| `compact`           | boolean | `true`     | Collapse anonymous single-child `AXGroup`/`AXSplitGroup`/`AXScrollArea` wrappers.                     |
-| `interactiveOnly`   | boolean | `false`    | Keep only interactive controls (buttons, inputs, links, tabs, menu items, etc.).                      |
-| `includeBounds`     | boolean | `false`    | Include `frame` (`{ x, y, width, height }`) on each element record and text line.                     |
-| `query`             | string  | —          | Case-insensitive substring filter over `title`, `description`, `identifier`, `role`, `value`.         |
-| `rootRef`           | string  | —          | Scope the AX walk to a subtree from an earlier `snapshotId` (requires `snapshotId`).                  |
-| `snapshotId`        | string  | —          | Snapshot ID paired with `rootRef`.                                                                    |
-| `maxDepth`          | integer | `24`       | Maximum AX walk depth (`1`–`60`).                                                                     |
-| `maxElements`       | integer | `600`      | Maximum visited AX elements (`1`–`2000`). Sets `truncated: true` if hit.                              |
-| `enableManualAX`    | boolean | `false`    | Sets `AXManualAccessibility` on the target app (auto-enabled on empty Chromium/Electron `AXWebArea`). |
-| `screenshot`        | boolean | `false`    | Capture via ScreenCaptureKit without raising the window (`showsCursor = false`).                      |
-| `screenshotFormat`  | string  | `"jpeg"`   | `"jpeg"` or `"png"`.                                                                                  |
-| `screenshotQuality` | number  | `0.85`     | JPEG compression quality (`0.1`–`1`).                                                                 |
-| `maxImageDimension` | integer | `1920`     | Maximum pixel width/height (`256`–`4096`).                                                            |
-| `ocr`               | boolean | `false`    | Run Apple Vision OCR (`.accurate`); returns `{ text, confidence, frame, center }` in logical points.  |
-| `saveImagePath`     | string  | —          | Save the returned PNG/JPEG to a private (`0o600`) file without overwriting.                           |
-| `timeoutMs`         | integer | —          | Optional RPC deadline in milliseconds (`>= 1`).                                                       |
+| Parameter                | Type    | Default    | Notes                                                                                                 |
+| ------------------------ | ------- | ---------- | ----------------------------------------------------------------------------------------------------- |
+| `windowId`               | integer | —          | Preferred exact window target.                                                                        |
+| `pid` / `app`            | int/str | —          | Target app (fails with `ambiguous_target` if multiple apps or windows match).                         |
+| `displayId`              | integer | main       | Target a specific display. `scope: "display"` without an ID uses the main display.                    |
+| `scope`                  | string  | `"window"` | `"window"`, `"menubar"`, `"display"`, or `"extras"`.                                                  |
+| `includeAx`              | boolean | `true`     | Walk the AX tree and retain a `snapshotId` with `e1..eN` refs.                                        |
+| `includeBrowserMetadata` | boolean | `false`    | Return `window.browser` for a window only. Works with `includeAx: false`.                             |
+| `compact`                | boolean | `true`     | Collapse anonymous single-child `AXGroup`/`AXSplitGroup`/`AXScrollArea` wrappers.                     |
+| `interactiveOnly`        | boolean | `false`    | Keep only interactive controls (buttons, inputs, links, tabs, menu items, etc.).                      |
+| `includeBounds`          | boolean | `false`    | Include `frame` (`{ x, y, width, height }`) on each element record and text line.                     |
+| `query`                  | string  | —          | Case-insensitive substring filter over `title`, `description`, `identifier`, `role`, `value`.         |
+| `rootRef`                | string  | —          | Scope the AX walk to a subtree from an earlier `snapshotId` (requires `snapshotId`).                  |
+| `snapshotId`             | string  | —          | Previous snapshot ID for `rootRef` or `cropRef`.                                                      |
+| `diffFromSnapshotId`     | string  | —          | Compare fresh window or menu bar AX records with those from this retained snapshot.                   |
+| `maxDepth`               | integer | `24`       | Maximum AX walk depth (`1`–`60`).                                                                     |
+| `maxElements`            | integer | `600`      | Maximum returned AX refs or visited browser scan elements (`1`–`2000`).                               |
+| `enableManualAX`         | boolean | `false`    | Sets `AXManualAccessibility` on the target app (auto-enabled on empty Chromium/Electron `AXWebArea`). |
+| `screenshot`             | boolean | `false`    | Capture via ScreenCaptureKit without raising the window (`showsCursor = false`).                      |
+| `cropRef`                | string  | —          | Crop to a ref from an earlier window `snapshotId`. Can be used with `includeAx: false`.               |
+| `cropRect`               | object  | —          | Crop to `{ x, y, width, height }` in top-left window- or display-local logical points.                |
+| `annotate`               | boolean | `false`    | Label interactive controls with refs from the new window AX tree. Requires AX in this observation.    |
+| `screenshotFormat`       | string  | `"jpeg"`   | `"jpeg"` or `"png"`.                                                                                  |
+| `screenshotQuality`      | number  | `0.85`     | JPEG compression quality (`0.1`–`1`).                                                                 |
+| `maxImageDimension`      | integer | `1920`     | Maximum pixel width/height (`256`–`4096`).                                                            |
+| `ocr`                    | boolean | `false`    | Run Apple Vision OCR (`.accurate`); returns `{ text, confidence, frame, center }` in logical points.  |
+| `saveImagePath`          | string  | —          | Save the returned PNG/JPEG to a private (`0o600`) file without overwriting.                           |
+| `timeoutMs`              | integer | —          | Optional RPC deadline in milliseconds (`>= 1`).                                                       |
 
 ```json
 {
   "windowId": 412,
   "interactiveOnly": true,
-  "screenshot": true,
+  "annotate": true,
   "ocr": true,
   "saveImagePath": ".scratch/window-412.jpg"
 }
@@ -77,9 +82,50 @@ Inspect a pinned window's Accessibility tree, an app's menu bar, menu bar extras
 
 **Menu bar extras:** `{"scope": "extras"}` lists status items exposed by Accessibility. Optionally filter by owner `pid` or `app`. The result includes a `snapshotId` and `elements` with refs, owner information, and supported actions. `unavailable` lists owners that could not be read. This scope does not accept `windowId`, `displayId`, `screenshot: true`, `ocr: true`, or `saveImagePath`.
 
+### Compare two AX observations
+
+After a full `macuse_observe`, pass its `snapshotId` as `diffFromSnapshotId` on a new call for the same window, scope, and AX projection. Reuse `compact`, `interactiveOnly`, `includeBounds`, `query`, `maxDepth`, and `maxElements`; omitted defaults match their explicit values. For a subtree, `rootRef` and `snapshotId` must resolve to the same AX element as the baseline root, even if its ref was renumbered. Diffs are unavailable for `scope: "extras"`, display observations (including `displayId`), or `includeAx: false`.
+
+The helper walks the tree again and returns the new `window`, `snapshotId`, `focusedRef`, and `truncated`. `diff` replaces `elements`:
+
+- `fromSnapshotId` and `baselineTruncated` identify the baseline and whether its tree was truncated.
+- `added` and `removed` contain complete element records. Added refs belong to the new snapshot; removed refs belong to the baseline.
+- Each `changed` entry contains `beforeRef`, the new `element`, and `changes`, keyed by field with `{ "before": ..., "after": ... }`. An absent field has a `null` side.
+
+Macuse matches elements by native Accessibility identity. Ref renumbering and movement alone do not count as changes. A removed element may still exist outside the query, depth, or size limits. Check both `baselineTruncated` and `truncated` before assuming the diff covers the whole projection. The new snapshot retains unchanged elements too, but refs belong to their individual snapshots; use refs confirmed in the new snapshot for actions. If you need the full list with current refs, observe without `diffFromSnapshotId`.
+
+Navigation within the same pinned window can appear in a diff. Action checks still reject document or target drift under their usual rules. An unknown or evicted baseline returns `stale_snapshot`; a different pinned window or menu bar returns `target_changed`; different projection settings or subtree roots return `invalid_argument`.
+
+```json
+{
+  "windowId": 412,
+  "interactiveOnly": true,
+  "diffFromSnapshotId": "snapshot-id-from-earlier-observe"
+}
+```
+
+### Snapshot retention and OCR
+
 **Snapshot retention:** `MacuseHelper.app` retains the 16 most recent snapshots per session. Window snapshots store the window's `pid`, `processBirthToken`, `windowId`, `AXUIElement`, `document` (when present), and `frame` (`windowFrame`), plus element refs (`e1..eN`) — tolerating live window-title updates during a batch. Extras snapshots pin each ref to the item and its owning process instead of a window.
 
-**Vision OCR coordinates:** Setting `ocr: true` captures the window or display even if `screenshot` is `false` and returns text boxes with `frame` (`x`, `y`, `width`, `height`) and `center` (`x`, `y`) in top-left **window-local logical points** — ready to pass directly into `macuse_act` `click`, `drag`, or `scroll`.
+**Crops and labels:** Pass either `cropRect` or `cropRef`. `cropRect` accepts numeric coordinates with positive width and height. For example, `{"displayId": 2, "cropRect": {"x": 0, "y": 0, "width": 300, "height": 200}}` captures the upper-left portion of that display. `screenshot.cropRect` reports the rectangle actually delivered, after clipping to the target. A crop that misses the target fails with `capture_unavailable`.
+
+For `cropRef`, pass the original window target and an earlier window `snapshotId` with the ref. The window frame must still match that snapshot and stay fixed during capture. `annotate: true` labels interactive controls from the current AX result; it does not add public element bounds unless you also pass `includeBounds: true`. `screenshot.marksDrawn` and `screenshot.marksOmitted` count drawn and omitted labels among controls with measurable bounds.
+
+A crop, `annotate: true`, or `ocr: true` requests an image even with `screenshot: false`. Crop and annotation options are only for `macuse_observe`; they cannot be used for app menu bars or extras. Display observations support `cropRect` and do not support AX refs or annotations.
+
+**Browser metadata:** Call `macuse_observe` with `{"windowId":412,"includeAx":false,"includeBrowserMetadata":true}` for a read-only scan without AX refs. The scan requires Accessibility permission and reads the resolved window. It uses `maxDepth` and `maxElements`, independently of AX snapshot filters such as `query` and `rootRef`. It does not read the address bar or descend into web content.
+
+| `window.browser` field | Meaning                                                                                                                                                                                                                                   |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `url`, `urlSource`     | The window's absolute `AXDocument` URL, with source `"AXDocument"`. Without one, the scan uses `"AXURL"` only if it completed and the top-level web areas agree on an absolute URL. Both fields are `null` when no URL can be determined. |
+| `webAreaUrls`          | Distinct absolute URLs exposed by top-level web areas, including any found before truncation.                                                                                                                                             |
+| `tabs`                 | Tabs exposed by the window's AX chrome, as `{title, selected, url}` records. Unavailable fields are `null`. A tab's URL comes only from its own `AXURL`, even for the selected tab.                                                       |
+| `truncated`            | Whether the browser scan could not complete, for example because it reached a depth or element limit. Separate from the AX snapshot's `truncated` flag.                                                                                   |
+
+Apps vary in what they expose. An empty tab list means no tabs were found in this scan. For ordinary page DOM work, prefer browser/CDP tools.
+
+**Vision OCR coordinates:** OCR runs on the captured region without the annotation labels. Its `frame` and `center` use top-left logical points relative to the full window or display, even when the image is cropped. For a window, pass these coordinates directly to `macuse_act` `click`, `drag`, or `scroll`.
 
 ## 3. `macuse_act`
 
@@ -207,20 +253,20 @@ Pass `saveImagePath` to `macuse_observe`, `macuse_act`, or `macuse_wait` wheneve
 
 ## Native error codes
 
-| Error code            | Meaning                                                                                                       | Recommended recovery                                                                                        |
-| --------------------- | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `permission_denied`   | Missing Accessibility or Screen Recording grant, AX `apiDisabled`, or missing mutation gate.                  | Grant permission to `Macuse Helper` in System Settings, or supply valid gates.                              |
-| `ambiguous_target`    | Multiple running processes or windows matched; candidates are returned in `error.details`.                    | Pin one `pid` or `windowId` from the returned candidates.                                                   |
-| `target_not_found`    | App, window, menu bar, display, or `.app` bundle does not exist.                                              | Call `macuse_list` to verify live targets.                                                                  |
-| `stale_snapshot`      | Unknown/expired `snapshotId` (>16 snapshots old) or unknown `ref`.                                            | Call `macuse_observe` to capture a fresh snapshot.                                                          |
-| `target_changed`      | Process birth token, PID, window, document, frame, element, or pasteboard drifted.                            | Re-observe with `macuse_observe` and verify the new target before acting.                                   |
-| `focus_required`      | Action would leak into another key window, `ref` is not focused, or `window_focus` lacked `allowFocus: true`. | Use pure AX (`press`/`set_value`), `agent_browser` for web pages, or pass `allowFocus: true` if authorized. |
-| `capture_unavailable` | Window is minimized, off-display, missing, scaled thumbnail, or ScreenCaptureKit timed out (10s).             | Restore/unminimize the window or confirm it intersects a display.                                           |
-| `unsupported_action`  | Element is disabled, attribute not settable, action unlisted, or `AXSecureTextField` write.                   | Inspect listed `actions`/`settable` flags; hand off secure/password entry.                                  |
-| `invalid_argument`    | Bad argument type/range, point outside target window, or unknown key/modifier/condition.                      | Fix the request parameters against the schema above.                                                        |
-| `action_failed`       | AX error, CGEvent failure, app refused activation, or pre-dispatch cancellation.                              | Inspect the error and current state before retrying.                                                        |
-| `verification_failed` | `set_value` readback differed or `focusWindow` could not verify key focus.                                    | Observe fresh state to see what actually changed.                                                           |
-| `unknown_outcome`     | AX `.cannotComplete`, pasteboard restore failed, or helper disconnected after `act` dispatch.                 | Inspect fresh state with `macuse_observe`; **never** automatically replay.                                  |
+| Error code            | Meaning                                                                                                               | Recommended recovery                                                                                                        |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `permission_denied`   | Missing Accessibility or Screen Recording grant, AX `apiDisabled`, or missing mutation gate.                          | Grant permission to `Macuse Helper` in System Settings, or supply valid gates.                                              |
+| `ambiguous_target`    | Multiple running processes or windows matched; candidates are returned in `error.details`.                            | Pin one `pid` or `windowId` from the returned candidates.                                                                   |
+| `target_not_found`    | App, window, menu bar, display, or `.app` bundle does not exist.                                                      | Call `macuse_list` to verify live targets.                                                                                  |
+| `stale_snapshot`      | Unknown/expired `snapshotId` (>16 snapshots old) or unknown `ref`.                                                    | Call `macuse_observe` to capture a fresh snapshot.                                                                          |
+| `target_changed`      | Process birth token, PID, window, document, frame, element, or pasteboard drifted.                                    | Re-observe with `macuse_observe` and verify the new target before acting.                                                   |
+| `focus_required`      | Action would leak into another key window, `ref` is not focused, or `window_focus` lacked `allowFocus: true`.         | Use pure AX (`press`/`set_value`), `agent_browser` for web pages, or pass `allowFocus: true` if authorized.                 |
+| `capture_unavailable` | Minimized, off-display, missing, or scaled thumbnail window; 10s timeout; empty crop; window moved during annotation. | Restore or unminimize the window and check it intersects a display. If cropping, check that the crop intersects the target. |
+| `unsupported_action`  | Element is disabled, attribute not settable, action unlisted, or `AXSecureTextField` write.                           | Inspect listed `actions`/`settable` flags; hand off secure/password entry.                                                  |
+| `invalid_argument`    | Bad argument type/range, point outside target window, or unknown key/modifier/condition.                              | Fix the request parameters against the schema above.                                                                        |
+| `action_failed`       | AX error, CGEvent failure, app refused activation, or pre-dispatch cancellation.                                      | Inspect the error and current state before retrying.                                                                        |
+| `verification_failed` | `set_value` readback differed or `focusWindow` could not verify key focus.                                            | Observe fresh state to see what actually changed.                                                                           |
+| `unknown_outcome`     | AX `.cannotComplete`, pasteboard restore failed, or helper disconnected after `act` dispatch.                         | Inspect fresh state with `macuse_observe`; **never** automatically replay.                                                  |
 
 ## Optional deferred tools (Record & Replay / Computer History)
 

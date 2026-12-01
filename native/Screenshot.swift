@@ -1,11 +1,5 @@
 import AppKit
-import CryptoKit
-import ImageIO
 import ScreenCaptureKit
-import UniformTypeIdentifiers
-import Vision
-
-private struct Capture { let image: CGImage, logicalSize: CGSize }
 
 // ScreenCaptureKit XPC callbacks (SCShareableContent/SCScreenshotManager) can stall indefinitely
 // on minimized, off-Space, or Stage Manager windows. A structured task group waits for cancelled
@@ -13,9 +7,11 @@ private struct Capture { let image: CGImage, logicalSize: CGSize }
 // timeout so the persistent helper and its retained AX snapshots survive a stuck capture).
 private final class CaptureCompletion: @unchecked Sendable {
   private let lock = NSLock()
-  private var continuation: CheckedContinuation<Capture, Error>?
-  init(_ continuation: CheckedContinuation<Capture, Error>) { self.continuation = continuation }
-  func finish(_ result: Result<Capture, Error>) {
+  private var continuation: CheckedContinuation<ScreenshotRaster, Error>?
+  init(_ continuation: CheckedContinuation<ScreenshotRaster, Error>) {
+    self.continuation = continuation
+  }
+  func finish(_ result: Result<ScreenshotRaster, Error>) {
     lock.lock()
     let c = continuation
     continuation = nil
@@ -28,7 +24,9 @@ private final class CaptureCompletion: @unchecked Sendable {
     return continuation != nil
   }
 }
-private func capture(_ p: Object, _ window: NativeWindow?) async throws -> Capture {
+func screenshot(
+  _ p: Object, _ window: NativeWindow?, crop: CGRect? = nil, marks: [ScreenshotMark]? = nil
+) async throws -> Object {
   guard CGPreflightScreenCaptureAccess() else {
     throw RPCError(.permissionDenied, "Screen Recording access is required for Macuse Helper.")
   }
@@ -39,7 +37,7 @@ private func capture(_ p: Object, _ window: NativeWindow?) async throws -> Captu
   guard maxSize > 0 else { throw RPCError(.invalidArgument, "maxImageDimension must be positive.") }
   let display: CGDirectDisplayID =
     try p["displayId"] == nil ? CGMainDisplayID() : p.integer("displayId")
-  return try await withCheckedThrowingContinuation { continuation in
+  let raster = try await withCheckedThrowingContinuation { continuation in
     let completion = CaptureCompletion(continuation)
     let timeout = DispatchWorkItem {
       completion.finish(
@@ -82,8 +80,10 @@ private func capture(_ p: Object, _ window: NativeWindow?) async throws -> Captu
         guard size.width > 0, size.height > 0 else {
           throw RPCError(.captureUnavailable, "Empty capture frame.")
         }
-        let scale = min(
-          CGFloat(filter.pointPixelScale), CGFloat(maxSize) / max(size.width, size.height))
+        let nativeScale = CGFloat(filter.pointPixelScale)
+        let scale =
+          crop == nil
+          ? min(nativeScale, CGFloat(maxSize) / max(size.width, size.height)) : nativeScale
         let config = SCStreamConfiguration()
         config.width = max(1, Int((size.width * scale).rounded()))
         config.height = max(1, Int((size.height * scale).rounded()))
@@ -98,7 +98,8 @@ private func capture(_ p: Object, _ window: NativeWindow?) async throws -> Captu
                 RPCError(.captureUnavailable, err?.localizedDescription ?? "No image returned.")))
             return
           }
-          completion.finish(.success(Capture(image: img, logicalSize: size)))
+          completion.finish(
+            .success(ScreenshotRaster(image: img, logicalRect: CGRect(origin: .zero, size: size))))
         }
       } catch {
         timeout.cancel()
@@ -106,53 +107,8 @@ private func capture(_ p: Object, _ window: NativeWindow?) async throws -> Captu
       }
     }
   }
-}
-private func recognize(_ c: Capture) throws -> [Object] {
-  let request = VNRecognizeTextRequest()
-  request.recognitionLevel = .accurate
-  request.usesLanguageCorrection = true
-  try VNImageRequestHandler(cgImage: c.image).perform([request])
-  let s = c.logicalSize
-  return (request.results ?? []).compactMap { item in
-    guard let text = item.topCandidates(1).first else { return nil }
-    let r = item.boundingBox
-    let frame = CGRect(
-      x: r.minX * s.width, y: (1 - r.maxY) * s.height, width: r.width * s.width,
-      height: r.height * s.height)
-    return [
-      "text": text.string, "confidence": text.confidence, "frame": frame.json,
-      "center": ["x": frame.midX, "y": frame.midY],
-    ]
+  if marks != nil, let window, axFrame(window.el) != window.frame {
+    throw RPCError(.captureUnavailable, "Window frame changed while capturing AX marks.")
   }
-}
-func screenshot(_ p: Object, _ w: NativeWindow?) async throws -> Object {
-  let c = try await capture(p, w)
-  let format = (p["screenshotFormat"] ?? p["format"]) as? String ?? "jpeg"
-  guard ["jpeg", "png"].contains(format) else {
-    throw RPCError(.invalidArgument, "screenshotFormat must be jpeg or png.")
-  }
-  let quality = try p["screenshotQuality"] == nil ? 0.85 : p.number("screenshotQuality")
-  guard (0...1).contains(quality) else {
-    throw RPCError(.invalidArgument, "screenshotQuality must be 0...1.")
-  }
-  let data = NSMutableData()
-  let type: UTType = format == "jpeg" ? .jpeg : .png
-  guard let dst = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil) else {
-    throw RPCError(.captureUnavailable, "Image encoder unavailable.")
-  }
-  CGImageDestinationAddImage(
-    dst, c.image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
-  guard CGImageDestinationFinalize(dst) else {
-    throw RPCError(.captureUnavailable, "Image encoding failed.")
-  }
-  let bytes = data as Data
-  var result: Object = [
-    "base64": bytes.base64EncodedString(), "mimeType": "image/" + format, "bytes": bytes.count,
-    "sha256": SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(),
-    "width": c.image.width, "height": c.image.height, "logicalWidth": c.logicalSize.width,
-    "logicalHeight": c.logicalSize.height,
-    "pixelScale": CGFloat(c.image.width) / c.logicalSize.width,
-  ]
-  if try p.flag("ocr") { result["ocr"] = try recognize(c) }
-  return result
+  return try raster.result(p, crop: crop, maxDimension: maxSize, marks: marks)
 }

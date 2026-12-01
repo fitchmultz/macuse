@@ -74,13 +74,18 @@ const callOperation = (args: Evidence | undefined, action: Evidence | undefined)
   if (batch.length === 1 && isRecord(first) && first.type === "select_menu") {
     return actionLabel(first, "path") ?? "";
   }
-  const condition = stringField(recordField(args, "condition"), "kind");
-  const scope = stringField(args, "scope") === "extras" ? "menu bar extras" : "";
-  return (
-    actionLabel(action, "path") ??
-    condition ??
-    (batch.length > 0 ? `${batch.length} actions` : scope)
-  );
+  const operation =
+    actionLabel(action, "path") ?? stringField(recordField(args, "condition"), "kind");
+  if (operation !== undefined) {
+    return operation;
+  }
+  if (batch.length > 0) {
+    return `${batch.length} actions`;
+  }
+  if (stringField(args, "diffFromSnapshotId") !== undefined) {
+    return "AX diff";
+  }
+  return stringField(args, "scope") === "extras" ? "menu bar extras" : "";
 };
 
 const formatCall = (name: string, args: Evidence | undefined, theme: Theme): string => {
@@ -153,6 +158,19 @@ const extrasSummary = ({ scope, elements }: Evidence): string => {
   return owner === undefined ? count : `${count} · ${owner}`;
 };
 
+const browserSummary = (window: Evidence | undefined): string => {
+  const browser = recordField(window, "browser");
+  if (browser === undefined) {
+    return "";
+  }
+  const url = clipInline(stringField(browser, "url") ?? "", 72);
+  const tabs = arrayField(browser, "tabs").length;
+  const incomplete = browser.truncated === true ? "; scan incomplete" : "";
+  return [url, `[${tabs} tab${tabs === 1 ? "" : "s"} shown${incomplete}]`]
+    .filter(Boolean)
+    .join(" ");
+};
+
 const resultHeader = (
   meta: Evidence,
   theme: Theme,
@@ -162,10 +180,12 @@ const resultHeader = (
   const window =
     recordField(meta, "window") ?? recordField(recordField(meta, "observation"), "window");
   const target = window === undefined ? extrasSummary(meta) : targetLabel(window);
+  const browser = browserSummary(window);
   return [
     resultStatus(meta, theme, context.isError),
     target === "" ? "" : theme.fg("accent", target),
     meta.focusChanged === true ? theme.fg("warning", "[focus changed]") : "",
+    browser === "" ? "" : theme.fg("muted", browser),
     ...mediaSummary(meta, imageCount).map((part) => theme.fg("muted", part)),
   ]
     .filter(Boolean)
@@ -232,7 +252,19 @@ const resultText = (
     const evidence = block === undefined ? undefined : evidenceFooter(block, name);
     if (evidence !== undefined) {
       if (expanded) {
-        blocks[index] = JSON.stringify(evidence, null, 2);
+        const diff = recordField(evidence, "diff");
+        // The AX text already summarizes the diff. Leave the full records in the tool result.
+        const preview =
+          diff === undefined
+            ? evidence
+            : {
+                ...evidence,
+                diff: {
+                  fromSnapshotId: diff.fromSnapshotId,
+                  baselineTruncated: diff.baselineTruncated,
+                },
+              };
+        blocks[index] = JSON.stringify(preview, null, 2);
       } else {
         blocks.splice(index, 1);
       }

@@ -32,6 +32,10 @@ If primary tools are deferred by host `toolExposure`, load them via `tool_search
 3. **Act in the background:** Call `macuse_act` with `windowId`, `snapshotId` (required for `ref` actions), `allowMutating: true`, and a concrete `safetyNote`. Pass either `action` or an `actions` array of 1–25 steps, never both. Add `observeAfter: true` (or `screenshotAfter` / `ocrAfter`) to verify in one round trip.
 4. **Wait for async UI:** Use `macuse_wait` instead of blind `sleep` loops whenever a window, title, document, or control changes asynchronously.
 
+For native browser chrome, pass `includeBrowserMetadata: true` with the exact `windowId` to read `window.browser`. Use `includeAx: false` when you only need metadata. Tab URLs are `null` unless the tab itself exposes one. Treat `truncated: true` inside `window.browser` as an incomplete scan.
+
+To see what changed in a window or app menu bar, repeat an AX observation with `diffFromSnapshotId` set to a retained `snapshotId`. Use the same pinned window, scope, AX filters, limits, and resolved root. The result keeps a fresh `snapshotId` and returns `diff.added`, `diff.removed`, and `diff.changed` instead of `elements`. Removed refs are from the baseline; added and changed refs are new. Removed can mean an element fell outside the projection. Check `diff.baselineTruncated` and `truncated`. If you need the current ref for an unchanged control, observe without the diff option. Extras, displays, and `includeAx: false` do not support diffs.
+
 ```json
 // 1. Discover windows
 { "app": "Notes", "includeApps": false }
@@ -89,7 +93,9 @@ Use `macuse_observe` with `screenshot: true` and/or `ocr: true` for Canvas, Elec
 
 - `ScreenCaptureKit` captures the exact desktop-independent window even when occluded behind other windows, without raising it or showing the cursor.
 - Minimized, off-display, or scaled-thumbnail windows fail closed with `capture_unavailable` rather than returning bogus pixels.
-- `ocr: true` runs accurate Vision text recognition and returns `{ text, confidence, frame, center }` in window-local logical coordinates — feed `center.x`/`center.y` directly into `click` or `scroll`.
+- Use `cropRect: { x, y, width, height }` to capture part of a window or display in top-left target-local logical points. Use `cropRef` with the same window and an earlier `snapshotId` to crop to an AX element. Choose only one crop option and check `screenshot.cropRect` for the region actually delivered.
+- Use `annotate: true` to label interactive controls with refs from the new window AX tree. Keep `includeAx` enabled and use the new `snapshotId` with those refs. A crop or `annotate: true` requests an image even with `screenshot: false`. App menu bars and extras do not support cropping or annotation.
+- `ocr: true` runs Vision text recognition on the captured region without annotation labels. `frame` and `center` are top-left logical coordinates relative to the full window or display, even for a crop. For a window, feed `center.x`/`center.y` directly into `click` or `scroll`.
 - Chromium/Electron `AXManualAccessibility` auto-enables when an `AXWebArea` is empty, or force it with `enableManualAX: true`.
 - Pass `saveImagePath` on `macuse_observe`, `macuse_act`, or `macuse_wait` to save a verified private (`0o600`) PNG/JPEG without overwriting; inspect `savedImage` before claiming a file was written.
 
