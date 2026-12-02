@@ -4,12 +4,12 @@
 
 ## Start here
 
-- [Install & quickstart](../README.md) — overview, 5 native tools, quick examples, and CLI/MCP install.
+- [Install & quickstart](../README.md) — overview, native desktop tools and workflow recording, quick examples, and CLI/MCP install.
 - [Agent usage skill](../skills/macuse/SKILL.md) — concise operating playbook and background-first action ladder for agents.
 
 ## Core reference
 
-- [Tool & session reference](reference/usage.md) — complete schemas and examples for `macuse_list`, `macuse_observe`, `macuse_act`, `macuse_wait` (8 conditions), `macuse_reset`, Vision OCR, `saveImagePath`, error codes, Pi tool selection, and CLI/session mode.
+- [Tool & session reference](reference/usage.md) — complete schemas and examples for observation, actions, waits, reset, workflow recording, and CLI/session mode.
 - [Architecture](reference/architecture.md) — `MacuseHelper.app` Swift compilation and signing, LaunchServices Unix socket transport, window/process-birth identity pinning, background dispatch and focus guards, occlusion-proof ScreenCaptureKit capture, and Vision OCR.
 - [Safety policy](reference/safety-policy.md) — user authorization boundaries, mutation gates, focus guards, secure-field exclusions, unknown-outcome recovery, and macOS permissions.
 - [Local installation & permissions](reference/local-install.md) — macOS 14+ requirements, `xcrun swiftc`, code signing, Accessibility and Screen Recording grants, Pi/SDK tool selection, and troubleshooting.

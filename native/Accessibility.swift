@@ -17,7 +17,7 @@ func actionNames(_ el: AXUIElement) -> [String] {
   return raw as? [String] ?? []
 }
 func isSecure(_ el: AXUIElement) -> Bool {
-  [kAXRoleAttribute, kAXSubroleAttribute].contains { ax(el, $0) as? String == "AXSecureTextField" }
+  isSecureAXRole(ax(el, kAXRoleAttribute) as? String, ax(el, kAXSubroleAttribute) as? String)
 }
 func axScalar(_ el: AXUIElement) -> Any? {
   guard !isSecure(el), let v = ax(el, kAXValueAttribute) else { return nil }

@@ -2,6 +2,7 @@ import type { JsonSchemaType } from "@modelcontextprotocol/sdk/validation";
 
 export type ToolSpec = {
   name: string;
+  exposure?: "deferred";
   description: string;
   inputSchema: JsonSchemaType & {
     type: "object";
@@ -17,4 +18,7 @@ export type ToolSpec = {
   };
 };
 export function isGlobalAction(kind: unknown): boolean;
+export const primaryTools: ToolSpec[];
+export const recordingTools: ToolSpec[];
 export const tools: ToolSpec[];
+export const toolByName: ReadonlyMap<string, ToolSpec>;

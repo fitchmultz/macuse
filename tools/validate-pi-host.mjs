@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { crc32, deflateSync, zstdDecompressSync } from "node:zlib";
-import { tools as nativeTools } from "../lib/tools.mjs";
+import { primaryTools, recordingTools } from "../lib/tools.mjs";
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
   console.log(
@@ -107,14 +107,14 @@ function checkRegisteredTools(registeredTools) {
       .filter((t) => t.exposure === "direct")
       .map((t) => t.name)
       .sort(),
-    nativeTools.map((t) => t.name).sort(),
+    primaryTools.map((t) => t.name).sort(),
   );
   assert.deepEqual(
     registeredTools
       .filter((t) => t.exposure === "deferred")
       .map((t) => t.name)
       .sort(),
-    [],
+    recordingTools.map((t) => t.name).sort(),
   );
 }
 
@@ -122,8 +122,8 @@ function checkRegisteredTools(registeredTools) {
 function checkResponsesTools(toolsPayload, api) {
   assert.ok(isUnknownArray(toolsPayload) && toolsPayload.every(isRecord));
   // Pi's strict:prefer keeps unsupported union/condition schemas intact instead of narrowing them.
-  assert.equal(toolsPayload.length, nativeTools.length);
-  for (const spec of nativeTools) {
+  assert.equal(toolsPayload.length, primaryTools.length);
+  for (const spec of primaryTools) {
     /** @type {Record<string, unknown> | undefined} */
     const wire = toolsPayload.find((t) => t.name === spec.name);
     assert.ok(wire !== undefined, `Missing Responses definition for ${spec.name}`);
@@ -664,7 +664,7 @@ try {
         "later tool_result image/text redactions preserved",
         "full call ID and timestamp correlation",
         "both Responses adapters restore matching original bytes",
-        "all five native schemas preserved with provider-supported strict sampling",
+        "five direct tool schemas preserved with provider-supported strict sampling",
         "image-removal policy and persisted edit honored",
         "branch/resume exact-byte restoration",
         "post-handler retain-none compaction",

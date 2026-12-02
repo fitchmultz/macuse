@@ -32,6 +32,66 @@ function fixture(reply, cwd) {
 }
 const approval = { allowMutating: true, safetyNote: "  Press only the fixture button once.  " };
 const press = { type: "press", ref: "e2" };
+
+nodeTest("recording start rejects unapproved or invalid input before native dispatch", async () => {
+  const { session, calls } = fixture({});
+  const approved = { allowRecording: true, safetyNote: "Record only the fixture workflow." };
+  for (const input of [
+    {},
+    { ...approved, allowRecording: false },
+    { ...approved, allowRecording: 1 },
+    { ...approved, safetyNote: " \n\t" },
+    { allowRecording: true },
+    ...[0, 1801, 1.5, "1"].map((maxDurationSec) => ({
+      allowRecording: true,
+      safetyNote: approved.safetyNote,
+      maxDurationSec,
+    })),
+  ]) {
+    const result = await session.callTool("macuse_record_start", input);
+    assert.equal(result.isError, true);
+    assert.equal(result.details.macuse.dispatched, false);
+  }
+  assert.deepEqual(calls, []);
+});
+
+nodeTest("recording tools route to the helper and preserve bounded preview metadata", async () => {
+  const started = fixture({ active: true, sessionId: "recording", maxDurationSec: 1800 });
+  const safetyNote = "Record the fixture workflow until I finish.";
+  const start = await started.session.callTool("macuse_record_start", {
+    allowRecording: true,
+    safetyNote,
+  });
+  assert.equal(start.isError, false);
+  assert.deepEqual(start.content[0], {
+    type: "text",
+    text: "Workflow recording started (up to 1800 seconds).",
+  });
+  assert.deepEqual(started.calls, [
+    { method: "record_start", params: { allowRecording: true, safetyNote } },
+  ]);
+  const stopped = fixture({
+    active: false,
+    sessionId: "recording",
+    stepsPath: "/private/steps.json",
+    stepCount: 2,
+    redactedCount: 1,
+    stepsPreview: [{ kind: "redacted_input", reason: "secure_field" }],
+    previewTruncated: true,
+  });
+  for (const name of ["macuse_record_status", "macuse_record_stop"]) {
+    const result = await stopped.session.callTool(name);
+    assert.equal(result.isError, false);
+    assert.equal(result.details.macuse.stepsPath, "/private/steps.json");
+    assert.equal(result.details.macuse.previewTruncated, true);
+    assert.match(JSON.stringify(result.content), /steps 2, redacted inputs 1/u);
+  }
+  assert.deepEqual(stopped.calls, [
+    { method: "record_status", params: {} },
+    { method: "record_stop", params: {} },
+  ]);
+});
+
 nodeTest(
   "primary tools dispatch structured requests and normalize single or batch actions",
   async () => {
@@ -640,13 +700,18 @@ nodeTest("saveImagePath exports a private verified image and refuses overwrite",
   assert.deepEqual(await readFile(path), Buffer.from(data, "base64"));
 });
 nodeTest(
-  "the five native tool schemas use plain root objects and expose eight observe scopes",
+  "the eight native tool schemas use plain root objects and expose eight observe scopes",
   async () => {
-    const { tools } = await import("../../lib/tools.mjs");
+    const { primaryTools, recordingTools, tools } = await import("../../lib/tools.mjs");
     assert.deepEqual(
-      tools.map(({ name }) => name),
+      primaryTools.map(({ name }) => name),
       ["macuse_list", "macuse_observe", "macuse_act", "macuse_wait", "macuse_reset"],
     );
+    assert.deepEqual(
+      recordingTools.map(({ name }) => name),
+      ["macuse_record_start", "macuse_record_status", "macuse_record_stop"],
+    );
+    assert.ok(recordingTools.every(({ exposure }) => exposure === "deferred"));
     const wait = tools.find((spec) => spec.name === "macuse_wait");
     assert.deepEqual(wait?.inputSchema.properties.scope, {
       type: "string",

@@ -19,7 +19,7 @@
     "path": "tools/tests/pi-lifecycle.test.mjs",
     "rule": "no-unsafe-type-assertion",
     "id": "QX-007",
-    "owner": "\"macuse-only loading activates the five native tools and delivers short guidance\"",
+    "owner": "\"macuse-only loading activates five tools and defers the three recording tools\"",
     "conditions": [],
     "operation": "/** @type {import(\"@earendil-works/pi-coding-agent\").ExtensionCommandContext} */ ({"
   },

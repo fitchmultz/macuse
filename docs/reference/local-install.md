@@ -52,6 +52,8 @@ macuse launches the installed bundle through LaunchServices so Pi, CLI, and MCP 
 
 Never edit TCC databases or bypass macOS privacy controls.
 
+Workflow recording uses the existing Accessibility grant. It does not require Screen Recording or Input Monitoring. `macuse_record_start` refuses if Accessibility is missing; follow step 1 to grant it.
+
 ## Install in Pi
 
 ```bash
@@ -81,6 +83,7 @@ session.setActiveToolsByName(selected);
 ```
 
 Pi owns tool selection. Host allowlists, exclusions, `defaultTools`, and `toolExposure` remain binding.
+The three workflow recording tools are deferred; reach them with `tool_search` or `codemode`, or select them explicitly.
 
 ## Install for CLI and MCP
 

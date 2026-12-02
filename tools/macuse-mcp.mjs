@@ -10,7 +10,9 @@ const session = new MacuseSession({ cwd: process.env.MACUSE_CWD ?? process.cwd()
 // The low-level Server publishes the shared JSON Schemas, including action unions.
 // oxlint-disable-next-line typescript/no-deprecated -- QX-002: SDK reserves Server for low-level operations.
 const server = new Server({ name: "macuse", version: VERSION }, { capabilities: { tools: {} } });
-server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
+server.setRequestHandler(ListToolsRequestSchema, async () => ({
+  tools: tools.map(({ exposure: _exposure, ...spec }) => spec),
+}));
 server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
   try {
     const { content, isError, details } = await session.callTool(
