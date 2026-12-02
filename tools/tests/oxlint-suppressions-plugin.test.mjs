@@ -36,6 +36,38 @@ function writeManifestFixture(dir) {
           conditions: [],
           operation: "value.field = 1;",
         },
+        {
+          path: "lib/example.mjs",
+          rule: "no-param-reassign",
+          id: "QX-901",
+          owner: "apply",
+          conditions: ["flag"],
+          operation: "value.field = 1;",
+        },
+        {
+          path: "lib/before.mjs",
+          rule: "max-params",
+          id: "QX-902",
+          owner: "module",
+          conditions: [],
+          operation: "function manyParams(a, b, c, d, e) {",
+        },
+        {
+          path: "lib/nested.mjs",
+          rule: "max-params",
+          id: "QX-903",
+          owner: "first",
+          conditions: [],
+          operation: "function helper(a, b, c, d, e) {",
+        },
+        {
+          path: "lib/nested.mjs",
+          rule: "max-params",
+          id: "QX-903",
+          owner: "second",
+          conditions: [],
+          operation: "function helper(a, b, c, d, e) {",
+        },
       ],
       null,
       2,
@@ -43,7 +75,7 @@ function writeManifestFixture(dir) {
   );
   writeFileSync(
     join(dir, "docs", "reference", "engineering-standard-records.md"),
-    "### QX-900: Fixture exception\n",
+    "### QX-900: Fixture exception\n### QX-901: Class method branch exception\n### QX-902: Before-function exception\n### QX-903: Nested-function owner exception\n",
   );
 }
 
@@ -111,12 +143,144 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
         filename: "tools/example.mjs",
         code: `${guardedFixture}\n`,
       },
+      {
+        name: "extra whitespace around rule and justification still matches QX site",
+        cwd: manifestDir,
+        filename: "tools/example.mjs",
+        code: [
+          "export function guarded(value) {",
+          "  // oxlint-disable-next-line   no-param-reassign   --   QX-900:   Fixture operation.",
+          "  value.field = 1;",
+          "}",
+        ].join("\n"),
+      },
+      {
+        name: "exact recorded QX site in lib method inside if branch passes",
+        cwd: manifestDir,
+        filename: "lib/example.mjs",
+        code: [
+          "export class Example {",
+          "  apply(value, flag) {",
+          "    if (flag) {",
+          "      // oxlint-disable-next-line no-param-reassign -- QX-901: Class method branch.",
+          "      value.field = 1;",
+          "    }",
+          "  }",
+          "}",
+        ].join("\n"),
+      },
+      {
+        name: "directive directly above top-level function declaration is owned by module",
+        cwd: manifestDir,
+        filename: "lib/before.mjs",
+        code: [
+          "// oxlint-disable-next-line max-params -- QX-902: Legacy signature.",
+          "function manyParams(a, b, c, d, e) {",
+          "  return a + b + c + d + e;",
+          "}",
+          "export { manyParams };",
+        ].join("\n"),
+      },
+      {
+        name: "directives above identical nested functions retain distinct enclosing method owners",
+        cwd: manifestDir,
+        filename: "lib/nested.mjs",
+        code: [
+          "export class Nested {",
+          "  first() {",
+          "    // oxlint-disable-next-line max-params -- QX-903: Nested helper.",
+          "    function helper(a, b, c, d, e) {",
+          "      return a + b + c + d + e;",
+          "    }",
+          "    return helper(1, 2, 3, 4, 5);",
+          "  }",
+          "  second() {",
+          "    // oxlint-disable-next-line max-params -- QX-903: Nested helper.",
+          "    function helper(a, b, c, d, e) {",
+          "      return a + b + c + d + e;",
+          "    }",
+          "    return helper(1, 2, 3, 4, 5);",
+          "  }",
+          "}",
+        ].join("\n"),
+      },
     ],
     invalid: [
+      {
+        name: "moving a recorded nested-function directive to another method is rejected",
+        cwd: manifestDir,
+        filename: "lib/nested.mjs",
+        code: [
+          "export class Nested {",
+          "  first() {",
+          "    // oxlint-disable-next-line max-params -- QX-903: Nested helper.",
+          "    function helper(a, b, c, d, e) {",
+          "      return a + b + c + d + e;",
+          "    }",
+          "    return helper(1, 2, 3, 4, 5);",
+          "  }",
+          "  third() {",
+          "    // oxlint-disable-next-line max-params -- QX-903: Nested helper.",
+          "    function helper(a, b, c, d, e) {",
+          "      return a + b + c + d + e;",
+          "    }",
+          "    return helper(1, 2, 3, 4, 5);",
+          "  }",
+          "}",
+        ].join("\n"),
+        errors: [
+          { message: /Missing or stale recorded lint directive QX-903/ },
+          { message: /Unauthorized or drifted lint directive QX-903/ },
+        ],
+      },
       {
         name: "unrecorded oxlint-disable-next-line",
         filename: "tools/bad.mjs",
         code: "// oxlint-disable-next-line no-var\nexport const x = 1;\n",
+        errors: [{ message: /Unrecorded or malformed lint directive/ }],
+      },
+      {
+        name: "missing reason after QX colon",
+        filename: "tools/bad.mjs",
+        code: "// oxlint-disable-next-line no-var -- QX-900:\nexport const x = 1;\n",
+        errors: [{ message: /Unrecorded or malformed lint directive/ }],
+      },
+      {
+        name: "missing whitespace after QX colon",
+        filename: "tools/bad.mjs",
+        code: "// oxlint-disable-next-line no-var -- QX-900:Fake.\nexport const x = 1;\n",
+        errors: [{ message: /Unrecorded or malformed lint directive/ }],
+      },
+      {
+        name: "invalid QX ids and prose justification",
+        filename: "tools/bad.mjs",
+        code: [
+          "// oxlint-disable-next-line no-var -- QX-90: Too short.",
+          "// oxlint-disable-next-line no-var -- QX-9000: Too long.",
+          "// oxlint-disable-next-line no-var -- qx-900: Lowercase.",
+          "// oxlint-disable-next-line no-var -- Not a QX id.",
+          "export const x = 1;",
+        ].join("\n"),
+        errors: Array.from({ length: 4 }, () => ({
+          message: /Unrecorded or malformed lint directive/,
+        })),
+      },
+      {
+        name: "trailing comma on single rule",
+        filename: "tools/bad.mjs",
+        code: "// oxlint-disable-next-line no-var, -- QX-900: Fake.\nexport const x = 1;\n",
+        errors: [{ message: /Unrecorded or malformed lint directive/ }],
+      },
+      {
+        name: "multi-dash justification separator",
+        filename: "tools/example.mjs",
+        code: [
+          "function guarded(value) {",
+          "  // oxlint-disable-next-line no-param-reassign --- QX-900: Fixture operation.",
+          "  value.field = 1;",
+          "}",
+          "export { guarded };",
+        ].join("\n"),
         errors: [{ message: /Unrecorded or malformed lint directive/ }],
       },
       {
@@ -160,6 +324,18 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
         name: "multi-rule directive",
         filename: "tools/bad.mjs",
         code: "// oxlint-disable-next-line no-var, no-debugger -- QX-900: Fake.\nexport const x = 1;\n",
+        errors: [{ message: /Unsupported lint suppression directive/ }],
+      },
+      {
+        name: "space-separated multi-rule directive",
+        filename: "tools/bad.mjs",
+        code: "// oxlint-disable-next-line no-var no-debugger -- QX-900: Fake.\nexport const x = 1;\n",
+        errors: [{ message: /Unsupported lint suppression directive/ }],
+      },
+      {
+        name: "single-line block comment directive",
+        filename: "tools/bad.mjs",
+        code: "/* oxlint-disable-next-line no-var -- QX-900: Fake. */\nexport const x = 1;\n",
         errors: [{ message: /Unsupported lint suppression directive/ }],
       },
       {
@@ -278,6 +454,18 @@ nodeTest("RuleTester throws on self-targeted, blanket, and malformed problem dir
     ["// oxlint-disable-next-line\nexport const x = 1;\n", /Blanket or self-targeted/],
     ["// oxlint-disable\nexport const x = 1;\n", /Blanket or self-targeted/],
     ["// eslint-disable\nexport const x = 1;\n", /Blanket or self-targeted/],
+    [
+      "// oxlint-disable-next-line no-var, repo-policy/no-disables\nexport const x = 1;\n",
+      /Blanket or self-targeted/,
+    ],
+    [
+      "// oxlint-disable-next-line no-var repo-policy/no-disables\nexport const x = 1;\n",
+      /Blanket or self-targeted/,
+    ],
+    [
+      "// oxlint-disable no-var repo-policy/no-disables\nexport const x = 1;\n",
+      /Blanket or self-targeted/,
+    ],
     ["/* oxlint-disable-line no-var\n */\nexport const x = 1;\n", /should not span multiple lines/],
   ];
   for (const [code, pattern] of cases) {
@@ -349,7 +537,7 @@ nodeTest(
           noEmit: true,
           types: ["node"],
         },
-        include: ["tools/**/*.mjs"],
+        include: ["lib/**/*.mjs", "tools/**/*.mjs"],
       }),
     );
     writeManifestFixture(workspace);
@@ -379,6 +567,37 @@ nodeTest(
       ].join("\n"),
     );
     assert.equal(validQx.status, 0, validQx.output);
+
+    const validLibQx = runOxlintOnFile(
+      workspace,
+      "lib/example.mjs",
+      [
+        "export class Example {",
+        "  /** @param {{ field: number }} value @param {boolean} flag @returns {void} */",
+        "  apply(value, flag) {",
+        "    if (flag) {",
+        "      // oxlint-disable-next-line no-param-reassign -- QX-901: Class method branch.",
+        "      value.field = 1;",
+        "    }",
+        "  }",
+        "}",
+      ].join("\n"),
+    );
+    assert.equal(validLibQx.status, 0, validLibQx.output);
+
+    const validBeforeQx = runOxlintOnFile(
+      workspace,
+      "lib/before.mjs",
+      [
+        "/** @param {number} a @param {number} b @param {number} c @param {number} d @param {number} e @returns {number} */",
+        "// oxlint-disable-next-line max-params -- QX-902: Legacy signature.",
+        "function manyParams(a, b, c, d, e) {",
+        "  return a + b + c + d + e;",
+        "}",
+        "export { manyParams };",
+      ].join("\n"),
+    );
+    assert.equal(validBeforeQx.status, 0, validBeforeQx.output);
 
     const missingQx = runOxlintOnFile(
       workspace,
@@ -426,6 +645,26 @@ nodeTest(
         "tools/reject.mjs",
         "// oxlint-disable-next-line repo-policy/no-disables\nexport const v = 1;\n",
         /Blanket or self-targeted lint directive/,
+      ],
+      [
+        "tools/reject.mjs",
+        "// oxlint-disable no-var repo-policy/no-disables\nexport const v = 1;\n",
+        /Blanket or self-targeted lint directive/,
+      ],
+      [
+        "tools/reject.mjs",
+        "// oxlint-disable-next-line no-var no-debugger -- QX-900: Fake.\nexport const v = 1;\n",
+        /repo-policy\(no-disables\)/,
+      ],
+      [
+        "tools/reject.mjs",
+        "/* oxlint-disable-next-line no-var -- QX-900: Fake. */\nexport const v = 1;\n",
+        /repo-policy\(no-disables\)/,
+      ],
+      [
+        "tools/reject.mjs",
+        "// oxlint-disable-next-line no-var -- QX-90: Too short.\nexport const v = 1;\n",
+        /repo-policy\(no-disables\)/,
       ],
       ["tools/reject.mjs", "// @ts-ignore\nexport const v = 1;\n", /repo-policy\(no-disables\)/],
       [
