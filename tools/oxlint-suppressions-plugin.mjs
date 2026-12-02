@@ -4,10 +4,10 @@ import { join, relative } from "node:path";
 /**
  * @typedef {Parameters<import("oxlint/plugins-dev").RuleTester["run"]>[1]} OxlintRule
  * @typedef {Parameters<NonNullable<OxlintRule["create"]>>[0]} OxlintContext
- * @typedef {ReturnType<OxlintContext["sourceCode"]["getDisableDirectives"]>["directives"][number]} OxlintDirective
- * @typedef {ReturnType<OxlintContext["sourceCode"]["getAllComments"]>[number]} OxlintComment
- * @typedef {OxlintContext["sourceCode"]["ast"]} OxlintProgram
- * @typedef {{ start: number, end: number, type: string }} SyntaxNode
+ * @typedef {OxlintContext["sourceCode"]} OxlintSourceCode
+ * @typedef {ReturnType<OxlintSourceCode["getDisableDirectives"]>["directives"][number]} OxlintDirective
+ * @typedef {OxlintSourceCode["ast"]} OxlintProgram
+ * @typedef {NonNullable<ReturnType<OxlintSourceCode["getNodeByRangeIndex"]>>} OxlintNode
  * @typedef {{ path: string, rule: string, id: string, owner: string, conditions: string[], operation: string }} DirectiveSite
  */
 
@@ -16,78 +16,45 @@ const NO_DISABLES_RULE = `${POLICY_NAMESPACE}/no-disables`;
 const SELF_TARGETS = new Set([NO_DISABLES_RULE, POLICY_NAMESPACE, `${POLICY_NAMESPACE}/*`, "*"]);
 const JS_FILE = /\.(?:[cm]?js|jsx)$/i;
 const TS_ESCAPE_COMMENT = /(?:^|\r?\n)[\s/*]*@ts-(?:ignore|nocheck|expect-error)/;
-const QX_DIRECTIVE_LINE = /^\s*oxlint-disable-next-line\s+(\S+)\s+--\s+(QX-\d{3}):\s+\S/u;
+const QX_JUSTIFICATION = /^(QX-\d{3}):\s+\S/u;
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** @param {unknown} value @returns {value is SyntaxNode & Record<string, unknown>} */
-function isNode(value) {
-  return (
-    isRecord(value) &&
-    typeof value.start === "number" &&
-    typeof value.end === "number" &&
-    typeof value.type === "string"
-  );
+/** @param {unknown} value @returns {value is OxlintNode} */
+function isAstNode(value) {
+  return isRecord(value) && typeof value.type === "string";
 }
 
-/** @param {string} source @param {unknown} node @returns {string} */
-function nodeText(source, node) {
-  return isNode(node) ? source.slice(node.start, node.end) : "";
-}
-
-/**
- * @param {unknown} value
- * @param {Readonly<Record<string, readonly string[]>>} visitorKeys
- * @param {number} position
- * @param {Array<SyntaxNode & Record<string, unknown>>} nodes
- */
-function collectEnclosing(value, visitorKeys, position, nodes) {
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      collectEnclosing(item, visitorKeys, position, nodes);
-    }
-    return;
-  }
-  if (!isNode(value) || value.start > position || value.end < position) {
-    return;
-  }
-  nodes.push(value);
-  const keys = visitorKeys[value.type];
-  if (keys === undefined) {
-    return;
-  }
-  for (const key of keys) {
-    collectEnclosing(value[key], visitorKeys, position, nodes);
-  }
-}
-
-/** @param {SyntaxNode & Record<string, unknown>} node @returns {boolean} */
+/** @param {OxlintNode} node @returns {node is Extract<OxlintNode, { type: "CallExpression" }>} */
 function isRegistration(node) {
   return (
     node.type === "CallExpression" &&
-    isRecord(node.callee) &&
     node.callee.type === "Identifier" &&
     node.callee.name === "nodeTest"
   );
 }
 
-/** @param {string} source @param {Array<SyntaxNode & Record<string, unknown>>} nodes @returns {string} */
-function directiveOwner(source, nodes) {
+/** @param {OxlintNode} node @returns {node is OxlintNode & { type: "MethodDefinition" | "FunctionDeclaration" }} */
+function isFunctionOrMethod(node) {
+  return node.type === "MethodDefinition" || node.type === "FunctionDeclaration";
+}
+
+/** @param {OxlintSourceCode} sourceCode @param {readonly OxlintNode[]} nodes @returns {string} */
+function directiveOwner(sourceCode, nodes) {
   const test = nodes.findLast(isRegistration);
-  if (test !== undefined && Array.isArray(test.arguments)) {
-    return nodeText(source, test.arguments[0]);
+  if (test !== undefined) {
+    const firstArg = test.arguments[0];
+    return firstArg !== undefined ? sourceCode.getText(firstArg) : "";
   }
-  const fn = nodes.findLast(
-    (node) => node.type === "MethodDefinition" || node.type === "FunctionDeclaration",
-  );
+  const fn = nodes.findLast(isFunctionOrMethod);
   if (fn === undefined) {
     return "module";
   }
-  const key = isRecord(fn.key) ? fn.key : fn.id;
-  return isRecord(key) && typeof key.name === "string" ? key.name : "module";
+  const key = fn.type === "MethodDefinition" ? fn.key : fn.id;
+  return key !== null && "name" in key && typeof key.name === "string" ? key.name : "module";
 }
 
 /** @param {string} cwd @param {string} filename @returns {string} */
@@ -166,25 +133,33 @@ function loadExceptionRecords(cwd) {
 
 /**
  * @param {OxlintContext} context
- * @param {OxlintComment} comment
+ * @param {OxlintDirective} directive
  * @param {string} rule
  * @param {string} id
  * @returns {DirectiveSite}
  */
-function buildDirectiveSite(context, comment, rule, id) {
-  const { ast, text, visitorKeys } = context.sourceCode;
-  /** @type {Array<SyntaxNode & Record<string, unknown>>} */
-  const nodes = [];
-  collectEnclosing(ast, visitorKeys, comment.start, nodes);
+function buildDirectiveSite(context, directive, rule, id) {
+  const { sourceCode } = context;
+  const comment = directive.node;
+  const nextToken = sourceCode.getTokenAfter(comment);
+  const targetIndex =
+    nextToken !== null && nextToken.loc.start.line === comment.loc.end.line + 1
+      ? nextToken.range[0]
+      : comment.range[0];
+  const targetNode = sourceCode.getNodeByRangeIndex(targetIndex);
+  const nodes =
+    targetNode === null
+      ? []
+      : [...sourceCode.getAncestors(targetNode).filter(isAstNode), targetNode];
   const conditions = nodes
     .filter((node) => node.type === "IfStatement")
-    .map((node) => nodeText(text, node.test).replace(/\s+/g, " "));
-  const operation = text.slice(comment.end).split("\n")[1]?.trim() ?? "";
+    .map((node) => sourceCode.getText(node.test).replace(/\s+/g, " "));
+  const operation = sourceCode.lines[comment.loc.end.line]?.trim() ?? "";
   return {
     path: relativeSourcePath(context.cwd, context.filename),
     rule,
     id,
-    owner: directiveOwner(text, nodes),
+    owner: directiveOwner(sourceCode, nodes),
     conditions,
     operation,
   };
@@ -209,14 +184,11 @@ function checkJsTsComments(context) {
 /**
  * @param {OxlintContext} context
  * @param {OxlintDirective} directive
- * @returns {string[] | null}
+ * @returns {string | null}
  */
 function validateDirectiveShape(context, directive) {
   const { type, node, value } = directive;
-  const rules = value
-    .split(",")
-    .map((rule) => rule.trim())
-    .filter(Boolean);
+  const rules = value.split(/[,\s]+/).filter(Boolean);
   // These directives could suppress the diagnostic from this rule itself.
   if (rules.length === 0 || rules.some((rule) => SELF_TARGETS.has(rule))) {
     throw new Error(`Blanket or self-targeted lint directive in ${context.filename}`);
@@ -235,7 +207,7 @@ function validateDirectiveShape(context, directive) {
     });
     return null;
   }
-  return rules;
+  return rules[0] ?? null;
 }
 
 /**
@@ -245,12 +217,12 @@ function validateDirectiveShape(context, directive) {
  * @returns {void}
  */
 function checkDirective(context, directive, state) {
-  const rules = validateDirectiveShape(context, directive);
-  if (rules === null) {
+  const rule = validateDirectiveShape(context, directive);
+  if (rule === null) {
     return;
   }
-  const match = QX_DIRECTIVE_LINE.exec(directive.node.value);
-  if (match?.[1] === undefined || match[2] === undefined || match[1] !== rules[0]) {
+  const match = QX_JUSTIFICATION.exec(directive.justification);
+  if (match?.[1] === undefined || directive.value !== rule) {
     context.report({
       node: directive.node,
       message:
@@ -258,7 +230,7 @@ function checkDirective(context, directive, state) {
     });
     return;
   }
-  const site = buildDirectiveSite(context, directive.node, match[1], match[2]);
+  const site = buildDirectiveSite(context, directive, rule, match[1]);
   const key = JSON.stringify(site);
   if (!state.expectedForFile.has(key)) {
     context.report({
@@ -338,20 +310,19 @@ const plugin = {
         let depth = 0;
         return {
           CallExpression(node) {
-            if (node.callee.type !== "Identifier" || node.callee.name !== "nodeTest") {
-              return;
+            if (isRegistration(node)) {
+              if (depth > 0) {
+                context.report({
+                  node,
+                  message:
+                    "Nested nodeTest registrations are forbidden; use context subtests (t.test()) inside a running test.",
+                });
+              }
+              depth += 1;
             }
-            if (depth > 0) {
-              context.report({
-                node,
-                message:
-                  "Nested nodeTest registrations are forbidden; use context subtests (t.test()) inside a running test.",
-              });
-            }
-            depth += 1;
           },
           "CallExpression:exit"(node) {
-            if (node.callee.type === "Identifier" && node.callee.name === "nodeTest") {
+            if (isRegistration(node)) {
               depth -= 1;
             }
           },
