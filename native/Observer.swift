@@ -9,7 +9,7 @@ struct AXWatch: Hashable {
   }
 
   static func childWindows(pid: pid_t, parent: AXUIElement?, child: AXUIElement?) -> [Self] {
-    [appAX(pid), parent, child].compactMap { $0 }.flatMap {
+    [AXUIElementCreateApplication(pid), parent, child].compactMap { $0 }.flatMap {
       on(
         pid, $0,
         [
