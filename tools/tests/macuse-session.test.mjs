@@ -136,6 +136,7 @@ nodeTest(
       { ...approval, safetyNote: " ", action: press },
       { ...approval, actions: [press, { type: "window_focus" }] },
       { ...approval, actions: [press, { type: "unknown" }] },
+      { ...approval, action: press, screenshotAfter: true, maxImageDimension: 0 },
       { ...approval, action: press, actions: [press] },
       approval,
     ]) {
@@ -305,6 +306,7 @@ nodeTest(
     for (const invalid of [
       { action, observeAfter: true },
       { action, screenshotAfter: true },
+      { action, saveImagePath: "after.png" },
       { action, ocrAfter: true },
       { actions: [action, { type: "clipboard_write", items: [{}] }] },
       { action: { type: "clipboard_write", items: [] } },
@@ -696,8 +698,46 @@ nodeTest("saveImagePath exports a private verified image and refuses overwrite",
   assert.equal((await stat(path)).mode & 0o777, 0o600);
   assert.deepEqual(await readFile(path), Buffer.from(data, "base64"));
   assert.equal(calls[0]?.params.saveImagePath, undefined);
+  assert.equal(calls[0]?.params.screenshot, true);
+  const acted = await session.callTool("macuse_act", {
+    ...approval,
+    windowId: 7,
+    action: press,
+    saveImagePath: "after.png",
+  });
+  assert.equal(acted.isError, false);
+  assert.equal(calls[1]?.params.screenshotAfter, true);
+  assert.deepEqual(await readFile(join(cwd, "after.png")), Buffer.from(data, "base64"));
   assert.equal((await observe()).isError, true);
   assert.deepEqual(await readFile(path), Buffer.from(data, "base64"));
+});
+nodeTest("a wait timeout does not export an absent screenshot", async () => {
+  const { session } = fixture({ matched: false });
+  const result = await session.callTool("macuse_wait", {
+    windowId: 7,
+    condition: { kind: "window_present" },
+    screenshot: true,
+    saveImagePath: "missing.png",
+  });
+  assert.equal(result.isError, false, JSON.stringify(result.content));
+  assert.equal(result.details.macuse.savedImage, undefined);
+});
+nodeTest("drag and scroll forward modifiers and accept post-action image quality", async () => {
+  const actions = [
+    { type: "drag", fromX: 0, fromY: 0, toX: 10, toY: 20, modifiers: ["shift"] },
+    { type: "scroll", x: 10, y: 20, direction: "down", modifiers: ["option"] },
+  ];
+  const { session, calls } = fixture({});
+  const result = await session.callTool("macuse_act", {
+    ...approval,
+    windowId: 7,
+    actions,
+    screenshotAfter: true,
+    screenshotQuality: 0.7,
+  });
+  assert.equal(result.isError, false, JSON.stringify(result.content));
+  assert.deepEqual(calls[0]?.params.actions, actions);
+  assert.equal(calls[0].params.screenshotQuality, 0.7);
 });
 nodeTest(
   "the eight native tool schemas use plain root objects and expose eight observe scopes",

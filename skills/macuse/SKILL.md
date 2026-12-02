@@ -90,8 +90,8 @@ Zero cursor movement, zero app activation, zero key-window change — safe even 
 Routes window-local `CGEvent`s directly to the target PID (`postToPid`) without moving the user's cursor or activating a backgrounded app:
 
 - `click` (`ref` or window-local logical `x`/`y`; optional `button`: `"left"|"right"|"middle"`, `clickCount`, `modifiers`, `durationMs`).
-- `drag` (`fromRef` or `fromX`/`fromY` → `toRef` or `toX`/`toY`; optional `durationMs`, default `150`).
-- `scroll` (`ref` or `x`/`y`, required `direction`: `"up"|"down"|"left"|"right"`, optional `amount`, default `120` px).
+- `drag` (`fromRef` or `fromX`/`fromY` → `toRef` or `toX`/`toY`; optional `modifiers` and `durationMs`, default `150`).
+- `scroll` (`ref` or `x`/`y`, required `direction`: `"up"|"down"|"left"|"right"`, optional `modifiers` and `amount`, default `120` px).
 
 **Same-app key-window guard:** If the target app is currently frontmost and `windowId` is _not_ its focused window, left `click` and `drag` fail closed with `focus_required` unless `allowFocus: true` (preventing an unexpected key-window switch). Prefer Rung 1 (`press`) or `scroll` / right-click when working in a background window of the user's active app. Coordinates are window-local logical points (same space as OCR `frame`/`center` and `window.frame` size).
 
@@ -117,7 +117,7 @@ Use `macuse_observe` with `screenshot: true` and/or `ocr: true` for Canvas, Elec
 - Use `annotate: true` to label interactive controls with refs from the new window AX tree. Keep `includeAx` enabled and use the new `snapshotId` with those refs. A crop or `annotate: true` requests an image even with `screenshot: false`. App menu bars and extras do not support cropping or annotation.
 - `ocr: true` runs Vision text recognition on the captured region without annotation labels. `frame` and `center` are top-left logical coordinates relative to the full window or display, even for a crop. For a window, feed `center.x`/`center.y` directly into `click` or `scroll`.
 - Chromium/Electron `AXManualAccessibility` auto-enables when an `AXWebArea` is empty, or force it with `enableManualAX: true`.
-- Pass `saveImagePath` on `macuse_observe`, `macuse_act`, or `macuse_wait` to save a verified private (`0o600`) PNG/JPEG without overwriting; inspect `savedImage` before claiming a file was written.
+- Pass `saveImagePath` on `macuse_observe`, `macuse_act`, or `macuse_wait` to save a verified private (`0o600`) PNG/JPEG without overwriting; inspect `savedImage` before claiming a file was written. The path requests capture on observe and act. For wait, also set `screenshot: true`; a timeout does not save an image.
 
 ### 5. System-wide surfaces & window geometry
 

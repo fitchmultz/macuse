@@ -177,11 +177,14 @@ const formatCall = (name: string, args: Evidence | undefined, theme: Theme): str
 
 const resultStatus = (meta: Evidence, theme: Theme, isError: boolean): string => {
   const outcome = stringField(meta, "outcome");
-  if (booleanField(meta, "dispatched") === false || outcome === "not_dispatched") {
-    return theme.fg("error", "✗ refused (not dispatched)");
-  }
   if (outcome === "unknown") {
     return theme.fg("warning", "? unknown outcome");
+  }
+  if (
+    outcome === "not_dispatched" ||
+    (meta.dispatched === false && meta.completedCount === undefined)
+  ) {
+    return theme.fg("error", "✗ refused (not dispatched)");
   }
   if (isError) {
     return theme.fg("error", "✗ failed");

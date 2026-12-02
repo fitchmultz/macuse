@@ -21,6 +21,10 @@ export async function launchHelperSession() {
     if (req.method === "act") {
       return;
     }
+    if (req.method === "record_stop") {
+      input.end();
+      return;
+    }
     let result = req.params;
     if (req.method === "ping") {
       result = { pid: 123 };

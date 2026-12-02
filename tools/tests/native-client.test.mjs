@@ -14,6 +14,14 @@ const hooks = registerHooks({
 });
 const { NativeClient, NativeRpcError } = await import("../../lib/native-client.mjs");
 hooks.deregister();
+nodeTest("a helper disconnect after reading record_stop leaves the outcome unknown", async (t) => {
+  const c = new NativeClient();
+  t.after(() => c.stop());
+  await assert.rejects(c.call("record_stop"), {
+    code: "unknown_outcome",
+    details: { dispatched: true, outcome: "unknown" },
+  });
+});
 nodeTest(
   "split JSONL frames, structured native errors and reset/restart/stop ownership",
   async (t) => {

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import nodeTest from "node:test";
 import { createJiti } from "jiti";
 import { crc32, deflateSync } from "node:zlib";
@@ -11,6 +14,7 @@ import {
 import { TuiMainScreen } from "@earendil-works/pi-tui";
 import { restoreMacuseImages, retainMacuseOriginals } from "../../lib/pi-images.mjs";
 import { tools as specs } from "../../lib/tools.mjs";
+import { NativeClient } from "../../lib/native-client.mjs";
 
 const jiti = createJiti(import.meta.url);
 
@@ -85,7 +89,7 @@ const mac = { skip: process.platform !== "darwin" };
  * The tool surfaces the fixture reads. `execute` models the trailing-optional
  * runtime signature the tests call.
  *
- * @typedef {{ name: string, exposure?: string, parameters: SchemaMock, executionMode?: string, constrainedSampling?: unknown, discovery?: boolean | undefined, promptGuidelines?: string[] | undefined, renderCall?: ToolRenderers["renderCall"], renderResult?: ToolRenderers["renderResult"], execute?: (command: string, input?: Record<string, unknown>) => Promise<{ details?: unknown }> }} RegisteredToolMock
+ * @typedef {{ name: string, exposure?: string, parameters: SchemaMock, executionMode?: string, constrainedSampling?: unknown, discovery?: boolean | undefined, promptGuidelines?: string[] | undefined, renderCall?: ToolRenderers["renderCall"], renderResult?: ToolRenderers["renderResult"], execute: (id: string, input: Record<string, unknown>, signal: undefined, update: undefined, ctx: {cwd: string}) => Promise<{ isError: boolean }> }} RegisteredToolMock
  */
 /** @typedef {(event?: unknown, ctx?: unknown) => unknown} ExtensionHandlerMock */
 /**
@@ -141,6 +145,12 @@ nodeTest("Pi registers five direct tools and three deferred recording tools", ma
       assert.equal(tool.executionMode, "sequential");
       assert.deepEqual(tool.constrainedSampling, { type: "json_schema", strict: "prefer" });
       assert.equal(tool.exposure, spec.exposure ?? "direct", spec.name);
+      assert.ok(
+        "promptSnippet" in tool &&
+          typeof tool.promptSnippet === "string" &&
+          tool.promptSnippet.length > 0,
+        spec.name,
+      );
     }
     assert.equal(
       f.tools.get("macuse_wait")?.parameters.properties?.intervalMs?.description,
@@ -235,7 +245,40 @@ nodeTest("macuse runs add a macos section with the native tool guidance", mac, (
   assert.doesNotMatch(macos, /macuse_tools|macuse_enable|discover_tools/);
   assert.ok([...f.tools.values()].every((tool) => tool.discovery !== true));
   // One text: the section is the macuse tool's own guideline.
-  assert.deepEqual(f.tools.get("macuse_observe")?.promptGuidelines, [macos]);
+  assert.deepEqual(
+    [...f.tools.values()]
+      .filter((tool) => tool.promptGuidelines?.[0] !== macos)
+      .map((tool) => tool.name),
+    [],
+  );
+});
+
+nodeTest("relative screenshot exports follow the current Pi tool directory", mac, async (t) => {
+  const first = await mkdtemp(join(tmpdir(), "macuse-pi-cwd-"));
+  t.after(() => rm(first, { recursive: true, force: true }));
+  const second = join(first, "next");
+  await mkdir(second);
+  const f = extensionFixture();
+  t.after(async () => {
+    await f.handlers.get("session_shutdown")?.();
+  });
+  const observe = f.tools.get("macuse_observe");
+  assert.ok(observe);
+  const data = png(1, 1);
+  t.mock.method(NativeClient.prototype, "call", async () => ({
+    screenshot: { mimeType: "image/png", base64: data, width: 1, height: 1 },
+  }));
+  for (const cwd of [first, second]) {
+    const result = await observe.execute(
+      "export",
+      { windowId: 7, screenshot: true, saveImagePath: "window.png" },
+      undefined,
+      undefined,
+      { cwd },
+    );
+    assert.equal(result.isError, false);
+    assert.deepEqual(await readFile(join(cwd, "window.png")), Buffer.from(data, "base64"));
+  }
 });
 
 nodeTest("macuse status and stop commands do not notify in headless sessions", mac, async () => {
@@ -349,6 +392,27 @@ function renderCard(toolName, args, result, options = {}) {
   }
   return component.render(options.width ?? 76).join("\n");
 }
+
+nodeTest(
+  "action cards distinguish a refusal, a lost outcome, and a failed observation after sleep",
+  () => {
+    for (const [macuse, label] of /** @type {const} */ ([
+      [
+        { completedCount: 0, dispatched: false, outcome: "not_dispatched" },
+        "✗ refused (not dispatched)",
+      ],
+      [{ completedCount: 0, dispatched: true, outcome: "unknown" }, "? unknown outcome"],
+      [{ completedCount: 1, dispatched: false }, "✗ failed"],
+    ])) {
+      const card = renderCard(
+        "macuse_act",
+        {},
+        { content: [], details: { macuse }, isError: true },
+      );
+      assert.ok(card.includes(label), card);
+    }
+  },
+);
 
 nodeTest(
   "workflow recording cards show state, counts, artifacts and a private step preview",

@@ -88,6 +88,8 @@ async function backgroundActions(pinned, fixture) {
     const meta = result.details.macuse;
     assert.equal(result.isError, false, JSON.stringify(meta));
     assert.equal(records(meta.steps)[0]?.focusChanged, false, action.type);
+    assert.equal(records(meta.steps)[0]?.dispatched, true, action.type);
+    assert.equal(meta.dispatched, true, action.type);
     assert.equal((await fixture.readState()).windowA.isKey, true);
   }
   const state = await waitState(
@@ -290,6 +292,8 @@ async function refusals(pinned, fixture) {
     const meta = result.details.macuse;
     assert.ok(isObject(meta.error));
     assert.equal(meta.error.code, "focus_required", JSON.stringify(meta));
+    assert.equal(meta.dispatched, false);
+    assert.equal(meta.outcome, "not_dispatched");
     assert.equal(meta.completedCount, 0);
     assert.equal(records(meta.steps)[0]?.focusChanged, false);
     assert.deepEqual(await fixture.readState(), before);
