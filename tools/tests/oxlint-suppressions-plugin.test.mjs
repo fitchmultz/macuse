@@ -48,9 +48,25 @@ function writeManifestFixture(dir) {
           path: "lib/before.mjs",
           rule: "max-params",
           id: "QX-902",
-          owner: "manyParams",
+          owner: "module",
           conditions: [],
           operation: "function manyParams(a, b, c, d, e) {",
+        },
+        {
+          path: "lib/nested.mjs",
+          rule: "max-params",
+          id: "QX-903",
+          owner: "first",
+          conditions: [],
+          operation: "function helper(a, b, c, d, e) {",
+        },
+        {
+          path: "lib/nested.mjs",
+          rule: "max-params",
+          id: "QX-903",
+          owner: "second",
+          conditions: [],
+          operation: "function helper(a, b, c, d, e) {",
         },
       ],
       null,
@@ -59,7 +75,7 @@ function writeManifestFixture(dir) {
   );
   writeFileSync(
     join(dir, "docs", "reference", "engineering-standard-records.md"),
-    "### QX-900: Fixture exception\n### QX-901: Class method branch exception\n### QX-902: Before-function exception\n",
+    "### QX-900: Fixture exception\n### QX-901: Class method branch exception\n### QX-902: Before-function exception\n### QX-903: Nested-function owner exception\n",
   );
 }
 
@@ -154,7 +170,7 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
         ].join("\n"),
       },
       {
-        name: "directive directly above function declaration attributes owner to that function",
+        name: "directive directly above top-level function declaration is owned by module",
         cwd: manifestDir,
         filename: "lib/before.mjs",
         code: [
@@ -165,8 +181,58 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
           "export { manyParams };",
         ].join("\n"),
       },
+      {
+        name: "directives above identical nested functions retain distinct enclosing method owners",
+        cwd: manifestDir,
+        filename: "lib/nested.mjs",
+        code: [
+          "export class Nested {",
+          "  first() {",
+          "    // oxlint-disable-next-line max-params -- QX-903: Nested helper.",
+          "    function helper(a, b, c, d, e) {",
+          "      return a + b + c + d + e;",
+          "    }",
+          "    return helper(1, 2, 3, 4, 5);",
+          "  }",
+          "  second() {",
+          "    // oxlint-disable-next-line max-params -- QX-903: Nested helper.",
+          "    function helper(a, b, c, d, e) {",
+          "      return a + b + c + d + e;",
+          "    }",
+          "    return helper(1, 2, 3, 4, 5);",
+          "  }",
+          "}",
+        ].join("\n"),
+      },
     ],
     invalid: [
+      {
+        name: "moving a recorded nested-function directive to another method is rejected",
+        cwd: manifestDir,
+        filename: "lib/nested.mjs",
+        code: [
+          "export class Nested {",
+          "  first() {",
+          "    // oxlint-disable-next-line max-params -- QX-903: Nested helper.",
+          "    function helper(a, b, c, d, e) {",
+          "      return a + b + c + d + e;",
+          "    }",
+          "    return helper(1, 2, 3, 4, 5);",
+          "  }",
+          "  third() {",
+          "    // oxlint-disable-next-line max-params -- QX-903: Nested helper.",
+          "    function helper(a, b, c, d, e) {",
+          "      return a + b + c + d + e;",
+          "    }",
+          "    return helper(1, 2, 3, 4, 5);",
+          "  }",
+          "}",
+        ].join("\n"),
+        errors: [
+          { message: /Missing or stale recorded lint directive QX-903/ },
+          { message: /Unauthorized or drifted lint directive QX-903/ },
+        ],
+      },
       {
         name: "unrecorded oxlint-disable-next-line",
         filename: "tools/bad.mjs",

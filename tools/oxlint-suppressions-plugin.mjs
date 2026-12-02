@@ -142,16 +142,11 @@ function loadExceptionRecords(cwd) {
 function buildDirectiveSite(context, directive, rule, id) {
   const { sourceCode } = context;
   const comment = directive.node;
-  const nextToken = sourceCode.getTokenAfter(comment);
-  const targetIndex =
-    nextToken !== null && nextToken.loc.start.line === comment.loc.end.line + 1
-      ? nextToken.range[0]
-      : comment.range[0];
-  const targetNode = sourceCode.getNodeByRangeIndex(targetIndex);
+  const enclosingNode = sourceCode.getNodeByRangeIndex(comment.range[0]);
   const nodes =
-    targetNode === null
+    enclosingNode === null
       ? []
-      : [...sourceCode.getAncestors(targetNode).filter(isAstNode), targetNode];
+      : [...sourceCode.getAncestors(enclosingNode).filter(isAstNode), enclosingNode];
   const conditions = nodes
     .filter((node) => node.type === "IfStatement")
     .map((node) => sourceCode.getText(node.test).replace(/\s+/g, " "));
