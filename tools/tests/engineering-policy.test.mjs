@@ -1,7 +1,164 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import nodeTest from "node:test";
+import { fileURLToPath } from "node:url";
 import { directiveSites, nestedRegistrations } from "../engineering-directives.mjs";
 import { checkDirectiveInventory } from "../engineering-policy-directives.mjs";
+
+const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+
+/** @param {unknown} value @returns {value is Record<string, unknown>} */
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** @param {unknown} value @returns {Record<string, unknown>} */
+function expectRecord(value) {
+  if (!isRecord(value)) {
+    throw new Error("Expected JSON object");
+  }
+  return value;
+}
+
+/** @param {unknown} value @returns {unknown[]} */
+function expectArray(value) {
+  if (!Array.isArray(value)) {
+    throw new Error("Expected JSON array");
+  }
+  return value;
+}
+
+/** @returns {string} */
+function createPolicyWorkspace() {
+  const workspace = mkdtempSync(join(tmpdir(), "macuse-policy-test-"));
+  const files = execFileSync(
+    "git",
+    ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    { cwd: repoRoot, encoding: "utf8" },
+  )
+    .split("\0")
+    .filter((file) => file !== "");
+  for (const relativePath of files) {
+    const source = join(repoRoot, relativePath);
+    if (!existsSync(source)) {
+      continue;
+    }
+    const target = join(workspace, relativePath);
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(source, target);
+  }
+  symlinkSync(join(repoRoot, "node_modules"), join(workspace, "node_modules"), "dir");
+  execFileSync("git", ["init", "-q"], { cwd: workspace });
+  return workspace;
+}
+
+/** @param {string} workspace */
+function runPolicy(workspace) {
+  return spawnSync(process.execPath, ["tools/check-engineering-policy.mjs"], {
+    cwd: workspace,
+    encoding: "utf8",
+  });
+}
+
+/** @param {string} workspace @param {RegExp} pattern */
+function assertPolicyFails(workspace, pattern) {
+  const result = runPolicy(workspace);
+  assert.notEqual(result.status, 0, `Expected policy failure matching ${pattern.source}`);
+  assert.match(result.stderr, pattern);
+}
+
+/**
+ * @param {string} workspace
+ * @param {string} relativePath
+ * @param {string} nextContent
+ * @param {() => void} fn
+ */
+function withTempFile(workspace, relativePath, nextContent, fn) {
+  const fullPath = join(workspace, relativePath);
+  const hadFile = existsSync(fullPath);
+  const previous = hadFile ? readFileSync(fullPath, "utf8") : undefined;
+  mkdirSync(dirname(fullPath), { recursive: true });
+  writeFileSync(fullPath, nextContent);
+  try {
+    fn();
+  } finally {
+    if (previous !== undefined) {
+      writeFileSync(fullPath, previous);
+    } else {
+      rmSync(fullPath, { force: true });
+    }
+  }
+}
+
+/**
+ * @param {string} workspace
+ * @param {string} relativePath
+ * @param {(current: Record<string, unknown>) => Record<string, unknown>} transform
+ * @param {() => void} fn
+ */
+function withJsonEdit(workspace, relativePath, transform, fn) {
+  const original = readFileSync(join(workspace, relativePath), "utf8");
+  const parsed = /** @type {unknown} */ (JSON.parse(original));
+  const updated = JSON.stringify(transform(expectRecord(parsed)), null, 2);
+  withTempFile(workspace, relativePath, `${updated}\n`, fn);
+}
+
+/**
+ * @param {string} workspace
+ * @param {string} relativePath
+ * @param {string} search
+ * @param {string} replacement
+ * @param {() => void} fn
+ */
+function withTextEdit(workspace, relativePath, search, replacement, fn) {
+  const original = readFileSync(join(workspace, relativePath), "utf8");
+  assert.ok(original.includes(search), `Missing anchor ${search} in ${relativePath}`);
+  withTempFile(workspace, relativePath, original.replace(search, replacement), fn);
+}
+
+/**
+ * @param {Record<string, unknown>} lintConfig
+ * @param {(ruleOptions: Record<string, unknown>) => Record<string, unknown>} updateOptions
+ * @returns {Record<string, unknown>}
+ */
+function withRootFloatingPromises(lintConfig, updateOptions) {
+  const rules = expectRecord(lintConfig.rules);
+  const current = expectArray(rules["typescript/no-floating-promises"]);
+  const nextOptions = updateOptions(expectRecord(current[1]));
+  return {
+    ...lintConfig,
+    rules: {
+      ...rules,
+      "typescript/no-floating-promises": [current[0], nextOptions],
+    },
+  };
+}
+
+/**
+ * @param {Record<string, unknown>} lintConfig
+ * @param {(firstOverride: Record<string, unknown>) => Record<string, unknown>} updateOverride
+ * @returns {Record<string, unknown>}
+ */
+function withFirstOverride(lintConfig, updateOverride) {
+  const overrides = expectArray(lintConfig.overrides);
+  const first = expectRecord(overrides[0]);
+  return {
+    ...lintConfig,
+    overrides: [updateOverride(first), ...overrides.slice(1)],
+  };
+}
 
 nodeTest("directive inventory binds the actual comment to its operation and owner", () => {
   const source = `
@@ -41,3 +198,237 @@ nodeTest("imported registration inside a running test is not accepted as a subte
   assert.deepEqual(nestedRegistrations("tools/tests/example.test.mjs", top), []);
   assert.equal(nestedRegistrations("tools/tests/example.test.mjs", nested).length, 1);
 });
+
+nodeTest(
+  "check-engineering-policy validates clean workspaces and rejects policy regressions",
+  async (t) => {
+    const workspace = createPolicyWorkspace();
+    t.after(() => rmSync(workspace, { recursive: true, force: true }));
+
+    await t.test("clean workspace copy passes", () => {
+      const result = runPolicy(workspace);
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(
+        result.stdout,
+        /Engineering policy, project coverage, and directive inventory verified\./,
+      );
+    });
+
+    await t.test("rejects downgraded lint category and disabled typeAware", () => {
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) => ({
+          ...config,
+          categories: { ...expectRecord(config.categories), correctness: "warn" },
+        }),
+        () => assertPolicyFails(workspace, /Oxlint category correctness: policy mismatch/),
+      );
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) => ({
+          ...config,
+          options: { ...expectRecord(config.options), typeAware: false },
+        }),
+        () => assertPolicyFails(workspace, /Oxlint typeAware: policy mismatch/),
+      );
+    });
+
+    await t.test("rejects repeated root plugin in override and retired complexity rules", () => {
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) =>
+          withFirstOverride(config, (override) => ({ ...override, plugins: ["typescript"] })),
+        () => assertPolicyFails(workspace, /Oxlint override repeats root plugins: typescript/),
+      );
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) => ({
+          ...config,
+          rules: { ...expectRecord(config.rules), "max-statements": ["error", 20] },
+        }),
+        () =>
+          assertPolicyFails(
+            workspace,
+            /Oxlint root rules must not retain retired rule max-statements/,
+          ),
+      );
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) =>
+          withFirstOverride(config, (override) => ({
+            ...override,
+            rules: { ...expectRecord(override.rules), "max-lines-per-function": ["error", 50] },
+          })),
+        () =>
+          assertPolicyFails(
+            workspace,
+            /Oxlint override must not reintroduce retired rule max-lines-per-function/,
+          ),
+      );
+    });
+
+    await t.test("rejects nodeTest floating-promise allowance moved to root", () => {
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) =>
+          withRootFloatingPromises(config, (options) => ({
+            ...options,
+            allowForKnownSafeCalls: [{ from: "package", package: "node:test", name: ["nodeTest"] }],
+          })),
+        () =>
+          assertPolicyFails(
+            workspace,
+            /node:test floating-promise allowance must be scoped to test overrides/,
+          ),
+      );
+    });
+
+    await t.test("rejects unreviewed nested config and omitted maintained files", () => {
+      withTempFile(workspace, "lib/.oxlintrc.json", "{}\n", () =>
+        assertPolicyFails(workspace, /Unreviewed nested configuration: lib\/\.oxlintrc\.json/),
+      );
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) => ({
+          ...config,
+          ignorePatterns: [...expectArray(config.ignorePatterns), "lib/tools.mjs"],
+        }),
+        () =>
+          assertPolicyFails(workspace, /Oxlint scope missing maintained source: lib\/tools\.mjs/),
+      );
+      withJsonEdit(
+        workspace,
+        "tsconfig.json",
+        (config) => ({
+          ...config,
+          exclude: [...expectArray(config.exclude), "lib/tools.mjs"],
+        }),
+        () =>
+          assertPolicyFails(workspace, /Compiler root missing maintained source: lib\/tools\.mjs/),
+      );
+    });
+
+    await t.test("rejects weakened compiler options in source and declaration projects", () => {
+      withJsonEdit(
+        workspace,
+        "tsconfig.json",
+        (config) => ({
+          ...config,
+          compilerOptions: { ...expectRecord(config.compilerOptions), strict: false },
+        }),
+        () => assertPolicyFails(workspace, /Compiler option strict must be enabled/),
+      );
+      withJsonEdit(
+        workspace,
+        "tsconfig.json",
+        (config) => ({
+          ...config,
+          compilerOptions: { ...expectRecord(config.compilerOptions), checkJs: false },
+        }),
+        () =>
+          assertPolicyFails(
+            workspace,
+            /Compiler JavaScript, declaration, or semantic checking is reduced/,
+          ),
+      );
+      withJsonEdit(
+        workspace,
+        "tsconfig.declarations.json",
+        (config) => ({
+          ...config,
+          compilerOptions: { ...expectRecord(config.compilerOptions), skipLibCheck: true },
+        }),
+        () =>
+          assertPolicyFails(
+            workspace,
+            /Compiler JavaScript, declaration, or semantic checking is reduced/,
+          ),
+      );
+    });
+
+    await t.test("rejects altered package scripts and CI workflow contracts", () => {
+      withJsonEdit(
+        workspace,
+        "package.json",
+        (pkg) => ({
+          ...pkg,
+          scripts: { ...expectRecord(pkg.scripts), lint: "oxlint ." },
+        }),
+        () => assertPolicyFails(workspace, /package script lint: policy mismatch/),
+      );
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci.yml",
+        "  workflow_dispatch:",
+        "  # workflow_dispatch removed",
+        () => assertPolicyFails(workspace, /CI triggers: policy mismatch/),
+      );
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci.yml",
+        "- run: npm run check:compat",
+        "- run: npm run check:compat\n        continue-on-error: true",
+        () => assertPolicyFails(workspace, /CI acceptance step may not skip or ignore failure/),
+      );
+    });
+  },
+);
+
+nodeTest(
+  "check-compat propagates individual gate failures and passes when all gates succeed",
+  (t) => {
+    const workspace = mkdtempSync(join(tmpdir(), "macuse-compat-test-"));
+    t.after(() => rmSync(workspace, { recursive: true, force: true }));
+    mkdirSync(join(workspace, "tools"));
+    writeFileSync(join(workspace, "package.json"), JSON.stringify({ type: "module" }));
+    copyFileSync(
+      join(repoRoot, "tools/check-compat.mjs"),
+      join(workspace, "tools/check-compat.mjs"),
+    );
+
+    /** @param {Array<{ name: string, exitCode: number }>} gates */
+    const writeGates = (gates) => {
+      const entries = gates.map((gate) => ({
+        name: gate.name,
+        command: process.execPath,
+        args: ["-e", `process.exit(${gate.exitCode})`],
+      }));
+      writeFileSync(
+        join(workspace, "tools/compat-gates.mjs"),
+        `export const compatGates = ${JSON.stringify(entries)};\n`,
+      );
+    };
+
+    writeGates([
+      { name: "lint", exitCode: 0 },
+      { name: "policy", exitCode: 2 },
+      { name: "format", exitCode: 0 },
+    ]);
+    const failed = spawnSync(process.execPath, ["tools/check-compat.mjs"], {
+      cwd: workspace,
+      encoding: "utf8",
+    });
+    assert.equal(failed.status, 1);
+    assert.match(failed.stderr, /policy: failed \(2\)/);
+    assert.match(failed.stderr, /Acceptance failed: policy/);
+    assert.match(failed.stdout, /=== format ===/);
+
+    writeGates([
+      { name: "lint", exitCode: 0 },
+      { name: "policy", exitCode: 0 },
+    ]);
+    const passed = spawnSync(process.execPath, ["tools/check-compat.mjs"], {
+      cwd: workspace,
+      encoding: "utf8",
+    });
+    assert.equal(passed.status, 0, passed.stderr);
+    assert.match(passed.stdout, /All compatibility gates passed\./);
+  },
+);
