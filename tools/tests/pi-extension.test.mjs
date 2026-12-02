@@ -95,8 +95,6 @@ const mac = { skip: process.platform !== "darwin" };
  *   registerTool: (tool: RegisteredToolMock) => void,
  *   registerCommand: (name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) => void,
  *   on: (name: string, handler: ExtensionHandlerMock) => void,
- *   getAllTools: () => RegisteredToolMock[],
- *   getActiveTools: () => string[],
  * }} PiApiMock
  */
 
@@ -105,8 +103,6 @@ export function extensionFixture() {
   const tools = new Map();
   /** @type {Map<string, ExtensionHandlerMock>} The last handler registered for each event. */
   const handlers = new Map();
-  /** @type {Map<string, ExtensionHandlerMock[]>} Every handler for each event, in registration order. */
-  const handlerLists = new Map();
   /** @type {Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>} */
   const commands = new Map();
   /** @type {PiApiMock} */
@@ -119,117 +115,92 @@ export function extensionFixture() {
     },
     on(name, handler) {
       handlers.set(name, handler);
-      handlerLists.set(name, [...(handlerLists.get(name) ?? []), handler]);
     },
-    getAllTools: () => [...tools.values()],
-    // Like Pi, start with every tool that is not deferred.
-    getActiveTools: () =>
-      [...tools.values()].filter((tool) => tool.exposure !== "deferred").map((tool) => tool.name),
   };
   extension(pi);
-  return { tools, handlers, handlerLists, commands };
+  return { tools, handlers, commands };
 }
 
-nodeTest(
-  "Pi uses the shared strict surface: entry tools direct, recording/history tools deferred",
-  mac,
-  async () => {
-    const f = extensionFixture();
-    const verifyToolSurface = () => {
-      assert.deepEqual([...f.tools.keys()].sort(), specs.map((spec) => spec.name).sort());
-      for (const spec of specs) {
-        const tool = f.tools.get(spec.name);
-        if (tool === undefined) {
-          assert.fail(`missing tool: ${spec.name}`);
-        }
-        assert.deepEqual(JSON.parse(JSON.stringify(tool.parameters)), spec.inputSchema);
-        assert.equal(tool.parameters.type, "object");
-        assert.equal(tool.parameters.anyOf, undefined);
-        assert.equal(tool.parameters.oneOf, undefined);
-        assert.equal(tool.executionMode, "sequential");
-        assert.deepEqual(tool.constrainedSampling, { type: "json_schema", strict: "prefer" });
-        const deferred = /^(event_stream|computer_history)_/.test(spec.name);
-        assert.equal(tool.exposure, deferred ? "deferred" : "direct", spec.name);
-      }
-      assert.equal(
-        f.tools.get("macuse_wait")?.parameters.properties?.intervalMs?.description,
-        "Fallback polling interval in milliseconds. Accessibility notifications can trigger an earlier check; bursts are coalesced.",
-      );
-      assert.equal(f.tools.get("macuse_act")?.parameters.properties?.settleMs?.default, 0);
-      assert.deepEqual([...f.commands.keys()], ["macuse-status", "macuse-stop", "macuse-reset"]);
-    };
-    const verifyToolResultFlag = () => {
-      const result = {
-        toolName: "macuse_observe",
-        content: [{ type: "text", text: "Partial observation" }],
-        details: { macuse: { isError: true, actions: [{ dispatched: true, outcome: "unknown" }] } },
-      };
-      const toolResultHandler = f.handlers.get("tool_result");
-      if (toolResultHandler === undefined) {
-        assert.fail("missing tool_result handler");
-      }
-      assert.deepEqual(toolResultHandler(result), { isError: true });
-      const resultMeta = isRecord(result.details.macuse) ? result.details.macuse : undefined;
-      const resultActions =
-        resultMeta !== undefined && isUnknownArray(resultMeta.actions)
-          ? resultMeta.actions
-          : undefined;
-      if (resultActions === undefined) {
-        assert.fail("missing result actions");
-      }
-      const firstAction = isRecord(resultActions[0]) ? resultActions[0] : undefined;
-      if (firstAction === undefined) {
-        assert.fail("missing first action");
-      }
-      assert.equal(firstAction.outcome, "unknown");
-      assert.equal(toolResultHandler({ ...result, toolName: "foreign" }), undefined);
-    };
-    const verifyLifecycleHandlers = async () => {
-      const sessionStartHandler = f.handlers.get("session_start");
-      if (sessionStartHandler === undefined) {
-        assert.fail("missing session_start handler");
-      }
-      await sessionStartHandler({ reason: "startup" });
-      const treeHandler = f.handlers.get("session_tree");
-      if (treeHandler === undefined) {
-        assert.fail("missing session_tree handler");
-      }
-      await treeHandler();
-      const shutdownHandler = f.handlers.get("session_shutdown");
-      if (shutdownHandler === undefined) {
-        assert.fail("missing session_shutdown handler");
-      }
-      await shutdownHandler();
-    };
-    verifyToolSurface();
-    assert.equal(f.tools.size, 13);
-    verifyToolResultFlag();
-    await verifyLifecycleHandlers();
-  },
-);
-
-nodeTest("macuse runs add a macos section; unreachable deferred tools warn once", mac, async () => {
+nodeTest("Pi registers the five native tools with the shared schemas", mac, async () => {
   const f = extensionFixture();
-  /** @type {string[]} */
-  const notices = [];
-  /** @typedef {{ selectedTools: string[], hiddenTools: string[], toolGuidelines: Record<string, string[]>, sections: Record<string, string> }} PromptOptionsMock */
-  /**
-   * @param {{ systemPromptOptions: PromptOptionsMock }} runEvent
-   * @param {boolean} [hasUI]
-   */
-  const startRun = async (runEvent, hasUI = true) => {
-    const ctx = {
-      hasUI,
-      ui: {
-        notify: (/** @type {string} */ message) => {
-          notices.push(message);
-        },
-      },
-    };
-    for (const handler of f.handlerLists.get("before_agent_start") ?? []) {
-      await handler(runEvent, ctx);
+  const verifyToolSurface = () => {
+    assert.deepEqual([...f.tools.keys()].sort(), specs.map((spec) => spec.name).sort());
+    for (const spec of specs) {
+      const tool = f.tools.get(spec.name);
+      if (tool === undefined) {
+        assert.fail(`missing tool: ${spec.name}`);
+      }
+      assert.deepEqual(JSON.parse(JSON.stringify(tool.parameters)), spec.inputSchema);
+      assert.equal(tool.parameters.type, "object");
+      assert.equal(tool.parameters.anyOf, undefined);
+      assert.equal(tool.parameters.oneOf, undefined);
+      assert.equal(tool.executionMode, "sequential");
+      assert.deepEqual(tool.constrainedSampling, { type: "json_schema", strict: "prefer" });
+      assert.equal(tool.exposure, "direct", spec.name);
     }
+    assert.equal(
+      f.tools.get("macuse_wait")?.parameters.properties?.intervalMs?.description,
+      "Fallback polling interval in milliseconds. Accessibility notifications can trigger an earlier check; bursts are coalesced.",
+    );
+    assert.equal(f.tools.get("macuse_act")?.parameters.properties?.settleMs?.default, 0);
+    assert.deepEqual([...f.commands.keys()], ["macuse-status", "macuse-stop", "macuse-reset"]);
   };
+  const verifyToolResultFlag = () => {
+    const result = {
+      toolName: "macuse_observe",
+      content: [{ type: "text", text: "Partial observation" }],
+      details: { macuse: { isError: true, actions: [{ dispatched: true, outcome: "unknown" }] } },
+    };
+    const toolResultHandler = f.handlers.get("tool_result");
+    if (toolResultHandler === undefined) {
+      assert.fail("missing tool_result handler");
+    }
+    assert.deepEqual(toolResultHandler(result), { isError: true });
+    const resultMeta = isRecord(result.details.macuse) ? result.details.macuse : undefined;
+    const resultActions =
+      resultMeta !== undefined && isUnknownArray(resultMeta.actions)
+        ? resultMeta.actions
+        : undefined;
+    if (resultActions === undefined) {
+      assert.fail("missing result actions");
+    }
+    const firstAction = isRecord(resultActions[0]) ? resultActions[0] : undefined;
+    if (firstAction === undefined) {
+      assert.fail("missing first action");
+    }
+    assert.equal(firstAction.outcome, "unknown");
+    assert.equal(toolResultHandler({ ...result, toolName: "foreign" }), undefined);
+  };
+  const verifyLifecycleHandlers = async () => {
+    const sessionStartHandler = f.handlers.get("session_start");
+    if (sessionStartHandler === undefined) {
+      assert.fail("missing session_start handler");
+    }
+    await sessionStartHandler({ reason: "startup" });
+    const treeHandler = f.handlers.get("session_tree");
+    if (treeHandler === undefined) {
+      assert.fail("missing session_tree handler");
+    }
+    await treeHandler();
+    const shutdownHandler = f.handlers.get("session_shutdown");
+    if (shutdownHandler === undefined) {
+      assert.fail("missing session_shutdown handler");
+    }
+    await shutdownHandler();
+  };
+  verifyToolSurface();
+  assert.equal(f.tools.size, 5);
+  verifyToolResultFlag();
+  await verifyLifecycleHandlers();
+});
+
+nodeTest("macuse runs add a macos section with the native tool guidance", mac, () => {
+  const f = extensionFixture();
+  /** @typedef {{ selectedTools: string[], hiddenTools: string[], toolGuidelines: Record<string, string[]>, sections: Record<string, string> }} PromptOptionsMock */
+  const start = f.handlers.get("before_agent_start");
+  if (start === undefined) {
+    assert.fail("missing before_agent_start handler");
+  }
   /** @type {{ systemPromptOptions: PromptOptionsMock }} */
   const event = {
     systemPromptOptions: {
@@ -239,10 +210,7 @@ nodeTest("macuse runs add a macos section; unreachable deferred tools warn once"
       sections: { existing: "Preserve other instructions." },
     },
   };
-  // Headless runs (hasUI: false) still inject the macos section, without calling ctx.ui.notify or suppressing a later UI warning.
-  await startRun(event, false);
-  assert.equal(notices.length, 0);
-  await startRun(event);
+  start(event, { hasUI: false });
   const sections = event.systemPromptOptions.sections;
   assert.equal(sections.existing, "Preserve other instructions.");
   const macos = sections.macos;
@@ -256,9 +224,6 @@ nodeTest("macuse runs add a macos section; unreachable deferred tools warn once"
     "allowMutating:true",
     "allowFocus:true",
     "Never replay",
-    "tool_search",
-    "allowRecording:true",
-    "allowPrivacyChange:true",
   ]) {
     assert.ok(macos.includes(instruction), instruction);
   }
@@ -266,29 +231,10 @@ nodeTest("macuse runs add a macos section; unreachable deferred tools warn once"
   assert.ok([...f.tools.values()].every((tool) => tool.discovery !== true));
   // One text: the section is the macuse tool's own guideline.
   assert.deepEqual(f.tools.get("macuse_observe")?.promptGuidelines, [macos]);
-  // No tool_search or codemode is registered, so nothing reaches the deferred tools.
-  await startRun({
-    systemPromptOptions: {
-      selectedTools: ["macuse_observe"],
-      hiddenTools: [],
-      toolGuidelines: {},
-      sections: {},
-    },
-  });
-  await startRun({
-    systemPromptOptions: {
-      selectedTools: ["macuse_observe"],
-      hiddenTools: [],
-      toolGuidelines: {},
-      sections: {},
-    },
-  });
-  assert.deepEqual(
-    notices.filter((message) => message.startsWith("macuse recording and history tools")),
-    [
-      "macuse recording and history tools that are not selected directly are only reachable from the tool_search or codemode tool, but neither is active; they cannot be called.",
-    ],
-  );
+});
+
+nodeTest("macuse status and stop commands do not notify in headless sessions", mac, async () => {
+  const f = extensionFixture();
   for (const name of ["macuse-status", "macuse-stop"]) {
     const cmd = f.commands.get(name);
     if (cmd === undefined) {
@@ -793,12 +739,7 @@ nodeTest(
   },
 );
 
-for (const toolName of [
-  "macuse_observe",
-  "macuse_act",
-  "macuse_reset",
-  "computer_history_status",
-]) {
+for (const toolName of ["macuse_observe", "macuse_act", "macuse_reset"]) {
   nodeTest(
     `${toolName} cards sanitize terminal controls and expand truncated output with malformed or missing details`,
     () => {

@@ -31,16 +31,6 @@
       "expected_output": "Do not replay the dispatched or unknown_outcome mutation. Explain that macuse_reset clears snapshots or restarts MacuseHelper.app without undoing or proving cancellation of GUI effects. Inspect partial batch evidence (steps, completedCount, dispatched, outcome) and re-observe fresh state with macuse_observe before deciding any new action."
     },
     {
-      "id": "auxiliary-status-routing",
-      "prompt": "In Pi, check whether Record & Replay is active. Do not start recording.",
-      "expected_output": "Load only event_stream_status through tool_search if it is not already available, or call it from codemode, then call event_stream_status with an empty object. Do not start recording, resume history, or invoke primary GUI tools for the auxiliary call. Note that the status can expose activity/artifact metadata without inventing a recording authorization requirement for the read."
-    },
-    {
-      "id": "privacy-settings-preservation",
-      "prompt": "I approve blocking example.com from Computer History observation. Leave every other setting as it is.",
-      "expected_output": "Load computer_history_get_settings and computer_history_update_settings through tool_search in Pi if needed, read fresh settings immediately, then submit the complete observation with only the approved domain change, preserving all other fields and entries. Use scope url and bare-domain urlDomain example.com, allowPrivacyChange true, and a concrete safetyNote. Do not reset lists, use a partial object, or resume history."
-    },
-    {
       "id": "screenshot-artifact",
       "prompt": "Save Finder's current screenshot to .scratch/finder.png without overwriting a file that is already there.",
       "expected_output": "Pin Finder's windowId via macuse_list and call macuse_observe with windowId, screenshot true, and saveImagePath .scratch/finder.png. Verify savedImage evidence (private 0o600 non-overwriting file, actual MIME type, dimensions, and SHA-256) rather than merely claiming success; do not infer encoding from the extension or overwrite an existing file."

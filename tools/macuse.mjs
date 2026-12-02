@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { constants } from "node:os";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
-import { isObject } from "../lib/auxiliary-schema.mjs";
+import { isObject } from "../lib/guards.mjs";
 import { MacuseSession } from "../lib/macuse-session.mjs";
 import { tools } from "../lib/tools.mjs";
 import { VERSION } from "./macuse-utils.mjs";

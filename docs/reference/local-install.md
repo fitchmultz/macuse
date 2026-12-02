@@ -1,6 +1,6 @@
 # Local installation and permissions
 
-`macuse` v1.0 runs natively on macOS using its own Swift helper (`MacuseHelper.app`). **ChatGPT and Codex Computer Use are not required for GUI observation or control** — they are only needed if you invoke the optional deferred Record & Replay or Computer History tools.
+`macuse` v1.0 runs natively on macOS using its own Swift helper (`MacuseHelper.app`).
 
 ## Requirements
 
@@ -80,7 +80,7 @@ await session.bindExtensions(bindings);
 session.setActiveToolsByName(selected);
 ```
 
-`macuse` never selects its own tools beyond activating a registered `tool_search` (unless removed on the branch). Host allowlists, exclusions, `defaultTools`, and `toolExposure` remain binding.
+Pi owns tool selection. Host allowlists, exclusions, `defaultTools`, and `toolExposure` remain binding.
 
 ## Install for CLI and MCP
 
@@ -93,16 +93,6 @@ node tools/macuse.mjs tools --pretty
 
 See [MCP setup](cursor-mcp-setup.md) to configure Cursor, Claude Desktop, or another MCP client.
 
-## Optional auxiliary runtime (Record & Replay / Computer History)
-
-The 8 deferred `event_stream_*` and `computer_history_*` tools are completely optional and lazy. They require an existing local Codex/ChatGPT auxiliary installation only when invoked. Environment overrides:
-
-- `CODEX_HOME` — preserved as configured (normally `~/.codex`).
-- `MACUSE_CHATGPT_RESOURCES` — optional override for auxiliary plugin resources.
-- `CODEX_BIN` — optional override for the auxiliary app-server executable.
-
-Leaving these unconfigured has zero effect on the 5 primary native tools.
-
 ## Troubleshooting
 
 | Symptom / Error                                          | Cause & fix                                                                                                                                                                                       |
@@ -112,4 +102,4 @@ Leaving these unconfigured has zero effect on the 5 primary native tools.
 | `permission_denied`: Screen Recording access is required | Approve **Macuse Helper** in **System Settings → Privacy & Security → Screen & System Audio Recording**, then call `macuse_reset` with `{"restart": true}`.                                       |
 | Permission re-prompts after helper rebuilds              | Keep `MACUSE_HELPER_DIR` unchanged between runs. If the helper is ad-hoc signed, install a local `Apple Development` or `Developer ID Application` identity or set `MACUSE_HELPER_SIGN_IDENTITY`. |
 | `capture_unavailable` on a background window             | Window is minimized, off-display, or represented as a scaled thumbnail. Unminimize or move it onto an active display.                                                                             |
-| Diagnostics check                                        | Run `node tools/macuse-doctor.mjs --out .scratch/doctor` (`[--out <dir>] [--json] [--prompt]`; read-only, checks helper build/signing, permissions, discovery, and optional Codex availability).  |
+| Diagnostics check                                        | Run `node tools/macuse-doctor.mjs --out .scratch/doctor` (`[--out <dir>] [--json] [--prompt]`; read-only, checks helper build/signing, permissions, and discovery).                               |

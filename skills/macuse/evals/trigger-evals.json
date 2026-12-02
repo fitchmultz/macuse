@@ -25,11 +25,6 @@
     "reason": "Native app Unicode text input via set_selected_text, type, or clipboard-restoring paste."
   },
   {
-    "query": "Use macuse to check Computer History settings without changing them.",
-    "should_trigger": true,
-    "reason": "Requested optional auxiliary status/settings workflow."
-  },
-  {
     "query": "Open this website and fill the signup form in the browser DOM.",
     "should_trigger": false,
     "reason": "Ordinary web-page automation belongs to browser/CDP tooling."

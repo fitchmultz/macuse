@@ -1,6 +1,6 @@
 # macuse documentation
 
-`macuse` v1.0 provides background-first native macOS desktop automation for Pi, CLI, and MCP clients through its own lazily compiled, signed Swift helper (`MacuseHelper.app`). Optional Record & Replay and Computer History tools run through a separate lazy auxiliary transport only when invoked.
+`macuse` v1.0 provides background-first native macOS desktop automation for Pi, CLI, and MCP clients through its own lazily compiled, signed Swift helper (`MacuseHelper.app`).
 
 ## Start here
 
@@ -9,9 +9,9 @@
 
 ## Core reference
 
-- [Tool & session reference](reference/usage.md) — complete schemas and examples for `macuse_list`, `macuse_observe`, `macuse_act` (24 actions), `macuse_wait` (8 conditions), `macuse_reset`, Vision OCR, `saveImagePath`, error codes, Pi tool selection, and CLI/session mode.
-- [Architecture](reference/architecture.md) — `MacuseHelper.app` Swift compilation and signing, LaunchServices Unix socket transport, window/process-birth identity pinning, background dispatch and focus guards, occlusion-proof ScreenCaptureKit capture, Vision OCR, and optional `AuxiliaryRuntime`.
-- [Safety policy](reference/safety-policy.md) — user authorization boundaries, mutation gates, focus guards, secure-field exclusions, unknown-outcome recovery, and recording/privacy rules.
+- [Tool & session reference](reference/usage.md) — complete schemas and examples for `macuse_list`, `macuse_observe`, `macuse_act`, `macuse_wait` (8 conditions), `macuse_reset`, Vision OCR, `saveImagePath`, error codes, Pi tool selection, and CLI/session mode.
+- [Architecture](reference/architecture.md) — `MacuseHelper.app` Swift compilation and signing, LaunchServices Unix socket transport, window/process-birth identity pinning, background dispatch and focus guards, occlusion-proof ScreenCaptureKit capture, and Vision OCR.
+- [Safety policy](reference/safety-policy.md) — user authorization boundaries, mutation gates, focus guards, secure-field exclusions, unknown-outcome recovery, and macOS permissions.
 - [Local installation & permissions](reference/local-install.md) — macOS 14+ requirements, `xcrun swiftc`, code signing, Accessibility and Screen Recording grants, Pi/SDK tool selection, and troubleshooting.
 - [MCP setup](reference/cursor-mcp-setup.md) — Cursor, Claude Desktop, and standard stdio MCP client setup.
 

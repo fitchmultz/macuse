@@ -1,8 +1,8 @@
 # MCP setup
 
-`tools/macuse-mcp.mjs` exposes all 13 `macuse` tools over standard stdio MCP, backed by the same signed native Swift helper (`MacuseHelper.app`), identity pinning, focus guards, Vision OCR, and optional lazy auxiliary runtime used by Pi and the CLI.
+`tools/macuse-mcp.mjs` exposes the five native tools over stdio MCP. It uses the same signed Swift helper (`MacuseHelper.app`) as Pi and the CLI.
 
-See [local installation and permissions](local-install.md) first (macOS 14+, `xcrun swiftc`, Node 24.22.3+/26.13.1+, and Accessibility/Screen Recording grants for `Macuse Helper`; no ChatGPT app is required for native GUI control).
+See [local installation and permissions](local-install.md) first (macOS 14+, `xcrun swiftc`, Node 24.22.3+/26.13.1+, and Accessibility/Screen Recording grants for `Macuse Helper`).
 
 ## Generate client configuration
 
@@ -44,12 +44,9 @@ Optional environment variables you can add to `env`:
 
 Keep the checkout in place because the config references its absolute paths, and ensure `node` resolves to Node 24.22.3+ (24.x) or 26.13.1+ in your MCP client's environment. Restart the MCP server after updating code, dependencies, or `native/*.swift`.
 
-## Exposed MCP tools (13)
+## Exposed MCP tools
 
-Starting the MCP server registers all 13 tools immediately without launching `MacuseHelper.app` or `AuxiliaryRuntime` until a tool is actually called:
-
-- **Primary native tools (5):** `macuse_list`, `macuse_observe`, `macuse_act`, `macuse_wait`, `macuse_reset`
-- **Optional auxiliary tools (8):** `event_stream_start`, `event_stream_status`, `event_stream_stop`, `computer_history_pause`, `computer_history_resume`, `computer_history_status`, `computer_history_get_settings`, `computer_history_update_settings`
+The server registers `macuse_list`, `macuse_observe`, `macuse_act`, `macuse_wait`, and `macuse_reset` immediately. It launches `MacuseHelper.app` only when a tool call needs it.
 
 ## First MCP workflow
 

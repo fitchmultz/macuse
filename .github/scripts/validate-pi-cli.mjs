@@ -1,15 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import {
-  cpSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { findPackageJSON } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -31,9 +23,8 @@ function processOutput(stderr, stdout) {
  * Parses the RPC event stream and checks the prompt ran to completion.
  *
  * @param {string} stdout
- * @returns {Record<string, unknown>[]}
  */
-function probeEvents(stdout) {
+function checkProbeEvents(stdout) {
   /** @type {Record<string, unknown>[]} */
   const events = [];
   for (const line of stdout.split("\n")) {
@@ -59,17 +50,6 @@ function probeEvents(stdout) {
   assert.ok(
     events.some((event) => event.type === "agent_settled"),
     "The run did not settle",
-  );
-  return events;
-}
-
-/** @param {Record<string, unknown>} event */
-function isUnreachableWarning(event) {
-  return (
-    event.type === "extension_ui_request" &&
-    event.method === "notify" &&
-    typeof event.message === "string" &&
-    event.message.startsWith("macuse recording and history tools that are not selected directly")
   );
 }
 
@@ -155,132 +135,69 @@ try {
     PI_CODING_AGENT_DIR: join(directory, "agent"),
     MACUSE_CI_OBSERVATION: observation,
   };
-  /**
-   * Runs one prompt through the real CLI in RPC mode, answered by the observer's faux provider, and
-   * returns its events and the observation recorded as the run started.
-   *
-   * @param {readonly string[]} hostExtensions additional extension arguments, such as Pi built-ins
-   */
-  const probe = async (hostExtensions) => {
-    const child = spawn(
-      process.execPath,
-      [
-        piBin,
-        "--offline",
-        "--mode",
-        "rpc",
-        "-ne",
-        "-ns",
-        "-np",
-        "-nc",
-        "--no-themes",
-        "--no-approve",
-        "--no-session",
-        "--provider",
-        "macuse-ci",
-        "--model",
-        "native",
-        ...hostExtensions,
-        "-e",
-        extension,
-        "-e",
-        observer,
-      ],
-      { cwd: directory, env, timeout: 45_000 },
-    );
-    /** @type {string[]} */
-    const stdoutChunks = [];
-    /** @type {string[]} */
-    const stderrChunks = [];
-    child.stdout.setEncoding("utf8").on("data", (/** @type {string} */ chunk) => {
-      stdoutChunks.push(chunk);
-    });
-    child.stderr.setEncoding("utf8").on("data", (/** @type {string} */ chunk) => {
-      stderrChunks.push(chunk);
-    });
-    // RPC mode exits when stdin ends, so stdin stays open; the observer shuts Pi down once the run settles.
-    child.stdin.write(
-      `${JSON.stringify({ id: "macuse-ci", type: "prompt", message: "Reply ok." })}\n`,
-    );
-    /** @type {number | null} */
-    const status = await new Promise((resolveStatus, reject) => {
-      child.once("error", reject);
-      child.once("close", resolveStatus);
-    });
-    const stdout = stdoutChunks.join("");
-    const stderr = stderrChunks.join("");
-    assert.equal(status, 0, processOutput(stderr, stdout));
-    const events = probeEvents(stdout);
-    return {
-      unreachableWarnings: events.filter(isUnreachableWarning),
-      observed: readObservation(observation),
-    };
-  };
-  // -ne loads neither tool_search nor codemode, so nothing can reach the deferred tools.
-  const { observed, unreachableWarnings } = await probe([]);
-  assert.equal(
-    unreachableWarnings.length,
-    1,
-    "macuse must warn once that its deferred tools are unreachable",
+  // Run an offline RPC prompt using the observer’s local provider.
+  const child = spawn(
+    process.execPath,
+    [
+      piBin,
+      "--offline",
+      "--mode",
+      "rpc",
+      "-ne",
+      "-ns",
+      "-np",
+      "-nc",
+      "--no-themes",
+      "--no-approve",
+      "--no-session",
+      "--provider",
+      "macuse-ci",
+      "--model",
+      "native",
+      "-e",
+      extension,
+      "-e",
+      observer,
+    ],
+    { cwd: directory, env, timeout: 45_000 },
   );
+  /** @type {string[]} */
+  const stdoutChunks = [];
+  /** @type {string[]} */
+  const stderrChunks = [];
+  child.stdout.setEncoding("utf8").on("data", (/** @type {string} */ chunk) => {
+    stdoutChunks.push(chunk);
+  });
+  child.stderr.setEncoding("utf8").on("data", (/** @type {string} */ chunk) => {
+    stderrChunks.push(chunk);
+  });
+  // RPC mode exits when stdin ends, so stdin stays open; the observer shuts Pi down once the run settles.
+  child.stdin.write(
+    `${JSON.stringify({ id: "macuse-ci", type: "prompt", message: "Reply ok." })}\n`,
+  );
+  /** @type {number | null} */
+  const status = await new Promise((resolveStatus, reject) => {
+    child.once("error", reject);
+    child.once("close", resolveStatus);
+  });
+  const stdout = stdoutChunks.join("");
+  const stderr = stderrChunks.join("");
+  assert.equal(status, 0, processOutput(stderr, stdout));
+  checkProbeEvents(stdout);
+  const observed = readObservation(observation);
   assert.equal(realpathSync(observed.packageDir), realpathSync(root), "The wrong Pi host loaded");
   assert.equal(observed.version, manifestVersion);
-  const expectedTools = tools.map((tool) => tool.name);
-  assert.deepEqual(
-    observed.tools.filter((name) => expectedTools.includes(name)).sort(),
-    expectedTools.sort(),
-    "macuse tools were not all registered",
-  );
-  for (const name of [
-    "macuse_list",
-    "macuse_observe",
-    "macuse_act",
-    "macuse_wait",
-    "macuse_reset",
-  ]) {
-    assert.ok(observed.activeTools.includes(name), `${name} was not active`);
-  }
-  for (const deferred of expectedTools.filter((tool) => !tool.startsWith("macuse"))) {
-    assert.ok(
-      !observed.activeTools.includes(deferred),
-      `${deferred} was active instead of deferred`,
-    );
-  }
+  const expectedTools = tools.map(({ name }) => name).sort();
+  const macuseTools = (/** @type {string[]} */ names) =>
+    names.filter((name) => name.startsWith("macuse_")).sort();
+  assert.deepEqual(macuseTools(observed.tools), expectedTools, "Wrong registered macuse tools");
+  assert.deepEqual(macuseTools(observed.activeTools), expectedTools, "Wrong active macuse tools");
   assert.ok(observed.commands.includes("macuse-status"), "macuse commands were not registered");
-  const withSearch = await probe(["-e", "builtin:tool-search"]);
-  assert.ok(
-    withSearch.observed.activeTools.includes("tool_search"),
-    "macuse did not activate tool_search",
-  );
-  assert.deepEqual(
-    withSearch.unreachableWarnings,
-    [],
-    "macuse warned although tool_search reaches its deferred tools",
-  );
-  // Pi's MCP extension loads after macuse and activates codemode for a configured server in its
-  // own session_start handler.
-  mkdirSync(env.PI_CODING_AGENT_DIR, { recursive: true });
-  writeFileSync(
-    join(env.PI_CODING_AGENT_DIR, "mcp.json"),
-    JSON.stringify({
-      mcpServers: { probe: { command: process.execPath, args: ["-e", "process.exit(0)"] } },
-    }),
-  );
-  const withMcp = await probe(["-e", "builtin:codemode", "-e", "builtin:mcp"]);
-  assert.ok(
-    withMcp.observed.activeTools.includes("codemode"),
-    "Pi's MCP extension did not activate codemode",
-  );
-  assert.deepEqual(
-    withMcp.unreachableWarnings,
-    [],
-    "macuse warned although codemode, activated by a later extension, reaches its deferred tools",
-  );
   console.log(
     JSON.stringify({
       host: observed.packageDir,
       version: observed.version,
-      activeTools: observed.activeTools.filter((name) => name.startsWith("macuse")),
+      activeTools: macuseTools(observed.activeTools),
     }),
   );
 } finally {

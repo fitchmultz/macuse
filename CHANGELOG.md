@@ -9,6 +9,7 @@
 
 ## Unreleased
 
+- Remove the legacy Codex/Sky runtime and its Record & Replay (`event_stream_*`) and Computer History (`computer_history_*`) tools. Pi, CLI, and MCP expose only the five native tools (MAC-214).
 - Use background Accessibility actions and ref-based waits in out-of-process file picker sheets. Pointer actions return `unsupported_action`. Keyboard input requires verified frontmost key focus (MAC-220).
 - Add pure-background rich text and table/outline Accessibility controls: role-gated observation metadata (`characterCount`, `selectedRange`, `selectedText`, `rowCount`, `columnCount`, `index`, `selected`, `disclosing`, `disclosureLevel`), targeted UTF-16 text-slice reads via `macuse_observe` `textRange` (`AXStringForRange`, never reading secure fields), and Rung-1 actions `set_selected_range`, `select_rows`, and `set_disclosing` with readback verification (MAC-215).
 - Wait for child sheets, popovers, menu bar extras, Dock items, notifications, and open menus with `macuse_wait`. Known refs are checked directly; incomplete searches report `observation.truncated` on timeout (MAC-219).

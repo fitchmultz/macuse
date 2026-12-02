@@ -1,6 +1,6 @@
 ---
 name: macuse
-description: "Inspect, QA, or operate any native macOS app or desktop surface in the background without interrupting the user, plus optional Record & Replay and Computer History tools. Prefer browser/CDP tools for ordinary web page DOM work."
+description: "Inspect, QA, or operate any native macOS app or desktop surface in the background without interrupting the user. Prefer browser/CDP tools for ordinary web page DOM work."
 compatibility: macOS 14+ with xcrun swiftc and Accessibility (plus Screen Recording for screenshots/OCR) granted to Macuse Helper (com.fitchmultz.macuse.helper).
 metadata:
   version: "1.0.0"
@@ -15,7 +15,7 @@ Operate native macOS apps and desktop surfaces in the background without moving 
 
 ## Tool surface
 
-Primary native tools (5, active by default in Pi unless deferred by host `toolExposure`; exposed directly in MCP):
+Five native tools (active by default in Pi; exposed directly in MCP):
 
 - `macuse_list` — List apps, windows (including sheets and popovers with distinct `windowId` and `parentWindowId`), displays, and permission status.
 - `macuse_observe` — Read a pinned window's Accessibility tree (`snapshotId` + `e1..eN` refs), app menu bar, display, or non-window Accessibility surface (`scope`: `"extras"`, `"dock"`, `"notifications"`, or `"menus"`). Window and display capture can include `screenshot` and Vision `ocr`.
@@ -24,7 +24,7 @@ Primary native tools (5, active by default in Pi unless deferred by host `toolEx
 - For `extras`, `dock`, `notifications`, or `menus`, pass `scope` and an `element_*` condition. Omit window and capture options. Only `extras` and `menus` accept `app` or `pid`. Pass `condition.ref` and its `condition.snapshotId` to check that element directly; omit `includeAx` for fresh refs or set it to `false` for the check alone. A timeout with `observation.truncated: true` cannot prove absence.
 - `macuse_reset` — Clear held snapshots (or `restart: true` to restart `MacuseHelper.app`). Never undoes GUI actions.
 
-If primary tools are deferred by host `toolExposure`, load them via `tool_search` or call them from `codemode` before reporting `macuse` unavailable. Eight optional Record & Replay and Computer History tools are registered with `deferred` exposure in Pi (exposed directly in MCP).
+If Pi's `toolExposure` defers a tool, use `tool_search` or `codemode` where available.
 
 ## Core workflow
 
@@ -132,12 +132,3 @@ Use `macuse_observe` with `screenshot: true` and/or `ocr: true` for Canvas, Elec
   - `focus_required` — Drop to Rung 1 (`press`/`set_value`), use `agent_browser` for web pages, or pass `allowFocus: true` if interrupting focus is authorized.
   - `verification_failed` — `set_value` readback differed or `focusWindow` could not verify focus; inspect fresh state before retrying.
 - **Honest reporting:** Report the pinned target, dispatched actions, verified final state, any `focusChanged: true`, saved artifacts, and any uncertain outcomes. Never hide a focus switch.
-
-## Optional deferred tools (Record & Replay / Computer History)
-
-Load on demand in Pi via `tool_search` or call from `codemode` (exposed directly in MCP):
-
-- `event_stream_start`, `event_stream_status`, `event_stream_stop`
-- `computer_history_pause`, `computer_history_resume`, `computer_history_status`, `computer_history_get_settings`, `computer_history_update_settings`
-
-`event_stream_start` (up to 30 min) and `computer_history_resume` require exact user intent, `allowRecording: true`, and a non-empty `safetyNote`. `computer_history_update_settings` requires exact approval, `allowPrivacyChange: true`, a non-empty `safetyNote`, and the complete `observation` copied from an immediate fresh `computer_history_get_settings` call with all unchanged fields preserved. Stop/pause need no allow flag. Status and settings reads expose private activity metadata.

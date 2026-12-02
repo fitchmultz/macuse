@@ -2,12 +2,11 @@
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { isObject } from "../lib/auxiliary-schema.mjs";
+import { isObject } from "../lib/guards.mjs";
 import { NativeClient } from "../lib/native-client.mjs";
-import { resolveVendorCodex } from "../lib/vendor-installation.mjs";
 import { firstText, markdownTable, runCommand, VERSION, writeJsonFile } from "./macuse-utils.mjs";
 
-/** @typedef {{ name: string, status: "pass" | "fail" | "warn" | "skip", summary: string, optional?: true }} Check */
+/** @typedef {{ name: string, status: "pass" | "fail" | "skip", summary: string }} Check */
 
 /** @param {unknown} error */
 const errorMessage = (error) => (error instanceof Error ? error.message : String(error));
@@ -22,19 +21,6 @@ function commandCheck(name, executable, args) {
   const result = runCommand(name, executable, args);
   const summary = firstText([result.error, result.stderr.trim(), result.stdout.trim()]);
   return check(name, result.ok, summary ?? `Exit status ${String(result.status)}.`);
-}
-
-/** @returns {Check} */
-function auxiliaryCheck() {
-  const name = "Codex (optional: Record & Replay and Computer History only)";
-  try {
-    const codex = process.env.CODEX_BIN;
-    const path = codex === undefined || codex === "" ? resolveVendorCodex().path : codex;
-    const result = commandCheck(name, path, ["--version"]);
-    return { ...result, status: result.status === "pass" ? "pass" : "warn", optional: true };
-  } catch (error) {
-    return { name, status: "warn", summary: errorMessage(error), optional: true };
-  }
 }
 
 /** @param {NativeClient} native */
@@ -226,15 +212,11 @@ async function main() {
   });
   if (values.help === true) {
     process.stdout.write(
-      `macuse doctor ${VERSION}\n\nUsage: macuse-doctor [--out <dir>] [--json] [--prompt]\n\nChecks the native MacuseHelper.app without changing app state or privacy settings.\n--prompt requests macOS Accessibility and Screen Recording permissions if the helper does not yet have them.\nCodex is optional and checked only for Record & Replay and Computer History.\n`,
+      `macuse doctor ${VERSION}\n\nUsage: macuse-doctor [--out <dir>] [--json] [--prompt]\n\nChecks the native MacuseHelper.app without changing app state or privacy settings.\n--prompt requests macOS Accessibility and Screen Recording permissions if the helper does not yet have them.\n`,
     );
     return;
   }
-  const checks = await nativeChecks(values.prompt === true);
-  if (process.platform === "darwin") {
-    checks.push(auxiliaryCheck());
-  }
-  reportDoctor(checks, values);
+  reportDoctor(await nativeChecks(values.prompt === true), values);
 }
 
 if (import.meta.main) {

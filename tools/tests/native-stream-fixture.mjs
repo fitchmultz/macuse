@@ -1,6 +1,6 @@
 import { PassThrough } from "node:stream";
 import { createInterface } from "node:readline";
-import { isObject } from "../../lib/auxiliary-schema.mjs";
+import { isObject } from "../../lib/guards.mjs";
 export const sessions = { opened: 0, closed: 0 };
 export const ensureHelperBundle = async () => ({
   appPath: "/fixture.app",
