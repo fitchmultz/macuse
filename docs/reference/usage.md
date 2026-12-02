@@ -176,7 +176,8 @@ Execute one action (`action`) or a sequential batch of 1–25 actions (`actions`
 | `screenshotAfter`          | boolean | No (`false`) | Capture a screenshot after the batch completes.                                              |
 | `ocrAfter`                 | boolean | No (`false`) | Run Vision OCR after the batch completes.                                                    |
 | `screenshotFormat`         | string  | No           | `"jpeg"` or `"png"` for post-action capture.                                                 |
-| `maxImageDimension`        | integer | No           | Max pixel dimension for post-action capture.                                                 |
+| `screenshotQuality`        | number  | No           | JPEG compression quality (`0.1`–`1`, default `0.85`).                                        |
+| `maxImageDimension`        | integer | No           | Max pixel dimension for post-action capture (`256`–`4096`, default `1920`).                  |
 | `saveImagePath`            | string  | No           | Save post-action screenshot to a private (`0o600`) file without overwriting.                 |
 | `timeoutMs`                | integer | No           | Optional RPC deadline in milliseconds (`>= 1`).                                              |
 
@@ -195,8 +196,8 @@ Execute one action (`action`) or a sequential batch of 1–25 actions (`actions`
 |                            | `scroll_to_visible`  | `ref`                                                                                                    | Performs `AXScrollToVisible`.                                                                                                                                                                                                                                                                                                    |
 | **App menu command**       | `select_menu`        | `path` (at least two non-empty titles)                                                                   | Presses the named menu command using Accessibility. Requires an exact window target and checks which window will receive the command.                                                                                                                                                                                            |
 | **Window-targeted Quartz** | `click`              | `ref` or `x`,`y`; optional `button` (`left`\|`right`\|`middle`), `clickCount`, `modifiers`, `durationMs` | Window-local `CGEvent.postToPid`; zero cursor warp. Left click on a non-key window of the _frontmost_ app requires `allowFocus: true`.                                                                                                                                                                                           |
-|                            | `drag`               | `fromRef` or `fromX`,`fromY`; `toRef` or `toX`,`toY`; optional `durationMs` (default `150`)              | Window-local mouse down → drag → up. Non-key window of the _frontmost_ app requires `allowFocus: true`.                                                                                                                                                                                                                          |
-|                            | `scroll`             | `ref` or `x`,`y`; `direction` (`up`\|`down`\|`left`\|`right`); optional `amount` (default `120` px)      | Window-local pixel scroll event via `postToPid`.                                                                                                                                                                                                                                                                                 |
+|                            | `drag`               | `fromRef` or `fromX`,`fromY`; `toRef` or `toX`,`toY`; optional `durationMs` (default `150`)              | Window-local mouse down → drag → up with optional `modifiers`. Non-key window of the _frontmost_ app requires `allowFocus: true`.                                                                                                                                                                                                |
+|                            | `scroll`             | `ref` or `x`,`y`; `direction` (`up`\|`down`\|`left`\|`right`); optional `amount` (default `120` px)      | Window-local pixel scroll event via `postToPid` with optional `modifiers`.                                                                                                                                                                                                                                                       |
 | **Keyboard & paste**       | `type`               | `text`; optional `ref`                                                                                   | Full Unicode via `keyboardSetUnicodeString` per character. Refuses with `focus_required` if another window of the app is key (unless `allowFocus: true`) or if `ref` is not `AXFocusedUIElement`.                                                                                                                                |
 |                            | `key`                | `key`, optional `modifiers`, `durationMs`                                                                | Named keys (`return`/`enter`, `tab`, `space`, `backspace`/`delete`, `forwarddelete`, `escape`/`esc`, `left`/`right`/`up`/`down`, `home`, `end`, `pageup`, `pagedown`, `f1`–`f12`) or ANSI single characters; modifiers: `cmd`/`command`, `shift`, `alt`/`option`, `ctrl`/`control`, `fn`/`function`. Same focus guard as `type`. |
 |                            | `paste`              | `text`; optional `format` (`text`\|`md`\|`html`), `ref`                                                  | Saves `NSPasteboard.general`, pastes via Cmd+V, waits 150ms, restores clipboard if `changeCount` is unchanged (`pasteboardRestored`). Same focus guard as `type`.                                                                                                                                                                |
@@ -249,6 +250,8 @@ For a non-window surface snapshot (`extras`, `dock`, `notifications`, or `menus`
   "observeAfter": true
 }
 ```
+
+Each step reports whether it dispatched a mutation. The batch reports `dispatched: true` if any step dispatched, even if a later step refused or the post-action observation failed. A refusal before any dispatch reports `outcome: "not_dispatched"`; an unknown action outcome reports `outcome: "unknown"`.
 
 Within a batch, the first window-targeted step pins the exact process birth token and `AXUIElement` window. If the target changes mid-batch, or any step fails, execution stops immediately and returns `steps`, `completedCount`, `totalCount`, `focusBefore`, `focusAfter`, `focusChanged`, and `isError: true`. Pointer and keyboard steps report `dispatched: true, verified: false` because OS event queues do not guarantee UI effect; use `observeAfter: true` or `macuse_wait` to verify.
 
@@ -333,7 +336,7 @@ Each recording gets a private `0o700` `macuse-recordings/<sessionId>` directory 
 | `steps.json`   | Version 1 workflow with session/timing metadata, redaction count, and coalesced `steps`. |
 | `session.json` | Session state, counts, timing, and directory and artifact paths.                         |
 
-Steps can include typed text, keys and modifiers, app activation, clicks, drags, scrolls, and menu selections with exact AX title paths when available. Use recorded roles, titles, identifiers, and descriptions to find controls in a fresh `macuse_observe` before drafting `macuse_act` calls. A recorded `windowId` or point is only a hint; recording does not replay a workflow, and snapshot refs do not persist across sessions.
+Steps can include typed text, keys and modifiers, app activation, clicks, drags, scrolls, and menu selections with exact AX title paths when available. Pointer locations use the topmost Accessibility element at the recorded point when available. Use recorded roles, titles, identifiers, and descriptions to find controls in a fresh `macuse_observe` before drafting `macuse_act` calls. A recorded `windowId` or point is only a hint; recording does not replay a workflow, and snapshot refs do not persist across sessions.
 
 To run the authorized live lifecycle probe with Accessibility already granted, use `MACUSE_TEST_RECORDING_LIVE=1 node --test tools/tests/recorder-live.test.mjs`. It records briefly without posting input and removes its test artifacts.
 
@@ -341,7 +344,8 @@ To run the authorized live lifecycle probe with Accessibility already granted, u
 
 Pass `saveImagePath` to `macuse_observe`, `macuse_act`, or `macuse_wait` whenever you need a saved PNG/JPEG artifact:
 
-- Paths resolve relative to the session working directory (`MACUSE_CWD` in MCP) and expand `~`.
+- On observe and act, `saveImagePath` requests a screenshot. On wait, use it with `screenshot: true`; an unmatched wait returns normally without writing a file.
+- Relative paths use the working directory of the current Pi tool call (`MACUSE_CWD` in MCP). `~` expands to the home directory.
 - Writes with `flag: "wx"` and mode `0o600` (never overwrites an existing file).
 - Verifies base64 integrity, PNG/JPEG header dimensions against metadata, and exact written bytes; returns `savedImage: { path, bytes, sha256, mimeType, width, height }` in `details.macuse` and the JSON footer.
 - On `gpt-6-astra` and `gpt-6.2-astra` (`openai-responses` / `openai-codex-responses`), `lib/pi-images.mjs` restores original macuse image bytes for `macuse_observe`, `macuse_act`, and `macuse_wait` only when Pi resized a matching retained tool output.
@@ -366,7 +370,7 @@ Pass `saveImagePath` to `macuse_observe`, `macuse_act`, or `macuse_wait` wheneve
 | `invalid_argument`    | Bad argument type/range, point outside target window, or unknown key/modifier/condition.                              | Fix the request parameters against the schema above.                                                                        |
 | `action_failed`       | AX error, CGEvent failure, app refused activation, or pre-dispatch cancellation.                                      | Inspect the error and current state before retrying.                                                                        |
 | `verification_failed` | `set_value` readback differed or `focusWindow` could not verify key focus.                                            | Observe fresh state to see what actually changed.                                                                           |
-| `unknown_outcome`     | AX `.cannotComplete`, pasteboard restore failed, or helper disconnected after `act` dispatch.                         | Inspect fresh state with `macuse_observe`; **never** automatically replay.                                                  |
+| `unknown_outcome`     | AX `.cannotComplete`, pasteboard restore failed, or helper reply was lost after dispatch.                             | Inspect fresh state with `macuse_observe`; **never** automatically replay.                                                  |
 
 ## CLI and session mode
 

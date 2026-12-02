@@ -466,7 +466,7 @@ nodeTest(
 );
 
 nodeTest(
-  "tool_search can declare an inactive recorder tool in the next model call",
+  "tool_search delivers recorder guidance in the next model call when no macuse tool started active",
   mac,
   async (t) => {
     const f = await scriptedFixture(
@@ -474,10 +474,15 @@ nodeTest(
       [fauxToolCall("tool_search", { query: "macuse_record_stop", limit: 1 }), undefined],
       [createToolSearchExtension()],
     );
+    f.session.setActiveToolsByName(
+      f.session.getActiveToolNames().filter((name) => !entries.includes(name)),
+    );
     await f.session.prompt("Find the workflow recording stop tool without invoking it.");
     assert.equal(f.requests[0]?.tools.includes("tool_search"), true);
     assert.equal(f.requests[0].tools.includes("macuse_record_stop"), false);
+    assert.equal(guidanceCount(f.requests[0].prompt), 0);
     assert.equal(f.requests[1]?.tools.includes("macuse_record_stop"), true);
+    assert.equal(guidanceCount(f.requests[1].prompt), 1);
     assert.deepEqual(f.errors, []);
   },
 );

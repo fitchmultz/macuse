@@ -9,6 +9,7 @@ export type MacuseResult = {
 };
 
 export type SessionCallOptions = {
+  cwd?: string | undefined;
   signal?: AbortSignal | undefined;
   timeoutMs?: number | undefined;
 };

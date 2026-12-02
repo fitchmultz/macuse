@@ -42,7 +42,7 @@ struct PendingPasteRestore {
       state.pending = Pending(board: board, ownedChangeCount: owned, savedItems: savedItems)
       guard board.writeObjects([incoming]) else {
         _ = try? state.restoreIfOwned()
-        throw RPCError(.actionFailed, "Cannot write temporary pasteboard.")
+        throw RPCError(.actionFailed, "Cannot write temporary pasteboard.", ["dispatched": true])
       }
       state.pending = Pending(board: board, ownedChangeCount: board.changeCount, savedItems: savedItems)
     }

@@ -15,11 +15,11 @@ private struct RecorderEvent {
     .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .scrollWheel,
   ]
 
-  let type: NSEvent.EventType, time: Double, app: RecorderApp, flags: NSEvent.ModifierFlags
+  let type: NSEvent.EventType, time: Double, app: RecorderApp?, flags: NSEvent.ModifierFlags
   let location: CGPoint, button: String?, clickCount: Int?, targetPid: pid_t?
   let scrollX: Double, scrollY: Double, secureInput: Bool
 
-  init(_ event: NSEvent, _ cg: CGEvent?, app: RecorderApp) {
+  init(_ event: NSEvent, _ cg: CGEvent?, app: RecorderApp?) {
     type = event.type
     time = event.timestamp
     self.app = app
@@ -88,12 +88,20 @@ private func recorderAttributes(_ el: AXUIElement, _ keys: [String]) -> [String:
 
 private func pointJSON(_ point: CGPoint) -> [String: Double] { ["x": point.x, "y": point.y] }
 
-private func recorderLocator(_ pid: pid_t, point: CGPoint) -> Object? {
-  let app = recorderAX(AXUIElementCreateApplication(pid))
+private func recorderHit(at point: CGPoint, in owner: RecorderApp? = nil) -> (app: RecorderApp, locator: Object)? {
+  // The system-wide root uses AX's default messaging timeout. Setting a timeout
+  // on that root would change it for unrelated helper actions across the process.
+  let root = owner.map { recorderAX(AXUIElementCreateApplication($0.pid)) } ?? AXUIElementCreateSystemWide()
   var found: AXUIElement?
-  guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &found) == .success,
-    let found
+  guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &found) == .success,
+    let found, let pid = axPid(found)
   else { return nil }
+  let app = owner ?? RecorderApp(NSRunningApplication(processIdentifier: pid))
+    ?? RecorderApp(pid: pid, name: nil, bundleId: nil)
+  return (app, recorderLocator(recorderAX(found), point: point))
+}
+
+private func recorderLocator(_ found: AXUIElement, point: CGPoint) -> Object {
   let attributes = [
     "role": kAXRoleAttribute, "subrole": kAXSubroleAttribute, "title": kAXTitleAttribute,
     "identifier": kAXIdentifierAttribute, "description": kAXDescriptionAttribute,
@@ -206,17 +214,17 @@ private final class RecordingCapture: @unchecked Sendable {
 
   @MainActor private func receive(_ event: NSEvent) {
     let cg = event.cgEvent
-    guard !isMacuseSyntheticEvent(cg), let app = RecorderApp(NSWorkspace.shared.frontmostApplication)
-    else { return }
-    let raw = RecorderEvent(event, cg, app: app)
+    guard !isMacuseSyntheticEvent(cg) else { return }
+    let raw = RecorderEvent(event, cg, app: RecorderApp(NSWorkspace.shared.frontmostApplication))
     if raw.type == .keyDown {
+      guard let app = raw.app else { return }
       // Check live secure input and live focused AX role at event time on MainActor (NSEvent
       // global monitors are asynchronous, so bounded AX reads cannot stall WindowServer input).
       let fields = recordedKey(
         secureInput: raw.secureInput,
-        focus: raw.secureInput ? .unchecked : liveFocusPrivacy(raw.app.pid)
+        focus: raw.secureInput ? .unchecked : liveFocusPrivacy(app.pid)
       ) { raw.keyFields(event) }
-      submit(at: raw.time) { [self] in append(fields, app: raw.app, at: raw.time) }
+      submit(at: raw.time) { [self] in append(fields, app: app, at: raw.time) }
     } else {
       submit(at: raw.time) { [self] in recordPointer(raw) }
     }
@@ -232,8 +240,18 @@ private final class RecordingCapture: @unchecked Sendable {
   }
 
   private func recordPointer(_ raw: RecorderEvent) {
-    let app = raw.targetPid.flatMap { $0 > 0 ? RecorderApp(NSRunningApplication(processIdentifier: $0)) : nil } ?? raw.app
+    let pinned: RecorderApp?
+    switch raw.type {
+    case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+      pinned = raw.button.flatMap { pointerApps.removeValue(forKey: $0) }
+    case .leftMouseDragged: pinned = pointerApps["left"]
+    default: pinned = nil
+    }
+    let recipient = raw.targetPid.flatMap { $0 > 0 ? RecorderApp(NSRunningApplication(processIdentifier: $0)) : nil }
+    let hit = raw.type == .leftMouseDragged ? nil : recorderHit(at: raw.location, in: pinned)
+    guard let app = pinned ?? hit?.app ?? recipient ?? raw.app else { return }
     var fields: Object = ["location": pointJSON(raw.location)]
+    fields["locator"] = hit?.locator
     if raw.type == .scrollWheel {
       let horizontal = abs(raw.scrollX) > abs(raw.scrollY)
       let delta = horizontal ? raw.scrollX : raw.scrollY
@@ -243,7 +261,6 @@ private final class RecordingCapture: @unchecked Sendable {
       fields["amount"] = abs(delta)
       fields["deltaX"] = raw.scrollX
       fields["deltaY"] = raw.scrollY
-      fields["locator"] = recorderLocator(app.pid, point: raw.location)
     } else {
       guard let button = raw.button else { return }
       fields["button"] = button
@@ -252,14 +269,8 @@ private final class RecordingCapture: @unchecked Sendable {
       case .leftMouseDown, .rightMouseDown, .otherMouseDown:
         pointerApps[button] = app
         fields["kind"] = "pointer_down"
-        fields["locator"] = recorderLocator(app.pid, point: raw.location)
       case .leftMouseDragged: fields["kind"] = "pointer_dragged"
-      default:
-        let target = pointerApps.removeValue(forKey: button) ?? app
-        fields["kind"] = "pointer_up"
-        fields["locator"] = recorderLocator(target.pid, point: raw.location)
-        append(fields, app: target, at: raw.time)
-        return
+      default: fields["kind"] = "pointer_up"
       }
     }
     append(fields, app: app, at: raw.time)

@@ -1,13 +1,11 @@
 # Changelog
 
-## 1.0.0
-
-- Replaced the Sky JavaScript runtime with a signed Swift helper and five structured tools: list, observe, act, wait, and reset.
-- Target a specific window in the background, even when another window of the same app is key (MAC-203). Window IDs, process birth tokens, and Accessibility element identity prevent acting on a replacement target (MAC-201).
-- Load native and auxiliary transports only on first use. Text-only turns take a synchronous image-hook fast path (MAC-202).
-- The helper exits on socket or stdin EOF, including when a CLI or MCP client disconnects.
-
 ## Unreleased
+
+- Report whether an action reached the target, including partial batches, and show post-action observation failures. Lost helper replies have an unknown outcome for all tools.
+- Request a screenshot when saving an observation or action result. Relative paths use Pi’s current directory. A wait timeout writes no screenshot.
+- Support drag and scroll modifiers and validate post-action image settings before dispatch.
+- Attribute recorded pointer events to the app under the pointer when Accessibility can identify it. Include the macOS safety guidance with each Pi tool.
 
 - Remove the legacy Codex/Sky runtime and its Record & Replay (`event_stream_*`) and Computer History (`computer_history_*`) tools (MAC-214).
 - Record an authorized demonstration to private local workflow files with `macuse_record_start`, `macuse_record_status`, and `macuse_record_stop`. Recording runs inside the helper session, uses Accessibility without video, redacts detected secure input, and stops after at most 30 minutes (MAC-214).
@@ -26,10 +24,20 @@
 - Read opt-in browser URL and tab metadata on window observations via `includeBrowserMetadata: true` (`window.browser`, MAC-207).
 - Compare fresh window or app menu bar Accessibility observations with a retained snapshot using `diffFromSnapshotId` (MAC-208). The result reports added, removed, and changed elements and retains the complete new snapshot.
 - Read one clipboard format or replace the clipboard with structured items. Open a URL or local file without requesting activation, or run a named macOS shortcut (MAC-211). Paste now refuses to clear a clipboard it cannot back up.
+
+## 1.0.0
+
+- Replaced the Sky JavaScript runtime with a signed Swift helper and five structured tools: list, observe, act, wait, and reset.
+- Target a specific window in the background, even when another window of the same app is key (MAC-203). Window IDs, process birth tokens, and Accessibility element identity prevent acting on a replacement target (MAC-201).
+- Load native and auxiliary transports only on first use. Text-only turns take a synchronous image-hook fast path (MAC-202).
+- The helper exits on socket or stdin EOF, including when a CLI or MCP client disconnects.
+
+## Pre-1.0 development (unreleased)
+
 - Require Pi 1.7.0 or later (PEA-240).
 
 - Restore original macuse screenshot bytes on GPT-6.2 Astra (`gpt-6.2-astra`) as on GPT-6 Astra, on the native OpenAI Responses and Codex Responses APIs. Its `auto` image detail also means original resolution.
-- Cache signed builds of the native Accessibility helper under `~/Library/Application Support/macuse/bundles/<hash>/MacuseHelper.app`. Launch the copy installed at `~/Library/Application Support/macuse/MacuseHelper.app` (`com.fitchmultz.macuse.helper`, `LSUIElement`) via LaunchServices over a private `0700`/`0600` local UNIX socket so one Accessibility approval covers all Pi, CLI, and MCP hosts across rebuilds. Interactive `macuse` sessions trigger the macOS Accessibility prompt at most once when access is missing, `macuse-doctor.mjs --prompt` and `macuse-repair.mjs --apply --prompt-permissions` surface the native prompt directly, and direct `TCC.db` editing (`macuse-repair-tcc.mjs`) is removed.
+- Bundle and sign the native Accessibility helper as content-addressed `~/Library/Application Support/macuse/bundles/<hash>/MacuseHelper.app` (`com.fitchmultz.macuse.helper`, `LSUIElement`), launched via LaunchServices over a private `0700`/`0600` local UNIX socket so one Accessibility approval covers all Pi, CLI, and MCP hosts across rebuilds. Interactive `macuse` sessions trigger the macOS Accessibility prompt at most once when access is missing, `macuse-doctor.mjs --prompt` and `macuse-repair.mjs --apply --prompt-permissions` surface the native prompt directly, and direct `TCC.db` editing (`macuse-repair-tcc.mjs`) is removed.
 - Send the `macos` prompt section only in runs that start with `macuse` declared to the model. The same text is now the `macuse` tool's prompt guideline, so Pi delivers it with the tool: `codemode` returns it when a script lists or looks up the tool, and Pi adds it to the prompt's rules when `tool_search` loads `macuse` during a run. `tool_search` loads `macuse` only in a session whose settings give it `deferred` or `codemode` exposure (the `toolExposure` setting of the fitchmultz/pi fork); a `macuse` that is turned off keeps its `direct` exposure and cannot be loaded that way. A session that never declares `macuse` no longer carries the text, which was 1,343 bytes of every request. Requests of a session that declares `macuse` are unchanged. In `codemode` `only` mode the text moves from the `macos` section to the `macuse` entry of the codemode tool listing.
 - Say why an indexed action was refused. The single "Target identity or value changed" error is now one message per cause: an index that is not in the last observation; look-alike elements, with their count; a target that is gone, or whose descendants or surroundings changed; a disabled target; a changed name, value, or containing cell value. A changed name or value is shown, cut to 80 characters. Every message starts with `Target identity`. The guard refuses the same cases as before.
 - Register the Pi tools, commands, hooks, and `macos` prompt section only on macOS. macuse requires macOS, so on Linux or Android the tools could never run. macOS behavior is unchanged. The Linux CI job now asserts the empty Pi surface through the native SDK, and the macOS job keeps the registration, lifecycle, and host probes.

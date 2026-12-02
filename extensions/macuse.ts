@@ -29,17 +29,21 @@ const promptSnippets = new Map([
   ["macuse_list", "Find native macOS apps, windows, and displays"],
   ["macuse_observe", "Inspect a native macOS target with Accessibility, screenshots, or OCR"],
   ["macuse_act", "Apply authorized native macOS actions to an exact target"],
+  ["macuse_wait", "Wait for a native window or Accessibility condition"],
+  ["macuse_reset", "Clear native snapshots without undoing actions"],
+  ["macuse_record_start", "Start an explicitly authorized workflow recording"],
+  ["macuse_record_status", "Inspect the current workflow recording status"],
+  ["macuse_record_stop", "Stop recording and summarize the captured workflow"],
 ]);
 
 interface MacuseRuntime {
-  getSession: (cwd: string) => Promise<MacuseSession>;
+  getSession: () => Promise<MacuseSession>;
   stop: () => Promise<void>;
   status: () => ReturnType<MacuseSession["status"]> | undefined;
 }
 
 const registerOwnedTools = (pi: ExtensionAPI, runtime: MacuseRuntime): void => {
   for (const spec of tools) {
-    const promptSnippet = promptSnippets.get(spec.name);
     pi.registerTool({
       name: spec.name,
       label: spec.name,
@@ -50,11 +54,12 @@ const registerOwnedTools = (pi: ExtensionAPI, runtime: MacuseRuntime): void => {
       constrainedSampling: { type: "json_schema", strict: "prefer" },
       executionMode: "sequential",
       ...renderersForTool(spec.name),
-      ...(promptSnippet === undefined ? {} : { promptSnippet, promptGuidelines: [MACOS_GUIDANCE] }),
+      promptSnippet: promptSnippets.get(spec.name) ?? spec.description,
+      promptGuidelines: [MACOS_GUIDANCE],
       async execute(...args) {
         const [, params, signal, , ctx] = args;
-        const session = await runtime.getSession(ctx.cwd);
-        const result = await session.callTool(spec.name, params, { signal });
+        const session = await runtime.getSession();
+        const result = await session.callTool(spec.name, params, { signal, cwd: ctx.cwd });
         if (
           MACUSE_IMAGE_TOOLS.has(spec.name) &&
           result.content.some((part) => part.type === "image")
@@ -238,12 +243,12 @@ const createRuntime = (): MacuseRuntime => {
     return stopping;
   };
   return {
-    getSession: async (cwd) => {
+    getSession: async () => {
       if (stopping !== undefined) {
         await stopping;
       }
       pending ??= import("../lib/macuse-session.mjs").then(
-        ({ MacuseSession: Session }) => new Session({ cwd }),
+        ({ MacuseSession: Session }) => new Session(),
       );
       detachCleanup ??= attachProcessCleanup(stop);
       const owned = pending;
@@ -285,7 +290,7 @@ const registerCommands = (pi: ExtensionAPI, runtime: MacuseRuntime): void => {
   pi.registerCommand("macuse-reset", {
     description: "Clear held snapshots without undoing GUI actions",
     handler: async (_args, ctx) => {
-      const result = await (await runtime.getSession(ctx.cwd)).reset();
+      const result = await (await runtime.getSession()).reset();
       if (ctx.hasUI) {
         ctx.ui.notify(
           sanitizeMultilineText(

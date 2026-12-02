@@ -291,11 +291,13 @@ private let actionChanges =
       .invalidArgument,
       "Targetless global actions have no post-action window to observe. Pass windowId, pid, app, or snapshotId.")
   }
+  var dispatched = false
   func report(completed: Int) -> Object {
     let before = steps.first?["focusBefore"] as? Object
     let after = steps.last?["focusAfter"] as? Object
     return [
       "steps": steps, "completedCount": completed, "totalCount": actions.count,
+      "dispatched": dispatched,
       "focusBefore": nullable(before), "focusAfter": nullable(after),
       "focusChanged": nullable(
         before.flatMap { start in
@@ -304,6 +306,7 @@ private let actionChanges =
     ]
   }
   for (kind, action) in typedActions {
+    let dispatch = ActionDispatch()
     var pid: pid_t?
     var before: Object?
     do {
@@ -340,7 +343,7 @@ private let actionChanges =
           if wake != nil {
             arm(item.owner.pid, [item.owner.root, item.stored.el, appAX(item.owner.pid)])
           }
-          details = try await dispatchSurfaceAction(kind, action, item)
+          details = try await dispatchSurfaceAction(kind, action, item, dispatch)
         }
       } else {
         var w: NativeWindow?
@@ -360,7 +363,7 @@ private let actionChanges =
         var args = action
         args["allowFocus"] = p["allowFocus"]
         args["snapshotId"] = p["snapshotId"]
-        details = try await dispatchAction(kind, args, w, store) { el in
+        details = try await dispatchAction(kind, args, w, store, dispatch) { el in
           if let w, wake != nil { arm(w.pid, [el]) }
         }
         if captureAfter, kind == "launch_app", let launched = details["pid"] as? pid_t {
@@ -369,8 +372,11 @@ private let actionChanges =
         }
       }
       let after = focusState(pid)
+      let sent = dispatch.sent || details["dispatched"] as? Bool == true
+      dispatched = dispatched || sent
       steps.append(
         details.merging([
+          "dispatched": sent,
           "type": kind, "status": "ok", "focusBefore": nullable(before), "focusAfter": after,
           "focusChanged": !NSDictionary(dictionary: before ?? [:]).isEqual(to: after),
         ]) { a, _ in a })
@@ -382,11 +388,16 @@ private let actionChanges =
         "focusAfter": after,
         "focusChanged": nullable(before.map { !NSDictionary(dictionary: $0).isEqual(to: after) }),
       ]
-      failure["dispatched"] = (e.details as? Object)?["dispatched"]
+      let sent = dispatch.sent || (e.details as? Object)?["dispatched"] as? Bool == true
+      failure["dispatched"] = sent
+      dispatched = dispatched || sent
       steps.append(failure)
-      return report(completed: steps.count - 1).merging([
+      var result = report(completed: steps.count - 1).merging([
         "isError": true, "error": e.json, "summary": e.message,
       ]) { a, _ in a }
+      if e.code == .unknownOutcome { result["outcome"] = "unknown" }
+      else if !dispatched { result["outcome"] = "not_dispatched" }
+      return result
     }
   }
   var result = report(completed: steps.count)
@@ -425,8 +436,10 @@ private let actionChanges =
       }
       result["observationAfter"] = observation
     } catch {
+      let e = errorFor(error)
       result["isError"] = true
-      result["error"] = errorFor(error).json
+      result["error"] = e.json
+      result["summary"] = e.message
     }
   }
   return result
