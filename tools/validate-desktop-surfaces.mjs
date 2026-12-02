@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
-import { isObject, isUnknownArray } from "../lib/auxiliary-schema.mjs";
+import { isObject, isUnknownArray } from "../lib/guards.mjs";
 
 /** @typedef {import("../lib/macuse-session.mjs").MacuseSession} MacuseSession */
 /** @typedef {Awaited<ReturnType<typeof import("./actuator-fixture.mjs").startTwoWindowFixture>>} Fixture */

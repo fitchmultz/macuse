@@ -4,7 +4,7 @@
 
 `macuse` lets coding agents inspect, wait on, and operate native macOS applications and system surfaces without moving your cursor or stealing focus from the window you are working in.
 
-Primary GUI automation runs 100% locally through macuse's own lazily compiled, signed Swift helper (`MacuseHelper.app`) using Accessibility, CoreGraphics/Quartz, ScreenCaptureKit, and Apple Vision OCR. **No ChatGPT app, vendor Sky runtime, or external cloud service is required.**
+GUI automation runs locally through macuse's signed Swift helper (`MacuseHelper.app`) using Accessibility, CoreGraphics/Quartz, ScreenCaptureKit, and Apple Vision OCR.
 
 > [!NOTE]
 > App observations, screenshots, and OCR output can contain private content from open windows. Keep captures and transcripts local unless sharing is authorized. Read the [safety policy](docs/reference/safety-policy.md) before granting permissions or enabling mutating actions.
@@ -40,8 +40,6 @@ The package bundles the Pi extension (`extensions/macuse.ts`) and the usage skil
 
 ## Tools
 
-### Primary native tools (5)
-
 Active by default in Pi (unless deferred by host `toolExposure`) and exposed directly in MCP:
 
 | Tool             | Purpose                                                                                             |
@@ -52,14 +50,7 @@ Active by default in Pi (unless deferred by host `toolExposure`) and exposed dir
 | `macuse_wait`    | Wait for a window or AX condition (`window_present`, `element_value`, etc.) without mutating state. |
 | `macuse_reset`   | Clear held snapshots, or restart `MacuseHelper.app` (`restart: true`). Never undoes GUI actions.    |
 
-### Optional deferred auxiliary tools (8)
-
-Registered with Pi's `deferred` exposure (load with `tool_search`, call from `codemode`, or opt in via `defaultTools`) and exposed directly in MCP (13 tools total):
-
-- **Record & Replay:** `event_stream_start`, `event_stream_status`, `event_stream_stop`
-- **Computer History:** `computer_history_pause`, `computer_history_resume`, `computer_history_status`, `computer_history_get_settings`, `computer_history_update_settings`
-
-These optional tools use a separate lazy `AuxiliaryRuntime` only when invoked; they are never started or required for native GUI automation. See [tool selection](docs/reference/usage.md#tool-selection) for Pi's `tool_search` and `toolExposure` rules.
+See [tool selection](docs/reference/usage.md#tool-selection) for Pi's tool settings.
 
 ## Quick examples
 
@@ -140,9 +131,9 @@ Use `node tools/macuse.mjs session` (one JSON `{ "tool": "...", "input": { ... }
 
 ## Further reading
 
-- [Tool & action reference](docs/reference/usage.md) — all 5 native tools, 24 actions, 8 wait conditions, error codes, OCR, and CLI/session usage.
+- [Tool & action reference](docs/reference/usage.md) — all five native tools, actions, wait conditions, error codes, OCR, and CLI/session usage.
 - [Architecture](docs/reference/architecture.md) — `MacuseHelper.app` Swift helper, LaunchServices transport, focus guards, ScreenCaptureKit, and Vision OCR.
-- [Safety policy](docs/reference/safety-policy.md) — authorization boundaries, focus reporting, failure recovery, and recording/privacy gates.
+- [Safety policy](docs/reference/safety-policy.md) — authorization boundaries, focus reporting, unknown-outcome recovery, and macOS permissions.
 - [Local installation & permissions](docs/reference/local-install.md) — macOS 14+ setup, code signing, Accessibility/Screen Recording, Pi/SDK selection, and troubleshooting.
 - [MCP setup](docs/reference/cursor-mcp-setup.md) — Cursor, Claude Desktop, and standard MCP clients.
 - [Agent usage skill](skills/macuse/SKILL.md) — concise playbook for coding agents.

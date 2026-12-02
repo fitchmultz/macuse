@@ -49,11 +49,9 @@ The exact authorized sites are listed in `configs/engineering-directive-sites.js
 - **Finding and scope:** `unicorn/prefer-add-event-listener` reports the `server.onclose` assignment in the MCP entrypoint (`tools/macuse-mcp.mjs`). SDK 1.32.1 declares `Protocol.onclose` as a callback property (`shared/protocol.d.ts:251`), not an `EventTarget`.
 - **Comparison and adjustment:** `server.addEventListener("close", ...)` is not supported by the installed API. The inventoried assignment retains SDK-managed shutdown. The rule remains active elsewhere; detection at this assignment is lost. MCP transport tests and the typecheck exercise the actual API. Revisit if the SDK adds an event-listener API.
 
-### QX-006: Deliberately invalid test inputs
+### QX-006: Retired
 
-- **Finding and scope:** `typescript/no-unsafe-type-assertion` reports the two inventoried casts in `tools/tests/auxiliary-runtime.test.mjs`. Each cast creates an intentionally invalid value for a runtime rejection or snapshot-isolation test.
-- **Contract and comparison:** the production declarations describe valid callers, but JavaScript and transport input can violate those types. A valid typed value cannot exercise the negative cases; widening production contracts solely for tests would misrepresent their public types. The casts make no claim that these values are valid and do not enter trusted production code.
-- **Adjustment and evidence:** each operation has its own directive and selector. Existing tests assert rejection, no dispatch, or an unchanged snapshot. This loses the unsafe-assertion diagnostic only at those operations; the rule remains active for other assertions. Revisit when a public input boundary honestly accepts `unknown` or its test is removed.
+The test sites that required this exception were removed. The identifier is reserved.
 
 ### QX-007: Partial Pi command contexts in tests
 

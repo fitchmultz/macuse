@@ -1,6 +1,6 @@
 # Architecture
 
-`macuse` v1.0 is a self-contained native macOS automation system. Primary desktop inspection and control run directly against macOS frameworks inside an owned, signed Swift helper (`MacuseHelper.app`), with zero dependency on ChatGPT, Codex Computer Use, or vendor Sky.
+`macuse` v1.0 is a self-contained native macOS automation system. Desktop inspection and control use macOS frameworks inside a signed Swift helper (`MacuseHelper.app`).
 
 ## System overview
 
@@ -8,20 +8,15 @@
 Pi extension (extensions/macuse.ts)
 CLI (tools/macuse.mjs)              ──▶ MacuseSession (lib/macuse-session.mjs)
 MCP server (tools/macuse-mcp.mjs)         │
-                                          ├── 5 primary tools (lazy)
-                                          │     └── NativeClient (lib/native-client.mjs)
-                                          │           └── lib/helper-bundle.mjs (build, sign, LaunchServices)
-                                          │                 └── Unix socket (or --stdio)
-                                          │                       └── MacuseHelper.app (native/*.swift)
-                                          │                             ├── Accessibility (AXUIElement)
-                                          │                             ├── CoreGraphics / Quartz (CGEvent)
-                                          │                             ├── ScreenCaptureKit (window/display)
-                                          │                             ├── Vision (VNRecognizeTextRequest)
-                                          │                             └── AppKit (NSWorkspace, NSPasteboard)
-                                          │
-                                          └── 8 deferred auxiliary tools (lazy, optional)
-                                                └── AuxiliaryRuntime (lib/auxiliary-runtime.mjs)
-                                                      └── Optional Codex app-server (event-stream, computer-history)
+                                          └── NativeClient (lib/native-client.mjs)
+                                                ├── lib/helper-bundle.mjs (build, sign, launch)
+                                                └── Unix socket (or --stdio)
+                                                      └── MacuseHelper.app (native/*.swift)
+                                                            ├── Accessibility (AXUIElement)
+                                                            ├── CoreGraphics / Quartz (CGEvent)
+                                                            ├── ScreenCaptureKit (window/display)
+                                                            ├── Vision (VNRecognizeTextRequest)
+                                                            └── AppKit (NSWorkspace, NSPasteboard)
 ```
 
 ## Native Swift helper (`native/*.swift`)
@@ -97,10 +92,6 @@ The native Swift sources compile into one optimized binary:
 
 ## Session serialization, cancellation, and image hooks
 
-- **`MacuseSession` (`lib/macuse-session.mjs`):** Validates primary inputs with AJV against `lib/tools.mjs` schemas and auxiliary inputs against `lib/auxiliary-schema.mjs`, serializes tool calls per session in a FIFO queue, exports `saveImagePath` via `lib/image-save.mjs` (`0o600`, `flag: "wx"`, SHA-256 + PNG/JPEG header dimension checks), and attaches structured `details.macuse` metadata plus a JSON summary footer.
+- **`MacuseSession` (`lib/macuse-session.mjs`):** Validates tool inputs with AJV against `lib/tools.mjs` schemas, serializes tool calls per session in a FIFO queue, exports `saveImagePath` via `lib/image-save.mjs` (`0o600`, `flag: "wx"`, SHA-256 + PNG/JPEG header dimension checks), and attaches structured `details.macuse` metadata plus a JSON summary footer.
 - **Cancellation vs. unknown outcome (`lib/native-client.mjs`):** Aborts before writing the JSON RPC line return `outcome: "not_dispatched"`. Once an `act` RPC has been written, any disconnect or timeout closes the helper connection and raises `NativeRpcError("unknown_outcome", ..., { outcome: "unknown", dispatched: true })` so callers inspect fresh state instead of replaying.
-- **Pi integration (`extensions/macuse.ts`, `lib/pi-images.mjs`):** Registers the 5 primary tools (active by default) and 8 auxiliary tools (`exposure: "deferred"`) on macOS only, activates `tool_search` when registered and not removed on the branch, resets owned sessions on `session_start`/`session_tree`/`session_shutdown`, and restores original macuse image bytes for `macuse_observe`/`macuse_act`/`macuse_wait` on `gpt-6-astra` and `gpt-6.2-astra` only when Pi resized matching retained outputs.
-
-## Optional lazy `AuxiliaryRuntime` (`lib/auxiliary-runtime.mjs`)
-
-The 8 Record & Replay and Computer History tools remain isolated in `AuxiliaryRuntime`. It is imported and started only when one of those deferred tools is called, disabling inherited MCP servers/plugins and the `apps` feature while preserving existing authentication and `CODEX_HOME`. Unavailability of auxiliary software never affects any of the 5 primary native tools.
+- **Pi integration (`extensions/macuse.ts`, `lib/pi-images.mjs`):** Registers the five native tools (active by default) on macOS only, resets owned sessions on `session_start`/`session_tree`/`session_shutdown`, and restores original macuse image bytes for `macuse_observe`/`macuse_act`/`macuse_wait` on `gpt-6-astra` and `gpt-6.2-astra` only when Pi resized matching retained outputs.

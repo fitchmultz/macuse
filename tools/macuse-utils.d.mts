@@ -1,17 +1,12 @@
 export const TOOLS_DIR: string;
 export const REPO_ROOT: string;
 export const VERSION: string;
-export const DEFAULT_CODEX_HOME: string;
-export const DEFAULT_COMPUTER_USE_APP: string;
-export const DEFAULT_BUNDLED_COMPUTER_USE_CLIENT: string;
-export const DEFAULT_COMPUTER_USE_CLIENT_CWD: string;
+
 export function nowIsoForPath(date?: Date): string;
 export function ensureDir(path: string): void;
 export function writeJsonFile(path: string, value: unknown): void;
 /** Parsed JSON is untrusted until the caller validates it. */
 export function readJsonFile(path: string): unknown;
-export function isExecutable(path: string): boolean;
-export function fileExists(path: string): boolean;
 
 export interface RunCommandResult {
   name: string;

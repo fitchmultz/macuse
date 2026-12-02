@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { isObject, isUnknownArray } from "../lib/auxiliary-schema.mjs";
+import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { MacuseSession } from "../lib/macuse-session.mjs";
 
 const exec = promisify(execFile);

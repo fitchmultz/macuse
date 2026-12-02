@@ -16,26 +16,10 @@
     "operation": "server.onclose = () => {"
   },
   {
-    "path": "tools/tests/auxiliary-runtime.test.mjs",
-    "rule": "no-unsafe-type-assertion",
-    "id": "QX-006",
-    "owner": "\"exports exactly eight guarded auxiliary tools; invalid calls never start a process\"",
-    "conditions": [],
-    "operation": "const invalidTimeout = /** @type {number} */ (timeoutMs);"
-  },
-  {
-    "path": "tools/tests/auxiliary-runtime.test.mjs",
-    "rule": "no-unsafe-type-assertion",
-    "id": "QX-006",
-    "owner": "\"queued cancellation does not stop active work; settings are copied before waiting\"",
-    "conditions": [],
-    "operation": "input.observation.defaultURLBehavior = /** @type {\"do_not_observe\" | \"observe\"} */ (\"invalid\");"
-  },
-  {
     "path": "tools/tests/pi-lifecycle.test.mjs",
     "rule": "no-unsafe-type-assertion",
     "id": "QX-007",
-    "owner": "\"macuse-only loading activates the entry tools, defers recording/history, and delivers short guidance\"",
+    "owner": "\"macuse-only loading activates the five native tools and delivers short guidance\"",
     "conditions": [],
     "operation": "/** @type {import(\"@earendil-works/pi-coding-agent\").ExtensionCommandContext} */ ({"
   },

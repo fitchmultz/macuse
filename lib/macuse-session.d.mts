@@ -30,20 +30,9 @@ export type SessionNativeClient = {
   };
 };
 
-export type SessionAuxiliary = {
-  callTool: (
-    tool: string,
-    input?: Record<string, unknown>,
-    options?: SessionCallOptions,
-  ) => Promise<MacuseResult>;
-  stop: () => Promise<void>;
-  status: () => unknown;
-};
-
 export type SessionOptions = {
   cwd?: string | undefined;
   nativeClient?: SessionNativeClient;
-  auxiliaryRuntime?: SessionAuxiliary;
 };
 
 export class MacuseSession {
@@ -51,6 +40,6 @@ export class MacuseSession {
   constructor(options?: SessionOptions);
   callTool(tool: string, input?: unknown, options?: SessionCallOptions): Promise<MacuseResult>;
   reset(input?: { restart?: boolean | undefined }): Promise<MacuseResult>;
-  status(): { native: ReturnType<SessionNativeClient["status"]>; auxiliary: unknown };
+  status(): { native: ReturnType<SessionNativeClient["status"]> };
   stop(): Promise<void>;
 }

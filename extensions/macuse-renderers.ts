@@ -45,8 +45,6 @@ const callBadges = (args: Evidence | undefined, theme: Theme): string[] => {
   const flags = [
     ["allowMutating", "mutating"],
     ["allowFocus", "focus"],
-    ["allowRecording", "recording"],
-    ["allowPrivacyChange", "privacy change"],
     ["restart", "restart helper"],
   ] as const;
   return flags.flatMap(([flag, label]) =>

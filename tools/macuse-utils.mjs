@@ -1,7 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { hash } from "node:crypto";
-import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 
 export const TOOLS_DIR = import.meta.dirname;
@@ -24,18 +23,6 @@ export const VERSION = (() => {
   }
   throw new Error(`macuse: could not read version from ${resolve(REPO_ROOT, "package.json")}`);
 })();
-const envCodexHome = process.env.CODEX_HOME;
-export const DEFAULT_CODEX_HOME =
-  envCodexHome !== undefined && envCodexHome !== "" ? envCodexHome : resolve(homedir(), ".codex");
-export const DEFAULT_COMPUTER_USE_APP = resolve(
-  DEFAULT_CODEX_HOME,
-  "computer-use/Codex Computer Use.app",
-);
-export const DEFAULT_BUNDLED_COMPUTER_USE_CLIENT = resolve(
-  DEFAULT_COMPUTER_USE_APP,
-  "Contents/SharedSupport/SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient",
-);
-export const DEFAULT_COMPUTER_USE_CLIENT_CWD = dirname(DEFAULT_BUNDLED_COMPUTER_USE_CLIENT);
 
 /**
  * @param {Date} [date]
@@ -69,27 +56,6 @@ export function writeJsonFile(path, value) {
  */
 export function readJsonFile(path) {
   return JSON.parse(readFileSync(path, "utf8"));
-}
-
-/**
- * @param {string} path
- * @returns {boolean}
- */
-export function isExecutable(path) {
-  try {
-    accessSync(path, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * @param {string} path
- * @returns {boolean}
- */
-export function fileExists(path) {
-  return existsSync(path);
 }
 
 /**

@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
 import nodeTest from "node:test";
-import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
 import { NativeRpcError } from "../../lib/native-client.mjs";
-import { isObject } from "../../lib/auxiliary-schema.mjs";
+import { isObject } from "../../lib/guards.mjs";
 
 /** @param {unknown} reply @param {string} [cwd] */
 function fixture(reply, cwd) {
@@ -640,39 +639,42 @@ nodeTest("saveImagePath exports a private verified image and refuses overwrite",
   assert.equal((await observe()).isError, true);
   assert.deepEqual(await readFile(path), Buffer.from(data, "base64"));
 });
-nodeTest("importing tool schemas does not load the auxiliary transport", () => {
-  const url = new URL("../../lib/tools.mjs", import.meta.url).href;
-  const code = `import {registerHooks} from 'node:module';registerHooks({load(url,ctx,next){if(url.endsWith('/auxiliary-runtime.mjs')) throw new Error('Eager auxiliary import');return next(url,ctx)}}); console.log((await import(${JSON.stringify(url)})).tools.length);`;
-  assert.equal(
-    execFileSync(process.execPath, ["--input-type=module", "-e", code], {
-      encoding: "utf8",
-    }).trim(),
-    "13",
-  );
-});
-
-nodeTest("primary tool schemas remain plain root objects with the 8 observe scopes", async () => {
-  const { primaryTools, tools } = await import("../../lib/tools.mjs");
-  assert.equal(primaryTools.length, 5);
-  assert.equal(tools.length, 13);
-  const wait = primaryTools.find((spec) => spec.name === "macuse_wait");
-  assert.deepEqual(wait?.inputSchema.properties.scope, {
-    type: "string",
-    enum: ["window", "extras", "dock", "notifications", "menus"],
-    default: "window",
-  });
-  for (const spec of tools) {
-    assert.equal(spec.inputSchema.type, "object", spec.name);
-    assert.equal("anyOf" in spec.inputSchema, false, spec.name);
-    assert.equal("oneOf" in spec.inputSchema, false, spec.name);
-  }
-  const observe = primaryTools.find((spec) => spec.name === "macuse_observe");
-  assert.deepEqual(observe?.inputSchema.properties.scope, {
-    type: "string",
-    enum: ["window", "menubar", "display", "extras", "dock", "notifications", "menus", "clipboard"],
-    default: "window",
-  });
-});
+nodeTest(
+  "the five native tool schemas use plain root objects and expose eight observe scopes",
+  async () => {
+    const { tools } = await import("../../lib/tools.mjs");
+    assert.deepEqual(
+      tools.map(({ name }) => name),
+      ["macuse_list", "macuse_observe", "macuse_act", "macuse_wait", "macuse_reset"],
+    );
+    const wait = tools.find((spec) => spec.name === "macuse_wait");
+    assert.deepEqual(wait?.inputSchema.properties.scope, {
+      type: "string",
+      enum: ["window", "extras", "dock", "notifications", "menus"],
+      default: "window",
+    });
+    for (const spec of tools) {
+      assert.equal(spec.inputSchema.type, "object", spec.name);
+      assert.equal("anyOf" in spec.inputSchema, false, spec.name);
+      assert.equal("oneOf" in spec.inputSchema, false, spec.name);
+    }
+    const observe = tools.find((spec) => spec.name === "macuse_observe");
+    assert.deepEqual(observe?.inputSchema.properties.scope, {
+      type: "string",
+      enum: [
+        "window",
+        "menubar",
+        "display",
+        "extras",
+        "dock",
+        "notifications",
+        "menus",
+        "clipboard",
+      ],
+      default: "window",
+    });
+  },
+);
 
 nodeTest("wait forwards child-window selectors and surface element conditions", async () => {
   const { session, calls } = fixture({ matched: true });
@@ -816,9 +818,9 @@ nodeTest("the session forwards surface actions with snapshotId without windowId"
 nodeTest(
   "observe exposes textRange and act exposes rich text and table/outline actions on plain root schemas",
   async () => {
-    const { primaryTools } = await import("../../lib/tools.mjs");
-    const observe = primaryTools.find((spec) => spec.name === "macuse_observe");
-    const act = primaryTools.find((spec) => spec.name === "macuse_act");
+    const { tools } = await import("../../lib/tools.mjs");
+    const observe = tools.find((spec) => spec.name === "macuse_observe");
+    const act = tools.find((spec) => spec.name === "macuse_act");
     assert.ok(observe && act);
     assert.equal(observe.inputSchema.type, "object");
     assert.equal("anyOf" in observe.inputSchema, false);

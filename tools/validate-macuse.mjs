@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { isObject, isUnknownArray } from "../lib/auxiliary-schema.mjs";
+import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { NativeClient } from "../lib/native-client.mjs";
 import { tools } from "../lib/tools.mjs";
 import { assertExited, liveFixture } from "./validate-live-fixture.mjs";
@@ -61,7 +61,7 @@ async function offlineMcp() {
       list.tools.map((t) => [t.name, t.inputSchema]),
       tools.map((t) => [t.name, t.inputSchema]),
     );
-    for (const name of ["macuse_act", "event_stream_start", "computer_history_update_settings"]) {
+    for (const name of ["macuse_act", "macuse_unknown"]) {
       const r = await client.callTool({ name, arguments: {} });
       assert.equal(r.isError, true);
       assert.ok(isObject(r._meta?.macuse) && r._meta.macuse.dispatched === false);

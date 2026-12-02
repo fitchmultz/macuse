@@ -1,18 +1,16 @@
 # Tool and session reference
 
-`macuse` v1.0 exposes 5 primary native macOS tools and 8 optional deferred Record & Replay / Computer History tools across Pi, CLI, and MCP.
+`macuse` v1.0 exposes five native macOS tools across Pi, CLI, and MCP.
 
 ## Tool selection
 
 In Pi on macOS:
 
-- The **5 primary native tools** (`macuse_list`, `macuse_observe`, `macuse_act`, `macuse_wait`, `macuse_reset`) start active by default, unless host `toolExposure` defers them (or puts them in `codemode`). If a primary tool is not declared directly, load it via `tool_search` or call it from `codemode` before reporting `macuse` unavailable.
-- The **8 auxiliary tools** (`event_stream_*` and `computer_history_*`) register with native `deferred` exposure. Load one on demand via `tool_search`, call it directly from `codemode`, or opt in at startup with `defaultTools` (for example `+computer_history_status`).
-- `macuse` activates a registered `tool_search` at session start and after `/tree` navigation unless the branch recorded removing it. It never alters other tool selections.
+- All five tools start active by default. If Pi's `toolExposure` defers them, use `tool_search` or `codemode` where available. Pi owns tool selection; `macuse` does not enable or disable other tools.
 - Off macOS, the Pi extension registers no tools, commands, or prompt guidance.
-- Pi slash commands: `/macuse-status` (inspect runtime status without starting anything), `/macuse-stop` (stop this session's helper/auxiliary processes), `/macuse-reset` (clear held snapshots without undoing GUI actions).
+- Pi slash commands: `/macuse-status` (inspect helper status without starting it), `/macuse-stop` (stop this session's helper), `/macuse-reset` (clear held snapshots without undoing GUI actions).
 
-In MCP (`tools/macuse-mcp.mjs`), all **13 tools** are exposed directly. Starting the server starts neither `MacuseHelper.app` nor `AuxiliaryRuntime`; each starts lazily on first call.
+In MCP (`tools/macuse-mcp.mjs`), all five tools are exposed directly. `MacuseHelper.app` starts only when a tool call needs it.
 
 ## 1. `macuse_list`
 
@@ -338,19 +336,6 @@ Pass `saveImagePath` to `macuse_observe`, `macuse_act`, or `macuse_wait` wheneve
 | `action_failed`       | AX error, CGEvent failure, app refused activation, or pre-dispatch cancellation.                                      | Inspect the error and current state before retrying.                                                                        |
 | `verification_failed` | `set_value` readback differed or `focusWindow` could not verify key focus.                                            | Observe fresh state to see what actually changed.                                                                           |
 | `unknown_outcome`     | AX `.cannotComplete`, pasteboard restore failed, or helper disconnected after `act` dispatch.                         | Inspect fresh state with `macuse_observe`; **never** automatically replay.                                                  |
-
-## Optional deferred tools (Record & Replay / Computer History)
-
-Load in Pi via `tool_search` (for example `{ "query": "event_stream_status" }`) or call from `codemode`:
-
-- `event_stream_start` — Start Record & Replay (up to 30 minutes). Requires exact user intent, `allowRecording: true`, and non-empty `safetyNote`.
-- `event_stream_status` — Read recording status and artifact paths (exposes activity metadata).
-- `event_stream_stop` — Stop Record & Replay (no allow flag).
-- `computer_history_pause` — Pause Computer History (no allow flag).
-- `computer_history_resume` — Resume Computer History. Requires exact user intent, `allowRecording: true`, and non-empty `safetyNote`.
-- `computer_history_status` — Read Computer History status and paths (exposes activity metadata).
-- `computer_history_get_settings` — Read full Computer History observation settings (exposes privacy metadata).
-- `computer_history_update_settings` — Replace all observation settings. Requires exact approval, `allowPrivacyChange: true`, non-empty `safetyNote`, and the complete `observation` (`defaultApplicationBehavior`, `defaultURLBehavior`, `allowlist`, `blocklist`) copied from an immediate fresh `computer_history_get_settings` read with all unchanged fields preserved.
 
 ## CLI and session mode
 

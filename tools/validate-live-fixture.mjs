@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
-import { isObject, isUnknownArray } from "../lib/auxiliary-schema.mjs";
+import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { MacuseSession } from "../lib/macuse-session.mjs";
 import { NativeClient } from "../lib/native-client.mjs";
 import { startStatusItemFixture, startTwoWindowFixture } from "./actuator-fixture.mjs";
