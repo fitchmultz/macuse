@@ -20,6 +20,31 @@ func axScalar(_ el: AXUIElement) -> Any? {
   if let n = v as? NSNumber { return n }
   return nil
 }
+func axInt(_ el: AXUIElement, _ attribute: String) -> Int? {
+  guard let n = ax(el, attribute) as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else {
+    return nil
+  }
+  return Int(exactly: n.int64Value)
+}
+func axRange(_ el: AXUIElement, _ attribute: String) -> CFRange? {
+  guard let raw = ax(el, attribute), CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+  let val = raw as! AXValue
+  guard AXValueGetType(val) == .cfRange else { return nil }
+  var range = CFRange(location: 0, length: 0)
+  guard AXValueGetValue(val, .cfRange, &range), range.location >= 0, range.length >= 0 else {
+    return nil
+  }
+  return range
+}
+private func truncatedUTF16(_ text: String, limit: Int) -> (text: String, truncated: Bool) {
+  let utf16 = text.utf16
+  guard utf16.count > limit else { return (text, false) }
+  var end = utf16.index(utf16.startIndex, offsetBy: limit)
+  if end > utf16.startIndex && UTF16.isTrailSurrogate(utf16[end]) {
+    end = utf16.index(before: end)
+  }
+  return (String(decoding: utf16[..<end], as: UTF16.self), true)
+}
 func axDescription(_ el: AXUIElement) -> String? {
   let plain = ax(el, kAXDescriptionAttribute) as? String
   if let plain, !plain.isEmpty { return plain }
@@ -466,6 +491,22 @@ enum AXText {
     if let value = fields["value"] {
       parts.append("value=" + String(describing: value).debugDescription)
     }
+    if let charCount = fields["characterCount"] as? Int { parts.append("chars=\(charCount)") }
+    if let r = fields["selectedRange"] as? Object,
+      let loc = r["location"] as? Int, let len = r["length"] as? Int
+    {
+      parts.append(len == 0 ? "caret=\(loc)" : "sel=\(loc)..\(loc + len)")
+    }
+    if let rowCount = fields["rowCount"] as? Int { parts.append("rows=\(rowCount)") }
+    if let columnCount = fields["columnCount"] as? Int { parts.append("cols=\(columnCount)") }
+    if let rowIndex = fields["index"] as? Int { parts.append("row=\(rowIndex)") }
+    if let disclosureLevel = fields["disclosureLevel"] as? Int {
+      parts.append("level=\(disclosureLevel)")
+    }
+    if fields["selected"] as? Bool == true { parts.append("selected") }
+    if let rowDisclosing = fields["disclosing"] as? Bool {
+      parts.append(rowDisclosing ? "expanded" : "collapsed")
+    }
     if role == kAXMenuItemRole, let shortcut = shortcut(fields) { parts.append(shortcut) }
     var actions = fields["actions"] as? [String] ?? []
     if fields["settable"] as? Bool == true { actions.append("settable") }
@@ -598,13 +639,25 @@ private struct Tree {
     }
     let actions = actionNames(el)
     let settable = !secure && isSettable(el, kAXValueAttribute)
+    let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
+    let isTextElement =
+      !secure && (textRoles.contains(role) || isSettable(el, kAXSelectedTextRangeAttribute))
+    let isTableOrOutline = role == kAXTableRole || role == kAXOutlineRole
+    let isRowOrCell =
+      role == kAXRowRole || role == kAXCellRole || subrole == kAXOutlineRowSubrole
+    let rowInteractive =
+      role == kAXRowRole
+      || (isRowOrCell
+        && (isSettable(el, kAXSelectedAttribute) || isSettable(el, kAXDisclosingAttribute)))
+    let tableInteractive = isTableOrOutline && isSettable(el, kAXSelectedRowsAttribute)
     let isFocused =
       focused.map { CFEqual($0, el) } == true || ax(el, kAXFocusedAttribute) as? Bool == true
     let interactive =
       !actions.isEmpty || settable || secure || isSettable(el, kAXFocusedAttribute)
+      || isTextElement || rowInteractive || tableInteractive
       || [
         "AXButton", "AXCheckBox", "AXRadioButton", "AXTextField", "AXTextArea", "AXLink", "AXTab",
-        "AXMenuItem", "AXSlider", "AXPopUpButton", "AXComboBox",
+        "AXMenuItem", "AXSlider", "AXPopUpButton", "AXComboBox", "AXSearchField",
       ].contains(role)
     let anonymous = [title, desc, id].allSatisfy { $0?.isEmpty != false } && value == nil
     let notificationContainer = subrole?.hasPrefix("AXNotificationCenter") == true
@@ -639,6 +692,47 @@ private struct Tree {
       item["identifier"] = id
       item["value"] = value
       if projection.includeBounds { item["frame"] = frame?.json }
+      var charCount: Int?
+      var selectedRange: CFRange?
+      if isTextElement {
+        charCount = axInt(el, kAXNumberOfCharactersAttribute)
+        selectedRange = axRange(el, kAXSelectedTextRangeAttribute)
+        if let charCount { item["characterCount"] = charCount }
+        if let r = selectedRange {
+          item["selectedRange"] = ["location": r.location, "length": r.length]
+          if r.length > 0, let rawSelected = ax(el, kAXSelectedTextAttribute) as? String {
+            let preview = truncatedUTF16(rawSelected, limit: 200)
+            item["selectedText"] = preview.text
+            if preview.truncated { item["selectedTextTruncated"] = true }
+          }
+        }
+      }
+      var rowCount: Int?
+      var columnCount: Int?
+      if isTableOrOutline {
+        rowCount =
+          axInt(el, kAXRowCountAttribute)
+          ?? (ax(el, kAXRowsAttribute) as? [AXUIElement])?.count
+        columnCount =
+          axInt(el, kAXColumnCountAttribute)
+          ?? (ax(el, kAXColumnsAttribute) as? [AXUIElement])?.count
+        if let rowCount { item["rowCount"] = rowCount }
+        if let columnCount { item["columnCount"] = columnCount }
+      }
+      var rowIndex: Int?
+      var rowSelected: Bool?
+      var rowDisclosing: Bool?
+      var disclosureLevel: Int?
+      if isRowOrCell {
+        rowIndex = axInt(el, kAXIndexAttribute)
+        rowSelected = ax(el, kAXSelectedAttribute) as? Bool
+        rowDisclosing = ax(el, kAXDisclosingAttribute) as? Bool
+        disclosureLevel = axInt(el, kAXDisclosureLevelAttribute)
+        if let rowIndex { item["index"] = rowIndex }
+        if let rowSelected { item["selected"] = rowSelected }
+        if let rowDisclosing { item["disclosing"] = rowDisclosing }
+        if let disclosureLevel { item["disclosureLevel"] = disclosureLevel }
+      }
       if menu && role == kAXMenuItemRole {
         item["cmdChar"] = ax(el, kAXMenuItemCmdCharAttribute) as? String
         item["cmdModifiers"] = ax(el, kAXMenuItemCmdModifiersAttribute) as? NSNumber
@@ -1328,4 +1422,78 @@ func snapshot(
     result["text"] = ([header] + tree.lines).joined(separator: "\n")
   }
   return result
+}
+
+func readTextSlice(
+  _ ref: String, range: CFRange, from prior: WindowSnapshot, in w: NativeWindow
+) throws -> (data: Object, text: String, section: String) {
+  guard prior.menuBar == nil else {
+    throw RPCError(.invalidArgument, "textRange cannot use a menu bar snapshot.")
+  }
+  guard let wid = w.id else { throw RPCError(.targetChanged, "No verified window ID.") }
+  let entry = try prior.resolve(ref, w, enabledRequired: false)
+  guard !entry.secure && !isSecure(entry.el) else {
+    throw RPCError(.permissionDenied, "Cannot read text range from a secure field.")
+  }
+  guard range.location >= 0, range.length >= 0 else {
+    throw RPCError(.invalidArgument, "textRange location and length must be non-negative.")
+  }
+  let (end, overflow) = range.location.addingReportingOverflow(range.length)
+  guard !overflow else {
+    throw RPCError(.invalidArgument, "textRange location + length overflows.")
+  }
+  let charCount = axInt(entry.el, kAXNumberOfCharactersAttribute)
+  if let count = charCount {
+    guard range.location <= count && end <= count else {
+      throw RPCError(
+        .invalidArgument,
+        "textRange \(range.location)..<\(end) is out of bounds for characterCount \(count).")
+    }
+  }
+  var cfRange = range
+  guard let rangeVal = AXValueCreate(.cfRange, &cfRange) else {
+    throw RPCError(.invalidArgument, "Invalid textRange.")
+  }
+  var raw: CFTypeRef?
+  let rc = AXUIElementCopyParameterizedAttributeValue(
+    entry.el, kAXStringForRangeParameterizedAttribute as CFString, rangeVal, &raw)
+  let text: String
+  if rc == .success {
+    guard let value = raw as? String else {
+      throw RPCError(.actionFailed, "AXStringForRange did not return a string.")
+    }
+    text = value
+  } else if rc == .noValue && range.length == 0 && charCount != nil {
+    text = ""
+  } else {
+    let code: ErrorCode
+    switch rc {
+    case .apiDisabled: code = .permissionDenied
+    case .attributeUnsupported, .parameterizedAttributeUnsupported, .notImplemented:
+      code = .unsupportedAction
+    case .cannotComplete: code = .unknownOutcome
+    default: code = .actionFailed
+    }
+    throw RPCError(code, "AXStringForRange returned AX error \(rc.rawValue).")
+  }
+  let selectedRange = axRange(entry.el, kAXSelectedTextRangeAttribute)
+  let data: Object = [
+    "text": text,
+    "range": ["location": range.location, "length": range.length],
+    "characterCount": nullable(charCount),
+    "selectedRange": nullable(
+      selectedRange.map { ["location": $0.location, "length": $0.length] }),
+  ]
+  let header =
+    "\(w.app.localizedName ?? "App") pid=\(w.pid) windowId=\(wid) \((w.title ?? "").debugDescription)"
+    + (w.document.map { " document=\($0.debugDescription)" } ?? "")
+  var meta = ["[\(ref)] \(entry.role)", "slice=\(range.location)..\(end)"]
+  if let charCount { meta.append("chars=\(charCount)") }
+  if let sel = selectedRange {
+    meta.append(
+      sel.length == 0 ? "caret=\(sel.location)" : "sel=\(sel.location)..\(sel.location + sel.length)"
+    )
+  }
+  let section = meta.joined(separator: " ") + "\n" + text
+  return (data, header + "\n" + section, section)
 }

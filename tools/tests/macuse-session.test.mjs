@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
 import { NativeRpcError } from "../../lib/native-client.mjs";
+import { isObject } from "../../lib/auxiliary-schema.mjs";
 
 /** @param {unknown} reply @param {string} [cwd] */
 function fixture(reply, cwd) {
@@ -811,3 +812,171 @@ nodeTest("the session forwards surface actions with snapshotId without windowId"
   assert.deepEqual(calls[0]?.params.actions, surfaceActions[0]);
   assert.deepEqual(calls[1]?.params.actions, surfaceActions[1]);
 });
+
+nodeTest(
+  "observe exposes textRange and act exposes rich text and table/outline actions on plain root schemas",
+  async () => {
+    const { primaryTools } = await import("../../lib/tools.mjs");
+    const observe = primaryTools.find((spec) => spec.name === "macuse_observe");
+    const act = primaryTools.find((spec) => spec.name === "macuse_act");
+    assert.ok(observe && act);
+    assert.equal(observe.inputSchema.type, "object");
+    assert.equal("anyOf" in observe.inputSchema, false);
+    assert.equal("oneOf" in observe.inputSchema, false);
+    assert.equal(act.inputSchema.type, "object");
+    assert.equal("anyOf" in act.inputSchema, false);
+    assert.equal("oneOf" in act.inputSchema, false);
+    assert.deepEqual(observe.inputSchema.properties.textRange, {
+      type: "object",
+      properties: {
+        location: { type: "integer", minimum: 0 },
+        length: { type: "integer", minimum: 0 },
+      },
+      required: ["location", "length"],
+      additionalProperties: false,
+      description:
+        "Read a UTF-16 character slice from rootRef (requires snapshotId and rootRef; window scope only; never reads secure fields).",
+    });
+    const actionSchema = act.inputSchema.properties.action;
+    assert.ok(isObject(actionSchema) && Array.isArray(actionSchema.oneOf));
+    /** @type {Set<string>} */
+    const actionTypes = new Set();
+    for (const branch of actionSchema.oneOf) {
+      const properties = isObject(branch) ? branch.properties : undefined;
+      const typeProp = isObject(properties) ? properties.type : undefined;
+      if (isObject(typeProp) && typeof typeProp.const === "string") {
+        actionTypes.add(typeProp.const);
+      }
+    }
+    for (const expected of ["set_selected_range", "select_rows", "set_disclosing"]) {
+      assert.ok(actionTypes.has(expected), `missing action ${expected}`);
+    }
+  },
+);
+
+nodeTest("observe forwards textRange slices and preserves textSlice evidence", async () => {
+  const textSlice = {
+    text: "🦊 Beta",
+    range: { location: 6, length: 7 },
+    characterCount: 28,
+    selectedRange: { location: 6, length: 2 },
+  };
+  const { session, calls } = fixture({
+    window: { windowId: 7 },
+    textSlice,
+    axText: "[e4] AXTextArea slice=6..13 chars=28 sel=6..8\n🦊 Beta",
+  });
+  const params = {
+    windowId: 7,
+    snapshotId: "snap-1",
+    rootRef: "e4",
+    textRange: { location: 6, length: 7 },
+  };
+  const result = await session.callTool("macuse_observe", params);
+  assert.equal(result.isError, false, JSON.stringify(result.content));
+  assert.deepEqual(calls, [{ method: "observe", params }]);
+  assert.deepEqual(result.details.macuse.textSlice, textSlice);
+  assert.ok(
+    result.content.some((block) => block.type === "text" && block.text.includes("🦊 Beta")),
+  );
+});
+
+nodeTest("observe rejects invalid textRange targets and bounds before dispatch", async () => {
+  const { session, calls } = fixture({});
+  const validSlice = { location: 0, length: 10 };
+  for (const invalid of [
+    { windowId: 7, snapshotId: "s", textRange: validSlice },
+    { windowId: 7, snapshotId: "s", rootRef: "", textRange: validSlice },
+    { windowId: 7, rootRef: "e4", textRange: validSlice },
+    { windowId: 7, snapshotId: "", rootRef: "e4", textRange: validSlice },
+    { windowId: 7, snapshotId: "s", rootRef: "e4", textRange: { location: -1, length: 5 } },
+    { windowId: 7, snapshotId: "s", rootRef: "e4", textRange: { location: 0, length: -1 } },
+    { windowId: 7, snapshotId: "s", rootRef: "e4", textRange: { location: 1.5, length: 5 } },
+    { windowId: 7, snapshotId: "s", rootRef: "e4", textRange: { location: 0 } },
+    {
+      windowId: 7,
+      snapshotId: "s",
+      rootRef: "e4",
+      textRange: { location: 0, length: 5, extra: 1 },
+    },
+    { scope: "menubar", pid: 7, snapshotId: "s", rootRef: "e4", textRange: validSlice },
+    { scope: "display", snapshotId: "s", rootRef: "e4", textRange: validSlice },
+    { windowId: 7, displayId: 1, snapshotId: "s", rootRef: "e4", textRange: validSlice },
+    { scope: "extras", snapshotId: "s", rootRef: "e4", textRange: validSlice },
+    { scope: "dock", snapshotId: "s", rootRef: "e4", textRange: validSlice },
+    { scope: "notifications", snapshotId: "s", rootRef: "e4", textRange: validSlice },
+    { scope: "menus", snapshotId: "s", rootRef: "e4", textRange: validSlice },
+    { ...clipboardRead, snapshotId: "s", rootRef: "e4", textRange: validSlice },
+  ]) {
+    const result = await session.callTool("macuse_observe", invalid);
+    assert.equal(result.isError, true, JSON.stringify(invalid));
+    assert.equal(result.details.macuse.dispatched, false);
+    assert.equal(result.details.macuse.outcome, "not_dispatched");
+  }
+  assert.deepEqual(calls, []);
+});
+
+nodeTest(
+  "act forwards set_selected_range, select_rows (including empty clear), and set_disclosing",
+  async () => {
+    const { session, calls } = fixture({ steps: [{ status: "ok" }] });
+    const actions = [
+      { type: "set_selected_range", ref: "e4", location: 6, length: 2 },
+      { type: "select_rows", ref: "e10", rowRefs: ["e11", "e12"] },
+      { type: "select_rows", ref: "e10", rowRefs: [] },
+      { type: "set_disclosing", ref: "e11", disclosing: true },
+      { type: "set_disclosing", ref: "e11", disclosing: false },
+    ];
+    const result = await session.callTool("macuse_act", {
+      windowId: 7,
+      snapshotId: "snap-1",
+      ...approval,
+      actions,
+    });
+    assert.equal(result.isError, false, JSON.stringify(result.content));
+    assert.deepEqual(calls, [
+      {
+        method: "act",
+        params: {
+          windowId: 7,
+          snapshotId: "snap-1",
+          allowMutating: true,
+          safetyNote: approval.safetyNote.trim(),
+          actions,
+        },
+      },
+    ]);
+  },
+);
+
+nodeTest(
+  "invalid set_selected_range, select_rows, and set_disclosing payloads refuse before dispatch",
+  async () => {
+    const { session, calls } = fixture({});
+    for (const badAction of [
+      { type: "set_selected_range", ref: "", location: 0, length: 1 },
+      { type: "set_selected_range", ref: "e4", location: -1, length: 1 },
+      { type: "set_selected_range", ref: "e4", location: 0, length: -2 },
+      { type: "set_selected_range", ref: "e4", location: 0.5, length: 1 },
+      { type: "set_selected_range", ref: "e4", location: 0 },
+      { type: "select_rows", ref: "", rowRefs: ["e11"] },
+      { type: "select_rows", ref: "e10" },
+      { type: "select_rows", ref: "e10", rowRefs: [""] },
+      { type: "select_rows", ref: "e10", rowRefs: "e11" },
+      { type: "set_disclosing", ref: "", disclosing: true },
+      { type: "set_disclosing", ref: "e11" },
+      { type: "set_disclosing", ref: "e11", disclosing: "true" },
+    ]) {
+      const result = await session.callTool("macuse_act", {
+        windowId: 7,
+        snapshotId: "snap-1",
+        ...approval,
+        action: badAction,
+      });
+      assert.equal(result.isError, true, JSON.stringify(badAction));
+      assert.equal(result.details.macuse.dispatched, false);
+      assert.equal(result.details.macuse.outcome, "not_dispatched");
+    }
+    assert.deepEqual(calls, []);
+  },
+);

@@ -483,6 +483,99 @@ enum GlobalAction: String {
         throw RPCError(.verificationFailed, "Exact AX value readback differed after writing.")
       }
     }
+  case "set_selected_range":
+    let ref = try reference("ref")
+    let el = ref.el
+    guard !ref.secure && !isSecure(el) else { throw RPCError(.unsupportedAction, "Secure field.") }
+    let location: Int = try p.integer("location")
+    let length: Int = try p.integer("length")
+    guard location >= 0, length >= 0 else {
+      throw RPCError(.invalidArgument, "Selected range location and length must be non-negative.")
+    }
+    let (end, overflow) = location.addingReportingOverflow(length)
+    guard !overflow else {
+      throw RPCError(.invalidArgument, "Selected range location + length overflows.")
+    }
+    guard isSettable(el, kAXSelectedTextRangeAttribute) else {
+      throw RPCError(.unsupportedAction, "AXSelectedTextRange is not settable.")
+    }
+    if let count = axInt(el, kAXNumberOfCharactersAttribute) {
+      guard location <= count && end <= count else {
+        throw RPCError(
+          .invalidArgument,
+          "Selected range \(location)..<\(end) is out of bounds for characterCount \(count).")
+      }
+    }
+    var range = CFRange(location: location, length: length)
+    guard let rangeVal = AXValueCreate(.cfRange, &range) else {
+      throw RPCError(.invalidArgument, "Invalid selected range.")
+    }
+    try setAX(el, kAXSelectedTextRangeAttribute, rangeVal)
+    if ref.inWebArea { try await delay(ms: 50) }
+    guard let actual = axRange(el, kAXSelectedTextRangeAttribute),
+      actual.location == location && actual.length == length
+    else {
+      throw RPCError(
+        .actionFailed,
+        "AXSelectedTextRange readback did not match requested range \(location)..<\(end).")
+    }
+    return ["selectedRange": ["location": actual.location, "length": actual.length]]
+  case "select_rows":
+    let tableRef = try reference("ref")
+    guard let prior else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }
+    guard let rowRefs = p["rowRefs"] as? [String], rowRefs.allSatisfy({ !$0.isEmpty }) else {
+      throw RPCError(.invalidArgument, "Expected rowRefs array of non-empty element refs.")
+    }
+    var rows = [AXUIElement]()
+    rows.reserveCapacity(rowRefs.count)
+    for rowRef in rowRefs {
+      let entry = try prior.resolve(rowRef, w)
+      onElement(entry.el)
+      rows.append(entry.el)
+    }
+    if isSettable(tableRef.el, kAXSelectedRowsAttribute) {
+      try setAX(tableRef.el, kAXSelectedRowsAttribute, rows as CFArray)
+      if tableRef.inWebArea { try await delay(ms: 50) }
+      let actual = (ax(tableRef.el, kAXSelectedRowsAttribute) as? [AXUIElement]) ?? []
+      let expectedSet = Set(rows)
+      let actualSet = Set(actual)
+      guard actualSet == expectedSet else {
+        throw RPCError(
+          .actionFailed,
+          "AXSelectedRows readback did not match requested rows (expected \(expectedSet.count), got \(actualSet.count))."
+        )
+      }
+      return ["selectedCount": actualSet.count]
+    }
+    if rows.count == 1, let rowEl = rows.first, isSettable(rowEl, kAXSelectedAttribute) {
+      try setAX(rowEl, kAXSelectedAttribute, kCFBooleanTrue)
+      if tableRef.inWebArea { try await delay(ms: 50) }
+      guard ax(rowEl, kAXSelectedAttribute) as? Bool == true else {
+        throw RPCError(.actionFailed, "AXSelected readback was not true after selecting row.")
+      }
+      return ["selectedCount": 1]
+    }
+    throw RPCError(
+      .unsupportedAction,
+      "AXSelectedRows is not settable on the container and single-row AXSelected fallback is unavailable."
+    )
+  case "set_disclosing":
+    let ref = try reference("ref")
+    guard p["disclosing"] != nil else {
+      throw RPCError(.invalidArgument, "Expected a boolean for disclosing.")
+    }
+    let disclosing = try p.flag("disclosing")
+    guard isSettable(ref.el, kAXDisclosingAttribute) else {
+      throw RPCError(.unsupportedAction, "AXDisclosing is not settable.")
+    }
+    try setAX(ref.el, kAXDisclosingAttribute, disclosing ? kCFBooleanTrue : kCFBooleanFalse)
+    if ref.inWebArea { try await delay(ms: 50) }
+    guard let actual = ax(ref.el, kAXDisclosingAttribute) as? Bool, actual == disclosing else {
+      throw RPCError(
+        .actionFailed,
+        "AXDisclosing readback did not match requested state (\(disclosing)).")
+    }
+    return ["disclosing": actual]
   case "click", "drag", "scroll":
     if let prior, prior.windowFrame != w.frame {
       throw RPCError(.targetChanged, "Window frame changed since snapshot.")

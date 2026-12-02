@@ -30,6 +30,8 @@ If primary tools are deferred by host `toolExposure`, load them via `tool_search
 
 1. **Discover & pin:** Call `macuse_list` (filter with `app` or `pid` when known) and pin the exact `windowId`. Pass `promptAccessibility: true` or `promptScreenCapture: true` only when the corresponding macOS permission is missing and prompting is appropriate.
 2. **Observe before acting:** Call `macuse_observe` with `windowId`. Use `interactiveOnly: true`, `query`, `rootRef` (+ `snapshotId`), `maxDepth`, or `maxElements` to keep large trees tight. Add `screenshot: true` or `ocr: true` when visual layout or non-AX surfaces matter.
+   - Text controls report `characterCount`, `selectedRange` (UTF-16), and a preview of `selectedText` (never on secure fields). Use `textRange: { location, length }` with `windowId`, `snapshotId`, and `rootRef` to read a targeted UTF-16 text slice via `AXStringForRange` without re-walking the tree.
+   - Tables and outlines report `rowCount`/`columnCount`; rows and cells report `index`, `selected`, `disclosing`, and `disclosureLevel`, and remain visible under `interactiveOnly: true`.
 3. **Act in the background:** Call `macuse_act` with `windowId`, `snapshotId` (required for `ref` actions), `allowMutating: true`, and a concrete `safetyNote`. Pass either `action` or an `actions` array of 1–25 steps, never both. Add `observeAfter: true` (or `screenshotAfter` / `ocrAfter`) to verify in one round trip. For an updating UI, set `settleMs` (0–5000, default 0) to wait for a quiet period before observing, capped at twice that duration. `deadline` and `timer_only` describe the wait; inspect the observation to verify the effect.
 4. **Wait for async UI:** Use `macuse_wait` instead of blind `sleep` loops whenever a window, title, document, or control changes asynchronously. AX notifications can wake the first recheck early; `intervalMs` controls fallback polling and coalesces bursts.
 
@@ -67,6 +69,9 @@ Zero cursor movement, zero app activation, zero key-window change — safe even 
 - `action` (`{ type: "action", ref, name }`) — `AXPress` or any action listed in the element's `actions` array.
 - `set_value` (`{ type: "set_value", ref, value }`) — Replaces a non-secure settable field's scalar string/number value and verifies exact readback automatically. Refuses `AXSecureTextField`.
 - `set_selected_text` (`{ type: "set_selected_text", ref, text }`) — Replaces the current selection inside a non-secure settable field. Refuses `AXSecureTextField`.
+- `set_selected_range` (`{ type: "set_selected_range", ref, location, length }`) — Sets the UTF-16 selection/caret range (`AXSelectedTextRange`) with exact readback verification; pair with `set_selected_text` for surgical background edits. Refuses `AXSecureTextField`.
+- `select_rows` (`{ type: "select_rows", ref, rowRefs }`) — Selects rows in a table/outline (`AXSelectedRows` with single-row `AXSelected` fallback) and verifies readback; pass `rowRefs: []` to clear selection.
+- `set_disclosing` (`{ type: "set_disclosing", ref, disclosing }`) — Expands (`true`) or collapses (`false`) an outline row (`AXDisclosing`) with exact readback verification.
 - `scroll_to_visible` (`{ type: "scroll_to_visible", ref }`) — Scrolls an AX element into view.
 - `focus_element` (`{ type: "focus_element", ref }`) — Sets `AXFocused` on a control inside the pinned window.
 

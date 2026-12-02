@@ -10,6 +10,7 @@ import {
   validateReadOnlySystemSurfaces,
   validateSheetSurface,
 } from "./validate-desktop-surfaces.mjs";
+import { validateRichTextAndOutline } from "./validate-rich-text-outline.mjs";
 
 /** @typedef {Awaited<ReturnType<typeof startTwoWindowFixture>>} Fixture */
 /** @param {unknown} value */
@@ -467,6 +468,7 @@ export async function liveFixture({ withCapture = false } = {}) {
     await waitState(fixture, (s) => s.windowA.isKey && !s.windowB.isKey);
     const pinned = await discover(session, fixture);
     await backgroundActions(pinned, fixture);
+    const richTextAndOutline = await validateRichTextAndOutline(session, pinned, fixture);
     await refusals(pinned, fixture);
     await observationDiffs(session, pinned, fixture);
     await observationDiffValidation(session, pinned);
@@ -505,6 +507,7 @@ export async function liveFixture({ withCapture = false } = {}) {
     return {
       windows: 2,
       backgroundActions: 4,
+      richTextAndOutline,
       focusRefusals: 7,
       observationDiffs: true,
       menuCommand: true,

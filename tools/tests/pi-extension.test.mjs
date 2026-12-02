@@ -688,6 +688,88 @@ nodeTest("AX diff cards show counts and changed refs without printing the raw re
   }
 });
 
+nodeTest("textRange observe cards display slice range in call and header", () => {
+  const meta = {
+    tool: "macuse_observe",
+    isError: false,
+    window: { appName: "Fixture", pid: 42, windowId: 7 },
+    textSlice: {
+      text: "🦊 Beta",
+      range: { location: 6, length: 7 },
+      characterCount: 28,
+      selectedRange: { location: 6, length: 2 },
+    },
+  };
+  const card = renderCard(
+    "macuse_observe",
+    { windowId: 7, snapshotId: "snap-1", rootRef: "e4", textRange: { location: 6, length: 7 } },
+    {
+      content: [
+        { type: "text", text: "[e4] AXTextArea slice=6..13 chars=28 sel=6..8\n🦊 Beta" },
+        { type: "text", text: JSON.stringify(meta) },
+      ],
+      details: { macuse: meta },
+      isError: false,
+    },
+    { width: 100 },
+  );
+  assert.match(card, /text e4 6\.\.13/);
+  assert.match(card, /\[slice 6\.\.13 \/ 28 chars\]/);
+  assert.match(card, /🦊 Beta/);
+});
+
+nodeTest(
+  "rich text and table/outline action cards show range, row count, and disclosure state",
+  () => {
+    const cases = [
+      {
+        action: { type: "set_selected_range", ref: "e4", location: 6, length: 2 },
+        step: {
+          type: "set_selected_range",
+          status: "ok",
+          selectedRange: { location: 6, length: 2 },
+        },
+        callPattern: /set_selected_range 6\.\.8/,
+        stepPattern: /set_selected_range 6\.\.8/,
+      },
+      {
+        action: { type: "select_rows", ref: "e10", rowRefs: ["e11", "e12"] },
+        step: { type: "select_rows", status: "ok", selectedCount: 2 },
+        callPattern: /select_rows \(2 rows\)/,
+        stepPattern: /select_rows \(2 rows\)/,
+      },
+      {
+        action: { type: "select_rows", ref: "e10", rowRefs: [] },
+        step: { type: "select_rows", status: "ok", selectedCount: 0 },
+        callPattern: /select_rows \(0 rows\)/,
+        stepPattern: /select_rows \(0 rows\)/,
+      },
+      {
+        action: { type: "set_disclosing", ref: "e11", disclosing: true },
+        step: { type: "set_disclosing", status: "ok", disclosing: true },
+        callPattern: /set_disclosing expand/,
+        stepPattern: /set_disclosing expand/,
+      },
+      {
+        action: { type: "set_disclosing", ref: "e11", disclosing: false },
+        step: { type: "set_disclosing", status: "ok", disclosing: false },
+        callPattern: /set_disclosing collapse/,
+        stepPattern: /set_disclosing collapse/,
+      },
+    ];
+    for (const item of cases) {
+      const card = renderCard(
+        "macuse_act",
+        { windowId: 7, action: item.action },
+        { content: [], details: { macuse: { steps: [item.step] } }, isError: false },
+        { width: 100 },
+      );
+      assert.match(card, item.callPattern);
+      assert.match(card, item.stepPattern);
+    }
+  },
+);
+
 for (const toolName of [
   "macuse_observe",
   "macuse_act",

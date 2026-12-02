@@ -1,0 +1,128 @@
+import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
+import { isObject, isUnknownArray } from "../lib/auxiliary-schema.mjs";
+
+/** @typedef {import("../lib/macuse-session.mjs").MacuseSession} MacuseSession */
+/** @typedef {Awaited<ReturnType<typeof import("./actuator-fixture.mjs").startTwoWindowFixture>>} Fixture */
+/** @typedef {{ target: { pid: number, windowId: number }, observe: () => Promise<Record<string, unknown>> }} PinnedTarget */
+
+/** @param {unknown} value */
+function records(value) {
+  assert.ok(isUnknownArray(value) && value.every(isObject));
+  return value;
+}
+
+/** @param {MacuseSession} session @param {string} tool @param {Record<string, unknown>} input */
+async function checked(session, tool, input) {
+  const result = await session.callTool(tool, input);
+  assert.equal(result.isError, false, JSON.stringify(result.details.macuse));
+  return result.details.macuse;
+}
+
+/** @param {Fixture} fixture @param {(state: import("./actuator-fixture.mjs").FixtureState) => boolean} predicate */
+async function waitState(fixture, predicate) {
+  const end = Date.now() + 3000;
+  let state = await fixture.readState();
+  while (!predicate(state) && Date.now() < end) {
+    await delay(40);
+    state = await fixture.readState();
+  }
+  assert.ok(predicate(state), JSON.stringify(state));
+  return state;
+}
+
+/** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
+async function validateRichText(session, pinned, fixture) {
+  const snap = await pinned.observe();
+  const rich = records(snap.elements).find((el) => el.identifier === "agent-rich-text");
+  assert.ok(rich && typeof rich.ref === "string");
+  assert.equal(typeof rich.characterCount, "number");
+  assert.ok(isObject(rich.selectedRange));
+  // "Alpha 🦊 Beta\nLine 2: Ω🎉 End": 🦊 is 2 UTF-16 code units at index 6..8.
+  const sliced = await checked(session, "macuse_observe", {
+    ...pinned.target,
+    snapshotId: snap.snapshotId,
+    rootRef: rich.ref,
+    textRange: { location: 6, length: 7 },
+  });
+  assert.ok(isObject(sliced.textSlice));
+  assert.equal(sliced.textSlice.text, "🦊 Beta");
+  /** @param {Record<string, unknown>} action */
+  const act = (action) =>
+    checked(session, "macuse_act", {
+      ...pinned.target,
+      snapshotId: snap.snapshotId,
+      allowMutating: true,
+      safetyNote: "Update selection and text only in Window B's disposable rich text view.",
+      action,
+    });
+  const selected = await act({ type: "set_selected_range", ref: rich.ref, location: 6, length: 2 });
+  assert.deepEqual(records(selected.steps)[0]?.selectedRange, { location: 6, length: 2 });
+  await act({ type: "set_selected_text", ref: rich.ref, text: "🦉" });
+  const state = await waitState(fixture, (s) => s.windowB.richTextValue.includes("Alpha 🦉 Beta"));
+  assert.equal(state.windowA.isKey, true);
+}
+
+/** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
+async function validateOutline(session, pinned, fixture) {
+  const initial = await checked(session, "macuse_observe", {
+    ...pinned.target,
+    interactiveOnly: true,
+  });
+  const outline = records(initial.elements).find((el) => el.identifier === "agent-outline");
+  const rows = records(initial.elements).filter((el) => el.role === "AXRow");
+  assert.ok(outline && typeof outline.ref === "string" && rows.length >= 2);
+  assert.equal(outline.rowCount, 2);
+  assert.equal(rows[0]?.disclosing, false);
+  /** @param {unknown} snapshotId @param {Record<string, unknown>} action */
+  const act = (snapshotId, action) =>
+    checked(session, "macuse_act", {
+      ...pinned.target,
+      snapshotId,
+      allowMutating: true,
+      safetyNote: "Toggle disclosure and row selection only in Window B's disposable outline.",
+      action,
+    });
+  const expanded = await act(initial.snapshotId, {
+    type: "set_disclosing",
+    ref: rows[0].ref,
+    disclosing: true,
+  });
+  assert.equal(records(expanded.steps)[0]?.disclosing, true);
+  await waitState(fixture, (s) => s.windowB.outlineExpandedTitles.includes("Group A"));
+  const afterExpand = await pinned.observe();
+  const expandedOutline = records(afterExpand.elements).find(
+    (el) => el.identifier === "agent-outline",
+  );
+  const expandedRows = records(afterExpand.elements).filter((el) => el.role === "AXRow");
+  assert.ok(
+    expandedOutline && typeof expandedOutline.ref === "string" && expandedRows.length === 4,
+  );
+  const picked = await act(afterExpand.snapshotId, {
+    type: "select_rows",
+    ref: expandedOutline.ref,
+    rowRefs: [expandedRows[1]?.ref, expandedRows[2]?.ref],
+  });
+  assert.equal(records(picked.steps)[0]?.selectedCount, 2);
+  await waitState(
+    fixture,
+    (s) =>
+      s.windowB.outlineSelectedTitles.length === 2 &&
+      s.windowB.outlineSelectedTitles.includes("Item A1") &&
+      s.windowB.outlineSelectedTitles.includes("Item A2"),
+  );
+  await act(afterExpand.snapshotId, {
+    type: "select_rows",
+    ref: expandedOutline.ref,
+    rowRefs: [],
+  });
+  const finalState = await waitState(fixture, (s) => s.windowB.outlineSelectedTitles.length === 0);
+  assert.equal(finalState.windowA.isKey, true);
+}
+
+/** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
+export async function validateRichTextAndOutline(session, pinned, fixture) {
+  await validateRichText(session, pinned, fixture);
+  await validateOutline(session, pinned, fixture);
+  return { richTextSlice: true, outlineControls: true };
+}
