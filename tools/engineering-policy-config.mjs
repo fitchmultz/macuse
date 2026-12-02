@@ -35,12 +35,21 @@ function standardLint() {
   const baseline = /** @type {unknown} */ (JSON.parse(text));
   if (
     !isRecord(baseline) ||
+    !isRecord(baseline.rules) ||
     !Array.isArray(baseline.overrides) ||
     !isRecord(baseline.overrides[0]) ||
     !isRecord(baseline.overrides[0].rules)
   ) {
     throw new Error("Invalid baseline override");
   }
+  baseline.rules["max-lines"] = [
+    "error",
+    {
+      max: 750,
+      skipBlankLines: true,
+      skipComments: true,
+    },
+  ];
   baseline.overrides[0].rules["typescript/no-floating-promises"] = [
     "error",
     {
