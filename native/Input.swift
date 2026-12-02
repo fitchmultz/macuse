@@ -38,6 +38,34 @@ func sameValue(_ a: Any?, _ b: Any?) -> Bool {
   }
   return false
 }
+@MainActor private func writeAndVerifyAX(
+  pid: pid_t, element: AXUIElement, inWebArea: Bool, notifications: [String],
+  write: () throws -> Void, matches: () -> Bool
+) async throws -> Bool {
+  guard inWebArea else {
+    try write()
+    return matches()
+  }
+  let wake = AXWake()
+  defer { wake.invalidate() }
+  wake.setWatches(
+    AXWatch.on(pid, element, notifications) + AXWatch.on(pid, appAX(pid), notifications))
+  var seen = wake.revision
+  try write()
+  let deadline = ContinuousClock.now + .milliseconds(200)
+  while true {
+    if matches() { return true }
+    let now = ContinuousClock.now
+    if now >= deadline { return false }
+    let current = wake.revision
+    if current != seen {
+      seen = current
+      continue
+    }
+    try await wake.wait(after: seen, until: min(deadline, now + .milliseconds(25)))
+    seen = wake.revision
+  }
+}
 private func hasKeyFocus(_ w: NativeWindow, in app: AXUIElement) -> Bool {
   guard let key = axElement(app, kAXFocusedWindowAttribute) else { return false }
   if CFEqual(key, w.el) { return true }
@@ -124,9 +152,12 @@ private func hasKeyFocus(_ w: NativeWindow, in app: AXUIElement) -> Bool {
     guard let value = p["value"], value is String || value is NSNumber else {
       throw RPCError(.invalidArgument, "Expected a scalar AX value.")
     }
-    try setAX(el, kAXValueAttribute, value as CFTypeRef)
-    if ref.inWebArea { try await delay(ms: 50) }
-    guard sameValue(value, axScalar(el)) else {
+    let verified = try await writeAndVerifyAX(
+      pid: item.owner.pid, element: el, inWebArea: ref.inWebArea,
+      notifications: [kAXValueChangedNotification],
+      write: { try setAX(el, kAXValueAttribute, value as CFTypeRef) },
+      matches: { sameValue(value, axScalar(el)) })
+    guard verified else {
       throw RPCError(.verificationFailed, "Exact AX value readback differed after writing.")
     }
     return [:]
@@ -477,9 +508,12 @@ enum GlobalAction: String {
       guard let value = p["value"], value is String || value is NSNumber else {
         throw RPCError(.invalidArgument, "Expected a scalar AX value.")
       }
-      try setAX(el, kAXValueAttribute, value as CFTypeRef)
-      if ref.inWebArea { try await delay(ms: 50) }
-      guard sameValue(value, axScalar(el)) else {
+      let verified = try await writeAndVerifyAX(
+        pid: w.pid, element: el, inWebArea: ref.inWebArea,
+        notifications: [kAXValueChangedNotification],
+        write: { try setAX(el, kAXValueAttribute, value as CFTypeRef) },
+        matches: { sameValue(value, axScalar(el)) })
+      guard verified else {
         throw RPCError(.verificationFailed, "Exact AX value readback differed after writing.")
       }
     }
@@ -510,11 +544,16 @@ enum GlobalAction: String {
     guard let rangeVal = AXValueCreate(.cfRange, &range) else {
       throw RPCError(.invalidArgument, "Invalid selected range.")
     }
-    try setAX(el, kAXSelectedTextRangeAttribute, rangeVal)
-    if ref.inWebArea { try await delay(ms: 50) }
-    guard let actual = axRange(el, kAXSelectedTextRangeAttribute),
-      actual.location == location && actual.length == length
-    else {
+    var actualRange: CFRange?
+    let verified = try await writeAndVerifyAX(
+      pid: w.pid, element: el, inWebArea: ref.inWebArea,
+      notifications: [kAXSelectedTextChangedNotification],
+      write: { try setAX(el, kAXSelectedTextRangeAttribute, rangeVal) },
+      matches: {
+        actualRange = axRange(el, kAXSelectedTextRangeAttribute)
+        return actualRange?.location == location && actualRange?.length == length
+      })
+    guard verified, let actual = actualRange else {
       throw RPCError(
         .actionFailed,
         "AXSelectedTextRange readback did not match requested range \(location)..<\(end).")
@@ -533,13 +572,21 @@ enum GlobalAction: String {
       onElement(entry.el)
       rows.append(entry.el)
     }
+    let expectedSet = Set(rows)
+    let rowNotifications = [
+      kAXSelectedRowsChangedNotification, kAXSelectedChildrenChangedNotification,
+    ]
     if isSettable(tableRef.el, kAXSelectedRowsAttribute) {
-      try setAX(tableRef.el, kAXSelectedRowsAttribute, rows as CFArray)
-      if tableRef.inWebArea { try await delay(ms: 50) }
-      let actual = (ax(tableRef.el, kAXSelectedRowsAttribute) as? [AXUIElement]) ?? []
-      let expectedSet = Set(rows)
-      let actualSet = Set(actual)
-      guard actualSet == expectedSet else {
+      var actualSet = Set<AXUIElement>()
+      let verified = try await writeAndVerifyAX(
+        pid: w.pid, element: tableRef.el, inWebArea: tableRef.inWebArea,
+        notifications: rowNotifications,
+        write: { try setAX(tableRef.el, kAXSelectedRowsAttribute, rows as CFArray) },
+        matches: {
+          actualSet = Set((ax(tableRef.el, kAXSelectedRowsAttribute) as? [AXUIElement]) ?? [])
+          return actualSet == expectedSet
+        })
+      guard verified else {
         throw RPCError(
           .actionFailed,
           "AXSelectedRows readback did not match requested rows (expected \(expectedSet.count), got \(actualSet.count))."
@@ -548,7 +595,6 @@ enum GlobalAction: String {
       return ["selectedCount": actualSet.count]
     }
     if let current = ax(tableRef.el, kAXSelectedRowsAttribute) as? [AXUIElement] {
-      let expectedSet = Set(rows)
       let currentSet = Set(current)
       let toDeselect = current.filter { !expectedSet.contains($0) }
       let toSelect = rows.filter { !currentSet.contains($0) }
@@ -556,16 +602,23 @@ enum GlobalAction: String {
         toDeselect.allSatisfy { isSettable($0, kAXSelectedAttribute) }
         && toSelect.allSatisfy { isSettable($0, kAXSelectedAttribute) }
       if canToggleAll {
-        for rowEl in toDeselect {
-          try setAX(rowEl, kAXSelectedAttribute, kCFBooleanFalse)
-        }
-        for rowEl in toSelect {
-          try setAX(rowEl, kAXSelectedAttribute, kCFBooleanTrue)
-        }
-        if tableRef.inWebArea { try await delay(ms: 50) }
-        let actual = (ax(tableRef.el, kAXSelectedRowsAttribute) as? [AXUIElement]) ?? []
-        let actualSet = Set(actual)
-        guard actualSet == expectedSet else {
+        var actualSet = Set<AXUIElement>()
+        let verified = try await writeAndVerifyAX(
+          pid: w.pid, element: tableRef.el, inWebArea: tableRef.inWebArea,
+          notifications: rowNotifications,
+          write: {
+            for rowEl in toDeselect {
+              try setAX(rowEl, kAXSelectedAttribute, kCFBooleanFalse)
+            }
+            for rowEl in toSelect {
+              try setAX(rowEl, kAXSelectedAttribute, kCFBooleanTrue)
+            }
+          },
+          matches: {
+            actualSet = Set((ax(tableRef.el, kAXSelectedRowsAttribute) as? [AXUIElement]) ?? [])
+            return actualSet == expectedSet
+          })
+        guard verified else {
           throw RPCError(
             .actionFailed,
             "AXSelectedRows readback did not match requested rows after per-row fallback (expected \(expectedSet.count), got \(actualSet.count))."
@@ -587,9 +640,20 @@ enum GlobalAction: String {
     guard isSettable(ref.el, kAXDisclosingAttribute) else {
       throw RPCError(.unsupportedAction, "AXDisclosing is not settable.")
     }
-    try setAX(ref.el, kAXDisclosingAttribute, disclosing ? kCFBooleanTrue : kCFBooleanFalse)
-    if ref.inWebArea { try await delay(ms: 50) }
-    guard let actual = ax(ref.el, kAXDisclosingAttribute) as? Bool, actual == disclosing else {
+    var actualDisclosing: Bool?
+    let verified = try await writeAndVerifyAX(
+      pid: w.pid, element: ref.el, inWebArea: ref.inWebArea,
+      notifications: [
+        kAXRowExpandedNotification, kAXRowCollapsedNotification, kAXRowCountChangedNotification,
+      ],
+      write: {
+        try setAX(ref.el, kAXDisclosingAttribute, disclosing ? kCFBooleanTrue : kCFBooleanFalse)
+      },
+      matches: {
+        actualDisclosing = ax(ref.el, kAXDisclosingAttribute) as? Bool
+        return actualDisclosing == disclosing
+      })
+    guard verified, let actual = actualDisclosing else {
       throw RPCError(
         .actionFailed,
         "AXDisclosing readback did not match requested state (\(disclosing)).")

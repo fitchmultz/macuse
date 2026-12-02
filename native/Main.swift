@@ -207,7 +207,7 @@ private let actionChanges =
     kAXWindowCreatedNotification, kAXWindowMovedNotification,
     kAXWindowResizedNotification, kAXFocusedUIElementChangedNotification,
     kAXSelectedTextChangedNotification, kAXSelectedRowsChangedNotification,
-    kAXRowCountChangedNotification,
+    kAXRowCountChangedNotification, kAXRowExpandedNotification, kAXRowCollapsedNotification,
     kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification,
   ]
 
