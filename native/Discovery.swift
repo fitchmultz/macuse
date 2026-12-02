@@ -516,15 +516,23 @@ struct Discovery {
     return matches[0]
   }
 }
+func topLeftDisplayRect(_ rect: CGRect, primaryHeight: CGFloat) -> CGRect {
+  CGRect(x: rect.minX, y: primaryHeight - rect.maxY, width: rect.width, height: rect.height)
+}
+
 func listDisplays() -> [Object] {
-  NSScreen.screens.compactMap { screen in
-    guard
-      let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")]
-        as? CGDirectDisplayID
-    else { return nil }
+  let screens = NSScreen.screens
+  let mainID = CGMainDisplayID()
+  let screenNumber = NSDeviceDescriptionKey("NSScreenNumber")
+  let primaryHeight =
+    screens.first { ($0.deviceDescription[screenNumber] as? CGDirectDisplayID) == mainID }?
+    .frame.height ?? CGDisplayBounds(mainID).height
+  return screens.compactMap { screen in
+    guard let id = screen.deviceDescription[screenNumber] as? CGDirectDisplayID else { return nil }
     return [
-      "displayId": id, "frame": screen.frame.json, "visibleFrame": screen.visibleFrame.json,
-      "scaleFactor": screen.backingScaleFactor, "isMain": id == CGMainDisplayID(),
+      "displayId": id, "frame": CGDisplayBounds(id).json,
+      "visibleFrame": topLeftDisplayRect(screen.visibleFrame, primaryHeight: primaryHeight).json,
+      "scaleFactor": screen.backingScaleFactor, "isMain": id == mainID,
     ]
   }
 }

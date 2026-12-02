@@ -35,6 +35,8 @@ List running applications (`.regular` and `.accessory`, including Dock, Control 
 
 Always inspect `permissions` (`accessibility`, `screenCapture`) and pin the exact `windowId` returned in `windows`. If unfiltered window enumeration hits an app whose AX tree is unavailable, `unavailable` lists the affected PIDs and errors without failing the rest of the list.
 
+Display `frame` and `visibleFrame` use global top-left logical points, the same coordinates as window frames and `window_move`. For example, a display above the primary display has a negative `y`. `visibleFrame` excludes space reserved by the menu bar and Dock.
+
 ## 2. `macuse_observe`
 
 Inspect a pinned window (including sheets and popovers), an app's menu bar, a display, a non-window Accessibility surface, or one explicitly requested clipboard representation. Pass `windowId`, `pid`, `app`, `displayId`, or set `scope` to `"display"`, `"extras"`, `"dock"`, `"notifications"`, `"menus"`, or `"clipboard"`. Window observations can include browser metadata.
@@ -78,12 +80,14 @@ Inspect a pinned window (including sheets and popovers), an app's menu bar, a di
 }
 ```
 
-**App menu bar:** Observe the target window with `scope: "menubar"` to get localized menu titles. Menu items can include shortcut metadata from macOS Accessibility: `cmdChar`, `cmdModifiers`, `cmdVirtualKey`, and `cmdGlyph`, when available.
+**Accessibility text:** `axText` includes distinct identifiers such as `id="save-btn"` and flags disabled controls with `disabled` when Accessibility reports that state.
+
+**App menu bar:** Observe the target window with `scope: "menubar"` to get localized menu titles. Menu items in this view and in `scope: "menus"` show known shortcuts in `axText`, such as `shortcut=⇧⌘S`. The element records can include `cmdChar`, `cmdModifiers`, `cmdVirtualKey`, and `cmdGlyph`, when available.
 
 **Non-window Accessibility surfaces:** All four non-window AX scopes (`"extras"`, `"dock"`, `"notifications"`, `"menus"`) are Accessibility-only and reject `windowId`, `displayId`, `screenshot: true`, `ocr: true`, `saveImagePath`, `cropRef`, `cropRect`, `annotate: true`, `diffFromSnapshotId`, and `includeBrowserMetadata: true`.
 
 - **`scope: "extras"`:** Lists menu bar status items exposed by Accessibility; optionally filter by owner `pid` or `app`. Returns `snapshotId`, `elements` (with owner info and actions), and `unavailable` for unreadable owners.
-- **`scope: "dock"`:** Lists `com.apple.dock` `AXDockItem` entries with `role`, `subrole`, `title`, `badge` (`AXStatusLabel`, preserving `""` for dot badges and `null` when absent), `isRunning`, `url`, `hasShownMenu`, `enabled`, `actions`, and optional `frame`. Rejects `app` and `pid`.
+- **`scope: "dock"`:** Lists `com.apple.dock` `AXDockItem` entries with `role`, `subrole`, `title`, `badge` (`AXStatusLabel`, preserving `""` for dot badges and `null` when absent), `isRunning`, `url`, `hasShownMenu`, `enabled`, `actions`, and optional `frame`. When present, `axText` shows the `url=` as a local path or URL. Rejects `app` and `pid`.
 - **`scope: "notifications"`:** Walks active `com.apple.notificationcenterui` windows with `AXAttributedDescription` fallback and `subrole` preservation (never collapsing `AXNotificationCenter*` containers under `compact: true`). Returns `elements: []` with a retained `snapshotId` when idle. Rejects `app` and `pid`.
 - **`scope: "menus"`:** Finds currently open `AXMenu`s (context menus, popup menus, Dock item menus, status item menus, and open menu bar menus) across running apps plus `com.apple.dock`, or filtered by `app`/`pid`. Walks open menus and open submenus emitting `AXMenu` and `AXMenuItem` records (`markChar`, `cmdChar`/`cmdModifiers`/`cmdVirtualKey`/`cmdGlyph`, `hasSubmenu`, owner `pid`/`bundleId`/`appName`). Returns `elements: []` cleanly when no menus are open.
 
@@ -197,6 +201,8 @@ Execute one action (`action`) or a sequential batch of 1–25 actions (`actions`
 |                            | `open_file`         | `path`; optional `application`                                                                           | Open an existing local path with the default or explicitly selected app.                                                                                                                                                                                                                                                         |
 | **Shortcuts**              | `run_shortcut`      | `shortcut`; optional `inputPaths`, `outputPath`, `outputType`                                            | Run the named shortcut or identifier with existing input files. Specify an output type as a UTI. A requested output is published privately without overwrite and reported as `artifact` with path, bytes and SHA-256.                                                                                                            |
 | **Timing**                 | `sleep`             | `ms`                                                                                                     | Clamped to `0`–`5000` ms. Prefer `macuse_wait` for UI state changes.                                                                                                                                                                                                                                                             |
+
+If a paste is interrupted by a client disconnect or helper termination (`SIGTERM`), the helper attempts to restore the saved clipboard before exiting. If the clipboard's change count has changed, it leaves the newer clipboard contents in place.
 
 For these clipboard, Workspace and Shortcuts actions, use absolute or tilde-prefixed filesystem paths. A clipboard `fileURL` can also be a local file URL. For example, `{"type":"clipboard_write","items":[{"text":"Hello","html":"<b>Hello</b>"}]}` writes one item with two representations.
 

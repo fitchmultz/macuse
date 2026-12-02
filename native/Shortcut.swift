@@ -1,11 +1,10 @@
 import Foundation
 
 enum Shortcut {
-  // EOF and SIGTERM must still interrupt the helper when the main thread is busy.
   private static let lifecycle = DispatchQueue(label: "com.fitchmultz.macuse.shortcut")
   private static var active: (Process, StagedArtifact?)?
 
-  static func disconnect() -> Never {
+  static func terminateAndExit() -> Never {
     lifecycle.sync {
       if let (child, stage) = active {
         if child.isRunning { kill(child.processIdentifier, SIGKILL) }

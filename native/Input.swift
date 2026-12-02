@@ -221,32 +221,16 @@ private func keyPair(
           ? .html : NSPasteboard.PasteboardType("net.daringfireball.markdown"))
     else { throw RPCError(.actionFailed, "Cannot prepare rich pasteboard data.") }
   }
-  guard pb.changeCount == original else {
-    throw RPCError(.targetChanged, "Pasteboard changed while saving it.")
-  }
-  pb.clearContents()
-  let cleared = pb.changeCount
-  guard pb.writeObjects([incoming]) else {
-    if pb.changeCount == cleared && !saved.isEmpty { _ = pb.writeObjects(saved) }
-    throw RPCError(.actionFailed, "Cannot write temporary pasteboard.")
-  }
-  let owned = pb.changeCount
-  func restore() throws -> Bool {
-    guard pb.changeCount == owned else { return false }
-    pb.clearContents()
-    guard saved.isEmpty || pb.writeObjects(saved) else {
-      throw RPCError(.unknownOutcome, "Could not restore the saved pasteboard.")
-    }
-    return true
-  }
+  let restore = PendingPasteRestore.shared
+  try restore.writeTemporaryItem(incoming, to: pb, replacing: original, savedItems: saved)
   do {
     try await keyPair(CGKeyCode(kVK_ANSI_V), pid: pid, flags: .command)
     try await delay(ms: 150)
   } catch {
-    _ = try restore()
+    _ = try restore.restoreIfOwned()
     throw error
   }
-  return ["pasteboardRestored": try restore()]
+  return ["pasteboardRestored": try restore.restoreIfOwned()]
 }
 private typealias SetLocal = @convention(c) (CGEvent, CGPoint) -> Void
 private let setWindowLocation = dlsym(

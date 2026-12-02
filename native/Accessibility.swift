@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 
 func isSettable(_ el: AXUIElement, _ attribute: String) -> Bool {
   var b = DarwinBoolean(false)
@@ -410,6 +411,86 @@ struct WaitPredicate {
   }
 }
 
+enum AXText {
+  private static let shortcutGlyphs: [Int: String] = [
+    kMenuTabRightGlyph: "⇥", kMenuTabLeftGlyph: "⇤", kMenuEnterGlyph: "⌤",
+    kMenuSpaceGlyph: "␣", kMenuReturnGlyph: "↩", kMenuReturnR2LGlyph: "↩",
+    kMenuNonmarkingReturnGlyph: "↩", kMenuDeleteLeftGlyph: "⌫", kMenuDeleteRightGlyph: "⌦",
+    kMenuEscapeGlyph: "⎋", kMenuLeftArrowGlyph: "←", kMenuRightArrowGlyph: "→",
+    kMenuUpArrowGlyph: "↑", kMenuDownArrowGlyph: "↓",
+  ]
+
+  fileprivate static func shortcut(_ fields: Object) -> String? {
+    let char = fields["cmdChar"] as? String
+    let glyph = (fields["cmdGlyph"] as? NSNumber).flatMap { shortcutGlyphs[$0.intValue] }
+    let key: String
+    if let char, !char.isEmpty,
+      char.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) })
+    {
+      key = char == " " ? "␣" : char
+    } else if let glyph {
+      key = glyph
+    } else {
+      return nil
+    }
+    let modifiers = AXMenuItemModifiers(
+      rawValue: (fields["cmdModifiers"] as? NSNumber)?.uint32Value ?? 0)
+    var keys = ""
+    if modifiers.contains(.control) { keys += "⌃" }
+    if modifiers.contains(.option) { keys += "⌥" }
+    if modifiers.contains(.shift) { keys += "⇧" }
+    if !modifiers.contains(.noCommand) { keys += "⌘" }
+    return "shortcut=\(keys)\(key)"
+  }
+
+  fileprivate static func identifier(_ id: String?, label: String?) -> String? {
+    guard let id, !id.isEmpty, id != label else { return nil }
+    return "id=\(id.debugDescription)"
+  }
+
+  fileprivate static func flags(_ flags: [String], enabled: Bool?) -> String? {
+    let allFlags = flags + (enabled == false ? ["disabled"] : [])
+    return allFlags.isEmpty ? nil : "(\(allFlags.joined(separator: ", ")))"
+  }
+
+  static func treeLine(
+    ref: String, role: String, fields: Object, notificationContainer: Bool, frame: CGRect?,
+    indent: Int
+  ) -> String {
+    var parts = ["[\(ref)] \(role)"]
+    if notificationContainer, let subrole = fields["subrole"] as? String { parts.append(subrole) }
+    let label = (fields["title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+      ?? fields["description"] as? String
+    if let label { parts.append(label.debugDescription) }
+    if let id = identifier(fields["identifier"] as? String, label: label) { parts.append(id) }
+    if let value = fields["value"] {
+      parts.append("value=" + String(describing: value).debugDescription)
+    }
+    if role == kAXMenuItemRole, let shortcut = shortcut(fields) { parts.append(shortcut) }
+    var actions = fields["actions"] as? [String] ?? []
+    if fields["settable"] as? Bool == true { actions.append("settable") }
+    if fields["secure"] as? Bool == true { actions.append("secure") }
+    if let flags = flags(actions, enabled: fields["enabled"] as? Bool) { parts.append(flags) }
+    if let frame { parts.append("bounds=\(frame)") }
+    return String(repeating: "  ", count: indent) + parts.joined(separator: " ")
+  }
+
+  static func dockLine(ref: String, fields: Object, frame: CGRect?) -> String {
+    let label = fields["title"] as? String ?? fields["subrole"] as? String ?? kAXDockItemRole
+    var parts = ["[\(ref)] \(label)"]
+    if fields["isRunning"] as? Bool == true { parts.append("running") }
+    if let badge = fields["badge"] as? String { parts.append("badge=\(badge.debugDescription)") }
+    if let url = fields["url"] as? String, !url.isEmpty {
+      let displayURL = URL(string: url).flatMap { $0.isFileURL ? $0.path : nil } ?? url
+      parts.append("url=\(displayURL.debugDescription)")
+    }
+    if fields["hasShownMenu"] as? Bool == true { parts.append("menu") }
+    if let flags = flags(fields["actions"] as? [String] ?? [], enabled: nil) { parts.append(flags) }
+    if let frame { parts.append("bounds=\(frame)") }
+    return parts.joined(separator: " ")
+  }
+}
+
 private struct Tree {
   let projection: AXProjection, focused: AXUIElement?, menu: Bool, renderLines: Bool
   let markWindow: (root: AXUIElement, origin: CGPoint)?
@@ -547,16 +628,10 @@ private struct Tree {
       records.append(ObservedElement(ref: ref, stored: stored, fields: item))
       if isFocused { focusedRef = ref }
       if renderLines {
-        var parts = ["[\(ref)] \(role)"]
-        if notificationContainer, let subrole { parts.append(subrole) }
-        if let label = title.flatMap({ $0.isEmpty ? nil : $0 }) ?? desc {
-          parts.append(label.debugDescription)
-        }
-        if let value { parts.append("value=" + String(describing: value).debugDescription) }
-        let flags = actions + (settable ? ["settable"] : []) + (secure ? ["secure"] : [])
-        if !flags.isEmpty { parts.append("(" + flags.joined(separator: ", ") + ")") }
-        if projection.includeBounds, let frame { parts.append("bounds=\(frame)") }
-        lines.append(String(repeating: "  ", count: indent) + parts.joined(separator: " "))
+        lines.append(
+          AXText.treeLine(
+            ref: ref, role: role, fields: item, notificationContainer: notificationContainer,
+            frame: projection.includeBounds ? frame : nil, indent: indent))
       }
     }
     return visible
@@ -857,13 +932,7 @@ private func dockSnapshot(_ p: Object) throws -> SurfaceObservation {
       ]
       if bounds { record["frame"] = frame?.json }
       records.append(record)
-      var parts = ["[\(ref)] \(title ?? subrole ?? role)"]
-      if isRunning == true { parts.append("running") }
-      if let badge { parts.append("badge=\(badge.debugDescription)") }
-      if hasShownMenu { parts.append("menu") }
-      if !actions.isEmpty { parts.append("(\(actions.joined(separator: ", ")))") }
-      if bounds, let frame { parts.append("bounds=\(frame)") }
-      lines.append(parts.joined(separator: " "))
+      lines.append(AXText.dockLine(ref: ref, fields: record, frame: frame))
     }
   }
   return SurfaceObservation(
@@ -1112,9 +1181,11 @@ private func menusSnapshot(_ p: Object) throws -> SurfaceObservation {
         records.append(record)
         let label = [title, desc, id].compactMap { $0 }.first { !$0.isEmpty } ?? ""
         var parts = ["[\(ref)] \(kAXMenuItemRole) \(label.debugDescription)"]
+        if let id = AXText.identifier(id, label: label) { parts.append(id) }
         if let markChar, !markChar.isEmpty { parts.append("mark=\(markChar.debugDescription)") }
+        if let shortcut = AXText.shortcut(record) { parts.append(shortcut) }
         if hasSubmenu { parts.append("submenu") }
-        if !actions.isEmpty { parts.append("(\(actions.joined(separator: ", ")))") }
+        if let flags = AXText.flags(actions, enabled: enabled) { parts.append(flags) }
         if bounds, let frame { parts.append("bounds=\(frame)") }
         lines.append(String(repeating: "  ", count: indent + 1) + parts.joined(separator: " "))
       }
