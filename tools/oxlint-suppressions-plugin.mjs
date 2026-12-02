@@ -17,6 +17,7 @@ const SELF_TARGETS = new Set([NO_DISABLES_RULE, POLICY_NAMESPACE, `${POLICY_NAME
 const JS_FILE = /\.(?:[cm]?js|jsx)$/i;
 const TS_ESCAPE_COMMENT = /(?:^|\r?\n)[\s/*]*@ts-(?:ignore|nocheck|expect-error)/;
 const QX_JUSTIFICATION = /^(QX-\d{3}):\s+\S/u;
+const TWO_DASH_SEPARATOR = /^\s*oxlint-disable-next-line\s+\S+\s+--\s+/u;
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 function isRecord(value) {
@@ -222,7 +223,11 @@ function checkDirective(context, directive, state) {
     return;
   }
   const match = QX_JUSTIFICATION.exec(directive.justification);
-  if (match?.[1] === undefined || directive.value !== rule) {
+  if (
+    match?.[1] === undefined ||
+    directive.value !== rule ||
+    !TWO_DASH_SEPARATOR.test(directive.node.value)
+  ) {
     context.report({
       node: directive.node,
       message:

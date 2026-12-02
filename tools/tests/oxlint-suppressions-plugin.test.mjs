@@ -206,6 +206,18 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
         errors: [{ message: /Unrecorded or malformed lint directive/ }],
       },
       {
+        name: "multi-dash justification separator",
+        filename: "tools/example.mjs",
+        code: [
+          "function guarded(value) {",
+          "  // oxlint-disable-next-line no-param-reassign --- QX-900: Fixture operation.",
+          "  value.field = 1;",
+          "}",
+          "export { guarded };",
+        ].join("\n"),
+        errors: [{ message: /Unrecorded or malformed lint directive/ }],
+      },
+      {
         name: "unauthorized QX exception id",
         cwd: manifestDir,
         filename: "tools/bad.mjs",
