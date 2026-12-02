@@ -9,6 +9,7 @@
 
 ## Unreleased
 
+- Use background Accessibility actions and ref-based waits in out-of-process file picker sheets. Pointer actions return `unsupported_action`. Keyboard input requires verified frontmost key focus (MAC-220).
 - Add pure-background rich text and table/outline Accessibility controls: role-gated observation metadata (`characterCount`, `selectedRange`, `selectedText`, `rowCount`, `columnCount`, `index`, `selected`, `disclosing`, `disclosureLevel`), targeted UTF-16 text-slice reads via `macuse_observe` `textRange` (`AXStringForRange`, never reading secure fields), and Rung-1 actions `set_selected_range`, `select_rows`, and `set_disclosing` with readback verification (MAC-215).
 - Wait for child sheets, popovers, menu bar extras, Dock items, notifications, and open menus with `macuse_wait`. Known refs are checked directly; incomplete searches report `observation.truncated` on timeout (MAC-219).
 - Use global top-left coordinates for display bounds, show Accessibility identifiers, disabled controls, menu shortcuts and Dock URLs in observation text, and restore the clipboard on helper disconnect during a paste if it still owns the temporary contents (MAC-218).

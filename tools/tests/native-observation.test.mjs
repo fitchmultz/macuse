@@ -40,5 +40,6 @@ nodeTest(
       stdout,
       /Passed primary, above, below and side-by-side display coordinates, AX state, shortcuts and Dock URLs/u,
     );
+    assert.match(stdout, /Passed offline AX process pins/u);
   },
 );

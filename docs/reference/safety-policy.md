@@ -27,6 +27,7 @@ This policy governs `macuse` v1.0 across Pi, CLI, and MCP clients.
 ## Focus safety and honest reporting
 
 - `macuse` never warps the hardware cursor and never silently restores focus to hide an interruption.
+- File picker sheets hosted by another process accept background Accessibility actions. Pointer actions return `unsupported_action`, even with `allowFocus: true`. A new key press returns `focus_required` unless the host app is frontmost and the sheet has key focus.
 - `window_focus` and focus-promoting overrides require explicit `allowFocus: true`. Use `allowFocus: true` only when raising the target or changing key focus is covered by the user's authorization.
 - App menu commands (`select_menu` or acting on a menu command ref) check that the intended window can receive the command. Use the exact observed menu path and verify the effect after dispatch. For extras, use `press` or a named action advertised by the observed item; a status item may open system or privacy controls, and the user's authorization still determines what may change.
 - Every `macuse_act` step reports `focusBefore`, `focusAfter`, and `focusChanged`. Report observed focus changes honestly; equal before/after endpoints alone do not prove no transient interruption occurred, and macuse makes no universal focus-isolation guarantee across every macOS app.

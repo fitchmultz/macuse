@@ -216,6 +216,16 @@ Execute one action (`action`) or a sequential batch of 1–25 actions (`actions`
 
 If a paste is interrupted by a client disconnect or helper termination (`SIGTERM`), the helper attempts to restore the saved clipboard before exiting. If the clipboard's change count has changed, it leaves the newer clipboard contents in place.
 
+### File picker sheets
+
+For a file picker sheet backed by `openAndSavePanelService`, observe the sheet by its own `windowId`. Use fresh refs for background Accessibility actions such as `press` and `set_value`, even when the control belongs to the panel service.
+
+`click`, `drag`, and `scroll` return `unsupported_action` for these sheets. `key`, `type`, and `paste` require the host app to be frontmost and the sheet to have key focus before each key press. Pass `allowFocus: true` only if you are authorized to bring the sheet forward. Run `node tools/validate-xpc-sheet.mjs` on a Mac with Accessibility access to validate a sandboxed file picker without taking focus.
+
+Closing a background sheet can change the host's `targetFocusedWindowId` and report `focusChanged: true`. Check `frontmostPid` and `frontmostWindowId` to see whether desktop focus also changed.
+
+### Clipboard, Workspace, and Shortcuts
+
 For these clipboard, Workspace and Shortcuts actions, use absolute or tilde-prefixed filesystem paths. A clipboard `fileURL` can also be a local file URL. For example, `{"type":"clipboard_write","items":[{"text":"Hello","html":"<b>Hello</b>"}]}` writes one item with two representations.
 
 `open_url` and `open_file` request no activation or system prompts. A named app, bundle ID or explicit app path that cannot be resolved is an error, never a fallback to the default handler. Success reports the receiving PID, bundle ID, focus evidence, and `verified: false`; verify the effect separately. Targetless global-only batches cannot request post-action observation, screenshot or OCR unless they include `launch_app`; passing an explicit `windowId`, `pid`, `app`, or window `snapshotId` still allows post-action observation. Mixed batches preserve the original window pin.
