@@ -708,6 +708,12 @@ private func connect(_ path: String) -> Int32 {
   guard rc == 0 else { exit(1) }
   return fd
 }
+private func disconnectAndExit() -> Never {
+  // EOF and SIGTERM must still interrupt the helper when the main thread is busy.
+  PendingPasteRestore.shared.restoreOnDisconnect()
+  Shortcut.terminateAndExit()
+}
+
 private func lines(_ fd: Int32) -> AsyncStream<Data> {
   AsyncStream { continuation in
     DispatchQueue.global().async {
@@ -716,7 +722,7 @@ private func lines(_ fd: Int32) -> AsyncStream<Data> {
       while true {
         let n = Darwin.read(fd, &bytes, bytes.count)
         if n < 0 && errno == EINTR { continue }
-        guard n > 0 else { Shortcut.disconnect() }
+        guard n > 0 else { disconnectAndExit() }
         buffer.append(contentsOf: bytes[..<n])
         while let newline = buffer.firstIndex(of: 10) {
           continuation.yield(Data(buffer[..<newline]))
@@ -737,7 +743,7 @@ private func emit(_ response: Object, _ fd: Int32) {
     while offset < raw.count {
       let n = Darwin.write(fd, raw.baseAddress?.advanced(by: offset), raw.count - offset)
       if n < 0 && errno == EINTR { continue }
-      guard n > 0 else { exit(0) }
+      guard n > 0 else { disconnectAndExit() }
       offset += n
     }
   }
@@ -747,7 +753,7 @@ private func emit(_ response: Object, _ fd: Int32) {
     signal(SIGPIPE, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
     let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
-    termination.setEventHandler { Shortcut.disconnect() }
+    termination.setEventHandler { disconnectAndExit() }
     termination.resume()
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)

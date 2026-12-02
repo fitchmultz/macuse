@@ -33,5 +33,9 @@ nodeTest(
       stdout,
       /Passed named pasteboard formats, item ordering, atomic preparation and private exports/u,
     );
+    assert.match(
+      stdout,
+      /Passed interrupted paste restoration on a background queue and preservation of a newer copy/u,
+    );
   },
 );

@@ -16,7 +16,7 @@ private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throw
 }
 
 @main enum ClipboardWorkspaceTest {
-  @MainActor static func main() throws {
+  @MainActor static func main() async throws {
     let board = NSPasteboard(name: .init("macuse-test-\(UUID().uuidString)"))
     defer { board.releaseGlobally() }
     let dir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
@@ -92,5 +92,42 @@ private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throw
       "Wrong itemIndex")
     try expectFailure(.targetNotFound) { _ = try readClipboard(["format": "html"], from: board) }
     print("Passed named pasteboard formats, item ordering, atomic preparation and private exports")
+    try await checkInterruptedPaste(on: board, changed: false)
+    try await checkInterruptedPaste(on: board, changed: true)
+    print("Passed interrupted paste restoration on a background queue and preservation of a newer copy")
+  }
+
+  @MainActor private static func checkInterruptedPaste(on board: NSPasteboard, changed: Bool)
+    async throws
+  {
+    board.clearContents()
+    try check(board.setString("original", forType: .string), "Couldn't write original text")
+    let original = board.changeCount
+    let saved = NSPasteboardItem()
+    try check(saved.setString("original", forType: .string), "Couldn't prepare original text")
+    let incoming = NSPasteboardItem()
+    try check(incoming.setString("temporary", forType: .string), "Couldn't prepare temporary text")
+    let restore = PendingPasteRestore()
+    try restore.writeTemporaryItem(incoming, to: board, replacing: original, savedItems: [saved])
+    let owned = board.changeCount
+    try check(owned != original, "Temporary write didn't take ownership")
+    try check(board.string(forType: .string) == "temporary", "Temporary write failed")
+    if changed {
+      board.clearContents()
+      try check(board.setString("new copy", forType: .string), "Couldn't write new copy")
+      try check(board.changeCount != owned, "New copy didn't take ownership")
+    }
+    let before = board.changeCount
+    await withCheckedContinuation { continuation in
+      DispatchQueue.global().async {
+        restore.restoreOnDisconnect()
+        continuation.resume()
+      }
+    }
+    try check(
+      board.string(forType: .string) == (changed ? "new copy" : "original"),
+      changed ? "Interrupted restore replaced a newer copy" : "Interrupted restore lost original text")
+    try check((board.changeCount == before) == changed, "Unexpected restore write")
+    try check(try !restore.restoreIfOwned(), "Pending paste was restored more than once")
   }
 }

@@ -2,6 +2,64 @@ import AppKit
 import CryptoKit
 import ImageIO
 import UniformTypeIdentifiers
+import os
+
+struct PendingPasteRestore {
+  static let shared = Self()
+
+  private struct Pending {
+    let board: NSPasteboard, ownedChangeCount: Int, savedItems: [NSPasteboardItem]
+  }
+
+  private struct State {
+    var pending: Pending?
+    var disconnecting = false
+
+    mutating func restoreIfOwned() throws -> Bool {
+      let restore = pending
+      pending = nil
+      guard let restore, restore.board.changeCount == restore.ownedChangeCount else { return false }
+      restore.board.clearContents()
+      guard restore.savedItems.isEmpty || restore.board.writeObjects(restore.savedItems) else {
+        throw RPCError(.unknownOutcome, "Could not restore the saved pasteboard.")
+      }
+      return true
+    }
+  }
+
+  private let state = OSAllocatedUnfairLock(uncheckedState: State())
+
+  func writeTemporaryItem(
+    _ incoming: NSPasteboardItem, to board: NSPasteboard, replacing originalChangeCount: Int,
+    savedItems: [NSPasteboardItem]
+  ) throws {
+    try state.withLockUnchecked { state in
+      guard !state.disconnecting else { throw CancellationError() }
+      guard board.changeCount == originalChangeCount else {
+        throw RPCError(.targetChanged, "Pasteboard changed while saving it.")
+      }
+      let owned = board.clearContents()
+      state.pending = Pending(board: board, ownedChangeCount: owned, savedItems: savedItems)
+      guard board.writeObjects([incoming]) else {
+        _ = try? state.restoreIfOwned()
+        throw RPCError(.actionFailed, "Cannot write temporary pasteboard.")
+      }
+      state.pending = Pending(board: board, ownedChangeCount: board.changeCount, savedItems: savedItems)
+    }
+  }
+
+  func restoreIfOwned() throws -> Bool {
+    try state.withLockUnchecked { try $0.restoreIfOwned() }
+  }
+
+  func restoreOnDisconnect() {
+    // Hold the lock through the restore so exit cannot interrupt an in-flight normal restore.
+    state.withLockUnchecked { state in
+      state.disconnecting = true
+      _ = try? state.restoreIfOwned()
+    }
+  }
+}
 
 func localPath(_ path: String) throws -> URL {
   let expanded = (path as NSString).expandingTildeInPath
