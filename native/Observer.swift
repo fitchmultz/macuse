@@ -7,6 +7,17 @@ struct AXWatch: Hashable {
   static func on(_ pid: pid_t, _ element: AXUIElement, _ notifications: [String]) -> [Self] {
     notifications.map { Self(pid: pid, element: element, notification: $0) }
   }
+
+  static func childWindows(pid: pid_t, parent: AXUIElement?, child: AXUIElement?) -> [Self] {
+    [AXUIElementCreateApplication(pid), parent, child].compactMap { $0 }.flatMap {
+      on(
+        pid, $0,
+        [
+          kAXSheetCreatedNotification, kAXWindowCreatedNotification,
+          kAXCreatedNotification, kAXUIElementDestroyedNotification,
+        ])
+    }
+  }
 }
 
 /// One request owns the observer, its callback context and its single stream consumer.

@@ -484,6 +484,37 @@ nodeTest("clipboard cards omit payloads in previews but preserve read failures",
   }
 });
 
+nodeTest("wait cards show the surface or child role and flag incomplete timeout scans", () => {
+  const timeout = {
+    content: [],
+    isError: false,
+    details: {
+      macuse: {
+        matched: false,
+        observation: { truncated: true },
+      },
+    },
+  };
+  const surface = renderCard(
+    "macuse_wait",
+    { scope: "menus", condition: { kind: "element_absent" } },
+    timeout,
+  );
+  assert.match(surface, /open menus/);
+  assert.match(surface, /Condition not met.*\[truncated\]/);
+  const child = renderCard(
+    "macuse_wait",
+    { windowId: 7, condition: { kind: "window_present", role: "AXSheet" } },
+    {
+      content: [],
+      isError: false,
+      details: { macuse: { matched: true, observation: { truncated: true } } },
+    },
+  );
+  assert.match(child, /window_present.*AXSheet/);
+  assert.doesNotMatch(child, /\[truncated\]/);
+});
+
 nodeTest("extras cards show the scope, item count, and owner without window metadata", () => {
   const scope = "extras";
   const owner = { appName: "Fixture", pid: 42 };

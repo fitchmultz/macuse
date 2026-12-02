@@ -31,29 +31,26 @@ async function waitState(fixture, predicate) {
   return state;
 }
 
-/** @param {MacuseSession} session @param {number} pid @param {string} role */
-async function waitForSurfaceWindow(session, pid, role) {
-  const end = Date.now() + 3000;
-  do {
-    const listing = await checked(session, "macuse_list", { pid, includeApps: false });
-    const match = records(listing.windows).find((w) => w.role === role);
-    if (match !== undefined && typeof match.windowId === "number") {
-      return match;
-    }
-    await delay(40);
-  } while (Date.now() < end);
-  assert.fail(`Expected ${role} window for PID ${pid}`);
+/** @param {MacuseSession} session @param {Record<string, unknown>} input */
+async function waitForObservation(session, input) {
+  const wait = await checked(session, "macuse_wait", { ...input, timeoutMs: 3000 });
+  assert.equal(wait.matched, true, JSON.stringify(wait.observation));
+  assert.ok(isObject(wait.observation));
+  return wait.observation;
 }
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
 export async function validateSheetSurface(session, pinned, fixture) {
   const opened = await pinned.act({ type: "press", ref: pinned.ref("agent-sheet-button") });
   assert.equal(opened.isError, false, JSON.stringify(opened.details.macuse));
-  await waitState(fixture, (s) => s.windowB.sheetOpen);
-  const sheet = await waitForSurfaceWindow(session, fixture.pid, "AXSheet");
+  const obs = await waitForObservation(session, {
+    ...pinned.target,
+    condition: { kind: "window_present", role: "AXSheet" },
+  });
+  const sheet = obs.window;
+  assert.ok(isObject(sheet) && sheet.role === "AXSheet" && typeof sheet.windowId === "number");
   assert.equal(sheet.parentWindowId, pinned.target.windowId);
   assert.notEqual(sheet.windowId, pinned.target.windowId);
-  const obs = await checked(session, "macuse_observe", { windowId: sheet.windowId });
   const elements = records(obs.elements);
   const inputRef = elements.find((el) => el.identifier === "sheet-input")?.ref;
   const confirmRef = elements.find((el) => el.identifier === "sheet-confirm-button")?.ref;
@@ -69,6 +66,10 @@ export async function validateSheetSurface(session, pinned, fixture) {
       { type: "press", ref: confirmRef },
     ],
   });
+  await waitForObservation(session, {
+    ...pinned.target,
+    condition: { kind: "window_absent", role: "AXSheet" },
+  });
   const state = await waitState(
     fixture,
     (s) => !s.windowB.sheetOpen && s.windowB.sheetConfirmCount === 1,
@@ -81,11 +82,16 @@ export async function validateSheetSurface(session, pinned, fixture) {
 export async function validatePopoverSurface(session, pinned, fixture) {
   const opened = await pinned.act({ type: "press", ref: pinned.ref("agent-popover-button") });
   assert.equal(opened.isError, false, JSON.stringify(opened.details.macuse));
-  await waitState(fixture, (s) => s.windowB.popoverOpen);
-  const popover = await waitForSurfaceWindow(session, fixture.pid, "AXPopover");
+  const obs = await waitForObservation(session, {
+    ...pinned.target,
+    condition: { kind: "window_present", role: "AXPopover" },
+  });
+  const popover = obs.window;
+  assert.ok(
+    isObject(popover) && popover.role === "AXPopover" && typeof popover.windowId === "number",
+  );
   assert.equal(popover.parentWindowId, pinned.target.windowId);
   assert.notEqual(popover.windowId, pinned.target.windowId);
-  const obs = await checked(session, "macuse_observe", { windowId: popover.windowId });
   const actionRef = records(obs.elements).find(
     (el) => el.identifier === "popover-action-button",
   )?.ref;
@@ -97,6 +103,10 @@ export async function validatePopoverSurface(session, pinned, fixture) {
     safetyNote: "Press only the disposable fixture popover button once.",
     action: { type: "press", ref: actionRef },
   });
+  await waitForObservation(session, {
+    ...pinned.target,
+    condition: { kind: "window_absent", role: "AXPopover" },
+  });
   await waitState(fixture, (s) => !s.windowB.popoverOpen && s.windowB.popoverActionCount === 1);
   return { popoverWindowId: popover.windowId };
 }
@@ -105,22 +115,13 @@ export async function validatePopoverSurface(session, pinned, fixture) {
 export async function validateOpenMenuSurface(session, pinned, fixture) {
   const opened = await pinned.act({ type: "press", ref: pinned.ref("agent-menu-button") });
   assert.equal(opened.isError, false, JSON.stringify(opened.details.macuse));
-  const end = Date.now() + 3000;
-  /** @type {Record<string, unknown> | undefined} */
-  let snap;
-  /** @type {Record<string, unknown> | undefined} */
-  let item;
-  while (Date.now() < end) {
-    snap = await checked(session, "macuse_observe", { scope: "menus", pid: fixture.pid });
-    item = records(snap.elements).find(
-      (el) => el.role === "AXMenuItem" && el.title === "Popup Action",
-    );
-    if (item !== undefined) {
-      break;
-    }
-    await delay(40);
-  }
-  assert.ok(snap !== undefined && item !== undefined && typeof item.ref === "string");
+  const snap = await waitForObservation(session, {
+    scope: "menus",
+    pid: fixture.pid,
+    condition: { kind: "element_present", role: "AXMenuItem", title: "Popup Action" },
+  });
+  const item = snap.element;
+  assert.ok(isObject(item) && typeof item.ref === "string");
   assert.equal(item.cmdChar, "K");
   const submenuItem = records(snap.elements).find(
     (el) => el.role === "AXMenuItem" && el.title === "Popup Submenu",
@@ -132,6 +133,10 @@ export async function validateOpenMenuSurface(session, pinned, fixture) {
     allowMutating: true,
     safetyNote: "Press only the disposable fixture popup menu item once.",
     action: { type: "press", ref: item.ref },
+  });
+  await waitForObservation(session, {
+    condition: { kind: "element_absent", ref: item.ref, snapshotId: snap.snapshotId },
+    includeAx: false,
   });
   const state = await waitState(fixture, (s) => s.windowB.popupMenuCount === 1);
   assert.equal(state.windowB.lastPopupCommand, "Popup Action");

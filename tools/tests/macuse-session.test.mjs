@@ -654,6 +654,12 @@ nodeTest("primary tool schemas remain plain root objects with the 8 observe scop
   const { primaryTools, tools } = await import("../../lib/tools.mjs");
   assert.equal(primaryTools.length, 5);
   assert.equal(tools.length, 13);
+  const wait = primaryTools.find((spec) => spec.name === "macuse_wait");
+  assert.deepEqual(wait?.inputSchema.properties.scope, {
+    type: "string",
+    enum: ["window", "extras", "dock", "notifications", "menus"],
+    default: "window",
+  });
   for (const spec of tools) {
     assert.equal(spec.inputSchema.type, "object", spec.name);
     assert.equal("anyOf" in spec.inputSchema, false, spec.name);
@@ -666,6 +672,52 @@ nodeTest("primary tool schemas remain plain root objects with the 8 observe scop
     default: "window",
   });
 });
+
+nodeTest("wait forwards child-window selectors and surface element conditions", async () => {
+  const { session, calls } = fixture({ matched: true });
+  const inputs = [
+    { windowId: 42, condition: { kind: "window_present", role: "AXSheet", title: "Save" } },
+    { pid: 42, condition: { kind: "window_absent", role: "AXPopover" } },
+    { scope: "extras", app: "Fixture", condition: { kind: "element_enabled" } },
+    { scope: "menus", pid: 42, condition: { kind: "element_absent", title: "Copy" } },
+    { scope: "dock", condition: { kind: "element_present", role: "AXDockItem" } },
+    { scope: "notifications", condition: { kind: "element_value", value: "Ready" } },
+    { condition: { kind: "element_absent", ref: "e2", snapshotId: "surface-snapshot" } },
+  ];
+  for (const input of inputs) {
+    assert.equal((await session.callTool("macuse_wait", input)).isError, false);
+  }
+  assert.deepEqual(
+    calls,
+    inputs.map((params) => ({ method: "wait", params })),
+  );
+});
+
+nodeTest(
+  "surface waits refuse window conditions, capture and invalid targets before dispatch",
+  async () => {
+    const { session, calls } = fixture({});
+    const condition = { kind: "element_present" };
+    for (const scope of ["extras", "menus", "dock", "notifications"]) {
+      for (const invalid of [
+        ...["window_present", "window_absent", "title_contains", "document_contains"].map(
+          (kind) => ({
+            condition: { kind, text: "Fixture" },
+          }),
+        ),
+        { windowId: 7 },
+        { screenshot: true },
+        { ocr: true },
+        { saveImagePath: "surface.png" },
+        ...(scope === "dock" || scope === "notifications" ? [{ pid: 42 }, { app: "Fixture" }] : []),
+      ]) {
+        const result = await session.callTool("macuse_wait", { scope, condition, ...invalid });
+        assert.equal(result.details.macuse.outcome, "not_dispatched", JSON.stringify(invalid));
+      }
+    }
+    assert.deepEqual(calls, []);
+  },
+);
 
 nodeTest("the session forwards dock, notifications, and menus surface observations", async () => {
   const { session, calls } = fixture({

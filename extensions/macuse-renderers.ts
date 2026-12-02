@@ -96,8 +96,13 @@ const callOperation = (args: Evidence | undefined, action: Evidence | undefined)
   if (batch.length === 1 && isRecord(first)) {
     return actionLabel(first, "path") ?? "";
   }
-  const operation =
-    actionLabel(action, "path") ?? stringField(recordField(args, "condition"), "kind");
+  const condition = recordField(args, "condition");
+  if (condition !== undefined) {
+    return [observeOperation(args), stringField(condition, "kind"), stringField(condition, "role")]
+      .filter(Boolean)
+      .join(" ");
+  }
+  const operation = actionLabel(action, "path");
   if (operation !== undefined) {
     return operation;
   }
@@ -131,7 +136,8 @@ const resultStatus = (meta: Evidence, theme: Theme, isError: boolean): string =>
     return theme.fg("error", "✗ failed");
   }
   if (booleanField(meta, "matched") === false) {
-    return theme.fg("warning", "Condition not met");
+    const truncated = recordField(meta, "observation")?.truncated === true ? " [truncated]" : "";
+    return theme.fg("warning", `Condition not met${truncated}`);
   }
   return theme.fg(
     "success",
