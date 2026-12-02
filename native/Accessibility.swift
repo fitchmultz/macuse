@@ -2,6 +2,11 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
+func axPid(_ el: AXUIElement) -> pid_t? {
+  var pid: pid_t = 0
+  return AXUIElementGetPid(el, &pid) == .success && pid > 0 ? pid : nil
+}
+
 func isSettable(_ el: AXUIElement, _ attribute: String) -> Bool {
   var b = DarwinBoolean(false)
   return AXUIElementIsAttributeSettable(el, attribute as CFString, &b) == .success && b.boolValue
@@ -118,6 +123,31 @@ func resolveMenuCommand(path: [String], pid: pid_t) throws -> (
 
 struct StoredElement {
   let el: AXUIElement, role: String, enabled: Bool?, secure: Bool, inWebArea: Bool
+  let pid: pid_t, birthToken: String?
+
+  init(
+    el: AXUIElement, role: String, enabled: Bool?, secure: Bool, inWebArea: Bool,
+    hostPid: pid_t, remoteBirths: inout [pid_t: String?]
+  ) {
+    self.el = el
+    self.role = role
+    self.enabled = enabled
+    self.secure = secure
+    self.inWebArea = inWebArea
+    pid = axPid(el) ?? 0
+    if pid > 0 && pid != hostPid {
+      if remoteBirths[pid] == nil {
+        remoteBirths[pid] = .some(try? processBirthToken(pid: pid))
+      }
+      birthToken = remoteBirths[pid] ?? nil
+    } else {
+      birthToken = nil
+    }
+  }
+
+  fileprivate func hasLiveProcess(hostPid: pid_t) -> Bool {
+    axPid(el) == pid && (pid == hostPid || birthToken.map { processAlive(pid, birth: $0) } == true)
+  }
 }
 extension CGRect {
   var isMeasurable: Bool {
@@ -247,11 +277,12 @@ struct WindowSnapshot {
   {
     try validate(w)
     let e = try element(ref)
-    var pid: pid_t = 0
-    guard AXUIElementGetPid(e.el, &pid) == .success, pid == w.pid,
+    guard e.hasLiveProcess(hostPid: w.pid),
       ax(e.el, kAXRoleAttribute) as? String == e.role,
       ax(e.el, kAXEnabledAttribute) as? Bool == e.enabled, isSecure(e.el) == e.secure
-    else { throw RPCError(.targetChanged, "Element role, security or enabled state changed.") }
+    else {
+      throw RPCError(.targetChanged, "Element process, role, security or enabled state changed.")
+    }
     try validateMembership(e.el, w)
     if enabledRequired && e.enabled == false {
       throw RPCError(.unsupportedAction, "Element is disabled.")
@@ -304,15 +335,14 @@ struct SurfaceSnapshot {
     }
     let owner = item.owner
     try validateOwner(owner, pidFilter: pidFilter)
-    try validateMembership(item)
     let entry = item.stored
-    var pid: pid_t = 0
-    guard AXUIElementGetPid(entry.el, &pid) == .success, pid == owner.pid,
+    guard entry.hasLiveProcess(hostPid: owner.pid),
       try readAX(entry.el, kAXRoleAttribute) as? String == entry.role,
       try readAX(entry.el, kAXSubroleAttribute) as? String == item.subrole,
       try readAX(entry.el, kAXEnabledAttribute) as? Bool == entry.enabled,
       isSecure(entry.el) == entry.secure
     else { throw RPCError(.targetChanged, "Surface element identity or state changed.") }
+    try validateMembership(item)
     if enabledRequired && entry.enabled == false {
       throw RPCError(.unsupportedAction, "Surface element is disabled.")
     }
@@ -555,6 +585,8 @@ enum AXText {
 private struct Tree {
   let projection: AXProjection, focused: AXUIElement?, menu: Bool, renderLines: Bool
   let markWindow: (root: AXUIElement, origin: CGPoint)?
+  let hostPid: pid_t
+  private var remoteBirths = [pid_t: String?]()
   var predicate: WaitPredicate?
   private(set) var projectedCount = 0
   let refOffset: Int, maxRecords: Int
@@ -565,7 +597,7 @@ private struct Tree {
 
   init(
     projection: AXProjection, focused: AXUIElement?, menu: Bool, renderLines: Bool,
-    markWindow: (root: AXUIElement, origin: CGPoint)?,
+    markWindow: (root: AXUIElement, origin: CGPoint)?, hostPid: pid_t,
     predicate: WaitPredicate? = nil,
     refOffset: Int = 0, maxRecords: Int? = nil
   ) {
@@ -574,6 +606,7 @@ private struct Tree {
     self.menu = menu
     self.renderLines = renderLines
     self.markWindow = markWindow
+    self.hostPid = hostPid
     self.predicate = predicate
     self.refOffset = refOffset
     self.maxRecords = maxRecords ?? projection.maxElements
@@ -690,7 +723,8 @@ private struct Tree {
         marks.append(ScreenshotMark(ref: ref, frame: bounds))
       }
       let stored = StoredElement(
-        el: el, role: role, enabled: enabled, secure: secure, inWebArea: inWeb)
+        el: el, role: role, enabled: enabled, secure: secure, inWebArea: inWeb,
+        hostPid: hostPid, remoteBirths: &remoteBirths)
       var item: Object = [
         "role": role, "actions": actions, "settable": settable, "secure": secure,
         "inWebArea": inWeb, "enabled": nullable(enabled),
@@ -812,25 +846,22 @@ enum WaitRef {
   func evaluate(_ predicate: WaitPredicate, window: NativeWindow? = nil, pidFilter: pid_t? = nil)
     throws -> WaitMatch
   {
-    let pid: pid_t
     switch self {
     case .window(let snapshot, _):
       guard let window else { throw RPCError(.targetChanged, "Snapshot window disappeared.") }
       try snapshot.validate(window)
-      pid = window.pid
+      guard stored.hasLiveProcess(hostPid: window.pid) else { return (nil, nil, false) }
       do { try snapshot.validateMembership(element, window) } catch let error as RPCError
         where error.code == .targetChanged
       { return (nil, nil, false) }
     case .surface(let snapshot, let item):
       try snapshot.validateOwner(item.owner, pidFilter: pidFilter)
-      pid = item.owner.pid
+      guard stored.hasLiveProcess(hostPid: item.owner.pid) else { return (nil, nil, false) }
       do { try snapshot.validateMembership(item, direct: true) } catch let error as RPCError
         where error.code == .targetChanged
       { return (nil, nil, false) }
     }
-    var livePID: pid_t = 0
-    guard AXUIElementGetPid(element, &livePID) == .success, livePID == pid,
-      let role = ax(element, kAXRoleAttribute) as? String, predicate.accepts(role: role)
+    guard let role = ax(element, kAXRoleAttribute) as? String, predicate.accepts(role: role)
     else { return (nil, nil, false) }
     let title = ax(element, kAXTitleAttribute) as? String
     let desc = axDescription(element)
@@ -854,7 +885,7 @@ enum WaitRef {
 func waitMatch(_ predicate: WaitPredicate, in w: NativeWindow) throws -> WaitMatch {
   let tree = try Tree(
     projection: AXProjection(["compact": false]), focused: nil, menu: false,
-    renderLines: false, markWindow: nil, predicate: predicate
+    renderLines: false, markWindow: nil, hostPid: w.pid, predicate: predicate
   )
   .collect(root: w.el, window: w, web: false, manual: false)
   let first = tree.records.first
@@ -948,6 +979,7 @@ private func extrasSnapshot(_ p: Object) throws -> SurfaceObservation {
   var refs = [String: SurfaceItem]()
   var lines = ["Extras"]
   var truncated = false
+  var remoteBirths = [pid_t: String?]()
   inventory: for owner in owners {
     do {
       for el in try extrasItems(under: owner.root) {
@@ -972,7 +1004,8 @@ private func extrasSnapshot(_ p: Object) throws -> SurfaceObservation {
         refs[ref] = SurfaceItem(
           owner: owner,
           stored: StoredElement(
-            el: el, role: role, enabled: enabled, secure: isSecure(el), inWebArea: false),
+            el: el, role: role, enabled: enabled, secure: isSecure(el), inWebArea: false,
+            hostPid: owner.pid, remoteBirths: &remoteBirths),
           subrole: subrole)
         var record: Object = [
           "ref": ref, "pid": owner.pid, "bundleId": nullable(owner.bundleId),
@@ -1016,6 +1049,7 @@ private func dockSnapshot(_ p: Object) throws -> SurfaceObservation {
   var refs = [String: SurfaceItem]()
   var lines = ["Dock"]
   var truncated = false
+  var remoteBirths = [pid_t: String?]()
   inventory: for list in lists {
     let owner = SurfaceOwner(
       pid: pid, birth: birth, bundleId: dock.bundleIdentifier, appName: dock.localizedName,
@@ -1046,7 +1080,8 @@ private func dockSnapshot(_ p: Object) throws -> SurfaceObservation {
       refs[ref] = SurfaceItem(
         owner: owner,
         stored: StoredElement(
-          el: el, role: role, enabled: enabled, secure: isSecure(el), inWebArea: false),
+          el: el, role: role, enabled: enabled, secure: isSecure(el), inWebArea: false,
+          hostPid: pid, remoteBirths: &remoteBirths),
         subrole: subrole)
       let frame = bounds ? axFrame(el) : nil
       var record: Object = [
@@ -1097,7 +1132,7 @@ private func notificationsSnapshot(_ p: Object) throws -> SurfaceObservation {
       pid: pid, birth: birth, bundleId: nc.bundleIdentifier, appName: nc.localizedName, root: win)
     var tree = Tree(
       projection: projection, focused: focused, menu: false, renderLines: true, markWindow: nil,
-      refOffset: records.count, maxRecords: remaining)
+      hostPid: pid, refOffset: records.count, maxRecords: remaining)
     tree.walk(win, depth: 0, indent: 0, web: false)
     if tree.truncated { truncated = true }
     for obs in tree.records {
@@ -1201,6 +1236,7 @@ private func menusSnapshot(_ p: Object) throws -> SurfaceObservation {
   var unavailable = [Object]()
   var truncated = false
   var seen = Set<AXUIElement>()
+  var remoteBirths = [pid_t: String?]()
 
   func walkMenu(_ menuEl: AXUIElement, owner: SurfaceOwner, depth: Int, indent: Int) {
     guard seen.insert(menuEl).inserted else { return }
@@ -1225,7 +1261,7 @@ private func menusSnapshot(_ p: Object) throws -> SurfaceObservation {
         owner: owner,
         stored: StoredElement(
           el: menuEl, role: kAXMenuRole, enabled: menuEnabled, secure: isSecure(menuEl),
-          inWebArea: false),
+          inWebArea: false, hostPid: owner.pid, remoteBirths: &remoteBirths),
         subrole: menuSubrole)
       let frame = bounds ? axFrame(menuEl) : nil
       var record: Object = [
@@ -1286,7 +1322,7 @@ private func menusSnapshot(_ p: Object) throws -> SurfaceObservation {
           owner: owner,
           stored: StoredElement(
             el: child, role: kAXMenuItemRole, enabled: enabled, secure: isSecure(child),
-            inWebArea: false),
+            inWebArea: false, hostPid: owner.pid, remoteBirths: &remoteBirths),
           subrole: subrole)
         let frame = bounds ? axFrame(child) : nil
         var record: Object = [
@@ -1377,6 +1413,9 @@ func snapshot(
     if baseline != nil {
       try old.validateDiffTarget(w, menuRoot: menuRoot)
       entry = try old.element(ref)
+      guard entry.hasLiveProcess(hostPid: w.pid) else {
+        throw RPCError(.targetChanged, "Root element process changed. Observe again.")
+      }
       try old.validateMembership(entry.el, w)
     } else {
       entry = try old.resolve(ref, w, enabledRequired: false)
@@ -1405,7 +1444,7 @@ func snapshot(
   }
   let base = Tree(
     projection: projection, focused: axElement(app, kAXFocusedUIElementAttribute),
-    menu: menu, renderLines: baseline == nil, markWindow: markWindow)
+    menu: menu, renderLines: baseline == nil, markWindow: markWindow, hostPid: w.pid)
   let tree = try base.collect(root: root, window: w, web: web, manual: p.flag("enableManualAX"))
   let observed = WindowSnapshot(
     pid: w.pid, birthToken: w.birth, windowId: wid,

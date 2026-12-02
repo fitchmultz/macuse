@@ -85,6 +85,8 @@ Routes window-local `CGEvent`s directly to the target PID (`postToPid`) without 
 
 **Same-app key-window guard:** If the target app is currently frontmost and `windowId` is _not_ its focused window, left `click` and `drag` fail closed with `focus_required` unless `allowFocus: true` (preventing an unexpected key-window switch). Prefer Rung 1 (`press`) or `scroll` / right-click when working in a background window of the user's active app. Coordinates are window-local logical points (same space as OCR `frame`/`center` and `window.frame` size).
 
+**Remote file pickers:** Out-of-process file picker sheets return `unsupported_action` for `click`, `drag`, and `scroll`. Observe the sheet by its own `windowId` and use background Accessibility actions such as `press` or `set_value` on its refs.
+
 ### 3. Keyboard & clipboard-restoring paste (strictly focus-guarded)
 
 - `type` (`{ type: "type", text, ref? }`) — Full Unicode text via `keyboardSetUnicodeString`.
@@ -92,6 +94,8 @@ Routes window-local `CGEvent`s directly to the target PID (`postToPid`) without 
 - `paste` (`{ type: "paste", text, format?: "text"|"md"|"html", ref? }`) — Snapshots `NSPasteboard.general`, pastes via Cmd+V, and restores the original clipboard if unchanged (`pasteboardRestored`).
 
 **Leak prevention:** If the target app has a focused window other than your pinned `windowId`, or if `ref` does not match `AXFocusedUIElement`, keyboard/paste fails with `focus_required` so keystrokes never leak into the user's window. Prefer `set_value` / `set_selected_text` (Rung 1) or `agent_browser` for web pages. Pass `allowFocus: true` (which raises and verifies key focus before typing) only when foregrounding is authorized.
+
+For an out-of-process file picker, `key`, `type`, and `paste` also require the host app to be frontmost and the sheet to have key focus before each key press.
 
 ### 4. Occlusion-proof screenshots & Apple Vision OCR
 

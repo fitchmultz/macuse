@@ -2,12 +2,31 @@ import AppKit
 import Carbon.HIToolbox
 
 @main enum NativeObservationTest {
-  static func main() {
+  static func main() throws {
     checkDisplayRects()
     checkAXLines()
+    try checkElementProcessPins()
     print(
       "Passed primary, above, below and side-by-side display coordinates, AX state, shortcuts and Dock URLs"
     )
+  }
+
+  private static func checkElementProcessPins() throws {
+    let hostPid = getpid()
+    let remotePid = getppid()
+    var remoteBirths = [pid_t: String?]()
+    func store(_ pid: pid_t) -> StoredElement {
+      StoredElement(
+        el: AXUIElementCreateApplication(pid), role: kAXApplicationRole, enabled: nil,
+        secure: false, inWebArea: false, hostPid: hostPid, remoteBirths: &remoteBirths)
+    }
+    let host = store(hostPid)
+    precondition(host.pid == hostPid && host.birthToken == nil && remoteBirths.isEmpty)
+    let remote = store(remotePid)
+    let birth = try processBirthToken(pid: remotePid)
+    precondition(remote.pid == remotePid && remote.birthToken == birth)
+    precondition(remoteBirths.keys.count == 1 && (remoteBirths[remotePid] ?? nil) == birth)
+    print("Passed offline AX process pins: actual element PID and remote-only birth token")
   }
 
   private static func checkDisplayRects() {
