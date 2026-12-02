@@ -9,6 +9,8 @@
 
 ## Unreleased
 
+- Wait for child sheets, popovers, menu bar extras, Dock items, notifications, and open menus with `macuse_wait`. Known refs are checked directly; incomplete searches report `observation.truncated` on timeout (MAC-219).
+
 - Launch `MacuseHelper.app` from a stable path so Swift rebuilds no longer change the bundle URL used for ScreenCaptureKit approval. The helper also declares why it captures the screen in `Info.plist`. The two-window fixture skips screenshots and OCR unless you pass `--with-capture` (MAC-217).
 - Window and element waits now recheck on supported Accessibility notifications, with polling as a fallback (MAC-209).
 - Use `settleMs` to wait for a quiet Accessibility interval before observing a successful action batch (MAC-212).

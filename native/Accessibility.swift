@@ -277,26 +277,47 @@ struct SurfaceSnapshot {
       throw RPCError(.staleSnapshot, "Unknown \(scope.rawValue) ref \(ref).")
     }
     let owner = item.owner
+    try validateOwner(owner, pidFilter: pidFilter)
+    try validateMembership(item)
     let entry = item.stored
+    var pid: pid_t = 0
+    guard AXUIElementGetPid(entry.el, &pid) == .success, pid == owner.pid,
+      try readAX(entry.el, kAXRoleAttribute) as? String == entry.role,
+      try readAX(entry.el, kAXSubroleAttribute) as? String == item.subrole,
+      try readAX(entry.el, kAXEnabledAttribute) as? Bool == entry.enabled,
+      isSecure(entry.el) == entry.secure
+    else { throw RPCError(.targetChanged, "Surface element identity or state changed.") }
+    if enabledRequired && entry.enabled == false {
+      throw RPCError(.unsupportedAction, "Surface element is disabled.")
+    }
+    return item
+  }
+  func validateOwner(_ owner: SurfaceOwner, pidFilter: pid_t?) throws {
     guard pidFilter == nil || pidFilter == owner.pid else {
       throw RPCError(.targetChanged, "Surface item belongs to a different process.")
     }
     guard processAlive(owner.pid, birth: owner.birth) else {
       throw RPCError(.targetChanged, "Surface owner process changed or exited. Observe again.")
     }
+  }
+  fileprivate func validateMembership(_ item: SurfaceItem, direct: Bool = false) throws {
+    let owner = item.owner
+    let entry = item.stored
     switch scope {
     case .extras:
       guard let root = axElement(appAX(owner.pid), kAXExtrasMenuBarAttribute),
         CFEqual(root, owner.root),
-        try extrasItems(under: root).contains(where: { CFEqual($0, entry.el) })
+        try direct
+          ? isDescendant(entry.el, of: root)
+          : extrasItems(under: root).contains(where: { CFEqual($0, entry.el) })
       else {
         throw RPCError(.targetChanged, "Extras item or its owner changed. Observe again.")
       }
     case .dock:
       let lists = try childrenAX(appAX(owner.pid))
       guard lists.contains(where: { CFEqual($0, owner.root) }),
-        try childrenAX(owner.root).contains(where: { CFEqual($0, entry.el) })
-          || isDescendant(entry.el, of: owner.root)
+        try isDescendant(entry.el, of: owner.root)
+          || (!direct && childrenAX(owner.root).contains(where: { CFEqual($0, entry.el) }))
       else {
         throw RPCError(.targetChanged, "Dock item or Dock list changed. Observe again.")
       }
@@ -325,17 +346,6 @@ struct SurfaceSnapshot {
         throw RPCError(.targetChanged, "Submenu closed or changed. Observe again.")
       }
     }
-    var pid: pid_t = 0
-    guard AXUIElementGetPid(entry.el, &pid) == .success, pid == owner.pid,
-      try readAX(entry.el, kAXRoleAttribute) as? String == entry.role,
-      try readAX(entry.el, kAXSubroleAttribute) as? String == item.subrole,
-      try readAX(entry.el, kAXEnabledAttribute) as? Bool == entry.enabled,
-      isSecure(entry.el) == entry.secure
-    else { throw RPCError(.targetChanged, "Surface element identity or state changed.") }
-    if enabledRequired && entry.enabled == false {
-      throw RPCError(.unsupportedAction, "Surface element is disabled.")
-    }
-    return item
   }
 }
 enum Snapshot {
@@ -371,11 +381,10 @@ final class SnapshotStore {
   }
 }
 struct WaitPredicate {
-  let kind: String, role: String?, title: String?, text: String?, value: Any?, ref: AXUIElement?
+  let kind: String, role: String?, title: String?, text: String?, value: Any?
 
-  init(_ condition: Object, kind: String, ref: AXUIElement?) throws {
+  init(_ condition: Object, kind: String) throws {
     self.kind = kind
-    self.ref = ref
     role = try condition["role"].map { _ in try condition.string("role") }
     title = try condition["title"].map { _ in try condition.string("title") }
     text = condition["text"] as? String
@@ -385,8 +394,8 @@ struct WaitPredicate {
     }
   }
 
-  func accepts(_ el: AXUIElement, role: String) -> Bool {
-    (self.role == nil || self.role == role) && (ref.map { CFEqual($0, el) } ?? true)
+  func accepts(role: String) -> Bool {
+    self.role == nil || self.role == role
   }
 
   func matches(title: String?, desc: String?, id: String?, value: Any?, enabled: Bool?) -> Bool {
@@ -470,7 +479,7 @@ private struct Tree {
     // The wait projection counts every valid role, just like a non-compact snapshot.
     if let predicate {
       projectedCount += 1
-      if !predicate.accepts(el, role: role) { return true }
+      if !predicate.accepts(role: role) { return true }
     }
     let title = ax(el, kAXTitleAttribute) as? String
     let subrole = ax(el, kAXSubroleAttribute) as? String
@@ -577,9 +586,74 @@ extension Tree {
   }
 }
 
-func waitMatch(_ predicate: WaitPredicate, in w: NativeWindow) throws -> (
-  fields: Object?, el: AXUIElement?, truncated: Bool
-) {
+typealias WaitMatch = (fields: Object?, el: AXUIElement?, truncated: Bool)
+
+enum WaitRef {
+  case window(WindowSnapshot, StoredElement)
+  case surface(SurfaceSnapshot, SurfaceItem)
+
+  init(snapshot: Snapshot, ref: String) throws {
+    switch snapshot {
+    case .window(let s): self = .window(s, try s.element(ref))
+    case .surface(let s):
+      guard let item = s.elements[ref] else {
+        throw RPCError(.staleSnapshot, "Unknown condition ref.")
+      }
+      self = .surface(s, item)
+    }
+  }
+
+  private var stored: StoredElement {
+    switch self {
+    case .window(_, let entry): return entry
+    case .surface(_, let item): return item.stored
+    }
+  }
+  var element: AXUIElement { stored.el }
+
+  func evaluate(_ predicate: WaitPredicate, window: NativeWindow? = nil, pidFilter: pid_t? = nil)
+    throws -> WaitMatch
+  {
+    let pid: pid_t
+    switch self {
+    case .window(let snapshot, _):
+      guard let window else { throw RPCError(.targetChanged, "Snapshot window disappeared.") }
+      try snapshot.validate(window)
+      pid = window.pid
+      do { try snapshot.validateMembership(element, window) } catch let error as RPCError
+        where error.code == .targetChanged
+      { return (nil, nil, false) }
+    case .surface(let snapshot, let item):
+      try snapshot.validateOwner(item.owner, pidFilter: pidFilter)
+      pid = item.owner.pid
+      do { try snapshot.validateMembership(item, direct: true) } catch let error as RPCError
+        where error.code == .targetChanged
+      { return (nil, nil, false) }
+    }
+    var livePID: pid_t = 0
+    guard AXUIElementGetPid(element, &livePID) == .success, livePID == pid,
+      let role = ax(element, kAXRoleAttribute) as? String, predicate.accepts(role: role)
+    else { return (nil, nil, false) }
+    let title = ax(element, kAXTitleAttribute) as? String
+    let desc = axDescription(element)
+    let id = ax(element, kAXIdentifierAttribute) as? String
+    let secure = stored.secure || isSecure(element)
+    let value = secure ? nil : axScalar(element)
+    let enabled = ax(element, kAXEnabledAttribute) as? Bool
+    guard predicate.matches(title: title, desc: desc, id: id, value: value, enabled: enabled)
+    else { return (nil, nil, false) }
+    var fields: Object = ["role": role, "secure": secure]
+    fields["subrole"] = ax(element, kAXSubroleAttribute) as? String
+    fields["title"] = title
+    fields["description"] = desc
+    fields["identifier"] = id
+    fields["value"] = value
+    fields["enabled"] = enabled
+    return (fields, element, false)
+  }
+}
+
+func waitMatch(_ predicate: WaitPredicate, in w: NativeWindow) throws -> WaitMatch {
   let tree = try Tree(
     projection: AXProjection(["compact": false]), focused: nil, menu: false,
     renderLines: false, markWindow: nil, predicate: predicate
@@ -589,7 +663,7 @@ func waitMatch(_ predicate: WaitPredicate, in w: NativeWindow) throws -> (
   return (first?.fields, first?.stored.el, tree.truncated)
 }
 
-private func validateSurfaceObserveArgs(_ scope: SurfaceScope, _ p: Object) throws {
+func validateSurfaceObserveArgs(_ scope: SurfaceScope, _ p: Object) throws {
   guard p["windowId"] == nil, p["displayId"] == nil, try !p.flag("screenshot"), try !p.flag("ocr"),
     p["saveImagePath"] == nil
   else {
@@ -604,17 +678,67 @@ private func validateSurfaceObserveArgs(_ scope: SurfaceScope, _ p: Object) thro
 }
 
 func surfaceSnapshot(_ scope: SurfaceScope, _ p: Object, _ store: SnapshotStore) throws -> Object {
-  try validateSurfaceObserveArgs(scope, p)
-  try requireAX()
-  switch scope {
-  case .extras: return try extrasSnapshot(p, store)
-  case .dock: return try dockSnapshot(p, store)
-  case .notifications: return try notificationsSnapshot(p, store)
-  case .menus: return try menusSnapshot(p, store)
+  try scanSurface(scope, p).retain(in: store)
+}
+
+struct SurfaceObservation {
+  let snapshot: SurfaceSnapshot
+  let records: [Object]
+  let text: String
+  let truncated: Bool
+  var unavailable: [Object] = []
+
+  func retain(in store: SnapshotStore) -> Object {
+    var result: Object = [
+      "scope": snapshot.scope.rawValue, "snapshotId": store.retain(.surface(snapshot)),
+      "elements": records, "text": text, "truncated": truncated,
+    ]
+    if !unavailable.isEmpty { result["unavailable"] = unavailable }
+    return result
+  }
+
+  func match(_ predicate: WaitPredicate) -> WaitMatch {
+    for record in records {
+      guard let role = record["role"] as? String, predicate.accepts(role: role),
+        let ref = record["ref"] as? String, let item = snapshot.elements[ref]
+      else { continue }
+      // Not all surface inventories display AXValue, description, and identifier.
+      let value =
+        record["value"]
+        ?? ((predicate.kind == "element_value" || predicate.text != nil)
+          && !item.stored.secure ? axScalar(item.stored.el) : nil)
+      let desc =
+        record["description"] as? String
+        ?? (predicate.text == nil ? nil : axDescription(item.stored.el))
+      let identifier =
+        record["identifier"] as? String
+        ?? (predicate.text == nil ? nil : ax(item.stored.el, kAXIdentifierAttribute) as? String)
+      if predicate.matches(
+        title: record["title"] as? String, desc: desc, id: identifier,
+        value: value, enabled: item.stored.enabled)
+      {
+        var fields = record
+        fields.removeValue(forKey: "ref")  // Refs are returned only with a retained observation.
+        fields["value"] = value
+        return (fields, item.stored.el, false)
+      }
+    }
+    return (nil, nil, truncated || !unavailable.isEmpty)
   }
 }
 
-private func extrasSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object {
+func scanSurface(_ scope: SurfaceScope, _ p: Object) throws -> SurfaceObservation {
+  try validateSurfaceObserveArgs(scope, p)
+  try requireAX()
+  switch scope {
+  case .extras: return try extrasSnapshot(p)
+  case .dock: return try dockSnapshot(p)
+  case .notifications: return try notificationsSnapshot(p)
+  case .menus: return try menusSnapshot(p)
+  }
+}
+
+private func extrasSnapshot(_ p: Object) throws -> SurfaceObservation {
   let limit = try p.int("maxElements", 600)
   let bounds = try p.flag("includeBounds")
   guard (1...2000).contains(limit) else {
@@ -670,16 +794,12 @@ private func extrasSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Objec
       unavailable.append(["pid": owner.pid, "error": error.json])
     }
   }
-  let id = store.retain(.surface(SurfaceSnapshot(scope: .extras, elements: refs)))
-  var result: Object = [
-    "scope": SurfaceScope.extras.rawValue, "snapshotId": id, "elements": records,
-    "text": lines.joined(separator: "\n"), "truncated": truncated,
-  ]
-  if !unavailable.isEmpty { result["unavailable"] = unavailable }
-  return result
+  return SurfaceObservation(
+    snapshot: SurfaceSnapshot(scope: .extras, elements: refs), records: records,
+    text: lines.joined(separator: "\n"), truncated: truncated, unavailable: unavailable)
 }
 
-private func dockSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object {
+private func dockSnapshot(_ p: Object) throws -> SurfaceObservation {
   let limit = try p.int("maxElements", 600)
   let bounds = try p.flag("includeBounds")
   let interactiveOnly = try p.flag("interactiveOnly")
@@ -746,14 +866,12 @@ private func dockSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object 
       lines.append(parts.joined(separator: " "))
     }
   }
-  let id = store.retain(.surface(SurfaceSnapshot(scope: .dock, elements: refs)))
-  return [
-    "scope": SurfaceScope.dock.rawValue, "snapshotId": id, "elements": records,
-    "text": lines.joined(separator: "\n"), "truncated": truncated,
-  ]
+  return SurfaceObservation(
+    snapshot: SurfaceSnapshot(scope: .dock, elements: refs), records: records,
+    text: lines.joined(separator: "\n"), truncated: truncated)
 }
 
-private func notificationsSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object {
+private func notificationsSnapshot(_ p: Object) throws -> SurfaceObservation {
   let projection = try AXProjection(p)
   let nc = try Discovery().notificationCenterApp()
   let pid = nc.processIdentifier
@@ -796,11 +914,9 @@ private func notificationsSnapshot(_ p: Object, _ store: SnapshotStore) throws -
     }
     lines += tree.lines
   }
-  let id = store.retain(.surface(SurfaceSnapshot(scope: .notifications, elements: refs)))
-  return [
-    "scope": SurfaceScope.notifications.rawValue, "snapshotId": id, "elements": records,
-    "text": lines.joined(separator: "\n"), "truncated": truncated,
-  ]
+  return SurfaceObservation(
+    snapshot: SurfaceSnapshot(scope: .notifications, elements: refs), records: records,
+    text: lines.joined(separator: "\n"), truncated: truncated)
 }
 
 private func openMenus(for app: NativeApp) throws -> [AXUIElement] {
@@ -878,7 +994,7 @@ private func openMenus(for app: NativeApp) throws -> [AXUIElement] {
   }
 }
 
-private func menusSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object {
+private func menusSnapshot(_ p: Object) throws -> SurfaceObservation {
   let (maxDepth, limit) = try axWalkLimits(p)
   let bounds = try p.flag("includeBounds")
   let interactiveOnly = try p.flag("interactiveOnly")
@@ -1030,13 +1146,9 @@ private func menusSnapshot(_ p: Object, _ store: SnapshotStore) throws -> Object
     }
   }
 
-  let id = store.retain(.surface(SurfaceSnapshot(scope: .menus, elements: refs)))
-  var result: Object = [
-    "scope": SurfaceScope.menus.rawValue, "snapshotId": id, "elements": records,
-    "text": lines.joined(separator: "\n"), "truncated": truncated,
-  ]
-  if !unavailable.isEmpty { result["unavailable"] = unavailable }
-  return result
+  return SurfaceObservation(
+    snapshot: SurfaceSnapshot(scope: .menus, elements: refs), records: records,
+    text: lines.joined(separator: "\n"), truncated: truncated, unavailable: unavailable)
 }
 
 func axWalkLimits(_ p: Object) throws -> (maxDepth: Int, maxElements: Int) {

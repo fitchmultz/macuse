@@ -232,16 +232,17 @@ With an after-observation and `settleMs` greater than zero, the helper waits for
 
 Check a window or Accessibility condition immediately and return the requested observation when it matches. Supported notifications can trigger an earlier check. Bursts are coalesced; the fallback poll still checks apps that omit notifications.
 
-| Parameter                  | Type    | Default  | Notes                                                                       |
-| -------------------------- | ------- | -------- | --------------------------------------------------------------------------- |
-| `windowId` / `pid` / `app` | int/str | —        | Target window/app (inherits from `condition.snapshotId` when `ref` is set). |
-| `condition`                | object  | required | `{ kind, text?, role?, title?, value?, ref?, snapshotId? }`                 |
-| `timeoutMs`                | integer | `10000`  | Wait deadline (`1`–`120000` ms).                                            |
-| `intervalMs`               | integer | `150`    | Fallback polling interval (`50`–`5000` ms).                                 |
-| `includeAx`                | boolean | `true`   | Return fresh AX snapshot when matched.                                      |
-| `screenshot`               | boolean | `false`  | Capture screenshot when matched.                                            |
-| `ocr`                      | boolean | `false`  | Run Vision OCR when matched.                                                |
-| `saveImagePath`            | string  | —        | Save matched screenshot to a private (`0o600`) file without overwriting.    |
+| Parameter                  | Type    | Default  | Notes                                                                                                   |
+| -------------------------- | ------- | -------- | ------------------------------------------------------------------------------------------------------- |
+| `windowId` / `pid` / `app` | int/str | —        | Target window/app (inherits from `condition.snapshotId` when `ref` is set).                             |
+| `scope`                    | string  | `window` | `window`, `extras`, `dock`, `notifications`, or `menus`. A retained surface snapshot implies its scope. |
+| `condition`                | object  | required | `{ kind, text?, role?, title?, value?, ref?, snapshotId? }`                                             |
+| `timeoutMs`                | integer | `10000`  | Wait deadline (`1`–`120000` ms).                                                                        |
+| `intervalMs`               | integer | `150`    | Fallback polling interval (`50`–`5000` ms).                                                             |
+| `includeAx`                | boolean | `true`   | Return fresh AX snapshot when matched.                                                                  |
+| `screenshot`               | boolean | `false`  | Capture screenshot when matched.                                                                        |
+| `ocr`                      | boolean | `false`  | Run Vision OCR when matched.                                                                            |
+| `saveImagePath`            | string  | —        | Save matched screenshot to a private (`0o600`) file without overwriting.                                |
 
 Supported `condition.kind` values (8):
 
@@ -265,6 +266,12 @@ Supported `condition.kind` values (8):
 ```
 
 Returns `matched` (`true`/`false`), `elapsedMs`, and `observation` (plus `axText` and optional image/OCR on match).
+
+To wait for a child window, pass the parent `windowId` and set `condition.role` to `AXSheet` or `AXPopover` on `window_present` or `window_absent`. You can also pass the child's own ID, or select its owner by `pid` or `app`. Use `condition.title` to narrow matches by substring. Multiple matches give `ambiguous_target`. On a presence match, `observation.window` describes the **child**. Use its `windowId` with the returned `observation.snapshotId` and refs.
+
+Use the four `element_*` conditions with non-window scopes. For example, `{"scope":"menus","pid":42,"condition":{"kind":"element_present","role":"AXMenuItem","title":"Copy"}}` returns the open menu and the matching `observation.element` with its fresh ref. Omit `windowId`, `screenshot: true`, `ocr: true`, and `saveImagePath`. Only `extras` and `menus` accept `pid` or `app`.
+
+To check an observed element directly, pass `condition.ref` and its `condition.snapshotId`. The check reads the live element without searching from the root. If the element detaches from the live target, `element_absent` matches. Set `includeAx: false` if you do not need a fresh snapshot. Without a ref, a window wait searches up to 600 elements and 24 levels. A timeout with `observation.truncated: true` means the search was incomplete; it does not establish absence.
 
 ## 5. `macuse_reset`
 

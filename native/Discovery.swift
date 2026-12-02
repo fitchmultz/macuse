@@ -459,7 +459,9 @@ struct Discovery {
     }
     return (owners, unavailable)
   }
-  func resolveWindow(_ p: Object) throws -> NativeWindow {
+  func resolveWindow(_ p: Object, childRole: String? = nil, title: String? = nil) throws
+    -> NativeWindow
+  {
     try requireAX()
     let id: CGWindowID? = try p["windowId"] == nil ? nil : p.integer("windowId")
     var targets = apps
@@ -489,7 +491,11 @@ struct Discovery {
         continue
       }
       matches += found.filter { w in
-        id.map { w.id == $0 } ?? (!w.minimized && w.role == kAXWindowRole)
+        if let childRole {
+          return w.role == childRole && (id == nil || w.parentWindowId == id || w.id == id)
+            && (title.map { w.title?.contains($0) == true } ?? true)
+        }
+        return id.map { w.id == $0 } ?? (!w.minimized && w.role == kAXWindowRole)
       }
     }
     if matches.isEmpty && !unavailable.isEmpty {
