@@ -52,7 +52,7 @@ function runOxlintOnFile(workspace, relativePath, source) {
   const fullPath = join(workspace, relativePath);
   mkdirSync(dirname(fullPath), { recursive: true });
   writeFileSync(fullPath, source);
-  const result = spawnSync(oxlintBin, ["--deny-warnings", relativePath], {
+  const result = spawnSync(oxlintBin, ["--deny-warnings", "--format=default", relativePath], {
     cwd: workspace,
     encoding: "utf8",
   });
