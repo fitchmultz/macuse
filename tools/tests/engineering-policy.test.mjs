@@ -14,8 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
-import { directiveSites, nestedRegistrations } from "../engineering-directives.mjs";
-import { checkDirectiveInventory } from "../engineering-policy-directives.mjs";
+import { checkManifestInventory } from "../engineering-policy-directives.mjs";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -160,44 +159,31 @@ function withFirstOverride(lintConfig, updateOverride) {
   };
 }
 
-nodeTest("directive inventory binds the actual comment to its operation and owner", () => {
-  const source = `
-function guarded() {
-  // oxlint-disable-next-line no-param-reassign -- QX-900: Fixture operation.
-  value.field = 1;
-}
-`;
-  const sites = directiveSites("tools/example.mjs", source);
-  assert.equal(sites.length, 1);
-  assert.doesNotThrow(() => checkDirectiveInventory(sites, sites));
-  const moved = directiveSites(
-    "tools/example.mjs",
-    source.replace("value.field = 1", "value.other = 1"),
-  );
-  assert.throws(() => checkDirectiveInventory(sites, moved), /inventory mismatch/);
-  const copied = directiveSites("tools/other.mjs", source);
-  assert.throws(() => checkDirectiveInventory(sites, copied), /inventory mismatch/);
-  assert.throws(() => checkDirectiveInventory(sites, [...sites, ...sites]), /Duplicate/);
-  assert.throws(
-    () =>
-      directiveSites(
-        "tools/example.mjs",
-        source.replace("oxlint-disable-next-line", "oxlint-disable"),
-      ),
-    /unsupported directive/,
-  );
-  assert.deepEqual(
-    directiveSites("tools/example.mjs", `const example = "oxlint-disable-next-line no-eval";`),
-    [],
-  );
-});
-
-nodeTest("imported registration inside a running test is not accepted as a subtest", () => {
-  const top = `nodeTest("outer", () => { return 1; });`;
-  const nested = `nodeTest("outer", () => { nodeTest("child", () => 1); });`;
-  assert.deepEqual(nestedRegistrations("tools/tests/example.test.mjs", top), []);
-  assert.equal(nestedRegistrations("tools/tests/example.test.mjs", nested).length, 1);
-});
+nodeTest(
+  "manifest inventory requires unique entries, maintained paths, and decision records",
+  () => {
+    const entry = {
+      path: "tools/example.mjs",
+      rule: "no-param-reassign",
+      id: "QX-900",
+      owner: "guarded",
+      conditions: [],
+      operation: "value.field = 1;",
+    };
+    const maintained = new Set(["tools/example.mjs"]);
+    const records = "### QX-900: Fixture\n";
+    assert.doesNotThrow(() => checkManifestInventory([entry], maintained, records));
+    assert.throws(() => checkManifestInventory([entry, entry], maintained, records), /Duplicate/);
+    assert.throws(
+      () => checkManifestInventory([entry], new Set(["tools/other.mjs"]), records),
+      /unowned or missing source/,
+    );
+    assert.throws(
+      () => checkManifestInventory([entry], maintained, "### QX-002: Other\n"),
+      /Missing decision record for QX-900/,
+    );
+  },
+);
 
 nodeTest(
   "check-engineering-policy validates clean workspaces and rejects policy regressions",
@@ -286,6 +272,70 @@ nodeTest(
             workspace,
             /node:test floating-promise allowance must be scoped to test overrides/,
           ),
+      );
+    });
+
+    await t.test("rejects missing native JS policy plugin or weakened policy rules", () => {
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) => ({ ...config, jsPlugins: [] }),
+        () => assertPolicyFails(workspace, /Oxlint missing required JS plugin/),
+      );
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) => ({
+          ...config,
+          rules: { ...expectRecord(config.rules), "repo-policy/no-disables": "off" },
+        }),
+        () => assertPolicyFails(workspace, /Oxlint root rule repo-policy\/no-disables/),
+      );
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) => ({
+          ...config,
+          rules: { ...expectRecord(config.rules), "repo-policy/no-nested-node-test": "warn" },
+        }),
+        () => assertPolicyFails(workspace, /Oxlint root rule repo-policy\/no-nested-node-test/),
+      );
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) =>
+          withFirstOverride(config, (override) => ({
+            ...override,
+            jsPlugins: [],
+          })),
+        () => assertPolicyFails(workspace, /Oxlint override must not reconfigure jsPlugins/),
+      );
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) =>
+          withFirstOverride(config, (override) => ({
+            ...override,
+            rules: { ...expectRecord(override.rules), "repo-policy/no-disables": "off" },
+          })),
+        () =>
+          assertPolicyFails(
+            workspace,
+            /Oxlint override must not weaken or disable repo-policy\/no-disables/,
+          ),
+      );
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) =>
+          withFirstOverride(config, (override) => ({
+            ...override,
+            rules: { ...expectRecord(override.rules), "repo-policy/no-disables": "error" },
+          })),
+        () => {
+          const result = runPolicy(workspace);
+          assert.equal(result.status, 0, result.stderr);
+        },
       );
     });
 
