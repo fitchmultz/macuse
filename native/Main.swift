@@ -44,6 +44,39 @@ private struct ObserveGeometry {
   }
 }
 
+private struct TextRangeRequest {
+  let rootRef: String, snapshotId: String, location: Int, length: Int
+
+  init?(_ p: Object) throws {
+    guard let raw = p["textRange"] else { return nil }
+    let scope = try p["scope"] == nil ? "window" : p.string("scope")
+    guard scope == "window", p["displayId"] == nil else {
+      throw RPCError(.invalidArgument, "textRange requires window scope without displayId.")
+    }
+    guard let rootRef = p["rootRef"] as? String, !rootRef.isEmpty,
+      let snapshotId = p["snapshotId"] as? String, !snapshotId.isEmpty
+    else {
+      throw RPCError(.invalidArgument, "textRange requires non-empty rootRef and snapshotId.")
+    }
+    guard let obj = raw as? Object, obj.count == 2 else {
+      throw RPCError(.invalidArgument, "textRange requires location and length.")
+    }
+    let location = try obj.integer("location", as: Int.self)
+    let length = try obj.integer("length", as: Int.self)
+    guard location >= 0, length >= 0 else {
+      throw RPCError(.invalidArgument, "textRange location and length must be non-negative.")
+    }
+    let (_, overflow) = location.addingReportingOverflow(length)
+    guard !overflow else {
+      throw RPCError(.invalidArgument, "textRange location + length overflows.")
+    }
+    self.rootRef = rootRef
+    self.snapshotId = snapshotId
+    self.location = location
+    self.length = length
+  }
+}
+
 private func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
   id: String, snapshot: WindowSnapshot
 )? {
@@ -75,6 +108,7 @@ private func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
     }
     return try readClipboard(request, from: .general)
   }
+  let textRange = try TextRangeRequest(p)
   let baseline = try diffBaseline(p, store)
   let scope = try p["scope"] == nil ? "window" : p.string("scope")
   let display = scope == "display" || p["displayId"] != nil
@@ -101,6 +135,17 @@ private func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
   var marks: [ScreenshotMark]?
   var result: Object = [:]
   if let w {
+    let textSlice: (data: Object, text: String, section: String)?
+    if let textRange {
+      // Resolve before any new AX snapshot can evict the previous one.
+      let prior = try store.get(textRange.snapshotId).requireWindow()
+      textSlice = try readTextSlice(
+        textRange.rootRef,
+        range: CFRange(location: textRange.location, length: textRange.length),
+        from: prior, in: w)
+    } else {
+      textSlice = nil
+    }
     if let cropRef {
       // Resolve before the new AX snapshot can evict the previous one.
       let prior = try store.get(p.string("snapshotId")).requireWindow()
@@ -112,6 +157,14 @@ private func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
       result = try snapshot(
         p, w, store, collectMarks: annotate ? { marks = $0 } : nil, baseline: baseline)
       result["axText"] = result.removeValue(forKey: "text")
+    }
+    if let textSlice {
+      result["textSlice"] = textSlice.data
+      if let existing = result["axText"] as? String, !existing.isEmpty {
+        result["axText"] = existing + "\n" + textSlice.section
+      } else {
+        result["axText"] = textSlice.text
+      }
     }
     if let browser, var window = result["window"] as? Object {
       window["browser"] = browser
@@ -153,7 +206,8 @@ private let actionChanges =
   treeChanges + [
     kAXWindowCreatedNotification, kAXWindowMovedNotification,
     kAXWindowResizedNotification, kAXFocusedUIElementChangedNotification,
-    kAXSelectedTextChangedNotification,
+    kAXSelectedTextChangedNotification, kAXSelectedRowsChangedNotification,
+    kAXRowCountChangedNotification, kAXRowExpandedNotification, kAXRowCollapsedNotification,
     kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification,
   ]
 

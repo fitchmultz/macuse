@@ -26,6 +26,7 @@ nodeTest(
       repoPath("../../native/Protocol.swift"),
       repoPath("../../native/Discovery.swift"),
       repoPath("../../native/Accessibility.swift"),
+      repoPath("../../native/Observer.swift"),
       repoPath("../../native/ClipboardWorkspace.swift"),
       repoPath("../../native/Input.swift"),
       repoPath("../../native/ScreenshotRaster.swift"),

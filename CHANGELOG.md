@@ -9,6 +9,7 @@
 
 ## Unreleased
 
+- Add pure-background rich text and table/outline Accessibility controls: role-gated observation metadata (`characterCount`, `selectedRange`, `selectedText`, `rowCount`, `columnCount`, `index`, `selected`, `disclosing`, `disclosureLevel`), targeted UTF-16 text-slice reads via `macuse_observe` `textRange` (`AXStringForRange`, never reading secure fields), and Rung-1 actions `set_selected_range`, `select_rows`, and `set_disclosing` with readback verification (MAC-215).
 - Wait for child sheets, popovers, menu bar extras, Dock items, notifications, and open menus with `macuse_wait`. Known refs are checked directly; incomplete searches report `observation.truncated` on timeout (MAC-219).
 - Use global top-left coordinates for display bounds, show Accessibility identifiers, disabled controls, menu shortcuts and Dock URLs in observation text, and restore the clipboard on helper disconnect during a paste if it still owns the temporary contents (MAC-218).
 - Launch `MacuseHelper.app` from a stable path so Swift rebuilds no longer change the bundle URL used for ScreenCaptureKit approval. The helper also declares why it captures the screen in `Info.plist`. The two-window fixture skips screenshots and OCR unless you pass `--with-capture` (MAC-217).

@@ -136,6 +136,18 @@ export function qualifyIntegrity(ws) {
   );
   policyMutation(
     ws,
+    ".oxlintrc.json",
+    ['"max": 750,', '"max": 751,'],
+    "Oxlint effective configuration",
+  );
+  policyMutation(
+    ws,
+    "docs/reference/engineering-standard-records.md",
+    ["### QX-010:", "### QX-999:"],
+    "Oxlint max-lines override requires recorded exception QX-010",
+  );
+  policyMutation(
+    ws,
     "tsconfig.json",
     ['"tools/**/*.mjs",', ""],
     "Compiler root missing maintained source",

@@ -84,6 +84,22 @@ struct WindowBState: Encodable {
     let popoverActionCount: Int
     let popupMenuCount: Int
     let lastPopupCommand: String
+    let richTextValue: String
+    let richTextSelectedLocation: Int
+    let richTextSelectedLength: Int
+    let outlineSelectedTitles: [String]
+    let outlineExpandedTitles: [String]
+}
+
+final class OutlineNode: NSObject {
+    let title: String
+    let children: [OutlineNode]
+
+    init(title: String, children: [OutlineNode] = []) {
+        self.title = title
+        self.children = children
+        super.init()
+    }
 }
 
 struct FixtureState: Encodable {
@@ -194,7 +210,9 @@ final class TrackedScrollView: NSScrollView {
 }
 
 @MainActor
-final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate, NSPopoverDelegate {
+final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate,
+    NSTextViewDelegate, NSOutlineViewDataSource, NSOutlineViewDelegate, NSPopoverDelegate
+{
     private let config: LaunchConfig
     private var signalSources: [DispatchSourceSignal] = []
     private var statusItem: NSStatusItem?
@@ -219,6 +237,21 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private var activePopover: NSPopover?
     private var popoverButton: NSButton?
     private var menuButton: NSButton?
+    private var agentRichText: NSTextView?
+    private var agentOutline: NSOutlineView?
+    private let outlineRoots: [OutlineNode] = [
+        OutlineNode(
+            title: "Group A",
+            children: [
+                OutlineNode(title: "Item A1"),
+                OutlineNode(title: "Item A2"),
+            ]),
+        OutlineNode(
+            title: "Group B",
+            children: [
+                OutlineNode(title: "Item B1"),
+            ]),
+    ]
 
     private var userInputValue = ""
     private var windowABecameKeyCount = 0
@@ -237,6 +270,11 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private var popoverActionCount = 0
     private var popupMenuCount = 0
     private var lastPopupCommand = ""
+    private var richTextValue = "Alpha 🦊 Beta\nLine 2: Ω🎉 End"
+    private var richTextSelectedLocation = 0
+    private var richTextSelectedLength = 0
+    private var outlineSelectedTitles: [String] = []
+    private var outlineExpandedTitles: [String] = []
 
     init(config: LaunchConfig) {
         self.config = config
@@ -426,7 +464,7 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
 
     private func buildWindowB() -> NSWindow {
         let window = NSWindow(
-            contentRect: NSRect(x: 170, y: 170, width: 500, height: 520),
+            contentRect: NSRect(x: 170, y: 120, width: 500, height: 720),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
@@ -489,6 +527,9 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         let scrollView = buildNotesScrollView()
         agentScrollView = scrollView
         stack.addArrangedSubview(scrollView)
+
+        stack.addArrangedSubview(buildRichTextScrollView())
+        stack.addArrangedSubview(buildOutlineScrollView())
 
         let clickTarget = ClickTargetView(frame: NSRect(x: 0, y: 0, width: 220, height: 44))
         clickTarget.translatesAutoresizingMaskIntoConstraints = false
@@ -592,6 +633,65 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
             }
             self.sawBoundsChangeDuringScrollWheel = false
         }
+        return scrollView
+    }
+
+    private func buildRichTextScrollView() -> NSScrollView {
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 440, height: 68))
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.widthAnchor.constraint(equalToConstant: 440).isActive = true
+        scrollView.heightAnchor.constraint(equalToConstant: 68).isActive = true
+        scrollView.hasVerticalScroller = true
+        scrollView.borderType = .bezelBorder
+        scrollView.identifier = NSUserInterfaceItemIdentifier("agent-rich-text-scroll")
+        scrollView.setAccessibilityIdentifier("agent-rich-text-scroll")
+
+        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 420, height: 68))
+        textView.isEditable = true
+        textView.isSelectable = true
+        textView.isRichText = true
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.font = NSFont.systemFont(ofSize: 13)
+        textView.textColor = .black
+        textView.backgroundColor = .white
+        textView.identifier = NSUserInterfaceItemIdentifier("agent-rich-text")
+        textView.setAccessibilityIdentifier("agent-rich-text")
+        textView.string = richTextValue
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        textView.delegate = self
+        agentRichText = textView
+        scrollView.documentView = textView
+        return scrollView
+    }
+
+    private func buildOutlineScrollView() -> NSScrollView {
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 440, height: 110))
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.widthAnchor.constraint(equalToConstant: 440).isActive = true
+        scrollView.heightAnchor.constraint(equalToConstant: 110).isActive = true
+        scrollView.hasVerticalScroller = true
+        scrollView.borderType = .bezelBorder
+        scrollView.identifier = NSUserInterfaceItemIdentifier("agent-outline-scroll")
+        scrollView.setAccessibilityIdentifier("agent-outline-scroll")
+
+        let outline = NSOutlineView(frame: NSRect(x: 0, y: 0, width: 420, height: 110))
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
+        column.title = "Items"
+        column.width = 400
+        outline.addTableColumn(column)
+        outline.outlineTableColumn = column
+        outline.headerView = nil
+        outline.allowsMultipleSelection = true
+        outline.allowsEmptySelection = true
+        outline.identifier = NSUserInterfaceItemIdentifier("agent-outline")
+        outline.setAccessibilityIdentifier("agent-outline")
+        outline.dataSource = self
+        outline.delegate = self
+        outline.reloadData()
+        agentOutline = outline
+        scrollView.documentView = outline
         return scrollView
     }
 
@@ -796,6 +896,93 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         }
     }
 
+    func textDidChange(_ notification: Notification) {
+        syncRichText(from: notification)
+    }
+
+    func textViewDidChangeSelection(_ notification: Notification) {
+        syncRichText(from: notification)
+    }
+
+    private func syncRichText(from notification: Notification) {
+        guard let textView = notification.object as? NSTextView, textView === agentRichText else {
+            return
+        }
+        richTextValue = textView.string
+        let sel = textView.selectedRange()
+        richTextSelectedLocation = sel.location == NSNotFound ? 0 : sel.location
+        richTextSelectedLength = sel.location == NSNotFound ? 0 : sel.length
+        writeState()
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+        if let node = item as? OutlineNode {
+            return node.children.count
+        }
+        return outlineRoots.count
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
+        if let node = item as? OutlineNode {
+            return node.children[index]
+        }
+        return outlineRoots[index]
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
+        guard let node = item as? OutlineNode else { return false }
+        return !node.children.isEmpty
+    }
+
+    func outlineView(
+        _ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any
+    ) -> NSView? {
+        guard let node = item as? OutlineNode else { return nil }
+        let cellId = NSUserInterfaceItemIdentifier("outline-cell")
+        let cell: NSTableCellView
+        if let existing = outlineView.makeView(withIdentifier: cellId, owner: self)
+            as? NSTableCellView
+        {
+            cell = existing
+        } else {
+            cell = NSTableCellView(frame: NSRect(x: 0, y: 0, width: 380, height: 20))
+            cell.identifier = cellId
+            let label = NSTextField(labelWithString: "")
+            label.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(label)
+            cell.textField = label
+            NSLayoutConstraint.activate([
+                label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
+                label.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            ])
+        }
+        cell.textField?.stringValue = node.title
+        return cell
+    }
+
+    func outlineViewSelectionDidChange(_ notification: Notification) {
+        syncOutlineState()
+    }
+
+    func outlineViewItemDidExpand(_ notification: Notification) {
+        syncOutlineState()
+    }
+
+    func outlineViewItemDidCollapse(_ notification: Notification) {
+        syncOutlineState()
+    }
+
+    private func syncOutlineState() {
+        guard let outline = agentOutline else { return }
+        outlineSelectedTitles = outline.selectedRowIndexes.compactMap { row in
+            (outline.item(atRow: row) as? OutlineNode)?.title
+        }
+        outlineExpandedTitles = outlineRoots.compactMap { node in
+            outline.isItemExpanded(node) ? node.title : nil
+        }
+        writeState()
+    }
+
     // MARK: - Atomic JSON State Persistence
 
     private func writeState() {
@@ -828,7 +1015,12 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
                 popoverOpen: popoverOpen,
                 popoverActionCount: popoverActionCount,
                 popupMenuCount: popupMenuCount,
-                lastPopupCommand: lastPopupCommand
+                lastPopupCommand: lastPopupCommand,
+                richTextValue: richTextValue,
+                richTextSelectedLocation: richTextSelectedLocation,
+                richTextSelectedLength: richTextSelectedLength,
+                outlineSelectedTitles: outlineSelectedTitles,
+                outlineExpandedTitles: outlineExpandedTitles
             )
         )
         let encoder = JSONEncoder()

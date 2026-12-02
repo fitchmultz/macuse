@@ -18,7 +18,7 @@ This policy governs `macuse` v1.0 across Pi, CLI, and MCP clients.
 2. Call `macuse_observe` before mutating to capture a fresh `snapshotId` and inspect the window title, document, and controls.
 3. For every `macuse_act` call, pass `allowMutating: true` and a concrete non-empty `safetyNote` naming the authorized target, intended effect, and stop boundary.
 4. Follow the **background-first action ladder**:
-   - Prefer pure background AX (`press`, `action`, `set_value`, `set_selected_text`, `scroll_to_visible`) — zero cursor movement and zero focus change, safe even while the user works in another window of the same app.
+   - Prefer pure background AX (`press`, `action`, `set_value`, `set_selected_text`, `set_selected_range`, `select_rows`, `set_disclosing`, `scroll_to_visible`) — zero cursor movement and zero focus change, safe even while the user works in another window of the same app.
    - Next, window-targeted Quartz pointer events (`click`, `drag`, `scroll`) — zero cursor warp; left `click` and `drag` on a non-key window of the currently frontmost app fail closed with `focus_required` unless `allowFocus: true`.
    - Next, keyboard and paste (`type`, `key`, `paste`) — strictly focus-guarded so keystrokes cannot leak into another window of the same app (`focus_required` unless `allowFocus: true`).
 5. **Browser routing:** For ordinary web page DOM work — especially when the user has another window open in the same browser — prefer browser/CDP tools (`agent_browser` when available). Use `macuse` for native macOS UI, system surfaces, and browser chrome or OS dialogs.
@@ -33,7 +33,7 @@ This policy governs `macuse` v1.0 across Pi, CLI, and MCP clients.
 
 ## Secure fields, text input, and clipboard safety
 
-- **Secure fields:** `MacuseHelper.app` detects `AXSecureTextField` (by role or subrole), redacts its value during observation, and refuses `set_value` and `set_selected_text` with `unsupported_action`. Hand off password and credential entry to the user.
+- **Secure fields:** `MacuseHelper.app` detects `AXSecureTextField` (by role or subrole), redacts its value and range metadata during observation, refuses `textRange` reads with `permission_denied`, and refuses `set_value`, `set_selected_text`, and `set_selected_range` with `unsupported_action`. Hand off password and credential entry to the user.
 - **Full-field replacement:** `set_value` replaces the entire scalar field and verifies exact readback (UTF-16 string or CFType-matched number). Never use `set_value` as an unintended substitute for inserting at the caret.
 - **Clipboard-restoring paste:** `paste` (`text`, `md`, `html`) copies all existing `NSPasteboard.general` items and types before writing temporary content, aborts with `target_changed` if the clipboard changes during backup, posts Cmd+V, waits 150ms, and restores the saved clipboard if `changeCount` is still owned (reporting `pasteboardRestored`). If the user prohibits clipboard use, prefer `set_value`, `set_selected_text`, or `type` (which supports full Unicode directly).
 

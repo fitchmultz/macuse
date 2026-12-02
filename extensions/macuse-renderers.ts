@@ -54,13 +54,48 @@ const callBadges = (args: Evidence | undefined, theme: Theme): string[] => {
   );
 };
 
+const selectedRangeLabel = (action: Evidence | undefined): string => {
+  const range = recordField(action, "selectedRange") ?? action;
+  const loc = numberField(range, "location");
+  const len = numberField(range, "length");
+  return loc !== undefined && len !== undefined
+    ? `set_selected_range ${loc}..${loc + len}`
+    : "set_selected_range";
+};
+
+const selectRowsLabel = (action: Evidence | undefined): string => {
+  const count =
+    numberField(action, "selectedCount") ??
+    (Array.isArray(action?.rowRefs) ? action.rowRefs.length : undefined);
+  return count === undefined
+    ? "select_rows"
+    : `select_rows (${count} ${count === 1 ? "row" : "rows"})`;
+};
+
+const richActionLabel = (type: string, action: Evidence | undefined): string => {
+  if (type === "set_selected_range") {
+    return selectedRangeLabel(action);
+  }
+  if (type === "select_rows") {
+    return selectRowsLabel(action);
+  }
+  if (type === "set_disclosing") {
+    const disclosing = booleanField(action, "disclosing");
+    return disclosing === undefined ? type : `${type} ${disclosing ? "expand" : "collapse"}`;
+  }
+  return type;
+};
+
 const actionLabel = (
   action: Evidence | undefined,
   pathKey: "path" | "matchedPath",
 ): string | undefined => {
   const type = stringField(action, "type");
+  if (type === undefined) {
+    return undefined;
+  }
   if (type !== "select_menu") {
-    return type;
+    return richActionLabel(type, action);
   }
   const path = arrayField(action, pathKey)
     .filter((segment) => typeof segment === "string")
@@ -79,9 +114,25 @@ const surfaceLabels: Record<string, { call: string; singular: string; plural: st
   menus: { call: "open menus", singular: "menu element", plural: "menu elements" },
 };
 
+const textRangeCallLabel = (args: Evidence | undefined): string | undefined => {
+  const range = recordField(args, "textRange");
+  if (range === undefined) {
+    return undefined;
+  }
+  const loc = numberField(range, "location");
+  const len = numberField(range, "length");
+  const slice = loc !== undefined && len !== undefined ? `${loc}..${loc + len}` : "slice";
+  const ref = stringField(args, "rootRef");
+  return ref === undefined ? `text ${slice}` : `text ${ref} ${slice}`;
+};
+
 const observeOperation = (args: Evidence | undefined): string => {
   if (stringField(args, "diffFromSnapshotId") !== undefined) {
     return "AX diff";
+  }
+  const textSlice = textRangeCallLabel(args);
+  if (textSlice !== undefined) {
+    return textSlice;
   }
   const scope = stringField(args, "scope");
   if (scope === "clipboard") {
@@ -200,6 +251,18 @@ const browserSummary = (window: Evidence | undefined): string => {
     .join(" ");
 };
 
+const textSliceSummary = (meta: Evidence): string => {
+  const slice = recordField(meta, "textSlice");
+  const range = recordField(slice, "range");
+  const loc = numberField(range, "location");
+  const len = numberField(range, "length");
+  if (loc === undefined || len === undefined) {
+    return "";
+  }
+  const chars = numberField(slice, "characterCount");
+  return `[slice ${loc}..${loc + len}${chars === undefined ? "" : ` / ${chars} chars`}]`;
+};
+
 const resultHeader = (
   meta: Evidence,
   theme: Theme,
@@ -210,6 +273,7 @@ const resultHeader = (
     recordField(meta, "window") ?? recordField(recordField(meta, "observation"), "window");
   const target = window === undefined ? surfaceSummary(meta) : targetLabel(window);
   const browser = browserSummary(window);
+  const slice = textSliceSummary(meta);
   const settle = stringField(recordField(meta, "settle"), "reason");
   return [
     resultStatus(meta, theme, context.isError),
@@ -219,6 +283,7 @@ const resultHeader = (
       ? theme.fg("muted", `[settle: ${settle}]`)
       : "",
     browser === "" ? "" : theme.fg("muted", browser),
+    slice === "" ? "" : theme.fg("muted", slice),
     ...mediaSummary(meta, imageCount).map((part) => theme.fg("muted", part)),
   ]
     .filter(Boolean)

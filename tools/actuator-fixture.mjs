@@ -32,6 +32,11 @@ import { fileURLToPath } from "node:url";
  *   popoverActionCount: number,
  *   popupMenuCount: number,
  *   lastPopupCommand: string,
+ *   richTextValue: string,
+ *   richTextSelectedLocation: number,
+ *   richTextSelectedLength: number,
+ *   outlineSelectedTitles: string[],
+ *   outlineExpandedTitles: string[],
  * }} FixtureWindowBState
  */
 
@@ -128,6 +133,21 @@ function hasWindowBPointerFields(value) {
   );
 }
 
+/** @param {unknown} value */
+const isStringArray = (value) =>
+  Array.isArray(value) && value.every((item) => typeof item === "string");
+
+/** @param {Record<string, unknown>} value */
+function hasWindowBRichAndOutlineFields(value) {
+  return (
+    typeof value.richTextValue === "string" &&
+    typeof value.richTextSelectedLocation === "number" &&
+    typeof value.richTextSelectedLength === "number" &&
+    isStringArray(value.outlineSelectedTitles) &&
+    isStringArray(value.outlineExpandedTitles)
+  );
+}
+
 /**
  * @param {unknown} value
  * @returns {value is FixtureWindowBState}
@@ -137,7 +157,8 @@ function isWindowBState(value) {
     isRecord(value) &&
     hasWindowBCoreFields(value) &&
     hasWindowBPointerFields(value) &&
-    hasWindowBSurfaceFields(value)
+    hasWindowBSurfaceFields(value) &&
+    hasWindowBRichAndOutlineFields(value)
   );
 }
 

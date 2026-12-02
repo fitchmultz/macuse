@@ -239,10 +239,10 @@ function productionControls() {
     {
       name: "production file lines",
       path,
-      valid: declarations(500),
-      invalid: declarations(501),
+      valid: declarations(750),
+      invalid: declarations(751),
       rule: "eslint(max-lines)",
-      line: 501,
+      line: 751,
     },
   ];
 }

@@ -23,6 +23,22 @@ function same(label, actual, expected) {
   }
 }
 
+/** @returns {unknown} */
+function maxLinesExceptionRule() {
+  const records = readFileSync("docs/reference/engineering-standard-records.md", "utf8");
+  if (!records.includes("### QX-010:")) {
+    throw new Error("Oxlint max-lines override requires recorded exception QX-010");
+  }
+  return [
+    "error",
+    {
+      max: 750,
+      skipBlankLines: true,
+      skipComments: true,
+    },
+  ];
+}
+
 /** Parse the baseline from the adopted standard, not a second editable baseline. */
 function standardLint() {
   const standard = readFileSync("docs/reference/engineering-standard.md", "utf8");
@@ -35,12 +51,14 @@ function standardLint() {
   const baseline = /** @type {unknown} */ (JSON.parse(text));
   if (
     !isRecord(baseline) ||
+    !isRecord(baseline.rules) ||
     !Array.isArray(baseline.overrides) ||
     !isRecord(baseline.overrides[0]) ||
     !isRecord(baseline.overrides[0].rules)
   ) {
     throw new Error("Invalid baseline override");
   }
+  baseline.rules["max-lines"] = maxLinesExceptionRule();
   baseline.overrides[0].rules["typescript/no-floating-promises"] = [
     "error",
     {
