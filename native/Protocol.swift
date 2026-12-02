@@ -2,6 +2,16 @@ import CoreGraphics
 import Foundation
 
 typealias Object = [String: Any]
+let macuseSyntheticEventTag: Int64 = 0x4D41_4355_5345_0001
+
+func isMacuseSyntheticEvent(_ event: CGEvent?) -> Bool {
+  event?.getIntegerValueField(.eventSourceUserData) == macuseSyntheticEventTag
+}
+
+func isSecureAXRole(_ role: String?, _ subrole: String?) -> Bool {
+  let secure = ["AXSecureTextField", "AXSecureTextArea"]
+  return [role, subrole].compactMap { $0 }.contains { secure.contains($0) }
+}
 
 enum ErrorCode: String {
   case permissionDenied = "permission_denied"
@@ -16,6 +26,7 @@ enum ErrorCode: String {
   case actionFailed = "action_failed"
   case verificationFailed = "verification_failed"
   case unknownOutcome = "unknown_outcome"
+  case alreadyRecording = "already_recording"
 }
 
 struct RPCError: Error {

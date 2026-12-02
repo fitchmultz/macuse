@@ -1,16 +1,16 @@
 # Tool and session reference
 
-`macuse` v1.0 exposes five native macOS tools across Pi, CLI, and MCP.
+`macuse` v1.0 exposes eight native macOS tools across Pi, CLI, and MCP. Five are active by default in Pi; the three recorder tools are deferred.
 
 ## Tool selection
 
 In Pi on macOS:
 
-- All five tools start active by default. If Pi's `toolExposure` defers them, use `tool_search` or `codemode` where available. Pi owns tool selection; `macuse` does not enable or disable other tools.
+- The five main tools start active by default. Reach deferred tools with `tool_search` or `codemode`. Macuse activates the host's `tool_search` when needed and available, unless it was explicitly removed on the branch. Pi's tool exposure and allowlists still apply.
 - Off macOS, the Pi extension registers no tools, commands, or prompt guidance.
 - Pi slash commands: `/macuse-status` (inspect helper status without starting it), `/macuse-stop` (stop this session's helper), `/macuse-reset` (clear held snapshots without undoing GUI actions).
 
-In MCP (`tools/macuse-mcp.mjs`), all five tools are exposed directly. `MacuseHelper.app` starts only when a tool call needs it.
+In MCP (`tools/macuse-mcp.mjs`), all eight tools are exposed directly. `MacuseHelper.app` starts only when a tool call needs it.
 
 ## 1. `macuse_list`
 
@@ -305,7 +305,37 @@ To check an observed element directly, pass `condition.ref` and its `condition.s
 { "restart": false }
 ```
 
-Cancels queued/active session calls and clears all held snapshots in `MacuseHelper.app`. Pass `restart: true` to stop, relaunch, and ping a fresh `MacuseHelper.app` process. Never undoes or replays GUI actions.
+Cancels queued/active session calls and clears all held snapshots in `MacuseHelper.app`. An active recording continues. Pass `restart: true` to end the recording and launch a fresh helper process. Reset never undoes or replays GUI actions.
+
+## 6. Workflow recording
+
+Use `tool_search` or `codemode` in Pi to reach the three deferred tools. MCP and CLI expose them directly. Use the same Pi, MCP, or persistent CLI session for all three calls.
+
+1. **`macuse_record_start`** takes `allowRecording: true`, a non-blank `safetyNote`, and an optional integer `maxDurationSec` (1–1800; defaults to 1800). For example:
+   ```json
+   {
+     "allowRecording": true,
+     "safetyNote": "Record my demonstration of exporting a sample document. Stop when I say done.",
+     "maxDurationSec": 300
+   }
+   ```
+   The caller needs exact authorization to record and the helper needs Accessibility access. Returns the session ID, start time, duration cap, directory, and artifact paths. A second start in the same active session returns `already_recording`.
+2. **`macuse_record_status`** takes `{}` and reports whether a recording is active, the current or last session ID, timestamps, elapsed milliseconds, event, step, and redaction counts, and artifact paths. With no recording in the helper session, it reports `active: false`.
+3. **`macuse_record_stop`** takes `{}` and finalizes the active recording. Returns the stopped session summary and a size-bounded `stepsPreview`; if `previewTruncated` is true, read `stepsPath` for the full workflow. Repeat calls return the last result, or `active: false` if there was no recording. The recorder also finalizes on helper restart, disconnect, or the duration cap. `stopReason` is `requested`, `disconnect`, or `duration_limit`. `enrichmentIncomplete: true` means some queued events were not processed before stop.
+
+The recorder observes desktop-wide activity while active. It captures no video or clipboard payloads. Detected secure input is redacted, and keys are not decoded if Accessibility focus cannot be verified. macOS may suppress secure key events entirely, so the redaction count is not a count of every secure keystroke.
+
+Each recording gets a private `0o700` `macuse-recordings/<sessionId>` directory under the helper's system temporary directory. Files are `0o600`:
+
+| File           | Content                                                                                  |
+| -------------- | ---------------------------------------------------------------------------------------- |
+| `events.jsonl` | Ordered input and Accessibility events, with detected secure input redacted.             |
+| `steps.json`   | Version 1 workflow with session/timing metadata, redaction count, and coalesced `steps`. |
+| `session.json` | Session state, counts, timing, and directory and artifact paths.                         |
+
+Steps can include typed text, keys and modifiers, app activation, clicks, drags, scrolls, and menu selections with exact AX title paths when available. Use recorded roles, titles, identifiers, and descriptions to find controls in a fresh `macuse_observe` before drafting `macuse_act` calls. A recorded `windowId` or point is only a hint; recording does not replay a workflow, and snapshot refs do not persist across sessions.
+
+To run the authorized live lifecycle probe with Accessibility already granted, use `MACUSE_TEST_RECORDING_LIVE=1 node --test tools/tests/recorder-live.test.mjs`. It records briefly without posting input and removes its test artifacts.
 
 ## Screenshots and `saveImagePath`
 
@@ -324,7 +354,8 @@ Pass `saveImagePath` to `macuse_observe`, `macuse_act`, or `macuse_wait` wheneve
 
 | Error code            | Meaning                                                                                                               | Recommended recovery                                                                                                        |
 | --------------------- | --------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `permission_denied`   | Missing Accessibility or Screen Recording grant, AX `apiDisabled`, or missing mutation gate.                          | Grant permission to `Macuse Helper` in System Settings, or supply valid gates.                                              |
+| `permission_denied`   | Missing Accessibility or Screen Recording grant, AX `apiDisabled`, or a missing action or recording gate.             | Grant permission to `Macuse Helper` in System Settings, or supply valid gates.                                              |
+| `already_recording`   | The helper already has an active workflow recording.                                                                  | Check it with `macuse_record_status`; stop it when the authorized recording ends.                                           |
 | `ambiguous_target`    | Multiple running processes or windows matched; candidates are returned in `error.details`.                            | Pin one `pid` or `windowId` from the returned candidates.                                                                   |
 | `target_not_found`    | App, window, menu bar, display, or `.app` bundle does not exist.                                                      | Call `macuse_list` to verify live targets.                                                                                  |
 | `stale_snapshot`      | Unknown/expired `snapshotId` (>16 snapshots old) or unknown `ref`.                                                    | Call `macuse_observe` to capture a fresh snapshot.                                                                          |

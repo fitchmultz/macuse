@@ -1,6 +1,6 @@
 # MCP setup
 
-`tools/macuse-mcp.mjs` exposes the five native tools over stdio MCP. It uses the same signed Swift helper (`MacuseHelper.app`) as Pi and the CLI.
+`tools/macuse-mcp.mjs` exposes all eight native tools over stdio MCP. It uses the same signed Swift helper (`MacuseHelper.app`) as Pi and the CLI.
 
 See [local installation and permissions](local-install.md) first (macOS 14+, `xcrun swiftc`, Node 24.22.3+/26.13.1+, and Accessibility/Screen Recording grants for `Macuse Helper`).
 
@@ -46,7 +46,7 @@ Keep the checkout in place because the config references its absolute paths, and
 
 ## Exposed MCP tools
 
-The server registers `macuse_list`, `macuse_observe`, `macuse_act`, `macuse_wait`, and `macuse_reset` immediately. It launches `MacuseHelper.app` only when a tool call needs it.
+The server registers `macuse_list`, `macuse_observe`, `macuse_act`, `macuse_wait`, `macuse_reset`, and the three [workflow recording tools](usage.md#6-workflow-recording) immediately. It launches `MacuseHelper.app` only when a tool call needs it. A recording stops if the client disconnects.
 
 ## First MCP workflow
 

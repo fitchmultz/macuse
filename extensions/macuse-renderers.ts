@@ -45,6 +45,7 @@ const callBadges = (args: Evidence | undefined, theme: Theme): string[] => {
   const flags = [
     ["allowMutating", "mutating"],
     ["allowFocus", "focus"],
+    ["allowRecording", "recording"],
     ["restart", "restart helper"],
   ] as const;
   return flags.flatMap(([flag, label]) =>
@@ -162,7 +163,8 @@ const formatCall = (name: string, args: Evidence | undefined, theme: Theme): str
   const action = recordField(args, "action");
   const target = targetLabel(args);
   const targetText = target !== "" ? target : targetLabel(action);
-  const operation = callOperation(args, action);
+  const duration = name === "macuse_record_start" ? numberField(args, "maxDurationSec") : undefined;
+  const operation = duration === undefined ? callOperation(args, action) : `up to ${duration}s`;
   return [
     theme.fg("toolTitle", theme.bold(name)),
     targetText === "" ? "" : theme.fg("accent", targetText),
@@ -366,14 +368,68 @@ const clipboardSummary = (meta: Evidence | undefined, args: unknown): string | u
   return undefined;
 };
 
+const recordingCard = (meta: Evidence): string[] => {
+  if (meta.sessionId === undefined) {
+    return ["No workflow recording in this helper session."];
+  }
+  const state = meta.active === true ? "Recording active" : "Recording stopped";
+  const counts = [
+    { key: "stepCount", label: "steps" },
+    { key: "eventCount", label: "events" },
+    { key: "redactedCount", label: "redacted" },
+  ].flatMap(({ key, label }) => {
+    const count = numberField(meta, key);
+    return count === undefined ? [] : [`${count} ${label}`];
+  });
+  const directory = stringField(meta, "directory");
+  const paths = ["stepsPath", "eventsPath", "sessionPath"].flatMap((key) => {
+    const path = stringField(meta, key);
+    if (path === undefined) {
+      return [];
+    }
+    return [directory === undefined ? path : path.replace(`${directory}/`, "")];
+  });
+  const steps = arrayField(meta, "stepsPreview");
+  const kinds = steps
+    .slice(0, 5)
+    .filter(isRecord)
+    .map((step) => stringField(step, "kind"))
+    .filter(Boolean)
+    .join(" → ");
+  return [
+    [state, ...counts].join(" · "),
+    directory ?? "",
+    paths.join(" · "),
+    kinds === ""
+      ? ""
+      : `Step preview: ${kinds}${steps.length > 5 || meta.previewTruncated === true ? " → …" : ""}`,
+  ].filter(Boolean);
+};
+
+const collapsedResult = (
+  details: unknown,
+  name: string,
+  { expanded, isError, args }: { expanded: boolean; isError: boolean; args: unknown },
+): string[] | undefined => {
+  if (expanded || isError) {
+    return;
+  }
+  const meta = extractMacuseMeta(details);
+  if (name.startsWith("macuse_record_") && meta !== undefined) {
+    return recordingCard(meta);
+  }
+  const clipboard = clipboardSummary(meta, args);
+  return clipboard === undefined ? undefined : [clipboard];
+};
+
 const resultText = (
   result: AgentToolResult<unknown>,
   name: string,
-  { expanded, isError, args }: { expanded: boolean; isError: boolean; args: unknown },
+  options: { expanded: boolean; isError: boolean; args: unknown },
 ): string[] => {
-  const clipboard = clipboardSummary(extractMacuseMeta(result.details), args);
-  if (clipboard !== undefined && !expanded && !isError) {
-    return [clipboard];
+  const collapsed = collapsedResult(result.details, name, options);
+  if (collapsed !== undefined) {
+    return collapsed;
   }
   const blocks = extractTextBlocks(result.content);
   if (!name.startsWith("macuse_")) {
@@ -384,7 +440,7 @@ const resultText = (
     const block = blocks[index];
     const evidence = block === undefined ? undefined : evidenceFooter(block, name);
     if (evidence !== undefined) {
-      if (expanded) {
+      if (options.expanded) {
         blocks[index] = expandedFooter(evidence);
       } else {
         blocks.splice(index, 1);
@@ -421,8 +477,8 @@ export const renderersForTool = (name: string): ToolRenderers => ({
     const component = resetContainer(context.lastComponent);
     const input = isRecord(args) ? args : undefined;
     component.addChild(new Text(formatCall(name, input, theme), 0, 0));
-    const note =
-      !context.expanded && touchesClipboard(input) ? undefined : stringField(input, "safetyNote");
+    const privateCall = touchesClipboard(input) || name === "macuse_record_start";
+    const note = !context.expanded && privateCall ? undefined : stringField(input, "safetyNote");
     if (note !== undefined && note.trim() !== "") {
       component.addChild(
         new Text(theme.fg("muted", `note: ${clipInline(note, context.expanded ? 200 : 64)}`), 0, 0),
@@ -443,7 +499,7 @@ export const renderersForTool = (name: string): ToolRenderers => ({
     const steps = arrayField(meta, "steps").filter(isRecord);
     const preview = { expanded: options.expanded, maxVisualLines: previewLines, theme, context };
     component.addChild(new Spacer(1));
-    if (meta !== undefined) {
+    if (meta !== undefined && !name.startsWith("macuse_record_")) {
       component.addChild(new Text(resultHeader(meta, theme, context, imageCount), 0, 0));
       if (steps.length > 0) {
         const lines = steps.map((step) => stepLine(step, theme, options.expanded));

@@ -38,6 +38,7 @@ export type SessionOptions = {
 export class MacuseSession {
   readonly cwd: string;
   constructor(options?: SessionOptions);
+  /** Dispatches a native tool, including workflow recording in the owned helper session. */
   callTool(tool: string, input?: unknown, options?: SessionCallOptions): Promise<MacuseResult>;
   reset(input?: { restart?: boolean | undefined }): Promise<MacuseResult>;
   status(): { native: ReturnType<SessionNativeClient["status"]> };

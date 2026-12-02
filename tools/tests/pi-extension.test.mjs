@@ -95,6 +95,8 @@ const mac = { skip: process.platform !== "darwin" };
  *   registerTool: (tool: RegisteredToolMock) => void,
  *   registerCommand: (name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) => void,
  *   on: (name: string, handler: ExtensionHandlerMock) => void,
+ *   getActiveTools: () => string[],
+ *   getAllTools: () => RegisteredToolMock[],
  * }} PiApiMock
  */
 
@@ -116,12 +118,14 @@ export function extensionFixture() {
     on(name, handler) {
       handlers.set(name, handler);
     },
+    getActiveTools: () => [],
+    getAllTools: () => [],
   };
   extension(pi);
   return { tools, handlers, commands };
 }
 
-nodeTest("Pi registers the five native tools with the shared schemas", mac, async () => {
+nodeTest("Pi registers five direct tools and three deferred recording tools", mac, async () => {
   const f = extensionFixture();
   const verifyToolSurface = () => {
     assert.deepEqual([...f.tools.keys()].sort(), specs.map((spec) => spec.name).sort());
@@ -136,7 +140,7 @@ nodeTest("Pi registers the five native tools with the shared schemas", mac, asyn
       assert.equal(tool.parameters.oneOf, undefined);
       assert.equal(tool.executionMode, "sequential");
       assert.deepEqual(tool.constrainedSampling, { type: "json_schema", strict: "prefer" });
-      assert.equal(tool.exposure, "direct", spec.name);
+      assert.equal(tool.exposure, spec.exposure ?? "direct", spec.name);
     }
     assert.equal(
       f.tools.get("macuse_wait")?.parameters.properties?.intervalMs?.description,
@@ -189,7 +193,7 @@ nodeTest("Pi registers the five native tools with the shared schemas", mac, asyn
     await shutdownHandler();
   };
   verifyToolSurface();
-  assert.equal(f.tools.size, 5);
+  assert.equal(f.tools.size, 8);
   verifyToolResultFlag();
   await verifyLifecycleHandlers();
 });
@@ -223,6 +227,7 @@ nodeTest("macuse runs add a macos section with the native tool guidance", mac, (
     "fresh snapshotId",
     "allowMutating:true",
     "allowFocus:true",
+    "allowRecording:true",
     "Never replay",
   ]) {
     assert.ok(macos.includes(instruction), instruction);
@@ -344,6 +349,50 @@ function renderCard(toolName, args, result, options = {}) {
   }
   return component.render(options.width ?? 76).join("\n");
 }
+
+nodeTest(
+  "workflow recording cards show state, counts, artifacts and a private step preview",
+  () => {
+    const directory = "/private/tmp/macuse-recordings/fixture";
+    for (const action of ["start", "status", "stop"]) {
+      const toolName = `macuse_record_${action}`;
+      const active = action !== "stop";
+      const args = action === "start" ? { allowRecording: true, safetyNote: "private note" } : {};
+      const macuse = {
+        tool: toolName,
+        active,
+        sessionId: "fixture",
+        stepCount: 4,
+        eventCount: 12,
+        redactedCount: 1,
+        directory,
+        stepsPath: `${directory}/steps.json`,
+        eventsPath: `${directory}/events.jsonl`,
+        sessionPath: `${directory}/session.json`,
+        ...(active ? {} : { stepsPreview: [{ kind: "type", text: "fixture typed text" }] }),
+      };
+      const result = {
+        isError: false,
+        details: { macuse },
+        content: [{ type: "text", text: JSON.stringify(macuse) }],
+      };
+      const card = renderCard(toolName, args, result);
+      assert.ok(card.includes(active ? "Recording active" : "Recording stopped"));
+      assert.match(card, /4 steps · 12 events · 1 redacted/u);
+      assert.ok(card.includes(directory));
+      assert.match(card, /steps\.json · events\.jsonl · session\.json/u);
+      if (action === "start") {
+        assert.match(card, /\[recording\]/u);
+        assert.doesNotMatch(card, /private note/u);
+      }
+      if (action === "stop") {
+        assert.match(card, /Step preview: type/u);
+        assert.doesNotMatch(card, /fixture typed text/u);
+        assert.match(renderCard(toolName, args, result, { expanded: true }), /fixture typed text/u);
+      }
+    }
+  },
+);
 
 nodeTest("menu cards show the requested title path and the matched result path", () => {
   const path = ["File", "Export", "PDF..."];

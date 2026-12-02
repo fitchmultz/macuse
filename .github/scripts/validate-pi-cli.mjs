@@ -6,7 +6,7 @@ import { findPackageJSON } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { tools } from "../../lib/tools.mjs";
+import { primaryTools, tools } from "../../lib/tools.mjs";
 
 /**
  * @param {unknown} value
@@ -191,7 +191,11 @@ try {
   const macuseTools = (/** @type {string[]} */ names) =>
     names.filter((name) => name.startsWith("macuse_")).sort();
   assert.deepEqual(macuseTools(observed.tools), expectedTools, "Wrong registered macuse tools");
-  assert.deepEqual(macuseTools(observed.activeTools), expectedTools, "Wrong active macuse tools");
+  assert.deepEqual(
+    macuseTools(observed.activeTools),
+    primaryTools.map(({ name }) => name).sort(),
+    "Wrong active macuse tools",
+  );
   assert.ok(observed.commands.includes("macuse-status"), "macuse commands were not registered");
   console.log(
     JSON.stringify({

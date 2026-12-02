@@ -281,6 +281,7 @@ private func keyCode(_ name: String) throws -> CGKeyCode {
     }
   }
   func post(_ event: CGEvent) {
+    event.setIntegerValueField(.eventSourceUserData, value: macuseSyntheticEventTag)
     if useSessionTap {
       event.post(tap: .cgSessionEventTap)
     } else {
@@ -361,6 +362,7 @@ private struct PointerTarget {
     self.setLocal = setLocal
   }
   func route(_ e: CGEvent, _ pt: CGPoint) {
+    e.setIntegerValueField(.eventSourceUserData, value: macuseSyntheticEventTag)
     e.location = CGPoint(x: frame.minX + pt.x, y: frame.minY + pt.y)
     setLocal(e, pt)
     e.setIntegerValueField(.eventSourceUnixProcessID, value: Int64(getpid()))
