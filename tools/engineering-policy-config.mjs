@@ -39,6 +39,8 @@ function same(label, actual, expected) {
 
 const resolvedPlugins = ["typescript", "unicorn", "oxc", "import", "promise"];
 const rootPluginSet = new Set(["eslint", ...resolvedPlugins]);
+const requiredJsPlugins = ["./tools/oxlint-suppressions-plugin.mjs"];
+const requiredPolicyRules = ["repo-policy/no-disables", "repo-policy/no-nested-node-test"];
 const requiredCategories = ["correctness", "suspicious", "perf"];
 const retiredRuleNames = ["max-lines-per-function", "max-statements"];
 
@@ -70,6 +72,14 @@ function checkLintPluginsAndCategories(config) {
       throw new Error(`Oxlint missing required base plugin: ${plugin}`);
     }
   }
+  if (!Array.isArray(config.jsPlugins)) {
+    throw new Error("Oxlint jsPlugins must be an array");
+  }
+  for (const jsPlugin of requiredJsPlugins) {
+    if (!config.jsPlugins.includes(jsPlugin)) {
+      throw new Error(`Oxlint missing required JS plugin: ${jsPlugin}`);
+    }
+  }
   if (!isRecord(config.categories)) {
     throw new Error("Oxlint categories missing");
   }
@@ -97,10 +107,33 @@ function checkLintOptions(config) {
   );
 }
 
+/** @param {unknown} entry @returns {boolean} */
+function isErrorRule(entry) {
+  const severity = Array.isArray(entry) ? /** @type {unknown} */ (entry[0]) : entry;
+  return severity === "error" || severity === "deny" || severity === 2;
+}
+
+/** @param {Record<string, unknown>} rules */
+function checkOverrideRules(rules) {
+  for (const policyRule of requiredPolicyRules) {
+    if (policyRule in rules && !isErrorRule(rules[policyRule])) {
+      throw new Error(`Oxlint override must not weaken or disable ${policyRule}`);
+    }
+  }
+  for (const retired of retiredRuleNames) {
+    if (retired in rules) {
+      throw new Error(`Oxlint override must not reintroduce retired rule ${retired}`);
+    }
+  }
+}
+
 /** @param {unknown} override */
 function checkLintOverride(override) {
   if (!isRecord(override)) {
     throw new Error("Oxlint override must be an object");
+  }
+  if (override.jsPlugins !== undefined) {
+    throw new Error("Oxlint override must not reconfigure jsPlugins");
   }
   if (Array.isArray(override.plugins)) {
     const repeated = override.plugins.filter((plugin) => rootPluginSet.has(String(plugin)));
@@ -108,22 +141,57 @@ function checkLintOverride(override) {
       throw new Error(`Oxlint override repeats root plugins: ${repeated.join(", ")}`);
     }
   }
-  if (!isRecord(override.rules)) {
+  if (isRecord(override.rules)) {
+    checkOverrideRules(override.rules);
+  }
+}
+
+/** @param {unknown} overrides */
+function checkRawOverrides(overrides) {
+  if (!Array.isArray(overrides)) {
     return;
   }
-  for (const retired of retiredRuleNames) {
-    if (retired in override.rules) {
-      throw new Error(`Oxlint override must not reintroduce retired rule ${retired}`);
+  for (const override of overrides) {
+    if (isRecord(override) && override.jsPlugins !== undefined) {
+      throw new Error("Oxlint override must not reconfigure jsPlugins");
     }
   }
 }
 
+/** @param {Record<string, unknown>} rawConfig */
+function checkRawLintPolicy(rawConfig) {
+  if (!Array.isArray(rawConfig.jsPlugins)) {
+    throw new Error("Oxlint jsPlugins must be an array");
+  }
+  for (const jsPlugin of requiredJsPlugins) {
+    if (!rawConfig.jsPlugins.includes(jsPlugin)) {
+      throw new Error(`Oxlint missing required JS plugin: ${jsPlugin}`);
+    }
+  }
+  if (!isRecord(rawConfig.rules)) {
+    throw new Error("Oxlint rules missing");
+  }
+  for (const policyRule of requiredPolicyRules) {
+    if (!isErrorRule(rawConfig.rules[policyRule])) {
+      throw new Error(`Oxlint root rule ${policyRule}: policy mismatch`);
+    }
+  }
+  checkRawOverrides(rawConfig.overrides);
+}
+
 function checkLintConfig() {
+  const rawConfig = jsonObject(".oxlintrc.json");
+  checkRawLintPolicy(rawConfig);
   const config = resolvedLintConfig();
   checkLintPluginsAndCategories(config);
   checkLintOptions(config);
   if (!isRecord(config.rules)) {
     throw new Error("Oxlint rules missing");
+  }
+  for (const policyRule of requiredPolicyRules) {
+    if (!isErrorRule(config.rules[policyRule])) {
+      throw new Error(`Oxlint resolved rule ${policyRule}: policy mismatch`);
+    }
   }
   for (const retired of retiredRuleNames) {
     if (retired in config.rules) {
