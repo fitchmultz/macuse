@@ -432,3 +432,46 @@ nodeTest(
     assert.match(passed.stdout, /All compatibility gates passed\./);
   },
 );
+
+nodeTest(
+  "check-lock-freshness passes on a clean pair and rejects a stale package-lock.json",
+  (t) => {
+    const workspace = mkdtempSync(join(tmpdir(), "macuse-lock-test-"));
+    t.after(() => rmSync(workspace, { recursive: true, force: true }));
+    for (const file of ["package.json", "package-lock.json"]) {
+      copyFileSync(join(repoRoot, file), join(workspace, file));
+    }
+
+    const scriptPath = join(repoRoot, "tools/check-lock-freshness.mjs");
+    const clean = spawnSync(process.execPath, [scriptPath], {
+      cwd: workspace,
+      encoding: "utf8",
+    });
+    assert.equal(clean.status, 0, `fresh lockfile failed: ${clean.stdout} ${clean.stderr}`);
+    assert.match(clean.stdout, /package-lock\.json matches npm's generated output\./);
+
+    withJsonEdit(
+      workspace,
+      "package.json",
+      (pkg) => {
+        const devDeps = expectRecord(pkg.devDependencies);
+        assert.equal(typeof devDeps.oxfmt, "string", "lock control dependency oxfmt is missing");
+        return {
+          ...pkg,
+          devDependencies: {
+            ...devDeps,
+            oxfmt: devDeps.oxfmt === "0.80.0" ? "0.81.0" : "0.80.0",
+          },
+        };
+      },
+      () => {
+        const stale = spawnSync(process.execPath, [scriptPath], {
+          cwd: workspace,
+          encoding: "utf8",
+        });
+        assert.notEqual(stale.status, 0, "stale lockfile passed freshness gate");
+        assert.match(stale.stderr, /package-lock\.json is stale/);
+      },
+    );
+  },
+);
