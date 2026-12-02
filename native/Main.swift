@@ -509,7 +509,7 @@ private func surfaceWaitProbe(
     window = try discovery.resolveWindow(target, childRole: childRole, title: predicate.title)
   } catch let error as RPCError where error.code == .targetNotFound { window = nil }
   var probe = WaitProbe(observation: ["window": nullable(window?.json)])
-  if let w = window {
+  if childRole == nil, let w = window {
     if let identity, !sameWindow(w, identity) {
       throw RPCError(.targetChanged, "Window identity changed while waiting.")
     }
@@ -541,8 +541,13 @@ private func surfaceWaitProbe(
       try target.flag("includeAx", true) || target.flag("screenshot") || target.flag("ocr")
     {
       do {
+        var observeTarget = target
+        if childRole != nil {
+          observeTarget["windowId"] = window.id
+          observeTarget["pid"] = window.pid
+        }
         try probe.attach(
-          await observe(target, store, pinned: window), element: matchedAx, store: store)
+          await observe(observeTarget, store, pinned: window), element: matchedAx, store: store)
       } catch { probe.observation["error"] = errorFor(error).json }
     }
     return probe
