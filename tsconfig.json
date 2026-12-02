@@ -32,5 +32,5 @@
     ".github/scripts/**/*.ts",
     ".github/scripts/**/*.mjs"
   ],
-  "exclude": ["node_modules", ".scratch", "subagent-artifacts"]
+  "exclude": ["node_modules", ".scratch", "subagent-artifacts", "subagent-output"]
 }

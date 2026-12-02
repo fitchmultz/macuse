@@ -6,13 +6,13 @@ Read [docs/README.md](docs/README.md) for setup, architecture, tool schemas, and
 
 ## Engineering standard
 
-Follow [docs/reference/engineering-standard.md](docs/reference/engineering-standard.md) (lint, format, compiler, verification requirements); records live in [docs/reference/engineering-standard-records.md](docs/reference/engineering-standard-records.md). The normal acceptance command is `npm run check:compat`. Any relaxation of an applicable rule needs a recorded, evidence-based quality exception under Section 2 — never a silent disable.
+Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) (lint, format, compiler, and verification requirements); repository adoption and exception records live in [docs/reference/engineering-standard-records.md](docs/reference/engineering-standard-records.md). The normal acceptance command is `npm run check:compat`. Any relaxation of an applicable rule needs a recorded, evidence-based quality exception under Section 2 — never a silent disable.
 
 ## Canonical paths
 
 - Native Swift helper: `native/Protocol.swift`, `native/Discovery.swift`, `native/BrowserMetadata.swift`, `native/Accessibility.swift`, `native/Observer.swift`, `native/Screenshot.swift`, `native/ScreenshotRaster.swift`, `native/Input.swift`, `native/ClipboardWorkspace.swift`, `native/Shortcut.swift`, `native/Main.swift`
 - Helper build, signing & transport: `lib/helper-bundle.mjs`, `lib/helper-install.swift`, `lib/native-client.mjs`
-- Public schemas, session & image handling: `lib/tools.mjs`, `lib/macuse-session.mjs`, `lib/image-save.mjs`, `lib/pi-images.mjs`, `lib/pi-image-resize.mjs`
+- Public schemas, session & image handling: `lib/tools.mjs`, `lib/macuse-session.mjs`, `lib/image-save.mjs`, `lib/pi-images.mjs`
 - Pi extension & TUI renderers: `extensions/macuse.ts`, `extensions/macuse-renderers.ts`, `extensions/macuse-render-utils.ts`
 - Optional lazy recording/history transport: `lib/auxiliary-runtime.mjs`, `lib/auxiliary-schema.mjs`, `lib/auxiliary-transport.mjs`
 - CLI, MCP, config & operations: `tools/macuse.mjs`, `tools/macuse-mcp.mjs`, `tools/macuse-config.mjs`, `tools/macuse-doctor.mjs`, `tools/validate-macuse.mjs`

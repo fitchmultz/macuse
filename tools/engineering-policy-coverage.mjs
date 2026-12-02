@@ -45,6 +45,19 @@ function recognizedSource(path) {
   return /^(?:extensions|lib|tools|\.github\/scripts)\//.test(path);
 }
 
+/** @returns {Set<string>} */
+function lintedFiles() {
+  const text = execFileSync("./node_modules/.bin/oxlint", ["--debug=files", "."], {
+    encoding: "utf8",
+  });
+  return new Set(
+    text
+      .split(/\r?\n/)
+      .map((line) => line.trim().replace(/^\.\//, ""))
+      .filter((line) => line !== ""),
+  );
+}
+
 /** @param {string} [project] @returns {{ options: Record<string, unknown>, roots: Set<string> }} */
 function compilerProject(project) {
   const args = ["--showConfig", ...(project === undefined ? [] : ["-p", project])];
@@ -112,6 +125,7 @@ export function checkCoverage(files) {
   checkNestedConfig(files);
   const source = compilerProject();
   const declarations = compilerProject("tsconfig.declarations.json");
+  const linted = lintedFiles();
   checkCompilerOptions(source.options, false);
   checkCompilerOptions(declarations.options, true);
   for (const path of files.filter(isMaintainedCode)) {
@@ -121,6 +135,9 @@ export function checkCoverage(files) {
     const roots = isDeclaration(path) ? declarations.roots : source.roots;
     if (!roots.has(path)) {
       throw new Error(`Compiler root missing maintained source: ${path}`);
+    }
+    if (!linted.has(path)) {
+      throw new Error(`Oxlint scope missing maintained source: ${path}`);
     }
   }
 }

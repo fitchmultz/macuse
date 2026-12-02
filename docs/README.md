@@ -17,6 +17,6 @@
 
 ## Engineering standard & history
 
-- [Engineering standard](reference/engineering-standard.md) — strict Oxlint, Oxfmt, TypeScript, and verification standard.
-- [Engineering standard records](reference/engineering-standard-records.md) — repository quality exception records and compliance inventory.
+- [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) — canonical strict Oxlint, Oxfmt, TypeScript, and verification standard.
+- [Engineering standard records](reference/engineering-standard-records.md) — repository adoption record, quality exceptions, and compliance inventory.
 - [Changelog](../CHANGELOG.md) — release history and breaking changes.
