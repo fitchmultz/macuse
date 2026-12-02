@@ -115,7 +115,7 @@ func remoteHostPID(
   }
   guard childSurface else { return nil }
   let children = ax(w.el, kAXChildrenAttribute) as? [AXUIElement] ?? []
-  for child in children.prefix(16) {
+  for child in children {
     if let pid = remoteOwner(child) { return pid }
   }
   return nil
