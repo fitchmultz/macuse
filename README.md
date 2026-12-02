@@ -11,7 +11,7 @@ Primary GUI automation runs 100% locally through macuse's own lazily compiled, s
 
 ## Why native macuse
 
-- **Background-first action ladder:** Starts with pure Accessibility mutations (`press`, `set_value`, `set_selected_text`, `scroll_to_visible`) that work safely even while you type in another window of the _same_ app, then window-targeted Quartz events (`click`, `drag`, `scroll`) with zero cursor warp.
+- **Background-first action ladder:** Starts with pure Accessibility mutations (`press`, `set_value`, `set_selected_text`, `set_selected_range`, `select_rows`, `set_disclosing`, `scroll_to_visible`) that work safely even while you type in another window of the _same_ app, then window-targeted Quartz events (`click`, `drag`, `scroll`) with zero cursor warp.
 - **Fail-closed focus guards:** Keyboard, paste, and same-app frontmost left-click/drag actions refuse with `focus_required` rather than leaking input into your active window, unless `allowFocus: true` is explicitly authorized.
 - **Multi-window pinning:** Every observation returns a `windowId` and `snapshotId` bound to the window's PID, process birth token, `AXUIElement`, document, and frame — rejecting drift before acting.
 - **Occlusion-proof screenshots + Vision OCR:** Captures covered background windows via `ScreenCaptureKit` without raising them and extracts text with window-local logical coordinates via Apple Vision (`ocr: true`).

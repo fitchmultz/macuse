@@ -767,6 +767,29 @@ nodeTest(
       assert.match(card, item.callPattern);
       assert.match(card, item.stepPattern);
     }
+    const failedSelectCard = renderCard(
+      "macuse_act",
+      { windowId: 7, action: { type: "select_rows", ref: "e10", rowRefs: ["e11", "e12"] } },
+      {
+        content: [],
+        details: {
+          macuse: {
+            steps: [
+              {
+                type: "select_rows",
+                status: "failed",
+                error: { message: "AXSelectedRows readback mismatch" },
+              },
+            ],
+          },
+        },
+        isError: true,
+      },
+      { width: 100 },
+    );
+    assert.match(failedSelectCard, /select_rows \(2 rows\)/);
+    assert.match(failedSelectCard, /select_rows(?:\x1b\[[0-9;]*m)* (?:\x1b\[[0-9;]*m)*failed/);
+    assert.doesNotMatch(failedSelectCard, /select_rows \(0 rows\)/);
   },
 );
 

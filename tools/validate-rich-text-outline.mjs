@@ -47,6 +47,17 @@ async function validateRichText(session, pinned, fixture) {
   });
   assert.ok(isObject(sliced.textSlice));
   assert.equal(sliced.textSlice.text, "🦊 Beta");
+  assert.equal(typeof sliced.snapshotId, "string");
+  const slicedNoAx = await checked(session, "macuse_observe", {
+    ...pinned.target,
+    snapshotId: snap.snapshotId,
+    rootRef: rich.ref,
+    includeAx: false,
+    textRange: { location: 6, length: 7 },
+  });
+  assert.ok(isObject(slicedNoAx.textSlice));
+  assert.equal(slicedNoAx.textSlice.text, "🦊 Beta");
+  assert.equal(slicedNoAx.snapshotId, undefined);
   /** @param {Record<string, unknown>} action */
   const act = (action) =>
     checked(session, "macuse_act", {

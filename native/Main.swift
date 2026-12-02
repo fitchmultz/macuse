@@ -153,7 +153,7 @@ private func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
     }
     let browser = try includeBrowserMetadata ? browserMetadata(p, w) : nil
     result["window"] = w.json
-    if try (textSlice == nil || baseline != nil || annotate) && p.flag("includeAx", true) {
+    if try p.flag("includeAx", true) {
       result = try snapshot(
         p, w, store, collectMarks: annotate ? { marks = $0 } : nil, baseline: baseline)
       result["axText"] = result.removeValue(forKey: "text")

@@ -547,17 +547,36 @@ enum GlobalAction: String {
       }
       return ["selectedCount": actualSet.count]
     }
-    if rows.count == 1, let rowEl = rows.first, isSettable(rowEl, kAXSelectedAttribute) {
-      try setAX(rowEl, kAXSelectedAttribute, kCFBooleanTrue)
-      if tableRef.inWebArea { try await delay(ms: 50) }
-      guard ax(rowEl, kAXSelectedAttribute) as? Bool == true else {
-        throw RPCError(.actionFailed, "AXSelected readback was not true after selecting row.")
+    if let current = ax(tableRef.el, kAXSelectedRowsAttribute) as? [AXUIElement] {
+      let expectedSet = Set(rows)
+      let currentSet = Set(current)
+      let toDeselect = current.filter { !expectedSet.contains($0) }
+      let toSelect = rows.filter { !currentSet.contains($0) }
+      let canToggleAll =
+        toDeselect.allSatisfy { isSettable($0, kAXSelectedAttribute) }
+        && toSelect.allSatisfy { isSettable($0, kAXSelectedAttribute) }
+      if canToggleAll {
+        for rowEl in toDeselect {
+          try setAX(rowEl, kAXSelectedAttribute, kCFBooleanFalse)
+        }
+        for rowEl in toSelect {
+          try setAX(rowEl, kAXSelectedAttribute, kCFBooleanTrue)
+        }
+        if tableRef.inWebArea { try await delay(ms: 50) }
+        let actual = (ax(tableRef.el, kAXSelectedRowsAttribute) as? [AXUIElement]) ?? []
+        let actualSet = Set(actual)
+        guard actualSet == expectedSet else {
+          throw RPCError(
+            .actionFailed,
+            "AXSelectedRows readback did not match requested rows after per-row fallback (expected \(expectedSet.count), got \(actualSet.count))."
+          )
+        }
+        return ["selectedCount": actualSet.count]
       }
-      return ["selectedCount": 1]
     }
     throw RPCError(
       .unsupportedAction,
-      "AXSelectedRows is not settable on the container and single-row AXSelected fallback is unavailable."
+      "AXSelectedRows is not settable on the container and exact per-row AXSelected replacement is unavailable."
     )
   case "set_disclosing":
     let ref = try reference("ref")

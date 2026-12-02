@@ -579,7 +579,9 @@ private struct Tree {
     self.maxRecords = maxRecords ?? projection.maxElements
   }
 
-  mutating func walk(_ el: AXUIElement, depth: Int, indent: Int, web: Bool) {
+  mutating func walk(
+    _ el: AXUIElement, depth: Int, indent: Int, web: Bool, selectableRows: Bool = false
+  ) {
     guard !stopped else { return }
     let visitLimit = max(projection.maxElements * 12, 8000)
     guard projectedCount < maxRecords, seen.count < visitLimit else {
@@ -598,7 +600,12 @@ private struct Tree {
     let children = rawChildren as? [AXUIElement] ?? []
     let inWeb = web || role == "AXWebArea"
     if role == "AXWebArea" && children.isEmpty { emptyWebArea = true }
-    let visible = project(el, role: role, inWeb: inWeb, childCount: children.count, indent: indent)
+    let isTableOrOutline = role == kAXTableRole || role == kAXOutlineRole
+    let childSelectableRows =
+      isTableOrOutline ? isSettable(el, kAXSelectedRowsAttribute) : selectableRows
+    let visible = project(
+      el, role: role, inWeb: inWeb, childCount: children.count, indent: indent,
+      selectableRows: selectableRows)
     if stopped { return }
     if depth == projection.maxDepth {
       if !children.isEmpty { truncated = true }
@@ -610,13 +617,15 @@ private struct Tree {
         truncated = true
         break
       }
-      walk(child, depth: depth + 1, indent: indent + (visible ? 1 : 0), web: inWeb)
+      walk(
+        child, depth: depth + 1, indent: indent + (visible ? 1 : 0), web: inWeb,
+        selectableRows: childSelectableRows)
     }
   }
 
   private mutating func project(
     _ el: AXUIElement, role: String, inWeb: Bool, childCount: Int,
-    indent: Int
+    indent: Int, selectableRows: Bool
   ) -> Bool {
     // The wait projection counts every valid role, just like a non-compact snapshot.
     if let predicate {
@@ -646,7 +655,7 @@ private struct Tree {
     let isRowOrCell =
       role == kAXRowRole || role == kAXCellRole || subrole == kAXOutlineRowSubrole
     let rowInteractive =
-      role == kAXRowRole
+      (role == kAXRowRole && selectableRows)
       || (isRowOrCell
         && (isSettable(el, kAXSelectedAttribute) || isSettable(el, kAXDisclosingAttribute)))
     let tableInteractive = isTableOrOutline && isSettable(el, kAXSelectedRowsAttribute)

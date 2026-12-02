@@ -63,13 +63,21 @@ const selectedRangeLabel = (action: Evidence | undefined): string => {
     : "set_selected_range";
 };
 
+const selectRowsLabel = (action: Evidence | undefined): string => {
+  const count =
+    numberField(action, "selectedCount") ??
+    (Array.isArray(action?.rowRefs) ? action.rowRefs.length : undefined);
+  return count === undefined
+    ? "select_rows"
+    : `select_rows (${count} ${count === 1 ? "row" : "rows"})`;
+};
+
 const richActionLabel = (type: string, action: Evidence | undefined): string => {
   if (type === "set_selected_range") {
     return selectedRangeLabel(action);
   }
   if (type === "select_rows") {
-    const count = numberField(action, "selectedCount") ?? arrayField(action, "rowRefs").length;
-    return `${type} (${count} ${count === 1 ? "row" : "rows"})`;
+    return selectRowsLabel(action);
   }
   if (type === "set_disclosing") {
     const disclosing = booleanField(action, "disclosing");
