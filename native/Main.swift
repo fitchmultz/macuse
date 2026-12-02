@@ -231,7 +231,7 @@ private let actionChanges =
   var watches = Set<AXWatch>()
   func arm(_ pid: pid_t, _ elements: [AXUIElement]) {
     guard let wake else { return }
-    for el in elements { watches.formUnion(AXWatch.on(pid, el, actionChanges)) }
+    for el in elements { watches.formUnion(AXWatch.on(axPid(el) ?? pid, el, actionChanges)) }
     wake.setWatches(Array(watches))
   }
   var surfaceOwners = [pid_t: String]()
@@ -432,6 +432,15 @@ private let actionChanges =
   return result
 }
 
+private func childWindowWatches(pid: pid_t, parent: AXUIElement?, child: AXUIElement?) -> [AXWatch] {
+  let notifications = [
+    kAXSheetCreatedNotification, kAXWindowCreatedNotification,
+    kAXCreatedNotification, kAXUIElementDestroyedNotification,
+  ]
+  return AXWatch.on(pid, appAX(pid), notifications)
+    + [parent, child].compactMap { $0 }.flatMap { AXWatch.on(axPid($0) ?? pid, $0, notifications) }
+}
+
 private func waitWatches(_ kind: String, pid: pid_t, window: NativeWindow?, ref: AXUIElement?)
   -> [AXWatch]
 {
@@ -440,16 +449,18 @@ private func waitWatches(_ kind: String, pid: pid_t, window: NativeWindow?, ref:
     return AXWatch.on(
       pid, app, [kAXWindowCreatedNotification, kAXWindowDeminiaturizedNotification])
   }
+  let windowPid = axPid(window.el) ?? pid
   switch kind {
-  case "window_absent": return AXWatch.on(pid, window.el, [kAXUIElementDestroyedNotification])
-  case "title_contains": return AXWatch.on(pid, window.el, [kAXTitleChangedNotification])
+  case "window_absent": return AXWatch.on(windowPid, window.el, [kAXUIElementDestroyedNotification])
+  case "title_contains": return AXWatch.on(windowPid, window.el, [kAXTitleChangedNotification])
   case "document_contains":
     return AXWatch.on(
-      pid, window.el,
+      windowPid, window.el,
       [kAXTitleChangedNotification, kAXValueChangedNotification, kAXLayoutChangedNotification])
   default:
     // App registrations also receive notifications from descendants that don't exist yet.
-    return AXWatch.on(pid, app, treeChanges) + (ref.map { AXWatch.on(pid, $0, treeChanges) } ?? [])
+    return AXWatch.on(pid, app, treeChanges)
+      + (ref.map { AXWatch.on(axPid($0) ?? pid, $0, treeChanges) } ?? [])
   }
 }
 private struct WaitProbe {
@@ -542,7 +553,9 @@ private func surfaceWaitProbe(
   if let pid = probe.pid {
     probe.watches = AXWatch.on(
       pid, appAX(pid), treeChanges + [kAXMenuOpenedNotification, kAXMenuClosedNotification])
-    if let expected { probe.watches += AXWatch.on(pid, expected.element, treeChanges) }
+    if let expected {
+      probe.watches += AXWatch.on(axPid(expected.element) ?? pid, expected.element, treeChanges)
+    }
   } else {
     probe.watchLifecycle = true
   }
@@ -610,7 +623,7 @@ private func surfaceWaitProbe(
     let parent = window == nil ? try? discovery.resolveWindow(target) : nil
     probe.pid = window?.pid ?? parent?.pid ?? (try? discovery.resolveApp(target))?.processIdentifier
     if let pid = probe.pid {
-      probe.watches = AXWatch.childWindows(
+      probe.watches = childWindowWatches(
         pid: pid, parent: window?.parentEl ?? parent?.el, child: window?.el)
     }
   } else {

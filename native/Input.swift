@@ -48,8 +48,11 @@ func sameValue(_ a: Any?, _ b: Any?) -> Bool {
   }
   let wake = AXWake()
   defer { wake.invalidate() }
-  wake.setWatches(
-    AXWatch.on(pid, element, notifications) + AXWatch.on(pid, appAX(pid), notifications))
+  let elPid = axPid(element) ?? pid
+  var watches =
+    AXWatch.on(elPid, element, notifications) + AXWatch.on(pid, appAX(pid), notifications)
+  if elPid != pid { watches += AXWatch.on(elPid, appAX(elPid), notifications) }
+  wake.setWatches(watches)
   var seen = wake.revision
   try write()
   let deadline = ContinuousClock.now + .milliseconds(200)
@@ -77,6 +80,67 @@ private func hasKeyFocus(_ w: NativeWindow, in app: AXUIElement) -> Bool {
   }
   return false
 }
+
+func cgWindowOwnerPID(_ id: CGWindowID) -> pid_t? {
+  let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [Object]
+  return windows?.first?[kCGWindowOwnerPID as String] as? pid_t
+}
+
+func remoteHostPID(
+  for w: NativeWindow, element: AXUIElement? = nil, checkFocusedElement: Bool = true
+) -> pid_t? {
+  var inventory: [CGEntry]?
+  func windowOwner(_ id: CGWindowID) -> pid_t? {
+    if let pid = cgWindowOwnerPID(id) { return pid }
+    // ViewBridge's off-screen backing window can be absent from a single-window lookup.
+    if inventory == nil { inventory = CGEntry.inventory() }
+    return inventory?.first { $0.id == id }?.pid
+  }
+  func remoteOwner(_ el: AXUIElement) -> pid_t? {
+    if let pid = axPid(el), pid != w.pid { return pid }
+    if let id = axWindowId(for: el), id != w.id,
+      let pid = windowOwner(id), pid != w.pid
+    {
+      return pid
+    }
+    return nil
+  }
+  if let element, let pid = remoteOwner(element) { return pid }
+  let childSurface = w.role == kAXSheetRole || w.role == kAXPopoverRole
+  if checkFocusedElement || childSurface,
+    let focused = axElement(appAX(w.pid), kAXFocusedUIElementAttribute),
+    isDescendant(focused, of: w.el), let pid = remoteOwner(focused)
+  {
+    return pid
+  }
+  guard childSurface else { return nil }
+  let children = ax(w.el, kAXChildrenAttribute) as? [AXUIElement] ?? []
+  for child in children.prefix(16) {
+    if let pid = remoteOwner(child) { return pid }
+  }
+  return nil
+}
+
+@MainActor private func verifyKeyFocus(_ w: NativeWindow) throws {
+  guard NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid,
+    hasKeyFocus(w, in: appAX(w.pid)),
+    NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid
+  else {
+    throw RPCError(
+      .focusRequired,
+      "Out-of-process XPC sheet needs verified frontmost key focus for keyboard input. Use an Accessibility action or allowFocus: true.")
+  }
+}
+
+@MainActor private func ensureKeyFocus(_ w: NativeWindow, allow: Bool) async throws {
+  do {
+    try verifyKeyFocus(w)
+  } catch {
+    guard allow else { throw error }
+    try await focusWindow(w)
+  }
+}
+
 @MainActor private func focusWindow(_ w: NativeWindow) async throws {
   guard w.app.running?.activate(options: []) == true else {
     throw RPCError(.actionFailed, "Application refused activation.")
@@ -202,9 +266,9 @@ private func keyCode(_ name: String) throws -> CGKeyCode {
   }
   throw RPCError(.invalidArgument, "Unknown key \(name). Use type for Unicode text.")
 }
-private func keyPair(
+@MainActor private func keyPair(
   _ code: CGKeyCode, pid: pid_t, flags: NSEvent.ModifierFlags = [], text: String? = nil,
-  duration: Int = 0
+  duration: Int = 0, useSessionTap: Bool = false, checkFocus: (@MainActor () throws -> Void)? = nil
 ) async throws {
   guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
     let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
@@ -216,11 +280,28 @@ private func keyPair(
       e.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
     }
   }
-  down.postToPid(pid)
-  defer { up.postToPid(pid) }
+  func post(_ event: CGEvent) {
+    if useSessionTap {
+      event.post(tap: .cgSessionEventTap)
+    } else {
+      event.postToPid(pid)
+    }
+  }
+  if useSessionTap {
+    guard let checkFocus else {
+      throw RPCError(.focusRequired, "Session keyboard input requires a live focus check.")
+    }
+    try checkFocus()
+  }
+  post(down)
+  // A key already pressed must be released, even if focus moves during the hold.
+  defer { post(up) }
   if duration > 0 { try await delay(ms: duration) }
 }
-@MainActor private func paste(_ p: Object, _ pid: pid_t) async throws -> Object {
+@MainActor private func paste(
+  _ p: Object, _ pid: pid_t, useSessionTap: Bool = false,
+  checkFocus: (@MainActor () throws -> Void)? = nil
+) async throws -> Object {
   let text = try p.string("text")
   let format = p["format"] as? String ?? "text"
   let pb = NSPasteboard.general
@@ -255,7 +336,9 @@ private func keyPair(
   let restore = PendingPasteRestore.shared
   try restore.writeTemporaryItem(incoming, to: pb, replacing: original, savedItems: saved)
   do {
-    try await keyPair(CGKeyCode(kVK_ANSI_V), pid: pid, flags: .command)
+    try await keyPair(
+      CGKeyCode(kVK_ANSI_V), pid: pid, flags: .command, useSessionTap: useSessionTap,
+      checkFocus: checkFocus)
     try await delay(ms: 150)
   } catch {
     _ = try restore.restoreIfOwned()
@@ -301,14 +384,10 @@ private struct PointerTarget {
     route(e, pt)
     return e
   }
-  func point(_ p: Object, _ prefix: String, _ ref: (String) throws -> StoredElement) throws
-    -> CGPoint
-  {
+  func point(_ p: Object, _ prefix: String, _ ref: StoredElement?) throws -> CGPoint {
     let pt: CGPoint
-    let key = prefix.isEmpty ? "ref" : prefix + "Ref"
-    if p[key] != nil {
-      let el = try ref(key)
-      guard let rect = axFrame(el.el), !rect.isEmpty else {
+    if let ref {
+      guard let rect = axFrame(ref.el), !rect.isEmpty else {
         throw RPCError(.targetChanged, "Referenced element has no bounds.")
       }
       pt = CGPoint(x: rect.midX - frame.minX, y: rect.midY - frame.minY)
@@ -322,10 +401,10 @@ private struct PointerTarget {
     }
     return pt
   }
-  @MainActor func pointer(_ action: String, _ p: Object, _ ref: (String) throws -> StoredElement)
-    async throws
-  {
-    let from = try point(p, action == "drag" ? "from" : "", ref)
+  @MainActor func pointer(
+    _ action: String, _ p: Object, fromRef: StoredElement?, toRef: StoredElement?
+  ) async throws {
+    let from = try point(p, action == "drag" ? "from" : "", fromRef)
     let flags = try modifiers(p)
     if action == "scroll" {
       let direction = try p.string("direction")
@@ -352,7 +431,7 @@ private struct PointerTarget {
     guard duration >= 0, count > 0, ["left", "right", "middle"].contains(button) else {
       throw RPCError(.invalidArgument, "Invalid click count, button or duration.")
     }
-    let to = try action == "drag" ? point(p, "to", ref) : from
+    let to = try action == "drag" ? point(p, "to", toRef) : from
     let down: NSEvent.EventType =
       button == "left" ? .leftMouseDown : (button == "right" ? .rightMouseDown : .otherMouseDown)
     let up: NSEvent.EventType =
@@ -663,6 +742,20 @@ enum GlobalAction: String {
     if let prior, prior.windowFrame != w.frame {
       throw RPCError(.targetChanged, "Window frame changed since snapshot.")
     }
+    let fromKey = kind == "drag" ? "fromRef" : "ref"
+    let fromRef = try p[fromKey].map { _ in try reference(fromKey) }
+    let toRef = try kind == "drag" ? p["toRef"].map { _ in try reference("toRef") } : nil
+    let remotePid =
+      remoteHostPID(for: w, element: fromRef?.el, checkFocusedElement: false)
+      ?? toRef.flatMap {
+        remoteHostPID(for: w, element: $0.el, checkFocusedElement: false)
+      }
+    if let remotePid {
+      throw RPCError(
+        .unsupportedAction,
+        "Out-of-process XPC sheet (remote pid \(remotePid)) does not accept background window-targeted pointer events without moving the hardware cursor. Use pure Accessibility actions (press, action, set_value) or focused keyboard input (key, type, paste with allowFocus: true)."
+      )
+    }
     if kind == "drag" || (kind == "click" && (p["button"] as? String ?? "left") == "left"),
       NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid,
       !hasKeyFocus(w, in: appAX(w.pid)), !allow
@@ -671,31 +764,48 @@ enum GlobalAction: String {
         .focusRequired,
         "Left mouse input may change this app's key window. Use press or allowFocus: true.")
     }
-    try await PointerTarget(w).pointer(kind, p, reference)
+    try await PointerTarget(w).pointer(kind, p, fromRef: fromRef, toRef: toRef)
     return ["dispatched": true, "verified": false]
   case "type", "key", "paste":
-    try await checkRecipient(
-      w, allowFocus: allow,
-      refusal:
-        "Keyboard input goes to another key window. Use set_value/set_selected_text, agent_browser for web pages, or allowFocus: true."
-    )
-    if p["ref"] != nil {
-      let ref = try reference("ref")
-      guard let focused = axElement(appAX(w.pid), kAXFocusedUIElementAttribute),
-        CFEqual(focused, ref.el)
-      else { throw RPCError(.focusRequired, "Referenced element is not the keyboard target.") }
+    let entry = try p["ref"].map { _ in try reference("ref") }
+    let useSessionTap = remoteHostPID(for: w, element: entry?.el) != nil
+    if useSessionTap {
+      try await ensureKeyFocus(w, allow: allow)
+    } else {
+      try await checkRecipient(
+        w, allowFocus: allow,
+        refusal:
+          "Keyboard input goes to another key window. Use set_value/set_selected_text, agent_browser for web pages, or allowFocus: true."
+      )
     }
-    if kind == "paste" {
-      return try await paste(p, w.pid).merging(["dispatched": true, "verified": false]) { a, _ in a
+    if let ref = entry {
+      func matchesFocus(_ pid: pid_t) -> Bool {
+        axElement(appAX(pid), kAXFocusedUIElementAttribute).map { CFEqual($0, ref.el) } == true
       }
+      guard matchesFocus(w.pid) || (ref.pid != w.pid && matchesFocus(ref.pid)) else {
+        throw RPCError(.focusRequired, "Referenced element is not the keyboard target.")
+      }
+    }
+    let checkFocus: @MainActor () throws -> Void = { try verifyKeyFocus(w) }
+    if kind == "paste" {
+      let details = try await paste(p, w.pid, useSessionTap: useSessionTap, checkFocus: checkFocus)
+      return details.merging(["dispatched": true, "verified": false]) { a, _ in a }
     }
     if kind == "key" {
       let duration = try p.int("durationMs", 0)
       guard duration >= 0 else { throw RPCError(.invalidArgument, "Negative key duration.") }
       try await keyPair(
-        keyCode(p.string("key")), pid: w.pid, flags: modifiers(p), duration: duration)
+        keyCode(p.string("key")), pid: w.pid, flags: modifiers(p), duration: duration,
+        useSessionTap: useSessionTap, checkFocus: checkFocus)
     } else {
-      for c in try p.string("text") { try await keyPair(0, pid: w.pid, text: String(c)) }
+      for (index, char) in try p.string("text").enumerated() {
+        do {
+          try await keyPair(
+            0, pid: w.pid, text: String(char), useSessionTap: useSessionTap, checkFocus: checkFocus)
+        } catch let error as RPCError where index > 0 && error.code == .focusRequired {
+          throw RPCError(error.code, error.message, ["dispatched": true])
+        }
+      }
     }
     return ["dispatched": true, "verified": false]
   case "window_focus":
