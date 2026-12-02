@@ -80,5 +80,25 @@ import Carbon.HIToolbox
     let noURL = AXText.dockLine(
       ref: "e3", fields: ["title": "Example", "url": NSNull()], frame: nil)
     precondition(noURL == "[e3] Example", "Unexpected Dock URL: \(noURL)")
+    let disabledDock = AXText.dockLine(
+      ref: "e4", fields: ["title": "Trash", "enabled": false], frame: nil)
+    precondition(disabledDock == "[e4] Trash (disabled)", "Disabled Dock item: \(disabledDock)")
+    let extrasDisabled = AXText.extrasLine(
+      ref: "e1", appName: "Control Center", pid: 42, role: kAXMenuBarItemRole,
+      fields: [
+        "title": "Wi-Fi", "identifier": "com.apple.wifi", "actions": ["AXPress"], "enabled": false,
+      ],
+      frame: nil)
+    precondition(
+      extrasDisabled
+        == #"[e1] Control Center pid=42 "Wi-Fi" id="com.apple.wifi" (AXPress, disabled)"#,
+      "Extras disabled line: \(extrasDisabled)")
+    let extrasEmpty = AXText.extrasLine(
+      ref: "e2", appName: "Clock", pid: 43, role: kAXMenuBarItemRole,
+      fields: ["title": "10:00", "identifier": "10:00", "actions": [String](), "enabled": true],
+      frame: nil)
+    precondition(
+      extrasEmpty == #"[e2] Clock pid=43 "10:00""#,
+      "Extras clean line: \(extrasEmpty)")
   }
 }

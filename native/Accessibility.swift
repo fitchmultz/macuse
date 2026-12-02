@@ -485,7 +485,27 @@ enum AXText {
       parts.append("url=\(displayURL.debugDescription)")
     }
     if fields["hasShownMenu"] as? Bool == true { parts.append("menu") }
-    if let flags = flags(fields["actions"] as? [String] ?? [], enabled: nil) { parts.append(flags) }
+    if let flags = flags(fields["actions"] as? [String] ?? [], enabled: fields["enabled"] as? Bool)
+    {
+      parts.append(flags)
+    }
+    if let frame { parts.append("bounds=\(frame)") }
+    return parts.joined(separator: " ")
+  }
+
+  static func extrasLine(
+    ref: String, appName: String?, pid: pid_t, role: String, fields: Object, frame: CGRect?
+  ) -> String {
+    let label =
+      [fields["title"] as? String, fields["description"] as? String, fields["identifier"] as? String]
+      .compactMap { $0 }
+      .first { !$0.isEmpty } ?? ""
+    var parts = ["[\(ref)] \(appName ?? role) pid=\(pid) \(label.debugDescription)"]
+    if let id = identifier(fields["identifier"] as? String, label: label) { parts.append(id) }
+    if let flags = flags(fields["actions"] as? [String] ?? [], enabled: fields["enabled"] as? Bool)
+    {
+      parts.append(flags)
+    }
     if let frame { parts.append("bounds=\(frame)") }
     return parts.joined(separator: " ")
   }
@@ -858,12 +878,13 @@ private func extrasSnapshot(_ p: Object) throws -> SurfaceObservation {
           "description": nullable(description),
           "identifier": nullable(identifier), "enabled": nullable(enabled), "actions": actions,
         ]
-        if bounds { record["frame"] = axFrame(el)?.json }
+        let frame = bounds ? axFrame(el) : nil
+        if let frame { record["frame"] = frame.json }
         records.append(record)
-        let label = [title, description, identifier].compactMap { $0 }.first { !$0.isEmpty } ?? ""
         lines.append(
-          "[\(ref)] \(owner.appName ?? role) pid=\(owner.pid) \(label.debugDescription) (\(actions.joined(separator: ", ")))"
-        )
+          AXText.extrasLine(
+            ref: ref, appName: owner.appName, pid: owner.pid, role: role, fields: record,
+            frame: frame))
       }
     } catch let error as RPCError {
       unavailable.append(["pid": owner.pid, "error": error.json])
