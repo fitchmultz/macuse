@@ -501,6 +501,100 @@ nodeTest("extras cards show the scope, item count, and owner without window meta
   assert.doesNotMatch(card, /window #/);
 });
 
+nodeTest(
+  "non-window surface cards show call labels and counts for dock, notifications, and menus",
+  () => {
+    const cases = [
+      {
+        scope: "dock",
+        callLabel: /Dock/,
+        elements: [{ ref: "e1", role: "AXDockItem", title: "Finder" }],
+        summary: /1 Dock item/,
+      },
+      {
+        scope: "notifications",
+        callLabel: /Notification Center/,
+        elements: [],
+        summary: /0 notification elements/,
+      },
+      {
+        scope: "menus",
+        callLabel: /open menus/,
+        elements: [
+          { ref: "e1", appName: "Fixture", pid: 42, role: "AXMenu" },
+          { ref: "e2", appName: "Fixture", pid: 42, role: "AXMenuItem", title: "Copy" },
+        ],
+        summary: /2 menu elements · Fixture · PID 42/,
+      },
+    ];
+    for (const item of cases) {
+      const card = renderCard(
+        "macuse_observe",
+        { scope: item.scope },
+        {
+          content: [],
+          details: { macuse: { scope: item.scope, elements: item.elements } },
+          isError: false,
+        },
+      );
+      assert.match(card, item.callLabel, item.scope);
+      assert.match(card, item.summary, item.scope);
+      assert.doesNotMatch(card, /window #/, item.scope);
+    }
+  },
+);
+
+nodeTest("macuse_list cards tag AXSheet and AXPopover windows with optional parentWindowId", () => {
+  const meta = {
+    tool: "macuse_list",
+    isError: false,
+    windows: [
+      {
+        appName: "Fixture",
+        pid: 42,
+        windowId: 101,
+        role: "AXWindow",
+        parentWindowId: null,
+        title: "Main",
+      },
+      {
+        appName: "Fixture",
+        pid: 42,
+        windowId: 102,
+        role: "AXSheet",
+        parentWindowId: 101,
+        title: "Save",
+      },
+      {
+        appName: "Fixture",
+        pid: 42,
+        windowId: 103,
+        role: "AXPopover",
+        parentWindowId: 101,
+        title: "Info",
+      },
+      {
+        appName: "ControlCenter",
+        pid: 99,
+        windowId: 104,
+        role: "AXPopover",
+        parentWindowId: null,
+        title: "Wi-Fi",
+      },
+    ],
+  };
+  const card = renderCard(
+    "macuse_list",
+    {},
+    { content: [], details: { macuse: meta }, isError: false },
+    { expanded: true, width: 120 },
+  );
+  assert.match(card, /window #101 — Main/);
+  assert.match(card, /window #102 \[sheet of #101\] — Save/);
+  assert.match(card, /window #103 \[popover of #101\] — Info/);
+  assert.match(card, /window #104 \[popover\] — Wi-Fi/);
+});
+
 nodeTest("observe card previews browser metadata and expands its tab evidence", () => {
   const args = { windowId: 7, includeAx: false, includeBrowserMetadata: true };
   const macuse = {

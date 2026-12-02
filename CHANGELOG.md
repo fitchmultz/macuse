@@ -12,6 +12,7 @@
 - Launch `MacuseHelper.app` from a stable path so Swift rebuilds no longer change the bundle URL used for ScreenCaptureKit approval. The helper also declares why it captures the screen in `Info.plist`. The two-window fixture skips screenshots and OCR unless you pass `--with-capture` (MAC-217).
 - Window and element waits now recheck on supported Accessibility notifications, with polling as a fallback (MAC-209).
 - Use `settleMs` to wait for a quiet Accessibility interval before observing a successful action batch (MAC-212).
+- Discover and operate on window-backed `AXSheet` and `AXPopover` surfaces (with `parentWindowId`) and unified non-window Accessibility surfaces via `macuse_observe` scopes `"dock"`, `"notifications"`, and `"menus"` alongside `"extras"` (MAC-210).
 - Fix Gemini requests failing with macuse enabled. The session still requires an observation target and exactly one of `action` or `actions` before dispatch.
 - Select a command by its localized app menu path with `select_menu`, with a focus check for the target window (MAC-204). Menu bar observation includes shortcut metadata when available.
 - Observe menu bar status items with `scope: "extras"` and use a fresh ref to act on the identified item's owner without a window target (MAC-205).

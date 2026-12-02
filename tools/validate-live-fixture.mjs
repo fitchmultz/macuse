@@ -4,6 +4,12 @@ import { isObject, isUnknownArray } from "../lib/auxiliary-schema.mjs";
 import { MacuseSession } from "../lib/macuse-session.mjs";
 import { NativeClient } from "../lib/native-client.mjs";
 import { startStatusItemFixture, startTwoWindowFixture } from "./actuator-fixture.mjs";
+import {
+  validateOpenMenuSurface,
+  validatePopoverSurface,
+  validateReadOnlySystemSurfaces,
+  validateSheetSurface,
+} from "./validate-desktop-surfaces.mjs";
 
 /** @typedef {Awaited<ReturnType<typeof startTwoWindowFixture>>} Fixture */
 /** @param {unknown} value */
@@ -490,6 +496,10 @@ export async function liveFixture({ withCapture = false } = {}) {
     assert.equal(state.windowA.isKey, true, JSON.stringify(state));
     await menuCommands(session, pinned, fixture);
     const extras = await extrasIdentity(session);
+    const sheet = await validateSheetSurface(session, pinned, fixture);
+    const popover = await validatePopoverSurface(session, pinned, fixture);
+    const openMenu = await validateOpenMenuSurface(session, pinned, fixture);
+    const systemSurfaces = await validateReadOnlySystemSurfaces(session);
     await session.stop();
     assertExited(ping.pid);
     return {
@@ -499,6 +509,10 @@ export async function liveFixture({ withCapture = false } = {}) {
       observationDiffs: true,
       menuCommand: true,
       extras,
+      sheet,
+      popover,
+      openMenu,
+      systemSurfaces,
       wait: true,
       captureAndOcr,
       helperExited: true,

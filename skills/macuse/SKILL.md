@@ -17,8 +17,8 @@ Operate native macOS apps and desktop surfaces in the background without moving 
 
 Primary native tools (5, active by default in Pi unless deferred by host `toolExposure`; exposed directly in MCP):
 
-- `macuse_list` — List apps, windows (with `windowId`, `pid`, bounds, z-order), displays, and permission status.
-- `macuse_observe` — Read a pinned window's Accessibility tree (`snapshotId` + `e1..eN` refs), app menu bar, menu bar extras, or display. Window and display capture can include `screenshot` and Vision `ocr`.
+- `macuse_list` — List apps, windows (including sheets and popovers with distinct `windowId` and `parentWindowId`), displays, and permission status.
+- `macuse_observe` — Read a pinned window's Accessibility tree (`snapshotId` + `e1..eN` refs), app menu bar, display, or non-window Accessibility surface (`scope`: `"extras"`, `"dock"`, `"notifications"`, or `"menus"`). Window and display capture can include `screenshot` and Vision `ocr`.
 - `macuse_act` — Execute 1–25 authorized actions sequentially with `allowMutating: true` and `safetyNote`, plus optional post-action observation/screenshot/OCR.
 - `macuse_wait` — Wait for a window or AX condition (`window_present`, `window_absent`, `title_contains`, `document_contains`, `element_present`, `element_absent`, `element_value`, `element_enabled`) without mutating state.
 - `macuse_reset` — Clear held snapshots (or `restart: true` to restart `MacuseHelper.app`). Never undoes GUI actions.
@@ -34,7 +34,7 @@ If primary tools are deferred by host `toolExposure`, load them via `tool_search
 
 For native browser chrome, pass `includeBrowserMetadata: true` with the exact `windowId` to read `window.browser`. Use `includeAx: false` when you only need metadata. Tab URLs are `null` unless the tab itself exposes one. Treat `truncated: true` inside `window.browser` as an incomplete scan.
 
-To see what changed in a window or app menu bar, repeat an AX observation with `diffFromSnapshotId` set to a retained `snapshotId`. Use the same pinned window, scope, AX filters, limits, and resolved root. The result keeps a fresh `snapshotId` and returns `diff.added`, `diff.removed`, and `diff.changed` instead of `elements`. Removed refs are from the baseline; added and changed refs are new. Removed can mean an element fell outside the projection. Check `diff.baselineTruncated` and `truncated`. If you need the current ref for an unchanged control, observe without the diff option. Extras, displays, and `includeAx: false` do not support diffs.
+To see what changed in a window or app menu bar, repeat an AX observation with `diffFromSnapshotId` set to a retained `snapshotId`. Use the same pinned window, scope, AX filters, limits, and resolved root. The result keeps a fresh `snapshotId` and returns `diff.added`, `diff.removed`, and `diff.changed` instead of `elements`. Removed refs are from the baseline; added and changed refs are new. Removed can mean an element fell outside the projection. Check `diff.baselineTruncated` and `truncated`. If you need the current ref for an unchanged control, observe without the diff option. Non-window AX scopes (`extras`, `dock`, `notifications`, `menus`), displays, and `includeAx: false` do not support diffs.
 
 ```json
 // 1. Discover windows
@@ -106,7 +106,8 @@ Use `macuse_observe` with `screenshot: true` and/or `ocr: true` for Canvas, Elec
 - **Open or run without a window:** `open_url` takes an absolute non-file `url`; `open_file` takes an existing local `path`. Optionally select the receiving `application`. Both request no activation. `run_shortcut` takes an authorized shortcut name or identifier (`shortcut`), optionally `inputPaths`, `outputPath`, and `outputType`. Use absolute paths or `~/…`. Do not replay a lost reply: stopping the CLI does not undo the shortcut's effects.
 - **Background app launch:** `launch_app` (`{ type: "launch_app", app, activate: false, newInstance: false }`) opens apps in the background by default; set `newInstance: true` to isolate a fresh app instance from one the user is actively using.
 - **App menu commands:** Observe the pinned window with `scope: "menubar"`, then use `{ "type": "select_menu", "path": ["File", "Export", "PDF…"] }` with the same window. Copy the localized menu titles. A menu command can affect the app's key window, so it fails with `focus_required` if macuse cannot route it to the intended window without an authorized focus change. Verify the effect after dispatch. Menu items may include shortcut metadata (`cmdChar`, `cmdModifiers`, `cmdVirtualKey`, `cmdGlyph`).
-- **Menu bar extras:** Observe with `{ "scope": "extras" }`, optionally filtered by owner `app` or `pid`. Inspect the item's owner and use its fresh `snapshotId` and `ref` with `press` or a listed `action`; no `windowId` is needed. This scope is Accessibility only: no screenshots, OCR, or `saveImagePath`.
+- **Sheets and popovers:** Window-backed `AXSheet` and `AXPopover` surfaces with a distinct `CGWindowID` appear in `macuse_list` (with `role` and `parentWindowId`) and can be observed and operated on directly by `windowId`.
+- **Non-window AX surfaces (`extras`, `dock`, `notifications`, `menus`):** All four scopes are Accessibility-only (no `windowId`, `displayId`, `screenshot`, `ocr`, `saveImagePath`, crops, annotations, diffs, or browser metadata). Use `extras` or `menus` with optional owner `app`/`pid`; `dock` and `notifications` reject `app`/`pid`. Pass the fresh `snapshotId` and `ref` to `macuse_act` (`press`, `action`, `sleep` on all four; plus `set_value`, `set_selected_text`, `focus_element`, `scroll_to_visible` on `notifications`).
 - **Displays:** Use `scope: "display"` (with optional `displayId`) to capture a full display.
 - **Window geometry:** `window_move` (`x`, `y`), `window_resize` (`width`, `height`), `window_minimize` (`minimized`), `window_close` (presses `AXCloseButton`), and `window_focus` (requires `allowFocus: true`). `sleep` pauses `0`–`5000` ms inside a batch.
 
