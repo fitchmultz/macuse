@@ -38,7 +38,7 @@ Records for the adoption of the [Strict Oxlint and Oxfmt Engineering Standard v5
 
 ## Quality-exception record
 
-The exact authorized sites are listed in `configs/engineering-directive-sites.json`. The policy checker parses source comments and compares the rule, operation, enclosing test or method, and branch to that inventory. Oxlint reports unused directives. The identifiers below are stable; retired identifiers (`QX-001`, `QX-004`, `QX-005`, `QX-009`, `QX-010`) are not reused.
+The exact authorized sites are listed in `configs/engineering-directive-sites.json`. During `npm run lint`, the native Oxlint plugin (`tools/oxlint-suppressions-plugin.mjs`) parses inline directives via `context.sourceCode.getDisableDirectives()` and verifies the rule, operation, enclosing test or method, branch, and exact per-file site count against that inventory, while Oxlint reports unused directives. `node tools/check-engineering-policy.mjs` (the `policy` gate in `npm run check`) verifies manifest uniqueness, maintained/linted site paths, and matching decision records. The identifiers below are stable; retired identifiers (`QX-001`, `QX-004`, `QX-005`, `QX-009`, `QX-010`) are not reused.
 
 ### QX-002: Low-level MCP server
 
