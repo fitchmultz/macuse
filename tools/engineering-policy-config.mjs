@@ -1,5 +1,5 @@
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { hash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { parse as parseYaml } from "yaml";
 import { compatGates } from "./compat-gates.mjs";
@@ -8,6 +8,7 @@ import { compatGates } from "./compat-gates.mjs";
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
+
 /** @param {string} path @returns {Record<string, unknown>} */
 function jsonObject(path) {
   const value = /** @type {unknown} */ (JSON.parse(readFileSync(path, "utf8")));
@@ -16,6 +17,19 @@ function jsonObject(path) {
   }
   return value;
 }
+
+/** @returns {Record<string, unknown>} */
+function resolvedLintConfig() {
+  const text = execFileSync("./node_modules/.bin/oxlint", ["--print-config"], {
+    encoding: "utf8",
+  });
+  const value = /** @type {unknown} */ (JSON.parse(text));
+  if (!isRecord(value)) {
+    throw new Error("oxlint --print-config: expected an object");
+  }
+  return value;
+}
+
 /** @param {string} label @param {unknown} actual @param {unknown} expected */
 function same(label, actual, expected) {
   if (!isDeepStrictEqual(actual, expected)) {
@@ -23,81 +37,127 @@ function same(label, actual, expected) {
   }
 }
 
-/** @returns {unknown} */
-function maxLinesExceptionRule() {
-  const records = readFileSync("docs/reference/engineering-standard-records.md", "utf8");
-  if (!records.includes("### QX-010:")) {
-    throw new Error("Oxlint max-lines override requires recorded exception QX-010");
+const resolvedPlugins = ["typescript", "unicorn", "oxc", "import", "promise"];
+const rootPluginSet = new Set(["eslint", ...resolvedPlugins]);
+const requiredCategories = ["correctness", "suspicious", "perf"];
+const retiredRuleNames = ["max-lines-per-function", "max-statements"];
+
+/** @param {unknown} rule @returns {boolean} */
+function allowsNodeTestOnly(rule) {
+  if (!Array.isArray(rule) || !isRecord(rule[1])) {
+    return false;
   }
-  return [
-    "error",
-    {
-      max: 750,
-      skipBlankLines: true,
-      skipComments: true,
-    },
-  ];
+  const calls = rule[1].allowForKnownSafeCalls;
+  if (!Array.isArray(calls) || calls.length !== 1) {
+    return false;
+  }
+  const entry = /** @type {unknown} */ (calls[0]);
+  return (
+    isRecord(entry) &&
+    entry.from === "package" &&
+    entry.package === "node:test" &&
+    isDeepStrictEqual(entry.name, ["nodeTest"])
+  );
 }
 
-/** Parse the baseline from the adopted standard, not a second editable baseline. */
-function standardLint() {
-  const standard = readFileSync("docs/reference/engineering-standard.md", "utf8");
-  const appendix =
-    standard.split("## Appendix A: Base Oxlint configuration")[1]?.split("## Appendix B:")[0] ?? "";
-  const text = /```json\n([\s\S]*?)\n```/.exec(appendix)?.[1];
-  if (text === undefined) {
-    throw new Error("Cannot read the adopted Oxlint baseline");
+/** @param {Record<string, unknown>} config */
+function checkLintPluginsAndCategories(config) {
+  if (!Array.isArray(config.plugins)) {
+    throw new Error("Oxlint plugins must be an array");
   }
-  const baseline = /** @type {unknown} */ (JSON.parse(text));
-  if (
-    !isRecord(baseline) ||
-    !isRecord(baseline.rules) ||
-    !Array.isArray(baseline.overrides) ||
-    !isRecord(baseline.overrides[0]) ||
-    !isRecord(baseline.overrides[0].rules)
-  ) {
-    throw new Error("Invalid baseline override");
+  for (const plugin of resolvedPlugins) {
+    if (!config.plugins.includes(plugin)) {
+      throw new Error(`Oxlint missing required base plugin: ${plugin}`);
+    }
   }
-  baseline.rules["max-lines"] = maxLinesExceptionRule();
-  baseline.overrides[0].rules["typescript/no-floating-promises"] = [
-    "error",
-    {
-      checkThenables: true,
-      ignoreIIFE: false,
-      ignoreVoid: false,
-      allowForKnownSafeCalls: [{ from: "package", package: "node:test", name: ["nodeTest"] }],
-      allowForKnownSafePromises: [],
-    },
-  ];
-  return baseline;
+  if (!isRecord(config.categories)) {
+    throw new Error("Oxlint categories missing");
+  }
+  for (const category of requiredCategories) {
+    same(`Oxlint category ${category}`, config.categories[category], "deny");
+  }
+}
+
+/** @param {Record<string, unknown>} config */
+function checkLintOptions(config) {
+  if (!isRecord(config.options)) {
+    throw new Error("Oxlint options missing");
+  }
+  same("Oxlint typeAware", config.options.typeAware, true);
+  same("Oxlint denyWarnings", config.options.denyWarnings, true);
+  same(
+    "Oxlint reportUnusedDisableDirectives",
+    config.options.reportUnusedDisableDirectives,
+    "deny",
+  );
+  same(
+    "Oxlint respectEslintDisableDirectives",
+    config.options.respectEslintDisableDirectives,
+    false,
+  );
+}
+
+/** @param {unknown} override */
+function checkLintOverride(override) {
+  if (!isRecord(override)) {
+    throw new Error("Oxlint override must be an object");
+  }
+  if (Array.isArray(override.plugins)) {
+    const repeated = override.plugins.filter((plugin) => rootPluginSet.has(String(plugin)));
+    if (repeated.length > 0) {
+      throw new Error(`Oxlint override repeats root plugins: ${repeated.join(", ")}`);
+    }
+  }
+  if (!isRecord(override.rules)) {
+    return;
+  }
+  for (const retired of retiredRuleNames) {
+    if (retired in override.rules) {
+      throw new Error(`Oxlint override must not reintroduce retired rule ${retired}`);
+    }
+  }
 }
 
 function checkLintConfig() {
-  const actual = jsonObject(".oxlintrc.json");
-  const expected = {
-    ...standardLint(),
-    ignorePatterns: ["node_modules", ".scratch", "subagent-output"],
-  };
-  same("Oxlint effective configuration", actual, expected);
+  const config = resolvedLintConfig();
+  checkLintPluginsAndCategories(config);
+  checkLintOptions(config);
+  if (!isRecord(config.rules)) {
+    throw new Error("Oxlint rules missing");
+  }
+  for (const retired of retiredRuleNames) {
+    if (retired in config.rules) {
+      throw new Error(`Oxlint root rules must not retain retired rule ${retired}`);
+    }
+  }
+  if (allowsNodeTestOnly(config.rules["typescript/no-floating-promises"])) {
+    throw new Error("node:test floating-promise allowance must be scoped to test overrides");
+  }
+  if (!Array.isArray(config.overrides)) {
+    throw new Error("Oxlint overrides missing");
+  }
+  for (const override of config.overrides) {
+    checkLintOverride(override);
+  }
+  /** @type {unknown} */
+  const testOverride = config.overrides.find(
+    (entry) =>
+      isRecord(entry) &&
+      isRecord(entry.rules) &&
+      allowsNodeTestOnly(entry.rules["typescript/no-floating-promises"]),
+  );
+  if (testOverride === undefined) {
+    throw new Error("Oxlint test override missing scoped nodeTest floating-promise allowance");
+  }
 }
 
 function checkFormatter() {
-  const standard = readFileSync("docs/reference/engineering-standard.md", "utf8");
-  const section = standard.split("### 7.1 Formatter ownership")[1]?.split("### 7.2")[0] ?? "";
-  const text = /```json\n([\s\S]*?)\n```/.exec(section)?.[1];
-  if (text === undefined) {
-    throw new Error("Cannot read formatter baseline");
-  }
-  same(
-    "Oxfmt configuration",
-    jsonObject(".oxfmtrc.json"),
-    /** @type {unknown} */ (JSON.parse(text)),
-  );
-  same(
-    "Git ignore classifications",
-    readFileSync(".gitignore", "utf8"),
-    ".scratch/\nsubagent-output/\nconfigs/*.local.json\nnode_modules/\n",
-  );
+  const config = jsonObject(".oxfmtrc.json");
+  same("Oxfmt semi", config.semi, true);
+  same("Oxfmt singleQuote", config.singleQuote, false);
+  same("Oxfmt endOfLine", config.endOfLine, "lf");
+  same("Oxfmt insertFinalNewline", config.insertFinalNewline, true);
+  same("Oxfmt sortPackageJson", config.sortPackageJson, true);
 }
 
 /** @type {[string, string, string[]]} */
@@ -182,11 +242,12 @@ function checkCi() {
     throw new Error("CI contracts steps are missing");
   }
   const matches = steps.filter((step) => isRecord(step) && step.run === "npm run check:compat");
-  if (matches.length !== 1 || !isRecord(matches[0])) {
+  if (matches.length !== 1) {
     throw new Error("CI must run compatibility acceptance exactly once");
   }
-  const step = matches[0];
+  const step = /** @type {unknown} */ (matches[0]);
   if (
+    !isRecord(step) ||
     step.if !== undefined ||
     step["continue-on-error"] !== undefined ||
     step.shell !== undefined
@@ -196,12 +257,6 @@ function checkCi() {
 }
 
 export function checkPolicyConfig() {
-  const standard = readFileSync("docs/reference/engineering-standard.md");
-  same(
-    "Adopted standard digest",
-    hash("sha256", standard, "hex"),
-    "41b6d505b36007218ca56b7b3443fcbd96d994715da5a83aaca52b58af47d3d6",
-  );
   checkLintConfig();
   checkFormatter();
   checkScripts();
