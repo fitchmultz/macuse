@@ -45,8 +45,6 @@ Recording uses Accessibility without screen capture and redacts detected secure 
 3. **Act in the background:** Call `macuse_act` with `windowId`, `snapshotId` (required for `ref` actions), `allowMutating: true`, and a concrete `safetyNote`. Pass either `action` or an `actions` array of 1–25 steps, never both. Add `observeAfter: true` (or `screenshotAfter` / `ocrAfter`) to verify in one round trip. For an updating UI, set `settleMs` (0–5000, default 0) to wait for a quiet period before observing, capped at twice that duration. `deadline` and `timer_only` describe the wait; inspect the observation to verify the effect.
 4. **Wait for async UI:** Use `macuse_wait` instead of blind `sleep` loops whenever a window, title, document, or control changes asynchronously. AX notifications can wake the first recheck early; `intervalMs` controls fallback polling and coalesces bursts.
 
-For native browser chrome, pass `includeBrowserMetadata: true` with the exact `windowId` to read `window.browser`. Use `includeAx: false` when you only need metadata. Tab URLs are `null` unless the tab itself exposes one. Treat `truncated: true` inside `window.browser` as an incomplete scan.
-
 To see what changed in a window or app menu bar, repeat an AX observation with `diffFromSnapshotId` set to a retained `snapshotId`. Use the same pinned window, scope, AX filters, limits, and resolved root. The result keeps a fresh `snapshotId` and returns `diff.added`, `diff.removed`, and `diff.changed` instead of `elements`. Removed refs are from the baseline; added and changed refs are new. Removed can mean an element fell outside the projection. Check `diff.baselineTruncated` and `truncated`. If you need the current ref for an unchanged control, observe without the diff option. Non-window AX scopes (`extras`, `dock`, `notifications`, `menus`), displays, and `includeAx: false` do not support diffs.
 
 ```json
@@ -66,6 +64,18 @@ To see what changed in a window or app menu bar, repeat an AX observation with `
   "observeAfter": true
 }
 ```
+
+### Use a separate browser window
+
+Prefer `agent_browser` or another CDP tool for ordinary web page DOM work. Use `macuse` on a live desktop browser for an authorized workflow that needs an installed browser extension (such as an extension-backed WebAuthn passkey prompt) or native browser chrome or sheets. Hand off credential or authentication entry and changes to the user under the [safety policy](../../docs/reference/safety-policy.md).
+
+For browser chrome, pass `includeBrowserMetadata: true` with the exact `windowId` to read `window.browser`. Use `includeAx: false` when you only need metadata. Desktop browsers typically expose `AXWebArea` only for the selected tab. Inactive tab URLs in `window.browser.tabs` are normally `null`. Even a selected tab has `url: null` unless the tab itself exposes a URL. Treat `truncated: true` inside `window.browser` as an incomplete scan.
+
+Never switch tabs or navigate a window the user is reading. A bare `open_url` can open a tab in the user's active browser window. Instead:
+
+1. Observe the pinned browser window with `scope: "menubar"`. Use `select_menu` with `["File", "New Window"]` (or the observed localized path) to open a separate window in the background. If the command returns `focus_required`, stop rather than overriding the guard. Use `macuse_list` to pin the new `windowId` and confirm the browser reports that window as focused (`isFocused`).
+2. Use `open_url` with `application` set to that browser. macuse dispatches with `activates: false`, but the browser chooses the receiving window and can change focus. Verify that the temporary window received the URL before continuing.
+3. Drive the page and exposed extension UI with Rung 1 Accessibility actions such as `press` and `set_value`, using fresh refs. When finished, use `window_close` only on the temporary `windowId` and verify that it closed.
 
 ## Background-first action ladder
 
