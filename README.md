@@ -22,7 +22,7 @@ GUI automation runs locally through macuse's signed Swift helper (`MacuseHelper.
 
 - **macOS 14.0+** with Xcode Command Line Tools (`xcrun swiftc`)
 - **Node.js** `24.22.3+` (24.x) or `26.13.1+`
-- **Pi** `1.7.0+` (official Pi or `fitchmultz/pi`) for the Pi package
+- **Pi** `1.8.0+` (official Pi or `fitchmultz/pi`) for the Pi package
 - **macOS permissions for `Macuse Helper`** (`com.fitchmultz.macuse.helper`):
   - **Accessibility** (required for window listing, AX inspection, actions, and workflow recording)
   - **Screen Recording** (required only for screenshots, Vision OCR, and display capture)
