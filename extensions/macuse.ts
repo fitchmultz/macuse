@@ -1,3 +1,4 @@
+import { isAbsolute } from "node:path";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -11,7 +12,7 @@ import {
   macuseImageIndex,
   restoreMacuseImages,
 } from "../lib/pi-images.mjs";
-import type { MacuseSession } from "../lib/macuse-session.mjs";
+import type { MacuseResult, MacuseSession } from "../lib/macuse-session.mjs";
 import { renderersForTool } from "./macuse-renderers";
 import { isRecord, sanitizeInlineText, sanitizeMultilineText } from "./macuse-render-utils";
 
@@ -42,6 +43,46 @@ interface MacuseRuntime {
   status: () => ReturnType<MacuseSession["status"]> | undefined;
 }
 
+const RESOLVE_EXECUTION_CWD = "pi-change-working-dir:resolve-execution-cwd";
+
+type ExecutionCwd =
+  | { readonly kind: "ok"; readonly cwd: string }
+  | { readonly kind: "error"; readonly message: string };
+
+const parseDirectoryReply = (result: unknown): ExecutionCwd => {
+  const invalid = "pi-change-working-dir returned an invalid execution directory.";
+  if (!isRecord(result)) {
+    return { kind: "error", message: invalid };
+  }
+  if (result.error !== undefined) {
+    return {
+      kind: "error",
+      message: typeof result.error === "string" && result.error.length > 0 ? result.error : invalid,
+    };
+  }
+  if (typeof result.cwd === "string" && isAbsolute(result.cwd) && !result.cwd.includes("\0")) {
+    return { kind: "ok", cwd: result.cwd };
+  }
+  return { kind: "error", message: invalid };
+};
+
+const resolveExecutionCwd = (pi: ExtensionAPI, ctx: ExtensionContext): ExecutionCwd => {
+  const request: { sessionManager: unknown; result?: unknown } = {
+    sessionManager: ctx.sessionManager,
+  };
+  pi.events.emit(RESOLVE_EXECUTION_CWD, request);
+  if (request.result === undefined) {
+    return { kind: "ok", cwd: ctx.cwd };
+  }
+  return parseDirectoryReply(request.result);
+};
+
+const notDispatchedResult = (tool: string, message: string): MacuseResult => ({
+  content: [{ type: "text", text: message }],
+  isError: true,
+  details: { macuse: { tool, isError: true, dispatched: false, outcome: "not_dispatched" } },
+});
+
 const registerOwnedTools = (pi: ExtensionAPI, runtime: MacuseRuntime): void => {
   for (const spec of tools) {
     pi.registerTool({
@@ -58,8 +99,12 @@ const registerOwnedTools = (pi: ExtensionAPI, runtime: MacuseRuntime): void => {
       promptGuidelines: [MACOS_GUIDANCE],
       async execute(...args) {
         const [, params, signal, , ctx] = args;
+        const directory = resolveExecutionCwd(pi, ctx);
+        if (directory.kind === "error") {
+          return notDispatchedResult(spec.name, directory.message);
+        }
         const session = await runtime.getSession();
-        const result = await session.callTool(spec.name, params, { signal, cwd: ctx.cwd });
+        const result = await session.callTool(spec.name, params, { signal, cwd: directory.cwd });
         if (
           MACUSE_IMAGE_TOOLS.has(spec.name) &&
           result.content.some((part) => part.type === "image")

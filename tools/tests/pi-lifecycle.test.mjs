@@ -775,3 +775,46 @@ nodeTest(
     assert.deepEqual(f.errors, []);
   },
 );
+
+nodeTest(
+  "Pi SDK runs propagate pi-change-working-dir errors as refused tool results without starting helper",
+  mac,
+  async (t) => {
+    const dirError = "Live working directory '/deleted' is no longer accessible.";
+    /** @type {ExtensionFactory} */
+    const owner = (pi) => {
+      pi.events.on("pi-change-working-dir:resolve-execution-cwd", (request) => {
+        if (isRecord(request) && "sessionManager" in request) {
+          Object.assign(request, { result: { cwd: "/deleted", error: dirError } });
+        }
+      });
+    };
+    const f = await scriptedFixture(
+      t,
+      [
+        fauxToolCall("macuse_act", {
+          windowId: 7,
+          allowMutating: true,
+          safetyNote: "Fixture button press only.",
+          action: { type: "press", ref: "e1" },
+        }),
+        undefined,
+      ],
+      [owner],
+    );
+    await f.session.prompt("Attempt macuse_act while the selected directory is missing.");
+    const toolResult = f.session.messages.find((m) => m.role === "toolResult");
+    assert.ok(toolResult !== undefined);
+    assert.equal(toolResult.isError, true);
+    assert.ok(
+      toolResult.content.some((part) => part.type === "text" && part.text.includes(dirError)),
+    );
+    const details = isRecord(toolResult.details) ? toolResult.details : undefined;
+    const macuseMeta =
+      details !== undefined && isRecord(details.macuse) ? details.macuse : undefined;
+    assert.ok(macuseMeta !== undefined);
+    assert.equal(macuseMeta.dispatched, false);
+    assert.equal(macuseMeta.outcome, "not_dispatched");
+    assert.deepEqual(f.errors, []);
+  },
+);
