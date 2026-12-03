@@ -73,8 +73,8 @@ For browser chrome, pass `includeBrowserMetadata: true` with the exact `windowId
 
 Never switch tabs or navigate a window the user is reading. A bare `open_url` can open a tab in the user's active browser window. Instead:
 
-1. Observe the pinned browser window with `scope: "menubar"`. Use `select_menu` with `["File", "New Window"]` (or the observed localized path) to open a separate window in the background. If the command returns `focus_required`, stop rather than overriding the guard. Use `macuse_list` to pin the new `windowId` and confirm the browser reports that window as focused (`isFocused`).
-2. Use `open_url` with `application` set to that browser. macuse dispatches with `activates: false`, but the browser chooses the receiving window and can change focus. Verify that the temporary window received the URL before continuing.
+1. Check `macuse_list` first: `File > New Window` changes the browser's key window (`isFocused`), so only run it without focus authorization when the browser has `isFrontmostApp: false` (if `isFrontmostApp: true`, wait or obtain explicit focus authorization and report any `focusChanged` result). Observe the pinned browser window with `scope: "menubar"`, dispatch `select_menu` with `["File", "New Window"]` (or the observed localized path; stop if it returns `focus_required`), then call `macuse_list` to pin the new `windowId` and confirm `isFocused: true` on that temporary window while `isFrontmostApp` remains `false`.
+2. Call `open_url` with `url` and `application` set to that browser (`open_url` accepts only `url` and optional `application`, and requests no activation automatically—do not pass an `activates` field). Because the browser still chooses the receiving window and can change focus, verify that the temporary window received the URL and report any `focusChanged: true` before continuing.
 3. Drive the page and exposed extension UI with Rung 1 Accessibility actions such as `press` and `set_value`, using fresh refs. When finished, use `window_close` only on the temporary `windowId` and verify that it closed.
 
 ## Background-first action ladder
