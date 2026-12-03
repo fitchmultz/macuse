@@ -7,7 +7,7 @@
 - **macOS 14.0+** (Apple Silicon or Intel; compiled for `<arch>-apple-macosx14.0`).
 - **Xcode Command Line Tools** providing `/usr/bin/xcrun swiftc` (`xcode-select --install`).
 - **Node.js** `24.22.3+` (24.x) or `26.13.1+`.
-- **Pi** `1.7.0+` (latest stable official Pi or `fitchmultz/pi`) when using the Pi extension.
+- **Pi** `1.8.0+` (latest stable official Pi or `fitchmultz/pi`) when using the Pi extension.
 - **macOS permissions for `Macuse Helper`** (`com.fitchmultz.macuse.helper`):
   - **Accessibility** — required for `macuse_list` (windows), `macuse_observe` (AX), `macuse_act`, and `macuse_wait`.
   - **Screen Recording** — required only for `screenshot: true`, `ocr: true`, or `scope: "display"`.
