@@ -263,15 +263,19 @@ Check a window or Accessibility condition immediately and return the requested o
 
 | Parameter                  | Type    | Default  | Notes                                                                                                   |
 | -------------------------- | ------- | -------- | ------------------------------------------------------------------------------------------------------- |
-| `windowId` / `pid` / `app` | int/str | —        | Target window/app (inherits from `condition.snapshotId` when `ref` is set).                             |
+| `windowId` / `pid` / `app` | int/str | —        | Target window/app (inherits from `snapshotId` or `condition.snapshotId` when omitted).                  |
+| `snapshotId`               | string  | —        | Retained window or surface snapshot ID to pin the target, infer `scope`, or resolve `condition.ref`.    |
 | `scope`                    | string  | `window` | `window`, `extras`, `dock`, `notifications`, or `menus`. A retained surface snapshot implies its scope. |
 | `condition`                | object  | required | `{ kind, text?, role?, title?, value?, ref?, snapshotId? }`                                             |
 | `timeoutMs`                | integer | `10000`  | Wait deadline (`1`–`120000` ms).                                                                        |
 | `intervalMs`               | integer | `150`    | Fallback polling interval (`50`–`5000` ms).                                                             |
 | `includeAx`                | boolean | `true`   | Return fresh AX snapshot when matched.                                                                  |
-| `screenshot`               | boolean | `false`  | Capture screenshot when matched.                                                                        |
-| `ocr`                      | boolean | `false`  | Run Vision OCR when matched.                                                                            |
-| `saveImagePath`            | string  | —        | Save matched screenshot to a private (`0o600`) file without overwriting.                                |
+| `screenshot`               | boolean | `false`  | Capture screenshot when matched (window presence/element waits only).                                   |
+| `screenshotFormat`         | string  | `"jpeg"` | `"jpeg"` or `"png"` for matched screenshot capture.                                                     |
+| `screenshotQuality`        | number  | `0.85`   | JPEG compression quality (`0.1`–`1`).                                                                   |
+| `maxImageDimension`        | integer | `1920`   | Maximum pixel width/height (`256`–`4096`).                                                              |
+| `ocr`                      | boolean | `false`  | Run Vision OCR when matched (window presence/element waits only).                                       |
+| `saveImagePath`            | string  | —        | Save matched screenshot to a private (`0o600`) file without overwriting (implies `screenshot: true`).   |
 
 Supported `condition.kind` values (8):
 
@@ -300,7 +304,7 @@ To wait for a child window, pass the parent `windowId` and set `condition.role` 
 
 Use the four `element_*` conditions with non-window scopes. For example, `{"scope":"menus","pid":42,"condition":{"kind":"element_present","role":"AXMenuItem","title":"Copy"}}` returns the open menu and the matching `observation.element` with its fresh ref. Omit `windowId`, `screenshot: true`, `ocr: true`, and `saveImagePath`. Only `extras` and `menus` accept `pid` or `app`.
 
-To check an observed element directly, pass `condition.ref` and its `condition.snapshotId`. The check reads the live element without searching from the root. If the element detaches from the live target, `element_absent` matches. Set `includeAx: false` if you do not need a fresh snapshot. Without a ref, a window wait searches up to 600 elements and 24 levels. A timeout with `observation.truncated: true` means the search was incomplete; it does not establish absence.
+To check an observed element directly, pass `condition.ref` and its `snapshotId` (or `condition.snapshotId`). The check reads the live element without searching from the root. If the element detaches from the live target, `element_absent` matches. Set `includeAx: false` if you do not need a fresh snapshot. Without a ref, a window wait searches up to 600 elements and 24 levels. A timeout with `observation.truncated: true` means the search was incomplete; it does not establish absence. `condition.kind: "window_absent"` rejects `screenshot: true`, `ocr: true`, and `saveImagePath` upfront because no window exists when matched.
 
 ## 5. `macuse_reset`
 
@@ -344,8 +348,8 @@ To run the authorized live lifecycle probe with Accessibility already granted, u
 
 Pass `saveImagePath` to `macuse_observe`, `macuse_act`, or `macuse_wait` whenever you need a saved PNG/JPEG artifact:
 
-- On observe and act, `saveImagePath` requests a screenshot. On wait, use it with `screenshot: true`; an unmatched wait returns normally without writing a file.
-- Relative paths use the working directory of the current Pi tool call (`MACUSE_CWD` in MCP). `~` expands to the home directory.
+- `saveImagePath` automatically requests a screenshot on `macuse_observe`, `macuse_act`, and `macuse_wait` (pass `screenshotFormat: "png"` for PNG encoding instead of default JPEG). On `macuse_wait`, an unmatched wait returns normally without writing a file, and `window_absent` and non-window scopes reject `saveImagePath`.
+- Relative paths use the active working directory of the current Pi tool call (honoring `change_dir`, falling back to `ctx.cwd`; `MACUSE_CWD` in MCP). `~` expands to the home directory.
 - Writes with `flag: "wx"` and mode `0o600` (never overwrites an existing file).
 - Verifies base64 integrity, PNG/JPEG header dimensions against metadata, and exact written bytes; returns `savedImage: { path, bytes, sha256, mimeType, width, height }` in `details.macuse` and the JSON footer.
 - On `gpt-6-astra` and `gpt-6.2-astra` (`openai-responses` / `openai-codex-responses`), `lib/pi-images.mjs` restores original macuse image bytes for `macuse_observe`, `macuse_act`, and `macuse_wait` only when Pi resized a matching retained tool output.

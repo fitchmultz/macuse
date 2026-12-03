@@ -89,7 +89,7 @@ const mac = { skip: process.platform !== "darwin" };
  * The tool surfaces the fixture reads. `execute` models the trailing-optional
  * runtime signature the tests call.
  *
- * @typedef {{ name: string, exposure?: string, parameters: SchemaMock, executionMode?: string, constrainedSampling?: unknown, discovery?: boolean | undefined, promptGuidelines?: string[] | undefined, renderCall?: ToolRenderers["renderCall"], renderResult?: ToolRenderers["renderResult"], execute: (id: string, input: Record<string, unknown>, signal: undefined, update: undefined, ctx: {cwd: string}) => Promise<{ isError: boolean }> }} RegisteredToolMock
+ * @typedef {{ name: string, exposure?: string, parameters: SchemaMock, executionMode?: string, constrainedSampling?: unknown, discovery?: boolean | undefined, promptGuidelines?: string[] | undefined, renderCall?: ToolRenderers["renderCall"], renderResult?: ToolRenderers["renderResult"], execute: (id: string, input: Record<string, unknown>, signal: undefined, update: undefined, ctx: {cwd: string, sessionManager?: unknown}) => Promise<{ isError: boolean, content: ContentMock[], details: Record<string, unknown> }> }} RegisteredToolMock
  */
 /** @typedef {(event?: unknown, ctx?: unknown) => unknown} ExtensionHandlerMock */
 /**
@@ -99,6 +99,10 @@ const mac = { skip: process.platform !== "darwin" };
  *   registerTool: (tool: RegisteredToolMock) => void,
  *   registerCommand: (name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) => void,
  *   on: (name: string, handler: ExtensionHandlerMock) => void,
+ *   events: {
+ *     on: (channel: string, listener: (data: unknown) => void) => () => void,
+ *     emit: (channel: string, data: unknown) => void,
+ *   },
  *   getActiveTools: () => string[],
  *   getAllTools: () => RegisteredToolMock[],
  * }} PiApiMock
@@ -111,6 +115,28 @@ export function extensionFixture() {
   const handlers = new Map();
   /** @type {Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>} */
   const commands = new Map();
+  /** @type {Map<string, Set<(data: unknown) => void>>} */
+  const channels = new Map();
+  const events = {
+    /** @param {string} channel @param {(data: unknown) => void} listener */
+    on(channel, listener) {
+      let listeners = channels.get(channel);
+      if (listeners === undefined) {
+        listeners = new Set();
+        channels.set(channel, listeners);
+      }
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    /** @param {string} channel @param {unknown} data */
+    emit(channel, data) {
+      for (const listener of channels.get(channel) ?? []) {
+        listener(data);
+      }
+    },
+  };
   /** @type {PiApiMock} */
   const pi = {
     registerTool(tool) {
@@ -122,11 +148,12 @@ export function extensionFixture() {
     on(name, handler) {
       handlers.set(name, handler);
     },
+    events,
     getActiveTools: () => [],
     getAllTools: () => [],
   };
   extension(pi);
-  return { tools, handlers, commands };
+  return { tools, handlers, commands, events };
 }
 
 nodeTest("Pi registers five direct tools and three deferred recording tools", mac, async () => {
@@ -280,6 +307,95 @@ nodeTest("relative screenshot exports follow the current Pi tool directory", mac
     assert.deepEqual(await readFile(join(cwd, "window.png")), Buffer.from(data, "base64"));
   }
 });
+
+nodeTest(
+  "pi-change-working-dir resolves active execution cwd and blocks stale-directory writes on error",
+  mac,
+  async (t) => {
+    const launchDir = await mkdtemp(join(tmpdir(), "macuse-pi-launch-"));
+    t.after(() => rm(launchDir, { recursive: true, force: true }));
+    const activeDir = join(launchDir, "active");
+    await mkdir(activeDir);
+    const f = extensionFixture();
+    t.after(async () => {
+      await f.handlers.get("session_shutdown")?.();
+    });
+    const observe = f.tools.get("macuse_observe");
+    const wait = f.tools.get("macuse_wait");
+    assert.ok(observe && wait);
+    const data = png(1, 1);
+    let nativeCalls = 0;
+    t.mock.method(NativeClient.prototype, "call", async () => {
+      nativeCalls++;
+      return {
+        matched: true,
+        screenshot: { mimeType: "image/png", base64: data, width: 1, height: 1 },
+      };
+    });
+    const sessionManager = { id: "owned-session" };
+    /** @type {unknown} */
+    let reply = { cwd: activeDir };
+    f.events.on("pi-change-working-dir:resolve-execution-cwd", (request) => {
+      if (isRecord(request) && request.sessionManager === sessionManager) {
+        Object.assign(request, { result: reply });
+      }
+    });
+    const observed = await observe.execute(
+      "export-active",
+      { windowId: 7, saveImagePath: "observed.png" },
+      undefined,
+      undefined,
+      { cwd: launchDir, sessionManager },
+    );
+    assert.equal(observed.isError, false);
+    assert.deepEqual(await readFile(join(activeDir, "observed.png")), Buffer.from(data, "base64"));
+    const waited = await wait.execute(
+      "wait-active",
+      {
+        windowId: 7,
+        condition: { kind: "window_present" },
+        screenshotFormat: "png",
+        saveImagePath: "waited.png",
+      },
+      undefined,
+      undefined,
+      { cwd: launchDir, sessionManager },
+    );
+    assert.equal(waited.isError, false, JSON.stringify(waited.content));
+    assert.deepEqual(await readFile(join(activeDir, "waited.png")), Buffer.from(data, "base64"));
+    const unowned = await observe.execute(
+      "fallback-cwd",
+      { windowId: 7, saveImagePath: "fallback.png" },
+      undefined,
+      undefined,
+      { cwd: launchDir, sessionManager: { id: "other-session" } },
+    );
+    assert.equal(unowned.isError, false);
+    assert.deepEqual(await readFile(join(launchDir, "fallback.png")), Buffer.from(data, "base64"));
+    const callsBeforeErrors = nativeCalls;
+    for (const badReply of [
+      { cwd: activeDir, error: "Selected working directory '/gone' is unavailable." },
+      { cwd: "relative/path" },
+      { cwd: "/bad\0path" },
+    ]) {
+      reply = badReply;
+      const refused = await observe.execute(
+        "refused-cwd",
+        { windowId: 7, saveImagePath: "never.png" },
+        undefined,
+        undefined,
+        { cwd: launchDir, sessionManager },
+      );
+      assert.equal(refused.isError, true);
+      assert.equal(pick(refused, "details", "macuse", "dispatched"), false);
+      assert.equal(pick(refused, "details", "macuse", "outcome"), "not_dispatched");
+      if ("error" in badReply && typeof badReply.error === "string") {
+        assert.equal(pick(refused, "content", 0, "text"), badReply.error);
+      }
+    }
+    assert.equal(nativeCalls, callsBeforeErrors);
+  },
+);
 
 nodeTest("macuse status and stop commands do not notify in headless sessions", mac, async () => {
   const f = extensionFixture();
