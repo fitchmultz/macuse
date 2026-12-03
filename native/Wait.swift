@@ -210,16 +210,31 @@ private func surfaceWaitProbe(
   }
   let kind = try condition.string("kind")
   let predicate = try WaitPredicate(condition, kind: kind)
+  let savePath = try p["saveImagePath"].map { _ in try p.string("saveImagePath") }
+  if let savePath, savePath.isEmpty {
+    throw RPCError(.invalidArgument, "saveImagePath must be non-empty.")
+  }
+  if kind == "window_absent",
+    try p.flag("screenshot") || p.flag("ocr") || savePath != nil
+  {
+    throw RPCError(
+      .invalidArgument,
+      "condition.kind: \"window_absent\" does not support screenshot, ocr, or saveImagePath.")
+  }
   let topId = try p["snapshotId"].map { _ in try p.string("snapshotId") }
   let refId = try condition["snapshotId"].map { _ in try condition.string("snapshotId") }
   var target = p
+  if savePath != nil { target["screenshot"] = true }
   var scope = try p["scope"].map { _ in try p.string("scope") }
   var expected: WaitRef?
+  var pinnedSnapshot: WindowSnapshot?
   for id in [topId, refId].compactMap({ $0 }) {
     let snapshot = try store.get(id)
     let snapshotScope: String
     switch snapshot {
-    case .window: snapshotScope = "window"
+    case .window(let s):
+      snapshotScope = "window"
+      if id == (refId ?? topId) { pinnedSnapshot = s }
     case .surface(let s): snapshotScope = s.scope.rawValue
     }
     guard scope == nil || scope == snapshotScope else {
@@ -244,7 +259,7 @@ private func surfaceWaitProbe(
   } else if scope != nil && scope != "window" {
     throw RPCError(.invalidArgument, "Unknown wait scope.")
   }
-  if case .window(let s, _) = expected, target["windowId"] == nil {
+  if let s = pinnedSnapshot, target["windowId"] == nil {
     target["windowId"] = s.windowId
     if target["pid"] == nil { target["pid"] = s.pid }
   }

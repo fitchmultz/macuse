@@ -710,7 +710,100 @@ nodeTest("saveImagePath exports a private verified image and refuses overwrite",
   assert.deepEqual(await readFile(join(cwd, "after.png")), Buffer.from(data, "base64"));
   assert.equal((await observe()).isError, true);
   assert.deepEqual(await readFile(path), Buffer.from(data, "base64"));
+  const waitFixture = fixture(
+    { matched: true, screenshot: { base64: data, mimeType: "image/png", width: 1, height: 1 } },
+    cwd,
+  );
+  const waited = await waitFixture.session.callTool("macuse_wait", {
+    snapshotId: "win-snap-1",
+    condition: { kind: "window_present" },
+    screenshotFormat: "png",
+    screenshotQuality: 0.9,
+    maxImageDimension: 1024,
+    saveImagePath: "waited.png",
+  });
+  assert.equal(waited.isError, false, JSON.stringify(waited.content));
+  const [firstWaitCall] = waitFixture.calls;
+  assert.ok(firstWaitCall !== undefined);
+  assert.equal(firstWaitCall.params.screenshot, true);
+  assert.equal(firstWaitCall.params.snapshotId, "win-snap-1");
+  assert.equal(firstWaitCall.params.screenshotFormat, "png");
+  assert.equal(firstWaitCall.params.screenshotQuality, 0.9);
+  assert.equal(firstWaitCall.params.maxImageDimension, 1024);
+  assert.equal(firstWaitCall.params.saveImagePath, "waited.png");
+  assert.deepEqual(await readFile(join(cwd, "waited.png")), Buffer.from(data, "base64"));
+  const waitedOverrideFalse = await waitFixture.session.callTool("macuse_wait", {
+    windowId: 7,
+    condition: { kind: "window_present" },
+    screenshot: false,
+    screenshotFormat: "png",
+    saveImagePath: "waited-override.png",
+  });
+  assert.equal(waitedOverrideFalse.isError, false, JSON.stringify(waitedOverrideFalse.content));
+  assert.equal(waitFixture.calls[1]?.params.screenshot, true);
+  assert.deepEqual(await readFile(join(cwd, "waited-override.png")), Buffer.from(data, "base64"));
+  const waitedBare = await waitFixture.session.callTool("macuse_wait", {
+    windowId: 7,
+    condition: { kind: "window_present" },
+    saveImagePath: "waited-bare.png",
+  });
+  assert.equal(waitedBare.isError, false, JSON.stringify(waitedBare.content));
+  assert.equal(waitFixture.calls[2]?.params.screenshot, true);
+  assert.deepEqual(await readFile(join(cwd, "waited-bare.png")), Buffer.from(data, "base64"));
 });
+nodeTest(
+  "wait rejects window_absent capture/export and invalid screenshot options upfront",
+  async () => {
+    const { session, calls } = fixture({ matched: true });
+    for (const invalid of [
+      { pid: 42, condition: { kind: "window_absent" }, saveImagePath: "absent.png" },
+      { pid: 42, condition: { kind: "window_absent" }, screenshot: true },
+      { pid: 42, condition: { kind: "window_absent" }, ocr: true },
+      { windowId: 7, condition: { kind: "window_present" }, screenshotFormat: "webp" },
+      { windowId: 7, condition: { kind: "window_present" }, screenshotQuality: 0 },
+      { windowId: 7, condition: { kind: "window_present" }, screenshotQuality: 1.1 },
+      { windowId: 7, condition: { kind: "window_present" }, maxImageDimension: 128 },
+      { windowId: 7, condition: { kind: "window_present" }, maxImageDimension: 5000 },
+    ]) {
+      const result = await session.callTool("macuse_wait", invalid);
+      assert.equal(result.isError, true, JSON.stringify(invalid));
+      assert.equal(result.details.macuse.dispatched, false);
+      assert.equal(result.details.macuse.outcome, "not_dispatched");
+      assert.doesNotMatch(
+        JSON.stringify(result.content),
+        /No PNG or JPEG screenshot was returned/u,
+      );
+    }
+    assert.deepEqual(calls, []);
+    const allowedAbsent = await session.callTool("macuse_wait", {
+      pid: 42,
+      condition: { kind: "window_absent" },
+      screenshot: false,
+      ocr: false,
+    });
+    assert.equal(allowedAbsent.isError, false, JSON.stringify(allowedAbsent.content));
+    assert.equal(calls.length, 1);
+    const surfaceSnapshotWait = fixture(
+      new NativeRpcError(
+        "invalid_argument",
+        'scope: "extras" cannot target a window, display, screenshot or OCR.',
+      ),
+    );
+    const surfaceRefused = await surfaceSnapshotWait.session.callTool("macuse_wait", {
+      snapshotId: "extras-snapshot",
+      condition: { kind: "element_present", ref: "e1" },
+      saveImagePath: "never.png",
+    });
+    assert.equal(surfaceRefused.isError, true);
+    assert.equal(surfaceRefused.details.macuse.dispatched, false);
+    assert.equal(surfaceRefused.details.macuse.outcome, "not_dispatched");
+    assert.equal(surfaceRefused.details.macuse.savedImage, undefined);
+    assert.doesNotMatch(
+      JSON.stringify(surfaceRefused.content),
+      /No PNG or JPEG screenshot was returned/u,
+    );
+  },
+);
 nodeTest("a wait timeout does not export an absent screenshot", async () => {
   const { session } = fixture({ matched: false });
   const result = await session.callTool("macuse_wait", {
@@ -753,18 +846,32 @@ nodeTest(
     );
     assert.ok(recordingTools.every(({ exposure }) => exposure === "deferred"));
     const wait = tools.find((spec) => spec.name === "macuse_wait");
-    assert.deepEqual(wait?.inputSchema.properties.scope, {
+    const observe = tools.find((spec) => spec.name === "macuse_observe");
+    assert.ok(wait !== undefined && observe !== undefined);
+    assert.deepEqual(wait.inputSchema.properties.scope, {
       type: "string",
       enum: ["window", "extras", "dock", "notifications", "menus"],
       default: "window",
     });
+    assert.deepEqual(wait.inputSchema.properties.snapshotId, { type: "string" });
+    assert.deepEqual(
+      wait.inputSchema.properties.screenshotFormat,
+      observe.inputSchema.properties.screenshotFormat,
+    );
+    assert.deepEqual(
+      wait.inputSchema.properties.screenshotQuality,
+      observe.inputSchema.properties.screenshotQuality,
+    );
+    assert.deepEqual(
+      wait.inputSchema.properties.maxImageDimension,
+      observe.inputSchema.properties.maxImageDimension,
+    );
     for (const spec of tools) {
       assert.equal(spec.inputSchema.type, "object", spec.name);
       assert.equal("anyOf" in spec.inputSchema, false, spec.name);
       assert.equal("oneOf" in spec.inputSchema, false, spec.name);
     }
-    const observe = tools.find((spec) => spec.name === "macuse_observe");
-    assert.deepEqual(observe?.inputSchema.properties.scope, {
+    assert.deepEqual(observe.inputSchema.properties.scope, {
       type: "string",
       enum: [
         "window",

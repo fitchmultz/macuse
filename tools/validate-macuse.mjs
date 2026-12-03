@@ -8,7 +8,7 @@ import { parseArgs } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
-import { NativeClient } from "../lib/native-client.mjs";
+import { NativeClient, NativeRpcError } from "../lib/native-client.mjs";
 import { tools } from "../lib/tools.mjs";
 import { assertExited, liveFixture } from "./validate-live-fixture.mjs";
 import { VERSION } from "./macuse-utils.mjs";
@@ -36,6 +36,13 @@ async function quick() {
         isUnknownArray(listing.apps) &&
         isUnknownArray(listing.windows) &&
         isUnknownArray(listing.displays),
+    );
+    await assert.rejects(
+      client.call("wait", {
+        condition: { kind: "window_absent" },
+        saveImagePath: "/tmp/macuse-never.png",
+      }),
+      (error) => error instanceof NativeRpcError && error.code === "invalid_argument",
     );
     await client.stop();
     assertExited(ping.pid);
