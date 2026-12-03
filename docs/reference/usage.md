@@ -155,7 +155,9 @@ A crop, `annotate: true`, or `ocr: true` requests an image even with `screenshot
 | `tabs`                 | Tabs exposed by the window's AX chrome, as `{title, selected, url}` records. Unavailable fields are `null`. A tab's URL comes only from its own `AXURL`, even for the selected tab.                                                       |
 | `truncated`            | Whether the browser scan could not complete, for example because it reached a depth or element limit. Separate from the AX snapshot's `truncated` flag.                                                                                   |
 
-Apps vary in what they expose. An empty tab list means no tabs were found in this scan. For ordinary page DOM work, prefer browser/CDP tools.
+Apps vary in what they expose. An empty tab list means no tabs were found in this scan. Desktop browsers typically expose `AXWebArea` only for the selected tab, and inactive tabs normally report `url: null` in `window.browser.tabs`.
+
+Prefer `agent_browser` or another CDP tool for ordinary page DOM work. For an authorized workflow that needs an installed extension or native browser chrome or sheets, [use a separate browser window](../../skills/macuse/SKILL.md#use-a-separate-browser-window). `open_url` can target a browser app, but it cannot target a window. The browser can open the URL in the user's active window even when macuse requests no activation.
 
 **Vision OCR coordinates:** OCR runs on the captured region without the annotation labels. Its `frame` and `center` use top-left logical points relative to the full window or display, even when the image is cropped. For a window, pass these coordinates directly to `macuse_act` `click`, `drag`, or `scroll`.
 
