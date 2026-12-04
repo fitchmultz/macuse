@@ -63,5 +63,5 @@ Preserve this exact ordering and fail-closed focus contract across `native/*.swi
 ## Dependency maintenance
 
 - Proactively maintain runtime, dev, build, test, and tooling dependencies; prioritize checking latest stable official Pi and `fitchmultz/pi` separately.
-- Read release, changelog, migration, and security notes across the upgrade range and verify real APIs rather than trusting version numbers. Keep support floors (`node ^24.22.3 || >=26.13.1`, macOS 14+), standalone installation, and safety boundaries intact.
+- Read release, changelog, migration, and security notes across the upgrade range and verify real APIs rather than trusting version numbers. Keep support floors (`node >=24.22.3 <25 || >=26.13.1`, macOS 14+), standalone installation, and safety boundaries intact.
 - Run updates through `npm run check:compat`, native helper compilation, and relevant validation gates. Never relax checkers, safety guards, or support floors to pass an update.
