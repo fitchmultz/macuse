@@ -104,11 +104,12 @@ const mac = { skip: process.platform !== "darwin" };
  *     emit: (channel: string, data: unknown) => void,
  *   },
  *   getActiveTools: () => string[],
- *   getAllTools: () => RegisteredToolMock[],
+ *   getAllTools: () => { name: string, reachesTools?: unknown }[],
  * }} PiApiMock
  */
 
-export function extensionFixture() {
+/** @param {ReturnType<PiApiMock["getAllTools"]>} [availableTools] */
+export function extensionFixture(availableTools = []) {
   /** @type {Map<string, RegisteredToolMock>} */
   const tools = new Map();
   /** @type {Map<string, ExtensionHandlerMock>} The last handler registered for each event. */
@@ -150,11 +151,33 @@ export function extensionFixture() {
     },
     events,
     getActiveTools: () => [],
-    getAllTools: () => [],
+    getAllTools: () => availableTools,
   };
   extension(pi);
   return { tools, handlers, commands, events };
 }
+
+nodeTest("macuse defers images when restoring branch tool state", mac, async (t) => {
+  const f = extensionFixture([
+    { name: "macuse_record_start" },
+    { name: "tool_search", reachesTools: true },
+  ]);
+  const getBranch = t.mock.fn(() => [
+    { type: "message", message: { role: "system", toolsRemoved: [{ name: "tool_search" }] } },
+  ]);
+  for (const event of ["session_start", "session_tree"]) {
+    const handler = f.handlers.get(event);
+    assert.ok(handler);
+    await handler({}, { sessionManager: { getBranch } });
+  }
+  assert.deepEqual(
+    getBranch.mock.calls.map(({ arguments: args }) => args),
+    [
+      [undefined, { images: "defer" }],
+      [undefined, { images: "defer" }],
+    ],
+  );
+});
 
 nodeTest("Pi registers five direct tools and three deferred recording tools", mac, async () => {
   const f = extensionFixture();

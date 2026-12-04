@@ -3,6 +3,7 @@ import type {
   ExtensionAPI,
   ExtensionContext,
   MessageEndEvent,
+  SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { tools } from "../lib/tools.mjs";
@@ -133,10 +134,14 @@ const deferredToolsReachable = (pi: ExtensionAPI): boolean => {
   );
 };
 
+type DeferredBranchManager = {
+  getBranch: (fromId?: string, options?: { images: "defer" }) => SessionEntry[];
+};
+
 // Keep an explicit removal of tool_search on the current branch.
-const toolSearchRemovedOnBranch = (ctx: ExtensionContext): boolean => {
+const toolSearchRemovedOnBranch = (manager: DeferredBranchManager): boolean => {
   let removed = false;
-  for (const entry of ctx.sessionManager.getBranch()) {
+  for (const entry of manager.getBranch(undefined, { images: "defer" })) {
     if (entry.type !== "message" || entry.message.role !== "system") {
       continue;
     }
@@ -154,7 +159,7 @@ const activateToolSearch = (pi: ExtensionAPI, ctx: ExtensionContext): void => {
   if (
     !deferredToolsReachable(pi) &&
     pi.getAllTools().some((tool) => tool.name === "tool_search" && isToolGateway(tool)) &&
-    !toolSearchRemovedOnBranch(ctx)
+    !toolSearchRemovedOnBranch(ctx.sessionManager)
   ) {
     pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);
   }
