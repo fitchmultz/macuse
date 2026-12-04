@@ -33,9 +33,6 @@
     "AGENTS.md",
     "skills"
   ],
-  "os": [
-    "darwin"
-  ],
   "type": "module",
   "scripts": {
     "lint": "oxlint --deny-warnings .",
