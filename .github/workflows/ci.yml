@@ -37,8 +37,14 @@ jobs:
       - name: Verify fresh dependency resolution without the committed lockfile
         run: |
           fresh="$(mktemp -d)"
-          cp package.json "$fresh/package.json"
-          npm install --prefix "$fresh" --ignore-scripts --force
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            delete pkg.os;
+            fs.writeFileSync(path.join(process.argv[1], "package.json"), JSON.stringify(pkg, null, 2) + "\n");
+          ' "$fresh"
+          npm install --prefix "$fresh" --ignore-scripts
           npm ls --prefix "$fresh" undici --all
           npm audit --prefix "$fresh" --package-lock-only
       - run: npm run check:compat
