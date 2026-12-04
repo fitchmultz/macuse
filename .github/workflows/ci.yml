@@ -33,12 +33,12 @@ jobs:
         run: |
           PM="$(node -p 'require(process.env.GITHUB_WORKSPACE + "/package.json").packageManager')"
           npm exec --yes --package="$PM" -- npm install --global "$PM"
-      - run: npm ci --ignore-scripts
+      - run: npm ci --ignore-scripts --force
       - name: Verify fresh dependency resolution without the committed lockfile
         run: |
           fresh="$(mktemp -d)"
           cp package.json "$fresh/package.json"
-          npm install --prefix "$fresh" --ignore-scripts
+          npm install --prefix "$fresh" --ignore-scripts --force
           npm ls --prefix "$fresh" undici --all
           npm audit --prefix "$fresh" --package-lock-only
       - run: npm run check:compat

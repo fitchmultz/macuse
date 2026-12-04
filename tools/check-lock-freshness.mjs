@@ -13,7 +13,14 @@ try {
   }
   const result = spawnSync(
     "npm",
-    ["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"],
+    [
+      "install",
+      "--package-lock-only",
+      "--ignore-scripts",
+      "--no-audit",
+      "--no-fund",
+      ...(process.platform === "darwin" ? [] : ["--force"]),
+    ],
     { cwd: project, encoding: "utf8" },
   );
   if (result.error !== undefined || result.status !== 0) {
