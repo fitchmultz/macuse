@@ -93,7 +93,7 @@
   "overrides": {
     "@stablelib/ed25519": "2.1.1",
     "cross-spawn": "7.1.2",
-    "minimatch": "11.0.9"
+    "minimatch": "11.0.10"
   },
   "engines": {
     "node": ">=24.22.3 <25 || >=26.13.1"
