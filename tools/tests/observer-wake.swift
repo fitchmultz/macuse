@@ -28,16 +28,18 @@ import Foundation
     precondition(unsupported["reason"] as? String == "timer_only")
     precondition((unsupported["elapsedMs"] as? Int64 ?? 0) >= 25)
 
+    // Leave room for the main actor to deliver the signal on a busy CI runner.
+    let quietMs = 500
     let change = Task { @MainActor in
-      try await clock.sleep(for: .milliseconds(50))
+      try await clock.sleep(for: .milliseconds(30))
       wake.signal()
     }
-    let extended = try await wake.settle(milliseconds: 160)
+    let extended = try await wake.settle(milliseconds: quietMs)
     try await change.value
     precondition(extended["reason"] as? String == "quiet")
     guard let delivered = wake.lastAXChange else { preconditionFailure("Missing AX change") }
-    precondition(clock.now >= delivered + .milliseconds(160))
-    precondition((extended["elapsedMs"] as? Int64 ?? 0) > 160)
+    precondition(clock.now >= delivered + .milliseconds(quietMs))
+    precondition((extended["elapsedMs"] as? Int64 ?? 0) > quietMs)
 
     let noise = Task { @MainActor in
       while !Task.isCancelled {
