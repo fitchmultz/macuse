@@ -2,11 +2,11 @@ import AppKit
 import Carbon.HIToolbox
 
 @main enum NativeObservationTest {
-  static func main() throws {
+  static func main() async throws {
     checkDisplayRects()
     checkAXLines()
     try checkElementProcessPins()
-    try checkBrowserMetadata()
+    try await checkBrowserMetadata()
     checkRemoteViewDiagnostics()
     checkCloseSheetConfirmation()
     try checkTextMatchingAndFilters()
@@ -37,7 +37,7 @@ import Carbon.HIToolbox
         complete: true, cancelId: nil) == nil)
   }
 
-  private static func checkBrowserMetadata() throws {
+  private static func checkBrowserMetadata() async throws {
     let tinySnapshot = try axWalkLimits(["maxDepth": 1, "maxElements": 1])
     var scan = BrowserScan(maxDepth: tinySnapshot.maxDepth)
     for pid in 1...4000 {
@@ -113,12 +113,38 @@ import Carbon.HIToolbox
       title: "Google Chrome - Example", nativeTitle: nil)
     let rtlMatch = try correlatedBrowserWindow(chromiumRtlAX, [otherTab, nativeCandidate])
     precondition(rtlMatch == 1)
-    // Browser scripting work budget caps at 4s (30s for consent prompt) and honors shorter caller timeoutMs.
-    precondition(browserWorkBudgetMs(prompt: false, timeoutMs: nil) == 4_000)
-    precondition(browserWorkBudgetMs(prompt: true, timeoutMs: nil) == 30_000)
-    precondition(browserWorkBudgetMs(prompt: false, timeoutMs: 2_000) == 1_500)
-    precondition(browserWorkBudgetMs(prompt: false, timeoutMs: 400) == 300)
-    precondition(browserWorkBudgetMs(prompt: false, timeoutMs: 10_000) == 4_000)
+    // Browser scripting work budget caps at 4s (30s for consent prompt) and honors remaining
+    // request-wide timeoutMs budget across multi-step batches.
+    let t0 = DispatchTime(uptimeNanoseconds: 10_000_000_000)
+    precondition(browserWorkBudgetMs(prompt: false, requestDeadline: nil, now: t0) == 4_000)
+    precondition(browserWorkBudgetMs(prompt: true, requestDeadline: nil, now: t0) == 30_000)
+    let d2000 = requestWorkDeadline(2_000, now: t0)
+    precondition(browserWorkBudgetMs(prompt: false, requestDeadline: d2000, now: t0) == 1_500)
+    // After 1,200 ms elapsed in an earlier step, only 300 ms remains on the request deadline.
+    precondition(
+      browserWorkBudgetMs(prompt: false, requestDeadline: d2000, now: t0 + .milliseconds(1_200))
+        == 300)
+    // Once the request deadline is reached, refuse before dispatching browser work.
+    precondition(
+      browserWorkBudgetMs(prompt: false, requestDeadline: d2000, now: t0 + .milliseconds(1_500))
+        == nil)
+    precondition(
+      browserWorkBudgetMs(prompt: false, requestDeadline: requestWorkDeadline(400, now: t0), now: t0)
+        == 300)
+    precondition(
+      browserWorkBudgetMs(
+        prompt: false, requestDeadline: requestWorkDeadline(10_000, now: t0), now: t0) == 4_000)
+    let (expiredResult, expiredSent) = await browserWork(
+      requestDeadline: DispatchTime.now() - .milliseconds(10)
+    ) { _ in
+      preconditionFailure("Expired request deadline must refuse before running browser work.")
+    }
+    precondition(!expiredSent)
+    if case .failure(let err as RPCError) = expiredResult {
+      precondition(err.code == .actionFailed)
+    } else {
+      preconditionFailure("Expected pre-dispatch actionFailed error for expired request deadline.")
+    }
     do {
       _ = try correlatedBrowserWindow(chromiumWithNative, [axOnlyCandidate])
       preconditionFailure("When kCGWindowName is present, correlation must require exact native title equality.")

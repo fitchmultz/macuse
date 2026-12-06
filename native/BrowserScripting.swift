@@ -57,7 +57,7 @@ private enum AutomationPermission: String {
 private let automationHint =
   "With permission, request Automation using macuse_list({promptAutomation: true}) or macuse-doctor --prompt. If previously denied, enable the browser under System Settings > Privacy & Security > Automation > Macuse Helper."
 
-private final class BrowserOperation: @unchecked Sendable {
+final class BrowserOperation: @unchecked Sendable {
   let deadline: DispatchTime
   private let lock = NSLock()
   private var finished = false, sent = false
@@ -94,25 +94,24 @@ private func browserTimeout(dispatched: Bool) -> RPCError {
 private let browserQueue = DispatchQueue(label: "macuse.browser.apple-events")
 private let automationPromptQueue = DispatchQueue(label: "macuse.browser.automation-prompt")
 
-func browserWorkBudgetMs(prompt: Bool = false, timeoutMs: Int? = nil) -> Int {
+func browserWorkBudgetMs(
+  prompt: Bool = false, requestDeadline: DispatchTime? = nil, now: DispatchTime = .now()
+) -> Int? {
   let baseMs = prompt ? 30_000 : 4_000
-  guard let timeoutMs else { return baseMs }
-  let marginMs = min(500, timeoutMs / 4)
-  return min(baseMs, max(1, timeoutMs - marginMs))
+  guard let requestDeadline else { return baseMs }
+  guard requestDeadline.uptimeNanoseconds > now.uptimeNanoseconds else { return nil }
+  let remainingMs = Int((requestDeadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000)
+  guard remainingMs >= 1 else { return nil }
+  return min(baseMs, remainingMs)
 }
 
-func optionalTimeoutMs(_ p: Object) throws -> Int? {
-  guard p["timeoutMs"] != nil else { return nil }
-  let ms = try p.integer("timeoutMs", as: Int.self)
-  guard ms >= 1 else { throw RPCError(.invalidArgument, "timeoutMs must be at least 1.") }
-  return ms
-}
-
-private func browserWork<T>(
-  prompt: Bool = false, timeoutMs: Int? = nil,
+func browserWork<T>(
+  prompt: Bool = false, requestDeadline: DispatchTime? = nil,
   _ work: @escaping @Sendable (BrowserOperation) throws -> T
 ) async -> (Result<T, Error>, Bool) {
-  let budgetMs = browserWorkBudgetMs(prompt: prompt, timeoutMs: timeoutMs)
+  guard let budgetMs = browserWorkBudgetMs(prompt: prompt, requestDeadline: requestDeadline) else {
+    return (.failure(browserTimeout(dispatched: false)), false)
+  }
   let deadline = DispatchTime.now() + .milliseconds(budgetMs)
   let operation = BrowserOperation(deadline)
   return await withCheckedContinuation { continuation in
@@ -447,9 +446,9 @@ private struct BrowserWindowCatalog {
 }
 
 @MainActor func browserAutomationPermissionReport(
-  _ apps: [NativeApp], prompt: Bool, timeoutMs: Int? = nil
+  _ apps: [NativeApp], prompt: Bool, requestDeadline: DispatchTime? = nil
 ) async -> Object {
-  let (result, _) = await browserWork(prompt: prompt, timeoutMs: timeoutMs) { op in
+  let (result, _) = await browserWork(prompt: prompt, requestDeadline: requestDeadline) { op in
     let entries = try apps.compactMap { app -> Object? in
       try op.check()
       guard BrowserFamily(app: app) != nil else { return nil }
@@ -471,10 +470,10 @@ private struct BrowserWindowCatalog {
 }
 
 @MainActor func scriptedBrowserMetadata(
-  for windows: [NativeWindow], siblings: [NativeWindow], timeoutMs: Int? = nil
+  for windows: [NativeWindow], siblings: [NativeWindow], requestDeadline: DispatchTime? = nil
 ) async -> [CGWindowID: Object] {
   guard let first = windows.first else { return [:] }
-  let (result, _) = await browserWork(timeoutMs: timeoutMs) { op -> [CGWindowID: Object] in
+  let (result, _) = await browserWork(requestDeadline: requestDeadline) { op -> [CGWindowID: Object] in
     guard let family = BrowserFamily(app: first.app) else { return [:] }
     let connection = BrowserConnection(pid: first.pid, birth: first.birth, op: op)
     let permission = try connection.permission()
@@ -509,9 +508,10 @@ private struct BrowserWindowCatalog {
 }
 
 @MainActor func navigateBrowserWindow(
-  _ w: NativeWindow, url: URL, newTab: Bool, dispatch: ActionDispatch, timeoutMs: Int? = nil
+  _ w: NativeWindow, url: URL, newTab: Bool, dispatch: ActionDispatch,
+  requestDeadline: DispatchTime? = nil
 ) async throws -> Object {
-  let (result, sent) = await browserWork(timeoutMs: timeoutMs) { op in
+  let (result, sent) = await browserWork(requestDeadline: requestDeadline) { op in
     guard let family = BrowserFamily(app: w.app), w.role == kAXWindowRole, w.parentEl == nil else {
       throw RPCError(.unsupportedAction, "Pinned navigation requires a scriptable Safari or Chromium browser window.")
     }

@@ -93,7 +93,8 @@ private func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
 }
 
 @MainActor func observe(
-  _ p: Object, _ store: SnapshotStore, geometry: ObserveGeometry? = nil, pinned: NativeWindow? = nil
+  _ p: Object, _ store: SnapshotStore, geometry: ObserveGeometry? = nil, pinned: NativeWindow? = nil,
+  requestDeadline: DispatchTime? = nil
 ) async throws -> Object {
   if p["scope"] as? String == "clipboard" {
     guard let note = p["safetyNote"] as? String,
@@ -156,8 +157,9 @@ private func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
       let depth = try p.int("maxDepth", 24)
       guard depth >= 0 else { throw RPCError(.invalidArgument, "maxDepth must be nonnegative.") }
       let siblings = (try? Discovery().windows(w.app)) ?? []
+      let deadline = try requestDeadline ?? requestWorkDeadline(optionalTimeoutMs(p))
       let scripting = await scriptedBrowserMetadata(
-        for: [w], siblings: siblings, timeoutMs: try optionalTimeoutMs(p))
+        for: [w], siblings: siblings, requestDeadline: deadline)
       browser = browserMetadata(w, maxDepth: depth, scripting: w.id.flatMap { scripting[$0] } ?? [:])
     } else {
       browser = nil
@@ -224,6 +226,7 @@ private let actionChanges =
   guard (0...5000).contains(settleMs) else {
     throw RPCError(.invalidArgument, "settleMs must be 0...5000.")
   }
+  let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(p))
   let observeAfter = try p.flag("observeAfter")
   let screenshotAfter = try p.flag("screenshotAfter")
   let ocrAfter = try p.flag("ocrAfter")
@@ -374,8 +377,9 @@ private let actionChanges =
         var args = action
         args["allowFocus"] = p["allowFocus"]
         args["snapshotId"] = p["snapshotId"]
-        if let timeoutMs = p["timeoutMs"] { args["timeoutMs"] = timeoutMs }
-        details = try await dispatchAction(kind, args, w, store, dispatch) { el in
+        details = try await dispatchAction(
+          kind, args, w, store, dispatch, requestDeadline: requestDeadline
+        ) { el in
           if let w, wake != nil { arm(w.pid, [el]) }
         }
         if captureAfter, kind == "launch_app", let launched = details["pid"] as? pid_t {
@@ -442,7 +446,8 @@ private let actionChanges =
       target["includeAx"] = observeAfter
       target["screenshot"] = screenshotAfter
       target["ocr"] = ocrAfter
-      var observation = try await observe(target, store, pinned: pinned)
+      var observation = try await observe(
+        target, store, pinned: pinned, requestDeadline: requestDeadline)
       result.merge(observation) { a, _ in a }
       if var image = observation["screenshot"] as? Object {
         image.removeValue(forKey: "base64")
@@ -468,9 +473,11 @@ private let actionChanges =
   let apps = try p["app"] != nil || p["pid"] != nil ? [discovery.resolveApp(p)] : discovery.apps
   let promptAutomation = try p.flag("promptAutomation")
   let includeBrowserTabs = try p.flag("includeBrowserTabs")
-  let timeoutMs = try optionalTimeoutMs(p)
+  let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(p))
   if promptAutomation {
-    access.merge(await browserAutomationPermissionReport(apps, prompt: true, timeoutMs: timeoutMs)) {
+    access.merge(
+      await browserAutomationPermissionReport(apps, prompt: true, requestDeadline: requestDeadline)
+    ) {
       _, status in status
     }
   }
@@ -491,7 +498,7 @@ private let actionChanges =
         windows += shown
         if includeBrowserTabs, BrowserFamily(app: app) != nil {
           browser[app.processIdentifier] = await scriptedBrowserMetadata(
-            for: shown, siblings: siblings, timeoutMs: timeoutMs)
+            for: shown, siblings: siblings, requestDeadline: requestDeadline)
         }
       } catch let e as RPCError {
         if p["app"] != nil || p["pid"] != nil { throw e }
@@ -525,7 +532,7 @@ private let actionChanges =
     access.merge(
       try await browserAutomationPermissionReport(
         Discovery().apps, prompt: params.flag("promptAutomation"),
-        timeoutMs: try optionalTimeoutMs(params))
+        requestDeadline: requestWorkDeadline(try optionalTimeoutMs(params)))
     ) { _, status in status }
     return access
   case "list": return try await list(params)

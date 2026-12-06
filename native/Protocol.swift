@@ -86,3 +86,20 @@ extension CGRect {
 }
 
 func delay(ms: Int) async throws { try await Task.sleep(for: .milliseconds(ms)) }
+
+func optionalTimeoutMs(_ p: Object) throws -> Int? {
+  guard p["timeoutMs"] != nil else { return nil }
+  let ms = try p.integer("timeoutMs", as: Int.self)
+  guard ms >= 1 else { throw RPCError(.invalidArgument, "timeoutMs must be at least 1.") }
+  return ms
+}
+
+func requestWorkBudgetMs(_ timeoutMs: Int) -> Int {
+  let marginMs = min(500, timeoutMs / 4)
+  return max(1, timeoutMs - marginMs)
+}
+
+func requestWorkDeadline(_ timeoutMs: Int?, now: DispatchTime = .now()) -> DispatchTime? {
+  guard let timeoutMs else { return nil }
+  return now + .milliseconds(requestWorkBudgetMs(timeoutMs))
+}

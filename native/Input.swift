@@ -897,7 +897,7 @@ private func actionURL(_ p: Object) throws -> URL {
 
 @MainActor func dispatchAction(
   _ kind: String, _ p: Object, _ w: NativeWindow?, _ store: SnapshotStore, _ dispatch: ActionDispatch,
-  onElement: (AXUIElement) -> Void
+  requestDeadline: DispatchTime? = nil, onElement: (AXUIElement) -> Void
 ) async throws -> Object {
   if let global = GlobalAction.match(kind, p) { return try await global.dispatch(p, dispatch) }
   guard let w else { throw RPCError(.invalidArgument, "Action needs an exact window target.") }
@@ -917,7 +917,7 @@ private func actionURL(_ p: Object) throws -> URL {
     }
     return try await navigateBrowserWindow(
       w, url: actionURL(p), newTab: p.flag("newTab", kind == "open_url"), dispatch: dispatch,
-      timeoutMs: try optionalTimeoutMs(p))
+      requestDeadline: try requestDeadline ?? requestWorkDeadline(optionalTimeoutMs(p)))
   case "select_menu":
     guard let path = p["path"] as? [String], path.count >= 2 else {
       throw RPCError(.invalidArgument, "Expected a menu path with at least two titles.")
