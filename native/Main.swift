@@ -96,6 +96,7 @@ private func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
   _ p: Object, _ store: SnapshotStore, geometry: ObserveGeometry? = nil, pinned: NativeWindow? = nil,
   requestDeadline: DispatchTime? = nil
 ) async throws -> Object {
+  let requestDeadline = try requestDeadline ?? requestWorkDeadline(optionalTimeoutMs(p))
   if p["scope"] as? String == "clipboard" {
     guard let note = p["safetyNote"] as? String,
       !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -157,9 +158,8 @@ private func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
       let depth = try p.int("maxDepth", 24)
       guard depth >= 0 else { throw RPCError(.invalidArgument, "maxDepth must be nonnegative.") }
       let siblings = (try? Discovery().windows(w.app)) ?? []
-      let deadline = try requestDeadline ?? requestWorkDeadline(optionalTimeoutMs(p))
       let scripting = await scriptedBrowserMetadata(
-        for: [w], siblings: siblings, requestDeadline: deadline)
+        for: [w], siblings: siblings, requestDeadline: requestDeadline)
       browser = browserMetadata(w, maxDepth: depth, scripting: w.id.flatMap { scripting[$0] } ?? [:])
     } else {
       browser = nil
@@ -465,6 +465,7 @@ private let actionChanges =
 }
 
 @MainActor func list(_ p: Object) async throws -> Object {
+  let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(p))
   var access = try permissions(
     promptAccessibility: p.flag("promptAccessibility"),
     promptScreenCapture: p.flag("promptScreenCapture"))
@@ -473,7 +474,6 @@ private let actionChanges =
   let apps = try p["app"] != nil || p["pid"] != nil ? [discovery.resolveApp(p)] : discovery.apps
   let promptAutomation = try p.flag("promptAutomation")
   let includeBrowserTabs = try p.flag("includeBrowserTabs")
-  let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(p))
   if promptAutomation {
     access.merge(
       await browserAutomationPermissionReport(apps, prompt: true, requestDeadline: requestDeadline)
@@ -526,13 +526,14 @@ private let actionChanges =
   switch method {
   case "ping": return ["pong": true, "pid": getpid(), "version": "1.0"]
   case "permissions":
+    let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(params))
     var access = try permissions(
       promptAccessibility: params.flag("promptAccessibility"),
       promptScreenCapture: params.flag("promptScreenCapture"))
     access.merge(
       try await browserAutomationPermissionReport(
         Discovery().apps, prompt: params.flag("promptAutomation"),
-        requestDeadline: requestWorkDeadline(try optionalTimeoutMs(params)))
+        requestDeadline: requestDeadline)
     ) { _, status in status }
     return access
   case "list": return try await list(params)
