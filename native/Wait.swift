@@ -323,15 +323,24 @@ private struct WindowBranchWin {
   identity: inout NativeWindow?,
   deadline: ContinuousClock.Instant?,
   now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
-  resolveWindow: (Object, String?, String?) throws -> NativeWindow = {
-    try Discovery().resolveWindow($0, childRole: $1, title: $2)
-  }
+  resolveWindow: ((Object, String?, String?) throws -> NativeWindow)? = nil
 ) async throws -> WaitProbe {
+  var cachedDiscovery: Discovery?
+  func sharedDiscovery() -> Discovery {
+    if let existing = cachedDiscovery { return existing }
+    let created = Discovery()
+    cachedDiscovery = created
+    return created
+  }
+  func resolve(_ p: Object, childRole: String? = nil, title: String? = nil) throws -> NativeWindow {
+    if let resolveWindow { return try resolveWindow(p, childRole, title) }
+    return try sharedDiscovery().resolveWindow(p, childRole: childRole, title: title)
+  }
   let needsBaseWindow = branches.contains { $0.childRole == nil }
   let baseWindow: NativeWindow?
   if needsBaseWindow {
     do {
-      baseWindow = try resolveWindow(target, nil, nil)
+      baseWindow = try resolve(target)
     } catch let error as RPCError where error.code == .targetNotFound { baseWindow = nil }
   } else {
     baseWindow = nil
@@ -362,7 +371,7 @@ private struct WindowBranchWin {
     if let childRole = branch.childRole {
       let childWin: NativeWindow?
       do {
-        childWin = try resolveWindow(target, childRole, branch.predicate.title)
+        childWin = try resolve(target, childRole: childRole, title: branch.predicate.title)
       } catch let error as RPCError where error.code == .targetNotFound { childWin = nil }
       childWindows[branch.index] = childWin
       let ok = kind == "window_present" ? childWin != nil : childWin == nil
@@ -524,13 +533,13 @@ private struct WindowBranchWin {
 
   let hasChildBranch = branches.contains { $0.childRole != nil }
   let parentForChild: NativeWindow? =
-    hasChildBranch ? (baseWindow ?? (try? resolveWindow(target, nil, nil))) : nil
+    hasChildBranch ? (baseWindow ?? (try? resolve(target))) : nil
   let anyChildWindow = childWindows.values.compactMap { $0 }.first
   probe.pid =
     baseWindow?.pid
     ?? anyChildWindow?.pid
     ?? parentForChild?.pid
-    ?? (try? Discovery().resolveApp(target))?.processIdentifier
+    ?? (try? sharedDiscovery().resolveApp(target))?.processIdentifier
 
   if let pid = probe.pid {
     for branch in branches {
