@@ -1,12 +1,35 @@
+import type { JsonObject } from "@earendil-works/pi-ai";
+
 export type Content =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string };
+
+export type MacuseStructuredContent = JsonObject & {
+  tool: string;
+  isError: boolean;
+  error: (JsonObject & { message: string }) | null;
+  dispatched: boolean | null;
+  outcome: "not_dispatched" | "unknown" | null;
+  steps: JsonObject[];
+  completedCount: number | null;
+  totalCount: number | null;
+  savedImage: JsonObject | null;
+  image?: Extract<Content, { type: "image" }>;
+};
 
 export type MacuseResult = {
   content: Content[];
   isError: boolean;
   details: { macuse: Record<string, unknown> };
+  structuredContent: MacuseStructuredContent;
 };
+
+export function failureResult(
+  tool: string,
+  message: string,
+  outcome: NonNullable<MacuseStructuredContent["outcome"]>,
+  actionCount?: number | null,
+): MacuseResult;
 
 export type SessionCallOptions = {
   cwd?: string | undefined;

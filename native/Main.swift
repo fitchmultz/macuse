@@ -156,7 +156,8 @@ private func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
       let depth = try p.int("maxDepth", 24)
       guard depth >= 0 else { throw RPCError(.invalidArgument, "maxDepth must be nonnegative.") }
       let siblings = (try? Discovery().windows(w.app)) ?? []
-      let scripting = await scriptedBrowserMetadata(for: [w], siblings: siblings)
+      let scripting = await scriptedBrowserMetadata(
+        for: [w], siblings: siblings, timeoutMs: try optionalTimeoutMs(p))
       browser = browserMetadata(w, maxDepth: depth, scripting: w.id.flatMap { scripting[$0] } ?? [:])
     } else {
       browser = nil
@@ -373,6 +374,7 @@ private let actionChanges =
         var args = action
         args["allowFocus"] = p["allowFocus"]
         args["snapshotId"] = p["snapshotId"]
+        if let timeoutMs = p["timeoutMs"] { args["timeoutMs"] = timeoutMs }
         details = try await dispatchAction(kind, args, w, store, dispatch) { el in
           if let w, wake != nil { arm(w.pid, [el]) }
         }
@@ -467,7 +469,9 @@ private let actionChanges =
       promptAccessibility: params.flag("promptAccessibility"),
       promptScreenCapture: params.flag("promptScreenCapture"))
     access.merge(
-      try await browserAutomationPermissionReport(Discovery().apps, prompt: params.flag("promptAutomation"))
+      try await browserAutomationPermissionReport(
+        Discovery().apps, prompt: params.flag("promptAutomation"),
+        timeoutMs: try optionalTimeoutMs(params))
     ) { _, status in status }
     return access
   case "list": return try await list(params)

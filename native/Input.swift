@@ -585,7 +585,8 @@ private func actionURL(_ p: Object) throws -> URL {
       throw RPCError(.invalidArgument, "Pinned browser navigation does not accept application.")
     }
     return try await navigateBrowserWindow(
-      w, url: actionURL(p), newTab: p.flag("newTab", kind == "open_url"), dispatch: dispatch)
+      w, url: actionURL(p), newTab: p.flag("newTab", kind == "open_url"), dispatch: dispatch,
+      timeoutMs: try optionalTimeoutMs(p))
   case "select_menu":
     guard let path = p["path"] as? [String], path.count >= 2 else {
       throw RPCError(.invalidArgument, "Expected a menu path with at least two titles.")

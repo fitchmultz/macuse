@@ -553,8 +553,11 @@ func listDisplays() -> [Object] {
   let apps = try p["app"] != nil || p["pid"] != nil ? [discovery.resolveApp(p)] : discovery.apps
   let promptAutomation = try p.flag("promptAutomation")
   let includeBrowserTabs = try p.flag("includeBrowserTabs")
+  let timeoutMs = try optionalTimeoutMs(p)
   if promptAutomation {
-    access.merge(await browserAutomationPermissionReport(apps, prompt: true)) { _, status in status }
+    access.merge(await browserAutomationPermissionReport(apps, prompt: true, timeoutMs: timeoutMs)) {
+      _, status in status
+    }
   }
   var result: Object = ["permissions": access]
   if try p.flag("includeApps", kind == nil || kind == "apps") {
@@ -572,7 +575,8 @@ func listDisplays() -> [Object] {
         let shown = siblings.filter { minimized || !$0.minimized }
         windows += shown
         if includeBrowserTabs, BrowserFamily(app: app) != nil {
-          browser[app.processIdentifier] = await scriptedBrowserMetadata(for: shown, siblings: siblings)
+          browser[app.processIdentifier] = await scriptedBrowserMetadata(
+            for: shown, siblings: siblings, timeoutMs: timeoutMs)
         }
       } catch let e as RPCError {
         if p["app"] != nil || p["pid"] != nil { throw e }

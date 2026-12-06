@@ -94,10 +94,26 @@ private func browserTimeout(dispatched: Bool) -> RPCError {
 private let browserQueue = DispatchQueue(label: "macuse.browser.apple-events")
 private let automationPromptQueue = DispatchQueue(label: "macuse.browser.automation-prompt")
 
+func browserWorkBudgetMs(prompt: Bool = false, timeoutMs: Int? = nil) -> Int {
+  let baseMs = prompt ? 30_000 : 4_000
+  guard let timeoutMs else { return baseMs }
+  let marginMs = min(500, timeoutMs / 4)
+  return min(baseMs, max(1, timeoutMs - marginMs))
+}
+
+func optionalTimeoutMs(_ p: Object) throws -> Int? {
+  guard p["timeoutMs"] != nil else { return nil }
+  let ms = try p.integer("timeoutMs", as: Int.self)
+  guard ms >= 1 else { throw RPCError(.invalidArgument, "timeoutMs must be at least 1.") }
+  return ms
+}
+
 private func browserWork<T>(
-  prompt: Bool = false, _ work: @escaping @Sendable (BrowserOperation) throws -> T
+  prompt: Bool = false, timeoutMs: Int? = nil,
+  _ work: @escaping @Sendable (BrowserOperation) throws -> T
 ) async -> (Result<T, Error>, Bool) {
-  let deadline = DispatchTime.now() + (prompt ? .seconds(30) : .seconds(4))
+  let budgetMs = browserWorkBudgetMs(prompt: prompt, timeoutMs: timeoutMs)
+  let deadline = DispatchTime.now() + .milliseconds(budgetMs)
   let operation = BrowserOperation(deadline)
   return await withCheckedContinuation { continuation in
     let queue = prompt ? automationPromptQueue : browserQueue
@@ -222,14 +238,29 @@ private struct BrowserConnection {
 
 struct BrowserWindowSignature {
   let index: Int, bounds: CGRect?, url: String?, title: String?
-  let nativeTitle: String?
+  let nativeTitle: String?, activeTabTitle: String?
 
-  init(index: Int, bounds: CGRect?, url: String?, title: String?, nativeTitle: String? = nil) {
+  init(
+    index: Int, bounds: CGRect?, url: String?, title: String?,
+    nativeTitle: String? = nil, activeTabTitle: String? = nil
+  ) {
     self.index = index
     self.bounds = bounds
     self.url = url
     self.title = title
     self.nativeTitle = nativeTitle
+    self.activeTabTitle = activeTabTitle
+  }
+
+  private static func matchesAccessibleTitle(_ candidate: String, accessible axTitle: String) -> Bool {
+    if candidate == axTitle { return true }
+    guard !candidate.isEmpty else { return false }
+    // Chromium AXTitle wraps the tab/window title with browser/channel/profile/alert segments
+    // (prefix or suffix depending on locale/RTL), while NSWindow.title may also append audio glyphs.
+    return [" - ", " – ", " — "].contains { sep in
+      axTitle.hasPrefix(candidate + sep) || axTitle.hasSuffix(sep + candidate)
+        || axTitle.contains(sep + candidate + sep)
+    }
   }
 
   private func matchesTitle(_ target: Self) -> Bool {
@@ -239,10 +270,15 @@ struct BrowserWindowSignature {
       return title == native
     }
     guard let axTitle = target.title else { return false }
-    if title == axTitle { return true }
-    guard !title.isEmpty else { return false }
-    // Chromium AXTitle appends " - <Browser/Channel>[ - <Profile>]" to NSWindow.title.
-    return [" - ", " – ", " — "].contains { axTitle.hasPrefix(title + $0) }
+    if Self.matchesAccessibleTitle(title, accessible: axTitle) { return true }
+    // When audio/status glyphs decorate NSWindow.title (e.g. "Example 🔊"), Chromium AXTitle
+    // formats from the underlying active tab title (e.g. "Example - Audio playing - Google Chrome").
+    if let tabTitle = activeTabTitle, !tabTitle.isEmpty,
+      Self.matchesAccessibleTitle(tabTitle, accessible: axTitle)
+    {
+      return true
+    }
+    return false
   }
 
   func matchesContent(_ target: Self) -> Bool {
@@ -354,7 +390,9 @@ private struct BrowserWindowCatalog {
       index: Int(connection.get(property(pIndex, of: window)).int32Value),
       bounds: connection.get(property(pBounds, of: window)).qdBounds,
       url: connection.get(property(family.url, of: active)).browserString,
-      title: connection.get(property(pName, of: window)).browserString)
+      title: connection.get(property(pName, of: window)).browserString,
+      activeTabTitle: family == .chromium
+        ? connection.get(property(pName, of: active)).browserString : nil)
   }
 
   func metadata(_ window: Descriptor) throws -> Object {
@@ -408,8 +446,10 @@ private struct BrowserWindowCatalog {
   }
 }
 
-@MainActor func browserAutomationPermissionReport(_ apps: [NativeApp], prompt: Bool) async -> Object {
-  let (result, _) = await browserWork(prompt: prompt) { op in
+@MainActor func browserAutomationPermissionReport(
+  _ apps: [NativeApp], prompt: Bool, timeoutMs: Int? = nil
+) async -> Object {
+  let (result, _) = await browserWork(prompt: prompt, timeoutMs: timeoutMs) { op in
     let entries = try apps.compactMap { app -> Object? in
       try op.check()
       guard BrowserFamily(app: app) != nil else { return nil }
@@ -431,10 +471,10 @@ private struct BrowserWindowCatalog {
 }
 
 @MainActor func scriptedBrowserMetadata(
-  for windows: [NativeWindow], siblings: [NativeWindow]
+  for windows: [NativeWindow], siblings: [NativeWindow], timeoutMs: Int? = nil
 ) async -> [CGWindowID: Object] {
   guard let first = windows.first else { return [:] }
-  let (result, _) = await browserWork { op -> [CGWindowID: Object] in
+  let (result, _) = await browserWork(timeoutMs: timeoutMs) { op -> [CGWindowID: Object] in
     guard let family = BrowserFamily(app: first.app) else { return [:] }
     let connection = BrowserConnection(pid: first.pid, birth: first.birth, op: op)
     let permission = try connection.permission()
@@ -469,9 +509,9 @@ private struct BrowserWindowCatalog {
 }
 
 @MainActor func navigateBrowserWindow(
-  _ w: NativeWindow, url: URL, newTab: Bool, dispatch: ActionDispatch
+  _ w: NativeWindow, url: URL, newTab: Bool, dispatch: ActionDispatch, timeoutMs: Int? = nil
 ) async throws -> Object {
-  let (result, sent) = await browserWork { op in
+  let (result, sent) = await browserWork(timeoutMs: timeoutMs) { op in
     guard let family = BrowserFamily(app: w.app), w.role == kAXWindowRole, w.parentEl == nil else {
       throw RPCError(.unsupportedAction, "Pinned navigation requires a scriptable Safari or Chromium browser window.")
     }

@@ -10,6 +10,11 @@ export type ToolSpec = {
     required: string[];
     additionalProperties: false;
   };
+  outputSchema: JsonSchemaType & {
+    type: "object";
+    properties: Record<string, JsonSchemaType>;
+    required: string[];
+  };
   annotations: {
     readOnlyHint: boolean;
     destructiveHint: boolean;

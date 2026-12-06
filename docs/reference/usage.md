@@ -12,6 +12,22 @@ In Pi on macOS:
 
 In MCP (`tools/macuse-mcp.mjs`), all eight tools are exposed directly. `MacuseHelper.app` starts only when a tool call needs it.
 
+## Structured results
+
+All eight tools publish an `outputSchema`. MCP clients get the matching result in `structuredContent`; Pi codemode returns that object directly from `tools.macuse_*()`. It includes tool-specific data such as `windows`, `snapshotId`, or `observation`, and carries `isError`, `error`, `dispatched`, `outcome`, `steps`, `completedCount`, `totalCount`, and `savedImage` even on error. A `null` value means the field is unknown or does not apply. An empty `steps` array means no steps were reported; it does not prove nothing ran. Check the outcome before continuing an action batch, and never replay a dispatched or unknown-outcome action automatically.
+
+In Pi codemode, display a capture without exporting it with `saveImagePath` or reading it back:
+
+```js
+const res = await tools.macuse_observe({ windowId: 412, screenshot: true });
+if (res.isError) text(res.error.message);
+if (res.image) image(res.image);
+```
+
+`macuse_observe`, `macuse_act`, and `macuse_wait` can return `image` in Pi codemode. In MCP the image bytes appear only in the `content` image block. Read the `screenshot` metadata and `savedImage` file information from `structuredContent`.
+
+When an MCP reply nears the stdio limit, the server removes duplicate metadata and text. If the reply still cannot fit, it may omit the inline screenshot or verbose observation details and report what was omitted in `structuredContent.mcpNotice`. Action dispatch, outcome, and step status remain available even when the screenshot or other details are omitted. An omission does not mean the action failed or is safe to retry.
+
 ## 1. `macuse_list`
 
 List running applications (`.regular` and `.accessory`, including Dock, Control Center, Notification Center, Menu Bar extras, and Spotlight), Accessibility windows, displays, and permission status.
@@ -116,7 +132,9 @@ Inspect a pinned window (including sheets and popovers), an app's menu bar, a di
 
 Use only `scope`, `clipboard`, `safetyNote`, and optional `timeoutMs` for a clipboard read. The helper reads only the requested representation, without AX, screenshots or a window. `clipboard.itemIndex` is zero-based. Text, HTML, RTF and PNG default to item 0. Without an index, `fileURLs` returns ordered URL/path references from all file items without opening them.
 
-Text, HTML, and file references arrive as a separate JSON text block (`clipboardData`), outside the evidence footer. For `rtf` and `png`, provide `clipboard.outputPath` as an absolute or tilde-prefixed path in an existing directory. The helper exports exact bytes to a new private file; `artifact` reports its path, byte count, SHA-256, and (PNG only) dimensions.
+Text, HTML, and file references arrive as a separate JSON text block (`clipboardData`), outside the evidence footer. In MCP, read the value from `structuredContent.clipboardData`. The MCP server budgets the complete serialized reply against the stdio limit: when both copies would exceed the budget, it drops `_meta` and replaces the inline text copy with a pointer to `structuredContent`; if `structuredContent.clipboardData` alone cannot fit, the server omits the payload and reports the omission in `structuredContent.mcpNotice`.
+
+For `rtf` and `png`, provide `clipboard.outputPath` as an absolute or tilde-prefixed path in an existing directory. The helper exports exact bytes to a new private file; `artifact` reports its path, byte count, SHA-256, and (PNG only) dimensions.
 
 Metadata includes `changeCount`, `itemCount`, and macOS clipboard `accessBehavior`: `default`, `ask`, `always_allow`, `always_deny`, or `unavailable`. A denied read returns `permission_denied`; a missing representation returns `target_not_found`; failed retrieval returns `action_failed`; a concurrent clipboard change returns `target_changed`.
 

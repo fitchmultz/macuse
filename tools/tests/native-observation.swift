@@ -99,6 +99,26 @@ import Carbon.HIToolbox
     precondition(nativeMatch == 1)
     let fallbackMatch = try correlatedBrowserWindow(chromiumWithoutNative, [otherTab, nativeCandidate])
     precondition(fallbackMatch == 1)
+    // Audio-decorated NSWindow.title ("Example 🔊") with AXTitle ("Example - Audio playing - Google Chrome")
+    // correlates via activeTabTitle when kCGWindowName is unavailable, and RTL/localized suffix works too.
+    let chromiumAudioAX = BrowserWindowSignature(
+      index: 2, bounds: frame, url: target.url,
+      title: "Example - Audio playing - Google Chrome", nativeTitle: nil)
+    let audioCandidate = BrowserWindowSignature(
+      index: 2, bounds: frame, url: target.url, title: "Example \u{1F50A}", activeTabTitle: "Example")
+    let audioMatch = try correlatedBrowserWindow(chromiumAudioAX, [otherTab, audioCandidate])
+    precondition(audioMatch == 1)
+    let chromiumRtlAX = BrowserWindowSignature(
+      index: 2, bounds: frame, url: target.url,
+      title: "Google Chrome - Example", nativeTitle: nil)
+    let rtlMatch = try correlatedBrowserWindow(chromiumRtlAX, [otherTab, nativeCandidate])
+    precondition(rtlMatch == 1)
+    // Browser scripting work budget caps at 4s (30s for consent prompt) and honors shorter caller timeoutMs.
+    precondition(browserWorkBudgetMs(prompt: false, timeoutMs: nil) == 4_000)
+    precondition(browserWorkBudgetMs(prompt: true, timeoutMs: nil) == 30_000)
+    precondition(browserWorkBudgetMs(prompt: false, timeoutMs: 2_000) == 1_500)
+    precondition(browserWorkBudgetMs(prompt: false, timeoutMs: 400) == 300)
+    precondition(browserWorkBudgetMs(prompt: false, timeoutMs: 10_000) == 4_000)
     do {
       _ = try correlatedBrowserWindow(chromiumWithNative, [axOnlyCandidate])
       preconditionFailure("When kCGWindowName is present, correlation must require exact native title equality.")

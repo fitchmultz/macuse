@@ -3,10 +3,23 @@ import nodeTest from "node:test";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
 import { NativeRpcError } from "../../lib/native-client.mjs";
 import { isObject } from "../../lib/guards.mjs";
 import { toolByName } from "../../lib/tools.mjs";
+
+const validator = new AjvJsonSchemaValidator();
+/** @param {Awaited<ReturnType<MacuseSession["callTool"]>>} result */
+function assertStructured(result) {
+  const structured = result.structuredContent;
+  const spec = toolByName.get(structured.tool);
+  assert.ok(spec);
+  const { valid, errorMessage } = validator.getValidator(spec.outputSchema)(structured);
+  assert.ok(valid, errorMessage);
+  assert.equal(structured.isError, result.isError);
+  return structured;
+}
 
 /** @param {unknown} reply @param {string} [cwd] */
 function fixture(reply, cwd) {
@@ -64,6 +77,7 @@ nodeTest("recording tools route to the helper and preserve bounded preview metad
     safetyNote,
   });
   assert.equal(start.isError, false);
+  assert.equal(assertStructured(start).sessionId, "recording");
   assert.deepEqual(start.content[0], {
     type: "text",
     text: "Workflow recording started (up to 1800 seconds).",
@@ -84,6 +98,7 @@ nodeTest("recording tools route to the helper and preserve bounded preview metad
     const result = await stopped.session.callTool(name);
     assert.equal(result.isError, false);
     assert.equal(result.details.macuse.stepsPath, "/private/steps.json");
+    assert.equal(assertStructured(result).stepsPath, "/private/steps.json");
     assert.equal(result.details.macuse.previewTruncated, true);
     assert.match(JSON.stringify(result.content), /steps 2, redacted inputs 1/u);
   }
@@ -109,6 +124,7 @@ nodeTest(
       const result = await session.callTool(tool, input);
       assert.equal(result.isError, false, JSON.stringify(result.content));
       assert.equal(result.details.macuse.tool, tool);
+      assert.equal(assertStructured(result).error, null);
     }
     assert.deepEqual(
       calls.map((c) => c.method),
@@ -144,6 +160,12 @@ nodeTest(
       const result = await session.callTool("macuse_act", input);
       assert.equal(result.isError, true);
       assert.equal(result.details.macuse.outcome, "not_dispatched");
+      const structured = assertStructured(result);
+      assert.equal(structured.dispatched, false);
+      assert.equal(structured.outcome, "not_dispatched");
+      assert.equal(structured.completedCount, 0);
+      assert.deepEqual(structured.steps, []);
+      assert.match(structured.error?.message ?? "", /\S/u);
     }
     assert.deepEqual(calls, []);
   },
@@ -702,12 +724,30 @@ nodeTest("partial and transport failures preserve evidence without replay", asyn
   assert.equal(result.isError, true);
   assert.deepEqual(result.details.macuse.steps, steps);
   assert.equal(result.details.macuse.completedCount, 1);
+  const partial = assertStructured(result);
+  assert.deepEqual(partial.steps, steps);
+  assert.equal(partial.dispatched, true);
+  assert.equal(partial.outcome, "unknown");
+  assert.equal(partial.completedCount, 1);
+  assert.equal(partial.totalCount, 2);
   assert.equal(batch.calls.length, 1);
   const lost = fixture(
-    new NativeRpcError("unknown_outcome", "Lost reply", { dispatched: true, outcome: "unknown" }),
+    new NativeRpcError("unknown_outcome", "Lost reply after timeout", {
+      dispatched: true,
+      outcome: "unknown",
+    }),
   );
   const error = await lost.session.callTool("macuse_act", { ...approval, action: press });
-  assert.deepEqual(error.details.macuse.error, { code: "unknown_outcome", message: "Lost reply" });
+  const lostReply = assertStructured(error);
+  assert.deepEqual(lostReply.error, {
+    code: "unknown_outcome",
+    message: "Lost reply after timeout",
+  });
+  assert.equal(lostReply.dispatched, true);
+  assert.equal(lostReply.outcome, "unknown");
+  assert.deepEqual(lostReply.steps, []);
+  assert.equal(lostReply.completedCount, null);
+  assert.equal(lostReply.totalCount, 1);
   assert.equal(error.details.macuse.dispatched, true);
   assert.equal(error.details.macuse.outcome, "unknown");
   assert.ok(
@@ -774,6 +814,10 @@ nodeTest("saveImagePath exports a private verified image and refuses overwrite",
   assert.ok(result.content.some((p) => p.type === "image" && p.data === data));
   assert.deepEqual(result.details.macuse.screenshot, metadata);
   const path = join(cwd, "image.png");
+  const structured = assertStructured(result);
+  assert.deepEqual(structured.screenshot, metadata);
+  assert.equal(structured.image, undefined);
+  assert.equal(structured.savedImage?.path, path);
   assert.equal((await stat(path)).mode & 0o777, 0o600);
   assert.deepEqual(await readFile(path), Buffer.from(data, "base64"));
   assert.equal(calls[0]?.params.saveImagePath, undefined);
@@ -787,7 +831,11 @@ nodeTest("saveImagePath exports a private verified image and refuses overwrite",
   assert.equal(acted.isError, false);
   assert.equal(calls[1]?.params.screenshotAfter, true);
   assert.deepEqual(await readFile(join(cwd, "after.png")), Buffer.from(data, "base64"));
-  assert.equal((await observe()).isError, true);
+  const refused = assertStructured(await observe());
+  assert.equal(refused.isError, true);
+  assert.match(refused.error?.message ?? "", /Screenshot export failed/u);
+  assert.equal(refused.savedImage, null);
+  assert.deepEqual(refused.screenshot, metadata);
   assert.deepEqual(await readFile(path), Buffer.from(data, "base64"));
   const waitFixture = fixture(
     { matched: true, screenshot: { base64: data, mimeType: "image/png", width: 1, height: 1 } },
@@ -893,7 +941,31 @@ nodeTest("a wait timeout does not export an absent screenshot", async () => {
   });
   assert.equal(result.isError, false, JSON.stringify(result.content));
   assert.equal(result.details.macuse.savedImage, undefined);
+  const structured = assertStructured(result);
+  assert.equal(structured.matched, false);
+  assert.equal(structured.savedImage, null);
+  assert.equal(structured.error, null);
 });
+
+nodeTest(
+  "an invalid helper screenshot returns a structured error without image bytes",
+  async () => {
+    const { session } = fixture({ screenshot: { base64: "invalid", mimeType: "image/webp" } });
+    const result = await session.callTool("macuse_observe", { windowId: 7, screenshot: true });
+    const structured = assertStructured(result);
+    assert.equal(structured.isError, true);
+    assert.deepEqual(structured.error, {
+      message: "Macuse Helper returned an invalid screenshot.",
+    });
+    assert.deepEqual(structured.screenshot, { mimeType: "image/webp" });
+    assert.equal(structured.savedImage, null);
+    assert.equal(structured.image, undefined);
+    assert.equal(
+      result.content.some((part) => part.type === "image"),
+      false,
+    );
+  },
+);
 nodeTest("drag and scroll forward modifiers and accept post-action image quality", async () => {
   const actions = [
     { type: "drag", fromX: 0, fromY: 0, toX: 10, toY: 20, modifiers: ["shift"] },
