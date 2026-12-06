@@ -884,6 +884,32 @@ nodeTest("AX diff cards show counts and changed refs without printing the raw re
     assert.match(card, /Changed refs: e5/);
     assert.doesNotMatch(card, /large element record/);
   }
+  const actMeta = {
+    tool: "macuse_act",
+    isError: false,
+    steps: [{ type: "press", status: "ok" }],
+    diff: meta.diff,
+    observationAfter: { diff: meta.diff },
+  };
+  const expandedAct = renderCard(
+    "macuse_act",
+    {
+      windowId: 7,
+      action: { type: "press", ref: "e2" },
+      observeOptions: { diffFromSnapshotId: "baseline" },
+    },
+    {
+      content: [
+        { type: "text", text: "AX diff: 0 added, 0 removed, 1 changed\nChanged refs: e5" },
+        { type: "text", text: JSON.stringify(actMeta) },
+      ],
+      details: { macuse: actMeta },
+      isError: false,
+    },
+    { expanded: true },
+  );
+  assert.match(expandedAct, /0 added, 0 removed, 1 changed/);
+  assert.doesNotMatch(expandedAct, /large element record/);
 });
 
 nodeTest("textRange observe cards display slice range in call and header", () => {

@@ -349,14 +349,28 @@ const evidenceFooter = (block: string, name: string): Evidence | undefined => {
   }
 };
 
+const compactDiff = (record: Evidence): Evidence => {
+  const diff = recordField(record, "diff");
+  return diff === undefined
+    ? record
+    : {
+        ...record,
+        diff: {
+          fromSnapshotId: diff.fromSnapshotId,
+          baselineTruncated: diff.baselineTruncated,
+        },
+      };
+};
+
 const expandedFooter = (evidence: Evidence): string => {
-  const diff = recordField(evidence, "diff");
+  const after = recordField(evidence, "observationAfter");
+  const base = compactDiff(evidence);
   const preview =
-    diff === undefined
-      ? evidence
+    after === undefined
+      ? base
       : {
-          ...evidence,
-          diff: { fromSnapshotId: diff.fromSnapshotId, baselineTruncated: diff.baselineTruncated },
+          ...base,
+          observationAfter: compactDiff(after),
         };
   return JSON.stringify(preview, null, 2);
 };
