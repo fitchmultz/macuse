@@ -1037,6 +1037,19 @@ extension Tree {
     }
     return tree
   }
+
+  mutating func waitMatchResult() -> WaitMatch {
+    if let first = records.first {
+      return WaitMatch(
+        fields: first.fields, el: first.stored.el, truncated: truncated,
+        truncatedReasons: truncatedReasons, visitedCount: visitedCount)
+    }
+    if let deadline, now() >= deadline {
+      truncation.record(.timeout)
+    }
+    return WaitMatch(
+      truncated: truncated, truncatedReasons: truncatedReasons, visitedCount: visitedCount)
+  }
 }
 
 struct WaitMatch {
@@ -1124,16 +1137,13 @@ enum WaitRef {
 func waitMatch(
   _ predicate: WaitPredicate, in w: NativeWindow, deadline: ContinuousClock.Instant? = nil
 ) throws -> WaitMatch {
-  let tree = try Tree(
+  var tree = try Tree(
     projection: AXProjection(["compact": false], defaultFilteredDepth: true), focused: nil,
     menu: false, renderLines: false, markWindow: nil, hostPid: w.pid, predicate: predicate,
     deadline: deadline
   )
   .collect(root: w.el, window: w, web: false, manual: false)
-  let first = tree.records.first
-  return WaitMatch(
-    fields: first?.fields, el: first?.stored.el, truncated: tree.truncated,
-    truncatedReasons: tree.truncatedReasons, visitedCount: tree.visitedCount)
+  return tree.waitMatchResult()
 }
 
 func validateSurfaceObserveArgs(_ scope: SurfaceScope, _ p: Object) throws {

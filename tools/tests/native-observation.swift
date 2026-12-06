@@ -445,6 +445,37 @@ import Carbon.HIToolbox
     precondition(onTimeMatchTree.records.count == 1)
     precondition(!onTimeMatchTree.truncated && onTimeMatchTree.truncatedReasons.isEmpty)
 
+    // A non-matching final candidate whose AX read crosses the positive deadline must report
+    // timeout truncation from waitMatchResult (never an untruncated absence), preserving earlier reasons.
+    let titlePredicate = try WaitPredicate(["title": "DefinitelyMissing"], kind: "element_absent")
+    var postDeadlineMissChecks = 0
+    var postDeadlineMissTree = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(), predicate: titlePredicate,
+      deadline: baseTime.advanced(by: .milliseconds(10)),
+      now: {
+        postDeadlineMissChecks += 1
+        return postDeadlineMissChecks == 1 ? baseTime : baseTime.advanced(by: .milliseconds(20))
+      })
+    postDeadlineMissTree.truncation.record(.maxDepth)
+    precondition(!postDeadlineMissTree.checkBudget())
+    let missProjected = postDeadlineMissTree.project(
+      dummyEl, role: "AXButton", inWeb: false, childCount: 0, indent: 0, selectableRows: false)
+    precondition(!missProjected && postDeadlineMissTree.records.isEmpty)
+    let postDeadlineMiss = postDeadlineMissTree.waitMatchResult()
+    precondition(postDeadlineMiss.el == nil && postDeadlineMiss.truncated)
+    precondition(postDeadlineMiss.truncatedReasons == [.maxDepth, .timeout])
+
+    // Zero-timeout single probe (deadline == nil) leaves untruncated misses unchanged.
+    var nilDeadlineMissTree = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(), predicate: titlePredicate, deadline: nil)
+    _ = nilDeadlineMissTree.project(
+      dummyEl, role: "AXButton", inWeb: false, childCount: 0, indent: 0, selectableRows: false)
+    let nilDeadlineMiss = nilDeadlineMissTree.waitMatchResult()
+    precondition(nilDeadlineMiss.el == nil && !nilDeadlineMiss.truncated)
+    precondition(nilDeadlineMiss.truncatedReasons.isEmpty)
+
     // Unavailable surface owners record ax_error consistently for both observe (retain) and wait (match).
     let store = SnapshotStore()
     let unavailableEntry: Object = [
