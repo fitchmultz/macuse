@@ -286,32 +286,35 @@ With an after-observation and `settleMs` greater than zero, the helper waits for
 
 Check a window or Accessibility condition immediately and return the requested observation when it matches. Supported notifications can trigger an earlier check. Bursts are coalesced; the fallback poll still checks apps that omit notifications.
 
-| Parameter                  | Type    | Default  | Notes                                                                                                   |
-| -------------------------- | ------- | -------- | ------------------------------------------------------------------------------------------------------- |
-| `windowId` / `pid` / `app` | int/str | —        | Target window/app (inherits from `snapshotId` or `condition.snapshotId` when omitted).                  |
-| `snapshotId`               | string  | —        | Retained window or surface snapshot ID to pin the target, infer `scope`, or resolve `condition.ref`.    |
-| `scope`                    | string  | `window` | `window`, `extras`, `dock`, `notifications`, or `menus`. A retained surface snapshot implies its scope. |
-| `condition`                | object  | required | `{ kind, text?, matchMode?, role?, title?, value?, ref?, snapshotId? }`                                 |
-| `timeoutMs`                | integer | `10000`  | Wait deadline (`1`–`120000` ms).                                                                        |
-| `intervalMs`               | integer | `150`    | Fallback polling interval (`50`–`5000` ms).                                                             |
-| `includeAx`                | boolean | `true`   | Return fresh AX snapshot when matched.                                                                  |
-| `screenshot`               | boolean | `false`  | Capture screenshot when matched (window presence/element waits only).                                   |
-| `screenshotFormat`         | string  | `"jpeg"` | `"jpeg"` or `"png"` for matched screenshot capture.                                                     |
-| `screenshotQuality`        | number  | `0.85`   | JPEG compression quality (`0.1`–`1`).                                                                   |
-| `maxImageDimension`        | integer | `1920`   | Maximum pixel width/height (`256`–`4096`).                                                              |
-| `ocr`                      | boolean | `false`  | Run Vision OCR when matched (window presence/element waits only).                                       |
-| `saveImagePath`            | string  | —        | Save matched screenshot to a private (`0o600`) file without overwriting (implies `screenshot: true`).   |
+| Parameter                  | Type    | Default  | Notes                                                                                                                                    |
+| -------------------------- | ------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `windowId` / `pid` / `app` | int/str | —        | Target window/app (inherits from `snapshotId` or `condition.snapshotId` when omitted).                                                   |
+| `snapshotId`               | string  | —        | Retained window or surface snapshot ID to pin the target, infer `scope`, or resolve `condition.ref`.                                     |
+| `scope`                    | string  | `window` | `window`, `extras`, `dock`, `notifications`, or `menus`. A retained surface snapshot implies its scope.                                  |
+| `condition`                | object  | required | Leaf `{ kind, text?, matchMode?, role?, title?, value?, ref?, snapshotId? }`, or `{ kind: "anyOf", conditions: [2–10 leaf conditions] }` |
+| `timeoutMs`                | integer | `10000`  | Wait deadline (`1`–`120000` ms).                                                                                                         |
+| `intervalMs`               | integer | `150`    | Fallback polling interval (`50`–`5000` ms).                                                                                              |
+| `includeAx`                | boolean | `true`   | Return fresh AX snapshot when matched.                                                                                                   |
+| `screenshot`               | boolean | `false`  | Capture screenshot when matched (window presence/element waits only).                                                                    |
+| `screenshotFormat`         | string  | `"jpeg"` | `"jpeg"` or `"png"` for matched screenshot capture.                                                                                      |
+| `screenshotQuality`        | number  | `0.85`   | JPEG compression quality (`0.1`–`1`).                                                                                                    |
+| `maxImageDimension`        | integer | `1920`   | Maximum pixel width/height (`256`–`4096`).                                                                                               |
+| `ocr`                      | boolean | `false`  | Run Vision OCR when matched (window presence/element waits only).                                                                        |
+| `saveImagePath`            | string  | —        | Save matched screenshot to a private (`0o600`) file without overwriting (implies `screenshot: true`).                                    |
 
-Supported `condition.kind` values (8):
+Supported `condition.kind` values (11):
 
 - `window_present` — Target window resolves.
 - `window_absent` — Target window is not found.
 - `title_contains` — Window `title` contains `condition.text`.
 - `document_contains` — Window `document` contains `condition.text`.
+- `window_title` — Window `title` matches non-empty `condition.text` using optional `condition.matchMode` (`"contains"`, `"exact"`, or `"prefix"`; case-sensitive, default `"contains"`). Window scope only.
+- `window_url` — Pinned browser window's active URL (via AX-only `AXDocument` or single complete `AXWebArea` `AXURL`, with no AppleEvents prompts) matches non-empty `condition.text` using optional `condition.matchMode` (`"contains"`, `"exact"`, or `"prefix"`; case-sensitive, default `"contains"`). Window scope only; returns `observation.url` and `observation.urlSource` on match.
 - `element_present` — An element matches `role`/`title`/`text` (and `ref` + `snapshotId` if provided). Optional `condition.matchMode` (`"contains"`, `"exact"`, or `"prefix"`; defaults to `"contains"`, case-sensitive) applies to `condition.text` on `element_*` conditions and requires `condition.text`. `condition.title` stays exact on `element_*` waits.
 - `element_absent` — No element matches (requires a non-truncated AX scan).
 - `element_value` — Matching element's scalar value equals `condition.value`.
 - `element_enabled` — Matching element has `enabled === true`.
+- `anyOf` — Composite wait taking `conditions` (2–10 leaf conditions; nested `anyOf` is rejected). Evaluates all branches in one shared wait loop and one shared AX walk per poll, returning the lowest-index confirmed match in `conditions` order with `matchedIndex` (0-based) and `matchedCondition`. On truncated AX scans, `element_absent` is never confirmed, while another confirmed branch (for example, a later matching `element_present` or `window_*` condition) can still satisfy the `anyOf` disjunction. On timeout, returns `matched: false`, `timedOut: true`, and any `observation.truncated` / `observation.truncatedReasons` / `observation.visitedCount` evidence. On non-window surface scopes, every branch must be an `element_*` condition. If any branch is `window_absent`, `screenshot: true`, `ocr: true`, and `saveImagePath` are rejected upfront.
 
 ```json
 {
@@ -323,13 +326,13 @@ Supported `condition.kind` values (8):
 }
 ```
 
-Returns `matched` (`true`/`false`), `elapsedMs`, and `observation` (plus `axText` and optional image/OCR on match).
+Returns `matched` (`true`/`false`), `elapsedMs`, and `observation` (plus `axText` and optional image/OCR on match; `anyOf` also returns `matchedIndex` and `matchedCondition` on match, or `timedOut: true` on timeout).
 
 To wait for a child window, pass the parent `windowId` and set `condition.role` to `AXSheet` or `AXPopover` on `window_present` or `window_absent`. You can also pass the child's own ID, or select its owner by `pid` or `app`. Use `condition.title` to narrow matches by substring. Multiple matches give `ambiguous_target`. On a presence match, `observation.window` describes the **child**. Use its `windowId` with the returned `observation.snapshotId` and refs.
 
-Use the four `element_*` conditions with non-window scopes. For example, `{"scope":"menus","pid":42,"condition":{"kind":"element_present","role":"AXMenuItem","title":"Copy"}}` returns the open menu and the matching `observation.element` with its fresh ref. Omit `windowId`, `screenshot: true`, `ocr: true`, and `saveImagePath`. Only `extras` and `menus` accept `pid` or `app`.
+Use the four `element_*` conditions (or an `anyOf` composed solely of `element_*` conditions) with non-window scopes. For example, `{"scope":"menus","pid":42,"condition":{"kind":"element_present","role":"AXMenuItem","title":"Copy"}}` returns the open menu and the matching `observation.element` with its fresh ref. Omit `windowId`, `screenshot: true`, `ocr: true`, and `saveImagePath`. Only `extras` and `menus` accept `pid` or `app`.
 
-To check an observed element directly, pass `condition.ref` and its `snapshotId` (or `condition.snapshotId`). The check reads the live element without searching from the root. If the element detaches from the live target, `element_absent` matches. Set `includeAx: false` if you do not need a fresh snapshot. Without a ref, a window wait walks up to 50,000 visited nodes and 48 levels within the wait `timeoutMs` deadline, stopping immediately at the first match. A timeout with `observation.truncated: true` (and `observation.truncatedReasons` / `observation.visitedCount`) means the search was incomplete; it does not establish absence. `condition.kind: "window_absent"` rejects `screenshot: true`, `ocr: true`, and `saveImagePath` upfront because no window exists when matched.
+To check an observed element directly, pass `condition.ref` and its `snapshotId` (or `condition.snapshotId`). The check reads the live element without searching from the root. If the element detaches from the live target, `element_absent` matches. Set `includeAx: false` if you do not need a fresh snapshot. Without a ref, a window wait walks up to 50,000 visited nodes and 48 levels within the wait `timeoutMs` deadline, stopping immediately once the earliest undecided branch is resolved (including across multiple `element_*` branches inside `anyOf` in one shared pass). A timeout with `observation.truncated: true` (and `observation.truncatedReasons` / `observation.visitedCount`) means the search was incomplete; it does not establish absence. `condition.kind: "window_absent"` (standalone or inside `anyOf`) rejects `screenshot: true`, `ocr: true`, and `saveImagePath` upfront because no window exists when matched.
 
 ## 5. `macuse_reset`
 

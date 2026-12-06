@@ -147,6 +147,11 @@ struct NativeWindow {
   }
 }
 
+func sameWindow(_ live: NativeWindow, _ pinned: NativeWindow) -> Bool {
+  live.pid == pinned.pid && live.id == pinned.id && live.birth == pinned.birth
+    && CFEqual(live.el, pinned.el)
+}
+
 struct SurfaceOwner {
   let pid: pid_t, birth: String, bundleId: String?, appName: String?, root: AXUIElement
 }

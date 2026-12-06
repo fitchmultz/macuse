@@ -181,9 +181,6 @@ private func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
   }
   return result
 }
-func errorFor(_ e: Error) -> RPCError {
-  e as? RPCError ?? RPCError(.actionFailed, e.localizedDescription)
-}
 private func failedStep(_ error: RPCError) -> String {
   switch error.code {
   case .unknownOutcome: return "unknown"
@@ -191,16 +188,6 @@ private func failedStep(_ error: RPCError) -> String {
   default: return "refused"
   }
 }
-func sameWindow(_ live: NativeWindow, _ pinned: NativeWindow) -> Bool {
-  live.pid == pinned.pid && live.id == pinned.id && live.birth == pinned.birth
-    && CFEqual(live.el, pinned.el)
-}
-
-let treeChanges = [
-  kAXCreatedNotification, kAXUIElementDestroyedNotification,
-  kAXLayoutChangedNotification, kAXValueChangedNotification, kAXTitleChangedNotification,
-  kAXSelectedChildrenChangedNotification,
-]
 
 private let actionChanges =
   treeChanges + [

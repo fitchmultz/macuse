@@ -1,6 +1,24 @@
 import ApplicationServices
 import Foundation
 
+struct BrowserURLResult {
+  let url: String?
+  let source: String?
+  let truncated: Bool
+  let truncatedReasons: [TruncationReason]
+  var timedOut: Bool { truncatedReasons.contains(.timeout) }
+
+  init(
+    url: String?, source: String?, truncated: Bool = false,
+    truncatedReasons: [TruncationReason] = []
+  ) {
+    self.url = url
+    self.source = source
+    self.truncated = truncated || !truncatedReasons.isEmpty
+    self.truncatedReasons = truncatedReasons
+  }
+}
+
 private func absoluteAXURL(_ raw: CFTypeRef?) -> String? {
   // Use the relative string to reject even CFURLs that would resolve against a base URL.
   guard let text = (raw as? URL)?.relativeString ?? (raw as? String),
@@ -25,18 +43,37 @@ private func tabMetadata(_ tab: AXUIElement, role: String?) -> Object {
   ]
 }
 
-private struct BrowserScan {
+struct BrowserScan {
   let maxDepth: Int, maxElements: Int
+  let deadline: ContinuousClock.Instant?
+  let now: () -> ContinuousClock.Instant
   // AXTabs can list the same element as AXChildren. Count it once, but still walk its children.
   var visited = Set<AXUIElement>(), walked = Set<AXUIElement>()
   var declaredTabs: [AXUIElement]?, seenDeclaredTabs = Set<AXUIElement>()
   var roleTabs: [(AXUIElement, String)] = []
   var webAreaUrls: [String] = []
-  var truncated = false, missingWebAreaURL = false
+  var truncation = TruncationTracker(), missingWebAreaURL = false
+  var truncated: Bool { truncation.isTruncated }
+  var truncatedReasons: [TruncationReason] { truncation.reasons }
+  var timedOut: Bool { truncation.reasons.contains(.timeout) }
+
+  init(
+    maxDepth: Int, maxElements: Int, deadline: ContinuousClock.Instant? = nil,
+    now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
+  ) {
+    self.maxDepth = maxDepth
+    self.maxElements = maxElements
+    self.deadline = deadline
+    self.now = now
+  }
 
   mutating func admit(_ el: AXUIElement, depth: Int) -> Bool {
-    guard depth <= maxDepth, visited.contains(el) || visited.count < maxElements else {
-      truncated = true
+    if depth > maxDepth {
+      truncation.record(.maxDepth)
+      return false
+    }
+    if !visited.contains(el) && visited.count >= maxElements {
+      truncation.record(.visitLimit)
       return false
     }
     visited.insert(el)
@@ -44,11 +81,15 @@ private struct BrowserScan {
   }
 
   mutating func walk(_ el: AXUIElement, depth: Int = 0) {
+    if let deadline, now() >= deadline {
+      truncation.record(.timeout)
+      return
+    }
     guard !walked.contains(el), admit(el, depth: depth) else { return }
     walked.insert(el)
     AXUIElementSetMessagingTimeout(el, 2)
     guard let role = ax(el, kAXRoleAttribute) as? String else {
-      truncated = true
+      truncation.record(.axError)
       return
     }
     if role == "AXWebArea" {
@@ -82,32 +123,40 @@ private struct BrowserScan {
     switch AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &rawChildren) {
     case .success:
       if let children = rawChildren as? [AXUIElement] {
-        for child in children { walk(child, depth: depth + 1) }
+        for child in children {
+          if timedOut { break }
+          walk(child, depth: depth + 1)
+        }
       } else {
-        truncated = true
+        truncation.record(.axError)
       }
     case .attributeUnsupported, .noValue:
       break
     default:
-      truncated = true
+      truncation.record(.axError)
     }
   }
 
-  func result(document: String?) -> Object {
-    let url: String?, source: String?
+  func resolveURL(document: String?) -> BrowserURLResult {
     if let documentURL = absoluteAXURL(document as CFTypeRef?) {
-      (url, source) = (documentURL, "AXDocument")
-    } else if !truncated, !missingWebAreaURL, webAreaUrls.count == 1 {
-      (url, source) = (webAreaUrls.first, "AXURL")
-    } else {
-      (url, source) = (nil, nil)
+      return BrowserURLResult(url: documentURL, source: "AXDocument")
     }
+    if !truncated, !missingWebAreaURL, webAreaUrls.count == 1 {
+      return BrowserURLResult(url: webAreaUrls.first, source: "AXURL")
+    }
+    return BrowserURLResult(
+      url: nil, source: nil, truncated: truncated, truncatedReasons: truncatedReasons)
+  }
+
+  func result(document: String?) -> Object {
+    let resolved = resolveURL(document: document)
     let tabs = declaredTabs?.map { tab in
       AXUIElementSetMessagingTimeout(tab, 2)
       return tabMetadata(tab, role: ax(tab, kAXRoleAttribute) as? String)
     } ?? roleTabs.map { tabMetadata($0.0, role: $0.1) }
     return [
-      "url": nullable(url), "urlSource": nullable(source), "webAreaUrls": webAreaUrls,
+      "url": nullable(resolved.url), "urlSource": nullable(resolved.source),
+      "webAreaUrls": webAreaUrls,
       "tabs": tabs, "truncated": truncated,
     ]
   }
@@ -118,4 +167,20 @@ func browserMetadata(_ p: Object, _ window: NativeWindow) throws -> Object {
   var scan = BrowserScan(maxDepth: maxDepth, maxElements: maxElements)
   scan.walk(window.el)
   return scan.result(document: window.document)
+}
+
+func browserActiveURL(
+  _ p: Object, _ window: NativeWindow, deadline: ContinuousClock.Instant? = nil,
+  now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
+) throws -> BrowserURLResult {
+  if let deadline, now() >= deadline {
+    return BrowserURLResult(url: nil, source: nil, truncated: true, truncatedReasons: [.timeout])
+  }
+  if let documentURL = absoluteAXURL(window.document as CFTypeRef?) {
+    return BrowserURLResult(url: documentURL, source: "AXDocument")
+  }
+  let (maxDepth, maxElements) = try axWalkLimits(p)
+  var scan = BrowserScan(maxDepth: maxDepth, maxElements: maxElements, deadline: deadline, now: now)
+  scan.walk(window.el)
+  return scan.resolveURL(document: nil)
 }

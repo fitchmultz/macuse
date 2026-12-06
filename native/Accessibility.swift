@@ -28,6 +28,30 @@ func axScalar(_ el: AXUIElement, secure: Bool) -> Any? {
 func axScalar(_ el: AXUIElement) -> Any? {
   axScalar(el, secure: isSecure(el))
 }
+
+private struct AXAttrs {
+  let el: AXUIElement
+  let role: String
+  let record: Object?
+  let knownSecure: Bool
+
+  init(el: AXUIElement, role: String, record: Object? = nil, knownSecure: Bool = false) {
+    self.el = el
+    self.role = role
+    self.record = record
+    self.knownSecure = knownSecure
+  }
+
+  lazy var title: String? = record?["title"] as? String ?? (ax(el, kAXTitleAttribute) as? String)
+  lazy var enabled: Bool? = ax(el, kAXEnabledAttribute) as? Bool
+  lazy var subrole: String? = ax(el, kAXSubroleAttribute) as? String
+  lazy var description: String? = record?["description"] as? String ?? axDescription(el)
+  lazy var identifier: String? =
+    record?["identifier"] as? String ?? (ax(el, kAXIdentifierAttribute) as? String)
+  lazy var secure: Bool = knownSecure || isSecureAXRole(role, subrole)
+  lazy var value: Any? = record?["value"] ?? axScalar(el, secure: secure)
+}
+
 func asAXInt(_ raw: CFTypeRef?) -> Int? {
   guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else {
     return nil
@@ -553,23 +577,52 @@ final class SnapshotStore {
   }
 }
 struct WaitPredicate {
-  private static let elementKinds: Set<String> = [
+  static let elementKinds: Set<String> = [
     "element_present", "element_absent", "element_value", "element_enabled",
   ]
+  static let windowTextKinds: Set<String> = ["window_title", "window_url"]
+  static let legacyTextKinds: Set<String> = ["title_contains", "document_contains"]
+  static let windowKinds: Set<String> = [
+    "window_present", "window_absent", "title_contains", "document_contains",
+    "window_title", "window_url",
+  ]
+  static let leafKinds: Set<String> = elementKinds.union(windowKinds)
 
   let kind: String, role: String?, title: String?, text: String?, matchMode: TextMatchMode,
     value: Any?
 
+  var isElementKind: Bool { Self.elementKinds.contains(kind) }
+
   init(_ condition: Object, kind: String) throws {
+    guard Self.leafKinds.contains(kind) else {
+      if kind == "anyOf" {
+        throw RPCError(.invalidArgument, "Nested anyOf wait conditions are not allowed.")
+      }
+      throw RPCError(.invalidArgument, "Unknown wait condition \(kind).")
+    }
+    guard condition["conditions"] == nil else {
+      throw RPCError(.invalidArgument, "conditions is only supported when kind is \"anyOf\".")
+    }
     self.kind = kind
     role = try condition["role"].map { _ in try condition.string("role") }
     title = try condition["title"].map { _ in try condition.string("title") }
     text = try condition["text"].map { _ in try condition.string("text") }
+    if Self.windowTextKinds.contains(kind) {
+      guard let text, !text.isEmpty else {
+        throw RPCError(
+          .invalidArgument, "condition.kind: \"\(kind)\" requires a non-empty text string.")
+      }
+    } else if Self.legacyTextKinds.contains(kind) {
+      guard text != nil else {
+        throw RPCError(.invalidArgument, "Expected condition text.")
+      }
+    }
     if condition["matchMode"] != nil {
-      guard Self.elementKinds.contains(kind) else {
+      guard Self.elementKinds.contains(kind) || Self.windowTextKinds.contains(kind) else {
         throw RPCError(
           .invalidArgument,
-          "condition.matchMode is only supported for element_* wait conditions.")
+          "condition.matchMode is only supported for element_*, window_title, and window_url wait conditions."
+        )
       }
       guard text != nil else {
         throw RPCError(.invalidArgument, "condition.matchMode requires condition.text.")
@@ -598,6 +651,145 @@ struct WaitPredicate {
     }
     if kind == "element_value", let expected = self.value { return sameValue(expected, value) }
     return kind != "element_enabled" || enabled == true
+  }
+
+  func matchesWindowText(_ candidate: String?) -> Bool {
+    guard let text, !text.isEmpty else { return false }
+    return matchesText([candidate], query: text, mode: matchMode, caseSensitive: true)
+  }
+}
+
+struct ParsedWaitBranch {
+  let index: Int
+  let raw: Object
+  let predicate: WaitPredicate
+  let snapshotId: String?
+  let ref: String?
+
+  var childRole: String? {
+    (predicate.kind == "window_present" || predicate.kind == "window_absent")
+      && [kAXSheetRole, kAXPopoverRole].contains(predicate.role ?? "") ? predicate.role : nil
+  }
+}
+
+struct ParsedWaitCondition {
+  private static let anyOfDisallowedFields = [
+    "text", "matchMode", "role", "title", "value", "ref", "snapshotId",
+  ]
+
+  let isAnyOf: Bool
+  let branches: [ParsedWaitBranch]
+
+  var containsWindowAbsent: Bool {
+    branches.contains { $0.predicate.kind == "window_absent" }
+  }
+
+  var allElementKinds: Bool {
+    branches.allSatisfy { $0.predicate.isElementKind }
+  }
+
+  init(_ condition: Object) throws {
+    let kind = try condition.string("kind")
+    if kind == "anyOf" {
+      for field in Self.anyOfDisallowedFields where condition[field] != nil {
+        throw RPCError(
+          .invalidArgument,
+          "condition.kind: \"anyOf\" only accepts conditions (move \(field) into condition.conditions)."
+        )
+      }
+      guard let rawConditions = condition["conditions"] as? [Any] else {
+        throw RPCError(.invalidArgument, "condition.kind: \"anyOf\" requires a conditions array.")
+      }
+      guard (2...10).contains(rawConditions.count) else {
+        throw RPCError(
+          .invalidArgument, "condition.kind: \"anyOf\" requires 2 to 10 leaf conditions.")
+      }
+      var parsed = [ParsedWaitBranch]()
+      parsed.reserveCapacity(rawConditions.count)
+      for (index, item) in rawConditions.enumerated() {
+        guard let sub = item as? Object else {
+          throw RPCError(.invalidArgument, "condition.conditions[\(index)] must be an object.")
+        }
+        let subKind = try sub.string("kind")
+        let predicate = try WaitPredicate(sub, kind: subKind)
+        let subSnap = try sub["snapshotId"].map { _ in try sub.string("snapshotId") }
+        let subRef = try sub["ref"].map { _ in try sub.string("ref") }
+        parsed.append(
+          ParsedWaitBranch(
+            index: index, raw: sub, predicate: predicate, snapshotId: subSnap, ref: subRef))
+      }
+      self.isAnyOf = true
+      self.branches = parsed
+    } else {
+      let predicate = try WaitPredicate(condition, kind: kind)
+      let subSnap = try condition["snapshotId"].map { _ in try condition.string("snapshotId") }
+      let subRef = try condition["ref"].map { _ in try condition.string("ref") }
+      self.isAnyOf = false
+      self.branches = [
+        ParsedWaitBranch(
+          index: 0, raw: condition, predicate: predicate, snapshotId: subSnap, ref: subRef)
+      ]
+    }
+  }
+
+  func validateCaptureArgs(_ p: Object) throws -> String? {
+    let savePath = try p["saveImagePath"].map { _ in try p.string("saveImagePath") }
+    if let savePath, savePath.isEmpty {
+      throw RPCError(.invalidArgument, "saveImagePath must be non-empty.")
+    }
+    if containsWindowAbsent,
+      try p.flag("screenshot") || p.flag("ocr") || savePath != nil
+    {
+      let subject =
+        isAnyOf
+        ? "condition.kind: \"anyOf\" containing \"window_absent\""
+        : "condition.kind: \"window_absent\""
+      throw RPCError(
+        .invalidArgument,
+        "\(subject) does not support screenshot, ocr, or saveImagePath.")
+    }
+    return savePath
+  }
+
+  func validateSurfaceScope(_ scope: SurfaceScope, target: Object) throws {
+    guard allElementKinds else {
+      throw RPCError(.invalidArgument, "Non-window scopes require element_* wait conditions.")
+    }
+    try validateSurfaceObserveArgs(scope, target)
+  }
+}
+
+struct IndexedWaitPredicate {
+  let index: Int
+  let predicate: WaitPredicate
+}
+
+struct MultiWaitResult {
+  let matches: [Int: WaitMatch]
+  let eliminated: Set<Int>
+  let truncated: Bool
+  let truncatedReasons: [TruncationReason]
+  let visitedCount: Int
+
+  func winner(in entries: [IndexedWaitPredicate]) -> (index: Int, match: WaitMatch)? {
+    for entry in entries {
+      if entry.predicate.kind == "element_absent" {
+        if !eliminated.contains(entry.index) && !truncated {
+          return (
+            entry.index,
+            WaitMatch(
+              fields: nil, el: nil, truncated: false, truncatedReasons: [],
+              visitedCount: visitedCount))
+        }
+      } else if let hit = matches[entry.index] {
+        return (
+          entry.index,
+          WaitMatch(
+            fields: hit.fields, el: hit.el, truncated: false, truncatedReasons: [],
+            visitedCount: visitedCount))
+      }
+    }
+    return nil
   }
 }
 
@@ -731,7 +923,10 @@ struct Tree {
   let markWindow: (root: AXUIElement, origin: CGPoint)?
   let hostPid: pid_t
   private var remoteBirths = [pid_t: String?]()
-  var predicate: WaitPredicate?
+  let waitPredicates: [IndexedWaitPredicate]
+  var waitIndexCap: Int
+  var waitMatches = [Int: WaitMatch]()
+  var waitEliminated = Set<Int>()
   private(set) var projectedCount = 0
   let refOffset: Int, maxRecords: Int, visitLimit: Int
   let deadline: ContinuousClock.Instant?
@@ -742,14 +937,24 @@ struct Tree {
   var truncated: Bool { truncation.isTruncated }
   var truncatedReasons: [TruncationReason] { truncation.reasons }
   var visitedCount: Int { seen.count }
-  private var stopped: Bool {
-    (predicate != nil && !records.isEmpty) || truncation.reasons.contains(.timeout)
+  var hasWaitPredicates: Bool { !waitPredicates.isEmpty }
+  var hasUndecidedWaitPredicate: Bool {
+    waitPredicates.contains { entry in
+      entry.index < waitIndexCap
+        && waitMatches[entry.index] == nil
+        && !waitEliminated.contains(entry.index)
+    }
+  }
+  var stopped: Bool {
+    (hasWaitPredicates && !hasUndecidedWaitPredicate) || truncation.reasons.contains(.timeout)
   }
 
   init(
     projection: AXProjection, focused: AXUIElement?, menu: Bool, renderLines: Bool,
     markWindow: (root: AXUIElement, origin: CGPoint)?, hostPid: pid_t,
     predicate: WaitPredicate? = nil,
+    waitPredicates: [IndexedWaitPredicate]? = nil,
+    waitIndexCap: Int = Int.max,
     refOffset: Int = 0, maxRecords: Int? = nil, visitLimit: Int? = nil,
     deadline: ContinuousClock.Instant? = nil,
     now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
@@ -760,10 +965,14 @@ struct Tree {
     self.renderLines = renderLines
     self.markWindow = markWindow
     self.hostPid = hostPid
-    self.predicate = predicate
+    let predicates =
+      waitPredicates ?? predicate.map { [IndexedWaitPredicate(index: 0, predicate: $0)] } ?? []
+    self.waitPredicates = predicates
+    self.waitIndexCap = waitIndexCap
     self.refOffset = refOffset
     self.maxRecords = maxRecords ?? projection.maxElements
-    self.visitLimit = visitLimit ?? projection.effectiveVisitLimit(hasPredicate: predicate != nil)
+    self.visitLimit =
+      visitLimit ?? projection.effectiveVisitLimit(hasPredicate: !predicates.isEmpty)
     self.deadline = deadline
     self.now = now
   }
@@ -815,7 +1024,7 @@ struct Tree {
     if role == "AXWebArea" && children.isEmpty { emptyWebArea = true }
     let isTableOrOutline = role == kAXTableRole || role == kAXOutlineRole
     let childSelectableRows =
-      predicate == nil && isTableOrOutline
+      !hasWaitPredicates && isTableOrOutline
       ? isSettable(el, kAXSelectedRowsAttribute) : selectableRows
     let visible = project(
       el, role: role, inWeb: inWeb, childCount: children.count, indent: indent,
@@ -845,53 +1054,48 @@ struct Tree {
     let secure: Bool
     let value: Any?
     let enabled: Bool?
-    if let predicate {
-      if !predicate.accepts(role: role) { return false }
-      var fetchedTitle: String?
-      if let wantedTitle = predicate.title {
-        fetchedTitle = ax(el, kAXTitleAttribute) as? String
-        if fetchedTitle != wantedTitle { return false }
+    var matchedEntries = [IndexedWaitPredicate]()
+    if hasWaitPredicates {
+      let candidates = waitPredicates.filter { entry in
+        entry.index < waitIndexCap
+          && waitMatches[entry.index] == nil
+          && !waitEliminated.contains(entry.index)
+          && entry.predicate.accepts(role: role)
       }
-      var fetchedEnabled: Bool?
-      if predicate.kind == "element_enabled" {
-        fetchedEnabled = ax(el, kAXEnabledAttribute) as? Bool
-        if fetchedEnabled != true { return false }
-      }
-      let resolvedTitle =
-        predicate.title != nil ? fetchedTitle : (ax(el, kAXTitleAttribute) as? String)
-      let fetchedSubrole = ax(el, kAXSubroleAttribute) as? String
-      let isSec = isSecureAXRole(role, fetchedSubrole)
-      var fetchedDesc: String?
-      var fetchedId: String?
-      var fetchedValue: Any?
-      if predicate.text != nil || predicate.kind == "element_value" {
-        if predicate.text != nil {
-          fetchedDesc = axDescription(el)
-          fetchedId = ax(el, kAXIdentifierAttribute) as? String
+      if candidates.isEmpty { return false }
+      var attrs = AXAttrs(el: el, role: role)
+      for entry in candidates {
+        if entry.index >= waitIndexCap { break }
+        let pred = entry.predicate
+        if let wantedTitle = pred.title, attrs.title != wantedTitle { continue }
+        if pred.kind == "element_enabled", attrs.enabled != true { continue }
+        if pred.text != nil || pred.kind == "element_value" {
+          let descValue = pred.text != nil ? attrs.description : nil
+          let idValue = pred.text != nil ? attrs.identifier : nil
+          if !pred.matches(
+            title: attrs.title, desc: descValue, id: idValue, value: attrs.value,
+            enabled: pred.kind == "element_enabled" ? attrs.enabled : true)
+          {
+            continue
+          }
         }
-        fetchedValue = axScalar(el, secure: isSec)
-        if !predicate.matches(
-          title: resolvedTitle, desc: fetchedDesc, id: fetchedId,
-          value: fetchedValue, enabled: predicate.kind == "element_enabled" ? fetchedEnabled : true)
-        {
-          return false
+        matchedEntries.append(entry)
+        if pred.kind != "element_absent" {
+          break
         }
       }
+      guard !matchedEntries.isEmpty else { return false }
       if let deadline, now() >= deadline {
         truncation.record(.timeout)
         return false
       }
-      title = resolvedTitle
-      subrole = fetchedSubrole
-      desc = predicate.text != nil ? fetchedDesc : axDescription(el)
-      id = predicate.text != nil ? fetchedId : (ax(el, kAXIdentifierAttribute) as? String)
-      secure = isSec
-      value =
-        (predicate.text != nil || predicate.kind == "element_value")
-        ? fetchedValue : axScalar(el, secure: isSec)
-      enabled =
-        predicate.kind == "element_enabled"
-        ? fetchedEnabled : (ax(el, kAXEnabledAttribute) as? Bool)
+      title = attrs.title
+      subrole = attrs.subrole
+      secure = attrs.secure
+      desc = attrs.description
+      id = attrs.identifier
+      value = attrs.value
+      enabled = attrs.enabled
     } else {
       if let wantedRole = projection.role, role != wantedRole { return false }
       title = ax(el, kAXTitleAttribute) as? String
@@ -998,7 +1202,7 @@ struct Tree {
         item["cmdVirtualKey"] = ax(el, kAXMenuItemCmdVirtualKeyAttribute) as? NSNumber
         item["cmdGlyph"] = ax(el, kAXMenuItemCmdGlyphAttribute) as? NSNumber
       }
-      if predicate != nil, let deadline, now() >= deadline {
+      if hasWaitPredicates, let deadline, now() >= deadline {
         truncation.record(.timeout)
         return false
       }
@@ -1007,6 +1211,17 @@ struct Tree {
         marks.append(ScreenshotMark(ref: ref, frame: bounds))
       }
       records.append(ObservedElement(ref: ref, stored: stored, fields: item))
+      if !matchedEntries.isEmpty {
+        let hit = WaitMatch(fields: item, el: el, visitedCount: visitedCount)
+        for entry in matchedEntries {
+          waitMatches[entry.index] = hit
+          if entry.predicate.kind == "element_absent" {
+            waitEliminated.insert(entry.index)
+          } else {
+            waitIndexCap = min(waitIndexCap, entry.index)
+          }
+        }
+      }
       if isFocused { focusedRef = ref }
       if renderLines {
         lines.append(
@@ -1020,7 +1235,8 @@ struct Tree {
 }
 extension Tree {
   var shouldRetryChromiumManualAX: Bool {
-    emptyWebArea && !truncatedReasons.contains(.timeout) && (predicate == nil || records.isEmpty)
+    emptyWebArea && !truncatedReasons.contains(.timeout)
+      && (!hasWaitPredicates || hasUndecidedWaitPredicate)
   }
 
   fileprivate func collect(root: AXUIElement, window: NativeWindow, web: Bool, manual: Bool) -> Self
@@ -1056,6 +1272,22 @@ extension Tree {
     }
     return WaitMatch(
       truncated: truncated, truncatedReasons: truncatedReasons, visitedCount: visitedCount)
+  }
+
+  mutating func multiWaitResult() -> MultiWaitResult {
+    if hasUndecidedWaitPredicate, let deadline, now() >= deadline {
+      truncation.record(.timeout)
+    }
+    if deadline != nil, truncatedReasons.contains(.timeout) {
+      return MultiWaitResult(
+        matches: [:], eliminated: [],
+        truncated: true, truncatedReasons: truncatedReasons,
+        visitedCount: visitedCount)
+    }
+    return MultiWaitResult(
+      matches: waitMatches, eliminated: waitEliminated,
+      truncated: truncated, truncatedReasons: truncatedReasons,
+      visitedCount: visitedCount)
   }
 }
 
@@ -1141,16 +1373,29 @@ enum WaitRef {
   }
 }
 
+func waitMatchAny(
+  _ predicates: [IndexedWaitPredicate], in w: NativeWindow,
+  indexCap: Int = Int.max, deadline: ContinuousClock.Instant? = nil,
+  now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
+) throws -> MultiWaitResult {
+  var tree = try Tree(
+    projection: AXProjection(["compact": false], defaultFilteredDepth: true), focused: nil,
+    menu: false, renderLines: false, markWindow: nil, hostPid: w.pid,
+    waitPredicates: predicates, waitIndexCap: indexCap, deadline: deadline, now: now
+  )
+  .collect(root: w.el, window: w, web: false, manual: false)
+  return tree.multiWaitResult()
+}
+
 func waitMatch(
   _ predicate: WaitPredicate, in w: NativeWindow, deadline: ContinuousClock.Instant? = nil
 ) throws -> WaitMatch {
-  var tree = try Tree(
-    projection: AXProjection(["compact": false], defaultFilteredDepth: true), focused: nil,
-    menu: false, renderLines: false, markWindow: nil, hostPid: w.pid, predicate: predicate,
-    deadline: deadline
-  )
-  .collect(root: w.el, window: w, web: false, manual: false)
-  return tree.waitMatchResult()
+  let result = try waitMatchAny(
+    [IndexedWaitPredicate(index: 0, predicate: predicate)], in: w, deadline: deadline)
+  let hit = result.matches[0]
+  return WaitMatch(
+    fields: hit?.fields, el: hit?.el, truncated: result.truncated,
+    truncatedReasons: result.truncatedReasons, visitedCount: result.visitedCount)
 }
 
 func validateSurfaceObserveArgs(_ scope: SurfaceScope, _ p: Object) throws {
@@ -1209,14 +1454,16 @@ struct SurfaceObservation {
     return result
   }
 
-  func match(
-    _ predicate: WaitPredicate, deadline: ContinuousClock.Instant? = nil,
+  func matchAny(
+    _ predicates: [IndexedWaitPredicate], indexCap: Int = Int.max,
+    deadline: ContinuousClock.Instant? = nil,
     now: () -> ContinuousClock.Instant = { ContinuousClock.now }
-  ) -> WaitMatch {
+  ) -> MultiWaitResult {
     var effectiveTruncation = truncation
-    func timedOut() -> WaitMatch {
+    func timedOut() -> MultiWaitResult {
       effectiveTruncation.record(.timeout)
-      return WaitMatch(
+      return MultiWaitResult(
+        matches: [:], eliminated: [],
         truncated: true,
         truncatedReasons: effectiveTruncation.reasons,
         visitedCount: visitedCount)
@@ -1227,44 +1474,81 @@ struct SurfaceObservation {
     if let deadline, now() >= deadline {
       return timedOut()
     }
-    for (index, record) in records.enumerated() {
-      if index > 0, let deadline, now() >= deadline {
+    var cap = indexCap
+    var matches = [Int: WaitMatch]()
+    var eliminated = Set<Int>()
+    func hasUndecided() -> Bool {
+      predicates.contains { entry in
+        entry.index < cap && matches[entry.index] == nil && !eliminated.contains(entry.index)
+      }
+    }
+    for (recordIndex, record) in records.enumerated() {
+      guard hasUndecided() else { break }
+      if recordIndex > 0, let deadline, now() >= deadline {
         return timedOut()
       }
-      guard let role = record["role"] as? String, predicate.accepts(role: role),
+      guard let role = record["role"] as? String,
         let ref = record["ref"] as? String, let item = snapshot.elements[ref]
       else { continue }
+      let candidates = predicates.filter { entry in
+        entry.index < cap && matches[entry.index] == nil && !eliminated.contains(entry.index)
+          && entry.predicate.accepts(role: role)
+      }
+      if candidates.isEmpty { continue }
       // Not all surface inventories display AXValue, description, and identifier.
-      let value =
-        record["value"]
-        ?? ((predicate.kind == "element_value" || predicate.text != nil)
-          ? axScalar(item.stored.el, secure: item.stored.secure || isSecure(item.stored.el)) : nil)
-      let desc =
-        record["description"] as? String
-        ?? (predicate.text == nil ? nil : axDescription(item.stored.el))
-      let identifier =
-        record["identifier"] as? String
-        ?? (predicate.text == nil ? nil : ax(item.stored.el, kAXIdentifierAttribute) as? String)
-      if predicate.matches(
-        title: record["title"] as? String, desc: desc, id: identifier,
-        value: value, enabled: item.stored.enabled)
-      {
-        if let deadline, now() >= deadline {
-          return timedOut()
+      let title = record["title"] as? String
+      var attrs = AXAttrs(
+        el: item.stored.el, role: role, record: record, knownSecure: item.stored.secure)
+      for entry in candidates {
+        if entry.index >= cap { break }
+        let pred = entry.predicate
+        let needsText = pred.text != nil
+        let needsValue = needsText || pred.kind == "element_value"
+        let desc = needsText ? attrs.description : nil
+        let identifier = needsText ? attrs.identifier : nil
+        let value = needsValue ? attrs.value : record["value"]
+        if pred.matches(
+          title: title, desc: desc, id: identifier, value: value, enabled: item.stored.enabled)
+        {
+          if let deadline, now() >= deadline {
+            return timedOut()
+          }
+          var fields = record
+          fields.removeValue(forKey: "ref")  // Refs are returned only with a retained observation.
+          fields["value"] = value
+          matches[entry.index] = WaitMatch(
+            fields: fields, el: item.stored.el, visitedCount: visitedCount)
+          if pred.kind == "element_absent" {
+            eliminated.insert(entry.index)
+          } else {
+            cap = min(cap, entry.index)
+            break
+          }
         }
-        var fields = record
-        fields.removeValue(forKey: "ref")  // Refs are returned only with a retained observation.
-        fields["value"] = value
-        return WaitMatch(fields: fields, el: item.stored.el, visitedCount: visitedCount)
       }
     }
-    if let deadline, now() >= deadline {
+    if hasUndecided(), let deadline, now() >= deadline {
       return timedOut()
     }
-    return WaitMatch(
-      truncated: effectiveTruncation.isTruncated,
-      truncatedReasons: effectiveTruncation.reasons,
+    return MultiWaitResult(
+      matches: matches, eliminated: eliminated,
+      truncated: effectiveTruncation.isTruncated, truncatedReasons: effectiveTruncation.reasons,
       visitedCount: visitedCount)
+  }
+
+  func match(
+    _ predicate: WaitPredicate, deadline: ContinuousClock.Instant? = nil,
+    now: () -> ContinuousClock.Instant = { ContinuousClock.now }
+  ) -> WaitMatch {
+    let result = matchAny(
+      [IndexedWaitPredicate(index: 0, predicate: predicate)], deadline: deadline, now: now)
+    if let hit = result.matches[0] {
+      return hit
+    }
+    return WaitMatch(
+      truncated: result.truncated,
+      truncatedReasons: result.truncatedReasons,
+      visitedCount: result.visitedCount)
   }
 }
 
