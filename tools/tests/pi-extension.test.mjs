@@ -902,6 +902,87 @@ nodeTest("observe and wait cards render role, query/text, and non-default matchM
   assert.doesNotMatch(obsNoAxTextSlice, /AXButton/);
 });
 
+nodeTest("wait cards display window_title, window_url, anyOf count, and matched #index", () => {
+  const titleCard = renderCard(
+    "macuse_wait",
+    { windowId: 7, condition: { kind: "window_title", text: "Settings", matchMode: "exact" } },
+    { content: [], details: { macuse: { matched: true } }, isError: false },
+    { width: 120 },
+  );
+  assert.match(titleCard, /window_title exact:"Settings"/);
+  assert.match(titleCard, /✓ condition met/);
+  assert.doesNotMatch(titleCard, /matched #/);
+
+  const urlCard = renderCard(
+    "macuse_wait",
+    {
+      windowId: 7,
+      condition: { kind: "window_url", text: "https://app.example/", matchMode: "prefix" },
+    },
+    { content: [], details: { macuse: { matched: true } }, isError: false },
+    { width: 120 },
+  );
+  assert.match(urlCard, /window_url prefix:"https:\/\/app\.example\/"/);
+
+  const anyOfMatched = renderCard(
+    "macuse_wait",
+    {
+      windowId: 7,
+      condition: {
+        kind: "anyOf",
+        conditions: [
+          { kind: "window_title", text: "Done" },
+          { kind: "window_url", text: "/complete" },
+          { kind: "element_present", title: "Continue" },
+        ],
+      },
+    },
+    {
+      content: [],
+      details: {
+        macuse: {
+          matched: true,
+          matchedIndex: 1,
+          matchedCondition: { kind: "window_url", text: "/complete" },
+          observation: { window: { windowId: 7 } },
+        },
+      },
+      isError: false,
+    },
+    { width: 120 },
+  );
+  assert.match(anyOfMatched, /anyOf \(3 conditions\)/);
+  assert.match(anyOfMatched, /✓ condition met · matched #1 \(window_url\)/);
+
+  const anyOfSurfaceTimedOut = renderCard(
+    "macuse_wait",
+    {
+      scope: "menus",
+      condition: {
+        kind: "anyOf",
+        conditions: [
+          { kind: "element_present", title: "Copy" },
+          { kind: "element_absent", title: "Loading" },
+        ],
+      },
+    },
+    {
+      content: [],
+      details: {
+        macuse: {
+          matched: false,
+          timedOut: true,
+          observation: { truncated: true, truncatedReasons: ["timeout"] },
+        },
+      },
+      isError: false,
+    },
+    { width: 120 },
+  );
+  assert.match(anyOfSurfaceTimedOut, /open menus anyOf \(2 conditions\)/);
+  assert.match(anyOfSurfaceTimedOut, /Condition not met \[truncated: timeout\]/);
+});
+
 nodeTest("extras cards show the scope, item count, and owner without window metadata", () => {
   const scope = "extras";
   const owner = { appName: "Fixture", pid: 42 };

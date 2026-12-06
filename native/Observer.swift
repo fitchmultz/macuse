@@ -9,6 +9,12 @@ struct AXWatch: Hashable {
   }
 }
 
+let treeChanges = [
+  kAXCreatedNotification, kAXUIElementDestroyedNotification,
+  kAXLayoutChangedNotification, kAXValueChangedNotification, kAXTitleChangedNotification,
+  kAXSelectedChildrenChangedNotification,
+]
+
 /// One request owns the observer, its callback context and its single stream consumer.
 @MainActor final class AXWake {
   private let (events, continuation) = AsyncStream<Void>.makeStream(

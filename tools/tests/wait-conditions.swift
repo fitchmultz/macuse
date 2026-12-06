@@ -1,0 +1,881 @@
+import AppKit
+
+@MainActor func observe(
+  _ p: Object, _ store: SnapshotStore, pinned: NativeWindow? = nil
+) async throws -> Object {
+  [:]
+}
+
+@main enum WaitConditionsTest {
+  static func main() async throws {
+    try checkWindowTitleAndURLPredicates()
+    try checkBrowserActiveURL()
+    try checkAnyOfParsingAndValidation()
+    try checkMultiPredicateSurfaceEvaluation()
+    try checkSurfaceMixedRefAndReflessProbe()
+    try checkWaitProbeDeadlineSettlement()
+    try await checkMultiPredicateTreeAndDeadlines()
+    print("Passed window_title, window_url, anyOf validation, and single-pass multi-predicate waits")
+  }
+
+  private static func expectInvalidArg(_ block: () throws -> Void, _ label: String) {
+    do {
+      try block()
+      preconditionFailure("Expected invalid_argument for \(label)")
+    } catch let error as RPCError {
+      precondition(
+        error.code == .invalidArgument,
+        "Expected invalid_argument for \(label), got \(error.code.rawValue)")
+    } catch {
+      preconditionFailure("Expected RPCError for \(label), got \(error)")
+    }
+  }
+
+  private static func checkWindowTitleAndURLPredicates() throws {
+    // window_title: contains (default), exact, prefix, case-sensitive, nil/empty candidate handling.
+    let titleContains = try WaitPredicate(["text": "Dashboard"], kind: "window_title")
+    precondition(titleContains.matchMode == .contains)
+    precondition(titleContains.matchesWindowText("My Dashboard — App"))
+    precondition(!titleContains.matchesWindowText("My dashboard — App"))
+    precondition(!titleContains.matchesWindowText(""))
+    precondition(!titleContains.matchesWindowText(nil))
+
+    let titleExact = try WaitPredicate(
+      ["text": "Settings", "matchMode": "exact"], kind: "window_title")
+    precondition(titleExact.matchesWindowText("Settings"))
+    precondition(!titleExact.matchesWindowText("Settings — General"))
+    precondition(!titleExact.matchesWindowText("settings"))
+    precondition(!titleExact.matchesWindowText(nil))
+
+    let titlePrefix = try WaitPredicate(
+      ["text": "Inbox", "matchMode": "prefix"], kind: "window_title")
+    precondition(titlePrefix.matchesWindowText("Inbox (3)"))
+    precondition(!titlePrefix.matchesWindowText("My Inbox"))
+    precondition(!titlePrefix.matchesWindowText("inbox (3)"))
+    precondition(!titlePrefix.matchesWindowText(""))
+
+    // window_url: contains (default), exact, prefix, case-sensitive, nil/empty candidate handling.
+    let urlContains = try WaitPredicate(["text": "/oauth/callback"], kind: "window_url")
+    precondition(urlContains.matchMode == .contains)
+    precondition(urlContains.matchesWindowText("https://app.example.com/oauth/callback?code=1"))
+    precondition(!urlContains.matchesWindowText("https://app.example.com/OAUTH/callback"))
+    precondition(!urlContains.matchesWindowText(""))
+    precondition(!urlContains.matchesWindowText(nil))
+
+    let urlExact = try WaitPredicate(
+      ["text": "https://example.com/done", "matchMode": "exact"], kind: "window_url")
+    precondition(urlExact.matchesWindowText("https://example.com/done"))
+    precondition(!urlExact.matchesWindowText("https://example.com/done?next=1"))
+    precondition(!urlExact.matchesWindowText("HTTPS://example.com/done"))
+
+    let urlPrefix = try WaitPredicate(
+      ["text": "https://docs.example.com/", "matchMode": "prefix"], kind: "window_url")
+    precondition(urlPrefix.matchesWindowText("https://docs.example.com/guide"))
+    precondition(!urlPrefix.matchesWindowText("https://other.example.com/https://docs.example.com/"))
+    precondition(!urlPrefix.matchesWindowText(nil))
+
+    // Validation: missing/empty text and invalid matchMode are rejected upfront.
+    for kind in ["window_title", "window_url"] {
+      expectInvalidArg({ _ = try WaitPredicate([:], kind: kind) }, "\(kind) missing text")
+      expectInvalidArg({ _ = try WaitPredicate(["text": ""], kind: kind) }, "\(kind) empty text")
+      expectInvalidArg(
+        { _ = try WaitPredicate(["text": "ok", "matchMode": "regex"], kind: kind) },
+        "\(kind) invalid matchMode")
+      expectInvalidArg(
+        { _ = try WaitPredicate(["matchMode": "exact"], kind: kind) },
+        "\(kind) matchMode without text")
+    }
+    expectInvalidArg(
+      { _ = try WaitPredicate([:], kind: "title_contains") }, "title_contains missing text")
+    expectInvalidArg(
+      { _ = try WaitPredicate([:], kind: "document_contains") }, "document_contains missing text")
+  }
+
+  private static func checkBrowserActiveURL() throws {
+    let dummyEl = AXUIElementCreateApplication(0)
+    let birth = try processBirthToken(pid: getpid())
+    func makeWindow(document: String?) -> NativeWindow {
+      NativeWindow(
+        app: NativeApp(pid: getpid()), birth: birth, el: dummyEl, id: 1, cg: nil,
+        role: kAXWindowRole, title: "Browser", document: document, frame: nil,
+        minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    }
+
+    // Absolute AXDocument resolves immediately without walking AX children.
+    let httpsWin = makeWindow(document: "https://app.example.com/home?tab=1")
+    let httpsRes = try browserActiveURL([:], httpsWin)
+    precondition(httpsRes.url == "https://app.example.com/home?tab=1")
+    precondition(httpsRes.source == "AXDocument")
+    precondition(!httpsRes.truncated && !httpsRes.timedOut)
+
+    let fileWin = makeWindow(document: "file:///tmp/report.html")
+    let fileRes = try browserActiveURL([:], fileWin)
+    precondition(fileRes.url == "file:///tmp/report.html")
+    precondition(fileRes.source == "AXDocument")
+
+    // Relative / malformed AXDocument falls through to BrowserScan (which fails closed on unreadable AX).
+    let relativeWin = makeWindow(document: "/local/path")
+    let relativeRes = try browserActiveURL([:], relativeWin)
+    precondition(relativeRes.url == nil && relativeRes.source == nil && relativeRes.truncated)
+    precondition(relativeRes.truncatedReasons == [.axError])
+
+    let hostlessWin = makeWindow(document: "https:///no-host")
+    let hostlessRes = try browserActiveURL([:], hostlessWin)
+    precondition(hostlessRes.url == nil && hostlessRes.source == nil && hostlessRes.truncated)
+    precondition(hostlessRes.truncatedReasons == [.axError])
+
+    // Expired deadline stops BrowserScan immediately with timedOut = true.
+    let noDocWin = makeWindow(document: nil)
+    let expiredRes = try browserActiveURL(
+      [:], noDocWin, deadline: ContinuousClock.now - .milliseconds(1))
+    precondition(expiredRes.url == nil && expiredRes.truncated && expiredRes.timedOut)
+    precondition(expiredRes.truncatedReasons == [.timeout])
+
+    // Depth-truncated BrowserScan reports max_depth (NOT max_elements).
+    var depthScan = BrowserScan(maxDepth: 0, maxElements: 10)
+    depthScan.walk(dummyEl, depth: 1)
+    let depthRes = depthScan.resolveURL(document: nil)
+    precondition(depthRes.url == nil && depthRes.truncated && !depthRes.timedOut)
+    precondition(
+      depthRes.truncatedReasons == [.maxDepth],
+      "Expected max_depth for depth-truncated URL scan, got \(depthRes.truncatedReasons)")
+
+    // Visit-limit-truncated BrowserScan reports visit_limit (NOT max_elements).
+    var visitScan = BrowserScan(maxDepth: 5, maxElements: 1)
+    precondition(visitScan.admit(AXUIElementCreateApplication(10_001), depth: 0))
+    precondition(!visitScan.admit(AXUIElementCreateApplication(10_002), depth: 1))
+    let visitRes = visitScan.resolveURL(document: nil)
+    precondition(visitRes.url == nil && visitRes.truncated && !visitRes.timedOut)
+    precondition(
+      visitRes.truncatedReasons == [.visitLimit],
+      "Expected visit_limit for visit-truncated URL scan, got \(visitRes.truncatedReasons)")
+  }
+
+  private static func checkAnyOfParsingAndValidation() throws {
+    // Valid 2-branch and 10-branch anyOf.
+    let twoBranch = try ParsedWaitCondition([
+      "kind": "anyOf",
+      "conditions": [
+        ["kind": "window_title", "text": "Done", "matchMode": "exact"],
+        ["kind": "window_url", "text": "/complete", "matchMode": "contains"],
+      ],
+    ])
+    precondition(twoBranch.isAnyOf && twoBranch.branches.count == 2)
+    precondition(!twoBranch.containsWindowAbsent && !twoBranch.allElementKinds)
+
+    let tenLeaves: [Object] = (0..<10).map { i in
+      ["kind": "element_present", "role": "AXButton", "title": "Button \(i)"]
+    }
+    let tenBranch = try ParsedWaitCondition(["kind": "anyOf", "conditions": tenLeaves])
+    precondition(tenBranch.isAnyOf && tenBranch.branches.count == 10 && tenBranch.allElementKinds)
+    try tenBranch.validateSurfaceScope(.menus, target: ["scope": "menus", "pid": pid_t(42)])
+
+    // Reject < 2 and > 10 conditions.
+    expectInvalidArg(
+      { _ = try ParsedWaitCondition(["kind": "anyOf"]) }, "anyOf missing conditions")
+    expectInvalidArg(
+      { _ = try ParsedWaitCondition(["kind": "anyOf", "conditions": [Object]()]) },
+      "anyOf empty conditions")
+    expectInvalidArg(
+      {
+        _ = try ParsedWaitCondition([
+          "kind": "anyOf",
+          "conditions": [["kind": "window_present"]],
+        ])
+      },
+      "anyOf single condition")
+    let elevenLeaves: [Object] = (0..<11).map { i in
+      ["kind": "element_present", "title": "Item \(i)"]
+    }
+    expectInvalidArg(
+      { _ = try ParsedWaitCondition(["kind": "anyOf", "conditions": elevenLeaves]) },
+      "anyOf > 10 conditions")
+
+    // Reject nested anyOf.
+    expectInvalidArg(
+      {
+        _ = try ParsedWaitCondition([
+          "kind": "anyOf",
+          "conditions": [
+            ["kind": "window_present"],
+            [
+              "kind": "anyOf",
+              "conditions": [
+                ["kind": "element_present", "title": "A"],
+                ["kind": "element_present", "title": "B"],
+              ],
+            ],
+          ],
+        ])
+      },
+      "nested anyOf")
+
+    // Reject leaf fields on outer anyOf and conditions on non-anyOf leaf.
+    for field in ["text", "matchMode", "role", "title", "value", "ref", "snapshotId"] {
+      expectInvalidArg(
+        {
+          _ = try ParsedWaitCondition([
+            "kind": "anyOf",
+            field: "unexpected",
+            "conditions": [
+              ["kind": "window_present"],
+              ["kind": "element_present", "title": "OK"],
+            ],
+          ])
+        },
+        "outer anyOf with \(field)")
+    }
+    expectInvalidArg(
+      {
+        _ = try ParsedWaitCondition([
+          "kind": "element_present",
+          "conditions": [
+            ["kind": "element_present", "title": "A"],
+            ["kind": "element_present", "title": "B"],
+          ],
+        ])
+      },
+      "leaf condition with conditions array")
+
+    // Reject invalid sub-conditions inside anyOf.
+    expectInvalidArg(
+      {
+        _ = try ParsedWaitCondition([
+          "kind": "anyOf",
+          "conditions": [
+            ["kind": "window_present"],
+            ["kind": "window_title", "text": ""],
+          ],
+        ])
+      },
+      "anyOf with empty window_title text")
+    expectInvalidArg(
+      {
+        _ = try ParsedWaitCondition([
+          "kind": "anyOf",
+          "conditions": [
+            ["kind": "element_present", "title": "OK"],
+            ["kind": "element_value", "title": "Status"],
+          ],
+        ])
+      },
+      "anyOf with element_value missing value")
+    expectInvalidArg(
+      {
+        _ = try ParsedWaitCondition([
+          "kind": "anyOf",
+          "conditions": [
+            ["kind": "element_present", "title": "OK"],
+            ["kind": "window_present", "matchMode": "exact"],
+          ],
+        ])
+      },
+      "anyOf with unsupported matchMode")
+
+    // Reject surface scope + any window_* sub-condition.
+    for windowSub in [
+      ["kind": "window_present"] as Object,
+      ["kind": "window_absent"] as Object,
+      ["kind": "title_contains", "text": "Hi"] as Object,
+      ["kind": "document_contains", "text": "file://"] as Object,
+      ["kind": "window_title", "text": "Hi"] as Object,
+      ["kind": "window_url", "text": "https://example.com"] as Object,
+    ] {
+      let mixed = try ParsedWaitCondition([
+        "kind": "anyOf",
+        "conditions": [
+          ["kind": "element_present", "title": "Copy"],
+          windowSub,
+        ],
+      ])
+      expectInvalidArg(
+        { try mixed.validateSurfaceScope(.menus, target: ["scope": "menus"]) },
+        "surface scope with \(windowSub["kind"] ?? "?") inside anyOf")
+    }
+
+    // Reject window_absent + capture/export inside anyOf.
+    let absentAnyOf = try ParsedWaitCondition([
+      "kind": "anyOf",
+      "conditions": [
+        ["kind": "element_present", "title": "Error"],
+        ["kind": "window_absent"],
+      ],
+    ])
+    precondition(absentAnyOf.containsWindowAbsent)
+    expectInvalidArg(
+      { _ = try absentAnyOf.validateCaptureArgs(["screenshot": true]) },
+      "anyOf containing window_absent with screenshot")
+    expectInvalidArg(
+      { _ = try absentAnyOf.validateCaptureArgs(["ocr": true]) },
+      "anyOf containing window_absent with ocr")
+    expectInvalidArg(
+      { _ = try absentAnyOf.validateCaptureArgs(["saveImagePath": "out.png"]) },
+      "anyOf containing window_absent with saveImagePath")
+    // Allowed when capture is disabled.
+    _ = try absentAnyOf.validateCaptureArgs(["screenshot": false, "ocr": false])
+  }
+
+  private static func checkMultiPredicateSurfaceEvaluation() throws {
+    let pid = getpid()
+    let birth = try processBirthToken(pid: pid)
+    let root = AXUIElementCreateApplication(pid)
+    let owner = SurfaceOwner(
+      pid: pid, birth: birth, bundleId: "com.example.fixture", appName: "Fixture", root: root)
+    var remoteBirths = [pid_t: String?]()
+
+    func makeSurface(
+      items: [(ref: String, role: String, title: String, value: Any?, enabled: Bool)],
+      truncation: TruncationTracker = TruncationTracker()
+    ) -> SurfaceObservation {
+      var elements = [String: SurfaceItem]()
+      var records = [Object]()
+      for item in items {
+        let stored = StoredElement(
+          el: root, role: item.role, enabled: item.enabled, secure: false, inWebArea: false,
+          hostPid: pid, remoteBirths: &remoteBirths)
+        elements[item.ref] = SurfaceItem(owner: owner, stored: stored, subrole: nil)
+        var rec: Object = [
+          "ref": item.ref, "role": item.role, "title": item.title,
+          "description": "", "identifier": item.ref, "enabled": item.enabled,
+        ]
+        if let v = item.value { rec["value"] = v }
+        records.append(rec)
+      }
+      return SurfaceObservation(
+        snapshot: SurfaceSnapshot(scope: .menus, elements: elements),
+        records: records, text: "Menus", truncation: truncation, visitedCount: items.count)
+    }
+
+    // Declaration order wins even when index 1 matches an earlier element than index 0.
+    let surface = makeSurface(items: [
+      ("e1", "AXButton", "Cancel", nil, true),
+      ("e2", "AXButton", "Save", nil, true),
+      ("e3", "AXStaticText", "Status", "Ready", true),
+    ])
+    let pSave = try WaitPredicate(["role": "AXButton", "title": "Save"], kind: "element_present")
+    let pCancel = try WaitPredicate(
+      ["role": "AXButton", "title": "Cancel"], kind: "element_present")
+    let pReady = try WaitPredicate(
+      ["role": "AXStaticText", "value": "Ready"], kind: "element_value")
+    let orderedEntries = [
+      IndexedWaitPredicate(index: 0, predicate: pSave),
+      IndexedWaitPredicate(index: 1, predicate: pCancel),
+      IndexedWaitPredicate(index: 2, predicate: pReady),
+    ]
+    let orderedRes = surface.matchAny(orderedEntries)
+    let orderedWin = orderedRes.winner(in: orderedEntries)
+    precondition(orderedWin?.index == 0, "Expected index 0 (Save) to beat index 1 (Cancel)")
+    precondition(orderedWin?.match.fields?["title"] as? String == "Save")
+    precondition(orderedRes.matches[2] == nil, "Index 2 must not be evaluated after index 1 lowers cap")
+
+    // element_absent wins when non-truncated and no matching element exists.
+    let pNoSpinner = try WaitPredicate(["title": "Spinner"], kind: "element_absent")
+    let absentEntries = [
+      IndexedWaitPredicate(index: 0, predicate: pNoSpinner),
+      IndexedWaitPredicate(index: 1, predicate: pSave),
+    ]
+    let cleanAbsent = surface.matchAny(absentEntries)
+    precondition(cleanAbsent.winner(in: absentEntries)?.index == 0)
+
+    // element_absent MUST NOT match when scan is truncated, while positive index 1 STILL wins!
+    var truncatedTracker = TruncationTracker()
+    truncatedTracker.record(.visitLimit)
+    let truncatedSurface = makeSurface(
+      items: [("e1", "AXButton", "Save", nil, true)], truncation: truncatedTracker)
+    let truncWithFallback = truncatedSurface.matchAny(absentEntries)
+    precondition(truncWithFallback.truncated)
+    precondition(truncWithFallback.truncatedReasons == [.visitLimit])
+    precondition(
+      truncWithFallback.winner(in: absentEntries)?.index == 1,
+      "Truncated element_absent must not match; positive fallback branch must win")
+
+    // Truncated element_absent with NO matching positive branch MUST return nil (no match).
+    let pMissing = try WaitPredicate(["title": "Nonexistent"], kind: "element_present")
+    let absentAndMissing = [
+      IndexedWaitPredicate(index: 0, predicate: pNoSpinner),
+      IndexedWaitPredicate(index: 1, predicate: pMissing),
+    ]
+    let truncNoWin = truncatedSurface.matchAny(absentAndMissing)
+    precondition(truncNoWin.winner(in: absentAndMissing) == nil)
+    precondition(truncNoWin.truncated && truncNoWin.truncatedReasons == [.visitLimit])
+
+    // When element_absent IS disproved (Spinner exists), later matching branch wins.
+    let withSpinner = makeSurface(items: [
+      ("e1", "AXStaticText", "Spinner", nil, true),
+      ("e2", "AXButton", "Save", nil, true),
+    ])
+    let spinnerRes = withSpinner.matchAny(absentEntries)
+    precondition(spinnerRes.eliminated.contains(0))
+    precondition(spinnerRes.winner(in: absentEntries)?.index == 1)
+
+    // indexCap stops evaluating branches >= cap (e.g., when a cheap window condition already won at index 1).
+    let capped = surface.matchAny(orderedEntries, indexCap: 1)
+    precondition(capped.winner(in: orderedEntries)?.index == 0)
+    let cappedMiss = surface.matchAny(
+      [
+        IndexedWaitPredicate(index: 0, predicate: pMissing),
+        IndexedWaitPredicate(index: 1, predicate: pCancel),
+      ], indexCap: 1)
+    precondition(cappedMiss.matches[1] == nil)
+    precondition(cappedMiss.winner(in: [IndexedWaitPredicate(index: 0, predicate: pMissing)]) == nil)
+
+    // SurfaceObservation.matchAny deadline gating mirrors SurfaceObservation.match:
+    let baseTime = ContinuousClock.now
+    var timedOutTracker = TruncationTracker()
+    timedOutTracker.record(.timeout)
+    let timedOutSurface = makeSurface(
+      items: [("e1", "AXButton", "Save", nil, true)], truncation: timedOutTracker)
+
+    // Positive-timeout (deadline != nil) rejects matches on an already timed-out scan.
+    let rejectedTimedOut = timedOutSurface.matchAny(
+      orderedEntries, deadline: baseTime.advanced(by: .seconds(5)), now: { baseTime })
+    precondition(rejectedTimedOut.matches.isEmpty && rejectedTimedOut.truncated)
+    precondition(rejectedTimedOut.truncatedReasons == [.timeout])
+    precondition(rejectedTimedOut.winner(in: orderedEntries) == nil)
+
+    // Zero-timeout (deadline == nil) still returns a positive match already present in retained
+    // records, while preserving .timeout truncation on a miss so element_absent cannot succeed.
+    let zeroTimeoutHit = timedOutSurface.matchAny(orderedEntries, deadline: nil)
+    precondition(zeroTimeoutHit.winner(in: orderedEntries)?.index == 0)
+    let zeroTimeoutAbsent = timedOutSurface.matchAny(absentAndMissing, deadline: nil)
+    precondition(zeroTimeoutAbsent.truncated && zeroTimeoutAbsent.truncatedReasons == [.timeout])
+    precondition(zeroTimeoutAbsent.winner(in: absentAndMissing) == nil)
+
+    // Positive-timeout rejects a match when deadline expires right before accepting it.
+    var checks = 0
+    let midMatchExpired = surface.matchAny(
+      [IndexedWaitPredicate(index: 0, predicate: pCancel)],
+      deadline: baseTime.advanced(by: .milliseconds(10)),
+      now: {
+        checks += 1
+        return checks == 1 ? baseTime : baseTime.advanced(by: .milliseconds(20))
+      })
+    precondition(checks == 2)
+    precondition(midMatchExpired.matches.isEmpty && midMatchExpired.truncated)
+    precondition(midMatchExpired.truncatedReasons == [.timeout])
+
+    // Positive-timeout rejects between records when deadline expires mid-scan.
+    var betweenChecks = 0
+    let betweenRecordsExpired = surface.matchAny(
+      [IndexedWaitPredicate(index: 0, predicate: pSave)],
+      deadline: baseTime.advanced(by: .milliseconds(10)),
+      now: {
+        betweenChecks += 1
+        return betweenChecks == 1 ? baseTime : baseTime.advanced(by: .milliseconds(20))
+      })
+    precondition(betweenRecordsExpired.matches.isEmpty && betweenRecordsExpired.truncated)
+    precondition(betweenRecordsExpired.truncatedReasons == [.timeout])
+  }
+
+  private static func checkSurfaceMixedRefAndReflessProbe() throws {
+    // Regression test for mixed ref (owned by App A) + ref-less surface anyOf:
+    // The ref branch's owner PID MUST NOT leak into scanParams used by the ref-less scan.
+    let pidA = getpid()
+    let birthA = try processBirthToken(pid: pidA)
+    let rootA = AXUIElementCreateApplication(pidA)
+    let ownerA = SurfaceOwner(
+      pid: pidA, birth: birthA, bundleId: "com.example.appa", appName: "App A", root: rootA)
+    var remoteBirths = [pid_t: String?]()
+    let storedA = StoredElement(
+      el: rootA, role: kAXMenuBarItemRole, enabled: true, secure: false, inWebArea: false,
+      hostPid: pidA, remoteBirths: &remoteBirths)
+    let itemA = SurfaceItem(owner: ownerA, stored: storedA, subrole: nil)
+    let snapA = SurfaceSnapshot(scope: .extras, elements: ["e1": itemA])
+    let refA = try WaitRef(snapshot: .surface(snapA), ref: "e1")
+
+    let pidB: pid_t = pidA == 1 ? 2 : pidA - 1
+    let rootB = AXUIElementCreateApplication(pidB)
+    let ownerB = SurfaceOwner(
+      pid: pidB, birth: "synthetic-b", bundleId: "com.example.appb", appName: "App B", root: rootB)
+    let storedB = StoredElement(
+      el: rootB, role: kAXMenuBarItemRole, enabled: true, secure: false, inWebArea: false,
+      hostPid: pidB, remoteBirths: &remoteBirths)
+    let itemB = SurfaceItem(owner: ownerB, stored: storedB, subrole: nil)
+    let appBSurface = SurfaceObservation(
+      snapshot: SurfaceSnapshot(scope: .extras, elements: ["e1": itemB]),
+      records: [
+        [
+          "ref": "e1", "role": kAXMenuBarItemRole, "title": "App B Status",
+          "description": "", "identifier": "appb-status", "enabled": true,
+          "pid": pidB, "appName": "App B",
+        ]
+      ],
+      text: "Extras", truncation: TruncationTracker(), visitedCount: 1)
+
+    // Case A: branch 0 is ref on App A (miss), branch 1 is ref-less search across ALL extras.
+    let parsedA = try ParsedWaitCondition([
+      "kind": "anyOf",
+      "conditions": [
+        ["kind": "element_present", "ref": "e1", "snapshotId": "snap-a"],
+        ["kind": "element_present", "title": "App B Status"],
+      ],
+    ])
+    let branchesA = [
+      ResolvedWaitBranch(parsed: parsedA.branches[0], expected: refA),
+      ResolvedWaitBranch(parsed: parsedA.branches[1], expected: nil),
+    ]
+    var capturedParamsA: Object?
+    let probeA = try surfaceWaitProbe(
+      .extras, target: ["scope": "extras", "includeAx": false], branches: branchesA,
+      deadline: nil,
+      scanSurface: { _, scanParams, _ in
+        capturedParamsA = scanParams
+        precondition(
+          scanParams["pid"] == nil,
+          "Ref branch owner PID must never narrow ref-less surface scanParams")
+        return appBSurface
+      })
+    precondition(capturedParamsA != nil, "Expected ref-less surface scan to run")
+    precondition(probeA.matched && probeA.matchedIndex == 1)
+    precondition(
+      (probeA.observation["element"] as? Object)?["title"] as? String == "App B Status")
+
+    // Case B: branch 0 is ref-less search across ALL extras, branch 1 is ref on App A (matches element_absent).
+    let parsedB = try ParsedWaitCondition([
+      "kind": "anyOf",
+      "conditions": [
+        ["kind": "element_present", "title": "App B Status"],
+        ["kind": "element_absent", "ref": "e1", "snapshotId": "snap-a"],
+      ],
+    ])
+    let branchesB = [
+      ResolvedWaitBranch(parsed: parsedB.branches[0], expected: nil),
+      ResolvedWaitBranch(parsed: parsedB.branches[1], expected: refA),
+    ]
+    var capturedParamsB: Object?
+    let probeB = try surfaceWaitProbe(
+      .extras, target: ["scope": "extras", "includeAx": false], branches: branchesB,
+      deadline: nil,
+      scanSurface: { _, scanParams, _ in
+        capturedParamsB = scanParams
+        precondition(
+          scanParams["pid"] == nil,
+          "Later ref branch owner PID must never narrow earlier ref-less surface scanParams")
+        return appBSurface
+      })
+    precondition(capturedParamsB != nil, "Expected earlier ref-less surface scan to run")
+    precondition(
+      probeB.matched && probeB.matchedIndex == 0,
+      "Earlier ref-less branch finding App B must beat later ref branch on App A")
+
+    // Case C: caller's explicit pid filter IS preserved in scanParams.
+    var capturedExplicitPid: pid_t?
+    _ = try surfaceWaitProbe(
+      .extras, target: ["scope": "extras", "pid": pidA, "includeAx": false], branches: branchesA,
+      deadline: nil,
+      scanSurface: { _, scanParams, _ in
+        capturedExplicitPid = scanParams["pid"] as? pid_t
+        return SurfaceObservation(
+          snapshot: SurfaceSnapshot(scope: .extras, elements: [:]),
+          records: [], text: "Extras", truncation: TruncationTracker(), visitedCount: 0)
+      })
+    precondition(capturedExplicitPid == pidA, "Explicit caller pid filter must be preserved")
+
+    // Case D: positive-timeout surfaceWaitProbe rejects match when deadline expires during probe.
+    let baseTime = ContinuousClock.now
+    let lateProbe = try surfaceWaitProbe(
+      .extras, target: ["scope": "extras", "includeAx": false], branches: branchesA,
+      deadline: baseTime,
+      now: { baseTime.advanced(by: .milliseconds(5)) },
+      scanSurface: { _, _, _ in appBSurface })
+    precondition(!lateProbe.matched && lateProbe.timedOut)
+    precondition(lateProbe.observation["truncated"] as? Bool == true)
+    precondition(
+      (lateProbe.observation["truncatedReasons"] as? [String])?.contains("timeout") == true)
+
+    // Case E: when an earlier ref-less branch misses and a later ref branch wins with includeAx: true
+    // and no explicit owner filter, postMatch must drop the broad scan so it rescans scoped to ownerPid.
+    let parsedE = try ParsedWaitCondition([
+      "kind": "anyOf",
+      "conditions": [
+        ["kind": "element_present", "title": "Nonexistent Extras Item"],
+        ["kind": "element_absent", "ref": "e1", "snapshotId": "snap-a"],
+      ],
+    ])
+    let branchesE = [
+      ResolvedWaitBranch(parsed: parsedE.branches[0], expected: nil),
+      ResolvedWaitBranch(parsed: parsedE.branches[1], expected: refA),
+    ]
+    let probeE = try surfaceWaitProbe(
+      .extras, target: ["scope": "extras", "includeAx": true], branches: branchesE,
+      deadline: nil,
+      scanSurface: { _, _, _ in appBSurface })
+    precondition(probeE.matched && probeE.matchedIndex == 1)
+    if case .surface(let postScope, let observeParams, let reusedScan, _) = probeE.postMatch {
+      precondition(postScope == .extras)
+      precondition(observeParams["pid"] as? pid_t == pidA)
+      precondition(
+        reusedScan == nil,
+        "Broad unfiltered surface scan must not be reused when a winning ref branch scopes observeParams to ownerPid")
+    } else {
+      preconditionFailure("Expected .surface postMatch when includeAx is enabled")
+    }
+
+    // Single-condition wait preserves leaf snapshotId precedence over a differing top-level window snapshot,
+    // while composite anyOf rejects differing window snapshots.
+    let store = SnapshotStore()
+    let birth = try processBirthToken(pid: getpid())
+    let winElA = AXUIElementCreateApplication(getpid())
+    let winElB = AXUIElementCreateApplication(getpid())
+    let elB = AXUIElementCreateSystemWide()
+    let emptyProj = try AXProjection(["compact": false])
+    let snapIdA = store.retain(.window(WindowSnapshot(
+      pid: getpid(), birthToken: birth, windowId: 101, windowDocument: nil, windowFrame: nil,
+      windowElement: winElA, menuBar: nil, elements: [:], root: winElA, projection: emptyProj,
+      records: [], truncated: false, truncatedReasons: [])))
+    let snapIdB = store.retain(.window(WindowSnapshot(
+      pid: getpid(), birthToken: birth, windowId: 202, windowDocument: nil, windowFrame: nil,
+      windowElement: winElB, menuBar: nil,
+      elements: [
+        "e1": StoredElement(
+          el: elB, role: "AXButton", enabled: true, secure: false, inWebArea: false,
+          hostPid: getpid(), remoteBirths: &remoteBirths)
+      ],
+      root: winElB, projection: emptyProj, records: [], truncated: false, truncatedReasons: [])))
+    let singleLeaf = try ParsedWaitCondition([
+      "kind": "element_present", "ref": "e1", "snapshotId": snapIdB,
+    ])
+    let resolvedSingle = try resolveWaitSnapshots(
+      ["snapshotId": snapIdA], parsed: singleLeaf, store: store)
+    precondition(resolvedSingle.scope == "window")
+    precondition(resolvedSingle.pinnedSnapshot?.windowId == 202)
+    precondition(resolvedSingle.branches.count == 1 && resolvedSingle.branches[0].expected != nil)
+
+    let compositeCrossWin = try ParsedWaitCondition([
+      "kind": "anyOf",
+      "conditions": [
+        ["kind": "element_present", "title": "A"],
+        ["kind": "element_present", "ref": "e1", "snapshotId": snapIdB],
+      ],
+    ])
+    do {
+      _ = try resolveWaitSnapshots(["snapshotId": snapIdA], parsed: compositeCrossWin, store: store)
+      preconditionFailure("Composite anyOf must reject snapshots from differing windows")
+    } catch let error as RPCError {
+      precondition(error.code == .invalidArgument)
+    }
+  }
+
+  private static func checkWaitProbeDeadlineSettlement() throws {
+    let start = ContinuousClock.now
+    let deadline = start.advanced(by: .milliseconds(100))
+
+    // Positive-timeout wait: match finished at or after deadline is rejected as timed out.
+    var lateMatch = WaitProbe(
+      observation: [
+        "window": ["windowId": 7],
+        "url": "https://example.com/done",
+        "urlSource": "AXDocument",
+        "element": ["role": "AXButton"],
+      ],
+      matched: true, matchedIndex: 1)
+    let finishedLate = lateMatch.settle(
+      deadline: deadline, waitEnd: deadline,
+      now: deadline.advanced(by: .milliseconds(1)), isAnyOf: true)
+    precondition(finishedLate)
+    precondition(!lateMatch.matched && lateMatch.timedOut && lateMatch.matchedIndex == nil)
+    precondition(lateMatch.postMatch == nil)
+    precondition(lateMatch.observation["url"] == nil && lateMatch.observation["urlSource"] == nil)
+    precondition(lateMatch.observation["element"] == nil)
+    precondition(lateMatch.observation["truncated"] as? Bool == true)
+    precondition(
+      (lateMatch.observation["truncatedReasons"] as? [String]) == ["timeout"])
+
+    // Positive-timeout wait: match finished before deadline succeeds.
+    var onTimeMatch = WaitProbe(
+      observation: ["window": ["windowId": 7]],
+      matched: true, matchedIndex: 0)
+    let finishedOnTime = onTimeMatch.settle(
+      deadline: deadline, waitEnd: deadline,
+      now: start.advanced(by: .milliseconds(50)), isAnyOf: true)
+    precondition(finishedOnTime)
+    precondition(onTimeMatch.matched && !onTimeMatch.timedOut && onTimeMatch.matchedIndex == 0)
+    precondition(onTimeMatch.observation["truncated"] == nil)
+
+    // Zero-timeout single probe (deadline == nil): match succeeds even when now >= waitEnd.
+    var zeroTimeoutMatch = WaitProbe(
+      observation: ["window": ["windowId": 7]],
+      matched: true, matchedIndex: 0)
+    let finishedZero = zeroTimeoutMatch.settle(
+      deadline: nil, waitEnd: start,
+      now: start.advanced(by: .milliseconds(10)), isAnyOf: true)
+    precondition(finishedZero)
+    precondition(zeroTimeoutMatch.matched && !zeroTimeoutMatch.timedOut)
+  }
+
+  @MainActor private static func checkMultiPredicateTreeAndDeadlines() async throws {
+    let waitProjection = try AXProjection(["compact": false], defaultFilteredDepth: true)
+    let dummyEl = AXUIElementCreateApplication(0)
+    let pButton = try WaitPredicate(["role": "AXButton"], kind: "element_present")
+    let pLink = try WaitPredicate(["role": "AXLink"], kind: "element_present")
+    let pNoText = try WaitPredicate(["role": "AXStaticText"], kind: "element_absent")
+    let entries = [
+      IndexedWaitPredicate(index: 0, predicate: pButton),
+      IndexedWaitPredicate(index: 1, predicate: pLink),
+    ]
+
+    // Matching index 1 lowers waitIndexCap to 1, keeping walk alive only for index 0; matching index 0 stops immediately.
+    var tree = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(), waitPredicates: entries)
+    precondition(!tree.stopped)
+    _ = tree.project(
+      dummyEl, role: "AXLink", inWeb: false, childCount: 0, indent: 0, selectableRows: false)
+    precondition(tree.waitMatches[1] != nil)
+    precondition(tree.waitIndexCap == 1)
+    precondition(!tree.stopped, "Must keep walking for earlier undecided index 0")
+    _ = tree.project(
+      dummyEl, role: "AXButton", inWeb: false, childCount: 0, indent: 0, selectableRows: false)
+    precondition(tree.waitMatches[0] != nil)
+    precondition(tree.waitIndexCap == 0)
+    precondition(tree.stopped, "Must stop immediately once index 0 matches")
+    let treeRes = MultiWaitResult(
+      matches: tree.waitMatches, eliminated: tree.waitEliminated,
+      truncated: tree.truncated, truncatedReasons: tree.truncatedReasons,
+      visitedCount: tree.visitedCount)
+    precondition(treeRes.winner(in: entries)?.index == 0)
+
+    // Eliminating element_absent at index 0 after index 1 matched stops the walk immediately!
+    let absentThenLink = [
+      IndexedWaitPredicate(index: 0, predicate: pNoText),
+      IndexedWaitPredicate(index: 1, predicate: pLink),
+    ]
+    var tree2 = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(), waitPredicates: absentThenLink)
+    _ = tree2.project(
+      dummyEl, role: "AXLink", inWeb: false, childCount: 0, indent: 0, selectableRows: false)
+    precondition(!tree2.stopped)
+    _ = tree2.project(
+      dummyEl, role: "AXStaticText", inWeb: false, childCount: 0, indent: 0, selectableRows: false)
+    precondition(tree2.waitEliminated.contains(0))
+    precondition(tree2.stopped, "Must stop immediately once index 0 is eliminated and index 1 won")
+
+    // waitMatchAny respects expired deadline and reports structured timeout truncation.
+    let syntheticWindow = NativeWindow(
+      app: NativeApp(pid: getpid()), birth: try processBirthToken(pid: getpid()),
+      el: dummyEl, id: 1, cg: nil, role: kAXWindowRole, title: "Test", document: nil, frame: nil,
+      minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    let expired = try waitMatchAny(
+      absentThenLink, in: syntheticWindow, deadline: ContinuousClock.now - .milliseconds(1))
+    precondition(expired.truncated && expired.truncatedReasons == [.timeout])
+    precondition(expired.visitedCount == 0)
+    precondition(expired.winner(in: absentThenLink) == nil)
+
+    // multiWaitResult rejects partial later-index match when final candidate crosses positive deadline.
+    let baseTime = ContinuousClock.now
+    var multiChecks = 0
+    var postDeadlineMultiTree = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(), waitPredicates: entries,
+      deadline: baseTime.advanced(by: .milliseconds(10)),
+      now: {
+        multiChecks += 1
+        return multiChecks <= 2 ? baseTime : baseTime.advanced(by: .milliseconds(20))
+      })
+    _ = postDeadlineMultiTree.project(
+      dummyEl, role: "AXLink", inWeb: false, childCount: 0, indent: 0, selectableRows: false)
+    precondition(postDeadlineMultiTree.waitMatches[1] != nil)
+    precondition(postDeadlineMultiTree.hasUndecidedWaitPredicate)
+    let postDeadlineMulti = postDeadlineMultiTree.multiWaitResult()
+    precondition(postDeadlineMulti.matches.isEmpty && postDeadlineMulti.truncated)
+    precondition(postDeadlineMulti.truncatedReasons == [.timeout])
+    precondition(postDeadlineMulti.winner(in: entries) == nil)
+
+    // Positive-timeout anyOf stops probing after a child-window branch expires without launching later probes,
+    // while timeoutMs: 0 (deadline: nil) preserves immediate probing across all branches.
+    let childParsed = try ParsedWaitCondition([
+      "kind": "anyOf",
+      "conditions": [
+        ["kind": "window_present", "role": "AXSheet"],
+        ["kind": "window_present", "role": "AXPopover"],
+      ],
+    ])
+    let childBranches = childParsed.branches.map { ResolvedWaitBranch(parsed: $0, expected: nil) }
+    var probeTarget: Object = ["windowId": 1, "pid": getpid()]
+    var probeIdentity: NativeWindow? = syntheticWindow
+    var childCalls = 0
+    var simulatedNow = baseTime
+    let expiredChildProbe = try await windowWaitProbe(
+      target: &probeTarget, branches: childBranches, identity: &probeIdentity,
+      deadline: baseTime.advanced(by: .milliseconds(10)),
+      now: { simulatedNow },
+      resolveWindow: { _, childRole, _ in
+        guard let childRole else { return syntheticWindow }
+        childCalls += 1
+        if childRole == "AXSheet" {
+          simulatedNow = baseTime.advanced(by: .milliseconds(20))
+          throw RPCError(.targetNotFound, "No sheet.")
+        }
+        throw RPCError(.ambiguousTarget, "Later child branch must not be probed after expiry.")
+      })
+    precondition(
+      expiredChildProbe.timedOut && !expiredChildProbe.matched && childCalls == 1,
+      "Expired child-window branch must stop probing and mark timedOut")
+
+    var immediateCalls = 0
+    var immediateTarget: Object = ["windowId": 1, "pid": getpid()]
+    var immediateIdentity: NativeWindow? = syntheticWindow
+    let immediateProbe = try await windowWaitProbe(
+      target: &immediateTarget, branches: childBranches, identity: &immediateIdentity,
+      deadline: nil,
+      resolveWindow: { _, childRole, _ in
+        guard let childRole else { return syntheticWindow }
+        immediateCalls += 1
+        if childRole == "AXSheet" { throw RPCError(.targetNotFound, "No sheet.") }
+        return syntheticWindow
+      })
+    precondition(
+      immediateProbe.matched && immediateProbe.matchedIndex == 1 && immediateCalls == 2,
+      "timeoutMs: 0 (deadline: nil) must keep probing all child-window branches immediately")
+
+    // Earlier sheet branch wins without eagerly resolving an ambiguous plain window for a later branch.
+    let sheetBeforeWindow = try ParsedWaitCondition([
+      "kind": "anyOf",
+      "conditions": [
+        ["kind": "window_present", "role": "AXSheet"],
+        ["kind": "window_title", "text": "Document"],
+      ],
+    ])
+    let sheetWindowBranches = sheetBeforeWindow.branches.map {
+      ResolvedWaitBranch(parsed: $0, expected: nil)
+    }
+    let syntheticSheet = NativeWindow(
+      app: NativeApp(pid: getpid()), birth: try processBirthToken(pid: getpid()),
+      el: dummyEl, id: 2, cg: nil, role: "AXSheet", title: "Save", document: nil, frame: nil,
+      minimized: false, focused: false, main: false, parentWindowId: 1, parentEl: dummyEl)
+    var pidOnlyTarget: Object = ["pid": getpid()]
+    var pidOnlyIdentity: NativeWindow?
+    var plainCalls = 0
+    let sheetWinsProbe = try await windowWaitProbe(
+      target: &pidOnlyTarget, branches: sheetWindowBranches, identity: &pidOnlyIdentity,
+      deadline: nil,
+      resolveWindow: { _, childRole, _ in
+        if childRole == "AXSheet" { return syntheticSheet }
+        plainCalls += 1
+        throw RPCError(.ambiguousTarget, "Multiple top-level windows.")
+      })
+    precondition(
+      sheetWinsProbe.matched && sheetWinsProbe.matchedIndex == 0 && plainCalls == 0,
+      "Earlier AXSheet branch must win without triggering plain-window ambiguity lookup")
+
+    // Once the earlier sheet branch does not match, the later plain-window branch still throws ambiguous_target.
+    var fallbackTarget: Object = ["pid": getpid()]
+    var fallbackIdentity: NativeWindow?
+    var sawAmbiguous = false
+    do {
+      _ = try await windowWaitProbe(
+        target: &fallbackTarget, branches: sheetWindowBranches, identity: &fallbackIdentity,
+        deadline: nil,
+        resolveWindow: { _, childRole, _ in
+          if childRole == "AXSheet" { throw RPCError(.targetNotFound, "No sheet.") }
+          throw RPCError(.ambiguousTarget, "Multiple top-level windows.")
+        })
+    } catch let error as RPCError where error.code == .ambiguousTarget {
+      sawAmbiguous = true
+    }
+    precondition(
+      sawAmbiguous,
+      "Plain-window ambiguity error must still surface when a non-child branch is actually reached")
+  }
+}
