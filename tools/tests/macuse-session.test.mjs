@@ -1647,3 +1647,244 @@ nodeTest(
     });
   },
 );
+
+nodeTest(
+  "wait exposes window_title, window_url, and anyOf on a plain root schema without nested anyOf",
+  async () => {
+    const { tools } = await import("../../lib/tools.mjs");
+    const wait = tools.find((spec) => spec.name === "macuse_wait");
+    assert.ok(wait !== undefined);
+    assert.equal(wait.inputSchema.type, "object");
+    assert.equal("anyOf" in wait.inputSchema, false);
+    assert.equal("oneOf" in wait.inputSchema, false);
+    const conditionSchema = wait.inputSchema.properties.condition;
+    assert.ok(isObject(conditionSchema) && isObject(conditionSchema.properties));
+    assert.equal("anyOf" in conditionSchema, false);
+    assert.equal("oneOf" in conditionSchema, false);
+    const kindSchema = conditionSchema.properties.kind;
+    assert.ok(isObject(kindSchema) && Array.isArray(kindSchema.enum));
+    for (const expected of ["window_title", "window_url", "anyOf"]) {
+      assert.ok(kindSchema.enum.includes(expected), `missing kind ${expected}`);
+    }
+    const conditionsSchema = conditionSchema.properties.conditions;
+    assert.ok(isObject(conditionsSchema) && isObject(conditionsSchema.items));
+    assert.equal(conditionsSchema.minItems, 2);
+    assert.equal(conditionsSchema.maxItems, 10);
+    const leafProps = isObject(conditionsSchema.items.properties)
+      ? conditionsSchema.items.properties
+      : undefined;
+    const leafKind =
+      leafProps !== undefined && isObject(leafProps.kind) ? leafProps.kind : undefined;
+    assert.ok(leafKind !== undefined && Array.isArray(leafKind.enum));
+    assert.equal(leafKind.enum.includes("anyOf"), false);
+    assert.ok(leafKind.enum.includes("window_title"));
+    assert.ok(leafKind.enum.includes("window_url"));
+  },
+);
+
+nodeTest(
+  "wait forwards window_title, window_url, and anyOf and preserves matchedIndex and timedOut",
+  async () => {
+    const matchedCondition = { kind: "window_url", text: "/complete", matchMode: "contains" };
+    const matchedFixture = fixture({
+      matched: true,
+      matchedIndex: 1,
+      matchedCondition,
+      elapsedMs: 42,
+      observation: {
+        window: { windowId: 7 },
+        url: "https://app.example.com/complete",
+        urlSource: "AXURL",
+      },
+    });
+    const validInputs = [
+      { windowId: 7, condition: { kind: "window_title", text: "Dashboard" } },
+      {
+        windowId: 7,
+        condition: { kind: "window_title", text: "Settings", matchMode: "exact" },
+      },
+      {
+        windowId: 7,
+        condition: { kind: "window_url", text: "https://example.com/", matchMode: "prefix" },
+      },
+      {
+        windowId: 7,
+        condition: {
+          kind: "anyOf",
+          conditions: [
+            { kind: "window_title", text: "Done", matchMode: "exact" },
+            matchedCondition,
+          ],
+        },
+      },
+      {
+        scope: "menus",
+        pid: 42,
+        condition: {
+          kind: "anyOf",
+          conditions: [
+            { kind: "element_present", role: "AXMenuItem", title: "Copy" },
+            { kind: "element_absent", role: "AXMenuItem", title: "Loading" },
+          ],
+        },
+      },
+    ];
+    for (const input of validInputs) {
+      const result = await matchedFixture.session.callTool("macuse_wait", input);
+      assert.equal(result.isError, false, JSON.stringify(result.content));
+    }
+    assert.deepEqual(
+      matchedFixture.calls,
+      validInputs.map((params) => ({ method: "wait", params })),
+    );
+    const anyOfResult = await matchedFixture.session.callTool("macuse_wait", validInputs[3]);
+    assert.equal(anyOfResult.details.macuse.matched, true);
+    assert.equal(anyOfResult.details.macuse.matchedIndex, 1);
+    assert.deepEqual(anyOfResult.details.macuse.matchedCondition, matchedCondition);
+
+    const timedOutFixture = fixture({
+      matched: false,
+      timedOut: true,
+      elapsedMs: 1000,
+      observation: {
+        window: { windowId: 7 },
+        truncated: true,
+        truncatedReasons: ["timeout"],
+        visitedCount: 400,
+      },
+    });
+    const timedOutResult = await timedOutFixture.session.callTool("macuse_wait", {
+      windowId: 7,
+      condition: {
+        kind: "anyOf",
+        conditions: [
+          { kind: "element_present", title: "Success" },
+          { kind: "element_absent", title: "Spinner" },
+        ],
+      },
+      screenshot: true,
+      saveImagePath: "timeout-never.png",
+    });
+    assert.equal(timedOutResult.isError, false);
+    assert.equal(timedOutResult.details.macuse.matched, false);
+    assert.equal(timedOutResult.details.macuse.timedOut, true);
+    assert.equal(timedOutResult.details.macuse.savedImage, undefined);
+    assert.deepEqual(timedOutResult.details.macuse.observation, {
+      window: { windowId: 7 },
+      truncated: true,
+      truncatedReasons: ["timeout"],
+      visitedCount: 400,
+    });
+  },
+);
+
+nodeTest(
+  "wait refuses invalid window_title, window_url, and anyOf inputs before dispatch",
+  async () => {
+    const { session, calls } = fixture({});
+    const elevenLeaves = Array.from({ length: 11 }, (_, index) => ({
+      kind: "element_present",
+      title: `Item ${index}`,
+    }));
+    for (const invalid of [
+      { windowId: 7, condition: { kind: "window_title" } },
+      { windowId: 7, condition: { kind: "window_title", text: "" } },
+      { windowId: 7, condition: { kind: "window_title", text: "Done", matchMode: "regex" } },
+      { windowId: 7, condition: { kind: "window_url" } },
+      { windowId: 7, condition: { kind: "window_url", text: "" } },
+      { windowId: 7, condition: { kind: "title_contains" } },
+      { windowId: 7, condition: { kind: "document_contains" } },
+      { windowId: 7, condition: { kind: "element_value", title: "Status" } },
+      { scope: "menus", condition: { kind: "window_title", text: "Done" } },
+      { scope: "dock", condition: { kind: "window_url", text: "https://example.com" } },
+      { windowId: 7, condition: { kind: "anyOf" } },
+      { windowId: 7, condition: { kind: "anyOf", conditions: [] } },
+      { windowId: 7, condition: { kind: "anyOf", conditions: [{ kind: "window_present" }] } },
+      { windowId: 7, condition: { kind: "anyOf", conditions: elevenLeaves } },
+      {
+        windowId: 7,
+        condition: {
+          kind: "anyOf",
+          conditions: [
+            { kind: "window_present" },
+            {
+              kind: "anyOf",
+              conditions: [
+                { kind: "element_present", title: "A" },
+                { kind: "element_present", title: "B" },
+              ],
+            },
+          ],
+        },
+      },
+      {
+        windowId: 7,
+        condition: {
+          kind: "anyOf",
+          text: "outer-field",
+          conditions: [{ kind: "window_present" }, { kind: "element_present", title: "OK" }],
+        },
+      },
+      {
+        windowId: 7,
+        condition: {
+          kind: "element_present",
+          conditions: [
+            { kind: "element_present", title: "A" },
+            { kind: "element_present", title: "B" },
+          ],
+        },
+      },
+      {
+        windowId: 7,
+        condition: {
+          kind: "anyOf",
+          conditions: [
+            { kind: "element_present", title: "OK" },
+            { kind: "window_title", text: "" },
+          ],
+        },
+      },
+      {
+        scope: "extras",
+        condition: {
+          kind: "anyOf",
+          conditions: [
+            { kind: "element_present", title: "Wi-Fi" },
+            { kind: "window_url", text: "https://example.com" },
+          ],
+        },
+      },
+      {
+        pid: 42,
+        condition: {
+          kind: "anyOf",
+          conditions: [{ kind: "element_present", title: "Done" }, { kind: "window_absent" }],
+        },
+        screenshot: true,
+      },
+      {
+        pid: 42,
+        condition: {
+          kind: "anyOf",
+          conditions: [{ kind: "element_present", title: "Done" }, { kind: "window_absent" }],
+        },
+        ocr: true,
+      },
+      {
+        pid: 42,
+        condition: {
+          kind: "anyOf",
+          conditions: [{ kind: "element_present", title: "Done" }, { kind: "window_absent" }],
+        },
+        saveImagePath: "absent.png",
+      },
+    ]) {
+      const result = await session.callTool("macuse_wait", invalid);
+      assert.equal(result.isError, true, JSON.stringify(invalid));
+      assert.equal(result.details.macuse.dispatched, false);
+      assert.equal(result.details.macuse.outcome, "not_dispatched");
+    }
+    assert.deepEqual(calls, []);
+  },
+);

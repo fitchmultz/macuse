@@ -200,12 +200,6 @@ private func failedStep(_ error: RPCError) -> String {
   default: return "refused"
   }
 }
-let treeChanges = [
-  kAXCreatedNotification, kAXUIElementDestroyedNotification,
-  kAXLayoutChangedNotification, kAXValueChangedNotification, kAXTitleChangedNotification,
-  kAXSelectedChildrenChangedNotification,
-]
-
 private let actionChanges =
   treeChanges + [
     kAXWindowCreatedNotification, kAXWindowMovedNotification,

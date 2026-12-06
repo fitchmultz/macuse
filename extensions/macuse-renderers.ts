@@ -164,6 +164,24 @@ const observeOperation = (args: Evidence | undefined): string => {
   return [surfaceCallLabel(args), filter].filter(Boolean).join(" ");
 };
 
+const waitCallLabel = (args: Evidence | undefined, condition: Evidence): string => {
+  const surface = surfaceCallLabel(args);
+  const kind = stringField(condition, "kind");
+  if (kind === "anyOf") {
+    const count = arrayField(condition, "conditions").length;
+    const summary = count > 0 ? `anyOf (${count} conditions)` : "anyOf";
+    return [surface, summary].filter(Boolean).join(" ");
+  }
+  return [
+    surface,
+    kind,
+    stringField(condition, "role"),
+    queryCallLabel(stringField(condition, "text"), stringField(condition, "matchMode")),
+  ]
+    .filter(Boolean)
+    .join(" ");
+};
+
 const callOperation = (args: Evidence | undefined, action: Evidence | undefined): string => {
   const batch = arrayField(args, "actions");
   const [first] = batch;
@@ -172,14 +190,7 @@ const callOperation = (args: Evidence | undefined, action: Evidence | undefined)
   }
   const condition = recordField(args, "condition");
   if (condition !== undefined) {
-    return [
-      surfaceCallLabel(args),
-      stringField(condition, "kind"),
-      stringField(condition, "role"),
-      queryCallLabel(stringField(condition, "text"), stringField(condition, "matchMode")),
-    ]
-      .filter(Boolean)
-      .join(" ");
+    return waitCallLabel(args, condition);
   }
   const operation = actionLabel(action, "path");
   if (operation !== undefined) {
@@ -215,6 +226,17 @@ const truncationTag = (source: Evidence | undefined): string => {
   return reasons.length > 0 ? `[truncated: ${reasons.join(", ")}]` : "[truncated]";
 };
 
+const matchedConditionLabel = (meta: Evidence): string => {
+  const matchedIndex = numberField(meta, "matchedIndex");
+  if (matchedIndex === undefined) {
+    return "✓ condition met";
+  }
+  const kind = stringField(recordField(meta, "matchedCondition"), "kind");
+  return kind === undefined
+    ? `✓ condition met · matched #${matchedIndex}`
+    : `✓ condition met · matched #${matchedIndex} (${kind})`;
+};
+
 const resultStatus = (meta: Evidence, theme: Theme, isError: boolean): string => {
   const outcome = stringField(meta, "outcome");
   if (outcome === "unknown") {
@@ -235,7 +257,7 @@ const resultStatus = (meta: Evidence, theme: Theme, isError: boolean): string =>
   }
   return theme.fg(
     "success",
-    booleanField(meta, "matched") === true ? "✓ condition met" : "✓ completed",
+    booleanField(meta, "matched") === true ? matchedConditionLabel(meta) : "✓ completed",
   );
 };
 
