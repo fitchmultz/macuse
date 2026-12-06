@@ -157,6 +157,16 @@ import Carbon.HIToolbox
       try ActObservePlan(p).validatePreDispatch(
         topParams: p, target: targetB, surface: nil, priorWindow: nil, store: store)
     }
+    let selfApp = NativeApp(pid: hostPid)
+    let movedPin = NativeWindow(
+      app: selfApp, birth: hostBirth, el: axA, id: 101, cg: nil, role: kAXWindowRole,
+      title: "A", document: nil, frame: CGRect(x: 12, y: 24, width: 400, height: 300),
+      minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    expectRPCError(.targetChanged, "moved window cropRef pre-dispatch") {
+      let p: Object = ["windowId": 101, "observeOptions": ["cropRef": "e1", "snapshotId": snapA]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: nil, pinned: movedPin, store: store)
+    }
     expectRPCError(.targetChanged, "cross-window rootRef") {
       let p: Object = [
         "windowId": 202, "observeOptions": ["rootRef": "e1", "snapshotId": snapA],

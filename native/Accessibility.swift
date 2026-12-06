@@ -349,11 +349,13 @@ struct WindowSnapshot {
     guard menuBar == nil else {
       throw RPCError(.invalidArgument, "cropRef cannot use a menu bar snapshot.")
     }
-    let entry = try resolve(ref, w, enabledRequired: false)
+    try validate(w)
+    _ = try element(ref)
     guard windowFrame == w.frame else {
       throw RPCError(
         .targetChanged, "Window frame changed since the cropRef snapshot. Observe again.")
     }
+    let entry = try resolve(ref, w, enabledRequired: false)
     guard let frame = w.frame, frame.isMeasurable,
       let crop = axFrame(entry.el)?.measuredRelative(to: frame.origin)
     else { throw RPCError(.captureUnavailable, "Window or cropRef has no measurable bounds.") }
@@ -1923,8 +1925,12 @@ struct ActObservePlan {
       guard prior.menuBar == nil else {
         throw RPCError(.invalidArgument, "cropRef cannot use a menu bar snapshot.")
       }
-      try prior.validatePreDispatchTarget(target: target, priorWindow: priorWindow, pinned: pinned)
-      _ = try prior.element(cropRef)
+      if let pinned {
+        _ = try prior.cropBounds(cropRef, pinned)
+      } else {
+        try prior.validatePreDispatchTarget(target: target, priorWindow: priorWindow, pinned: nil)
+        _ = try prior.element(cropRef)
+      }
     }
     if let baseline {
       try baseline.snapshot.validatePreDispatchDiff(

@@ -355,19 +355,19 @@ private let actionChanges =
     do {
       if pinned == nil, let lastLaunch { target["pid"] = lastLaunch.pid }
       if let wake {
-        if watches.isEmpty {
-          if let surface {
+        if let surface {
+          if surfaceOwners.isEmpty {
             arm(try surface.settleWatchTargets(filterParams: p))
-          } else if let pinned {
-            arm(pinned.pid, [pinned.el, appAX(pinned.pid)])
-          } else if lastLaunch == nil {
-            // A sleep-only or global-action batch has no action recipient; pin the target before settling.
-            let live = try Discovery().resolveWindow(target)
-            pinned = live
-            target["windowId"] = live.id
-            target["pid"] = live.pid
-            arm(live.pid, [live.el, appAX(live.pid)])
           }
+        } else if let pinned {
+          arm(pinned.pid, [pinned.el, appAX(pinned.pid)])
+        } else if lastLaunch == nil {
+          // A sleep-only or global-action batch has no pinned window yet; pin and watch the requested target.
+          let live = try Discovery().resolveWindow(target)
+          pinned = live
+          target["windowId"] = live.id
+          target["pid"] = live.pid
+          arm(live.pid, [live.el, appAX(live.pid)])
         }
         result["settle"] = try await wake.settle(milliseconds: settleMs)
       }
