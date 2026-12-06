@@ -126,6 +126,7 @@ The helper walks the tree again and returns the new `window`, `snapshotId`, `foc
 
 - `fromSnapshotId` and `baselineTruncated` identify the baseline and whether its tree was truncated.
 - `added` and `removed` contain complete element records. Added refs belong to the new snapshot; removed refs belong to the baseline.
+- `removalsUnknown` is `true` (and `removed` is empty) when the new scan hit a `timeout` (`truncatedReasons` includes `"timeout"`), so unvisited baseline elements are not falsely reported as removed. `added` and `changed` still reflect elements visited before the deadline.
 - Each `changed` entry contains `beforeRef`, the new `element`, and `changes`, keyed by field with `{ "before": ..., "after": ... }`. An absent field has a `null` side.
 
 Macuse matches elements by native Accessibility identity. Ref renumbering and movement alone do not count as changes. A removed element may still exist outside the query, depth, or size limits. Check both `baselineTruncated` and `truncated` before assuming the diff covers the whole projection. The new snapshot retains unchanged elements too, but refs belong to their individual snapshots; use refs confirmed in the new snapshot for actions. If you need the full list with current refs, observe without `diffFromSnapshotId`.

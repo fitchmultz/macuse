@@ -9,6 +9,7 @@ import Carbon.HIToolbox
     try checkTextMatchingAndFilters()
     try checkWaitPredicates()
     try checkWalkBudgetsAndTruncation()
+    try checkTimedOutDiff()
     print(
       "Passed primary, above, below and side-by-side display coordinates, AX state, shortcuts and Dock URLs"
     )
@@ -416,6 +417,24 @@ import Carbon.HIToolbox
     precondition(expiredMatchTree.records.isEmpty)
     precondition(expiredMatchTree.truncated && expiredMatchTree.truncatedReasons == [.timeout])
 
+    // Tree.project rechecks deadline again right before appending after trailing AX attribute reads.
+    var midReadChecks = 0
+    let midReadDeadline = baseTime.advanced(by: .milliseconds(10))
+    var midReadExpiredTree = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(), predicate: rolePredicate, deadline: midReadDeadline,
+      now: {
+        midReadChecks += 1
+        return midReadChecks == 1 ? baseTime : baseTime.advanced(by: .milliseconds(20))
+      })
+    let acceptedMidReadTimeout = midReadExpiredTree.project(
+      dummyEl, role: "AXButton", inWeb: false, childCount: 0, indent: 0, selectableRows: false)
+    precondition(midReadChecks == 2, "Expected both pre- and post-attribute deadline checks to run")
+    precondition(!acceptedMidReadTimeout)
+    precondition(midReadExpiredTree.records.isEmpty)
+    precondition(midReadExpiredTree.projectedCount == 0)
+    precondition(midReadExpiredTree.truncated && midReadExpiredTree.truncatedReasons == [.timeout])
+
     var onTimeMatchTree = Tree(
       projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
       hostPid: getpid(), predicate: rolePredicate,
@@ -459,6 +478,148 @@ import Carbon.HIToolbox
     precondition(waitedPartial.el == nil && waitedPartial.truncated)
     precondition(waitedPartial.truncatedReasons == [.timeout, .axError])
 
+    // SurfaceObservation.match rejects matches on timed-out scans or expired deadlines, while
+    // preserving zero-timeout single-probe matching when deadline == nil and scan did not time out.
+    let hostPid = getpid()
+    let hostBirth = try processBirthToken(pid: hostPid)
+    let surfaceEl = AXUIElementCreateApplication(hostPid)
+    var surfaceRemoteBirths = [pid_t: String?]()
+    let surfaceOwner = SurfaceOwner(
+      pid: hostPid, birth: hostBirth, bundleId: "com.example.test", appName: "Test",
+      root: surfaceEl)
+    let surfaceStored = StoredElement(
+      el: surfaceEl, role: "AXButton", enabled: true, secure: false, inWebArea: false,
+      hostPid: hostPid, remoteBirths: &surfaceRemoteBirths)
+    let surfaceSnap = SurfaceSnapshot(
+      scope: .menus,
+      elements: ["e1": SurfaceItem(owner: surfaceOwner, stored: surfaceStored, subrole: nil)])
+    let surfaceRecord: Object = [
+      "ref": "e1", "role": "AXButton", "title": "Save", "enabled": true,
+    ]
+
+    let timedOutSurfaceWithMatch = SurfaceObservation(
+      snapshot: surfaceSnap, records: [surfaceRecord], text: "Menus",
+      truncation: timedOutTracker, visitedCount: 1)
+    let rejectedAlreadyTimedOut = timedOutSurfaceWithMatch.match(
+      rolePredicate, deadline: baseTime.advanced(by: .seconds(5)), now: { baseTime })
+    precondition(rejectedAlreadyTimedOut.el == nil && rejectedAlreadyTimedOut.truncated)
+    precondition(rejectedAlreadyTimedOut.truncatedReasons == [.timeout])
+
+    let rejectedTimedOutNilDeadline = timedOutSurfaceWithMatch.match(rolePredicate, deadline: nil)
+    precondition(rejectedTimedOutNilDeadline.el == nil && rejectedTimedOutNilDeadline.truncated)
+    precondition(rejectedTimedOutNilDeadline.truncatedReasons == [.timeout])
+
+    let cleanSurfaceWithMatch = SurfaceObservation(
+      snapshot: surfaceSnap, records: [surfaceRecord], text: "Menus",
+      truncation: TruncationTracker(), visitedCount: 1)
+    let rejectedExpiredDeadline = cleanSurfaceWithMatch.match(
+      rolePredicate, deadline: baseTime, now: { baseTime.advanced(by: .milliseconds(1)) })
+    precondition(rejectedExpiredDeadline.el == nil && rejectedExpiredDeadline.truncated)
+    precondition(rejectedExpiredDeadline.truncatedReasons == [.timeout])
+
+    var surfaceChecks = 0
+    let rejectedMidMatchDeadline = cleanSurfaceWithMatch.match(
+      rolePredicate, deadline: baseTime.advanced(by: .milliseconds(10)),
+      now: {
+        surfaceChecks += 1
+        return surfaceChecks == 1 ? baseTime : baseTime.advanced(by: .milliseconds(20))
+      })
+    precondition(surfaceChecks == 2)
+    precondition(rejectedMidMatchDeadline.el == nil && rejectedMidMatchDeadline.truncated)
+    precondition(rejectedMidMatchDeadline.truncatedReasons == [.timeout])
+
+    let acceptedSingleProbe = cleanSurfaceWithMatch.match(rolePredicate, deadline: nil)
+    precondition(acceptedSingleProbe.el != nil && !acceptedSingleProbe.truncated)
+    precondition(acceptedSingleProbe.truncatedReasons.isEmpty)
+
+    let acceptedBeforeDeadline = cleanSurfaceWithMatch.match(
+      rolePredicate, deadline: baseTime.advanced(by: .seconds(5)), now: { baseTime })
+    precondition(acceptedBeforeDeadline.el != nil && !acceptedBeforeDeadline.truncated)
+    precondition(acceptedBeforeDeadline.truncatedReasons.isEmpty)
+
     print("Passed offline walk budgets, truncation reasons, and waitMatch deadline checks")
+  }
+
+  private static func checkTimedOutDiff() throws {
+    let hostPid = getpid()
+    let birth = try processBirthToken(pid: hostPid)
+    let projection = try AXProjection([:])
+    let windowEl = AXUIElementCreateApplication(hostPid)
+    let elA = AXUIElementCreateApplication(10_001)
+    let elB = AXUIElementCreateApplication(10_002)
+    let elC = AXUIElementCreateApplication(10_003)
+    let elD = AXUIElementCreateApplication(10_004)
+    var remoteBirths = [pid_t: String?]()
+    func observed(_ ref: String, _ el: AXUIElement, title: String) -> ObservedElement {
+      let stored = StoredElement(
+        el: el, role: "AXButton", enabled: true, secure: false, inWebArea: false,
+        hostPid: hostPid, remoteBirths: &remoteBirths)
+      return ObservedElement(
+        ref: ref, stored: stored, fields: ["role": "AXButton", "title": title, "enabled": true])
+    }
+    func makeSnapshot(
+      _ records: [ObservedElement], truncated: Bool = false,
+      truncatedReasons: [TruncationReason] = []
+    ) -> WindowSnapshot {
+      WindowSnapshot(
+        pid: hostPid, birthToken: birth, windowId: 7, windowDocument: nil, windowFrame: nil,
+        windowElement: windowEl, menuBar: nil,
+        elements: Dictionary(uniqueKeysWithValues: records.map { ($0.ref, $0.stored) }),
+        root: windowEl, projection: projection, records: records,
+        truncated: truncated, truncatedReasons: truncatedReasons)
+    }
+
+    let baseline = makeSnapshot([
+      observed("e1", elA, title: "Alpha"),
+      observed("e2", elB, title: "Beta"),
+      observed("e3", elC, title: "Gamma"),
+    ])
+
+    // Timed-out partial scan of an unchanged tree must not claim unvisited elements were removed.
+    let timedOutUnchanged = makeSnapshot(
+      [observed("e1", elA, title: "Alpha")], truncated: true, truncatedReasons: [.timeout])
+    precondition(timedOutUnchanged.truncatedReasons.contains(.timeout))
+    let unchangedDiff = timedOutUnchanged.diff(from: baseline, id: "baseline-1")
+    precondition((unchangedDiff.data["added"] as? [Object])?.isEmpty == true)
+    precondition((unchangedDiff.data["removed"] as? [Object])?.isEmpty == true)
+    precondition((unchangedDiff.data["changed"] as? [Object])?.isEmpty == true)
+    precondition(unchangedDiff.data["removalsUnknown"] as? Bool == true)
+    precondition(
+      unchangedDiff.text.contains("AX diff: 0 added, removals unknown (timed out), 0 changed"))
+    precondition(unchangedDiff.text.contains("New AX snapshot was truncated."))
+
+    // Timed-out partial scan still reports visited added and changed elements while suppressing removals.
+    let timedOutMutated = makeSnapshot(
+      [
+        observed("e1", elA, title: "Alpha Updated"),
+        observed("e2", elD, title: "Delta"),
+      ], truncated: true, truncatedReasons: [.timeout])
+    let mutatedDiff = timedOutMutated.diff(from: baseline, id: "baseline-1")
+    precondition((mutatedDiff.data["added"] as? [Object])?.count == 1)
+    precondition((mutatedDiff.data["changed"] as? [Object])?.count == 1)
+    precondition((mutatedDiff.data["removed"] as? [Object])?.isEmpty == true)
+    precondition(mutatedDiff.data["removalsUnknown"] as? Bool == true)
+    precondition(
+      mutatedDiff.text.contains("AX diff: 1 added, removals unknown (timed out), 1 changed"))
+    precondition(mutatedDiff.text.contains("Changed refs: e1"))
+
+    // Non-timeout scans preserve normal removal reporting without removalsUnknown.
+    let completeRemoved = makeSnapshot([
+      observed("e1", elA, title: "Alpha"),
+      observed("e2", elC, title: "Gamma"),
+    ])
+    let normalDiff = completeRemoved.diff(from: baseline, id: "baseline-1")
+    precondition((normalDiff.data["removed"] as? [Object])?.count == 1)
+    precondition(normalDiff.data["removalsUnknown"] == nil)
+    precondition(normalDiff.text.contains("AX diff: 0 added, 1 removed, 0 changed"))
+
+    let nonTimeoutTruncated = makeSnapshot(
+      [observed("e1", elA, title: "Alpha")], truncated: true, truncatedReasons: [.maxElements])
+    let nonTimeoutTruncatedDiff = nonTimeoutTruncated.diff(from: baseline, id: "baseline-1")
+    precondition((nonTimeoutTruncatedDiff.data["removed"] as? [Object])?.count == 2)
+    precondition(nonTimeoutTruncatedDiff.data["removalsUnknown"] == nil)
+    precondition(nonTimeoutTruncatedDiff.text.contains("AX diff: 0 added, 2 removed, 0 changed"))
+
+    print("Passed offline timed-out AX diff checks")
   }
 }

@@ -1059,7 +1059,63 @@ nodeTest("AX diff cards show counts and changed refs without printing the raw re
     assert.match(card, /0 added, 0 removed, 1 changed/);
     assert.match(card, /Changed refs: e5/);
     assert.doesNotMatch(card, /large element record/);
+    assert.doesNotMatch(card, /removalsUnknown/);
   }
+
+  const timedOutMeta = {
+    tool: "macuse_observe",
+    isError: false,
+    truncated: true,
+    truncatedReasons: ["timeout"],
+    diff: {
+      fromSnapshotId: "baseline",
+      baselineTruncated: false,
+      removalsUnknown: true,
+      added: [{ ref: "e1", value: "a large added record" }],
+      removed: [],
+      changed: [],
+    },
+  };
+  const timedOutCollapsed = renderCard(
+    "macuse_observe",
+    { windowId: 7, diffFromSnapshotId: "baseline" },
+    {
+      content: [
+        {
+          type: "text",
+          text: "AX diff: 1 added, removals unknown (timed out), 0 changed\nNew AX snapshot was truncated.",
+        },
+        { type: "text", text: JSON.stringify(timedOutMeta) },
+      ],
+      details: { macuse: timedOutMeta },
+      isError: false,
+    },
+    { expanded: false, width: 120 },
+  );
+  assert.match(timedOutCollapsed, /\[truncated: timeout\]/);
+  assert.match(timedOutCollapsed, /1 added, removals unknown \(timed out\), 0 changed/);
+  assert.doesNotMatch(timedOutCollapsed, /large added record/);
+
+  const timedOutExpanded = renderCard(
+    "macuse_observe",
+    { windowId: 7, diffFromSnapshotId: "baseline" },
+    {
+      content: [
+        {
+          type: "text",
+          text: "AX diff: 1 added, removals unknown (timed out), 0 changed\nNew AX snapshot was truncated.",
+        },
+        { type: "text", text: JSON.stringify(timedOutMeta) },
+      ],
+      details: { macuse: timedOutMeta },
+      isError: false,
+    },
+    { expanded: true, width: 120 },
+  );
+  assert.match(timedOutExpanded, /\[truncated: timeout\]/);
+  assert.match(timedOutExpanded, /1 added, removals unknown \(timed out\), 0 changed/);
+  assert.match(timedOutExpanded, /"removalsUnknown": true/);
+  assert.doesNotMatch(timedOutExpanded, /large added record/);
 });
 
 nodeTest("textRange observe cards display slice range in call and header", () => {

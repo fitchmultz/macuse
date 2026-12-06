@@ -95,7 +95,7 @@ private func surfaceWaitProbe(
   } else {
     do {
       let fresh = try scanSurface(scope, params, deadline: deadline)
-      match = fresh.match(predicate)
+      match = fresh.match(predicate, deadline: deadline)
       scan = fresh
     } catch let e as RPCError where e.code == .targetNotFound {
       probe.watchLifecycle = true

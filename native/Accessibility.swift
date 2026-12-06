@@ -302,8 +302,8 @@ struct WindowSnapshot {
   let pid: pid_t, birthToken: String, windowId: CGWindowID,
     windowDocument: String?, windowFrame: CGRect?
   let windowElement: AXUIElement, menuBar: AXUIElement?, elements: [String: StoredElement]
-  fileprivate let root: AXUIElement, projection: AXProjection, records: [ObservedElement],
-    truncated: Bool
+  let root: AXUIElement, projection: AXProjection, records: [ObservedElement],
+    truncated: Bool, truncatedReasons: [TruncationReason]
 
   private func pins(_ w: NativeWindow) -> Bool {
     w.pid == pid && w.birth == birthToken && w.id == windowId && CFEqual(w.el, windowElement)
@@ -320,7 +320,7 @@ struct WindowSnapshot {
       throw RPCError(.targetChanged, "Diff window, process or menu bar changed. Observe again.")
     }
   }
-  fileprivate func diff(from baseline: Self, id: String) -> (data: Object, text: String) {
+  func diff(from baseline: Self, id: String) -> (data: Object, text: String) {
     let previous = Dictionary(uniqueKeysWithValues: baseline.records.map { ($0.stored.el, $0) })
     let current = Set(records.map { $0.stored.el })
     var added = [Object]()
@@ -337,19 +337,25 @@ struct WindowSnapshot {
         added.append(item.record)
       }
     }
-    let removed = baseline.records.filter { !current.contains($0.stored.el) }.map(\.record)
-    var lines = [
-      "AX diff: \(added.count) added, \(removed.count) removed, \(changed.count) changed"
-    ]
+    let removalsUnknown = truncatedReasons.contains(.timeout)
+    let removed =
+      removalsUnknown
+      ? [Object]()
+      : baseline.records.filter { !current.contains($0.stored.el) }.map(\.record)
+    let summary =
+      removalsUnknown
+      ? "AX diff: \(added.count) added, removals unknown (timed out), \(changed.count) changed"
+      : "AX diff: \(added.count) added, \(removed.count) removed, \(changed.count) changed"
+    var lines = [summary]
     if !changedRefs.isEmpty { lines.append("Changed refs: " + changedRefs.joined(separator: ", ")) }
     if baseline.truncated { lines.append("Baseline AX snapshot was truncated.") }
     if truncated { lines.append("New AX snapshot was truncated.") }
-    return (
-      [
-        "fromSnapshotId": id, "baselineTruncated": baseline.truncated,
-        "added": added, "removed": removed, "changed": changed,
-      ], lines.joined(separator: "\n")
-    )
+    var data: Object = [
+      "fromSnapshotId": id, "baselineTruncated": baseline.truncated,
+      "added": added, "removed": removed, "changed": changed,
+    ]
+    if removalsUnknown { data["removalsUnknown"] = true }
+    return (data, lines.joined(separator: "\n"))
   }
   fileprivate func element(_ ref: String) throws -> StoredElement {
     guard let e = elements[ref] else {
@@ -726,6 +732,7 @@ struct Tree {
   private(set) var projectedCount = 0
   let refOffset: Int, maxRecords: Int, visitLimit: Int
   let deadline: ContinuousClock.Instant?
+  let now: () -> ContinuousClock.Instant
   var records = [ObservedElement](), lines = [String](), seen = Set<AXUIElement>(),
     marks = [ScreenshotMark]()
   var focusedRef: String?, truncation = TruncationTracker(), emptyWebArea = false
@@ -741,7 +748,8 @@ struct Tree {
     markWindow: (root: AXUIElement, origin: CGPoint)?, hostPid: pid_t,
     predicate: WaitPredicate? = nil,
     refOffset: Int = 0, maxRecords: Int? = nil, visitLimit: Int? = nil,
-    deadline: ContinuousClock.Instant? = nil
+    deadline: ContinuousClock.Instant? = nil,
+    now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
   ) {
     self.projection = projection
     self.focused = focused
@@ -754,6 +762,7 @@ struct Tree {
     self.maxRecords = maxRecords ?? projection.maxElements
     self.visitLimit = visitLimit ?? projection.effectiveVisitLimit(hasPredicate: predicate != nil)
     self.deadline = deadline
+    self.now = now
   }
 
   mutating func checkBudget() -> Bool {
@@ -765,7 +774,7 @@ struct Tree {
       truncation.record(.visitLimit)
       return true
     }
-    if let deadline, ContinuousClock().now >= deadline {
+    if let deadline, now() >= deadline {
       truncation.record(.timeout)
       return true
     }
@@ -865,7 +874,7 @@ struct Tree {
           return false
         }
       }
-      if let deadline, ContinuousClock.now >= deadline {
+      if let deadline, now() >= deadline {
         truncation.record(.timeout)
         return false
       }
@@ -922,14 +931,10 @@ struct Tree {
       && Self.wrapperRoles.contains(role)
     let visible = !wrapper && (!projection.interactiveOnly || interactive)
     if visible {
-      projectedCount += 1
       let ref = "e\(refOffset + records.count + 1)"
       let markOrigin: CGPoint? =
         interactive ? markWindow.flatMap { CFEqual(el, $0.root) ? nil : $0.origin } : nil
       let frame = projection.includeBounds || markOrigin != nil ? axFrame(el) : nil
-      if let markOrigin, let bounds = frame?.measuredRelative(to: markOrigin) {
-        marks.append(ScreenshotMark(ref: ref, frame: bounds))
-      }
       let stored = StoredElement(
         el: el, role: role, enabled: enabled, secure: secure, inWebArea: inWeb,
         hostPid: hostPid, remoteBirths: &remoteBirths)
@@ -989,6 +994,14 @@ struct Tree {
         item["cmdModifiers"] = ax(el, kAXMenuItemCmdModifiersAttribute) as? NSNumber
         item["cmdVirtualKey"] = ax(el, kAXMenuItemCmdVirtualKeyAttribute) as? NSNumber
         item["cmdGlyph"] = ax(el, kAXMenuItemCmdGlyphAttribute) as? NSNumber
+      }
+      if predicate != nil, let deadline, now() >= deadline {
+        truncation.record(.timeout)
+        return false
+      }
+      projectedCount += 1
+      if let markOrigin, let bounds = frame?.measuredRelative(to: markOrigin) {
+        marks.append(ScreenshotMark(ref: ref, frame: bounds))
       }
       records.append(ObservedElement(ref: ref, stored: stored, fields: item))
       if isFocused { focusedRef = ref }
@@ -1179,8 +1192,28 @@ struct SurfaceObservation {
     return result
   }
 
-  func match(_ predicate: WaitPredicate) -> WaitMatch {
-    for record in records {
+  func match(
+    _ predicate: WaitPredicate, deadline: ContinuousClock.Instant? = nil,
+    now: () -> ContinuousClock.Instant = { ContinuousClock.now }
+  ) -> WaitMatch {
+    var effectiveTruncation = truncation
+    func timedOut() -> WaitMatch {
+      effectiveTruncation.record(.timeout)
+      return WaitMatch(
+        truncated: true,
+        truncatedReasons: effectiveTruncation.reasons,
+        visitedCount: visitedCount)
+    }
+    if effectiveTruncation.reasons.contains(.timeout) {
+      return timedOut()
+    }
+    if let deadline, now() >= deadline {
+      return timedOut()
+    }
+    for (index, record) in records.enumerated() {
+      if index > 0, let deadline, now() >= deadline {
+        return timedOut()
+      }
       guard let role = record["role"] as? String, predicate.accepts(role: role),
         let ref = record["ref"] as? String, let item = snapshot.elements[ref]
       else { continue }
@@ -1199,15 +1232,21 @@ struct SurfaceObservation {
         title: record["title"] as? String, desc: desc, id: identifier,
         value: value, enabled: item.stored.enabled)
       {
+        if let deadline, now() >= deadline {
+          return timedOut()
+        }
         var fields = record
         fields.removeValue(forKey: "ref")  // Refs are returned only with a retained observation.
         fields["value"] = value
         return WaitMatch(fields: fields, el: item.stored.el, visitedCount: visitedCount)
       }
     }
+    if let deadline, now() >= deadline {
+      return timedOut()
+    }
     return WaitMatch(
-      truncated: truncation.isTruncated,
-      truncatedReasons: truncation.reasons,
+      truncated: effectiveTruncation.isTruncated,
+      truncatedReasons: effectiveTruncation.reasons,
       visitedCount: visitedCount)
   }
 }
@@ -1838,7 +1877,8 @@ func snapshot(
     windowDocument: w.document, windowFrame: w.frame,
     windowElement: w.el, menuBar: menuRoot,
     elements: Dictionary(uniqueKeysWithValues: tree.records.map { ($0.ref, $0.stored) }),
-    root: root, projection: projection, records: tree.records, truncated: tree.truncated)
+    root: root, projection: projection, records: tree.records, truncated: tree.truncated,
+    truncatedReasons: tree.truncatedReasons)
   let id = store.retain(.window(observed))
   collectMarks?(tree.marks)
   let header =

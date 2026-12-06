@@ -50,5 +50,6 @@ nodeTest(
       stdout,
       /Passed offline walk budgets, truncation reasons, and waitMatch deadline checks/u,
     );
+    assert.match(stdout, /Passed offline timed-out AX diff checks/u);
   },
 );

@@ -404,7 +404,11 @@ const expandedFooter = (evidence: Evidence): string => {
       ? evidence
       : {
           ...evidence,
-          diff: { fromSnapshotId: diff.fromSnapshotId, baselineTruncated: diff.baselineTruncated },
+          diff: {
+            fromSnapshotId: diff.fromSnapshotId,
+            baselineTruncated: diff.baselineTruncated,
+            ...(diff.removalsUnknown === true ? { removalsUnknown: true } : {}),
+          },
         };
   return JSON.stringify(preview, null, 2);
 };
