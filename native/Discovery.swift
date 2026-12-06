@@ -84,9 +84,11 @@ func permissions(promptAccessibility: Bool, promptScreenCapture: Bool = false) -
 
 struct CGEntry {
   let id: CGWindowID, pid: pid_t, frame: CGRect, layer: Int, zOrder: Int, onScreen: Bool
-  static func inventory() -> [Self] {
+  let name: String?
+  static func inventory(onlyOnScreen: Bool = false) -> [Self] {
     let info =
-      CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
+      CGWindowListCopyWindowInfo(
+        [onlyOnScreen ? .optionOnScreenOnly : .optionAll, .excludeDesktopElements], kCGNullWindowID)
       as? [Object] ?? []
     return info.enumerated().compactMap { z, item in
       guard let pid = item[kCGWindowOwnerPID as String] as? pid_t,
@@ -97,7 +99,8 @@ struct CGEntry {
       else { return nil }
       return Self(
         id: id, pid: pid, frame: frame, layer: layer, zOrder: z,
-        onScreen: item[kCGWindowIsOnscreen as String] as? Bool ?? false)
+        onScreen: item[kCGWindowIsOnscreen as String] as? Bool ?? false,
+        name: item[kCGWindowName as String] as? String)
     }
   }
 }
@@ -540,34 +543,4 @@ func listDisplays() -> [Object] {
       "scaleFactor": screen.backingScaleFactor, "isMain": id == mainID,
     ]
   }
-}
-func list(_ p: Object) throws -> Object {
-  let access = try permissions(
-    promptAccessibility: p.flag("promptAccessibility"),
-    promptScreenCapture: p.flag("promptScreenCapture"))
-  let discovery = Discovery()
-  let kind = p["kind"] as? String
-  let apps = try p["app"] != nil || p["pid"] != nil ? [discovery.resolveApp(p)] : discovery.apps
-  var result: Object = ["permissions": access]
-  if try p.flag("includeApps", kind == nil || kind == "apps") {
-    result["apps"] = apps.map(discovery.appInfo)
-  }
-  if try p.flag("includeWindows", kind == nil || kind == "windows") {
-    try requireAX()
-    let minimized = try p.flag("includeMinimized", true)
-    var windows = [NativeWindow]()
-    var unavailable = [Object]()
-    for app in apps {
-      do { windows += try discovery.windows(app) } catch let e as RPCError {
-        if p["app"] != nil || p["pid"] != nil { throw e }
-        unavailable.append(["pid": app.processIdentifier, "error": e.json])
-      }
-    }
-    result["windows"] = windows.filter { minimized || !$0.minimized }.sorted {
-      ($0.cg?.zOrder ?? .max) < ($1.cg?.zOrder ?? .max)
-    }.map(\.json)
-    if !unavailable.isEmpty { result["unavailable"] = unavailable }
-  }
-  if try p.flag("includeDisplays", kind == "displays") { result["displays"] = listDisplays() }
-  return result
 }

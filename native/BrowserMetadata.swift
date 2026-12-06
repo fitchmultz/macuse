@@ -67,6 +67,13 @@ struct BrowserScan {
     self.now = now
   }
 
+  init(maxDepth: Int) {
+    self.maxDepth = max(maxDepth, 24)
+    self.maxElements = 4000
+    self.deadline = nil
+    self.now = { ContinuousClock.now }
+  }
+
   mutating func admit(_ el: AXUIElement, depth: Int) -> Bool {
     if depth > maxDepth {
       truncation.record(.maxDepth)
@@ -157,16 +164,17 @@ struct BrowserScan {
     return [
       "url": nullable(resolved.url), "urlSource": nullable(resolved.source),
       "webAreaUrls": webAreaUrls,
-      "tabs": tabs, "truncated": truncated,
+      "tabs": tabs, "truncated": truncated, "source": "ax",
     ]
   }
 }
 
-func browserMetadata(_ p: Object, _ window: NativeWindow) throws -> Object {
-  let (maxDepth, maxElements) = try axWalkLimits(p)
-  var scan = BrowserScan(maxDepth: maxDepth, maxElements: maxElements)
+func browserMetadata(
+  _ window: NativeWindow, maxDepth: Int = 24, scripting: Object = [:]
+) -> Object {
+  var scan = BrowserScan(maxDepth: maxDepth)
   scan.walk(window.el)
-  return scan.result(document: window.document)
+  return scan.result(document: window.document).merging(scripting) { _, scripted in scripted }
 }
 
 func browserActiveURL(
