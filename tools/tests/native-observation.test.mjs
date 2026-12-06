@@ -45,5 +45,10 @@ nodeTest(
     assert.match(stdout, /Passed offline AX process pins/u);
     assert.match(stdout, /Passed offline browser scan and window correlation/u);
     assert.match(stdout, /Passed remote sheet and window diagnostics/u);
+    assert.match(
+      stdout,
+      /Passed offline text matching, AXFilter, and AXProjection equality checks/u,
+    );
+    assert.match(stdout, /Passed offline WaitPredicate matchMode and strict validation checks/u);
   },
 );
