@@ -594,6 +594,84 @@ nodeTest(
   },
 );
 
+nodeTest("browser list flags are optional booleans sent to native discovery", async () => {
+  const { session, calls } = fixture({});
+  const list = toolByName.get("macuse_list");
+  for (const key of ["includeBrowserTabs", "promptAutomation"]) {
+    assert.deepEqual(list?.inputSchema.properties[key], { type: "boolean", default: false });
+    const result = await session.callTool("macuse_list", { [key]: "true" });
+    assert.equal(result.isError, true);
+  }
+  assert.equal(calls.length, 0);
+  const params = { includeBrowserTabs: true, promptAutomation: true, pid: 42 };
+  assert.equal((await session.callTool("macuse_list", params)).isError, false);
+  assert.deepEqual(calls[0]?.params, params);
+});
+
+nodeTest(
+  "window-pinned URL and close actions preserve their options and reject invalid variants",
+  async () => {
+    const { session, calls } = fixture({});
+    const url = "https://example.com/";
+    for (const params of [
+      { action: { type: "navigate_url", url: "" } },
+      { action: { type: "navigate_url", url, newTab: "true" } },
+      { action: { type: "open_url", url, windowId: "7" } },
+      { action: { type: "open_url", url, windowId: 0 } },
+      { action: { type: "open_url", url, newTab: true }, windowId: 7 },
+      { action: { type: "open_url", url, windowId: 7, application: "com.apple.Safari" } },
+      { action: { type: "open_url", url, windowId: 7 }, windowId: 8 },
+      { action: { type: "window_close", confirmSheet: "true" } },
+    ]) {
+      const result = await session.callTool("macuse_act", { ...approval, ...params });
+      assert.equal(result.details.macuse.outcome, "not_dispatched");
+    }
+    assert.equal(calls.length, 0);
+
+    for (const { action, ...target } of [
+      { action: { type: "navigate_url", url }, windowId: 7, observeAfter: true },
+      { action: { type: "navigate_url", url, newTab: true }, snapshotId: "pinned" },
+      { action: { type: "open_url", url, windowId: 7 }, observeAfter: true },
+      { action: { type: "open_url", url, windowId: 7, newTab: false } },
+      { action: { type: "open_url", url }, windowId: 7, observeAfter: true },
+      { action: { type: "window_close" }, windowId: 7 },
+      { action: { type: "window_close", confirmSheet: true }, windowId: 7 },
+    ]) {
+      const result = await session.callTool("macuse_act", { ...approval, ...target, action });
+      assert.equal(result.isError, false);
+      assert.deepEqual(calls.at(-1)?.params, {
+        ...approval,
+        ...target,
+        safetyNote: approval.safetyNote.trim(),
+        actions: [action],
+      });
+    }
+  },
+);
+
+nodeTest(
+  "verified close skips post-action image export without reporting false failure",
+  async () => {
+    const { session } = fixture({
+      steps: [
+        { type: "window_close", status: "ok", dispatched: true, closed: true, verified: true },
+      ],
+      completedCount: 1,
+      dispatched: true,
+      observationSkipped: "window_closed",
+    });
+    const result = await session.callTool("macuse_act", {
+      ...approval,
+      windowId: 7,
+      action: { type: "window_close" },
+      saveImagePath: "after-close.png",
+    });
+    assert.equal(result.isError, false);
+    assert.equal(result.details.macuse.observationSkipped, "window_closed");
+    assert.equal(result.details.macuse.savedImage, undefined);
+  },
+);
+
 nodeTest("browser metadata is forwarded for the pinned window without an AX snapshot", async () => {
   const browser = {
     url: "https://example.com/",

@@ -48,7 +48,11 @@ macuse launches the installed bundle through LaunchServices so Pi, CLI, and MCP 
    - From Pi/MCP/CLI, call `macuse_list` with `{"promptScreenCapture": true}`, or run `node tools/macuse-doctor.mjs --prompt`.
    - Enable **Macuse Helper** in **System Settings → Privacy & Security → Screen & System Audio Recording**.
    - If a helper was already running when Screen Recording was toggled, call `macuse_reset` with `{"restart": true}` so a fresh helper process picks up the grant.
-3. **Verify permissions:** Call `macuse_list` with `{"includeApps": false, "includeWindows": false}` and check `permissions.accessibility` and `permissions.screenCapture`.
+3. **Grant Automation (for pinned browser navigation or full tab URLs):**
+   - With the browser running, call `macuse_list` with `{"promptAutomation": true, "app": "com.apple.Safari", "includeWindows": false}` or run `macuse-doctor --prompt`. Substitute your browser's bundle ID.
+   - Approve the browser under **System Settings → Privacy & Security → Automation → Macuse Helper**. If you denied the prompt before, enable the browser there.
+   - Without Automation, tab discovery falls back to Accessibility and pinned navigation refuses. Ordinary reads do not prompt.
+4. **Verify permissions:** Call `macuse_list` with `{"includeApps": false, "includeWindows": false}` and check `permissions.accessibility` and `permissions.screenCapture`.
 
 Never edit TCC databases or bypass macOS privacy controls.
 

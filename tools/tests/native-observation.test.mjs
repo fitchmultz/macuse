@@ -26,6 +26,8 @@ nodeTest(
       repoPath("../../native/Protocol.swift"),
       repoPath("../../native/Discovery.swift"),
       repoPath("../../native/Accessibility.swift"),
+      repoPath("../../native/BrowserMetadata.swift"),
+      repoPath("../../native/BrowserScripting.swift"),
       repoPath("../../native/Observer.swift"),
       repoPath("../../native/ClipboardWorkspace.swift"),
       repoPath("../../native/Input.swift"),
@@ -41,6 +43,8 @@ nodeTest(
       /Passed primary, above, below and side-by-side display coordinates, AX state, shortcuts and Dock URLs/u,
     );
     assert.match(stdout, /Passed offline AX process pins/u);
+    assert.match(stdout, /Passed offline browser scan and window correlation/u);
+    assert.match(stdout, /Passed remote sheet and window diagnostics/u);
     assert.match(
       stdout,
       /Passed offline text matching, AXFilter, and AXProjection equality checks/u,

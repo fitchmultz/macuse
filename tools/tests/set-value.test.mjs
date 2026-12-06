@@ -25,6 +25,8 @@ nodeTest(
       `${process.arch === "arm64" ? "arm64" : "x86_64"}-apple-macosx14.0`,
       repoPath("../../native/Protocol.swift"),
       repoPath("../../native/Discovery.swift"),
+      repoPath("../../native/BrowserMetadata.swift"),
+      repoPath("../../native/BrowserScripting.swift"),
       repoPath("../../native/Accessibility.swift"),
       repoPath("../../native/Observer.swift"),
       repoPath("../../native/ClipboardWorkspace.swift"),
