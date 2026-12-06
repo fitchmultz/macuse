@@ -40,6 +40,7 @@ const promptSnippets = new Map([
 
 interface MacuseRuntime {
   getSession: () => Promise<MacuseSession>;
+  getExistingSession: () => Promise<MacuseSession | undefined>;
   stop: () => Promise<void>;
   status: () => ReturnType<MacuseSession["status"]> | undefined;
 }
@@ -78,11 +79,10 @@ const resolveExecutionCwd = (pi: ExtensionAPI, ctx: ExtensionContext): Execution
   return parseDirectoryReply(request.result);
 };
 
-const notDispatchedResult = (tool: string, message: string): MacuseResult => ({
-  content: [{ type: "text", text: message }],
-  isError: true,
-  details: { macuse: { tool, isError: true, dispatched: false, outcome: "not_dispatched" } },
-});
+const notDispatchedResult = async (tool: string, message: string): Promise<MacuseResult> => {
+  const { failureResult } = await import("../lib/macuse-session.mjs");
+  return failureResult(tool, message, "not_dispatched");
+};
 
 const registerOwnedTools = (pi: ExtensionAPI, runtime: MacuseRuntime): void => {
   for (const spec of tools) {
@@ -91,6 +91,7 @@ const registerOwnedTools = (pi: ExtensionAPI, runtime: MacuseRuntime): void => {
       label: spec.name,
       description: spec.description,
       parameters: Type.Unsafe<Record<string, unknown>>(spec.inputSchema),
+      outputSchema: Type.Unsafe<Record<string, unknown>>(spec.outputSchema),
       exposure: spec.exposure ?? "direct",
       annotations: spec.annotations,
       constrainedSampling: { type: "json_schema", strict: "prefer" },
@@ -106,11 +107,12 @@ const registerOwnedTools = (pi: ExtensionAPI, runtime: MacuseRuntime): void => {
         }
         const session = await runtime.getSession();
         const result = await session.callTool(spec.name, params, { signal, cwd: directory.cwd });
-        if (
-          MACUSE_IMAGE_TOOLS.has(spec.name) &&
-          result.content.some((part) => part.type === "image")
-        ) {
-          result.details.macuse.originalContent = result.content;
+        if (MACUSE_IMAGE_TOOLS.has(spec.name)) {
+          const image = result.content.find((part) => part.type === "image");
+          if (image !== undefined) {
+            result.structuredContent.image = image;
+            result.details.macuse.originalContent = result.content;
+          }
         }
         return result;
       },
@@ -309,6 +311,21 @@ const createRuntime = (): MacuseRuntime => {
       session = current;
       return current;
     },
+    getExistingSession: async () => {
+      if (stopping !== undefined) {
+        await stopping;
+      }
+      if (pending === undefined) {
+        return;
+      }
+      const owned = pending;
+      const current = await owned;
+      if (owned !== pending) {
+        return;
+      }
+      session = current;
+      return current;
+    },
     stop,
     status: () => session?.status(),
   };
@@ -340,7 +357,14 @@ const registerCommands = (pi: ExtensionAPI, runtime: MacuseRuntime): void => {
   pi.registerCommand("macuse-reset", {
     description: "Clear held snapshots without undoing GUI actions",
     handler: async (_args, ctx) => {
-      const result = await (await runtime.getSession()).reset();
+      const current = await runtime.getExistingSession();
+      if (current === undefined) {
+        if (ctx.hasUI) {
+          ctx.ui.notify("macuse is stopped; no snapshots to clear.", "info");
+        }
+        return;
+      }
+      const result = await current.reset();
       if (ctx.hasUI) {
         ctx.ui.notify(
           sanitizeMultilineText(

@@ -12,7 +12,11 @@ import {
   resizeImage,
 } from "@earendil-works/pi-coding-agent";
 import { TuiMainScreen } from "@earendil-works/pi-tui";
-import { restoreMacuseImages, retainMacuseOriginals } from "../../lib/pi-images.mjs";
+import {
+  canRestoreMacuseImages,
+  restoreMacuseImages,
+  retainMacuseOriginals,
+} from "../../lib/pi-images.mjs";
 import { tools as specs } from "../../lib/tools.mjs";
 import { NativeClient } from "../../lib/native-client.mjs";
 
@@ -89,7 +93,7 @@ const mac = { skip: process.platform !== "darwin" };
  * The tool surfaces the fixture reads. `execute` models the trailing-optional
  * runtime signature the tests call.
  *
- * @typedef {{ name: string, exposure?: string, parameters: SchemaMock, executionMode?: string, constrainedSampling?: unknown, discovery?: boolean | undefined, promptGuidelines?: string[] | undefined, renderCall?: ToolRenderers["renderCall"], renderResult?: ToolRenderers["renderResult"], execute: (id: string, input: Record<string, unknown>, signal: undefined, update: undefined, ctx: {cwd: string, sessionManager?: unknown}) => Promise<{ isError: boolean, content: ContentMock[], details: Record<string, unknown> }> }} RegisteredToolMock
+ * @typedef {{ name: string, exposure?: string, parameters: SchemaMock, outputSchema: SchemaMock, executionMode?: string, constrainedSampling?: unknown, discovery?: boolean | undefined, promptGuidelines?: string[] | undefined, renderCall?: ToolRenderers["renderCall"], renderResult?: ToolRenderers["renderResult"], execute: (id: string, input: Record<string, unknown>, signal: undefined, update: undefined, ctx: {cwd: string, sessionManager?: unknown}) => Promise<import("../../lib/macuse-session.mjs").MacuseResult> }} RegisteredToolMock
  */
 /** @typedef {(event?: unknown, ctx?: unknown) => unknown} ExtensionHandlerMock */
 /**
@@ -189,6 +193,7 @@ nodeTest("Pi registers five direct tools and three deferred recording tools", ma
         assert.fail(`missing tool: ${spec.name}`);
       }
       assert.deepEqual(JSON.parse(JSON.stringify(tool.parameters)), spec.inputSchema);
+      assert.deepEqual(JSON.parse(JSON.stringify(tool.outputSchema)), spec.outputSchema);
       assert.equal(tool.parameters.type, "object");
       assert.equal(tool.parameters.anyOf, undefined);
       assert.equal(tool.parameters.oneOf, undefined);
@@ -327,6 +332,15 @@ nodeTest("relative screenshot exports follow the current Pi tool directory", mac
       { cwd },
     );
     assert.equal(result.isError, false);
+    const image = result.content.find((part) => part.type === "image");
+    assert.deepEqual(image, { type: "image", data, mimeType: "image/png" });
+    assert.equal(result.structuredContent.image, image);
+    assert.deepEqual(result.structuredContent.screenshot, {
+      mimeType: "image/png",
+      width: 1,
+      height: 1,
+    });
+    assert.equal(result.structuredContent.savedImage?.path, join(cwd, "window.png"));
     assert.deepEqual(await readFile(join(cwd, "window.png")), Buffer.from(data, "base64"));
   }
 });
@@ -412,6 +426,9 @@ nodeTest(
       assert.equal(refused.isError, true);
       assert.equal(pick(refused, "details", "macuse", "dispatched"), false);
       assert.equal(pick(refused, "details", "macuse", "outcome"), "not_dispatched");
+      assert.equal(refused.structuredContent.dispatched, false);
+      assert.equal(refused.structuredContent.outcome, "not_dispatched");
+      assert.equal(refused.structuredContent.error?.message, pick(refused, "content", 0, "text"));
       if ("error" in badReply && typeof badReply.error === "string") {
         assert.equal(pick(refused, "content", 0, "text"), badReply.error);
       }
@@ -711,6 +728,126 @@ nodeTest("wait cards show the surface or child role and flag incomplete timeout 
   );
   assert.match(child, /window_present.*AXSheet/);
   assert.doesNotMatch(child, /\[truncated\]/);
+});
+
+nodeTest("observe and wait cards render role, query/text, and non-default matchMode", () => {
+  const obsExact = renderCard(
+    "macuse_observe",
+    { windowId: 7, role: "AXButton", query: "Save", matchMode: "exact" },
+    { content: [], details: { macuse: { window: { windowId: 7 } } }, isError: false },
+    { width: 100 },
+  );
+  assert.match(obsExact, /AXButton exact:"Save"/);
+
+  const obsContains = renderCard(
+    "macuse_observe",
+    { scope: "dock", role: "AXDockItem", query: "Finder", matchMode: "contains" },
+    { content: [], details: { macuse: { scope: "dock", elements: [] } }, isError: false },
+    { width: 100 },
+  );
+  assert.match(obsContains, /Dock AXDockItem "Finder"/);
+  assert.doesNotMatch(obsContains, /contains:/);
+
+  const waitExact = renderCard(
+    "macuse_wait",
+    {
+      windowId: 7,
+      condition: { kind: "element_present", role: "AXButton", text: "Save", matchMode: "exact" },
+    },
+    { content: [], details: { macuse: { matched: true } }, isError: false },
+    { width: 100 },
+  );
+  assert.match(waitExact, /element_present AXButton exact:"Save"/);
+
+  const waitPrefix = renderCard(
+    "macuse_wait",
+    {
+      scope: "menus",
+      condition: { kind: "element_enabled", text: "Export", matchMode: "prefix" },
+    },
+    { content: [], details: { macuse: { matched: true } }, isError: false },
+    { width: 100 },
+  );
+  assert.match(waitPrefix, /open menus element_enabled prefix:"Export"/);
+
+  const obsEmpty = renderCard(
+    "macuse_observe",
+    { windowId: 7, query: "" },
+    { content: [], details: { macuse: { window: { windowId: 7 } } }, isError: false },
+    { width: 100 },
+  );
+  assert.match(obsEmpty, /""/);
+
+  const waitEmpty = renderCard(
+    "macuse_wait",
+    { windowId: 7, condition: { kind: "element_present", text: "", matchMode: "exact" } },
+    { content: [], details: { macuse: { matched: false } }, isError: false },
+    { width: 100 },
+  );
+  assert.match(waitEmpty, /element_present exact:""/);
+
+  const obsPadded = renderCard(
+    "macuse_observe",
+    { windowId: 7, role: "AXButton", query: " Save ", matchMode: "exact" },
+    { content: [], details: { macuse: { window: { windowId: 7 } } }, isError: false },
+    { width: 100 },
+  );
+  assert.match(obsPadded, /AXButton exact:" Save "/);
+
+  const obsOmitted = renderCard(
+    "macuse_observe",
+    { windowId: 7 },
+    { content: [], details: { macuse: { window: { windowId: 7 } } }, isError: false },
+    { width: 100 },
+  );
+  assert.doesNotMatch(obsOmitted, /""/);
+
+  const obsFilteredDiff = renderCard(
+    "macuse_observe",
+    {
+      windowId: 7,
+      diffFromSnapshotId: "s1",
+      role: "AXButton",
+      query: "Save",
+      matchMode: "exact",
+    },
+    { content: [], details: { macuse: { window: { windowId: 7 } } }, isError: false },
+    { width: 100 },
+  );
+  assert.match(obsFilteredDiff, /AX diff AXButton exact:"Save"/);
+
+  const obsFilteredTextSlice = renderCard(
+    "macuse_observe",
+    {
+      windowId: 7,
+      snapshotId: "s1",
+      rootRef: "e1",
+      textRange: { location: 0, length: 12 },
+      role: "AXButton",
+      query: "Save",
+      matchMode: "exact",
+    },
+    { content: [], details: { macuse: { window: { windowId: 7 } } }, isError: false },
+    { width: 120 },
+  );
+  assert.match(obsFilteredTextSlice, /text e1 0\.\.12 AXButton exact:"Save"/);
+
+  const obsNoAxTextSlice = renderCard(
+    "macuse_observe",
+    {
+      windowId: 7,
+      snapshotId: "s1",
+      rootRef: "e1",
+      textRange: { location: 0, length: 12 },
+      includeAx: false,
+      role: "AXButton",
+      query: "Save",
+    },
+    { content: [], details: { macuse: { window: { windowId: 7 } } }, isError: false },
+    { width: 120 },
+  );
+  assert.match(obsNoAxTextSlice, /text e1 0\.\.12/);
+  assert.doesNotMatch(obsNoAxTextSlice, /AXButton/);
 });
 
 nodeTest("extras cards show the scope, item count, and owner without window metadata", () => {
@@ -1018,11 +1155,82 @@ for (const toolName of ["macuse_observe", "macuse_act", "macuse_reset"]) {
 }
 nodeTest("text-only turns return synchronously without opening the journal", mac, () => {
   const handlers = extensionFixture().handlers;
-  const ctx = { model: { id: "gpt-6-astra", api: "openai-responses" }, sessionManager: {} };
+  const ctx = {
+    model: { id: "gpt-6-astra", api: "openai-responses", input: ["text", "image"] },
+    sessionManager: {},
+  };
   const message = { role: "user", content: [{ type: "text", text: "hello" }] };
   assert.equal(handlers.get("message_end")?.({ message }, ctx), undefined);
   assert.equal(handlers.get("context_with_system")?.({ messages: [message] }, ctx), undefined);
 });
+
+nodeTest(
+  "canRestoreMacuseImages matches vision-capable OpenAI Responses API models and rejects others",
+  () => {
+    for (const api of ["openai-responses", "openai-codex-responses", "azure-openai-responses"]) {
+      for (const id of [
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6.2-astra",
+        "gpt-daybreak-blue-latest",
+      ]) {
+        assert.equal(
+          canRestoreMacuseImages({ id, api, input: ["text", "image"] }),
+          true,
+          `${id} on ${api}`,
+        );
+      }
+      assert.equal(
+        canRestoreMacuseImages({ id: "gpt-6.2-sol", api, input: ["text"] }),
+        false,
+        `text-only on ${api}`,
+      );
+      assert.equal(
+        canRestoreMacuseImages({ id: "gpt-6.2-sol", api }),
+        false,
+        `missing input on ${api}`,
+      );
+    }
+    for (const model of [
+      { id: "claude-sonnet-4-5", api: "anthropic-messages", input: ["text", "image"] },
+      { id: "gemini-2.5-pro", api: "google-generative-ai", input: ["text", "image"] },
+      { id: "gpt-6.2-sol", api: "openai-completions", input: ["text", "image"] },
+      undefined,
+      null,
+    ]) {
+      assert.equal(canRestoreMacuseImages(model), false);
+    }
+  },
+);
+
+nodeTest(
+  "idle /macuse-reset notifies without creating a session or starting helper",
+  mac,
+  async () => {
+    const f = extensionFixture();
+    const resetCommand = f.commands.get("macuse-reset");
+    const statusCommand = f.commands.get("macuse-status");
+    if (resetCommand === undefined || statusCommand === undefined) {
+      assert.fail("missing macuse commands");
+    }
+    /** @type {{ text: string, level: string }[]} */
+    const notices = [];
+    const ctx = {
+      hasUI: true,
+      ui: {
+        notify: (/** @type {string} */ value, /** @type {string} */ level) => {
+          notices.push({ text: value, level });
+        },
+      },
+    };
+    await resetCommand.handler("", ctx);
+    await statusCommand.handler("", ctx);
+    assert.deepEqual(notices, [
+      { text: "macuse is stopped; no snapshots to clear.", level: "info" },
+      { text: "macuse is stopped; starts on first tool call.", level: "info" },
+    ]);
+  },
+);
 
 /**
  * @param {string} data
@@ -1112,10 +1320,14 @@ const output = [
 ];
 
 nodeTest(
-  "Astra restores only matching retained macuse images and removes only its obsolete resize note",
+  "Responses vision models restore only matching retained macuse images and remove only obsolete resize notes",
   () => {
-    const models = ["gpt-6-astra", "gpt-6.2-astra"].flatMap((id) =>
-      ["openai-responses", "openai-codex-responses"].map((api) => ({ id, api })),
+    const models = ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.2-astra"].flatMap((id) =>
+      ["openai-responses", "openai-codex-responses", "azure-openai-responses"].map((api) => ({
+        id,
+        api,
+        input: ["text", "image"],
+      })),
     );
     for (const model of models) {
       const { api } = model;
@@ -1163,8 +1375,17 @@ nodeTest(
         }
         assert.equal(
           restoreMacuseImages(payload, new Map([["call_one", entry.message]]), {
-            id: "other-model",
+            id: "text-only-model",
             api,
+            input: ["text"],
+          }),
+          undefined,
+        );
+        assert.equal(
+          restoreMacuseImages(payload, new Map([["call_one", entry.message]]), {
+            id: model.id,
+            api: "openai-completions",
+            input: ["text", "image"],
           }),
           undefined,
         );
@@ -1205,9 +1426,12 @@ nodeTest(
       },
     };
     /**
-     * @type {{ sessionManager: Record<string, unknown>, model: { id: string, api: string, inputLimits?: { images: { resize: { maxWidth: number } } } } }}
+     * @type {{ sessionManager: Record<string, unknown>, model: { id: string, api: string, input?: string[], inputLimits?: { images: { resize: { maxWidth: number } } } } }}
      */
-    const ctx = { sessionManager: sm, model: { id: "other", api: "openai-responses" } };
+    const ctx = {
+      sessionManager: sm,
+      model: { id: "claude-sonnet-4-5", api: "anthropic-messages", input: ["text", "image"] },
+    };
     const payload = { input: [{ type: "function_call_output", call_id: "call_one", output }] };
     const contextHandler = f.handlers.get("context_with_system");
     const requestHandler = f.handlers.get("before_provider_request");
@@ -1311,7 +1535,8 @@ nodeTest(
     };
     await runNonTargetPass();
     assert.equal(projections + reads, 0, "non-target models must not touch history");
-    ctx.model.id = "gpt-6-astra";
+    ctx.model.id = "gpt-6.2-sol";
+    ctx.model.api = "openai-responses";
     assert.equal(
       pick(await request(), "input", 0, "output", 1, "image_url"),
       `data:image/png;base64,${originalBytes}`,
@@ -1345,7 +1570,7 @@ nodeTest(
     const restored = restoreMacuseImages(
       { input: [{ type: "custom_tool_call_output", call_id: "call_one", output }] },
       new Map([["call_one", message]]),
-      { id: "gpt-6-astra", api: "openai-responses" },
+      { id: "gpt-6.2-sol", api: "openai-responses", input: ["text", "image"] },
     );
     assert.equal(pick(restored, "input", 0, "output", 0, "text"), "Observed");
     assert.equal(
@@ -1364,7 +1589,7 @@ nodeTest(
           ],
         },
         new Map([["call_one", message]]),
-        { id: "gpt-6-astra", api: "openai-responses" },
+        { id: "gpt-6.2-sol", api: "openai-responses", input: ["text", "image"] },
       ),
       undefined,
     );
@@ -1446,7 +1671,7 @@ nodeTest(
         ],
       },
       new Map([["call_two", message]]),
-      { id: "gpt-6-astra", api: "openai-responses" },
+      { id: "gpt-6.2-sol", api: "openai-responses", input: ["text", "image"] },
     );
     assert.deepEqual(
       [0, 1, 2, 3].map((i) =>
@@ -1460,13 +1685,13 @@ nodeTest(
   },
 );
 for (const toolName of ["macuse_observe", "macuse_act", "macuse_wait"]) {
-  nodeTest(`Astra restores a host-resized ${toolName} image`, async () => {
+  nodeTest(`Responses vision model restores a host-resized ${toolName} image`, async () => {
     const message = { ...structuredClone(entry.message), toolName };
     await retainMacuseOriginals(message);
     const restored = restoreMacuseImages(
       { input: [{ type: "function_call_output", call_id: "call_one", output }] },
       new Map([["call_one", message]]),
-      { id: "gpt-6-astra", api: "openai-responses" },
+      { id: "gpt-6.2-sol", api: "openai-responses", input: ["text", "image"] },
     );
     assert.equal(
       pick(restored, "input", 0, "output", 1, "image_url"),

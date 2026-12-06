@@ -12,6 +12,22 @@ In Pi on macOS:
 
 In MCP (`tools/macuse-mcp.mjs`), all eight tools are exposed directly. `MacuseHelper.app` starts only when a tool call needs it.
 
+## Structured results
+
+All eight tools publish an `outputSchema`. MCP clients get the matching result in `structuredContent`; Pi codemode returns that object directly from `tools.macuse_*()`. It includes tool-specific data such as `windows`, `snapshotId`, or `observation`, and carries `isError`, `error`, `dispatched`, `outcome`, `steps`, `completedCount`, `totalCount`, and `savedImage` even on error. A `null` value means the field is unknown or does not apply. An empty `steps` array means no steps were reported; it does not prove nothing ran. Check the outcome before continuing an action batch, and never replay a dispatched or unknown-outcome action automatically.
+
+In Pi codemode, display a capture without exporting it with `saveImagePath` or reading it back:
+
+```js
+const res = await tools.macuse_observe({ windowId: 412, screenshot: true });
+if (res.isError) text(res.error.message);
+if (res.image) image(res.image);
+```
+
+`macuse_observe`, `macuse_act`, and `macuse_wait` can return `image` in Pi codemode. In MCP the image bytes appear only in the `content` image block. Read the `screenshot` metadata and `savedImage` file information from `structuredContent`.
+
+When an MCP reply nears the stdio limit, the server removes duplicate metadata and text. If the reply still cannot fit, it may omit the inline screenshot or verbose observation details and report what was omitted in `structuredContent.mcpNotice`. Action dispatch, outcome, and step status remain available even when the screenshot or other details are omitted. An omission does not mean the action failed or is safe to retry.
+
 ## 1. `macuse_list`
 
 List running applications (`.regular` and `.accessory`, including Dock, Control Center, Notification Center, Menu Bar extras, and Spotlight), Accessibility windows, displays, and permission status.
@@ -39,35 +55,37 @@ Display `frame` and `visibleFrame` use global top-left logical points, the same 
 
 Inspect a pinned window (including sheets and popovers), an app's menu bar, a display, a non-window Accessibility surface, or one explicitly requested clipboard representation. Pass `windowId`, `pid`, `app`, `displayId`, or set `scope` to `"display"`, `"extras"`, `"dock"`, `"notifications"`, `"menus"`, or `"clipboard"`. Window observations can include browser metadata.
 
-| Parameter                | Type    | Default    | Notes                                                                                                       |
-| ------------------------ | ------- | ---------- | ----------------------------------------------------------------------------------------------------------- |
-| `windowId`               | integer | —          | Preferred exact window target (required to target `AXSheet` or `AXPopover` child surfaces).                 |
-| `pid` / `app`            | int/str | —          | Target app's single non-minimized top-level `AXWindow` (fails with `ambiguous_target` if multiple match).   |
-| `displayId`              | integer | main       | Target a specific display. `scope: "display"` without an ID uses the main display.                          |
-| `scope`                  | string  | `"window"` | `"window"`, `"menubar"`, `"display"`, `"extras"`, `"dock"`, `"notifications"`, `"menus"`, or `"clipboard"`. |
-| `includeAx`              | boolean | `true`     | Walk the AX tree and retain a `snapshotId` with `e1..eN` refs.                                              |
-| `includeBrowserMetadata` | boolean | `false`    | Return `window.browser` for a window only. Works with `includeAx: false`.                                   |
-| `compact`                | boolean | `true`     | Collapse anonymous single-child `AXGroup`/`AXSplitGroup`/`AXScrollArea` wrappers.                           |
-| `interactiveOnly`        | boolean | `false`    | Keep only interactive controls (buttons, inputs, links, tabs, menu items, etc.).                            |
-| `includeBounds`          | boolean | `false`    | Include `frame` (`{ x, y, width, height }`) on each element record and text line.                           |
-| `query`                  | string  | —          | Case-insensitive substring filter over `title`, `description`, `identifier`, `role`, `value`.               |
-| `rootRef`                | string  | —          | Scope the AX walk to a subtree from an earlier `snapshotId` (requires `snapshotId`).                        |
-| `snapshotId`             | string  | —          | Previous snapshot ID for `rootRef`, `textRange`, or `cropRef`.                                              |
-| `textRange`              | object  | —          | Read a UTF-16 slice `{ location, length }` from `rootRef` (`window` scope only; never reads secure fields). |
-| `diffFromSnapshotId`     | string  | —          | Compare fresh window or menu bar AX records with those from this retained snapshot.                         |
-| `maxDepth`               | integer | `24`       | Maximum AX walk depth (`1`–`60`).                                                                           |
-| `maxElements`            | integer | `600`      | Maximum returned AX refs or visited browser scan elements (`1`–`2000`).                                     |
-| `enableManualAX`         | boolean | `false`    | Sets `AXManualAccessibility` on the target app (auto-enabled on empty Chromium/Electron `AXWebArea`).       |
-| `screenshot`             | boolean | `false`    | Capture via ScreenCaptureKit without raising the window (`showsCursor = false`).                            |
-| `cropRef`                | string  | —          | Crop to a ref from an earlier window `snapshotId`. Can be used with `includeAx: false`.                     |
-| `cropRect`               | object  | —          | Crop to `{ x, y, width, height }` in top-left window- or display-local logical points.                      |
-| `annotate`               | boolean | `false`    | Label interactive controls with refs from the new window AX tree. Requires AX in this observation.          |
-| `screenshotFormat`       | string  | `"jpeg"`   | `"jpeg"` or `"png"`.                                                                                        |
-| `screenshotQuality`      | number  | `0.85`     | JPEG compression quality (`0.1`–`1`).                                                                       |
-| `maxImageDimension`      | integer | `1920`     | Maximum pixel width/height (`256`–`4096`).                                                                  |
-| `ocr`                    | boolean | `false`    | Run Apple Vision OCR (`.accurate`); returns `{ text, confidence, frame, center }` in logical points.        |
-| `saveImagePath`          | string  | —          | Save the returned PNG/JPEG to a private (`0o600`) file without overwriting.                                 |
-| `timeoutMs`              | integer | —          | Optional RPC deadline in milliseconds (`>= 1`).                                                             |
+| Parameter                | Type    | Default      | Notes                                                                                                                                                                                             |
+| ------------------------ | ------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `windowId`               | integer | —            | Preferred exact window target (required to target `AXSheet` or `AXPopover` child surfaces).                                                                                                       |
+| `pid` / `app`            | int/str | —            | Target app's single non-minimized top-level `AXWindow` (fails with `ambiguous_target` if multiple match).                                                                                         |
+| `displayId`              | integer | main         | Target a specific display. `scope: "display"` without an ID uses the main display.                                                                                                                |
+| `scope`                  | string  | `"window"`   | `"window"`, `"menubar"`, `"display"`, `"extras"`, `"dock"`, `"notifications"`, `"menus"`, or `"clipboard"`.                                                                                       |
+| `includeAx`              | boolean | `true`       | Walk the AX tree and retain a `snapshotId` with `e1..eN` refs.                                                                                                                                    |
+| `includeBrowserMetadata` | boolean | `false`      | Return `window.browser` for a window only. Works with `includeAx: false`.                                                                                                                         |
+| `compact`                | boolean | `true`       | Collapse anonymous single-child `AXGroup`/`AXSplitGroup`/`AXScrollArea` wrappers.                                                                                                                 |
+| `interactiveOnly`        | boolean | `false`      | Keep only interactive controls (buttons, inputs, links, tabs, menu items, etc.).                                                                                                                  |
+| `includeBounds`          | boolean | `false`      | Include `frame` (`{ x, y, width, height }`) on each element record and text line.                                                                                                                 |
+| `query`                  | string  | —            | Case-insensitive filter over each attribute (`title`, `description`, `identifier`, `role`, `subrole`, `value`, plus surface-specific fields on `extras`/`dock`/`menus`), governed by `matchMode`. |
+| `role`                   | string  | —            | Filter AX elements by exact `AXRole` (for example, `"AXButton"`). Applies across all AX scopes.                                                                                                   |
+| `matchMode`              | string  | `"contains"` | How `query` matches each candidate attribute: `"contains"`, `"exact"`, or `"prefix"` (case-insensitive).                                                                                          |
+| `rootRef`                | string  | —            | Scope the AX walk to a subtree from an earlier `snapshotId` (requires `snapshotId`).                                                                                                              |
+| `snapshotId`             | string  | —            | Previous snapshot ID for `rootRef`, `textRange`, or `cropRef`.                                                                                                                                    |
+| `textRange`              | object  | —            | Read a UTF-16 slice `{ location, length }` from `rootRef` (`window` scope only; never reads secure fields).                                                                                       |
+| `diffFromSnapshotId`     | string  | —            | Compare fresh window or menu bar AX records with those from this retained snapshot.                                                                                                               |
+| `maxDepth`               | integer | `24`         | Maximum AX walk depth (`1`–`60`).                                                                                                                                                                 |
+| `maxElements`            | integer | `600`        | Maximum returned AX refs or visited browser scan elements (`1`–`2000`).                                                                                                                           |
+| `enableManualAX`         | boolean | `false`      | Sets `AXManualAccessibility` on the target app (auto-enabled on empty Chromium/Electron `AXWebArea`).                                                                                             |
+| `screenshot`             | boolean | `false`      | Capture via ScreenCaptureKit without raising the window (`showsCursor = false`).                                                                                                                  |
+| `cropRef`                | string  | —            | Crop to a ref from an earlier window `snapshotId`. Can be used with `includeAx: false`.                                                                                                           |
+| `cropRect`               | object  | —            | Crop to `{ x, y, width, height }` in top-left window- or display-local logical points.                                                                                                            |
+| `annotate`               | boolean | `false`      | Label interactive controls with refs from the new window AX tree. Requires AX in this observation.                                                                                                |
+| `screenshotFormat`       | string  | `"jpeg"`     | `"jpeg"` or `"png"`.                                                                                                                                                                              |
+| `screenshotQuality`      | number  | `0.85`       | JPEG compression quality (`0.1`–`1`).                                                                                                                                                             |
+| `maxImageDimension`      | integer | `1920`       | Maximum pixel width/height (`256`–`4096`).                                                                                                                                                        |
+| `ocr`                    | boolean | `false`      | Run Apple Vision OCR (`.accurate`); returns `{ text, confidence, frame, center }` in logical points.                                                                                              |
+| `saveImagePath`          | string  | —            | Save the returned PNG/JPEG to a private (`0o600`) file without overwriting.                                                                                                                       |
+| `timeoutMs`              | integer | —            | Optional RPC deadline in milliseconds (`>= 1`).                                                                                                                                                   |
 
 ```json
 {
@@ -110,13 +128,15 @@ Inspect a pinned window (including sheets and popovers), an app's menu bar, a di
 
 Use only `scope`, `clipboard`, `safetyNote`, and optional `timeoutMs` for a clipboard read. The helper reads only the requested representation, without AX, screenshots or a window. `clipboard.itemIndex` is zero-based. Text, HTML, RTF and PNG default to item 0. Without an index, `fileURLs` returns ordered URL/path references from all file items without opening them.
 
-Text, HTML, and file references arrive as a separate JSON text block (`clipboardData`), outside the evidence footer. For `rtf` and `png`, provide `clipboard.outputPath` as an absolute or tilde-prefixed path in an existing directory. The helper exports exact bytes to a new private file; `artifact` reports its path, byte count, SHA-256, and (PNG only) dimensions.
+Text, HTML, and file references arrive as a separate JSON text block (`clipboardData`), outside the evidence footer. In MCP, read the value from `structuredContent.clipboardData`. The MCP server budgets the complete serialized reply against the stdio limit: when both copies would exceed the budget, it drops `_meta` and replaces the inline text copy with a pointer to `structuredContent`; if `structuredContent.clipboardData` alone cannot fit, the server omits the payload and reports the omission in `structuredContent.mcpNotice`.
+
+For `rtf` and `png`, provide `clipboard.outputPath` as an absolute or tilde-prefixed path in an existing directory. The helper exports exact bytes to a new private file; `artifact` reports its path, byte count, SHA-256, and (PNG only) dimensions.
 
 Metadata includes `changeCount`, `itemCount`, and macOS clipboard `accessBehavior`: `default`, `ask`, `always_allow`, `always_deny`, or `unavailable`. A denied read returns `permission_denied`; a missing representation returns `target_not_found`; failed retrieval returns `action_failed`; a concurrent clipboard change returns `target_changed`.
 
 ### Compare two AX observations
 
-After a full `macuse_observe`, pass its `snapshotId` as `diffFromSnapshotId` on a new call for the same window, scope, and AX projection. Reuse `compact`, `interactiveOnly`, `includeBounds`, `query`, `maxDepth`, and `maxElements`; omitted defaults match their explicit values. For a subtree, `rootRef` and `snapshotId` must resolve to the same AX element as the baseline root, even if its ref was renumbered. Diffs are unavailable for non-window AX scopes (`extras`, `dock`, `notifications`, `menus`), display observations (including `displayId`), or `includeAx: false`.
+After a full `macuse_observe`, pass its `snapshotId` as `diffFromSnapshotId` on a new call for the same window, scope, and AX projection. Reuse `compact`, `interactiveOnly`, `includeBounds`, `query`, `role`, `matchMode`, `maxDepth`, and `maxElements`; omitted defaults match their explicit values. For a subtree, `rootRef` and `snapshotId` must resolve to the same AX element as the baseline root, even if its ref was renumbered. Diffs are unavailable for non-window AX scopes (`extras`, `dock`, `notifications`, `menus`), display observations (including `displayId`), or `includeAx: false`.
 
 The helper walks the tree again and returns the new `window`, `snapshotId`, `focusedRef`, and `truncated`. `diff` replaces `elements`:
 
@@ -268,7 +288,7 @@ Check a window or Accessibility condition immediately and return the requested o
 | `windowId` / `pid` / `app` | int/str | —        | Target window/app (inherits from `snapshotId` or `condition.snapshotId` when omitted).                  |
 | `snapshotId`               | string  | —        | Retained window or surface snapshot ID to pin the target, infer `scope`, or resolve `condition.ref`.    |
 | `scope`                    | string  | `window` | `window`, `extras`, `dock`, `notifications`, or `menus`. A retained surface snapshot implies its scope. |
-| `condition`                | object  | required | `{ kind, text?, role?, title?, value?, ref?, snapshotId? }`                                             |
+| `condition`                | object  | required | `{ kind, text?, matchMode?, role?, title?, value?, ref?, snapshotId? }`                                 |
 | `timeoutMs`                | integer | `10000`  | Wait deadline (`1`–`120000` ms).                                                                        |
 | `intervalMs`               | integer | `150`    | Fallback polling interval (`50`–`5000` ms).                                                             |
 | `includeAx`                | boolean | `true`   | Return fresh AX snapshot when matched.                                                                  |
@@ -285,7 +305,7 @@ Supported `condition.kind` values (8):
 - `window_absent` — Target window is not found.
 - `title_contains` — Window `title` contains `condition.text`.
 - `document_contains` — Window `document` contains `condition.text`.
-- `element_present` — An element matches `role`/`title`/`text` (and `ref` + `snapshotId` if provided).
+- `element_present` — An element matches `role`/`title`/`text` (and `ref` + `snapshotId` if provided). Optional `condition.matchMode` (`"contains"`, `"exact"`, or `"prefix"`; defaults to `"contains"`, case-sensitive) applies to `condition.text` on `element_*` conditions and requires `condition.text`. `condition.title` stays exact on `element_*` waits.
 - `element_absent` — No element matches (requires a non-truncated AX scan).
 - `element_value` — Matching element's scalar value equals `condition.value`.
 - `element_enabled` — Matching element has `enabled === true`.
@@ -354,7 +374,7 @@ Pass `saveImagePath` to `macuse_observe`, `macuse_act`, or `macuse_wait` wheneve
 - Relative paths use the active working directory of the current Pi tool call (honoring `change_dir`, falling back to `ctx.cwd`; `MACUSE_CWD` in MCP). `~` expands to the home directory.
 - Writes with `flag: "wx"` and mode `0o600` (never overwrites an existing file).
 - Verifies base64 integrity, PNG/JPEG header dimensions against metadata, and exact written bytes; returns `savedImage: { path, bytes, sha256, mimeType, width, height }` in `details.macuse` and the JSON footer.
-- On `gpt-6-astra` and `gpt-6.2-astra` (`openai-responses` / `openai-codex-responses`), `lib/pi-images.mjs` restores original macuse image bytes for `macuse_observe`, `macuse_act`, and `macuse_wait` only when Pi resized a matching retained tool output.
+- On vision-capable OpenAI Responses API models (`openai-responses`, `openai-codex-responses`, `azure-openai-responses` with `"image"` input), `lib/pi-images.mjs` restores original macuse image bytes for `macuse_observe`, `macuse_act`, and `macuse_wait` only when Pi resized a matching retained tool output.
 
 ### Two-window fixture validation
 
