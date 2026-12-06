@@ -437,6 +437,39 @@ func cgWindowOwnerPID(_ id: CGWindowID) -> pid_t? {
   return windows?.first?[kCGWindowOwnerPID as String] as? pid_t
 }
 
+enum CGWindowOwnerLookup: Equatable {
+  case owned(pid_t)
+  case absent
+  case unavailable
+}
+
+func cgWindowOwnerLookup(_ id: CGWindowID) -> CGWindowOwnerLookup {
+  guard let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [Object] else {
+    return .unavailable
+  }
+  if let pid = windows.first?[kCGWindowOwnerPID as String] as? pid_t {
+    return .owned(pid)
+  }
+  guard windows.isEmpty else { return .unavailable }
+  let inventory = CGEntry.inventory()
+  guard !inventory.isEmpty else { return .unavailable }
+  if let entry = inventory.first(where: { $0.id == id }) {
+    return .owned(entry.pid)
+  }
+  return .absent
+}
+
+func isWindowCloseConfirmed(
+  axRoleError: AXError, cgLookup: CGWindowOwnerLookup, expectedPid: pid_t
+) -> Bool {
+  if axRoleError == .invalidUIElement { return true }
+  switch cgLookup {
+  case .owned(let pid): return pid != expectedPid
+  case .absent: return true
+  case .unavailable: return false
+  }
+}
+
 func remoteHostPID(
   for w: NativeWindow, element: AXUIElement? = nil, checkFocusedElement: Bool = true
 ) -> pid_t? {
@@ -1350,9 +1383,11 @@ private struct CloseSheet {
       let birth = try? processBirthToken(pid: w.pid)
       if let birth, birth != w.birth { return (true, [], true) }
       if birth == w.birth, let live = try? Discovery().windows(w.app) {
-        if !live.contains(where: { sameWindow($0, w) }) {
-          if axResult(w.el, kAXRoleAttribute).0 == .invalidUIElement
-            || (w.id != nil && w.id.flatMap(cgWindowOwnerPID) != w.pid)
+        if !live.contains(where: { sameWindow($0, w) || CFEqual($0.el, w.el) }) {
+          if isWindowCloseConfirmed(
+            axRoleError: axResult(w.el, kAXRoleAttribute).0,
+            cgLookup: w.id.map(cgWindowOwnerLookup) ?? .unavailable,
+            expectedPid: w.pid)
           {
             return (true, [], true)
           }

@@ -842,6 +842,23 @@ import Carbon.HIToolbox
     precondition(nonTimeoutTruncatedDiff.data["removalsUnknown"] == nil)
     precondition(nonTimeoutTruncatedDiff.text.contains("AX diff: 0 added, 2 removed, 0 changed"))
 
+    // Window close confirmation must not report closed on inconclusive CG lookup while AX is valid.
+    precondition(
+      !isWindowCloseConfirmed(axRoleError: .success, cgLookup: .unavailable, expectedPid: 42),
+      "Inconclusive CG lookup must not confirm closure")
+    precondition(
+      !isWindowCloseConfirmed(axRoleError: .success, cgLookup: .owned(42), expectedPid: 42),
+      "Same-PID CG owner must not confirm closure")
+    precondition(
+      isWindowCloseConfirmed(axRoleError: .success, cgLookup: .owned(99), expectedPid: 42),
+      "Different-PID CG owner confirms closure")
+    precondition(
+      isWindowCloseConfirmed(axRoleError: .success, cgLookup: .absent, expectedPid: 42),
+      "Authoritative CG absence confirms closure")
+    precondition(
+      isWindowCloseConfirmed(axRoleError: .invalidUIElement, cgLookup: .unavailable, expectedPid: 42),
+      "AX invalidation confirms closure even when CG lookup is unavailable")
+
     print("Passed offline timed-out AX diff checks")
   }
 }
