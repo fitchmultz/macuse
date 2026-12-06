@@ -975,7 +975,8 @@ private struct CloseSheet {
     AXWatch.on(w.pid, appAX(w.pid), [kAXSheetCreatedNotification, kAXWindowCreatedNotification])
       + AXWatch.on(w.pid, w.el, [kAXSheetCreatedNotification, kAXUIElementDestroyedNotification]))
 
-  func sheets(in windows: [NativeWindow]) -> [CloseSheet] {
+  func sheets(in windows: [NativeWindow]) -> (sheets: [CloseSheet], complete: Bool) {
+    var complete = true
     var result = windows.compactMap { child -> CloseSheet? in
       guard child.role == kAXSheetRole || child.role == kAXPopoverRole,
         child.parentEl.map({ CFEqual($0, w.el) }) == true
@@ -983,40 +984,67 @@ private struct CloseSheet {
       else { return nil }
       return CloseSheet(el: child.el, windowId: child.id)
     }
-    let attached = (ax(w.el, "AXSheets") as? [AXUIElement] ?? [])
-      + ((try? childrenAX(w.el)) ?? []).filter {
-        let role = ax($0, kAXRoleAttribute) as? String
-        return role == kAXSheetRole || role == kAXPopoverRole
+    var attached = [AXUIElement]()
+    do {
+      if let raw = try readAX(w.el, "AXSheets") {
+        if let list = raw as? [AXUIElement] {
+          attached.append(contentsOf: list)
+        } else {
+          complete = false
+        }
       }
+    } catch {
+      complete = false
+    }
+    do {
+      for child in try childrenAX(w.el) {
+        do {
+          let role = try readAX(child, kAXRoleAttribute) as? String
+          if role == kAXSheetRole || role == kAXPopoverRole {
+            attached.append(child)
+          }
+        } catch {
+          complete = false
+        }
+      }
+    } catch {
+      complete = false
+    }
     for el in attached where !result.contains(where: { CFEqual($0.el, el) }) {
       let id = axWindowId(for: el)
       result.append(CloseSheet(el: el, windowId: id == w.id ? nil : id))
     }
-    return result
+    return (result, complete)
   }
 
-  let baseline = Set(sheets(in: try Discovery().windows(w.app)).map(\.el))
-  func outcome(waitForSheet: Bool) async throws -> (closed: Bool, sheets: [CloseSheet]) {
+  let baselineScan = sheets(in: try Discovery().windows(w.app))
+  let baseline = Set(baselineScan.sheets.map(\.el))
+  func outcome(waitForSheet: Bool) async throws -> (
+    closed: Bool, sheets: [CloseSheet], complete: Bool
+  ) {
     let deadline = ContinuousClock.now + .milliseconds(250)
     while true {
       let seen = wake.revision
-      if kill(w.pid, 0) != 0 && errno == ESRCH { return (true, []) }
+      if kill(w.pid, 0) != 0 && errno == ESRCH { return (true, [], true) }
       let birth = try? processBirthToken(pid: w.pid)
-      if let birth, birth != w.birth { return (true, []) }
+      if let birth, birth != w.birth { return (true, [], true) }
       if birth == w.birth, let live = try? Discovery().windows(w.app) {
         if !live.contains(where: { sameWindow($0, w) }) {
           if axResult(w.el, kAXRoleAttribute).0 == .invalidUIElement
             || (w.id != nil && w.id.flatMap(cgWindowOwnerPID) != w.pid)
           {
-            return (true, [])
+            return (true, [], true)
           }
         } else if waitForSheet {
-          let opened = sheets(in: live).filter { !baseline.contains($0.el) }
-          if !opened.isEmpty { return (false, opened) }
+          let postScan = sheets(in: live)
+          let opened = postScan.sheets.filter { !baseline.contains($0.el) }
+          if !opened.isEmpty {
+            return (false, opened, baselineScan.complete && postScan.complete)
+          }
         }
       }
       let now = ContinuousClock.now
-      if now >= deadline { return (false, []) }
+      if now >= deadline { return (false, [], baselineScan.complete) }
       try await wake.wait(after: seen, until: min(deadline, now + .milliseconds(50)))
     }
   }
@@ -1035,7 +1063,9 @@ private struct CloseSheet {
   ]
   var result: Object = ["closed": false, "verified": true, "blockingSheet": summary]
   if confirmSheet {
-    guard outcomeAfterPress.sheets.count == 1, let confirm = sheet.confirmation(in: scan) else {
+    guard outcomeAfterPress.complete, outcomeAfterPress.sheets.count == 1,
+      let confirm = sheet.confirmation(in: scan)
+    else {
       result["confirmedSheet"] = false
       return result
     }
