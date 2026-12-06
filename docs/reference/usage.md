@@ -39,35 +39,37 @@ Display `frame` and `visibleFrame` use global top-left logical points, the same 
 
 Inspect a pinned window (including sheets and popovers), an app's menu bar, a display, a non-window Accessibility surface, or one explicitly requested clipboard representation. Pass `windowId`, `pid`, `app`, `displayId`, or set `scope` to `"display"`, `"extras"`, `"dock"`, `"notifications"`, `"menus"`, or `"clipboard"`. Window observations can include browser metadata.
 
-| Parameter                | Type    | Default    | Notes                                                                                                       |
-| ------------------------ | ------- | ---------- | ----------------------------------------------------------------------------------------------------------- |
-| `windowId`               | integer | —          | Preferred exact window target (required to target `AXSheet` or `AXPopover` child surfaces).                 |
-| `pid` / `app`            | int/str | —          | Target app's single non-minimized top-level `AXWindow` (fails with `ambiguous_target` if multiple match).   |
-| `displayId`              | integer | main       | Target a specific display. `scope: "display"` without an ID uses the main display.                          |
-| `scope`                  | string  | `"window"` | `"window"`, `"menubar"`, `"display"`, `"extras"`, `"dock"`, `"notifications"`, `"menus"`, or `"clipboard"`. |
-| `includeAx`              | boolean | `true`     | Walk the AX tree and retain a `snapshotId` with `e1..eN` refs.                                              |
-| `includeBrowserMetadata` | boolean | `false`    | Return `window.browser` for a window only. Works with `includeAx: false`.                                   |
-| `compact`                | boolean | `true`     | Collapse anonymous single-child `AXGroup`/`AXSplitGroup`/`AXScrollArea` wrappers.                           |
-| `interactiveOnly`        | boolean | `false`    | Keep only interactive controls (buttons, inputs, links, tabs, menu items, etc.).                            |
-| `includeBounds`          | boolean | `false`    | Include `frame` (`{ x, y, width, height }`) on each element record and text line.                           |
-| `query`                  | string  | —          | Case-insensitive substring filter over `title`, `description`, `identifier`, `role`, `value`.               |
-| `rootRef`                | string  | —          | Scope the AX walk to a subtree from an earlier `snapshotId` (requires `snapshotId`).                        |
-| `snapshotId`             | string  | —          | Previous snapshot ID for `rootRef`, `textRange`, or `cropRef`.                                              |
-| `textRange`              | object  | —          | Read a UTF-16 slice `{ location, length }` from `rootRef` (`window` scope only; never reads secure fields). |
-| `diffFromSnapshotId`     | string  | —          | Compare fresh window or menu bar AX records with those from this retained snapshot.                         |
-| `maxDepth`               | integer | `24`       | Maximum AX walk depth (`1`–`60`).                                                                           |
-| `maxElements`            | integer | `600`      | Maximum returned AX refs or visited browser scan elements (`1`–`2000`).                                     |
-| `enableManualAX`         | boolean | `false`    | Sets `AXManualAccessibility` on the target app (auto-enabled on empty Chromium/Electron `AXWebArea`).       |
-| `screenshot`             | boolean | `false`    | Capture via ScreenCaptureKit without raising the window (`showsCursor = false`).                            |
-| `cropRef`                | string  | —          | Crop to a ref from an earlier window `snapshotId`. Can be used with `includeAx: false`.                     |
-| `cropRect`               | object  | —          | Crop to `{ x, y, width, height }` in top-left window- or display-local logical points.                      |
-| `annotate`               | boolean | `false`    | Label interactive controls with refs from the new window AX tree. Requires AX in this observation.          |
-| `screenshotFormat`       | string  | `"jpeg"`   | `"jpeg"` or `"png"`.                                                                                        |
-| `screenshotQuality`      | number  | `0.85`     | JPEG compression quality (`0.1`–`1`).                                                                       |
-| `maxImageDimension`      | integer | `1920`     | Maximum pixel width/height (`256`–`4096`).                                                                  |
-| `ocr`                    | boolean | `false`    | Run Apple Vision OCR (`.accurate`); returns `{ text, confidence, frame, center }` in logical points.        |
-| `saveImagePath`          | string  | —          | Save the returned PNG/JPEG to a private (`0o600`) file without overwriting.                                 |
-| `timeoutMs`              | integer | —          | Optional RPC deadline in milliseconds (`>= 1`).                                                             |
+| Parameter                | Type    | Default      | Notes                                                                                                                                                                                             |
+| ------------------------ | ------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `windowId`               | integer | —            | Preferred exact window target (required to target `AXSheet` or `AXPopover` child surfaces).                                                                                                       |
+| `pid` / `app`            | int/str | —            | Target app's single non-minimized top-level `AXWindow` (fails with `ambiguous_target` if multiple match).                                                                                         |
+| `displayId`              | integer | main         | Target a specific display. `scope: "display"` without an ID uses the main display.                                                                                                                |
+| `scope`                  | string  | `"window"`   | `"window"`, `"menubar"`, `"display"`, `"extras"`, `"dock"`, `"notifications"`, `"menus"`, or `"clipboard"`.                                                                                       |
+| `includeAx`              | boolean | `true`       | Walk the AX tree and retain a `snapshotId` with `e1..eN` refs.                                                                                                                                    |
+| `includeBrowserMetadata` | boolean | `false`      | Return `window.browser` for a window only. Works with `includeAx: false`.                                                                                                                         |
+| `compact`                | boolean | `true`       | Collapse anonymous single-child `AXGroup`/`AXSplitGroup`/`AXScrollArea` wrappers.                                                                                                                 |
+| `interactiveOnly`        | boolean | `false`      | Keep only interactive controls (buttons, inputs, links, tabs, menu items, etc.).                                                                                                                  |
+| `includeBounds`          | boolean | `false`      | Include `frame` (`{ x, y, width, height }`) on each element record and text line.                                                                                                                 |
+| `query`                  | string  | —            | Case-insensitive filter over each attribute (`title`, `description`, `identifier`, `role`, `subrole`, `value`, plus surface-specific fields on `extras`/`dock`/`menus`), governed by `matchMode`. |
+| `role`                   | string  | —            | Filter AX elements by exact `AXRole` (for example, `"AXButton"`). Applies across all AX scopes.                                                                                                   |
+| `matchMode`              | string  | `"contains"` | How `query` matches each candidate attribute: `"contains"`, `"exact"`, or `"prefix"` (case-insensitive).                                                                                          |
+| `rootRef`                | string  | —            | Scope the AX walk to a subtree from an earlier `snapshotId` (requires `snapshotId`).                                                                                                              |
+| `snapshotId`             | string  | —            | Previous snapshot ID for `rootRef`, `textRange`, or `cropRef`.                                                                                                                                    |
+| `textRange`              | object  | —            | Read a UTF-16 slice `{ location, length }` from `rootRef` (`window` scope only; never reads secure fields).                                                                                       |
+| `diffFromSnapshotId`     | string  | —            | Compare fresh window or menu bar AX records with those from this retained snapshot.                                                                                                               |
+| `maxDepth`               | integer | `24`         | Maximum AX walk depth (`1`–`60`).                                                                                                                                                                 |
+| `maxElements`            | integer | `600`        | Maximum returned AX refs or visited browser scan elements (`1`–`2000`).                                                                                                                           |
+| `enableManualAX`         | boolean | `false`      | Sets `AXManualAccessibility` on the target app (auto-enabled on empty Chromium/Electron `AXWebArea`).                                                                                             |
+| `screenshot`             | boolean | `false`      | Capture via ScreenCaptureKit without raising the window (`showsCursor = false`).                                                                                                                  |
+| `cropRef`                | string  | —            | Crop to a ref from an earlier window `snapshotId`. Can be used with `includeAx: false`.                                                                                                           |
+| `cropRect`               | object  | —            | Crop to `{ x, y, width, height }` in top-left window- or display-local logical points.                                                                                                            |
+| `annotate`               | boolean | `false`      | Label interactive controls with refs from the new window AX tree. Requires AX in this observation.                                                                                                |
+| `screenshotFormat`       | string  | `"jpeg"`     | `"jpeg"` or `"png"`.                                                                                                                                                                              |
+| `screenshotQuality`      | number  | `0.85`       | JPEG compression quality (`0.1`–`1`).                                                                                                                                                             |
+| `maxImageDimension`      | integer | `1920`       | Maximum pixel width/height (`256`–`4096`).                                                                                                                                                        |
+| `ocr`                    | boolean | `false`      | Run Apple Vision OCR (`.accurate`); returns `{ text, confidence, frame, center }` in logical points.                                                                                              |
+| `saveImagePath`          | string  | —            | Save the returned PNG/JPEG to a private (`0o600`) file without overwriting.                                                                                                                       |
+| `timeoutMs`              | integer | —            | Optional RPC deadline in milliseconds (`>= 1`).                                                                                                                                                   |
 
 ```json
 {
@@ -116,7 +118,7 @@ Metadata includes `changeCount`, `itemCount`, and macOS clipboard `accessBehavio
 
 ### Compare two AX observations
 
-After a full `macuse_observe`, pass its `snapshotId` as `diffFromSnapshotId` on a new call for the same window, scope, and AX projection. Reuse `compact`, `interactiveOnly`, `includeBounds`, `query`, `maxDepth`, and `maxElements`; omitted defaults match their explicit values. For a subtree, `rootRef` and `snapshotId` must resolve to the same AX element as the baseline root, even if its ref was renumbered. Diffs are unavailable for non-window AX scopes (`extras`, `dock`, `notifications`, `menus`), display observations (including `displayId`), or `includeAx: false`.
+After a full `macuse_observe`, pass its `snapshotId` as `diffFromSnapshotId` on a new call for the same window, scope, and AX projection. Reuse `compact`, `interactiveOnly`, `includeBounds`, `query`, `role`, `matchMode`, `maxDepth`, and `maxElements`; omitted defaults match their explicit values. For a subtree, `rootRef` and `snapshotId` must resolve to the same AX element as the baseline root, even if its ref was renumbered. Diffs are unavailable for non-window AX scopes (`extras`, `dock`, `notifications`, `menus`), display observations (including `displayId`), or `includeAx: false`.
 
 The helper walks the tree again and returns the new `window`, `snapshotId`, `focusedRef`, and `truncated`. `diff` replaces `elements`:
 
@@ -268,7 +270,7 @@ Check a window or Accessibility condition immediately and return the requested o
 | `windowId` / `pid` / `app` | int/str | —        | Target window/app (inherits from `snapshotId` or `condition.snapshotId` when omitted).                  |
 | `snapshotId`               | string  | —        | Retained window or surface snapshot ID to pin the target, infer `scope`, or resolve `condition.ref`.    |
 | `scope`                    | string  | `window` | `window`, `extras`, `dock`, `notifications`, or `menus`. A retained surface snapshot implies its scope. |
-| `condition`                | object  | required | `{ kind, text?, role?, title?, value?, ref?, snapshotId? }`                                             |
+| `condition`                | object  | required | `{ kind, text?, matchMode?, role?, title?, value?, ref?, snapshotId? }`                                 |
 | `timeoutMs`                | integer | `10000`  | Wait deadline (`1`–`120000` ms).                                                                        |
 | `intervalMs`               | integer | `150`    | Fallback polling interval (`50`–`5000` ms).                                                             |
 | `includeAx`                | boolean | `true`   | Return fresh AX snapshot when matched.                                                                  |
@@ -285,7 +287,7 @@ Supported `condition.kind` values (8):
 - `window_absent` — Target window is not found.
 - `title_contains` — Window `title` contains `condition.text`.
 - `document_contains` — Window `document` contains `condition.text`.
-- `element_present` — An element matches `role`/`title`/`text` (and `ref` + `snapshotId` if provided).
+- `element_present` — An element matches `role`/`title`/`text` (and `ref` + `snapshotId` if provided). Optional `condition.matchMode` (`"contains"`, `"exact"`, or `"prefix"`; defaults to `"contains"`, case-sensitive) applies to `condition.text` on `element_*` conditions and requires `condition.text`. `condition.title` stays exact on `element_*` waits.
 - `element_absent` — No element matches (requires a non-truncated AX scan).
 - `element_value` — Matching element's scalar value equals `condition.value`.
 - `element_enabled` — Matching element has `enabled === true`.
