@@ -1,10 +1,160 @@
 #!/usr/bin/env node
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import {
+  serializeMessage,
+  STDIO_DEFAULT_MAX_BUFFER_SIZE,
+} from "@modelcontextprotocol/sdk/shared/stdio.js";
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { MacuseSession } from "../lib/macuse-session.mjs";
+import { failureResult, MacuseSession } from "../lib/macuse-session.mjs";
 import { tools } from "../lib/tools.mjs";
 import { VERSION } from "./macuse-utils.mjs";
+
+// ReadBuffer checks the entire incoming chunk before it splits frames. Leave room for adjacent replies.
+const MCP_REPLY_BYTES = STDIO_DEFAULT_MAX_BUFFER_SIZE - 256 * 1024;
+
+/** @typedef {import("@modelcontextprotocol/sdk/types.js").CallToolResult} CallToolResult */
+/** @typedef {import("@modelcontextprotocol/sdk/types.js").RequestId} RequestId */
+/** @typedef {import("../lib/macuse-session.mjs").MacuseStructuredContent} StructuredContent */
+/** @typedef {import("../lib/macuse-session.mjs").Content} Content */
+
+/** @param {CallToolResult} result @param {RequestId} id */
+function fitsReply(result, id) {
+  return Buffer.byteLength(serializeMessage({ jsonrpc: "2.0", id, result })) <= MCP_REPLY_BYTES;
+}
+
+/**
+ * @param {StructuredContent} structuredContent
+ * @param {string} text
+ * @param {Extract<Content, { type: "image" }>[]} [images]
+ * @returns {CallToolResult}
+ */
+function compactReply(structuredContent, text, images = []) {
+  return {
+    content: [{ type: "text", text }, ...images],
+    isError: structuredContent.isError,
+    structuredContent,
+  };
+}
+
+/**
+ * @param {StructuredContent} result
+ * @returns {StructuredContent}
+ */
+function requiredEvidence({
+  tool,
+  isError,
+  error,
+  dispatched,
+  outcome,
+  steps,
+  completedCount,
+  totalCount,
+  savedImage,
+}) {
+  return {
+    tool,
+    isError,
+    error,
+    dispatched,
+    outcome,
+    steps,
+    completedCount,
+    totalCount,
+    savedImage,
+  };
+}
+
+const stepDispatchKeys = new Set([
+  "type",
+  "status",
+  "dispatched",
+  "outcome",
+  "focusBefore",
+  "focusAfter",
+  "focusChanged",
+  "verified",
+]);
+
+/** @param {StructuredContent["steps"][number]} step */
+const stepDispatchEvidence = (step) =>
+  Object.fromEntries(Object.entries(step).filter(([key]) => stepDispatchKeys.has(key)));
+
+/** @param {StructuredContent} result @param {RequestId} id @param {string} notice */
+function evidenceOnly(result, id, notice) {
+  const evidence = { ...requiredEvidence(result), mcpNotice: notice };
+  const reply = compactReply(evidence, notice);
+  if (fitsReply(reply, id)) {
+    return reply;
+  }
+  // Very large action-specific step results or error details must not crowd out dispatch evidence.
+  const error = evidence.error;
+  const minimal = {
+    ...evidence,
+    error:
+      error === null
+        ? null
+        : {
+            message: error.message,
+            ...(typeof error.code === "string" ? { code: error.code } : {}),
+          },
+    steps: evidence.steps.map(stepDispatchEvidence),
+  };
+  const minimalReply = compactReply(minimal, notice);
+  if (minimal.error === null || fitsReply(minimalReply, id)) {
+    return minimalReply;
+  }
+  return compactReply(
+    {
+      ...minimal,
+      error: {
+        ...minimal.error,
+        message: "The original error message exceeded the MCP stdio reply budget.",
+      },
+    },
+    notice,
+  );
+}
+
+/** @param {import("../lib/macuse-session.mjs").MacuseResult} result @param {RequestId} id */
+function boundedReply(result, id) {
+  const { content, isError, details, structuredContent } = result;
+  const reply = { content, isError, structuredContent };
+  const images = content.filter((part) => part.type === "image");
+  // A base64 block bigger than the budget cannot fit even without its JSON framing.
+  if (!images.some((part) => part.data.length >= MCP_REPLY_BYTES)) {
+    const full = { ...reply, _meta: details };
+    if (fitsReply(full, id)) {
+      return full;
+    }
+    if (fitsReply(reply, id)) {
+      return reply;
+    }
+    const compact = compactReply(
+      structuredContent,
+      "Read tool evidence in structuredContent.",
+      images,
+    );
+    if (fitsReply(compact, id)) {
+      return compact;
+    }
+  }
+  const screenshotNotice =
+    images.length === 0 ? "" : "The inline screenshot was omitted to fit MCP stdio. ";
+  const replayNotice =
+    structuredContent.tool === "macuse_act"
+      ? " Inspect dispatch evidence before continuing; do not automatically replay an action."
+      : "";
+  if (images.length > 0) {
+    const notice = `${screenshotNotice}Read tool evidence in structuredContent.${replayNotice}`;
+    const withoutImage = compactReply({ ...structuredContent, mcpNotice: notice }, notice);
+    if (fitsReply(withoutImage, id)) {
+      return withoutImage;
+    }
+  }
+  const notice = `${screenshotNotice}Some result details were omitted to fit MCP stdio.${replayNotice}`;
+  return evidenceOnly(structuredContent, id, notice);
+}
 
 const session = new MacuseSession({ cwd: process.env.MACUSE_CWD ?? process.cwd() });
 // The low-level Server publishes the shared JSON Schemas, including action unions.
@@ -13,28 +163,20 @@ const server = new Server({ name: "macuse", version: VERSION }, { capabilities: 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: tools.map(({ exposure: _exposure, ...spec }) => spec),
 }));
-server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
-  try {
-    const { content, isError, details } = await session.callTool(
-      request.params.name,
-      request.params.arguments,
-      { signal },
+server.setRequestHandler(CallToolRequestSchema, async (request, { signal, requestId }) => {
+  const { name, arguments: args } = request.params;
+  const result = await session
+    .callTool(name, args, { signal })
+    .catch((/** @type {unknown} */ error) =>
+      failureResult(
+        name,
+        `macuse failed: ${
+          error instanceof Error ? error.message : String(error)
+        }. Inspect application state; do not automatically replay an action.`,
+        "unknown",
+      ),
     );
-    return { content, isError, _meta: details };
-  } catch (error) {
-    return {
-      content: [
-        {
-          type: "text",
-          text: `macuse failed: ${
-            error instanceof Error ? error.message : String(error)
-          }. Inspect application state; do not automatically replay an action.`,
-        },
-      ],
-      isError: true,
-      _meta: { macuse: { outcome: "unknown" } },
-    };
-  }
+  return boundedReply(result, requestId);
 });
 const signals = /** @type {const} */ (["SIGINT", "SIGTERM", "SIGHUP"]);
 /** @type {Promise<void> | undefined} */
