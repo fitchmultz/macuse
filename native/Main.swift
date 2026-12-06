@@ -178,6 +178,7 @@ private let actionChanges =
   var pinned: NativeWindow?
   var priorWindow: WindowSnapshot?
   var surface: SurfaceSnapshot?
+  try GlobalAction.foldOpenURLWindowTarget(typedActions, into: &target)
   if p["snapshotId"] != nil {
     let id = try p.string("snapshotId")
     switch try store.get(id) {
@@ -370,9 +371,12 @@ private let actionChanges =
   }
   var result = report(completed: steps.count)
   result["isError"] = false
-  if captureAfter && steps.contains(where: { $0["closed"] as? Bool == true }) {
+  let windowClosed = steps.contains(where: { $0["closed"] as? Bool == true })
+  if windowClosed && captureAfter {
     result["observationSkipped"] = "window_closed"
-  } else if wake != nil || captureAfter {
+  }
+  let runCapture = captureAfter && !windowClosed
+  if wake != nil || runCapture {
     do {
       if pinned == nil, let lastLaunch { target["pid"] = lastLaunch.pid }
       if let wake {
@@ -381,8 +385,8 @@ private let actionChanges =
             arm(try surface.settleWatchTargets(filterParams: p))
           }
         } else if let pinned {
-          arm(pinned.pid, [pinned.el, appAX(pinned.pid)])
-        } else if lastLaunch == nil {
+          arm(pinned.pid, windowClosed ? [appAX(pinned.pid)] : [pinned.el, appAX(pinned.pid)])
+        } else if lastLaunch == nil && !windowClosed {
           // A sleep-only or global-action batch has no pinned window yet; pin and watch the requested target.
           let live = try Discovery().resolveWindow(target)
           pinned = live
@@ -392,7 +396,7 @@ private let actionChanges =
         }
         result["settle"] = try await wake.settle(milliseconds: settleMs)
       }
-      if captureAfter {
+      if runCapture {
         if pinned == nil, let lastLaunch {
           guard let birth = lastLaunch.birth, (try? processBirthToken(pid: lastLaunch.pid)) == birth
           else {

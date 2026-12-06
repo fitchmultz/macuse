@@ -875,6 +875,25 @@ enum GlobalAction: String {
     return Self(rawValue: kind)
   }
 
+  static func foldOpenURLWindowTarget(
+    _ actions: [(String, Object)], into target: inout Object
+  ) throws {
+    var explicitWindow: CGWindowID?
+    for (kind, action) in actions where kind == Self.openURL.rawValue && action["windowId"] != nil {
+      let id: CGWindowID = try action.integer("windowId")
+      if let existing = explicitWindow, existing != id {
+        throw RPCError(.invalidArgument, "open_url.windowId must match the action batch's windowId.")
+      }
+      if target["windowId"] != nil, try target.integer("windowId", as: CGWindowID.self) != id {
+        throw RPCError(.invalidArgument, "open_url.windowId must match the action batch's windowId.")
+      }
+      explicitWindow = id
+    }
+    if let explicitWindow {
+      target["windowId"] = explicitWindow
+    }
+  }
+
   @MainActor func dispatch(_ p: Object, _ evidence: ActionDispatch) async throws -> Object {
     switch self {
     case .launchApp: return try await launch(p, evidence)

@@ -362,6 +362,24 @@ import Carbon.HIToolbox
     }
     try windowA.validateExplicitTarget(["windowId": 101, "pid": hostPid])
     try windowA.validateExplicitTarget([:])
+
+    // 4. Action-level open_url.windowId folds into target before diff baseline preflight.
+    var foldedTarget: Object = [:]
+    try GlobalAction.foldOpenURLWindowTarget(
+      [("open_url", ["type": "open_url", "url": "https://example.com", "windowId": 202])],
+      into: &foldedTarget)
+    precondition(foldedTarget["windowId"] as? CGWindowID == 202)
+    expectRPCError(.targetChanged, "action-level open_url.windowId vs wrong-window diff baseline") {
+      let p: Object = ["observeOptions": ["diffFromSnapshotId": snapA]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: foldedTarget, surface: nil, priorWindow: nil, store: store)
+    }
+    expectRPCError(.invalidArgument, "conflicting open_url.windowId vs batch windowId") {
+      var conflictTarget: Object = ["windowId": 101]
+      try GlobalAction.foldOpenURLWindowTarget(
+        [("open_url", ["type": "open_url", "url": "https://example.com", "windowId": 202])],
+        into: &conflictTarget)
+    }
     print("Passed pre-dispatch act validation: refs, diff baseline identity, and snapshot target")
   }
 
