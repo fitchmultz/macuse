@@ -715,6 +715,58 @@ nodeTest("wait cards show the surface or child role and flag incomplete timeout 
   );
   assert.match(child, /window_present.*AXSheet/);
   assert.doesNotMatch(child, /\[truncated\]/);
+
+  const withReasons = renderCard(
+    "macuse_wait",
+    { windowId: 7, condition: { kind: "element_present", role: "AXButton" } },
+    {
+      content: [],
+      isError: false,
+      details: {
+        macuse: {
+          matched: false,
+          observation: {
+            window: { windowId: 7 },
+            truncated: true,
+            truncatedReasons: ["visit_limit", "timeout"],
+          },
+        },
+      },
+    },
+    { width: 120 },
+  );
+  assert.match(withReasons, /Condition not met \[truncated: visit_limit, timeout\]/);
+
+  const observedTruncated = renderCard(
+    "macuse_observe",
+    { windowId: 7, query: "Authorize" },
+    {
+      content: [],
+      isError: false,
+      details: {
+        macuse: {
+          window: { windowId: 7 },
+          truncated: true,
+          truncatedReasons: ["visit_limit"],
+          visitedCount: 50_000,
+        },
+      },
+    },
+    { width: 120 },
+  );
+  assert.match(observedTruncated, /\[truncated: visit_limit\]/);
+
+  const observedPlain = renderCard(
+    "macuse_observe",
+    { windowId: 7 },
+    {
+      content: [],
+      isError: false,
+      details: { macuse: { window: { windowId: 7 }, truncated: true } },
+    },
+    { width: 120 },
+  );
+  assert.match(observedPlain, /\[truncated\]/);
 });
 
 nodeTest("observe and wait cards render role, query/text, and non-default matchMode", () => {

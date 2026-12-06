@@ -8,6 +8,7 @@ import Carbon.HIToolbox
     try checkElementProcessPins()
     try checkTextMatchingAndFilters()
     try checkWaitPredicates()
+    try checkWalkBudgetsAndTruncation()
     print(
       "Passed primary, above, below and side-by-side display coordinates, AX state, shortcuts and Dock URLs"
     )
@@ -247,5 +248,217 @@ import Carbon.HIToolbox
         "matchMode on \(nonElementKind)")
     }
     print("Passed offline WaitPredicate matchMode and strict validation checks")
+  }
+
+  private static func checkWalkBudgetsAndTruncation() throws {
+    // Unfiltered vs filtered maxDepth and visitLimit decoupling.
+    let unfiltered = try AXProjection([:])
+    precondition(unfiltered.maxDepth == 24)
+    precondition(unfiltered.effectiveVisitLimit() == 8_000)
+    precondition(unfiltered.effectiveVisitLimit(hasPredicate: true) == 50_000)
+
+    let unfilteredLarge = try AXProjection(["maxElements": 1000])
+    precondition(unfilteredLarge.maxDepth == 24)
+    precondition(unfilteredLarge.effectiveVisitLimit() == 12_000)
+
+    let filteredByQuery = try AXProjection(["query": "Authorize", "maxElements": 30])
+    precondition(filteredByQuery.maxDepth == 48)
+    precondition(filteredByQuery.effectiveVisitLimit() == 50_000)
+
+    let filteredByRole = try AXProjection(["role": "AXButton", "maxElements": 10])
+    precondition(filteredByRole.maxDepth == 48)
+    precondition(filteredByRole.effectiveVisitLimit() == 50_000)
+
+    let filteredExplicitDepth = try AXProjection(["query": "Authorize", "maxDepth": 24])
+    precondition(filteredExplicitDepth.maxDepth == 24)
+    precondition(filteredExplicitDepth.effectiveVisitLimit() == 50_000)
+
+    let waitProjection = try AXProjection(["compact": false], defaultFilteredDepth: true)
+    precondition(waitProjection.maxDepth == 48)
+    precondition(waitProjection.effectiveVisitLimit(hasPredicate: true) == 50_000)
+
+    // Deterministic AXProjection equality for diffFromSnapshotId.
+    let queryDefault = try AXProjection(["query": "Save"])
+    let queryDepth48 = try AXProjection(["query": "Save", "maxDepth": 48])
+    let queryDepth24 = try AXProjection(["query": "Save", "maxDepth": 24])
+    let roleDefault = try AXProjection(["role": "AXButton"])
+    let roleDepth48 = try AXProjection(["role": "AXButton", "maxDepth": 48])
+    let unfilteredDepth24 = try AXProjection(["maxDepth": 24])
+    let unfilteredDepth48 = try AXProjection(["maxDepth": 48])
+    precondition(queryDefault == queryDepth48)
+    precondition(queryDefault != queryDepth24)
+    precondition(roleDefault == roleDepth48)
+    precondition(unfiltered == unfilteredDepth24)
+    precondition(unfiltered != unfilteredDepth48)
+
+    // Observe scan deadline derivation and validation.
+    let baseTime = ContinuousClock().now
+    let defaultDeadline = try observeScanDeadline([:], now: baseTime)
+    precondition(defaultDeadline == baseTime.advanced(by: .milliseconds(AXWalkDefaults.observeScanBudgetMs)))
+    let explicitDeadline = try observeScanDeadline(["timeoutMs": 3000], now: baseTime)
+    precondition(explicitDeadline == baseTime.advanced(by: .milliseconds(2500)))
+    let shortDeadline = try observeScanDeadline(["timeoutMs": 250], now: baseTime)
+    precondition(shortDeadline == baseTime.advanced(by: .milliseconds(188)))
+    let minDeadline = try observeScanDeadline(["timeoutMs": 1], now: baseTime)
+    precondition(minDeadline == baseTime.advanced(by: .milliseconds(1)))
+    // Monotonicity across key adjacent inputs (no cliff at 500 -> 501 or 2000 -> 2001).
+    let keyTimeouts = [100, 500, 501, 1000, 2000, 2001, 5000, 20000]
+    var previousDeadline: ContinuousClock.Instant?
+    for timeoutMs in keyTimeouts {
+      let current = try observeScanDeadline(["timeoutMs": timeoutMs], now: baseTime)
+      precondition(current > baseTime && current <= baseTime.advanced(by: .milliseconds(timeoutMs)))
+      if let previousDeadline {
+        precondition(
+          current > previousDeadline,
+          "Expected observeScanDeadline to increase strictly at timeoutMs=\(timeoutMs)")
+      }
+      previousDeadline = current
+    }
+    var prevSweep = try observeScanDeadline(["timeoutMs": 1], now: baseTime)
+    for timeoutMs in 2...2500 {
+      let current = try observeScanDeadline(["timeoutMs": timeoutMs], now: baseTime)
+      precondition(
+        current >= prevSweep,
+        "Expected observeScanDeadline to stay monotonic at timeoutMs=\(timeoutMs)")
+      prevSweep = current
+    }
+    expectInvalidArg({ _ = try observeScanDeadline(["timeoutMs": 0], now: baseTime) }, "zero timeoutMs")
+    expectInvalidArg({ _ = try observeScanDeadline(["timeoutMs": -5], now: baseTime) }, "negative timeoutMs")
+
+    // Canonical TruncationReason raw values, ordering, deduplication, and merge.
+    var tracker = TruncationTracker()
+    precondition(!tracker.isTruncated && tracker.rawValues.isEmpty)
+    tracker.record(.maxDepth)
+    tracker.record(.visitLimit)
+    tracker.record(.maxDepth)
+    var second = TruncationTracker()
+    second.record(.visitLimit)
+    second.record(.maxElements)
+    second.record(.timeout)
+    second.record(.axError)
+    tracker.merge(second)
+    precondition(tracker.isTruncated)
+    precondition(
+      tracker.rawValues == ["max_depth", "visit_limit", "max_elements", "timeout", "ax_error"],
+      "Unexpected truncation reasons: \(tracker.rawValues)")
+
+    // waitMatch / Tree with predicate must NOT cap at 600 non-matching elements.
+    let predicate = try WaitPredicate(
+      ["role": "AXButton", "title": "Authorize"], kind: "element_present")
+    let dummyEl = AXUIElementCreateApplication(0)
+    var waitTree = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(), predicate: predicate, maxRecords: 600)
+    precondition(waitTree.visitLimit == 50_000)
+    for i in 0..<700 {
+      let role = i.isMultiple(of: 2) ? "AXStaticText" : "AXButton"
+      let visible = waitTree.project(
+        dummyEl, role: role, inWeb: true, childCount: 0, indent: 0, selectableRows: false)
+      precondition(!visible)
+    }
+    precondition(waitTree.projectedCount == 0)
+    precondition(!waitTree.truncated && waitTree.truncatedReasons.isEmpty)
+    precondition(!waitTree.checkBudget())
+
+    // Tree.walk records max_elements, visit_limit, timeout, and ax_error accurately.
+    var maxElTree = Tree(
+      projection: unfiltered, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(), maxRecords: 0)
+    maxElTree.walk(dummyEl, depth: 0, indent: 0, web: false)
+    precondition(maxElTree.truncated && maxElTree.truncatedReasons == [.maxElements])
+    precondition(maxElTree.visitedCount == 0)
+
+    var visitCapTree = Tree(
+      projection: unfiltered, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(), visitLimit: 0)
+    visitCapTree.walk(dummyEl, depth: 0, indent: 0, web: false)
+    precondition(visitCapTree.truncated && visitCapTree.truncatedReasons == [.visitLimit])
+    precondition(visitCapTree.visitedCount == 0)
+
+    var expiredTree = Tree(
+      projection: unfiltered, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(), deadline: ContinuousClock().now - .milliseconds(1))
+    expiredTree.walk(dummyEl, depth: 0, indent: 0, web: false)
+    precondition(expiredTree.truncated && expiredTree.truncatedReasons == [.timeout])
+    precondition(expiredTree.visitedCount == 0)
+
+    var axErrTree = Tree(
+      projection: unfiltered, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid())
+    axErrTree.walk(dummyEl, depth: 0, indent: 0, web: false)
+    precondition(axErrTree.truncated && axErrTree.truncatedReasons == [.axError])
+    precondition(axErrTree.visitedCount == 1)
+
+    // waitMatch honors deadline and reports structured truncation reasons + visitedCount.
+    let syntheticWindow = NativeWindow(
+      app: NativeApp(pid: getpid()), birth: try processBirthToken(pid: getpid()),
+      el: dummyEl, id: 1, cg: nil, role: kAXWindowRole, title: "Test", document: nil, frame: nil,
+      minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    let timedOut = try waitMatch(
+      predicate, in: syntheticWindow, deadline: ContinuousClock().now - .milliseconds(1))
+    precondition(timedOut.el == nil && timedOut.truncated)
+    precondition(timedOut.truncatedReasons == [.timeout] && timedOut.visitedCount == 0)
+
+    let unreadable = try waitMatch(
+      predicate, in: syntheticWindow, deadline: ContinuousClock().now + .seconds(5))
+    precondition(unreadable.el == nil && unreadable.truncated)
+    precondition(unreadable.truncatedReasons == [.axError] && unreadable.visitedCount == 1)
+
+    // Tree.project rechecks deadline before accepting a wait match (no post-deadline match acceptance).
+    let rolePredicate = try WaitPredicate(["role": "AXButton"], kind: "element_present")
+    var expiredMatchTree = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(), predicate: rolePredicate,
+      deadline: ContinuousClock.now - .milliseconds(1))
+    let acceptedAfterDeadline = expiredMatchTree.project(
+      dummyEl, role: "AXButton", inWeb: false, childCount: 0, indent: 0, selectableRows: false)
+    precondition(!acceptedAfterDeadline)
+    precondition(expiredMatchTree.records.isEmpty)
+    precondition(expiredMatchTree.truncated && expiredMatchTree.truncatedReasons == [.timeout])
+
+    var onTimeMatchTree = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(), predicate: rolePredicate,
+      deadline: ContinuousClock.now + .seconds(5))
+    let acceptedOnTime = onTimeMatchTree.project(
+      dummyEl, role: "AXButton", inWeb: false, childCount: 0, indent: 0, selectableRows: false)
+    precondition(acceptedOnTime)
+    precondition(onTimeMatchTree.records.count == 1)
+    precondition(!onTimeMatchTree.truncated && onTimeMatchTree.truncatedReasons.isEmpty)
+
+    // Unavailable surface owners record ax_error consistently for both observe (retain) and wait (match).
+    let store = SnapshotStore()
+    let unavailableEntry: Object = [
+      "pid": pid_t(42),
+      "error": ["code": "action_failed", "message": "AX unreadable"],
+    ]
+    for scope in [SurfaceScope.extras, .menus] {
+      let surfaceObs = SurfaceObservation(
+        snapshot: SurfaceSnapshot(scope: scope, elements: [:]),
+        records: [], text: scope.rawValue, truncation: TruncationTracker(), visitedCount: 3,
+        unavailable: [unavailableEntry])
+      let retained = surfaceObs.retain(in: store)
+      precondition(retained["truncated"] as? Bool == true)
+      precondition(retained["truncatedReasons"] as? [String] == ["ax_error"])
+      precondition((retained["unavailable"] as? [Object])?.count == 1)
+      let waited = surfaceObs.match(rolePredicate)
+      precondition(waited.el == nil && waited.truncated)
+      precondition(waited.truncatedReasons == [.axError] && waited.visitedCount == 3)
+    }
+    var timedOutTracker = TruncationTracker()
+    timedOutTracker.record(.timeout)
+    let partialMenus = SurfaceObservation(
+      snapshot: SurfaceSnapshot(scope: .menus, elements: [:]),
+      records: [], text: "Menus", truncation: timedOutTracker, visitedCount: 5,
+      unavailable: [unavailableEntry])
+    let retainedPartial = partialMenus.retain(in: store)
+    precondition(retainedPartial["truncated"] as? Bool == true)
+    precondition(retainedPartial["truncatedReasons"] as? [String] == ["timeout", "ax_error"])
+    precondition((retainedPartial["unavailable"] as? [Object])?.count == 1)
+    let waitedPartial = partialMenus.match(rolePredicate)
+    precondition(waitedPartial.el == nil && waitedPartial.truncated)
+    precondition(waitedPartial.truncatedReasons == [.timeout, .axError])
+
+    print("Passed offline walk budgets, truncation reasons, and waitMatch deadline checks")
   }
 }

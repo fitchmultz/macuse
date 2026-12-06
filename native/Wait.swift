@@ -41,7 +41,15 @@ private struct WaitProbe {
   mutating func record(_ match: WaitMatch, kind: String) {
     observation["element"] = nullable(match.fields)
     matched = kind == "element_absent" ? match.el == nil && !match.truncated : match.el != nil
-    if match.el == nil && match.truncated { observation["truncated"] = true }
+    if let visitedCount = match.visitedCount {
+      observation["visitedCount"] = visitedCount
+    }
+    if match.el == nil && match.truncated {
+      observation["truncated"] = true
+      if !match.truncatedReasons.isEmpty {
+        observation["truncatedReasons"] = match.truncatedReasons.map(\.rawValue)
+      }
+    }
   }
 
   mutating func attach(_ fresh: Object, element: AXUIElement?, store: SnapshotStore) throws {
@@ -67,13 +75,14 @@ private struct WaitProbe {
 
 private func surfaceWaitProbe(
   _ scope: SurfaceScope, target: Object, predicate: WaitPredicate,
-  expected: WaitRef?, store: SnapshotStore
+  expected: WaitRef?, store: SnapshotStore, deadline: ContinuousClock.Instant?
 ) throws -> WaitProbe {
   var probe = WaitProbe(observation: ["scope": scope.rawValue])
   let kind = predicate.kind
   var scan: SurfaceObservation?
   var params = target
   params["compact"] = false
+  params.removeValue(forKey: "timeoutMs")
   let match: WaitMatch
   if case .surface(_, let item) = expected, let expected {
     let filter: pid_t? = try target["pid"] == nil ? nil : target.integer("pid")
@@ -85,7 +94,7 @@ private func surfaceWaitProbe(
     }
   } else {
     do {
-      let fresh = try scanSurface(scope, params)
+      let fresh = try scanSurface(scope, params, deadline: deadline)
       match = fresh.match(predicate)
       scan = fresh
     } catch let e as RPCError where e.code == .targetNotFound {
@@ -132,7 +141,8 @@ private func surfaceWaitProbe(
 
 @MainActor private func windowWaitProbe(
   target: inout Object, predicate: WaitPredicate,
-  expected: WaitRef?, identity: inout NativeWindow?, store: SnapshotStore
+  expected: WaitRef?, identity: inout NativeWindow?, store: SnapshotStore,
+  deadline: ContinuousClock.Instant?
 ) async throws -> WaitProbe {
   let discovery = Discovery()
   let kind = predicate.kind
@@ -165,7 +175,8 @@ private func surfaceWaitProbe(
   case "element_present", "element_absent", "element_value", "element_enabled":
     if let window {
       let match =
-        try expected?.evaluate(predicate, window: window) ?? waitMatch(predicate, in: window)
+        try expected?.evaluate(predicate, window: window)
+        ?? waitMatch(predicate, in: window, deadline: deadline)
       probe.record(match, kind: kind)
       matchedAx = match.el
     }
@@ -177,6 +188,7 @@ private func surfaceWaitProbe(
     {
       do {
         var observeTarget = target
+        observeTarget.removeValue(forKey: "timeoutMs")
         if childRole != nil {
           observeTarget["windowId"] = window.id
           observeTarget["pid"] = window.pid
@@ -269,6 +281,7 @@ private func surfaceWaitProbe(
   let interval = max(50, try p.int("intervalMs", 150))
   guard timeout >= 0 else { throw RPCError(.invalidArgument, "Negative timeout.") }
   let deadline = start.advanced(by: .milliseconds(timeout))
+  let scanDeadline = timeout > 0 ? deadline : nil
   let wake = AXWake()
   defer { wake.invalidate() }
   var identity: NativeWindow?
@@ -278,10 +291,12 @@ private func surfaceWaitProbe(
     var probe: WaitProbe
     if let surface {
       probe = try surfaceWaitProbe(
-        surface, target: target, predicate: predicate, expected: expected, store: store)
+        surface, target: target, predicate: predicate, expected: expected, store: store,
+        deadline: scanDeadline)
     } else {
       probe = try await windowWaitProbe(
-        target: &target, predicate: predicate, expected: expected, identity: &identity, store: store
+        target: &target, predicate: predicate, expected: expected, identity: &identity,
+        store: store, deadline: scanDeadline
       )
     }
     let now = clock.now
