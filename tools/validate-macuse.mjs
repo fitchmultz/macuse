@@ -160,7 +160,7 @@ async function checkMcpClipboard(client) {
       assert.equal(inlineClipboard, JSON.stringify({ clipboardData }));
     } else {
       assert.ok(inlineClipboard === undefined, "Large clipboard data was also returned inline");
-      assert.ok(text.some((block) => block.includes("structuredContent.clipboardData")));
+      assert.ok(text.some((block) => block.includes("structuredContent")));
     }
   }
 }

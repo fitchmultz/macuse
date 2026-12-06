@@ -10,8 +10,6 @@ import { failureResult, MacuseSession } from "../lib/macuse-session.mjs";
 import { tools } from "../lib/tools.mjs";
 import { VERSION } from "./macuse-utils.mjs";
 
-// Keep small clipboard reads inline for clients that only consume content.
-const INLINE_CLIPBOARD_BYTES = 1024 * 1024;
 // ReadBuffer checks the entire incoming chunk before it splits frames. Leave room for adjacent replies.
 const MCP_REPLY_BYTES = STDIO_DEFAULT_MAX_BUFFER_SIZE - 256 * 1024;
 
@@ -19,27 +17,6 @@ const MCP_REPLY_BYTES = STDIO_DEFAULT_MAX_BUFFER_SIZE - 256 * 1024;
 /** @typedef {import("@modelcontextprotocol/sdk/types.js").RequestId} RequestId */
 /** @typedef {import("../lib/macuse-session.mjs").MacuseStructuredContent} StructuredContent */
 /** @typedef {import("../lib/macuse-session.mjs").Content} Content */
-
-/** @param {import("../lib/macuse-session.mjs").MacuseResult} result @returns {Content[]} */
-function mcpContent({ content, structuredContent }) {
-  if (structuredContent.clipboardData === undefined) {
-    return content;
-  }
-  return content.map((part) => {
-    // The session puts clipboard data in a dedicated JSON block, outside the evidence footer.
-    if (
-      part.type === "text" &&
-      part.text.startsWith('{"clipboardData":') &&
-      Buffer.byteLength(part.text) > INLINE_CLIPBOARD_BYTES
-    ) {
-      return {
-        type: "text",
-        text: "Clipboard data is available in structuredContent.clipboardData.",
-      };
-    }
-    return part;
-  });
-}
 
 /** @param {CallToolResult} result @param {RequestId} id */
 function fitsReply(result, id) {
@@ -141,8 +118,7 @@ function evidenceOnly(result, id, notice) {
 
 /** @param {import("../lib/macuse-session.mjs").MacuseResult} result @param {RequestId} id */
 function boundedReply(result, id) {
-  const { isError, details, structuredContent } = result;
-  const content = mcpContent(result);
+  const { content, isError, details, structuredContent } = result;
   const reply = { content, isError, structuredContent };
   const images = content.filter((part) => part.type === "image");
   // A base64 block bigger than the budget cannot fit even without its JSON framing.
