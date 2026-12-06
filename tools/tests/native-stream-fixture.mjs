@@ -1,12 +1,16 @@
 import { PassThrough } from "node:stream";
 import { createInterface } from "node:readline";
 import { isObject } from "../../lib/guards.mjs";
+/** @type {{ opened: number, closed: number, bundleGate?: Promise<void> }} */
 export const sessions = { opened: 0, closed: 0 };
-export const ensureHelperBundle = async () => ({
-  appPath: "/fixture.app",
-  bundleId: "fixture",
-  signingMode: "fixture",
-});
+export const ensureHelperBundle = async () => {
+  await sessions.bundleGate;
+  return {
+    appPath: "/fixture.app",
+    bundleId: "fixture",
+    signingMode: "fixture",
+  };
+};
 /** @returns {Promise<import('../../lib/helper-bundle.mjs').HelperSession>} */
 export async function launchHelperSession() {
   const input = new PassThrough(),

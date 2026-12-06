@@ -71,3 +71,52 @@ nodeTest(
     assert.equal(c.status().activeRequests, 0);
   },
 );
+nodeTest(
+  "cold and stopped reset({ restart: false }) returns cleared: 0 without launching helper",
+  async (t) => {
+    const c = new NativeClient();
+    t.after(() => c.stop());
+    const before = { ...sessions };
+    assert.deepEqual(await c.reset(), { restarted: false, cleared: 0 });
+    assert.deepEqual(await c.reset({ restart: false }), { restarted: false, cleared: 0 });
+    assert.equal(c.status().running, false);
+    assert.equal(sessions.opened, before.opened);
+    assert.deepEqual(await c.call("echo", { text: "warm" }), { text: "warm" });
+    assert.equal(sessions.opened - before.opened, 1);
+    await c.stop();
+    assert.deepEqual(await c.reset({ restart: false }), { restarted: false, cleared: 0 });
+    assert.equal(c.status().running, false);
+    assert.equal(sessions.opened - before.opened, 1);
+  },
+);
+nodeTest(
+  "queued reset({ restart: false }) rejects immediately with not_dispatched when stop() aborts during bundle build",
+  async (t) => {
+    const c = new NativeClient();
+    /** @type {(() => void) | undefined} */
+    let releaseBuild;
+    sessions.bundleGate = new Promise((resolve) => {
+      releaseBuild = resolve;
+    });
+    t.after(async () => {
+      releaseBuild?.();
+      delete sessions.bundleGate;
+      await c.stop();
+    });
+    const before = { ...sessions };
+    const first = assert.rejects(c.call("echo", { text: "building" }), {
+      details: { outcome: "not_dispatched" },
+    });
+    await nextTurn();
+    const queuedReset = assert.rejects(c.reset({ restart: false }), {
+      details: { outcome: "not_dispatched" },
+    });
+    const stopped = c.stop();
+    // Must settle before the helper bundle build finishes.
+    await queuedReset;
+    releaseBuild?.();
+    await first;
+    await stopped;
+    assert.equal(sessions.opened, before.opened);
+  },
+);
