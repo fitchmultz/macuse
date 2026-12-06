@@ -21,13 +21,15 @@ This policy governs `macuse` v1.0 across Pi, CLI, and MCP clients.
    - Prefer pure background AX (`press`, `action`, `set_value`, `set_selected_text`, `set_selected_range`, `select_rows`, `set_disclosing`, `scroll_to_visible`) — zero cursor movement and zero focus change, safe even while the user works in another window of the same app.
    - Next, window-targeted Quartz pointer events (`click`, `drag`, `scroll`) — zero cursor warp; left `click` and `drag` on a non-key window of the currently frontmost app fail closed with `focus_required` unless `allowFocus: true`.
    - Next, keyboard and paste (`type`, `key`, `paste`) — strictly focus-guarded so keystrokes cannot leak into another window of the same app (`focus_required` unless `allowFocus: true`).
-5. **Browser routing:** For ordinary web page DOM work — especially when the user has another window open in the same browser — prefer browser/CDP tools (`agent_browser` when available). Use `macuse` for native macOS UI, system surfaces, and browser chrome or OS dialogs.
+5. **Browser routing:** For ordinary web page DOM work — especially when the user has another window open in the same browser — prefer browser/CDP tools (`agent_browser --auto-connect --background` when available). Use `macuse` for native macOS UI, system surfaces, and browser chrome or OS dialogs.
 6. Verify the actual UI outcome via `observeAfter: true`, `macuse_observe`, or `macuse_wait`. A successful native dispatch (`dispatched: true, verified: false` for pointer/keyboard actions) is not proof that the UI produced the desired result.
 
 ## Focus safety and honest reporting
 
 - `macuse` never warps the hardware cursor and never silently restores focus to hide an interruption.
 - File picker sheets hosted by another process accept background Accessibility actions. Pointer actions return `unsupported_action`, even with `allowFocus: true`. A new key press returns `focus_required` unless the host app is frontmost and the sheet has key focus.
+- For native browser navigation, use `navigate_url` or an action-level `open_url.windowId`. Global `open_url` leaves the choice of window to the browser, even with a top-level observation target. Pinned navigation refuses if the browser window cannot be verified or consent is missing.
+- Use `window_close.confirmSheet: true` only when authorization covers the confirmation. If close is pending, observe before retrying. If a sheet blocks close, inspect `blockingSheet` and its buttons.
 - `window_focus` and focus-promoting overrides require explicit `allowFocus: true`. Use `allowFocus: true` only when raising the target or changing key focus is covered by the user's authorization.
 - App menu commands (`select_menu` or acting on a menu command ref) check that the intended window can receive the command. Use the exact observed menu path and verify the effect after dispatch. For extras, use `press` or a named action advertised by the observed item; a status item may open system or privacy controls, and the user's authorization still determines what may change.
 - Every `macuse_act` step reports `focusBefore`, `focusAfter`, and `focusChanged`. Report observed focus changes honestly; equal before/after endpoints alone do not prove no transient interruption occurred, and macuse makes no universal focus-isolation guarantee across every macOS app.
@@ -53,6 +55,7 @@ This policy governs `macuse` v1.0 across Pi, CLI, and MCP clients.
 
 - Start workflow recording only with exact user authorization, `allowRecording: true`, and a concrete `safetyNote`. It records desktop-wide activity until stopped, until the helper exits, or until the duration cap. Stop before unrelated or sensitive work; secrets typed into ordinary fields can still appear.
 - Recording needs Accessibility only. It does not capture the screen, read the clipboard or field values, or decode keys when secure input is detected or focus cannot be verified. Status and artifacts can still expose private activity. Keep recordings local unless sharing is authorized.
+- Browser tab URLs can contain private data. Request tab discovery only for the authorized browser or window. macuse checks Automation consent without prompting unless you explicitly use `promptAutomation: true` or `macuse-doctor --prompt`.
 - Observations, screenshots, and Vision OCR output can expose private content from open windows. Keep captures and transcripts local unless sharing is authorized.
 - `saveImagePath` writes private files (`0o600`), refuses to overwrite existing files (`flag: "wx"`), and verifies written bytes and dimensions.
 - `Macuse Helper` (`com.fitchmultz.macuse.helper`) requires **Accessibility** (for listing, AX observation, and actions) and **Screen Recording** (for screenshots, Vision OCR, and display capture). Grant permissions only through normal macOS System Settings prompts; never edit TCC databases, reset unrelated grants, or bypass privacy controls.

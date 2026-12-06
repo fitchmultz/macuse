@@ -78,6 +78,29 @@ nodeTest(
       join(appPath, "Contents", "Info.plist"),
     ]);
     assert.match(description, /screenshots.*Vision OCR/u);
+    const { stdout: automationDescription } = await execute("/usr/bin/plutil", [
+      "-extract",
+      "NSAppleEventsUsageDescription",
+      "raw",
+      "-o",
+      "-",
+      join(appPath, "Contents", "Info.plist"),
+    ]);
+    assert.match(
+      automationDescription,
+      /reads browser tabs and navigates the specific browser window/u,
+    );
+    const { stdout: entitlements } = await execute("/usr/bin/codesign", [
+      "--display",
+      "--entitlements",
+      "-",
+      "--xml",
+      appPath,
+    ]);
+    assert.match(
+      entitlements,
+      /<key>com\.apple\.security\.automation\.apple-events<\/key>\s*<true\/>/u,
+    );
     await verify();
 
     await writeRevision(2);

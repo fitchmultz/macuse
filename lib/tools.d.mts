@@ -17,7 +17,7 @@ export type ToolSpec = {
     openWorldHint: boolean;
   };
 };
-export function isGlobalAction(kind: unknown): boolean;
+export function isGlobalAction(step: Record<string, unknown>): boolean;
 export const primaryTools: ToolSpec[];
 export const recordingTools: ToolSpec[];
 export const tools: ToolSpec[];

@@ -43,6 +43,10 @@ struct RPCError: Error {
   }
 }
 
+func errorFor(_ error: Error) -> RPCError {
+  error as? RPCError ?? RPCError(.actionFailed, error.localizedDescription)
+}
+
 extension Dictionary where Key == String, Value == Any {
   func string(_ key: String) throws -> String {
     guard let value = self[key] as? String else {

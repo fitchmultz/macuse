@@ -84,9 +84,10 @@ func permissions(promptAccessibility: Bool, promptScreenCapture: Bool = false) -
 
 struct CGEntry {
   let id: CGWindowID, pid: pid_t, frame: CGRect, layer: Int, zOrder: Int, onScreen: Bool
-  static func inventory() -> [Self] {
+  static func inventory(onlyOnScreen: Bool = false) -> [Self] {
     let info =
-      CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
+      CGWindowListCopyWindowInfo(
+        [onlyOnScreen ? .optionOnScreenOnly : .optionAll, .excludeDesktopElements], kCGNullWindowID)
       as? [Object] ?? []
     return info.enumerated().compactMap { z, item in
       guard let pid = item[kCGWindowOwnerPID as String] as? pid_t,
@@ -145,6 +146,11 @@ struct NativeWindow {
       "parentWindowId": nullable(parentWindowId),
     ]) { a, _ in a }
   }
+}
+
+func sameWindow(_ live: NativeWindow, _ pinned: NativeWindow) -> Bool {
+  live.pid == pinned.pid && live.id == pinned.id && live.birth == pinned.birth
+    && CFEqual(live.el, pinned.el)
 }
 
 struct SurfaceOwner {
@@ -536,13 +542,18 @@ func listDisplays() -> [Object] {
     ]
   }
 }
-func list(_ p: Object) throws -> Object {
-  let access = try permissions(
+@MainActor func list(_ p: Object) async throws -> Object {
+  var access = try permissions(
     promptAccessibility: p.flag("promptAccessibility"),
     promptScreenCapture: p.flag("promptScreenCapture"))
   let discovery = Discovery()
   let kind = p["kind"] as? String
   let apps = try p["app"] != nil || p["pid"] != nil ? [discovery.resolveApp(p)] : discovery.apps
+  let promptAutomation = try p.flag("promptAutomation")
+  let includeBrowserTabs = try p.flag("includeBrowserTabs")
+  if promptAutomation {
+    access.merge(await browserAutomationPermissionReport(apps, prompt: true)) { _, status in status }
+  }
   var result: Object = ["permissions": access]
   if try p.flag("includeApps", kind == nil || kind == "apps") {
     result["apps"] = apps.map(discovery.appInfo)
@@ -552,15 +563,29 @@ func list(_ p: Object) throws -> Object {
     let minimized = try p.flag("includeMinimized", true)
     var windows = [NativeWindow]()
     var unavailable = [Object]()
+    var browser = [pid_t: [CGWindowID: Object]]()
     for app in apps {
-      do { windows += try discovery.windows(app) } catch let e as RPCError {
+      do {
+        let siblings = try discovery.windows(app)
+        let shown = siblings.filter { minimized || !$0.minimized }
+        windows += shown
+        if includeBrowserTabs, BrowserFamily(app: app) != nil {
+          browser[app.processIdentifier] = await scriptedBrowserMetadata(for: shown, siblings: siblings)
+        }
+      } catch let e as RPCError {
         if p["app"] != nil || p["pid"] != nil { throw e }
         unavailable.append(["pid": app.processIdentifier, "error": e.json])
       }
     }
-    result["windows"] = windows.filter { minimized || !$0.minimized }.sorted {
+    result["windows"] = windows.sorted {
       ($0.cg?.zOrder ?? .max) < ($1.cg?.zOrder ?? .max)
-    }.map(\.json)
+    }.map { window in
+      var json = window.json
+      if let scripted = browser[window.pid], window.role == kAXWindowRole {
+        json["browser"] = browserMetadata(window, scripting: window.id.flatMap { scripted[$0] } ?? [:])
+      }
+      return json
+    }
     if !unavailable.isEmpty { result["unavailable"] = unavailable }
   }
   if try p.flag("includeDisplays", kind == "displays") { result["displays"] = listDisplays() }

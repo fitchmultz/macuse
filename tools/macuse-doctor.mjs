@@ -2,7 +2,7 @@
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { isObject } from "../lib/guards.mjs";
+import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { NativeClient } from "../lib/native-client.mjs";
 import { firstText, markdownTable, runCommand, VERSION, writeJsonFile } from "./macuse-utils.mjs";
 
@@ -68,12 +68,37 @@ function bundleChecks({ bundlePath, signingMode }) {
   return [check("MacuseHelper.app build", true, bundlePath), signing];
 }
 
+/** @param {Record<string, unknown>} reply @returns {Check[]} */
+function automationChecks({ automation, automationError }) {
+  if (isObject(automationError) && typeof automationError.message === "string") {
+    return [check("Browser Automation", false, automationError.message)];
+  }
+  if (!isUnknownArray(automation)) {
+    return [check("Browser Automation", false, "Macuse Helper did not report Automation status.")];
+  }
+  if (automation.length === 0) {
+    return [
+      {
+        name: "Browser Automation",
+        status: "skip",
+        summary: "No running scriptable browsers.",
+      },
+    ];
+  }
+  return automation.filter(isObject).map(({ bundleId, pid, status, hint }) => ({
+    name: `Browser Automation (${String(bundleId)}, PID ${String(pid)})`,
+    status: status === "granted" ? "pass" : "skip",
+    summary: typeof hint === "string" ? `${String(status)}. ${hint}` : String(status),
+  }));
+}
+
 /** @param {NativeClient} native @param {boolean} prompt @param {Check[]} checks */
 async function checkPermissions(native, prompt, checks) {
   try {
     const reply = await native.call("permissions", {
       promptAccessibility: prompt,
       promptScreenCapture: prompt,
+      promptAutomation: prompt,
     });
     if (
       !isObject(reply) ||
@@ -100,6 +125,7 @@ async function checkPermissions(native, prompt, checks) {
         reply.screenCapture,
         reply.screenCapture ? granted : screenHelp,
       ),
+      ...automationChecks(reply),
     );
     return reply.accessibility;
   } catch (error) {
@@ -212,7 +238,7 @@ async function main() {
   });
   if (values.help === true) {
     process.stdout.write(
-      `macuse doctor ${VERSION}\n\nUsage: macuse-doctor [--out <dir>] [--json] [--prompt]\n\nChecks the native MacuseHelper.app without changing app state or privacy settings.\n--prompt requests macOS Accessibility and Screen Recording permissions if the helper does not yet have them.\n`,
+      `macuse doctor ${VERSION}\n\nUsage: macuse-doctor [--out <dir>] [--json] [--prompt]\n\nChecks the native MacuseHelper.app without changing app state or privacy settings.\n--prompt requests macOS Accessibility, Screen Recording, and Automation permissions for running supported browsers.\n`,
     );
     return;
   }

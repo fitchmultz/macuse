@@ -25,14 +25,19 @@ private func tabMetadata(_ tab: AXUIElement, role: String?) -> Object {
   ]
 }
 
-private struct BrowserScan {
-  let maxDepth: Int, maxElements: Int
+struct BrowserScan {
+  let maxDepth: Int
+  let maxElements = 4000
   // AXTabs can list the same element as AXChildren. Count it once, but still walk its children.
   var visited = Set<AXUIElement>(), walked = Set<AXUIElement>()
   var declaredTabs: [AXUIElement]?, seenDeclaredTabs = Set<AXUIElement>()
   var roleTabs: [(AXUIElement, String)] = []
   var webAreaUrls: [String] = []
   var truncated = false, missingWebAreaURL = false
+
+  init(maxDepth: Int) {
+    self.maxDepth = max(maxDepth, 24)
+  }
 
   mutating func admit(_ el: AXUIElement, depth: Int) -> Bool {
     guard depth <= maxDepth, visited.contains(el) || visited.count < maxElements else {
@@ -108,14 +113,15 @@ private struct BrowserScan {
     } ?? roleTabs.map { tabMetadata($0.0, role: $0.1) }
     return [
       "url": nullable(url), "urlSource": nullable(source), "webAreaUrls": webAreaUrls,
-      "tabs": tabs, "truncated": truncated,
+      "tabs": tabs, "truncated": truncated, "source": "ax",
     ]
   }
 }
 
-func browserMetadata(_ p: Object, _ window: NativeWindow) throws -> Object {
-  let (maxDepth, maxElements) = try axWalkLimits(p)
-  var scan = BrowserScan(maxDepth: maxDepth, maxElements: maxElements)
+func browserMetadata(
+  _ window: NativeWindow, maxDepth: Int = 24, scripting: Object = [:]
+) -> Object {
+  var scan = BrowserScan(maxDepth: maxDepth)
   scan.walk(window.el)
-  return scan.result(document: window.document)
+  return scan.result(document: window.document).merging(scripting) { _, scripted in scripted }
 }

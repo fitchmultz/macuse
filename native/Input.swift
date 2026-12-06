@@ -128,23 +128,22 @@ func remoteHostPID(
   return nil
 }
 
-@MainActor private func verifyKeyFocus(_ w: NativeWindow) throws {
+func remoteViewDescription(role: String?, pid: pid_t) -> String {
+  if role == kAXSheetRole || role == kAXPopoverRole {
+    return "Out-of-process XPC sheet (remote pid \(pid))"
+  }
+  return "Window containing a remote/out-of-process view (pid \(pid))"
+}
+
+@MainActor private func verifyKeyFocus(_ w: NativeWindow, remotePid: pid_t?) throws {
   guard NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid,
     hasKeyFocus(w, in: appAX(w.pid)),
     NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid
   else {
+    let remote = remotePid.map { remoteViewDescription(role: w.role, pid: $0) }
     throw RPCError(
       .focusRequired,
-      "Out-of-process XPC sheet needs verified frontmost key focus for keyboard input. Use an Accessibility action or allowFocus: true.")
-  }
-}
-
-@MainActor private func ensureKeyFocus(_ w: NativeWindow, _ dispatch: ActionDispatch, allow: Bool) async throws {
-  do {
-    try verifyKeyFocus(w)
-  } catch {
-    guard allow else { throw error }
-    try await focusWindow(w, dispatch)
+      "\(remote ?? "Window") needs verified frontmost key focus for keyboard input. Use an Accessibility action or allowFocus: true.")
   }
 }
 
@@ -507,6 +506,11 @@ enum GlobalAction: String {
   case openFile = "open_file"
   case runShortcut = "run_shortcut"
 
+  static func match(_ kind: String, _ action: Object) -> Self? {
+    if kind == Self.openURL.rawValue, action["windowId"] != nil { return nil }
+    return Self(rawValue: kind)
+  }
+
   @MainActor func dispatch(_ p: Object, _ evidence: ActionDispatch) async throws -> Object {
     switch self {
     case .launchApp: return try await launch(p, evidence)
@@ -520,11 +524,10 @@ enum GlobalAction: String {
       if self == .openFile {
         url = try existingPath(p.string("path"))
       } else {
-        guard let parsed = try URL(string: p.string("url"), encodingInvalidCharacters: false),
-          let scheme = parsed.scheme?.lowercased(), scheme != "file",
-          !["http", "https"].contains(scheme) || parsed.host?.isEmpty == false
-        else { throw RPCError(.invalidArgument, "Expected an absolute non-file URL.") }
-        url = parsed
+        guard p["newTab"] == nil else {
+          throw RPCError(.invalidArgument, "open_url.newTab requires an action-level windowId.")
+        }
+        url = try actionURL(p)
       }
       let config = NSWorkspace.OpenConfiguration()
       config.activates = false
@@ -553,11 +556,19 @@ enum GlobalAction: String {
   }
 }
 
+private func actionURL(_ p: Object) throws -> URL {
+  guard let url = try URL(string: p.string("url"), encodingInvalidCharacters: false),
+    let scheme = url.scheme?.lowercased(), scheme != "file",
+    !["http", "https"].contains(scheme) || url.host?.isEmpty == false
+  else { throw RPCError(.invalidArgument, "Expected an absolute non-file URL.") }
+  return url
+}
+
 @MainActor func dispatchAction(
   _ kind: String, _ p: Object, _ w: NativeWindow?, _ store: SnapshotStore, _ dispatch: ActionDispatch,
   onElement: (AXUIElement) -> Void
 ) async throws -> Object {
-  if let global = GlobalAction(rawValue: kind) { return try await global.dispatch(p, dispatch) }
+  if let global = GlobalAction.match(kind, p) { return try await global.dispatch(p, dispatch) }
   guard let w else { throw RPCError(.invalidArgument, "Action needs an exact window target.") }
   let prior = try (p["snapshotId"] as? String).map { try store.get($0).requireWindow() }
   try prior?.validate(w)
@@ -569,6 +580,12 @@ enum GlobalAction: String {
   }
   let allow = try p.flag("allowFocus")
   switch kind {
+  case "navigate_url", "open_url":
+    guard p["application"] == nil else {
+      throw RPCError(.invalidArgument, "Pinned browser navigation does not accept application.")
+    }
+    return try await navigateBrowserWindow(
+      w, url: actionURL(p), newTab: p.flag("newTab", kind == "open_url"), dispatch: dispatch)
   case "select_menu":
     guard let path = p["path"] as? [String], path.count >= 2 else {
       throw RPCError(.invalidArgument, "Expected a menu path with at least two titles.")
@@ -588,11 +605,21 @@ enum GlobalAction: String {
       ref = try reference("ref")
     }
     let name = try kind == "press" ? kAXPressAction : p.string("name")
-    guard name == kAXPressAction || actionNames(ref.el).contains(name) else {
+    let advertised = actionNames(ref.el)
+    guard name == kAXPressAction || advertised.contains(name) else {
       throw RPCError(.unsupportedAction, "Unlisted AX action.")
     }
     if menuCommand { try await checkRecipient(w, dispatch, allowFocus: false) }
-    try dispatch.performAX(ref.el, name)
+    do {
+      try dispatch.performAX(ref.el, name)
+    } catch let error as RPCError
+      where ref.inWebArea && name == kAXPressAction && !advertised.contains(name)
+    {
+      throw RPCError(
+        error.code,
+        "\(error.message) The web element did not advertise AXPress. Use agent_browser --auto-connect --background for a background DOM click, or click with allowFocus: true if a focus change is authorized.",
+        ["actions": advertised])
+    }
   case "set_value", "set_selected_text", "focus_element", "scroll_to_visible":
     let ref = try reference("ref")
     let el = ref.el
@@ -773,7 +800,7 @@ enum GlobalAction: String {
     if let remotePid {
       throw RPCError(
         .unsupportedAction,
-        "Out-of-process XPC sheet (remote pid \(remotePid)) does not accept background window-targeted pointer events without moving the hardware cursor. Use pure Accessibility actions (press, action, set_value) or focused keyboard input (key, type, paste with allowFocus: true)."
+        "\(remoteViewDescription(role: w.role, pid: remotePid)) does not accept background window-targeted pointer events without moving the hardware cursor. Use pure Accessibility actions (press, action, set_value) or focused keyboard input (key, type, paste with allowFocus: true)."
       )
     }
     if kind == "drag" || (kind == "click" && (p["button"] as? String ?? "left") == "left"),
@@ -788,9 +815,16 @@ enum GlobalAction: String {
     return ["verified": false]
   case "type", "key", "paste":
     let entry = try p["ref"].map { _ in try reference("ref") }
-    let useSessionTap = remoteHostPID(for: w, element: entry?.el) != nil
+    let remotePid = remoteHostPID(for: w, element: entry?.el)
+    let useSessionTap = remotePid != nil
+    let checkFocus: @MainActor () throws -> Void = { try verifyKeyFocus(w, remotePid: remotePid) }
     if useSessionTap {
-      try await ensureKeyFocus(w, dispatch, allow: allow)
+      do {
+        try checkFocus()
+      } catch {
+        guard allow else { throw error }
+        try await focusWindow(w, dispatch)
+      }
     } else {
       try await checkRecipient(
         w, dispatch, allowFocus: allow,
@@ -806,7 +840,6 @@ enum GlobalAction: String {
         throw RPCError(.focusRequired, "Referenced element is not the keyboard target.")
       }
     }
-    let checkFocus: @MainActor () throws -> Void = { try verifyKeyFocus(w) }
     if kind == "paste" {
       let details = try await paste(
         p, w.pid, dispatch, useSessionTap: useSessionTap, checkFocus: checkFocus)
@@ -830,10 +863,7 @@ enum GlobalAction: String {
     guard allow else { throw RPCError(.focusRequired, "window_focus requires allowFocus: true.") }
     try await focusWindow(w, dispatch)
   case "window_close":
-    guard let button = axElement(w.el, kAXCloseButtonAttribute) else {
-      throw RPCError(.unsupportedAction, "No close button.")
-    }
-    try dispatch.performAX(button, kAXPressAction)
+    return try await closeWindow(w, confirmSheet: p.flag("confirmSheet"), dispatch: dispatch)
   case "window_minimize":
     try dispatch.setAX(
       w.el, kAXMinimizedAttribute, p.flag("minimized", true) ? kCFBooleanTrue : kCFBooleanFalse)
@@ -852,4 +882,130 @@ enum GlobalAction: String {
   default: throw RPCError(.unsupportedAction, "Unsupported action \(kind).")
   }
   return [:]
+}
+
+private struct CloseSheet {
+  let el: AXUIElement, windowId: CGWindowID?
+
+  struct Button {
+    let el: AXUIElement, title: String
+    var label: String { title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    var confirmsClose: Bool {
+      ["close", "close all", "close tabs", "close window", "leave", "leave page", "leave site"]
+        .contains(label)
+    }
+  }
+
+  var buttons: [Button] {
+    var seen = Set<AXUIElement>()
+    var pending = [el]
+    var result = [Button]()
+    while let element = pending.popLast() {
+      guard seen.insert(element).inserted, let role = ax(element, kAXRoleAttribute) as? String
+      else { continue }
+      if role == kAXButtonRole {
+        let title = ax(element, kAXTitleAttribute) as? String
+          ?? ax(element, kAXDescriptionAttribute) as? String ?? ""
+        result.append(Button(el: element, title: title))
+      } else if CFEqual(element, el) || ![kAXWindowRole, kAXSheetRole, kAXPopoverRole].contains(role) {
+        pending.append(contentsOf: ((try? childrenAX(element)) ?? []).reversed())
+      }
+    }
+    return result
+  }
+
+  func confirmation(in buttons: [Button]) -> AXUIElement? {
+    guard ax(el, kAXRoleAttribute) as? String == kAXSheetRole else { return nil }
+    let cancel = axElement(el, kAXCancelButtonAttribute)
+    let matches = buttons.filter { $0.confirmsClose && $0.el != cancel }
+    return matches.count == 1 ? matches.first?.el : nil
+  }
+}
+
+@MainActor private func closeWindow(
+  _ w: NativeWindow, confirmSheet: Bool, dispatch: ActionDispatch
+) async throws -> Object {
+  guard let button = axElement(w.el, kAXCloseButtonAttribute) else {
+    throw RPCError(.unsupportedAction, "No close button.")
+  }
+  let wake = AXWake()
+  defer { wake.invalidate() }
+  wake.setWatches(
+    AXWatch.on(w.pid, appAX(w.pid), [kAXSheetCreatedNotification, kAXWindowCreatedNotification])
+      + AXWatch.on(w.pid, w.el, [kAXSheetCreatedNotification, kAXUIElementDestroyedNotification]))
+
+  func sheets(in windows: [NativeWindow]) -> [CloseSheet] {
+    var result = windows.compactMap { child -> CloseSheet? in
+      guard child.role == kAXSheetRole || child.role == kAXPopoverRole,
+        child.parentEl.map({ CFEqual($0, w.el) }) == true
+          || (w.id != nil && child.parentWindowId == w.id)
+      else { return nil }
+      return CloseSheet(el: child.el, windowId: child.id)
+    }
+    let attached = (ax(w.el, "AXSheets") as? [AXUIElement] ?? [])
+      + ((try? childrenAX(w.el)) ?? []).filter {
+        let role = ax($0, kAXRoleAttribute) as? String
+        return role == kAXSheetRole || role == kAXPopoverRole
+      }
+    for el in attached where !result.contains(where: { CFEqual($0.el, el) }) {
+      let id = axWindowId(for: el)
+      result.append(CloseSheet(el: el, windowId: id == w.id ? nil : id))
+    }
+    return result
+  }
+
+  let baseline = Set(sheets(in: try Discovery().windows(w.app)).map(\.el))
+  func outcome(waitForSheet: Bool) async throws -> (closed: Bool, sheets: [CloseSheet]) {
+    let deadline = ContinuousClock.now + .milliseconds(250)
+    while true {
+      let seen = wake.revision
+      if kill(w.pid, 0) != 0 && errno == ESRCH { return (true, []) }
+      let birth = try? processBirthToken(pid: w.pid)
+      if let birth, birth != w.birth { return (true, []) }
+      if birth == w.birth, let live = try? Discovery().windows(w.app) {
+        if !live.contains(where: { sameWindow($0, w) }) {
+          if axResult(w.el, kAXRoleAttribute).0 == .invalidUIElement
+            || (w.id != nil && w.id.flatMap(cgWindowOwnerPID) != w.pid)
+          {
+            return (true, [])
+          }
+        } else if waitForSheet {
+          let opened = sheets(in: live).filter { !baseline.contains($0.el) }
+          if !opened.isEmpty { return (false, opened) }
+        }
+      }
+      let now = ContinuousClock.now
+      if now >= deadline { return (false, []) }
+      try await wake.wait(after: seen, until: min(deadline, now + .milliseconds(50)))
+    }
+  }
+
+  try dispatch.performAX(button, kAXPressAction)
+  let outcomeAfterPress = try await outcome(waitForSheet: true)
+  guard let sheet = outcomeAfterPress.sheets.first else {
+    return ["closed": outcomeAfterPress.closed, "verified": outcomeAfterPress.closed]
+  }
+  let buttons = sheet.buttons
+  let summary: Object = [
+    "windowId": nullable(sheet.windowId), "parentWindowId": nullable(w.id),
+    "role": nullable(ax(sheet.el, kAXRoleAttribute) as? String),
+    "title": nullable(ax(sheet.el, kAXTitleAttribute) as? String), "buttons": buttons.map(\.title),
+  ]
+  var result: Object = ["closed": false, "verified": true, "blockingSheet": summary]
+  if confirmSheet {
+    guard outcomeAfterPress.sheets.count == 1, let confirm = sheet.confirmation(in: buttons) else {
+      result["confirmedSheet"] = false
+      return result
+    }
+    do {
+      try dispatch.performAX(confirm, kAXPressAction)
+    } catch let error as RPCError {
+      throw RPCError(error.code, error.message, ["blockingSheet": summary])
+    }
+    let closed = try await outcome(waitForSheet: false).closed
+    result["confirmedSheet"] = true
+    result["closed"] = closed
+    result["verified"] = closed
+  }
+  return result
 }

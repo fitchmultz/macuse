@@ -6,9 +6,68 @@ import Carbon.HIToolbox
     checkDisplayRects()
     checkAXLines()
     try checkElementProcessPins()
+    try checkBrowserMetadata()
+    checkRemoteViewDiagnostics()
     print(
       "Passed primary, above, below and side-by-side display coordinates, AX state, shortcuts and Dock URLs"
     )
+  }
+
+  private static func checkBrowserMetadata() throws {
+    let tinySnapshot = try axWalkLimits(["maxDepth": 1, "maxElements": 1])
+    var scan = BrowserScan(maxDepth: tinySnapshot.maxDepth)
+    for pid in 1...4000 {
+      precondition(scan.admit(AXUIElementCreateApplication(pid_t(pid)), depth: 24))
+    }
+    precondition(scan.admit(AXUIElementCreateApplication(2), depth: 24))
+    precondition(!scan.truncated && scan.walked.isEmpty)
+    scan.webAreaUrls = ["https://example.com/"]
+    precondition(scan.result(document: nil)["urlSource"] as? String == "AXURL")
+    precondition(!scan.admit(AXUIElementCreateApplication(4001), depth: 1))
+    precondition(scan.truncated && scan.result(document: nil)["url"] is NSNull)
+    precondition(scan.result(document: "https://example.com/")["urlSource"] as? String == "AXDocument")
+
+    let frame = CGRect(x: -1210, y: 88, width: 1024, height: 768)
+    let target = BrowserWindowSignature(index: 2, bounds: frame, url: "https://example.com/", title: "Example")
+    let firstOnScreen = BrowserWindowSignature(index: 1, bounds: frame, url: target.url, title: target.title)
+    let moved = BrowserWindowSignature(
+      index: 2, bounds: frame.offsetBy(dx: 8, dy: 0), url: target.url, title: target.title)
+    let otherTab = BrowserWindowSignature(index: 2, bounds: frame, url: "https://other.example/", title: target.title)
+    let renamed = BrowserWindowSignature(index: 2, bounds: frame, url: target.url, title: "Other")
+    let rounded = BrowserWindowSignature(
+      index: 2, bounds: frame.offsetBy(dx: 1, dy: -1), url: target.url, title: target.title)
+    let match = try correlatedBrowserWindow(target, [otherTab, rounded])
+    precondition(match == 1)
+    do {
+      _ = try correlatedBrowserWindow(target, [firstOnScreen, moved, otherTab, renamed])
+      preconditionFailure("A changed index, bounds, URL or title must refuse correlation.")
+    } catch let error as RPCError {
+      precondition(error.code == .targetChanged)
+    }
+    do {
+      _ = try correlatedBrowserWindow(target, [target, rounded])
+      preconditionFailure("An ambiguous browser window must refuse correlation.")
+    } catch let error as RPCError {
+      precondition(error.code == .ambiguousTarget)
+    }
+    do {
+      // The hidden scripting window can claim index 1 while the intended window is first only on-screen.
+      _ = try correlatedBrowserWindow(firstOnScreen, [firstOnScreen, target])
+      preconditionFailure("Different scripting indices cannot disambiguate otherwise identical windows across Spaces.")
+    } catch let error as RPCError {
+      precondition(error.code == .ambiguousTarget)
+    }
+    print("Passed offline browser scan and window correlation")
+  }
+
+  private static func checkRemoteViewDiagnostics() {
+    precondition(remoteViewDescription(role: kAXWindowRole, pid: 42)
+      == "Window containing a remote/out-of-process view (pid 42)")
+    for role in [kAXSheetRole, kAXPopoverRole] {
+      precondition(remoteViewDescription(role: role, pid: 42)
+        == "Out-of-process XPC sheet (remote pid 42)")
+    }
+    print("Passed remote sheet and window diagnostics")
   }
 
   private static func checkElementProcessPins() throws {
