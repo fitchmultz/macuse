@@ -713,6 +713,79 @@ nodeTest("wait cards show the surface or child role and flag incomplete timeout 
   assert.doesNotMatch(child, /\[truncated\]/);
 });
 
+nodeTest("observe and wait cards render role, query/text, and non-default matchMode", () => {
+  const obsExact = renderCard(
+    "macuse_observe",
+    { windowId: 7, role: "AXButton", query: "Save", matchMode: "exact" },
+    { content: [], details: { macuse: { window: { windowId: 7 } } }, isError: false },
+    { width: 100 },
+  );
+  assert.match(obsExact, /AXButton exact:"Save"/);
+
+  const obsContains = renderCard(
+    "macuse_observe",
+    { scope: "dock", role: "AXDockItem", query: "Finder", matchMode: "contains" },
+    { content: [], details: { macuse: { scope: "dock", elements: [] } }, isError: false },
+    { width: 100 },
+  );
+  assert.match(obsContains, /Dock AXDockItem "Finder"/);
+  assert.doesNotMatch(obsContains, /contains:/);
+
+  const waitExact = renderCard(
+    "macuse_wait",
+    {
+      windowId: 7,
+      condition: { kind: "element_present", role: "AXButton", text: "Save", matchMode: "exact" },
+    },
+    { content: [], details: { macuse: { matched: true } }, isError: false },
+    { width: 100 },
+  );
+  assert.match(waitExact, /element_present AXButton exact:"Save"/);
+
+  const waitPrefix = renderCard(
+    "macuse_wait",
+    {
+      scope: "menus",
+      condition: { kind: "element_enabled", text: "Export", matchMode: "prefix" },
+    },
+    { content: [], details: { macuse: { matched: true } }, isError: false },
+    { width: 100 },
+  );
+  assert.match(waitPrefix, /open menus element_enabled prefix:"Export"/);
+
+  const obsEmpty = renderCard(
+    "macuse_observe",
+    { windowId: 7, query: "" },
+    { content: [], details: { macuse: { window: { windowId: 7 } } }, isError: false },
+    { width: 100 },
+  );
+  assert.match(obsEmpty, /""/);
+
+  const waitEmpty = renderCard(
+    "macuse_wait",
+    { windowId: 7, condition: { kind: "element_present", text: "", matchMode: "exact" } },
+    { content: [], details: { macuse: { matched: false } }, isError: false },
+    { width: 100 },
+  );
+  assert.match(waitEmpty, /element_present exact:""/);
+
+  const obsPadded = renderCard(
+    "macuse_observe",
+    { windowId: 7, role: "AXButton", query: " Save ", matchMode: "exact" },
+    { content: [], details: { macuse: { window: { windowId: 7 } } }, isError: false },
+    { width: 100 },
+  );
+  assert.match(obsPadded, /AXButton exact:" Save "/);
+
+  const obsOmitted = renderCard(
+    "macuse_observe",
+    { windowId: 7 },
+    { content: [], details: { macuse: { window: { windowId: 7 } } }, isError: false },
+    { width: 100 },
+  );
+  assert.doesNotMatch(obsOmitted, /""/);
+});
+
 nodeTest("extras cards show the scope, item count, and owner without window metadata", () => {
   const scope = "extras";
   const owner = { appName: "Fixture", pid: 42 };

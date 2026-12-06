@@ -41,5 +41,10 @@ nodeTest(
       /Passed primary, above, below and side-by-side display coordinates, AX state, shortcuts and Dock URLs/u,
     );
     assert.match(stdout, /Passed offline AX process pins/u);
+    assert.match(
+      stdout,
+      /Passed offline text matching, AXFilter, and AXProjection equality checks/u,
+    );
+    assert.match(stdout, /Passed offline WaitPredicate matchMode and strict validation checks/u);
   },
 );
