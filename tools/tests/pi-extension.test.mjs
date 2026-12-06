@@ -784,6 +784,20 @@ nodeTest("observe and wait cards render role, query/text, and non-default matchM
     { width: 100 },
   );
   assert.doesNotMatch(obsOmitted, /""/);
+
+  const obsFilteredDiff = renderCard(
+    "macuse_observe",
+    {
+      windowId: 7,
+      diffFromSnapshotId: "s1",
+      role: "AXButton",
+      query: "Save",
+      matchMode: "exact",
+    },
+    { content: [], details: { macuse: { window: { windowId: 7 } } }, isError: false },
+    { width: 100 },
+  );
+  assert.match(obsFilteredDiff, /AX diff AXButton exact:"Save"/);
 });
 
 nodeTest("extras cards show the scope, item count, and owner without window metadata", () => {

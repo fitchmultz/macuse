@@ -139,9 +139,18 @@ const surfaceCallLabel = (args: Evidence | undefined): string => {
   return scope === undefined ? "" : (surfaceLabels[scope]?.call ?? "");
 };
 
+const observeFilterLabel = (args: Evidence | undefined): string =>
+  [
+    stringField(args, "role"),
+    queryCallLabel(stringField(args, "query"), stringField(args, "matchMode")),
+  ]
+    .filter(Boolean)
+    .join(" ");
+
 const observeOperation = (args: Evidence | undefined): string => {
+  const filter = observeFilterLabel(args);
   if (stringField(args, "diffFromSnapshotId") !== undefined) {
-    return "AX diff";
+    return filter === "" ? "AX diff" : `AX diff ${filter}`;
   }
   const textSlice = textRangeCallLabel(args);
   if (textSlice !== undefined) {
@@ -151,13 +160,7 @@ const observeOperation = (args: Evidence | undefined): string => {
   if (scope === "clipboard") {
     return `clipboard · ${stringField(recordField(args, "clipboard"), "format") ?? "read"}`;
   }
-  return [
-    surfaceCallLabel(args),
-    stringField(args, "role"),
-    queryCallLabel(stringField(args, "query"), stringField(args, "matchMode")),
-  ]
-    .filter(Boolean)
-    .join(" ");
+  return [surfaceCallLabel(args), filter].filter(Boolean).join(" ");
 };
 
 const callOperation = (args: Evidence | undefined, action: Evidence | undefined): string => {
