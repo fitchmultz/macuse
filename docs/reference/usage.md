@@ -354,7 +354,7 @@ Pass `saveImagePath` to `macuse_observe`, `macuse_act`, or `macuse_wait` wheneve
 - Relative paths use the active working directory of the current Pi tool call (honoring `change_dir`, falling back to `ctx.cwd`; `MACUSE_CWD` in MCP). `~` expands to the home directory.
 - Writes with `flag: "wx"` and mode `0o600` (never overwrites an existing file).
 - Verifies base64 integrity, PNG/JPEG header dimensions against metadata, and exact written bytes; returns `savedImage: { path, bytes, sha256, mimeType, width, height }` in `details.macuse` and the JSON footer.
-- On `gpt-6-astra` and `gpt-6.2-astra` (`openai-responses` / `openai-codex-responses`), `lib/pi-images.mjs` restores original macuse image bytes for `macuse_observe`, `macuse_act`, and `macuse_wait` only when Pi resized a matching retained tool output.
+- On vision-capable OpenAI Responses API models (`openai-responses`, `openai-codex-responses`, `azure-openai-responses` with `"image"` input), `lib/pi-images.mjs` restores original macuse image bytes for `macuse_observe`, `macuse_act`, and `macuse_wait` only when Pi resized a matching retained tool output.
 
 ### Two-window fixture validation
 

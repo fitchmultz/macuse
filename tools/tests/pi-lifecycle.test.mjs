@@ -818,3 +818,66 @@ nodeTest(
     assert.deepEqual(f.errors, []);
   },
 );
+
+nodeTest(
+  "/macuse-reset stays idle when no session exists and resets cleanly once a session exists",
+  mac,
+  async (t) => {
+    const f = await fixture(t);
+    const resetCommand = f.session.extensionRunner.getCommand("macuse-reset");
+    const statusCommand = f.session.extensionRunner.getCommand("macuse-status");
+    if (resetCommand === undefined || statusCommand === undefined) {
+      assert.fail("macuse commands missing");
+    }
+    /** @param {{ handler: (args: string, ctx: import("@earendil-works/pi-coding-agent").ExtensionCommandContext) => Promise<void> }} command */
+    const runCommand = async (command) => {
+      /** @type {{ text: string, level: string }[]} */
+      const notices = [];
+      const baseCtx = f.session.extensionRunner.createCommandContext();
+      await command.handler("", {
+        ...baseCtx,
+        hasUI: true,
+        ui: {
+          ...baseCtx.ui,
+          notify: (text, level) => {
+            notices.push({ text, level: level ?? "info" });
+          },
+        },
+      });
+      return notices;
+    };
+    assert.deepEqual(await runCommand(resetCommand), [
+      { text: "macuse is stopped; no snapshots to clear.", level: "info" },
+    ]);
+    assert.match((await runCommand(statusCommand))[0]?.text ?? "", /macuse is stopped/);
+    const macuseTool = f.session.getToolDefinition("macuse_observe");
+    if (macuseTool === undefined) {
+      assert.fail("macuse_observe tool missing");
+    }
+    await macuseTool.execute(
+      "invalid",
+      {},
+      undefined,
+      undefined,
+      f.session.extensionRunner.createToolContext("reset-fixture", noSignal),
+    );
+    assert.equal(
+      (await runCommand(statusCommand))[0]?.text,
+      '{"native":{"running":false,"activeRequests":0}}',
+    );
+    const resetNotices = await runCommand(resetCommand);
+    assert.equal(resetNotices.length, 1);
+    const [firstNotice] = resetNotices;
+    if (firstNotice === undefined) {
+      assert.fail("missing reset notice");
+    }
+    assert.equal(firstNotice.level, "info");
+    assert.match(firstNotice.text, /Cleared held snapshots/);
+    assert.equal(
+      (await runCommand(statusCommand))[0]?.text,
+      '{"native":{"running":false,"activeRequests":0}}',
+      "reset without restart must not launch MacuseHelper.app when idle",
+    );
+    assert.deepEqual(f.errors, []);
+  },
+);
