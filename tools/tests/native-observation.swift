@@ -81,6 +81,44 @@ import Carbon.HIToolbox
     } catch let error as RPCError {
       precondition(error.code == .ambiguousTarget)
     }
+
+    // Chromium AXTitle includes a browser/profile suffix while AppleScript pName and kCGWindowName use native NSWindow.title.
+    let chromiumWithNative = BrowserWindowSignature(
+      index: 2, bounds: frame, url: target.url,
+      title: "Example - Google Chrome - Personal", nativeTitle: "Example")
+    let chromiumWithoutNative = BrowserWindowSignature(
+      index: 2, bounds: frame, url: target.url,
+      title: "Example - Google Chrome - Personal", nativeTitle: nil)
+    let nativeCandidate = BrowserWindowSignature(
+      index: 2, bounds: frame, url: target.url, title: "Example")
+    let axOnlyCandidate = BrowserWindowSignature(
+      index: 2, bounds: frame, url: target.url, title: "Example - Google Chrome - Personal")
+    let emptyCandidate = BrowserWindowSignature(
+      index: 2, bounds: frame, url: target.url, title: "")
+    let nativeMatch = try correlatedBrowserWindow(chromiumWithNative, [otherTab, nativeCandidate])
+    precondition(nativeMatch == 1)
+    let fallbackMatch = try correlatedBrowserWindow(chromiumWithoutNative, [otherTab, nativeCandidate])
+    precondition(fallbackMatch == 1)
+    do {
+      _ = try correlatedBrowserWindow(chromiumWithNative, [axOnlyCandidate])
+      preconditionFailure("When kCGWindowName is present, correlation must require exact native title equality.")
+    } catch let error as RPCError {
+      precondition(error.code == .targetChanged)
+    }
+    do {
+      _ = try correlatedBrowserWindow(chromiumWithoutNative, [emptyCandidate, renamed])
+      preconditionFailure("Empty or mismatched native titles must not match a suffixed Chromium AXTitle.")
+    } catch let error as RPCError {
+      precondition(error.code == .targetChanged)
+    }
+    do {
+      let otherSpaceNative = BrowserWindowSignature(
+        index: 1, bounds: frame, url: target.url, title: "Example")
+      _ = try correlatedBrowserWindow(chromiumWithoutNative, [otherSpaceNative, nativeCandidate])
+      preconditionFailure("Suffixed Chromium AXTitle correlation must still reject ambiguous windows across Spaces.")
+    } catch let error as RPCError {
+      precondition(error.code == .ambiguousTarget)
+    }
     print("Passed offline browser scan and window correlation")
   }
 

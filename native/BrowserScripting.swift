@@ -222,10 +222,32 @@ private struct BrowserConnection {
 
 struct BrowserWindowSignature {
   let index: Int, bounds: CGRect?, url: String?, title: String?
+  let nativeTitle: String?
+
+  init(index: Int, bounds: CGRect?, url: String?, title: String?, nativeTitle: String? = nil) {
+    self.index = index
+    self.bounds = bounds
+    self.url = url
+    self.title = title
+    self.nativeTitle = nativeTitle
+  }
+
+  private func matchesTitle(_ target: Self) -> Bool {
+    guard let title else { return false }
+    // Prefer WindowServer kCGWindowName (same NSWindow.title source as AppleScript pName) when available.
+    if let native = target.nativeTitle, !native.isEmpty {
+      return title == native
+    }
+    guard let axTitle = target.title else { return false }
+    if title == axTitle { return true }
+    guard !title.isEmpty else { return false }
+    // Chromium AXTitle appends " - <Browser/Channel>[ - <Profile>]" to NSWindow.title.
+    return [" - ", " – ", " — "].contains { axTitle.hasPrefix(title + $0) }
+  }
 
   func matchesContent(_ target: Self) -> Bool {
     guard let bounds, let other = target.bounds,
-      let url, url == target.url, let title, title == target.title
+      let url, url == target.url, matchesTitle(target)
     else { return false }
     // QD rectangles store signed integer edges; AX and CG frames use logical points.
     return zip(
@@ -267,7 +289,8 @@ private struct BrowserWindowTarget {
     guard (try? processBirthToken(pid: window.pid)) == window.birth, let id = window.id,
       let live = try Discovery().windows(window.app).first(where: { $0.id == id }),
       sameWindow(live, window), live.frame == window.frame,
-      live.document == window.document, live.title == window.title
+      live.document == window.document, live.title == window.title,
+      live.cg?.name == window.cg?.name
     else { throw RPCError(.targetChanged, "Browser window identity or content changed. Observe again.") }
   }
 }
@@ -306,7 +329,9 @@ private struct BrowserWindowCatalog {
     guard let index = order.firstIndex(of: id) else {
       throw RPCError(.targetChanged, "Chromium scripting requires an on-screen standard window.")
     }
-    let signature = BrowserWindowSignature(index: index + 1, bounds: w.frame, url: w.document, title: w.title)
+    let signature = BrowserWindowSignature(
+      index: index + 1, bounds: w.frame, url: w.document, title: w.title,
+      nativeTitle: w.cg?.name.flatMap { $0.isEmpty ? nil : $0 })
     let window = windows[try correlatedBrowserWindow(signature, signatures)]
     let sessionID = try connection.get(property(pID, of: window))
     guard sessionID.browserString?.isEmpty == false else {

@@ -84,6 +84,7 @@ func permissions(promptAccessibility: Bool, promptScreenCapture: Bool = false) -
 
 struct CGEntry {
   let id: CGWindowID, pid: pid_t, frame: CGRect, layer: Int, zOrder: Int, onScreen: Bool
+  let name: String?
   static func inventory(onlyOnScreen: Bool = false) -> [Self] {
     let info =
       CGWindowListCopyWindowInfo(
@@ -98,7 +99,8 @@ struct CGEntry {
       else { return nil }
       return Self(
         id: id, pid: pid, frame: frame, layer: layer, zOrder: z,
-        onScreen: item[kCGWindowIsOnscreen as String] as? Bool ?? false)
+        onScreen: item[kCGWindowIsOnscreen as String] as? Bool ?? false,
+        name: item[kCGWindowName as String] as? String)
     }
   }
 }
