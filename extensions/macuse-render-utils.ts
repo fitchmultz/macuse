@@ -69,6 +69,10 @@ export const sanitizeMultilineText = (value: string): string =>
 export const clipInline = (value: string, maxWidth = 72): string =>
   truncateToWidth(sanitizeInlineText(value), maxWidth, "...");
 
+/** Sanitize and clip a quoted literal while preserving leading and trailing spaces. */
+export const clipLiteralInline = (value: string, maxWidth = 24): string =>
+  truncateToWidth(replaceControlCharacters(stripTerminalSequences(value)), maxWidth, "...");
+
 class VisualPreview implements Component {
   readonly #text: string;
   readonly #maxVisualLines: number;
