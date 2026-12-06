@@ -364,20 +364,58 @@ import Carbon.HIToolbox
     try windowA.validateExplicitTarget([:])
 
     // 4. Action-level open_url.windowId folds into a separate preflight target without seeding
-    //    the step-order dispatch target for earlier actions (e.g. scroll before open_url).
-    let mixedDispatchTarget: Object = ["pid": hostPid]
-    let foldedTarget = try GlobalAction.preflightTarget(
-      for: [
-        ("scroll", ["type": "scroll", "x": 10, "y": 10, "deltaY": -20]),
-        ("open_url", ["type": "open_url", "url": "https://example.com", "windowId": 202]),
-      ],
-      baseTarget: mixedDispatchTarget)
-    precondition(mixedDispatchTarget["windowId"] == nil)
+    //    dispatch target/pinning for earlier steps (e.g. scroll before open_url).
+    let liveWindowB = NativeWindow(
+      app: NativeApp(pid: remotePid), birth: remoteBirth, el: windowB.windowElement, id: 202,
+      cg: nil,
+      role: kAXWindowRole, title: "B", document: nil,
+      frame: CGRect(x: 50, y: 50, width: 400, height: 300),
+      minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    let twoWindowResolve: (Object) throws -> NativeWindow = { sel in
+      if let wid = sel["windowId"] as? CGWindowID, wid == 202 { return liveWindowB }
+      throw RPCError(.ambiguousTarget, "Multiple matching windows.")
+    }
+    var dispatchTarget: Object = ["pid": remotePid]
+    var dispatchPinned: NativeWindow?
+    let mixedActions: [(String, Object)] = [
+      ("scroll", ["type": "scroll", "x": 10, "y": 10, "deltaY": -20]),
+      ("open_url", ["type": "open_url", "url": "https://example.com", "windowId": 202]),
+    ]
+    let foldedTarget = try GlobalAction.preflightTarget(for: mixedActions, baseTarget: dispatchTarget)
     precondition(foldedTarget["windowId"] as? CGWindowID == 202)
+    let matchingBaselineParams: Object = [
+      "pid": remotePid, "observeOptions": ["diffFromSnapshotId": snapB],
+    ]
+    try ActObservePlan(matchingBaselineParams).preflightLiveWindow(
+      topParams: matchingBaselineParams, preflightTarget: foldedTarget,
+      target: &dispatchTarget, pinned: &dispatchPinned, surface: nil, priorWindow: nil,
+      hasLaunchApp: false, store: store, resolveWindow: twoWindowResolve)
+    precondition(
+      dispatchPinned == nil && dispatchTarget["windowId"] == nil,
+      "open_url-seeded live preflight must not seed dispatch target or pin earlier steps")
+    expectRPCError(.ambiguousTarget, "earlier scroll still refuses ambiguous multi-window target") {
+      _ = try twoWindowResolve(dispatchTarget)
+    }
+    // By contrast, an explicit batch windowId IS pinned by preflightLiveWindow.
+    var explicitTarget: Object = ["windowId": CGWindowID(202), "pid": remotePid]
+    var explicitPinned: NativeWindow?
+    let explicitParams: Object = [
+      "windowId": 202, "pid": remotePid, "observeOptions": ["diffFromSnapshotId": snapB],
+    ]
+    try ActObservePlan(explicitParams).preflightLiveWindow(
+      topParams: explicitParams, preflightTarget: explicitTarget,
+      target: &explicitTarget, pinned: &explicitPinned, surface: nil, priorWindow: nil,
+      hasLaunchApp: false, store: store, resolveWindow: twoWindowResolve)
+    precondition(explicitPinned?.id == 202)
+
     expectRPCError(.targetChanged, "action-level open_url.windowId vs wrong-window diff baseline") {
       let p: Object = ["observeOptions": ["diffFromSnapshotId": snapA]]
-      try ActObservePlan(p).validatePreDispatch(
-        topParams: p, target: foldedTarget, surface: nil, priorWindow: nil, store: store)
+      var wrongTarget: Object = ["pid": remotePid]
+      var wrongPinned: NativeWindow?
+      try ActObservePlan(p).preflightLiveWindow(
+        topParams: p, preflightTarget: foldedTarget, target: &wrongTarget, pinned: &wrongPinned,
+        surface: nil, priorWindow: nil, hasLaunchApp: false, store: store,
+        resolveWindow: twoWindowResolve)
     }
     expectRPCError(.invalidArgument, "conflicting open_url.windowId vs batch windowId") {
       _ = try GlobalAction.preflightTarget(

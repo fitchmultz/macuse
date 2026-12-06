@@ -223,24 +223,9 @@ private let actionChanges =
       target["scope"] = snapshot.scope.rawValue
     }
   }
-  try observePlan.validatePreDispatch(
-    topParams: p, target: preflightTarget, surface: surface, priorWindow: priorWindow,
-    pinned: pinned, store: store)
-  if pinned == nil && surface == nil && !hasLaunchApp && observePlan.referencesRetainedSnapshot,
-    preflightTarget["windowId"] != nil || preflightTarget["pid"] != nil
-      || preflightTarget["app"] != nil
-  {
-    let seededByOpenURL = target["windowId"] == nil && preflightTarget["windowId"] != nil
-    let live = try Discovery().resolveWindow(preflightTarget)
-    try observePlan.validatePreDispatch(
-      topParams: p, target: preflightTarget, surface: nil, priorWindow: nil, pinned: live,
-      store: store)
-    if !seededByOpenURL {
-      pinned = live
-      target["windowId"] = live.id
-      target["pid"] = live.pid
-    }
-  }
+  try observePlan.preflightLiveWindow(
+    topParams: p, preflightTarget: preflightTarget, target: &target, pinned: &pinned,
+    surface: surface, priorWindow: priorWindow, hasLaunchApp: hasLaunchApp, store: store)
   let hasTarget =
     target["windowId"] != nil || target["pid"] != nil || target["app"] != nil
     || surface != nil

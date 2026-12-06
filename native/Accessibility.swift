@@ -2404,4 +2404,34 @@ struct ActObservePlan {
         target: target, priorWindow: priorWindow, pinned: pinned)
     }
   }
+
+  func preflightLiveWindow(
+    topParams p: Object,
+    preflightTarget: Object,
+    target: inout Object,
+    pinned: inout NativeWindow?,
+    surface: SurfaceSnapshot?,
+    priorWindow: WindowSnapshot?,
+    hasLaunchApp: Bool,
+    store: SnapshotStore,
+    resolveWindow: (Object) throws -> NativeWindow = { try Discovery().resolveWindow($0) }
+  ) throws {
+    try validatePreDispatch(
+      topParams: p, target: preflightTarget, surface: surface, priorWindow: priorWindow,
+      pinned: pinned, store: store)
+    guard pinned == nil, surface == nil, !hasLaunchApp, referencesRetainedSnapshot,
+      preflightTarget["windowId"] != nil || preflightTarget["pid"] != nil
+        || preflightTarget["app"] != nil
+    else { return }
+    let seededByOpenURL = target["windowId"] == nil && preflightTarget["windowId"] != nil
+    let live = try resolveWindow(preflightTarget)
+    try validatePreDispatch(
+      topParams: p, target: preflightTarget, surface: nil, priorWindow: nil, pinned: live,
+      store: store)
+    if !seededByOpenURL {
+      pinned = live
+      target["windowId"] = live.id
+      target["pid"] = live.pid
+    }
+  }
 }
