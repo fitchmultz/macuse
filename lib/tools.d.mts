@@ -23,6 +23,7 @@ export type ToolSpec = {
   };
 };
 export function isGlobalAction(step: Record<string, unknown>): boolean;
+export const observeOptionProperties: Record<string, JsonSchemaType>;
 export const primaryTools: ToolSpec[];
 export const recordingTools: ToolSpec[];
 export const tools: ToolSpec[];

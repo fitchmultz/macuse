@@ -341,6 +341,62 @@ struct WindowSnapshot {
       throw RPCError(.targetChanged, "Diff window, process or menu bar changed. Observe again.")
     }
   }
+  func validateExplicitTarget(
+    _ target: Object,
+    mismatchMessage: String = "Snapshot window, document or process identity changed. Observe again."
+  ) throws {
+    if target["windowId"] != nil {
+      let explicitWid: CGWindowID = try target.integer("windowId")
+      guard explicitWid == windowId else {
+        throw RPCError(.targetChanged, mismatchMessage)
+      }
+    }
+    if target["pid"] != nil {
+      let explicitPid: pid_t = try target.integer("pid")
+      guard explicitPid == pid else {
+        throw RPCError(.targetChanged, mismatchMessage)
+      }
+    }
+  }
+  func validatePreDispatchTarget(
+    target: Object, priorWindow: WindowSnapshot?, pinned: NativeWindow?,
+    mismatchMessage: String = "Snapshot window, document or process identity changed. Observe again."
+  ) throws {
+    if let pinned {
+      guard pins(pinned) else { throw RPCError(.targetChanged, mismatchMessage) }
+      return
+    }
+    if let priorWindow {
+      guard priorWindow.pid == pid && priorWindow.birthToken == birthToken
+        && priorWindow.windowId == windowId
+        && CFEqual(priorWindow.windowElement, windowElement)
+      else { throw RPCError(.targetChanged, mismatchMessage) }
+      return
+    }
+    try validateExplicitTarget(target, mismatchMessage: mismatchMessage)
+  }
+  func validatePreDispatchDiff(
+    _ projection: AXProjection, menuBarScope: Bool,
+    expectedRoot: AXUIElement? = nil,
+    target: Object = [:], priorWindow: WindowSnapshot? = nil, pinned: NativeWindow? = nil
+  ) throws {
+    let mismatch = "Diff window, process or menu bar changed. Observe again."
+    guard (menuBar != nil) == menuBarScope else {
+      throw RPCError(.targetChanged, mismatch)
+    }
+    try validatePreDispatchTarget(
+      target: target, priorWindow: priorWindow, pinned: pinned, mismatchMessage: mismatch)
+    if let pinned, menuBarScope {
+      guard menuBar == axElement(appAX(pinned.pid), kAXMenuBarAttribute) else {
+        throw RPCError(.targetChanged, mismatch)
+      }
+    }
+    let resolvedRoot = expectedRoot ?? (menuBarScope ? menuBar : windowElement)
+    guard self.projection == projection, let resolvedRoot, CFEqual(self.root, resolvedRoot) else {
+      throw RPCError(
+        .invalidArgument, "Diff projection changed. Use the baseline filters, limits and root.")
+    }
+  }
   func diff(from baseline: Self, id: String) -> (data: Object, text: String) {
     let previous = Dictionary(uniqueKeysWithValues: baseline.records.map { ($0.stored.el, $0) })
     let current = Set(records.map { $0.stored.el })
@@ -378,7 +434,7 @@ struct WindowSnapshot {
     if removalsUnknown { data["removalsUnknown"] = true }
     return (data, lines.joined(separator: "\n"))
   }
-  fileprivate func element(_ ref: String) throws -> StoredElement {
+  func element(_ ref: String) throws -> StoredElement {
     guard let e = elements[ref] else {
       throw RPCError(.staleSnapshot, "Unknown element reference \(ref).")
     }
@@ -427,11 +483,13 @@ struct WindowSnapshot {
     guard menuBar == nil else {
       throw RPCError(.invalidArgument, "cropRef cannot use a menu bar snapshot.")
     }
-    let entry = try resolve(ref, w, enabledRequired: false)
+    try validate(w)
+    _ = try element(ref)
     guard windowFrame == w.frame else {
       throw RPCError(
         .targetChanged, "Window frame changed since the cropRef snapshot. Observe again.")
     }
+    let entry = try resolve(ref, w, enabledRequired: false)
     guard let frame = w.frame, frame.isMeasurable,
       let crop = axFrame(entry.el)?.measuredRelative(to: frame.origin)
     else { throw RPCError(.captureUnavailable, "Window or cropRef has no measurable bounds.") }
@@ -459,9 +517,70 @@ private func processAlive(_ pid: pid_t, birth: String) -> Bool {
   if let app = NSRunningApplication(processIdentifier: pid), app.isTerminated { return false }
   return (try? processBirthToken(pid: pid)) == birth
 }
+extension SurfaceOwner {
+  func watchElements(element: AXUIElement? = nil) -> [AXUIElement] {
+    if let element { return [root, element, appAX(pid)] }
+    return [root, appAX(pid)]
+  }
+}
 struct SurfaceSnapshot {
   let scope: SurfaceScope
   let elements: [String: SurfaceItem]
+  let owners: [SurfaceOwner]
+
+  init(scope: SurfaceScope, elements: [String: SurfaceItem], owners: [SurfaceOwner] = []) {
+    self.scope = scope
+    self.elements = elements
+    self.owners = owners
+  }
+
+  var uniqueOwners: [SurfaceOwner] {
+    var result = [SurfaceOwner]()
+    func appendUnique(_ owner: SurfaceOwner) {
+      if !result.contains(where: { $0.pid == owner.pid && CFEqual($0.root, owner.root) }) {
+        result.append(owner)
+      }
+    }
+    for owner in owners { appendUnique(owner) }
+    for item in elements.values { appendUnique(item.owner) }
+    return result
+  }
+
+  func settleWatchTargets(filterParams p: Object) throws -> [(pid: pid_t, elements: [AXUIElement])] {
+    let filterPid: pid_t? = try p["pid"] == nil ? nil : p.integer("pid")
+    let filterApp = try p["app"].map { _ in try p.string("app") }
+    if let filterApp, filterApp.isEmpty {
+      throw RPCError(.invalidArgument, "Empty app selector.")
+    }
+    let discovery = Discovery()
+    var matched = [(pid: pid_t, elements: [AXUIElement])]()
+    for owner in uniqueOwners {
+      if let filterPid, owner.pid != filterPid { continue }
+      guard processAlive(owner.pid, birth: owner.birth) else { continue }
+      if let filterApp, (try? discovery.resolveApp(["app": filterApp, "pid": owner.pid])) == nil {
+        continue
+      }
+      matched.append((pid: owner.pid, elements: owner.watchElements()))
+    }
+    if !matched.isEmpty { return matched }
+    switch scope {
+    case .dock:
+      if let pid = try? discovery.dockApp().processIdentifier {
+        return [(pid: pid, elements: [appAX(pid)])]
+      }
+    case .notifications:
+      if let pid = try? discovery.notificationCenterApp().processIdentifier {
+        return [(pid: pid, elements: [appAX(pid)])]
+      }
+    case .extras, .menus:
+      if p["pid"] != nil || p["app"] != nil,
+        let pid = try? discovery.resolveApp(p).processIdentifier
+      {
+        return [(pid: pid, elements: [appAX(pid)])]
+      }
+    }
+    return []
+  }
 
   func resolve(_ ref: String, pidFilter: pid_t?, enabledRequired: Bool = true) throws -> SurfaceItem {
     guard let item = elements[ref] else {
@@ -1635,7 +1754,7 @@ private func extrasSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) thr
     }
   }
   return SurfaceObservation(
-    snapshot: SurfaceSnapshot(scope: .extras, elements: refs), records: records,
+    snapshot: SurfaceSnapshot(scope: .extras, elements: refs, owners: owners), records: records,
     text: lines.joined(separator: "\n"), truncation: truncation, visitedCount: visitedCount,
     unavailable: unavailable)
 }
@@ -1659,6 +1778,7 @@ private func dockSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) throw
   var records = [Object]()
   var refs = [String: SurfaceItem]()
   var lines = ["Dock"]
+  var owners = [SurfaceOwner]()
   var truncation = TruncationTracker()
   var visitedCount = 0
   var remoteBirths = [pid_t: String?]()
@@ -1666,6 +1786,7 @@ private func dockSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) throw
     let owner = SurfaceOwner(
       pid: pid, birth: birth, bundleId: dock.bundleIdentifier, appName: dock.localizedName,
       root: list)
+    owners.append(owner)
     for el in try childrenAX(list) {
       if let deadline, ContinuousClock().now >= deadline {
         truncation.record(.timeout)
@@ -1711,7 +1832,7 @@ private func dockSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) throw
     }
   }
   return SurfaceObservation(
-    snapshot: SurfaceSnapshot(scope: .dock, elements: refs), records: records,
+    snapshot: SurfaceSnapshot(scope: .dock, elements: refs, owners: owners), records: records,
     text: lines.joined(separator: "\n"), truncation: truncation, visitedCount: visitedCount)
 }
 
@@ -1739,6 +1860,7 @@ private func notificationsSnapshot(_ p: Object, deadline: ContinuousClock.Instan
   var records = [Object]()
   var refs = [String: SurfaceItem]()
   var lines = ["Notifications"]
+  var owners = [SurfaceOwner]()
   var truncation = TruncationTracker()
   var visitedCount = 0
   for win in windows {
@@ -1753,6 +1875,7 @@ private func notificationsSnapshot(_ p: Object, deadline: ContinuousClock.Instan
     }
     let owner = SurfaceOwner(
       pid: pid, birth: birth, bundleId: nc.bundleIdentifier, appName: nc.localizedName, root: win)
+    owners.append(owner)
     var tree = Tree(
       projection: projection, focused: focused, menu: false, renderLines: true, markWindow: nil,
       hostPid: pid, refOffset: records.count, maxRecords: remaining, deadline: deadline)
@@ -1767,7 +1890,8 @@ private func notificationsSnapshot(_ p: Object, deadline: ContinuousClock.Instan
     lines += tree.lines
   }
   return SurfaceObservation(
-    snapshot: SurfaceSnapshot(scope: .notifications, elements: refs), records: records,
+    snapshot: SurfaceSnapshot(scope: .notifications, elements: refs, owners: owners),
+    records: records,
     text: lines.joined(separator: "\n"), truncation: truncation, visitedCount: visitedCount)
 }
 
@@ -1900,6 +2024,7 @@ private func menusSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) thro
   var records = [Object]()
   var refs = [String: SurfaceItem]()
   var lines = ["Menus"]
+  var owners = [SurfaceOwner]()
   var unavailable = [Object]()
   var truncation = TruncationTracker()
   var seen = Set<AXUIElement>()
@@ -2080,6 +2205,7 @@ private func menusSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) thro
         let owner = SurfaceOwner(
           pid: pid, birth: birth, bundleId: app.bundleIdentifier, appName: app.localizedName,
           root: menuEl)
+        owners.append(owner)
         walkMenu(menuEl, owner: owner, depth: 0, indent: 0)
         if truncation.reasons.contains(.timeout) || truncation.reasons.contains(.maxElements) {
           break inventory
@@ -2093,7 +2219,7 @@ private func menusSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) thro
   }
 
   return SurfaceObservation(
-    snapshot: SurfaceSnapshot(scope: .menus, elements: refs), records: records,
+    snapshot: SurfaceSnapshot(scope: .menus, elements: refs, owners: owners), records: records,
     text: lines.joined(separator: "\n"), truncation: truncation, visitedCount: seen.count,
     unavailable: unavailable)
 }
@@ -2270,4 +2396,329 @@ func readTextSlice(
   }
   let section = meta.joined(separator: " ") + "\n" + text
   return (data, header + "\n" + section, section)
+}
+
+struct ObserveGeometry {
+  let cropRef: String?, cropRect: CGRect?, annotate: Bool
+
+  init(_ p: Object) throws {
+    cropRef = try p["cropRef"].map { _ in try p.string("cropRef") }
+    cropRect = try p["cropRect"].map { raw in
+      guard let rect = raw as? Object, rect.count == 4 else {
+        throw RPCError(.invalidArgument, "cropRect requires x, y, width and height.")
+      }
+      let width = try rect.number("width")
+      let height = try rect.number("height")
+      guard width > 0, height > 0 else {
+        throw RPCError(.invalidArgument, "cropRect width and height must be positive.")
+      }
+      return try CGRect(x: rect.number("x"), y: rect.number("y"), width: width, height: height)
+    }
+    annotate = try p.flag("annotate")
+    guard cropRef == nil || cropRect == nil else {
+      throw RPCError(.invalidArgument, "Pass only one of cropRef or cropRect.")
+    }
+    let scope = p["scope"] as? String
+    if scope == "menubar" || scope.flatMap(SurfaceScope.init(rawValue:)) != nil,
+      cropRef != nil || cropRect != nil || annotate
+    {
+      throw RPCError(
+        .invalidArgument,
+        "Menu bar and non-window surface scopes do not support image geometry.")
+    }
+    if scope == "display" || p["displayId"] != nil, cropRef != nil || annotate {
+      throw RPCError(.invalidArgument, "cropRef and annotate: true require a window target.")
+    }
+    if let cropRef {
+      guard !cropRef.isEmpty, let id = p["snapshotId"] as? String, !id.isEmpty else {
+        throw RPCError(
+          .invalidArgument, "cropRef and a previous window snapshotId must be nonempty.")
+      }
+    }
+    if annotate, try !p.flag("includeAx", true) {
+      throw RPCError(.invalidArgument, "annotate: true requires includeAx: true.")
+    }
+  }
+}
+
+struct TextRangeRequest {
+  let rootRef: String, snapshotId: String, location: Int, length: Int
+
+  init?(_ p: Object) throws {
+    guard let raw = p["textRange"] else { return nil }
+    let scope = try p["scope"] == nil ? "window" : p.string("scope")
+    guard scope == "window", p["displayId"] == nil else {
+      throw RPCError(.invalidArgument, "textRange requires window scope without displayId.")
+    }
+    guard let rootRef = p["rootRef"] as? String, !rootRef.isEmpty,
+      let snapshotId = p["snapshotId"] as? String, !snapshotId.isEmpty
+    else {
+      throw RPCError(.invalidArgument, "textRange requires non-empty rootRef and snapshotId.")
+    }
+    guard let obj = raw as? Object, obj.count == 2 else {
+      throw RPCError(.invalidArgument, "textRange requires location and length.")
+    }
+    let location = try obj.integer("location", as: Int.self)
+    let length = try obj.integer("length", as: Int.self)
+    guard location >= 0, length >= 0 else {
+      throw RPCError(.invalidArgument, "textRange location and length must be non-negative.")
+    }
+    let (_, overflow) = location.addingReportingOverflow(length)
+    guard !overflow else {
+      throw RPCError(.invalidArgument, "textRange location + length overflows.")
+    }
+    self.rootRef = rootRef
+    self.snapshotId = snapshotId
+    self.location = location
+    self.length = length
+  }
+}
+
+func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
+  id: String, snapshot: WindowSnapshot
+)? {
+  guard p["diffFromSnapshotId"] != nil else { return nil }
+  let id = try p.string("diffFromSnapshotId")
+  let scope = try p["scope"] == nil ? "window" : p.string("scope")
+  guard scope == "window" || scope == "menubar", p["displayId"] == nil,
+    try p.flag("includeAx", true)
+  else {
+    throw RPCError(
+      .invalidArgument, "diffFromSnapshotId requires a window or menu bar AX observation.")
+  }
+  return (id, try store.get(id).requireWindow())
+}
+
+let allowedObserveOptionKeys: Set<String> = [
+  "compact", "interactiveOnly", "includeBounds", "query", "role", "matchMode",
+  "rootRef", "snapshotId", "textRange", "diffFromSnapshotId", "maxDepth", "maxElements",
+  "enableManualAX", "includeBrowserMetadata", "cropRef", "cropRect", "annotate",
+]
+
+private let nonAxObserveOptionKeys: Set<String> = [
+  "includeBrowserMetadata", "cropRef", "cropRect", "annotate", "snapshotId",
+]
+
+let axObserveOptionKeys: Set<String> = allowedObserveOptionKeys.subtracting(
+  nonAxObserveOptionKeys)
+
+private let topLevelScreenshotKeys = [
+  "screenshotFormat", "screenshotQuality", "maxImageDimension", "saveImagePath",
+]
+
+struct ActObservePlan {
+  let options: Object
+  let observeAfter: Bool
+  let screenshotAfter: Bool
+  let ocrAfter: Bool
+  let includeBrowserMetadata: Bool
+  let enableManualAX: Bool
+  let annotate: Bool
+  var captureAfter: Bool { observeAfter || screenshotAfter || ocrAfter || includeBrowserMetadata }
+  var referencesRetainedSnapshot: Bool {
+    options["diffFromSnapshotId"] != nil || options["rootRef"] != nil
+      || options["cropRef"] != nil || options["textRange"] != nil
+  }
+
+  init(_ p: Object) throws {
+    let parsedOptions: Object
+    if let raw = p["observeOptions"] {
+      guard let obj = raw as? Object else {
+        throw RPCError(.invalidArgument, "observeOptions must be an object.")
+      }
+      let disallowed = Set(obj.keys).subtracting(allowedObserveOptionKeys)
+      guard disallowed.isEmpty else {
+        let names = disallowed.sorted().joined(separator: ", ")
+        throw RPCError(.invalidArgument, "Unsupported observeOptions field(s): \(names).")
+      }
+      parsedOptions = obj
+    } else {
+      parsedOptions = [:]
+    }
+    let annotateOpt = try parsedOptions.flag("annotate")
+    let browserOpt = try parsedOptions.flag("includeBrowserMetadata")
+    let manualAXOpt = try parsedOptions.flag("enableManualAX")
+    let hasAx = axObserveOptionKeys.contains(where: { parsedOptions[$0] != nil }) || annotateOpt
+    let hasImage =
+      parsedOptions["cropRef"] != nil || parsedOptions["cropRect"] != nil || annotateOpt
+    let explicitObserveAfter = p["observeAfter"] != nil ? try p.flag("observeAfter") : nil
+    if hasAx && explicitObserveAfter == false {
+      throw RPCError(
+        .invalidArgument,
+        "observeOptions AX options cannot be combined with observeAfter: false.")
+    }
+    options = parsedOptions
+    annotate = annotateOpt
+    includeBrowserMetadata = browserOpt
+    enableManualAX = manualAXOpt
+    observeAfter = explicitObserveAfter ?? hasAx
+    screenshotAfter = try p.flag("screenshotAfter") || hasImage
+    ocrAfter = try p.flag("ocrAfter")
+  }
+
+  func buildObserveParams(
+    topParams p: Object, target: Object, surface: SurfaceSnapshot?, priorWindow: WindowSnapshot?
+  ) -> Object {
+    var obs = options
+    if obs["snapshotId"] == nil,
+      obs["rootRef"] != nil || obs["cropRef"] != nil || obs["textRange"] != nil,
+      let topSnapshotId = p["snapshotId"]
+    {
+      obs["snapshotId"] = topSnapshotId
+    }
+    if let surface {
+      obs["scope"] = surface.scope.rawValue
+      if let pid = p["pid"] { obs["pid"] = pid }
+      if let app = p["app"] { obs["app"] = app }
+    } else {
+      obs["scope"] = priorWindow?.menuBar != nil ? "menubar" : "window"
+      if let wid = target["windowId"] { obs["windowId"] = wid }
+      if let pid = target["pid"] { obs["pid"] = pid }
+      if let app = target["app"] { obs["app"] = app }
+      for key in topLevelScreenshotKeys {
+        if let value = p[key] { obs[key] = value }
+      }
+    }
+    obs["includeAx"] = observeAfter
+    obs["screenshot"] = screenshotAfter
+    obs["ocr"] = ocrAfter
+    return obs
+  }
+
+  func validatePreDispatch(
+    topParams p: Object, target: Object, surface: SurfaceSnapshot?, priorWindow: WindowSnapshot?,
+    pinned: NativeWindow? = nil, store: SnapshotStore
+  ) throws {
+    if let surface {
+      if options["cropRef"] != nil || options["cropRect"] != nil || annotate
+        || options["diffFromSnapshotId"] != nil || includeBrowserMetadata
+        || options["textRange"] != nil || options["rootRef"] != nil
+        || enableManualAX
+      {
+        throw RPCError(
+          .invalidArgument,
+          "Surface scope \"\(surface.scope.rawValue)\" does not support window-only observeOptions."
+        )
+      }
+    }
+    guard captureAfter || !options.isEmpty else { return }
+    let obs = buildObserveParams(
+      topParams: p, target: target, surface: surface, priorWindow: priorWindow)
+    if obs["snapshotId"] != nil { _ = try obs.string("snapshotId") }
+    let geometry = try ObserveGeometry(obs)
+    if let surface {
+      try validateSurfaceObserveArgs(surface.scope, obs)
+      _ = try AXProjection(obs)
+      return
+    }
+    let scope = obs["scope"] as? String ?? "window"
+    if includeBrowserMetadata && scope != "window" {
+      throw RPCError(
+        .invalidArgument, "includeBrowserMetadata requires window scope without displayId.")
+    }
+    let textRange = try TextRangeRequest(obs)
+    let baseline = try diffBaseline(obs, store)
+    let projection = try AXProjection(obs)
+    var rootEntry: StoredElement?
+    if let textRange {
+      let prior = try store.get(textRange.snapshotId).requireWindow()
+      guard prior.menuBar == nil else {
+        throw RPCError(.invalidArgument, "textRange cannot use a menu bar snapshot.")
+      }
+      let entry: StoredElement
+      if let pinned {
+        entry = try prior.resolve(textRange.rootRef, pinned, enabledRequired: false)
+      } else {
+        try prior.validatePreDispatchTarget(target: target, priorWindow: priorWindow, pinned: nil)
+        entry = try prior.element(textRange.rootRef)
+      }
+      guard !entry.secure else {
+        throw RPCError(.permissionDenied, "Cannot read text range from a secure field.")
+      }
+      // Do not check AXNumberOfCharacters before dispatch: the batch itself may populate or
+      // lengthen the text field (e.g., set_value/type/paste/load) before post-action readTextSlice.
+    }
+    if obs["rootRef"] != nil {
+      let rootRef = try obs.string("rootRef")
+      guard !rootRef.isEmpty else {
+        throw RPCError(.invalidArgument, "observeOptions.rootRef must be non-empty.")
+      }
+      let snapId = try obs.string("snapshotId")
+      guard !snapId.isEmpty else {
+        throw RPCError(.invalidArgument, "observeOptions.rootRef requires a non-empty snapshotId.")
+      }
+      let prior = try store.get(snapId).requireWindow()
+      guard (scope == "menubar") == (prior.menuBar != nil) else {
+        throw RPCError(.targetChanged, "Root scope changed.")
+      }
+      if let pinned {
+        if baseline != nil {
+          let menuRoot =
+            scope == "menubar" ? axElement(appAX(pinned.pid), kAXMenuBarAttribute) : nil
+          try prior.validateDiffTarget(pinned, menuRoot: menuRoot)
+          let entry = try prior.element(rootRef)
+          guard entry.hasLiveProcess(hostPid: pinned.pid) else {
+            throw RPCError(.targetChanged, "Root element process changed. Observe again.")
+          }
+          try prior.validateMembership(entry.el, pinned)
+          rootEntry = entry
+        } else {
+          rootEntry = try prior.resolve(rootRef, pinned, enabledRequired: false)
+        }
+      } else {
+        try prior.validatePreDispatchTarget(target: target, priorWindow: priorWindow, pinned: nil)
+        rootEntry = try prior.element(rootRef)
+      }
+    }
+    if let cropRef = geometry.cropRef {
+      let prior = try store.get(obs.string("snapshotId")).requireWindow()
+      guard prior.menuBar == nil else {
+        throw RPCError(.invalidArgument, "cropRef cannot use a menu bar snapshot.")
+      }
+      if let pinned {
+        _ = try prior.cropBounds(cropRef, pinned)
+      } else {
+        try prior.validatePreDispatchTarget(target: target, priorWindow: priorWindow, pinned: nil)
+        _ = try prior.element(cropRef)
+      }
+    }
+    if let baseline {
+      try baseline.snapshot.validatePreDispatchDiff(
+        projection, menuBarScope: scope == "menubar", expectedRoot: rootEntry?.el,
+        target: target, priorWindow: priorWindow, pinned: pinned)
+    }
+  }
+
+  func preflightLiveWindow(
+    topParams p: Object,
+    actions: [(String, Object)],
+    preflightTarget: Object,
+    target: inout Object,
+    pinned: inout NativeWindow?,
+    surface: SurfaceSnapshot?,
+    priorWindow: WindowSnapshot?,
+    store: SnapshotStore,
+    resolveWindow: (Object) throws -> NativeWindow = { try Discovery().resolveWindow($0) }
+  ) throws {
+    try validatePreDispatch(
+      topParams: p, target: preflightTarget, surface: surface, priorWindow: priorWindow,
+      pinned: pinned, store: store)
+    let deferForLaunch =
+      GlobalAction.launchesBeforeWindowAction(actions) && target["windowId"] == nil
+      && priorWindow == nil
+    guard pinned == nil, surface == nil, !deferForLaunch, referencesRetainedSnapshot,
+      preflightTarget["windowId"] != nil || preflightTarget["pid"] != nil
+        || preflightTarget["app"] != nil
+    else { return }
+    let seededByOpenURL = target["windowId"] == nil && preflightTarget["windowId"] != nil
+    let live = try resolveWindow(preflightTarget)
+    try validatePreDispatch(
+      topParams: p, target: preflightTarget, surface: nil, priorWindow: nil, pinned: live,
+      store: store)
+    if !seededByOpenURL {
+      pinned = live
+      target["windowId"] = live.id
+      target["pid"] = live.pid
+    }
+  }
 }

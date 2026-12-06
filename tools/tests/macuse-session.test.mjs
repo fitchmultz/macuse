@@ -190,6 +190,17 @@ nodeTest("act forwards the quiet window and retains the helper's settle evidence
     assert.equal(calls.at(-1)?.params.settleMs, settleMs);
     assert.deepEqual(result.details.macuse.settle, settle);
   }
+  // settleMs > 0 also works without observeAfter, screenshotAfter, or ocrAfter.
+  const settleOnly = await session.callTool("macuse_act", {
+    ...approval,
+    windowId: 7,
+    action: press,
+    settleMs: 150,
+  });
+  assert.equal(settleOnly.isError, false);
+  assert.equal(calls.at(-1)?.params.settleMs, 150);
+  assert.equal(calls.at(-1)?.params.observeAfter, undefined);
+  assert.deepEqual(settleOnly.details.macuse.settle, settle);
 });
 
 nodeTest("observe requires a target unless using the default display", async () => {
@@ -331,6 +342,14 @@ nodeTest(
       { action, screenshotAfter: true },
       { action, saveImagePath: "after.png" },
       { action, ocrAfter: true },
+      { action, settleMs: 100 },
+      { action: { type: "sleep", ms: 10 }, settleMs: 100 },
+      { action: { type: "run_shortcut", shortcut: "Fixture" }, settleMs: 100 },
+      { action: { type: "open_url", url: "example:hello" }, settleMs: 100 },
+      { action: { type: "open_file", path: "/tmp/doc" }, settleMs: 100 },
+      { action, observeOptions: { interactiveOnly: true } },
+      { action, observeOptions: { cropRect } },
+      { action, observeOptions: { includeBrowserMetadata: true } },
       { actions: [action, { type: "clipboard_write", items: [{}] }] },
       { action: { type: "clipboard_write", items: [] } },
       { action: { type: "run_shortcut" } },
@@ -342,6 +361,16 @@ nodeTest(
       assert.doesNotMatch(JSON.stringify(result.content), /private/u);
     }
     assert.deepEqual(calls, []);
+    assert.equal(
+      (
+        await session.callTool("macuse_act", {
+          ...approval,
+          action: { type: "sleep", ms: 10 },
+          settleMs: 0,
+        })
+      ).isError,
+      false,
+    );
     const launch = { type: "launch_app", app: "Fixture" };
     for (const batch of [
       [action, launch],
@@ -357,9 +386,22 @@ nodeTest(
         ).isError,
         false,
       );
+      assert.equal(
+        (
+          await session.callTool("macuse_act", {
+            ...approval,
+            actions: batch,
+            settleMs: 100,
+          })
+        ).isError,
+        false,
+      );
     }
     for (const targeted of [
       { windowId: 7, action: { type: "sleep", ms: 10 }, observeAfter: true },
+      { windowId: 7, action: { type: "sleep", ms: 10 }, settleMs: 100 },
+      { windowId: 7, action, settleMs: 100 },
+      { snapshotId: "snap-1", action: { type: "open_url", url: "example:hello" }, settleMs: 100 },
       { windowId: 7, action, screenshotAfter: true },
       { snapshotId: "snap-1", action, ocrAfter: true },
     ]) {
@@ -1453,6 +1495,242 @@ nodeTest(
         (block) =>
           block.type === "text" && block.text.includes('AX value readback differed: actual "$100"'),
       ),
+    );
+  },
+);
+
+nodeTest(
+  "act.observeOptions shares the canonical observe option schema without target or scope overrides",
+  async () => {
+    const { observeOptionProperties, tools } = await import("../../lib/tools.mjs");
+    const observe = tools.find((spec) => spec.name === "macuse_observe");
+    const act = tools.find((spec) => spec.name === "macuse_act");
+    assert.ok(observe && act);
+    const observeOptions = act.inputSchema.properties.observeOptions;
+    assert.ok(isObject(observeOptions) && isObject(observeOptions.properties));
+    assert.equal(observeOptions.type, "object");
+    assert.equal(observeOptions.additionalProperties, false);
+    const expectedKeys = Object.keys(observeOptionProperties).sort();
+    assert.ok(expectedKeys.includes("role"));
+    assert.ok(expectedKeys.includes("matchMode"));
+    assert.deepEqual(Object.keys(observeOptions.properties).sort(), expectedKeys);
+    for (const key of expectedKeys) {
+      assert.deepEqual(observeOptions.properties[key], observeOptionProperties[key], key);
+      assert.deepEqual(observeOptions.properties[key], observe.inputSchema.properties[key], key);
+    }
+    for (const forbidden of [
+      "scope",
+      "windowId",
+      "pid",
+      "app",
+      "displayId",
+      "clipboard",
+      "safetyNote",
+      "timeoutMs",
+      "includeAx",
+      "screenshot",
+      "ocr",
+    ]) {
+      assert.equal(forbidden in observeOptions.properties, false, forbidden);
+    }
+  },
+);
+
+nodeTest(
+  "act observeOptions applies optimized defaults and defaults snapshotId for ref options",
+  async () => {
+    const { session, calls } = fixture({ steps: [{ status: "ok" }] });
+    const base = { windowId: 7, snapshotId: "snap-1", ...approval, action: press };
+
+    const axCases = [
+      { compact: false },
+      { interactiveOnly: true },
+      { includeBounds: true },
+      { query: "Save" },
+      { role: "AXButton" },
+      { matchMode: "exact" },
+      { role: "AXButton", query: "Save", matchMode: "prefix" },
+      { rootRef: "e2" },
+      { rootRef: "e4", textRange: { location: 0, length: 5 } },
+      { diffFromSnapshotId: "snap-1" },
+      { maxDepth: 8 },
+      { maxElements: 100 },
+      { enableManualAX: true },
+    ];
+    for (const observeOptions of axCases) {
+      const result = await session.callTool("macuse_act", { ...base, observeOptions });
+      assert.equal(result.isError, false, JSON.stringify(observeOptions));
+      assert.equal(calls.at(-1)?.params.observeAfter, true, JSON.stringify(observeOptions));
+      assert.equal(calls.at(-1)?.params.screenshotAfter, undefined, JSON.stringify(observeOptions));
+      assert.deepEqual(calls.at(-1)?.params.observeOptions, observeOptions);
+    }
+
+    const annotated = await session.callTool("macuse_act", {
+      ...base,
+      observeOptions: { annotate: true, interactiveOnly: true },
+    });
+    assert.equal(annotated.isError, false);
+    assert.equal(calls.at(-1)?.params.observeAfter, true);
+    assert.equal(calls.at(-1)?.params.screenshotAfter, true);
+
+    for (const input of [
+      { ...base, observeOptions: { cropRef: "e2" } },
+      { ...base, observeOptions: { cropRect }, observeAfter: false },
+      { ...base, observeOptions: { cropRect }, screenshotAfter: false },
+      {
+        windowId: 7,
+        ...approval,
+        action: { type: "key", key: "return" },
+        observeOptions: { cropRef: "e2", snapshotId: "snap-1" },
+      },
+    ]) {
+      const result = await session.callTool("macuse_act", input);
+      assert.equal(result.isError, false, JSON.stringify(input));
+      assert.equal(calls.at(-1)?.params.screenshotAfter, true);
+      assert.notEqual(calls.at(-1)?.params.observeAfter, true);
+    }
+
+    const browserOnly = await session.callTool("macuse_act", {
+      ...base,
+      observeAfter: false,
+      observeOptions: { includeBrowserMetadata: true },
+    });
+    assert.equal(browserOnly.isError, false);
+    assert.equal(calls.at(-1)?.params.observeAfter, false);
+    assert.equal(calls.at(-1)?.params.screenshotAfter, undefined);
+
+    const annotateFalse = await session.callTool("macuse_act", {
+      ...base,
+      observeAfter: false,
+      observeOptions: { annotate: false },
+    });
+    assert.equal(annotateFalse.isError, false);
+    assert.equal(calls.at(-1)?.params.observeAfter, false);
+    assert.equal(calls.at(-1)?.params.screenshotAfter, undefined);
+  },
+);
+
+nodeTest(
+  "act rejects forbidden, contradictory, and cross-field invalid observeOptions before dispatch",
+  async () => {
+    const { session, calls } = fixture({});
+    const base = { windowId: 7, ...approval, action: press };
+    for (const invalid of [
+      // Retargeting / forbidden keys inside observeOptions
+      { ...base, observeOptions: { scope: "display" } },
+      { ...base, observeOptions: { windowId: 99 } },
+      { ...base, observeOptions: { pid: 42 } },
+      { ...base, observeOptions: { app: "Finder" } },
+      { ...base, observeOptions: { displayId: 1 } },
+      { ...base, observeOptions: { clipboard: { format: "text" } } },
+      { ...base, observeOptions: { safetyNote: "nested" } },
+      { ...base, observeOptions: { timeoutMs: 1000 } },
+      { ...base, observeOptions: { includeAx: true } },
+      { ...base, observeOptions: { screenshot: true } },
+      { ...base, observeOptions: { ocr: true } },
+      // Explicit observeAfter: false conflicts with AX options
+      { ...base, observeAfter: false, observeOptions: { compact: false } },
+      { ...base, observeAfter: false, observeOptions: { interactiveOnly: true } },
+      { ...base, observeAfter: false, observeOptions: { includeBounds: true } },
+      { ...base, observeAfter: false, observeOptions: { query: "Save" } },
+      { ...base, observeAfter: false, observeOptions: { role: "AXButton" } },
+      { ...base, observeAfter: false, observeOptions: { matchMode: "exact" } },
+      { ...base, snapshotId: "snap-1", observeAfter: false, observeOptions: { rootRef: "e2" } },
+      {
+        ...base,
+        snapshotId: "snap-1",
+        observeAfter: false,
+        observeOptions: { rootRef: "e4", textRange: { location: 0, length: 5 } },
+      },
+      { ...base, observeAfter: false, observeOptions: { diffFromSnapshotId: "snap-1" } },
+      { ...base, observeAfter: false, observeOptions: { maxDepth: 10 } },
+      { ...base, observeAfter: false, observeOptions: { maxElements: 100 } },
+      { ...base, observeAfter: false, observeOptions: { enableManualAX: true } },
+      { ...base, observeAfter: false, observeOptions: { annotate: true } },
+      // Invalid role and matchMode filter values
+      { ...base, observeOptions: { role: "" } },
+      { ...base, observeOptions: { role: 42 } },
+      { ...base, observeOptions: { matchMode: "regex" } },
+      { ...base, observeOptions: { matchMode: "" } },
+      { ...base, observeOptions: { matchMode: true } },
+      // Cross-field validation failures
+      { ...base, observeOptions: { cropRef: "e2" } },
+      { ...base, snapshotId: "snap-1", observeOptions: { cropRef: "e2", snapshotId: "" } },
+      { ...base, snapshotId: "snap-1", observeOptions: { cropRef: "e2", cropRect } },
+      { ...base, observeOptions: { cropRect: { ...cropRect, y: Infinity } } },
+      { ...base, observeOptions: { rootRef: "e2" } },
+      { ...base, snapshotId: "snap-1", observeOptions: { rootRef: "" } },
+      { ...base, snapshotId: "snap-1", observeOptions: { rootRef: "e2", snapshotId: "" } },
+      { ...base, snapshotId: "snap-1", observeOptions: { textRange: { location: 0, length: 5 } } },
+      {
+        ...base,
+        observeOptions: { rootRef: "e4", textRange: { location: 0, length: 5 } },
+      },
+      {
+        ...base,
+        snapshotId: "snap-1",
+        observeOptions: { rootRef: "e4", textRange: { location: -1, length: 5 } },
+      },
+      { ...base, observeOptions: { diffFromSnapshotId: "" } },
+    ]) {
+      const result = await session.callTool("macuse_act", invalid);
+      assert.equal(result.isError, true, JSON.stringify(invalid));
+      assert.equal(result.details.macuse.dispatched, false);
+      assert.equal(result.details.macuse.outcome, "not_dispatched");
+    }
+    assert.deepEqual(calls, []);
+  },
+);
+
+nodeTest(
+  "surface sleep with settleMs forwards snapshotId without windowId and preserves settle evidence",
+  async () => {
+    const settle = { reason: "quiet", elapsedMs: 105 };
+    const { session, calls } = fixture({ steps: [{ type: "sleep", status: "ok" }], settle });
+    const result = await session.callTool("macuse_act", {
+      snapshotId: "dock-snapshot",
+      ...approval,
+      action: { type: "sleep", ms: 1 },
+      settleMs: 100,
+    });
+    assert.equal(result.isError, false, JSON.stringify(result.content));
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0]?.params, {
+      snapshotId: "dock-snapshot",
+      allowMutating: true,
+      safetyNote: approval.safetyNote.trim(),
+      actions: [{ type: "sleep", ms: 1 }],
+      settleMs: 100,
+    });
+    assert.deepEqual(result.details.macuse.settle, settle);
+  },
+);
+
+nodeTest(
+  "pre-dispatch target_changed refusals from act report not_dispatched without replay warning",
+  async () => {
+    const mismatched = fixture(
+      new NativeRpcError("target_changed", "Diff window, process or menu bar changed."),
+    );
+    const result = await mismatched.session.callTool("macuse_act", {
+      windowId: 7,
+      snapshotId: "snap-a",
+      ...approval,
+      action: { type: "sleep", ms: 1 },
+      observeOptions: { diffFromSnapshotId: "snap-b" },
+    });
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.details.macuse.error, {
+      code: "target_changed",
+      message: "Diff window, process or menu bar changed.",
+    });
+    assert.equal(result.details.macuse.dispatched, false);
+    assert.equal(result.details.macuse.outcome, "not_dispatched");
+    assert.equal(
+      result.content.some(
+        (p) => p.type === "text" && p.text.includes("Never automatically replay"),
+      ),
+      false,
     );
   },
 );

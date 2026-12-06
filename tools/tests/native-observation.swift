@@ -6,16 +6,538 @@ import Carbon.HIToolbox
     checkDisplayRects()
     checkAXLines()
     try checkElementProcessPins()
+    try checkPreDispatchActValidation()
+    try checkSurfaceSettleWatchArming()
     try await checkBrowserMetadata()
     checkRemoteViewDiagnostics()
     checkCloseSheetConfirmation()
     try checkTextMatchingAndFilters()
     try checkWaitPredicates()
+    try printObserveOptionKeys()
     try checkWalkBudgetsAndTruncation()
     try checkTimedOutDiff()
     print(
       "Passed primary, above, below and side-by-side display coordinates, AX state, shortcuts and Dock URLs"
     )
+  }
+
+  private static func printObserveOptionKeys() throws {
+    let payload = try JSONSerialization.data(withJSONObject: [
+      "allowed": allowedObserveOptionKeys.sorted(),
+      "ax": axObserveOptionKeys.sorted(),
+    ])
+    print("OBSERVE_OPTION_KEYS=" + String(decoding: payload, as: UTF8.self))
+  }
+
+  private static func expectRPCError(
+    _ expected: ErrorCode, _ label: String, _ body: () throws -> Void
+  ) {
+    do {
+      try body()
+      preconditionFailure("\(label): expected \(expected.rawValue), succeeded instead")
+    } catch let error as RPCError {
+      precondition(
+        error.code == expected,
+        "\(label): expected \(expected.rawValue), got \(error.code.rawValue) (\(error.message))")
+    } catch {
+      preconditionFailure("\(label): unexpected error \(error)")
+    }
+  }
+
+  private static func checkPreDispatchActValidation() throws {
+    let hostPid = getpid()
+    let remotePid = getppid()
+    let hostBirth = try processBirthToken(pid: hostPid)
+    let remoteBirth = try processBirthToken(pid: remotePid)
+    let axA = AXUIElementCreateApplication(hostPid)
+    let axB = AXUIElementCreateApplication(remotePid)
+    let subEl = AXUIElementCreateSystemWide()
+    precondition(!CFEqual(axA, axB) && !CFEqual(axA, subEl) && !CFEqual(axB, subEl))
+
+    var remoteBirths = [pid_t: String?]()
+    let normalEl = StoredElement(
+      el: subEl, role: kAXTextFieldRole, enabled: true, secure: false, inWebArea: false,
+      hostPid: hostPid, remoteBirths: &remoteBirths)
+    let secureEl = StoredElement(
+      el: subEl, role: "AXSecureTextField", enabled: true, secure: true, inWebArea: false,
+      hostPid: hostPid, remoteBirths: &remoteBirths)
+    let otherEl = StoredElement(
+      el: axB, role: kAXButtonRole, enabled: true, secure: false, inWebArea: false,
+      hostPid: remotePid, remoteBirths: &remoteBirths)
+    let projection = try AXProjection([:])
+
+    let windowA = WindowSnapshot(
+      pid: hostPid, birthToken: hostBirth, windowId: 101, windowDocument: nil,
+      windowFrame: CGRect(x: 0, y: 0, width: 400, height: 300), windowElement: axA, menuBar: nil,
+      elements: ["e1": normalEl, "e2": secureEl], root: axA, projection: projection, records: [],
+      truncated: false, truncatedReasons: [])
+    let windowAMenuBar = WindowSnapshot(
+      pid: hostPid, birthToken: hostBirth, windowId: 101, windowDocument: nil,
+      windowFrame: CGRect(x: 0, y: 0, width: 400, height: 300), windowElement: axA, menuBar: subEl,
+      elements: ["e1": normalEl], root: subEl, projection: projection, records: [],
+      truncated: false, truncatedReasons: [])
+    let windowASubtree = WindowSnapshot(
+      pid: hostPid, birthToken: hostBirth, windowId: 101, windowDocument: nil,
+      windowFrame: CGRect(x: 0, y: 0, width: 400, height: 300), windowElement: axA, menuBar: nil,
+      elements: ["e1": normalEl], root: subEl, projection: projection, records: [],
+      truncated: false, truncatedReasons: [])
+    let windowB = WindowSnapshot(
+      pid: remotePid, birthToken: remoteBirth, windowId: 202, windowDocument: nil,
+      windowFrame: CGRect(x: 50, y: 50, width: 400, height: 300), windowElement: axB, menuBar: nil,
+      elements: ["e1": otherEl], root: axB, projection: projection, records: [], truncated: false,
+      truncatedReasons: [])
+
+    let store = SnapshotStore()
+    let snapA = store.retain(.window(windowA))
+    let snapAMenuBar = store.retain(.window(windowAMenuBar))
+    let snapASubtree = store.retain(.window(windowASubtree))
+    let snapB = store.retain(.window(windowB))
+    let targetA: Object = ["windowId": 101, "pid": hostPid]
+    let targetB: Object = ["windowId": 202, "pid": remotePid]
+
+    // 1. Retained ref validation pre-dispatch: rootRef, cropRef, textRange.
+    expectRPCError(.staleSnapshot, "missing rootRef") {
+      let p: Object = ["snapshotId": snapA, "observeOptions": ["rootRef": "e999"]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: windowA, store: store)
+    }
+    try {
+      let p: Object = ["snapshotId": snapA, "observeOptions": ["rootRef": "e1"]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: windowA, store: store)
+    }()
+    expectRPCError(.staleSnapshot, "missing cropRef") {
+      let p: Object = ["snapshotId": snapA, "observeOptions": ["cropRef": "e999"]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: windowA, store: store)
+    }
+    try {
+      let p: Object = ["snapshotId": snapA, "observeOptions": ["cropRef": "e1"]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: windowA, store: store)
+    }()
+    expectRPCError(.staleSnapshot, "missing textRange rootRef") {
+      let p: Object = [
+        "snapshotId": snapA,
+        "observeOptions": ["rootRef": "e999", "textRange": ["location": 0, "length": 5]],
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: windowA, store: store)
+    }
+    expectRPCError(.permissionDenied, "secure textRange rootRef") {
+      let p: Object = [
+        "snapshotId": snapA,
+        "observeOptions": ["rootRef": "e2", "textRange": ["location": 0, "length": 5]],
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: windowA, store: store)
+    }
+    expectRPCError(.invalidArgument, "menubar textRange snapshot") {
+      let p: Object = [
+        "windowId": 101,
+        "observeOptions": [
+          "rootRef": "e1", "snapshotId": snapAMenuBar, "textRange": ["location": 0, "length": 5],
+        ],
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: nil, store: store)
+    }
+    try {
+      let p: Object = [
+        "snapshotId": snapA,
+        "observeOptions": ["rootRef": "e1", "textRange": ["location": 0, "length": 5]],
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: windowA, store: store)
+    }()
+
+    // 2. Cross-window diffFromSnapshotId, rootRef, cropRef, and launch_app deferral.
+    expectRPCError(.targetChanged, "cross-window diffFromSnapshotId via windowId") {
+      let p: Object = ["windowId": 202, "observeOptions": ["diffFromSnapshotId": snapA]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: ["windowId": 202], surface: nil, priorWindow: nil, store: store)
+    }
+    expectRPCError(.targetChanged, "cross-window diffFromSnapshotId via pid") {
+      let p: Object = ["pid": remotePid, "observeOptions": ["diffFromSnapshotId": snapA]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: ["pid": remotePid], surface: nil, priorWindow: nil, store: store)
+    }
+    expectRPCError(.targetChanged, "cross-window diffFromSnapshotId via priorWindow") {
+      let p: Object = ["snapshotId": snapB, "observeOptions": ["diffFromSnapshotId": snapA]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetB, surface: nil, priorWindow: windowB, store: store)
+    }
+    expectRPCError(.targetChanged, "cross-window cropRef") {
+      let p: Object = [
+        "windowId": 202, "observeOptions": ["cropRef": "e1", "snapshotId": snapA],
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetB, surface: nil, priorWindow: nil, store: store)
+    }
+    let selfApp = NativeApp(pid: hostPid)
+    let movedPin = NativeWindow(
+      app: selfApp, birth: hostBirth, el: axA, id: 101, cg: nil, role: kAXWindowRole,
+      title: "A", document: nil, frame: CGRect(x: 12, y: 24, width: 400, height: 300),
+      minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    expectRPCError(.targetChanged, "moved window cropRef pre-dispatch") {
+      let p: Object = ["windowId": 101, "observeOptions": ["cropRef": "e1", "snapshotId": snapA]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: nil, pinned: movedPin, store: store)
+    }
+    expectRPCError(.targetChanged, "cross-window rootRef") {
+      let p: Object = [
+        "windowId": 202, "observeOptions": ["rootRef": "e1", "snapshotId": snapA],
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetB, surface: nil, priorWindow: nil, store: store)
+    }
+    // Same-process live element (appEl owned by hostPid) inside a snapshot pinned to a distinct
+    // window element (subEl) passes hasLiveProcess and must fail specifically on membership.
+    let appEl = AXUIElementCreateApplication(hostPid)
+    let detachedSameProcess = StoredElement(
+      el: appEl, role: kAXApplicationRole, enabled: nil, secure: false, inWebArea: false,
+      hostPid: hostPid, remoteBirths: &remoteBirths)
+    let windowDetached = WindowSnapshot(
+      pid: hostPid, birthToken: hostBirth, windowId: 103, windowDocument: nil,
+      windowFrame: CGRect(x: 0, y: 0, width: 400, height: 300), windowElement: subEl, menuBar: nil,
+      elements: ["e1": detachedSameProcess], root: subEl, projection: projection, records: [],
+      truncated: false, truncatedReasons: [])
+    let windowDetachedSubtree = WindowSnapshot(
+      pid: hostPid, birthToken: hostBirth, windowId: 103, windowDocument: nil,
+      windowFrame: CGRect(x: 0, y: 0, width: 400, height: 300), windowElement: subEl, menuBar: nil,
+      elements: ["e1": detachedSameProcess], root: appEl, projection: projection, records: [],
+      truncated: false, truncatedReasons: [])
+    let snapDetached = store.retain(.window(windowDetached))
+    let snapDetachedSubtree = store.retain(.window(windowDetachedSubtree))
+    let targetDetached: Object = ["windowId": 103, "pid": hostPid]
+    let detachedPin = NativeWindow(
+      app: selfApp, birth: hostBirth, el: subEl, id: 103, cg: nil, role: kAXWindowRole,
+      title: "Detached", document: nil, frame: CGRect(x: 0, y: 0, width: 400, height: 300),
+      minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    func expectMembershipRejected(_ label: String, requireExactMessage: Bool, _ block: () throws -> Void) {
+      do {
+        try block()
+        preconditionFailure("Expected target_changed membership rejection for \(label)")
+      } catch let error as RPCError {
+        precondition(
+          error.code == .targetChanged,
+          "Expected target_changed for \(label), got \(error.code.rawValue)")
+        if requireExactMessage {
+          precondition(
+            error.message.contains("no longer belongs to the observed target"),
+            "Expected membership rejection message for \(label), got: \(error.message)")
+        }
+      } catch {
+        preconditionFailure("Expected RPCError for \(label), got \(error)")
+      }
+    }
+    expectMembershipRejected("stale live diff rootRef membership pre-dispatch", requireExactMessage: true) {
+      let p: Object = [
+        "windowId": 103,
+        "observeOptions": [
+          "diffFromSnapshotId": snapDetachedSubtree, "rootRef": "e1", "snapshotId": snapDetached,
+        ],
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetDetached, surface: nil, priorWindow: nil, pinned: detachedPin,
+        store: store)
+    }
+    // On trusted AX hosts, resolve reads live kAXApplicationRole on appEl and reaches validateMembership directly.
+    let axTrusted = AXIsProcessTrusted() && (ax(appEl, kAXRoleAttribute) as? String == kAXApplicationRole)
+    expectMembershipRejected("stale live rootRef membership pre-dispatch", requireExactMessage: axTrusted) {
+      let p: Object = [
+        "windowId": 103, "observeOptions": ["rootRef": "e1", "snapshotId": snapDetached],
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetDetached, surface: nil, priorWindow: nil, pinned: detachedPin,
+        store: store)
+    }
+    expectMembershipRejected("stale live textRange rootRef membership pre-dispatch", requireExactMessage: axTrusted) {
+      let p: Object = [
+        "windowId": 103,
+        "observeOptions": [
+          "rootRef": "e1", "snapshotId": snapDetached, "textRange": ["location": 0, "length": 5],
+        ],
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetDetached, surface: nil, priorWindow: nil, pinned: detachedPin,
+        store: store)
+    }
+    expectRPCError(.invalidArgument, "diffFromSnapshotId root mismatch") {
+      let p: Object = ["windowId": 101, "observeOptions": ["diffFromSnapshotId": snapASubtree]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: nil, store: store)
+    }
+    try {
+      let p: Object = [
+        "windowId": 101,
+        "observeOptions": [
+          "diffFromSnapshotId": snapASubtree, "rootRef": "e1", "snapshotId": snapA,
+        ],
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: nil, store: store)
+    }()
+    // Targetless launch_app keeps post-action target validation.
+    try {
+      let p: Object = ["observeOptions": ["diffFromSnapshotId": snapA]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: [:], surface: nil, priorWindow: nil, store: store)
+    }()
+
+    // 2b. observeOptions role and matchMode validation (window, diff projection, and surface).
+    try {
+      let p: Object = [
+        "windowId": 101,
+        "observeOptions": ["role": "AXButton", "query": "Save", "matchMode": "prefix"],
+      ]
+      let plan = try ActObservePlan(p)
+      precondition(plan.observeAfter)
+      try plan.validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: nil, store: store)
+    }()
+    expectRPCError(.invalidArgument, "observeOptions role with observeAfter false") {
+      _ = try ActObservePlan(["observeAfter": false, "observeOptions": ["role": "AXButton"]])
+    }
+    expectRPCError(.invalidArgument, "observeOptions matchMode with observeAfter false") {
+      _ = try ActObservePlan(["observeAfter": false, "observeOptions": ["matchMode": "exact"]])
+    }
+    expectRPCError(.invalidArgument, "observeOptions empty role") {
+      let p: Object = ["windowId": 101, "observeOptions": ["role": ""]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: nil, store: store)
+    }
+    expectRPCError(.invalidArgument, "observeOptions invalid matchMode") {
+      let p: Object = ["windowId": 101, "observeOptions": ["matchMode": "regex"]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: nil, store: store)
+    }
+    expectRPCError(.invalidArgument, "observeOptions diffFromSnapshotId role mismatch") {
+      let p: Object = [
+        "windowId": 101,
+        "observeOptions": ["diffFromSnapshotId": snapA, "role": "AXButton"],
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: nil, store: store)
+    }
+    expectRPCError(.invalidArgument, "observeOptions diffFromSnapshotId matchMode mismatch") {
+      let p: Object = [
+        "windowId": 101,
+        "observeOptions": ["diffFromSnapshotId": snapA, "matchMode": "exact"],
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: nil, store: store)
+    }
+    let surface = SurfaceSnapshot(scope: .menus, elements: [:], owners: [])
+    try {
+      let p: Object = [
+        "observeOptions": ["role": "AXMenuItem", "query": "Copy", "matchMode": "exact"]
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: [:], surface: surface, priorWindow: nil, store: store)
+    }()
+    expectRPCError(.invalidArgument, "surface observeOptions empty role") {
+      let p: Object = ["observeOptions": ["role": ""]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: [:], surface: surface, priorWindow: nil, store: store)
+    }
+    expectRPCError(.invalidArgument, "surface observeOptions invalid matchMode") {
+      let p: Object = ["observeOptions": ["matchMode": "regex"]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: [:], surface: surface, priorWindow: nil, store: store)
+    }
+
+    // 3. Conflicting top-level snapshotId vs explicit target windowId/pid.
+    expectRPCError(.targetChanged, "conflicting snapshotId + windowId") {
+      try windowA.validateExplicitTarget(["windowId": 202])
+    }
+    expectRPCError(.targetChanged, "conflicting snapshotId + pid") {
+      try windowA.validateExplicitTarget(["pid": remotePid])
+    }
+    expectRPCError(.targetChanged, "matching windowId + conflicting pid") {
+      try windowA.validateExplicitTarget(["windowId": 101, "pid": remotePid])
+    }
+    expectRPCError(.invalidArgument, "non-integer windowId with snapshotId") {
+      try windowA.validateExplicitTarget(["windowId": "bad"])
+    }
+    try windowA.validateExplicitTarget(["windowId": 101, "pid": hostPid])
+    try windowA.validateExplicitTarget([:])
+
+    // 4. Action-level open_url.windowId folds into a separate preflight target without seeding
+    //    dispatch target/pinning for earlier steps (e.g. scroll before open_url).
+    let liveWindowB = NativeWindow(
+      app: NativeApp(pid: remotePid), birth: remoteBirth, el: windowB.windowElement, id: 202,
+      cg: nil,
+      role: kAXWindowRole, title: "B", document: nil,
+      frame: CGRect(x: 50, y: 50, width: 400, height: 300),
+      minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    let twoWindowResolve: (Object) throws -> NativeWindow = { sel in
+      if let wid = sel["windowId"] as? CGWindowID, wid == 202 { return liveWindowB }
+      throw RPCError(.ambiguousTarget, "Multiple matching windows.")
+    }
+    var dispatchTarget: Object = ["pid": remotePid]
+    var dispatchPinned: NativeWindow?
+    let mixedActions: [(String, Object)] = [
+      ("scroll", ["type": "scroll", "x": 10, "y": 10, "deltaY": -20]),
+      ("open_url", ["type": "open_url", "url": "https://example.com", "windowId": 202]),
+    ]
+    let foldedTarget = try GlobalAction.preflightTarget(for: mixedActions, baseTarget: dispatchTarget)
+    precondition(foldedTarget["windowId"] as? CGWindowID == 202)
+    let matchingBaselineParams: Object = [
+      "pid": remotePid, "observeOptions": ["diffFromSnapshotId": snapB],
+    ]
+    try ActObservePlan(matchingBaselineParams).preflightLiveWindow(
+      topParams: matchingBaselineParams, actions: mixedActions, preflightTarget: foldedTarget,
+      target: &dispatchTarget, pinned: &dispatchPinned, surface: nil, priorWindow: nil,
+      store: store, resolveWindow: twoWindowResolve)
+    precondition(
+      dispatchPinned == nil && dispatchTarget["windowId"] == nil,
+      "open_url-seeded live preflight must not seed dispatch target or pin earlier steps")
+    expectRPCError(.ambiguousTarget, "earlier scroll still refuses ambiguous multi-window target") {
+      _ = try twoWindowResolve(dispatchTarget)
+    }
+    // By contrast, an explicit batch windowId IS pinned by preflightLiveWindow.
+    var explicitTarget: Object = ["windowId": CGWindowID(202), "pid": remotePid]
+    var explicitPinned: NativeWindow?
+    let explicitParams: Object = [
+      "windowId": 202, "pid": remotePid, "observeOptions": ["diffFromSnapshotId": snapB],
+    ]
+    try ActObservePlan(explicitParams).preflightLiveWindow(
+      topParams: explicitParams, actions: [("scroll", ["type": "scroll"])],
+      preflightTarget: explicitTarget,
+      target: &explicitTarget, pinned: &explicitPinned, surface: nil, priorWindow: nil,
+      store: store, resolveWindow: twoWindowResolve)
+    precondition(explicitPinned?.id == 202)
+
+    expectRPCError(.targetChanged, "action-level open_url.windowId vs wrong-window diff baseline") {
+      let p: Object = ["observeOptions": ["diffFromSnapshotId": snapA]]
+      var wrongTarget: Object = ["pid": remotePid]
+      var wrongPinned: NativeWindow?
+      try ActObservePlan(p).preflightLiveWindow(
+        topParams: p, actions: mixedActions, preflightTarget: foldedTarget,
+        target: &wrongTarget, pinned: &wrongPinned,
+        surface: nil, priorWindow: nil, store: store,
+        resolveWindow: twoWindowResolve)
+    }
+    // 5. A later launch_app must not bypass live preflight for an already-selected window,
+    //    whereas a leading launch_app for an app-only batch still defers live resolution.
+    expectRPCError(.targetChanged, "scroll then launch_app rejects moved cropRef pre-dispatch") {
+      let p: Object = [
+        "windowId": 101,
+        "observeOptions": ["cropRef": "e1", "snapshotId": snapA],
+      ]
+      var t: Object = ["windowId": CGWindowID(101), "pid": hostPid]
+      var pin: NativeWindow?
+      let acts: [(String, Object)] = [
+        ("scroll", ["type": "scroll", "x": 10, "y": 10, "deltaY": -20]),
+        ("launch_app", ["type": "launch_app", "app": "Calculator"]),
+      ]
+      try ActObservePlan(p).preflightLiveWindow(
+        topParams: p, actions: acts, preflightTarget: t, target: &t, pinned: &pin,
+        surface: nil, priorWindow: nil, store: store, resolveWindow: { _ in movedPin })
+    }
+    var launchResolveCalls = 0
+    var appOnlyTarget: Object = ["app": "Calculator"]
+    var appOnlyPinned: NativeWindow?
+    let launchParams: Object = [
+      "app": "Calculator", "observeOptions": ["diffFromSnapshotId": snapA],
+    ]
+    try ActObservePlan(launchParams).preflightLiveWindow(
+      topParams: launchParams,
+      actions: [("launch_app", ["type": "launch_app", "app": "Calculator"])],
+      preflightTarget: appOnlyTarget, target: &appOnlyTarget, pinned: &appOnlyPinned,
+      surface: nil, priorWindow: nil, store: store,
+      resolveWindow: { _ in
+        launchResolveCalls += 1
+        return movedPin
+      })
+    precondition(
+      launchResolveCalls == 0 && appOnlyPinned == nil,
+      "Leading launch_app on app-only batch must defer live window preflight")
+    expectRPCError(.invalidArgument, "conflicting open_url.windowId vs batch windowId") {
+      _ = try GlobalAction.preflightTarget(
+        for: [("open_url", ["type": "open_url", "url": "https://example.com", "windowId": 202])],
+        baseTarget: ["windowId": 101])
+    }
+    print("Passed pre-dispatch act validation: refs, diff baseline identity, and snapshot target")
+  }
+
+  private static func checkSurfaceSettleWatchArming() throws {
+    let hostPid = getpid()
+    let remotePid = getppid()
+    let hostBirth = try processBirthToken(pid: hostPid)
+    let remoteBirth = try processBirthToken(pid: remotePid)
+    let rootA = AXUIElementCreateSystemWide()
+    let rootB = AXUIElementCreateApplication(remotePid)
+    let itemEl = AXUIElementCreateApplication(hostPid)
+    let ownerA = SurfaceOwner(
+      pid: hostPid, birth: hostBirth, bundleId: "com.example.a", appName: "AppA", root: rootA)
+    let ownerB = SurfaceOwner(
+      pid: remotePid, birth: remoteBirth, bundleId: "com.example.b", appName: "AppB", root: rootB)
+    var remoteBirths = [pid_t: String?]()
+    let storedA = StoredElement(
+      el: itemEl, role: kAXDockItemRole, enabled: true, secure: false, inWebArea: false,
+      hostPid: hostPid, remoteBirths: &remoteBirths)
+    let storedB = StoredElement(
+      el: rootB, role: kAXMenuBarItemRole, enabled: true, secure: false, inWebArea: false,
+      hostPid: remotePid, remoteBirths: &remoteBirths)
+
+    // Deduplicates shared owner across multiple Dock items and includes owner.root + appAX(pid).
+    let dock = SurfaceSnapshot(
+      scope: .dock,
+      elements: [
+        "e1": SurfaceItem(owner: ownerA, stored: storedA, subrole: nil),
+        "e2": SurfaceItem(owner: ownerA, stored: storedA, subrole: nil),
+      ],
+      owners: [ownerA])
+    let dockTargets = try dock.settleWatchTargets(filterParams: [:])
+    precondition(dockTargets.count == 1)
+    precondition(dockTargets[0].pid == hostPid && dockTargets[0].elements.count == 2)
+    precondition(CFEqual(dockTargets[0].elements[0], rootA))
+    precondition(CFEqual(dockTargets[0].elements[1], appAX(hostPid)))
+
+    // Matches surface-action watch arming contract.
+    let actionElements = ownerA.watchElements(element: itemEl)
+    precondition(actionElements.count == 3)
+    precondition(CFEqual(actionElements[0], rootA))
+    precondition(CFEqual(actionElements[1], itemEl))
+    precondition(CFEqual(actionElements[2], appAX(hostPid)))
+
+    // Multi-owner extras snapshot arms all owners or respects pid filter.
+    let extras = SurfaceSnapshot(
+      scope: .extras,
+      elements: [
+        "e1": SurfaceItem(owner: ownerA, stored: storedA, subrole: nil),
+        "e2": SurfaceItem(owner: ownerB, stored: storedB, subrole: nil),
+      ],
+      owners: [ownerA, ownerB])
+    let allExtras = try extras.settleWatchTargets(filterParams: [:])
+    precondition(allExtras.count == 2)
+    let filteredExtras = try extras.settleWatchTargets(filterParams: ["pid": hostPid])
+    precondition(filteredExtras.count == 1 && filteredExtras[0].pid == hostPid)
+    // Stale-birth retained owner (simulating a recycled PID) must not arm settle watches.
+    let staleOwner = SurfaceOwner(
+      pid: hostPid, birth: "stale-birth-token", bundleId: "com.example.stale", appName: "Stale",
+      root: rootA)
+    let staleExtras = SurfaceSnapshot(scope: .extras, elements: [:], owners: [staleOwner])
+    let staleTargets = try staleExtras.settleWatchTargets(filterParams: [:])
+    precondition(staleTargets.isEmpty, "Stale-birth surface owner must not arm settle watches")
+    expectRPCError(.invalidArgument, "invalid pid filter") {
+      _ = try extras.settleWatchTargets(filterParams: ["pid": "bad"])
+    }
+    expectRPCError(.invalidArgument, "empty app filter") {
+      _ = try extras.settleWatchTargets(filterParams: ["app": ""])
+    }
+
+    // Retained owners on empty-elements surface snapshot still arm watches.
+    let notifications = SurfaceSnapshot(scope: .notifications, elements: [:], owners: [ownerA])
+    let ncTargets = try notifications.settleWatchTargets(filterParams: [:])
+    precondition(ncTargets.count == 1 && ncTargets[0].pid == hostPid)
+    let watches = ncTargets.flatMap { entry in
+      entry.elements.flatMap { AXWatch.on(axPid($0) ?? entry.pid, $0, [kAXLayoutChangedNotification]) }
+    }
+    precondition(watches.count == 2)
+    print("Passed surface sleep settle watch arming")
   }
 
   private static func checkCloseSheetConfirmation() {

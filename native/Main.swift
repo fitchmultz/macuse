@@ -1,97 +1,6 @@
 import AppKit
 import Darwin
 
-struct ObserveGeometry {
-  let cropRef: String?, cropRect: CGRect?, annotate: Bool
-
-  init(_ p: Object) throws {
-    cropRef = try p["cropRef"].map { _ in try p.string("cropRef") }
-    cropRect = try p["cropRect"].map { raw in
-      guard let rect = raw as? Object, rect.count == 4 else {
-        throw RPCError(.invalidArgument, "cropRect requires x, y, width and height.")
-      }
-      let width = try rect.number("width")
-      let height = try rect.number("height")
-      guard width > 0, height > 0 else {
-        throw RPCError(.invalidArgument, "cropRect width and height must be positive.")
-      }
-      return try CGRect(x: rect.number("x"), y: rect.number("y"), width: width, height: height)
-    }
-    annotate = try p.flag("annotate")
-    guard cropRef == nil || cropRect == nil else {
-      throw RPCError(.invalidArgument, "Pass only one of cropRef or cropRect.")
-    }
-    let scope = p["scope"] as? String
-    if scope == "menubar" || scope.flatMap(SurfaceScope.init(rawValue:)) != nil,
-      cropRef != nil || cropRect != nil || annotate
-    {
-      throw RPCError(
-        .invalidArgument,
-        "Menu bar and non-window surface scopes do not support image geometry.")
-    }
-    if scope == "display" || p["displayId"] != nil, cropRef != nil || annotate {
-      throw RPCError(.invalidArgument, "cropRef and annotate: true require a window target.")
-    }
-    if let cropRef {
-      guard !cropRef.isEmpty, let id = p["snapshotId"] as? String, !id.isEmpty else {
-        throw RPCError(
-          .invalidArgument, "cropRef and a previous window snapshotId must be nonempty.")
-      }
-    }
-    if annotate, try !p.flag("includeAx", true) {
-      throw RPCError(.invalidArgument, "annotate: true requires includeAx: true.")
-    }
-  }
-}
-
-private struct TextRangeRequest {
-  let rootRef: String, snapshotId: String, location: Int, length: Int
-
-  init?(_ p: Object) throws {
-    guard let raw = p["textRange"] else { return nil }
-    let scope = try p["scope"] == nil ? "window" : p.string("scope")
-    guard scope == "window", p["displayId"] == nil else {
-      throw RPCError(.invalidArgument, "textRange requires window scope without displayId.")
-    }
-    guard let rootRef = p["rootRef"] as? String, !rootRef.isEmpty,
-      let snapshotId = p["snapshotId"] as? String, !snapshotId.isEmpty
-    else {
-      throw RPCError(.invalidArgument, "textRange requires non-empty rootRef and snapshotId.")
-    }
-    guard let obj = raw as? Object, obj.count == 2 else {
-      throw RPCError(.invalidArgument, "textRange requires location and length.")
-    }
-    let location = try obj.integer("location", as: Int.self)
-    let length = try obj.integer("length", as: Int.self)
-    guard location >= 0, length >= 0 else {
-      throw RPCError(.invalidArgument, "textRange location and length must be non-negative.")
-    }
-    let (_, overflow) = location.addingReportingOverflow(length)
-    guard !overflow else {
-      throw RPCError(.invalidArgument, "textRange location + length overflows.")
-    }
-    self.rootRef = rootRef
-    self.snapshotId = snapshotId
-    self.location = location
-    self.length = length
-  }
-}
-
-private func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
-  id: String, snapshot: WindowSnapshot
-)? {
-  guard p["diffFromSnapshotId"] != nil else { return nil }
-  let id = try p.string("diffFromSnapshotId")
-  let scope = try p["scope"] == nil ? "window" : p.string("scope")
-  guard scope == "window" || scope == "menubar", p["displayId"] == nil,
-    try p.flag("includeAx", true)
-  else {
-    throw RPCError(
-      .invalidArgument, "diffFromSnapshotId requires a window or menu bar AX observation.")
-  }
-  return (id, try store.get(id).requireWindow())
-}
-
 @MainActor func observe(
   _ p: Object, _ store: SnapshotStore, geometry: ObserveGeometry? = nil, pinned: NativeWindow? = nil,
   requestDeadline: DispatchTime? = nil
@@ -221,18 +130,21 @@ private let actionChanges =
     throw RPCError(.invalidArgument, "settleMs must be 0...5000.")
   }
   let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(p))
-  let observeAfter = try p.flag("observeAfter")
-  let screenshotAfter = try p.flag("screenshotAfter")
-  let ocrAfter = try p.flag("ocrAfter")
-  let captureAfter = observeAfter || screenshotAfter || ocrAfter
-  let wake = settleMs > 0 && captureAfter ? AXWake() : nil
+  let observePlan = try ActObservePlan(p)
+  let captureAfter = observePlan.captureAfter
+  let wake = settleMs > 0 ? AXWake() : nil
   defer { wake?.invalidate() }
   var watches = Set<AXWatch>()
-  func arm(_ pid: pid_t, _ elements: [AXUIElement]) {
+  func arm(_ entries: [(pid: pid_t, elements: [AXUIElement])]) {
     guard let wake else { return }
-    for el in elements { watches.formUnion(AXWatch.on(axPid(el) ?? pid, el, actionChanges)) }
+    for entry in entries {
+      for el in entry.elements {
+        watches.formUnion(AXWatch.on(axPid(el) ?? entry.pid, el, actionChanges))
+      }
+    }
     wake.setWatches(Array(watches))
   }
+  func arm(_ pid: pid_t, _ elements: [AXUIElement]) { arm([(pid: pid, elements: elements)]) }
   var surfaceOwners = [pid_t: String]()
   var lastLaunch: (pid: pid_t, birth: String?)?
   let actions: [Object]
@@ -251,21 +163,39 @@ private let actionChanges =
   }
   guard !actions.isEmpty else { throw RPCError(.invalidArgument, "Empty actions.") }
   let typedActions = try actions.map { action in (try action.string("type"), action) }
+  let hasLaunchApp = typedActions.contains(where: { $0.0 == GlobalAction.launchApp.rawValue })
+  let launchBeforeWindow = GlobalAction.launchesBeforeWindowAction(typedActions)
+  let needsLiveWindow =
+    observePlan.captureAfter || settleMs > 0
+    || typedActions.contains(where: { GlobalAction.match($0.0, $0.1) == nil })
   var steps = [Object]()
   var target = p
   var pinned: NativeWindow?
+  var priorWindow: WindowSnapshot?
   var surface: SurfaceSnapshot?
-  if let id = p["snapshotId"] as? String {
+  var preflightTarget = try GlobalAction.preflightTarget(for: typedActions, baseTarget: target)
+  if p["snapshotId"] != nil {
+    let id = try p.string("snapshotId")
     switch try store.get(id) {
     case .window(let prior):
-      if target["windowId"] == nil {
-        target["windowId"] = prior.windowId
-        if target["pid"] == nil { target["pid"] = prior.pid }
+      priorWindow = prior
+      try prior.validateExplicitTarget(preflightTarget)
+      target["windowId"] = prior.windowId
+      target["pid"] = prior.pid
+      preflightTarget["windowId"] = prior.windowId
+      preflightTarget["pid"] = prior.pid
+      if let app = target["app"] {
+        _ = try Discovery().resolveApp(["app": app, "pid": prior.pid])
+      }
+      if !launchBeforeWindow && needsLiveWindow {
+        let live = try Discovery().resolveWindow(target)
+        try prior.validate(live)
+        pinned = live
       }
     case .surface(let snapshot):
-      guard target["windowId"] == nil, target["displayId"] == nil,
+      guard preflightTarget["windowId"] == nil, target["displayId"] == nil,
         p["saveImagePath"] == nil,
-        try !p.flag("screenshotAfter"), try !p.flag("ocrAfter")
+        !observePlan.screenshotAfter, !observePlan.ocrAfter
       else {
         throw RPCError(
           .invalidArgument,
@@ -278,19 +208,29 @@ private let actionChanges =
           .invalidArgument,
           "scope: \"\(snapshot.scope.rawValue)\" actions do not take app or pid.")
       }
+      if p["pid"] != nil { _ = try p.integer("pid", as: pid_t.self) }
+      if p["app"] != nil {
+        guard try !p.string("app").isEmpty else {
+          throw RPCError(.invalidArgument, "Empty app selector.")
+        }
+      }
       surface = snapshot
       target["scope"] = snapshot.scope.rawValue
     }
   }
+  try observePlan.preflightLiveWindow(
+    topParams: p, actions: typedActions, preflightTarget: preflightTarget, target: &target,
+    pinned: &pinned, surface: surface, priorWindow: priorWindow, store: store)
   let hasTarget =
     target["windowId"] != nil || target["pid"] != nil || target["app"] != nil
-    || target["displayId"] != nil || surface != nil
-  if captureAfter, !hasTarget, typedActions.allSatisfy({ GlobalAction.match($0.0, $0.1) != nil }),
-    !typedActions.contains(where: { $0.0 == GlobalAction.launchApp.rawValue })
+    || surface != nil
+  if (captureAfter || wake != nil), !hasTarget,
+    typedActions.allSatisfy({ GlobalAction.match($0.0, $0.1) != nil }),
+    !hasLaunchApp
   {
     throw RPCError(
       .invalidArgument,
-      "Targetless global actions have no post-action window to observe. Pass windowId, pid, app, or snapshotId.")
+      "Targetless global actions have no post-action window to observe or settle. Pass windowId, pid, app, or snapshotId.")
   }
   var dispatched = false
   func report(completed: Int) -> Object {
@@ -342,7 +282,7 @@ private let actionChanges =
           }
           if captureAfter { surfaceOwners[item.owner.pid] = item.owner.birth }
           if wake != nil {
-            arm(item.owner.pid, [item.owner.root, item.stored.el, appAX(item.owner.pid)])
+            arm(item.owner.pid, item.owner.watchElements(element: item.stored.el))
           }
           details = try await dispatchSurfaceAction(kind, action, item, dispatch)
         }
@@ -376,9 +316,15 @@ private let actionChanges =
         ) { el in
           if let w, wake != nil { arm(w.pid, [el]) }
         }
-        if captureAfter, kind == "launch_app", let launched = details["pid"] as? pid_t {
-          lastLaunch = (launched, try? processBirthToken(pid: launched))
-          if wake != nil { arm(launched, [appAX(launched)]) }
+        if captureAfter || wake != nil {
+          if kind == "launch_app", let launched = details["pid"] as? pid_t {
+            lastLaunch = (launched, try? processBirthToken(pid: launched))
+            if wake != nil { arm(launched, [appAX(launched)]) }
+          } else if (kind == "open_url" || kind == "open_file"),
+            let openedPid = details["pid"] as? pid_t, wake != nil
+          {
+            arm(openedPid, [appAX(openedPid)])
+          }
         }
       }
       let after = focusState(pid)
@@ -412,14 +358,23 @@ private let actionChanges =
   }
   var result = report(completed: steps.count)
   result["isError"] = false
-  if captureAfter && steps.contains(where: { $0["closed"] as? Bool == true }) {
+  let windowClosed = steps.contains(where: { $0["closed"] as? Bool == true })
+  if windowClosed && captureAfter {
     result["observationSkipped"] = "window_closed"
-  } else if captureAfter {
+  }
+  let runCapture = captureAfter && !windowClosed
+  if wake != nil || runCapture {
     do {
       if pinned == nil, let lastLaunch { target["pid"] = lastLaunch.pid }
       if let wake {
-        // A sleep-only batch has no action recipient; pin the observation before settling.
-        if pinned == nil && surface == nil && lastLaunch == nil {
+        if let surface {
+          if surfaceOwners.isEmpty {
+            arm(try surface.settleWatchTargets(filterParams: p))
+          }
+        } else if let pinned {
+          arm(pinned.pid, windowClosed ? [appAX(pinned.pid)] : [pinned.el, appAX(pinned.pid)])
+        } else if lastLaunch == nil && !windowClosed {
+          // A sleep-only or global-action batch has no pinned window yet; pin and watch the requested target.
           let live = try Discovery().resolveWindow(target)
           pinned = live
           target["windowId"] = live.id
@@ -428,26 +383,29 @@ private let actionChanges =
         }
         result["settle"] = try await wake.settle(milliseconds: settleMs)
       }
-      if pinned == nil, let lastLaunch {
-        guard let birth = lastLaunch.birth, (try? processBirthToken(pid: lastLaunch.pid)) == birth
-        else {
-          throw RPCError(.targetChanged, "Launched process identity changed before observation.")
+      if runCapture {
+        if pinned == nil, let lastLaunch {
+          guard let birth = lastLaunch.birth, (try? processBirthToken(pid: lastLaunch.pid)) == birth
+          else {
+            throw RPCError(.targetChanged, "Launched process identity changed before observation.")
+          }
         }
+        for (pid, birth) in surfaceOwners where (try? processBirthToken(pid: pid)) != birth {
+          throw RPCError(.targetChanged, "Post-action process identity changed.")
+        }
+        let observeParams = observePlan.buildObserveParams(
+          topParams: p, target: target, surface: surface, priorWindow: priorWindow)
+        let geometry = try ObserveGeometry(observeParams)
+        var observation = try await observe(
+          observeParams, store, geometry: geometry, pinned: pinned,
+          requestDeadline: requestDeadline)
+        result.merge(observation) { a, _ in a }
+        if var image = observation["screenshot"] as? Object {
+          image.removeValue(forKey: "base64")
+          observation["screenshot"] = image
+        }
+        result["observationAfter"] = observation
       }
-      for (pid, birth) in surfaceOwners where (try? processBirthToken(pid: pid)) != birth {
-        throw RPCError(.targetChanged, "Post-action process identity changed.")
-      }
-      target["includeAx"] = observeAfter
-      target["screenshot"] = screenshotAfter
-      target["ocr"] = ocrAfter
-      var observation = try await observe(
-        target, store, pinned: pinned, requestDeadline: requestDeadline)
-      result.merge(observation) { a, _ in a }
-      if var image = observation["screenshot"] as? Object {
-        image.removeValue(forKey: "base64")
-        observation["screenshot"] = image
-      }
-      result["observationAfter"] = observation
     } catch {
       let e = errorFor(error)
       result["isError"] = true

@@ -875,6 +875,38 @@ enum GlobalAction: String {
     return Self(rawValue: kind)
   }
 
+  /// Returns true only when `launch_app` appears before any window-local action.
+  static func launchesBeforeWindowAction(_ actions: [(String, Object)]) -> Bool {
+    for (kind, action) in actions {
+      if kind == Self.launchApp.rawValue { return true }
+      if Self.match(kind, action) == nil { return false }
+    }
+    return false
+  }
+
+  /// Returns a preflight target with any action-level `open_url.windowId` folded in,
+  /// without mutating the caller's step-order dispatch target.
+  static func preflightTarget(
+    for actions: [(String, Object)], baseTarget: Object
+  ) throws -> Object {
+    var result = baseTarget
+    var explicitWindow: CGWindowID?
+    for (kind, action) in actions where kind == Self.openURL.rawValue && action["windowId"] != nil {
+      let id: CGWindowID = try action.integer("windowId")
+      if let existing = explicitWindow, existing != id {
+        throw RPCError(.invalidArgument, "open_url.windowId must match the action batch's windowId.")
+      }
+      if result["windowId"] != nil, try result.integer("windowId", as: CGWindowID.self) != id {
+        throw RPCError(.invalidArgument, "open_url.windowId must match the action batch's windowId.")
+      }
+      explicitWindow = id
+    }
+    if let explicitWindow {
+      result["windowId"] = explicitWindow
+    }
+    return result
+  }
+
   @MainActor func dispatch(_ p: Object, _ evidence: ActionDispatch) async throws -> Object {
     switch self {
     case .launchApp: return try await launch(p, evidence)
