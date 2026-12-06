@@ -26,6 +26,8 @@ if (res.image) image(res.image);
 
 `macuse_observe`, `macuse_act`, and `macuse_wait` can return `image` in Pi codemode. In MCP the image bytes appear only in the `content` image block. Read the `screenshot` metadata and `savedImage` file information from `structuredContent`.
 
+When an MCP reply nears the stdio limit, the server removes duplicate metadata and text. If the reply still cannot fit, it may omit the inline screenshot or verbose observation details and report what was omitted in `structuredContent.mcpNotice`. Action dispatch, outcome, and step status remain available even when the screenshot or other details are omitted. An omission does not mean the action failed or is safe to retry.
+
 ## 1. `macuse_list`
 
 List running applications (`.regular` and `.accessory`, including Dock, Control Center, Notification Center, Menu Bar extras, and Spotlight), Accessibility windows, displays, and permission status.

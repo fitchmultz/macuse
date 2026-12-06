@@ -60,6 +60,17 @@ async function quick() {
 }
 const smallClipboard = "Copied text from the fixture.";
 const largeClipboardBytes = 6 * 1024 * 1024;
+const nearLimitImageLength = 9.25 * 1024 * 1024;
+const nearLimitAxLength = 256 * 1024;
+const nearLimitElementLength = 200 * 1024;
+const completedStep = {
+  type: "press",
+  status: "ok",
+  dispatched: true,
+  focusBefore: { frontmostPid: 42 },
+  focusAfter: { frontmostPid: 42 },
+  focusChanged: false,
+};
 
 function offlineMcpTransport() {
   // Choose a payload that fits once but not twice in the SDK's real stdio buffer.
@@ -69,11 +80,27 @@ function offlineMcpTransport() {
     import { NativeClient } from ${JSON.stringify(new URL("../lib/native-client.mjs", import.meta.url).href)};
     import { MacuseSession } from ${JSON.stringify(new URL("../lib/macuse-session.mjs", import.meta.url).href)};
     mock.method(NativeClient.prototype, "call", async (method, params) => {
+      if (method === "act") {
+        const observationAfter = { axText: "x".repeat(${STDIO_DEFAULT_MAX_BUFFER_SIZE}) };
+        return {
+          steps: [${JSON.stringify(completedStep)}], completedCount: 1, totalCount: 1, dispatched: true,
+          ...observationAfter, observationAfter,
+          screenshot: { base64: "A".repeat(${STDIO_DEFAULT_MAX_BUFFER_SIZE}), mimeType: "image/png" },
+        };
+      }
       if (method !== "observe") throw new Error("Unexpected native call: " + method);
       if (params.scope === "clipboard") {
         return {
           scope: "clipboard", format: "text",
           clipboardData: params.clipboard.itemIndex === 1 ? "x".repeat(${largeClipboardBytes}) : ${JSON.stringify(smallClipboard)},
+        };
+      }
+      if (params.windowId === 8) {
+        return {
+          snapshotId: "near-stdio-limit",
+          axText: "x".repeat(${nearLimitAxLength}),
+          elements: [{ ref: "e1", role: "AXTextArea", value: "y".repeat(${nearLimitElementLength}) }],
+          screenshot: { base64: "A".repeat(${nearLimitImageLength}), mimeType: "image/png" },
         };
       }
       return {
@@ -138,6 +165,66 @@ async function checkMcpClipboard(client) {
   }
 }
 
+/** @param {Client} client */
+async function checkNearLimitCapture(client) {
+  const result = await client.callTool(
+    { name: "macuse_observe", arguments: { windowId: 8, screenshot: true } },
+    undefined,
+    { timeout: 5_000 },
+  );
+  assert.equal(result.isError, false);
+  assert.equal(result._meta, undefined);
+  assert.ok(isObject(result.structuredContent));
+  assert.equal(result.structuredContent.snapshotId, "near-stdio-limit");
+  assert.ok(result.structuredContent.axText === "x".repeat(nearLimitAxLength), "AX text changed");
+  const elements = result.structuredContent.elements;
+  assert.ok(isUnknownArray(elements) && elements.length === 1 && isObject(elements[0]));
+  assert.ok(elements[0].value === "y".repeat(nearLimitElementLength), "AX elements changed");
+  assert.ok(isUnknownArray(result.content));
+  const image = result.content.find((part) => isObject(part) && part.type === "image");
+  assert.ok(isObject(image) && image.data === "A".repeat(nearLimitImageLength), "Image changed");
+}
+
+/** @param {Client} client */
+async function checkOversizeAction(client) {
+  const result = await client.callTool(
+    {
+      name: "macuse_act",
+      arguments: {
+        windowId: 8,
+        action: { type: "press", ref: "e1" },
+        allowMutating: true,
+        safetyNote: "Press one fixture button only; the native result is mocked.",
+        observeAfter: true,
+        screenshotAfter: true,
+      },
+    },
+    undefined,
+    { timeout: 5_000 },
+  );
+  assert.equal(result.isError, false);
+  assert.ok(isObject(result.structuredContent));
+  const { isError, dispatched, outcome, steps, error, completedCount, totalCount, savedImage } =
+    result.structuredContent;
+  assert.deepEqual(
+    { isError, dispatched, outcome, steps, error, completedCount, totalCount, savedImage },
+    {
+      isError: false,
+      dispatched: true,
+      outcome: null,
+      steps: [completedStep],
+      error: null,
+      completedCount: 1,
+      totalCount: 1,
+      savedImage: null,
+    },
+  );
+  assert.match(String(result.structuredContent.mcpNotice), /screenshot.*omitted/iu);
+  assert.equal(result.structuredContent.axText, undefined);
+  assert.ok(isUnknownArray(result.content));
+  assert.deepEqual(result.content, [{ type: "text", text: result.structuredContent.mcpNotice }]);
+}
+
 async function offlineMcp() {
   const client = new Client({ name: "macuse-validation", version: VERSION });
   try {
@@ -191,6 +278,8 @@ async function offlineMcp() {
       bytes: Buffer.byteLength(image.data, "base64"),
     });
     await checkMcpClipboard(client);
+    await checkNearLimitCapture(client);
+    await checkOversizeAction(client);
     const unexpected = await client.callTool({ name: "macuse_reset" });
     assert.equal(unexpected.isError, true);
     assert.deepEqual(unexpected.structuredContent, {
