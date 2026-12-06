@@ -93,7 +93,7 @@ const mac = { skip: process.platform !== "darwin" };
  * The tool surfaces the fixture reads. `execute` models the trailing-optional
  * runtime signature the tests call.
  *
- * @typedef {{ name: string, exposure?: string, parameters: SchemaMock, executionMode?: string, constrainedSampling?: unknown, discovery?: boolean | undefined, promptGuidelines?: string[] | undefined, renderCall?: ToolRenderers["renderCall"], renderResult?: ToolRenderers["renderResult"], execute: (id: string, input: Record<string, unknown>, signal: undefined, update: undefined, ctx: {cwd: string, sessionManager?: unknown}) => Promise<{ isError: boolean, content: ContentMock[], details: Record<string, unknown> }> }} RegisteredToolMock
+ * @typedef {{ name: string, exposure?: string, parameters: SchemaMock, outputSchema: SchemaMock, executionMode?: string, constrainedSampling?: unknown, discovery?: boolean | undefined, promptGuidelines?: string[] | undefined, renderCall?: ToolRenderers["renderCall"], renderResult?: ToolRenderers["renderResult"], execute: (id: string, input: Record<string, unknown>, signal: undefined, update: undefined, ctx: {cwd: string, sessionManager?: unknown}) => Promise<import("../../lib/macuse-session.mjs").MacuseResult> }} RegisteredToolMock
  */
 /** @typedef {(event?: unknown, ctx?: unknown) => unknown} ExtensionHandlerMock */
 /**
@@ -193,6 +193,7 @@ nodeTest("Pi registers five direct tools and three deferred recording tools", ma
         assert.fail(`missing tool: ${spec.name}`);
       }
       assert.deepEqual(JSON.parse(JSON.stringify(tool.parameters)), spec.inputSchema);
+      assert.deepEqual(JSON.parse(JSON.stringify(tool.outputSchema)), spec.outputSchema);
       assert.equal(tool.parameters.type, "object");
       assert.equal(tool.parameters.anyOf, undefined);
       assert.equal(tool.parameters.oneOf, undefined);
@@ -331,6 +332,15 @@ nodeTest("relative screenshot exports follow the current Pi tool directory", mac
       { cwd },
     );
     assert.equal(result.isError, false);
+    const image = result.content.find((part) => part.type === "image");
+    assert.deepEqual(image, { type: "image", data, mimeType: "image/png" });
+    assert.equal(result.structuredContent.image, image);
+    assert.deepEqual(result.structuredContent.screenshot, {
+      mimeType: "image/png",
+      width: 1,
+      height: 1,
+    });
+    assert.equal(result.structuredContent.savedImage?.path, join(cwd, "window.png"));
     assert.deepEqual(await readFile(join(cwd, "window.png")), Buffer.from(data, "base64"));
   }
 });
@@ -416,6 +426,9 @@ nodeTest(
       assert.equal(refused.isError, true);
       assert.equal(pick(refused, "details", "macuse", "dispatched"), false);
       assert.equal(pick(refused, "details", "macuse", "outcome"), "not_dispatched");
+      assert.equal(refused.structuredContent.dispatched, false);
+      assert.equal(refused.structuredContent.outcome, "not_dispatched");
+      assert.equal(refused.structuredContent.error?.message, pick(refused, "content", 0, "text"));
       if ("error" in badReply && typeof badReply.error === "string") {
         assert.equal(pick(refused, "content", 0, "text"), badReply.error);
       }
