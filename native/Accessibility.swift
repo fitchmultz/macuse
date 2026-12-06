@@ -1981,8 +1981,13 @@ struct ActObservePlan {
       guard prior.menuBar == nil else {
         throw RPCError(.invalidArgument, "textRange cannot use a menu bar snapshot.")
       }
-      try prior.validatePreDispatchTarget(target: target, priorWindow: priorWindow, pinned: pinned)
-      let entry = try prior.element(textRange.rootRef)
+      let entry: StoredElement
+      if let pinned {
+        entry = try prior.resolve(textRange.rootRef, pinned, enabledRequired: false)
+      } else {
+        try prior.validatePreDispatchTarget(target: target, priorWindow: priorWindow, pinned: nil)
+        entry = try prior.element(textRange.rootRef)
+      }
       guard !entry.secure else {
         throw RPCError(.permissionDenied, "Cannot read text range from a secure field.")
       }
@@ -2000,8 +2005,24 @@ struct ActObservePlan {
       guard (scope == "menubar") == (prior.menuBar != nil) else {
         throw RPCError(.targetChanged, "Root scope changed.")
       }
-      try prior.validatePreDispatchTarget(target: target, priorWindow: priorWindow, pinned: pinned)
-      rootEntry = try prior.element(rootRef)
+      if let pinned {
+        if baseline != nil {
+          let menuRoot =
+            scope == "menubar" ? axElement(appAX(pinned.pid), kAXMenuBarAttribute) : nil
+          try prior.validateDiffTarget(pinned, menuRoot: menuRoot)
+          let entry = try prior.element(rootRef)
+          guard entry.hasLiveProcess(hostPid: pinned.pid) else {
+            throw RPCError(.targetChanged, "Root element process changed. Observe again.")
+          }
+          try prior.validateMembership(entry.el, pinned)
+          rootEntry = entry
+        } else {
+          rootEntry = try prior.resolve(rootRef, pinned, enabledRequired: false)
+        }
+      } else {
+        try prior.validatePreDispatchTarget(target: target, priorWindow: priorWindow, pinned: nil)
+        rootEntry = try prior.element(rootRef)
+      }
     }
     if let cropRef = geometry.cropRef {
       let prior = try store.get(obs.string("snapshotId")).requireWindow()
