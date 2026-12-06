@@ -336,26 +336,28 @@ private struct WindowBranchWin {
     if let resolveWindow { return try resolveWindow(p, childRole, title) }
     return try sharedDiscovery().resolveWindow(p, childRole: childRole, title: title)
   }
-  let needsBaseWindow = branches.contains { $0.childRole == nil }
-  let baseWindow: NativeWindow?
-  if needsBaseWindow {
+  var probe = WaitProbe(observation: ["window": NSNull()])
+  var baseWindowResolved = false
+  var baseWindow: NativeWindow?
+  func resolveBaseWindow() throws -> NativeWindow? {
+    if baseWindowResolved { return baseWindow }
+    baseWindowResolved = true
     do {
-      baseWindow = try resolve(target)
-    } catch let error as RPCError where error.code == .targetNotFound { baseWindow = nil }
-  } else {
-    baseWindow = nil
-  }
-
-  if let w = baseWindow {
-    if let identity, !sameWindow(w, identity) {
-      throw RPCError(.targetChanged, "Window identity changed while waiting.")
+      let w = try resolve(target)
+      if let identity, !sameWindow(w, identity) {
+        throw RPCError(.targetChanged, "Window identity changed while waiting.")
+      }
+      identity = w
+      target["windowId"] = w.id
+      target["pid"] = w.pid
+      baseWindow = w
+      probe.observation["window"] = nullable(w.json)
+    } catch let error as RPCError where error.code == .targetNotFound {
+      baseWindow = nil
     }
-    identity = w
-    target["windowId"] = w.id
-    target["pid"] = w.pid
+    return baseWindow
   }
 
-  var probe = WaitProbe(observation: ["window": nullable(baseWindow?.json)])
   var cheapWinner: WindowBranchWin?
   var childWindows = [Int: NativeWindow?]()
   var cachedBrowserURL: BrowserURLResult?
@@ -379,29 +381,30 @@ private struct WindowBranchWin {
         cheapWinner = WindowBranchWin(branch: branch, window: childWin, match: nil, urlResult: nil)
       }
     } else {
+      let base = try resolveBaseWindow()
       switch kind {
     case "window_present":
-      if baseWindow != nil {
-        cheapWinner = WindowBranchWin(branch: branch, window: baseWindow, match: nil, urlResult: nil)
+      if base != nil {
+        cheapWinner = WindowBranchWin(branch: branch, window: base, match: nil, urlResult: nil)
       }
     case "window_absent":
-      if baseWindow == nil {
+      if base == nil {
         cheapWinner = WindowBranchWin(branch: branch, window: nil, match: nil, urlResult: nil)
       }
     case "title_contains", "document_contains":
       guard let text = branch.predicate.text else {
         throw RPCError(.invalidArgument, "Expected condition text.")
       }
-      let candidate = kind == "title_contains" ? baseWindow?.title : baseWindow?.document
+      let candidate = kind == "title_contains" ? base?.title : base?.document
       if candidate?.contains(text) == true {
-        cheapWinner = WindowBranchWin(branch: branch, window: baseWindow, match: nil, urlResult: nil)
+        cheapWinner = WindowBranchWin(branch: branch, window: base, match: nil, urlResult: nil)
       }
     case "window_title":
-      if branch.predicate.matchesWindowText(baseWindow?.title) {
-        cheapWinner = WindowBranchWin(branch: branch, window: baseWindow, match: nil, urlResult: nil)
+      if branch.predicate.matchesWindowText(base?.title) {
+        cheapWinner = WindowBranchWin(branch: branch, window: base, match: nil, urlResult: nil)
       }
     case "window_url":
-      if let w = baseWindow {
+      if let w = base {
         let urlRes: BrowserURLResult
         if let existing = cachedBrowserURL {
           urlRes = existing
@@ -416,7 +419,7 @@ private struct WindowBranchWin {
         }
       }
     case "element_present", "element_absent", "element_value", "element_enabled":
-      if let w = baseWindow {
+      if let w = base {
         if let expected = branch.expected {
           let match = try expected.evaluate(branch.predicate, window: w)
           let ok = kind == "element_absent" ? match.el == nil : match.el != nil

@@ -828,5 +828,54 @@ import AppKit
     precondition(
       immediateProbe.matched && immediateProbe.matchedIndex == 1 && immediateCalls == 2,
       "timeoutMs: 0 (deadline: nil) must keep probing all child-window branches immediately")
+
+    // Earlier sheet branch wins without eagerly resolving an ambiguous plain window for a later branch.
+    let sheetBeforeWindow = try ParsedWaitCondition([
+      "kind": "anyOf",
+      "conditions": [
+        ["kind": "window_present", "role": "AXSheet"],
+        ["kind": "window_title", "text": "Document"],
+      ],
+    ])
+    let sheetWindowBranches = sheetBeforeWindow.branches.map {
+      ResolvedWaitBranch(parsed: $0, expected: nil)
+    }
+    let syntheticSheet = NativeWindow(
+      app: NativeApp(pid: getpid()), birth: try processBirthToken(pid: getpid()),
+      el: dummyEl, id: 2, cg: nil, role: "AXSheet", title: "Save", document: nil, frame: nil,
+      minimized: false, focused: false, main: false, parentWindowId: 1, parentEl: dummyEl)
+    var pidOnlyTarget: Object = ["pid": getpid()]
+    var pidOnlyIdentity: NativeWindow?
+    var plainCalls = 0
+    let sheetWinsProbe = try await windowWaitProbe(
+      target: &pidOnlyTarget, branches: sheetWindowBranches, identity: &pidOnlyIdentity,
+      deadline: nil,
+      resolveWindow: { _, childRole, _ in
+        if childRole == "AXSheet" { return syntheticSheet }
+        plainCalls += 1
+        throw RPCError(.ambiguousTarget, "Multiple top-level windows.")
+      })
+    precondition(
+      sheetWinsProbe.matched && sheetWinsProbe.matchedIndex == 0 && plainCalls == 0,
+      "Earlier AXSheet branch must win without triggering plain-window ambiguity lookup")
+
+    // Once the earlier sheet branch does not match, the later plain-window branch still throws ambiguous_target.
+    var fallbackTarget: Object = ["pid": getpid()]
+    var fallbackIdentity: NativeWindow?
+    var sawAmbiguous = false
+    do {
+      _ = try await windowWaitProbe(
+        target: &fallbackTarget, branches: sheetWindowBranches, identity: &fallbackIdentity,
+        deadline: nil,
+        resolveWindow: { _, childRole, _ in
+          if childRole == "AXSheet" { throw RPCError(.targetNotFound, "No sheet.") }
+          throw RPCError(.ambiguousTarget, "Multiple top-level windows.")
+        })
+    } catch let error as RPCError where error.code == .ambiguousTarget {
+      sawAmbiguous = true
+    }
+    precondition(
+      sawAmbiguous,
+      "Plain-window ambiguity error must still surface when a non-child branch is actually reached")
   }
 }
