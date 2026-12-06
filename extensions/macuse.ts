@@ -40,6 +40,7 @@ const promptSnippets = new Map([
 
 interface MacuseRuntime {
   getSession: () => Promise<MacuseSession>;
+  getExistingSession: () => Promise<MacuseSession | undefined>;
   stop: () => Promise<void>;
   status: () => ReturnType<MacuseSession["status"]> | undefined;
 }
@@ -310,6 +311,21 @@ const createRuntime = (): MacuseRuntime => {
       session = current;
       return current;
     },
+    getExistingSession: async () => {
+      if (stopping !== undefined) {
+        await stopping;
+      }
+      if (pending === undefined) {
+        return;
+      }
+      const owned = pending;
+      const current = await owned;
+      if (owned !== pending) {
+        return;
+      }
+      session = current;
+      return current;
+    },
     stop,
     status: () => session?.status(),
   };
@@ -341,7 +357,14 @@ const registerCommands = (pi: ExtensionAPI, runtime: MacuseRuntime): void => {
   pi.registerCommand("macuse-reset", {
     description: "Clear held snapshots without undoing GUI actions",
     handler: async (_args, ctx) => {
-      const result = await (await runtime.getSession()).reset();
+      const current = await runtime.getExistingSession();
+      if (current === undefined) {
+        if (ctx.hasUI) {
+          ctx.ui.notify("macuse is stopped; no snapshots to clear.", "info");
+        }
+        return;
+      }
+      const result = await current.reset();
       if (ctx.hasUI) {
         ctx.ui.notify(
           sanitizeMultilineText(
