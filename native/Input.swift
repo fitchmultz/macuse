@@ -159,15 +159,25 @@ func evaluateSetValueReadback(
     return nil
   }
 }
-func boundedActualValue(_ sample: AXReadbackSample) -> (value: Any, truncated: Bool) {
+private func jsonSafeNumber(_ n: NSNumber) -> (value: Any, nonFiniteType: String?) {
+  if CFGetTypeID(n) == CFBooleanGetTypeID() { return (n, nil) }
+  let d = n.doubleValue
+  if d.isFinite { return (n, nil) }
+  if d.isNaN { return (NSNull(), "nan") }
+  return (NSNull(), d > 0 ? "infinity" : "-infinity")
+}
+func boundedActualValue(_ sample: AXReadbackSample) -> (
+  value: Any, truncated: Bool, valueType: String?
+) {
   switch sample {
   case .scalar(let s as String):
     let clip = truncatedUTF16(s, limit: setValueDetailsClipLimit)
-    return (clip.text, clip.truncated)
+    return (clip.text, clip.truncated, nil)
   case .scalar(let n as NSNumber):
-    return (n, false)
+    let safe = jsonSafeNumber(n)
+    return (safe.value, false, safe.nonFiniteType)
   case .scalar, .absent, .nonScalar, .unreadable, .redacted:
-    return (NSNull(), false)
+    return (NSNull(), false, nil)
   }
 }
 func setValueSuccessResult(matched: SetValueMatchKind, sample: AXReadbackSample) -> Object {
@@ -177,6 +187,7 @@ func setValueSuccessResult(matched: SetValueMatchKind, sample: AXReadbackSample)
     let bounded = boundedActualValue(sample)
     result["actualValue"] = bounded.value
     if bounded.truncated { result["actualValueTruncated"] = true }
+    if let valueType = bounded.valueType { result["actualValueType"] = valueType }
   }
   return result
 }
@@ -203,7 +214,12 @@ func setValueVerificationError(
       ? "\(boundedMsg.text.debugDescription)..." : boundedMsg.text.debugDescription
     return RPCError(.verificationFailed, "\(prefix): actual \(preview)", details)
   case .scalar(let n as NSNumber):
-    details["actual"] = n
+    let safe = jsonSafeNumber(n)
+    details["actual"] = safe.value
+    if let nonFinite = safe.nonFiniteType {
+      details["actualType"] = nonFinite
+      return RPCError(.verificationFailed, "\(prefix): actual \(nonFinite)", details)
+    }
     let formatted =
       CFGetTypeID(n) == CFBooleanGetTypeID() ? (n.boolValue ? "true" : "false") : n.stringValue
     return RPCError(.verificationFailed, "\(prefix): actual \(formatted)", details)

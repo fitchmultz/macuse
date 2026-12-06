@@ -306,6 +306,29 @@ import Foundation
         CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue == false
       } == true)
 
+    // Non-finite numeric readbacks (NaN, +Infinity, -Infinity) must serialize safely to JSON.
+    for (raw, expectedType) in [
+      (Double.nan, "nan"),
+      (Double.infinity, "infinity"),
+      (-Double.infinity, "-infinity"),
+    ] {
+      let num = NSNumber(value: raw)
+      let err = setValueVerificationError(mode: .exact, sample: .scalar(num), dispatched: true)
+      precondition(err.code == .verificationFailed)
+      precondition(err.message.contains("actual \(expectedType)"))
+      let errDetails = err.details as? Object
+      precondition(errDetails?["actual"] is NSNull)
+      precondition(errDetails?["actualType"] as? String == expectedType)
+      precondition(JSONSerialization.isValidJSONObject(err.json))
+      precondition((try? JSONSerialization.data(withJSONObject: err.json)) != nil)
+
+      let ok = setValueSuccessResult(matched: .changed, sample: .scalar(num))
+      precondition(ok["actualValue"] is NSNull)
+      precondition(ok["actualValueType"] as? String == expectedType)
+      precondition(JSONSerialization.isValidJSONObject(ok))
+      precondition((try? JSONSerialization.data(withJSONObject: ok)) != nil)
+    }
+
     // Absent (nil) actual.
     let nilErr = setValueVerificationError(mode: .changed, sample: .absent, dispatched: true)
     precondition(nilErr.message.contains("actual nil"))
