@@ -25,11 +25,14 @@ func axScalar(_ el: AXUIElement) -> Any? {
   if let n = v as? NSNumber { return n }
   return nil
 }
-func axInt(_ el: AXUIElement, _ attribute: String) -> Int? {
-  guard let n = ax(el, attribute) as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else {
+func asAXInt(_ raw: CFTypeRef?) -> Int? {
+  guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else {
     return nil
   }
   return Int(exactly: n.int64Value)
+}
+func axInt(_ el: AXUIElement, _ attribute: String) -> Int? {
+  asAXInt(ax(el, attribute))
 }
 func axRange(_ el: AXUIElement, _ attribute: String) -> CFRange? {
   guard let raw = ax(el, attribute), CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
@@ -41,7 +44,7 @@ func axRange(_ el: AXUIElement, _ attribute: String) -> CFRange? {
   }
   return range
 }
-private func truncatedUTF16(_ text: String, limit: Int) -> (text: String, truncated: Bool) {
+func truncatedUTF16(_ text: String, limit: Int) -> (text: String, truncated: Bool) {
   let utf16 = text.utf16
   guard utf16.count > limit else { return (text, false) }
   var end = utf16.index(utf16.startIndex, offsetBy: limit)
@@ -680,7 +683,7 @@ private struct Tree {
       return true
     }
     let actions = actionNames(el)
-    let settable = !secure && isSettable(el, kAXValueAttribute)
+    let settable = isSettable(el, kAXValueAttribute)
     let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
     let isTextElement =
       !secure && (textRoles.contains(role) || isSettable(el, kAXSelectedTextRangeAttribute))

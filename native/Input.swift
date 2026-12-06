@@ -45,11 +45,318 @@ func sameValue(_ a: Any?, _ b: Any?) -> Bool {
   }
   return false
 }
-@MainActor private func writeAndVerifyAX(
-  pid: pid_t, element: AXUIElement, inWebArea: Bool, notifications: [String],
+enum SetValueVerifyMode: String {
+  case exact, normalized, changed, none
+
+  static func parse(_ p: Object) throws -> SetValueVerifyMode {
+    guard let raw = p["verify"] else { return .exact }
+    guard let name = raw as? String, let mode = SetValueVerifyMode(rawValue: name) else {
+      throw RPCError(
+        .invalidArgument, "verify must be one of exact, normalized, changed, or none.")
+    }
+    return mode
+  }
+}
+enum SetValueMatchKind: String {
+  case exact, normalized, changed, length
+}
+enum AXReadbackSample {
+  case scalar(Any)
+  case absent
+  case nonScalar(String)
+  case unreadable(AXError)
+  case redacted
+}
+private let setValueMessageClipLimit = 120
+private let setValueDetailsClipLimit = 500
+func normalizeWebAreaString(_ s: String) -> String {
+  var out = s.replacingOccurrences(of: "\r\n", with: "\n")
+  out.unicodeScalars.removeAll { $0 == "\u{FEFF}" || $0 == "\u{200B}" }
+  return out
+}
+func normalizeSetValueString(_ s: String) -> String {
+  normalizeWebAreaString(s).trimmingCharacters(in: .whitespacesAndNewlines)
+}
+func normalizedSameValue(_ expected: Any?, _ actual: Any?) -> Bool {
+  if let x = expected as? String, let y = actual as? String {
+    return normalizeSetValueString(x).utf16.elementsEqual(normalizeSetValueString(y).utf16)
+  }
+  if let x = expected as? NSNumber, let y = actual as? NSNumber {
+    let isBoolX = CFGetTypeID(x) == CFBooleanGetTypeID()
+    let isBoolY = CFGetTypeID(y) == CFBooleanGetTypeID()
+    if isBoolX == isBoolY { return x == y }
+    let flag = isBoolX ? x.boolValue : y.boolValue
+    let num = isBoolX ? y : x
+    return flag ? num.doubleValue == 1.0 : num.doubleValue == 0.0
+  }
+  return false
+}
+func classifyAXValueResult(_ rc: AXError, _ raw: CFTypeRef?) -> AXReadbackSample {
+  switch rc {
+  case .success:
+    guard let raw else { return .absent }
+    if let s = raw as? String { return .scalar(s) }
+    if let n = raw as? NSNumber { return .scalar(n) }
+    let typeDesc = (CFCopyTypeIDDescription(CFGetTypeID(raw)) as String?) ?? "non_scalar"
+    return .nonScalar(typeDesc)
+  case .noValue:
+    return .absent
+  default:
+    return .unreadable(rc)
+  }
+}
+func sampleAXValue(
+  _ el: AXUIElement,
+  readAttribute: (AXUIElement, String) -> (AXError, CFTypeRef?) = axResult
+) -> AXReadbackSample {
+  guard !isSecure(el) else { return .redacted }
+  let (rc, raw) = readAttribute(el, kAXValueAttribute)
+  return classifyAXValueResult(rc, raw)
+}
+func sampleSecureAXLength(
+  _ el: AXUIElement,
+  readAttribute: (AXUIElement, String) -> (AXError, CFTypeRef?) = axResult
+) -> Int? {
+  let (rc, raw) = readAttribute(el, kAXNumberOfCharactersAttribute)
+  guard rc == .success, let count = asAXInt(raw), count >= 0 else { return nil }
+  return count
+}
+func evaluateSetValueReadback(
+  mode: SetValueVerifyMode, expected: Any, inWebArea: Bool, before: AXReadbackSample?,
+  sample: AXReadbackSample
+) -> SetValueMatchKind? {
+  let actualScalar: Any?
+  switch sample {
+  case .redacted, .unreadable, .nonScalar: return nil
+  case .scalar(let value): actualScalar = value
+  case .absent: actualScalar = nil
+  }
+  switch mode {
+  case .exact:
+    if sameValue(expected, actualScalar) { return .exact }
+    if inWebArea, let expStr = expected as? String, let actStr = actualScalar as? String,
+      normalizeWebAreaString(expStr).utf16.elementsEqual(normalizeWebAreaString(actStr).utf16)
+    {
+      return .normalized
+    }
+    return nil
+  case .normalized:
+    return (sameValue(expected, actualScalar) || normalizedSameValue(expected, actualScalar))
+      ? .normalized : nil
+  case .changed:
+    guard let before else { return nil }
+    let beforeScalar: Any?
+    switch before {
+    case .redacted, .unreadable: return nil
+    case .scalar(let value): beforeScalar = value
+    case .absent, .nonScalar: beforeScalar = nil
+    }
+    if sameValue(expected, actualScalar) { return .changed }
+    if beforeScalar == nil && actualScalar == nil { return nil }
+    if beforeScalar == nil || actualScalar == nil { return .changed }
+    return sameValue(beforeScalar, actualScalar) ? nil : .changed
+  case .none:
+    return nil
+  }
+}
+func boundedActualValue(_ sample: AXReadbackSample) -> (value: Any, truncated: Bool) {
+  switch sample {
+  case .scalar(let s as String):
+    let clip = truncatedUTF16(s, limit: setValueDetailsClipLimit)
+    return (clip.text, clip.truncated)
+  case .scalar(let n as NSNumber):
+    return (n, false)
+  case .scalar, .absent, .nonScalar, .unreadable, .redacted:
+    return (NSNull(), false)
+  }
+}
+func setValueSuccessResult(matched: SetValueMatchKind, sample: AXReadbackSample) -> Object {
+  var result: Object = ["verified": true, "readbackMatched": matched.rawValue]
+  if matched != .exact {
+    if case .redacted = sample { return result }
+    let bounded = boundedActualValue(sample)
+    result["actualValue"] = bounded.value
+    if bounded.truncated { result["actualValueTruncated"] = true }
+  }
+  return result
+}
+func setValueVerificationError(
+  mode: SetValueVerifyMode, sample: AXReadbackSample, dispatched: Bool,
+  baselineUnreadable: Bool = false
+) -> RPCError {
+  var details: Object = ["dispatched": dispatched, "verify": mode.rawValue]
+  let prefix: String
+  switch mode {
+  case .exact: prefix = "AX value readback differed"
+  case .normalized: prefix = "AX value readback differed (normalized)"
+  case .changed: prefix = "AX value did not change after writing"
+  case .none: prefix = "AX value verification failed"
+  }
+  switch sample {
+  case .scalar(let s as String):
+    let boundedDetails = truncatedUTF16(s, limit: setValueDetailsClipLimit)
+    details["actual"] = boundedDetails.text
+    if boundedDetails.truncated { details["actualTruncated"] = true }
+    let boundedMsg = truncatedUTF16(s, limit: setValueMessageClipLimit)
+    let preview =
+      boundedMsg.truncated
+      ? "\(boundedMsg.text.debugDescription)..." : boundedMsg.text.debugDescription
+    return RPCError(.verificationFailed, "\(prefix): actual \(preview)", details)
+  case .scalar(let n as NSNumber):
+    details["actual"] = n
+    let formatted =
+      CFGetTypeID(n) == CFBooleanGetTypeID() ? (n.boolValue ? "true" : "false") : n.stringValue
+    return RPCError(.verificationFailed, "\(prefix): actual \(formatted)", details)
+  case .scalar:
+    details["actual"] = NSNull()
+    details["actualType"] = "unknown"
+    return RPCError(.verificationFailed, "\(prefix): actual unknown scalar", details)
+  case .absent:
+    details["actual"] = NSNull()
+    details["actualType"] = "nil"
+    return RPCError(.verificationFailed, "\(prefix): actual nil", details)
+  case .nonScalar(let typeDesc):
+    details["actual"] = NSNull()
+    details["actualType"] = typeDesc
+    return RPCError(.verificationFailed, "\(prefix): actual non-scalar (\(typeDesc))", details)
+  case .unreadable(let rc):
+    details["actual"] = NSNull()
+    details["actualType"] = "unreadable"
+    details["axError"] = Int(rc.rawValue)
+    if baselineUnreadable {
+      details["baselineUnreadable"] = true
+      return RPCError(
+        .verificationFailed,
+        "AX value baseline could not be read before writing (AX error \(rc.rawValue))",
+        details)
+    }
+    return RPCError(
+      .verificationFailed,
+      "\(prefix): AX readback failed (AX error \(rc.rawValue))",
+      details)
+  case .redacted:
+    details["actualRedacted"] = true
+    details["secure"] = true
+    return RPCError(.verificationFailed, "\(prefix): actual redacted (secure field).", details)
+  }
+}
+func evaluateSecureSetValueLength(
+  mode: SetValueVerifyMode, expectedLength: Int, beforeLength: Int?, actualLength: Int?
+) -> SetValueMatchKind? {
+  guard let actualLength else { return nil }
+  switch mode {
+  case .exact, .normalized:
+    return actualLength == expectedLength ? .length : nil
+  case .changed:
+    if actualLength == expectedLength { return .changed }
+    guard let beforeLength else { return nil }
+    return actualLength != beforeLength ? .changed : nil
+  case .none:
+    return nil
+  }
+}
+func secureSetValueVerificationError(
+  mode: SetValueVerifyMode, expectedLength: Int, actualLength: Int?, dispatched: Bool
+) -> RPCError {
+  var details: Object = [
+    "dispatched": dispatched,
+    "verify": mode.rawValue,
+    "secure": true,
+    "actualRedacted": true,
+    "expectedLength": expectedLength,
+  ]
+  if let actualLength {
+    details["actualLength"] = actualLength
+    return RPCError(
+      .verificationFailed,
+      "Secure AX value verification failed: expected length \(expectedLength), actual length \(actualLength) (value redacted).",
+      details)
+  }
+  details["actualType"] = "nil"
+  return RPCError(
+    .verificationFailed,
+    "Secure AX value verification failed: control does not expose character count (value redacted).",
+    details)
+}
+@MainActor func performSetValue(
+  _ p: Object, pid: pid_t, ref: StoredElement, dispatch: ActionDispatch
+) async throws -> Object {
+  let mode = try SetValueVerifyMode.parse(p)
+  guard let value = p["value"], value is String || value is NSNumber else {
+    throw RPCError(.invalidArgument, "Expected a scalar AX value.")
+  }
+  let el = ref.el
+  if ref.secure || isSecure(el) {
+    guard let text = value as? String else {
+      throw RPCError(.invalidArgument, "Secure fields require a string value.")
+    }
+    if mode == .none {
+      try dispatch.setAX(el, kAXValueAttribute, text as CFString)
+      return ["verified": false, "secure": true]
+    }
+    let expectedLength = text.utf16.count
+    let beforeLength = mode == .changed ? sampleSecureAXLength(el) : nil
+    var lastLength: Int?
+    var matched: SetValueMatchKind?
+    let verified = try await writeAndVerifyAX(
+      pid: pid, element: el, waitForReadback: ref.inWebArea || mode == .changed,
+      notifications: [kAXValueChangedNotification],
+      write: { try dispatch.setAX(el, kAXValueAttribute, text as CFString) },
+      matches: {
+        let current = sampleSecureAXLength(el)
+        lastLength = current
+        matched = evaluateSecureSetValueLength(
+          mode: mode, expectedLength: expectedLength, beforeLength: beforeLength,
+          actualLength: current)
+        return matched != nil
+      })
+    guard verified, let matched else {
+      throw secureSetValueVerificationError(
+        mode: mode, expectedLength: expectedLength, actualLength: lastLength,
+        dispatched: dispatch.sent)
+    }
+    return ["verified": true, "readbackMatched": matched.rawValue, "secure": true]
+  }
+  if mode == .none {
+    try dispatch.setAX(el, kAXValueAttribute, value as CFTypeRef)
+    return ["verified": false]
+  }
+  if mode == .changed {
+    guard isSettable(el, kAXValueAttribute) else {
+      throw RPCError(.unsupportedAction, "\(kAXValueAttribute) is not settable.")
+    }
+  }
+  let before: AXReadbackSample? = mode == .changed ? sampleAXValue(el) : nil
+  if case .unreadable(let rc) = before {
+    throw setValueVerificationError(
+      mode: mode, sample: .unreadable(rc), dispatched: dispatch.sent, baselineUnreadable: true)
+  }
+  if case .redacted = before {
+    throw setValueVerificationError(mode: mode, sample: .redacted, dispatched: dispatch.sent)
+  }
+  var lastSample: AXReadbackSample = .absent
+  var matched: SetValueMatchKind?
+  let verified = try await writeAndVerifyAX(
+    pid: pid, element: el, waitForReadback: ref.inWebArea || mode == .changed,
+    notifications: [kAXValueChangedNotification],
+    write: { try dispatch.setAX(el, kAXValueAttribute, value as CFTypeRef) },
+    matches: {
+      let sample = sampleAXValue(el)
+      lastSample = sample
+      matched = evaluateSetValueReadback(
+        mode: mode, expected: value, inWebArea: ref.inWebArea, before: before, sample: sample)
+      return matched != nil
+    })
+  guard verified, let matched else {
+    throw setValueVerificationError(mode: mode, sample: lastSample, dispatched: dispatch.sent)
+  }
+  return setValueSuccessResult(matched: matched, sample: lastSample)
+}
+@MainActor func writeAndVerifyAX(
+  pid: pid_t, element: AXUIElement, waitForReadback: Bool, notifications: [String],
   write: () throws -> Void, matches: () -> Bool
 ) async throws -> Bool {
-  guard inWebArea else {
+  guard waitForReadback else {
     try write()
     return matches()
   }
@@ -219,23 +526,10 @@ func remoteHostPID(
     try dispatch.performAX(el, "AXScrollToVisible")
     return [:]
   case "set_selected_text":
-    guard !ref.secure else { throw RPCError(.unsupportedAction, "Secure field.") }
     try dispatch.setAX(el, kAXSelectedTextAttribute, p.string("text") as CFString)
-    return [:]
+    return ref.secure || isSecure(el) ? ["secure": true] : [:]
   case "set_value":
-    guard !ref.secure else { throw RPCError(.unsupportedAction, "Secure field.") }
-    guard let value = p["value"], value is String || value is NSNumber else {
-      throw RPCError(.invalidArgument, "Expected a scalar AX value.")
-    }
-    let verified = try await writeAndVerifyAX(
-      pid: item.owner.pid, element: el, inWebArea: ref.inWebArea,
-      notifications: [kAXValueChangedNotification],
-      write: { try dispatch.setAX(el, kAXValueAttribute, value as CFTypeRef) },
-      matches: { sameValue(value, axScalar(el)) })
-    guard verified else {
-      throw RPCError(.verificationFailed, "Exact AX value readback differed after writing.")
-    }
-    return [:]
+    return try await performSetValue(p, pid: item.owner.pid, ref: ref, dispatch: dispatch)
   default:
     throw RPCError(.unsupportedAction, "Unsupported surface action \(kind).")
   }
@@ -600,21 +894,10 @@ enum GlobalAction: String {
     case "focus_element": try dispatch.setAX(el, kAXFocusedAttribute, kCFBooleanTrue)
     case "scroll_to_visible": try dispatch.performAX(el, "AXScrollToVisible")
     case "set_selected_text":
-      guard !ref.secure else { throw RPCError(.unsupportedAction, "Secure field.") }
       try dispatch.setAX(el, kAXSelectedTextAttribute, p.string("text") as CFString)
+      return ref.secure || isSecure(el) ? ["secure": true] : [:]
     default:
-      guard !ref.secure else { throw RPCError(.unsupportedAction, "Secure field.") }
-      guard let value = p["value"], value is String || value is NSNumber else {
-        throw RPCError(.invalidArgument, "Expected a scalar AX value.")
-      }
-      let verified = try await writeAndVerifyAX(
-        pid: w.pid, element: el, inWebArea: ref.inWebArea,
-        notifications: [kAXValueChangedNotification],
-        write: { try dispatch.setAX(el, kAXValueAttribute, value as CFTypeRef) },
-        matches: { sameValue(value, axScalar(el)) })
-      guard verified else {
-        throw RPCError(.verificationFailed, "Exact AX value readback differed after writing.")
-      }
+      return try await performSetValue(p, pid: w.pid, ref: ref, dispatch: dispatch)
     }
   case "set_selected_range":
     let ref = try reference("ref")
@@ -645,7 +928,7 @@ enum GlobalAction: String {
     }
     var actualRange: CFRange?
     let verified = try await writeAndVerifyAX(
-      pid: w.pid, element: el, inWebArea: ref.inWebArea,
+      pid: w.pid, element: el, waitForReadback: ref.inWebArea,
       notifications: [kAXSelectedTextChangedNotification],
       write: { try dispatch.setAX(el, kAXSelectedTextRangeAttribute, rangeVal) },
       matches: {
@@ -678,7 +961,7 @@ enum GlobalAction: String {
     if isSettable(tableRef.el, kAXSelectedRowsAttribute) {
       var actualSet = Set<AXUIElement>()
       let verified = try await writeAndVerifyAX(
-        pid: w.pid, element: tableRef.el, inWebArea: tableRef.inWebArea,
+        pid: w.pid, element: tableRef.el, waitForReadback: tableRef.inWebArea,
         notifications: rowNotifications,
         write: { try dispatch.setAX(tableRef.el, kAXSelectedRowsAttribute, rows as CFArray) },
         matches: {
@@ -703,7 +986,7 @@ enum GlobalAction: String {
       if canToggleAll {
         var actualSet = Set<AXUIElement>()
         let verified = try await writeAndVerifyAX(
-          pid: w.pid, element: tableRef.el, inWebArea: tableRef.inWebArea,
+          pid: w.pid, element: tableRef.el, waitForReadback: tableRef.inWebArea,
           notifications: rowNotifications,
           write: {
             for rowEl in toDeselect {
@@ -741,7 +1024,7 @@ enum GlobalAction: String {
     }
     var actualDisclosing: Bool?
     let verified = try await writeAndVerifyAX(
-      pid: w.pid, element: ref.el, inWebArea: ref.inWebArea,
+      pid: w.pid, element: ref.el, waitForReadback: ref.inWebArea,
       notifications: [
         kAXRowExpandedNotification, kAXRowCollapsedNotification, kAXRowCountChangedNotification,
       ],

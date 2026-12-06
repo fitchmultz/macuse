@@ -1,0 +1,527 @@
+import AppKit
+import Foundation
+
+@main enum SetValueTest {
+  static func main() async throws {
+    try checkVerifyModeParsing()
+    checkExactAndWebAreaNormalization()
+    checkNormalizedMode()
+    checkChangedMode()
+    checkVerificationErrorFormatting()
+    checkSecureFieldVerificationAndRedaction()
+    try await checkPerformSetValuePreDispatchValidation()
+    try await checkWriteAndVerifyAXAsyncNativeFormatter()
+    print("Passed set_value readback, verify modes, AXWebArea normalization, and secure redaction")
+  }
+
+  private static func expectError(
+    _ code: ErrorCode, _ label: String, _ block: () async throws -> Void
+  ) async {
+    do {
+      try await block()
+      preconditionFailure("\(label): expected \(code.rawValue) error")
+    } catch let error as RPCError {
+      precondition(
+        error.code == code,
+        "\(label): expected \(code.rawValue), got \(error.code.rawValue) (\(error.message))")
+    } catch {
+      preconditionFailure("\(label): unexpected error \(error)")
+    }
+  }
+
+  private static func checkVerifyModeParsing() throws {
+    let mDefault = try SetValueVerifyMode.parse([:])
+    let mExact = try SetValueVerifyMode.parse(["verify": "exact"])
+    let mNormalized = try SetValueVerifyMode.parse(["verify": "normalized"])
+    let mChanged = try SetValueVerifyMode.parse(["verify": "changed"])
+    let mNone = try SetValueVerifyMode.parse(["verify": "none"])
+    precondition(mDefault == .exact)
+    precondition(mExact == .exact)
+    precondition(mNormalized == .normalized)
+    precondition(mChanged == .changed)
+    precondition(mNone == .none)
+    for bad: Any in ["fuzzy", "", 123, true] {
+      do {
+        _ = try SetValueVerifyMode.parse(["verify": bad])
+        preconditionFailure("Expected invalidArgument for \(bad)")
+      } catch let error as RPCError {
+        precondition(error.code == .invalidArgument)
+      }
+    }
+  }
+
+  private static func checkExactAndWebAreaNormalization() {
+    // Exact native string (including surrogate pair) and CFType-strict numbers.
+    precondition(
+      evaluateSetValueReadback(
+        mode: .exact, expected: "Verified Ω🦊", inWebArea: false, before: nil,
+        sample: .scalar("Verified Ω🦊")) == .exact)
+    precondition(
+      evaluateSetValueReadback(
+        mode: .exact, expected: NSNumber(value: 42), inWebArea: false, before: nil,
+        sample: .scalar(NSNumber(value: 42))) == .exact)
+    precondition(
+      evaluateSetValueReadback(
+        mode: .exact, expected: kCFBooleanTrue as NSNumber, inWebArea: false, before: nil,
+        sample: .scalar(NSNumber(value: 1))) == nil)
+
+    // Native exact refuses invisible markers and CRLF normalization.
+    precondition(
+      evaluateSetValueReadback(
+        mode: .exact, expected: "@Gemini hello", inWebArea: false, before: nil,
+        sample: .scalar("\u{FEFF}@Gemini\u{200B} hello")) == nil)
+    precondition(
+      evaluateSetValueReadback(
+        mode: .exact, expected: "a\r\nb", inWebArea: false, before: nil,
+        sample: .scalar("a\nb")) == nil)
+
+    // AXWebArea exact succeeds with normalized match when only FEFF/200B or CRLF differ.
+    let webActual = "\u{FEFF}@Gemini\u{200B} hello\nworld"
+    let webMatch = evaluateSetValueReadback(
+      mode: .exact, expected: "@Gemini hello\r\nworld", inWebArea: true, before: nil,
+      sample: .scalar(webActual))
+    precondition(webMatch == .normalized)
+    let webResult = setValueSuccessResult(matched: .normalized, sample: .scalar(webActual))
+    precondition(webResult["verified"] as? Bool == true)
+    precondition(webResult["readbackMatched"] as? String == "normalized")
+    precondition(webResult["actualValue"] as? String == webActual)
+    precondition(webResult["actualValueTruncated"] == nil)
+
+    // Exact match result omits actualValue.
+    let exactResult = setValueSuccessResult(matched: .exact, sample: .scalar("ok"))
+    precondition(exactResult["verified"] as? Bool == true)
+    precondition(exactResult["readbackMatched"] as? String == "exact")
+    precondition(exactResult["actualValue"] == nil)
+
+    // Visible diffs still fail closed in AXWebArea under exact.
+    for (expected, actual) in [
+      ("100", "$100"),
+      ("5551234567", "(555) 123-4567"),
+      ("hello", "hello "),
+      ("abcdef", "abc"),
+    ] {
+      precondition(
+        evaluateSetValueReadback(
+          mode: .exact, expected: expected, inWebArea: true, before: nil,
+          sample: .scalar(actual)) == nil,
+        "Expected visible diff \(expected) vs \(actual) to fail under exact")
+    }
+  }
+
+  private static func checkNormalizedMode() {
+    // Strips FEFF/200B before trimming whitespace, normalizes CRLF -> LF.
+    let actual = "\u{FEFF}  hello\nworld \u{200B}\n"
+    precondition(
+      evaluateSetValueReadback(
+        mode: .normalized, expected: "hello\r\nworld", inWebArea: false, before: nil,
+        sample: .scalar(actual)) == .normalized)
+    precondition(
+      evaluateSetValueReadback(
+        mode: .normalized, expected: "100", inWebArea: false, before: nil,
+        sample: .scalar("$100")) == nil)
+
+    // CFBoolean <-> NSNumber 1/0 normalization.
+    precondition(
+      evaluateSetValueReadback(
+        mode: .normalized, expected: kCFBooleanTrue as NSNumber, inWebArea: false, before: nil,
+        sample: .scalar(NSNumber(value: 1))) == .normalized)
+    precondition(
+      evaluateSetValueReadback(
+        mode: .normalized, expected: kCFBooleanFalse as NSNumber, inWebArea: false, before: nil,
+        sample: .scalar(NSNumber(value: 0))) == .normalized)
+    precondition(
+      evaluateSetValueReadback(
+        mode: .normalized, expected: NSNumber(value: 1), inWebArea: false, before: nil,
+        sample: .scalar(kCFBooleanTrue as NSNumber)) == .normalized)
+    precondition(
+      evaluateSetValueReadback(
+        mode: .normalized, expected: kCFBooleanTrue as NSNumber, inWebArea: false, before: nil,
+        sample: .scalar(NSNumber(value: 2))) == nil)
+
+    // Long actualValue in success result is bounded at 500 UTF-16 code units without splitting surrogates.
+    let longValue = String(repeating: "a", count: 499) + "🦊tail"
+    let result = setValueSuccessResult(matched: .normalized, sample: .scalar(longValue))
+    let bounded = result["actualValue"] as? String
+    precondition(bounded == String(repeating: "a", count: 499))
+    precondition(result["actualValueTruncated"] as? Bool == true)
+  }
+
+  private static func checkChangedMode() {
+    // classifyAXValueResult distinguishes .success, .noValue, and other AXErrors.
+    if case .scalar(let s as String) = classifyAXValueResult(.success, "hello" as CFString) {
+      precondition(s == "hello")
+    } else {
+      preconditionFailure("Expected .scalar string for .success")
+    }
+    if case .scalar(let n as NSNumber) = classifyAXValueResult(.success, NSNumber(value: 7)) {
+      precondition(n == 7)
+    } else {
+      preconditionFailure("Expected .scalar number for .success")
+    }
+    if case .absent = classifyAXValueResult(.noValue, nil) {
+    } else {
+      preconditionFailure("Expected .absent for .noValue")
+    }
+    if case .unreadable(let rc) = classifyAXValueResult(.cannotComplete, nil) {
+      precondition(rc == .cannotComplete)
+    } else {
+      preconditionFailure("Expected .unreadable(.cannotComplete)")
+    }
+    if case .unreadable(let rc) = classifyAXValueResult(.attributeUnsupported, nil) {
+      precondition(rc == .attributeUnsupported)
+    } else {
+      preconditionFailure("Expected .unreadable(.attributeUnsupported)")
+    }
+    if case .unreadable(let rc) = classifyAXValueResult(.invalidUIElement, nil) {
+      precondition(rc == .invalidUIElement)
+    } else {
+      preconditionFailure("Expected .unreadable(.invalidUIElement)")
+    }
+    var pt = CGPoint(x: 1, y: 2)
+    if let axVal = AXValueCreate(.cgPoint, &pt),
+      case .nonScalar(let desc) = classifyAXValueResult(.success, axVal)
+    {
+      precondition(!desc.isEmpty)
+    } else {
+      preconditionFailure("Expected .nonScalar for AXValue")
+    }
+
+    // Reformatted value changed from before -> pass.
+    precondition(
+      evaluateSetValueReadback(
+        mode: .changed, expected: "100", inWebArea: false, before: .scalar(""),
+        sample: .scalar("$100")) == .changed)
+    // Unchanged value that already equals requested -> pass.
+    precondition(
+      evaluateSetValueReadback(
+        mode: .changed, expected: "100", inWebArea: false, before: .scalar("100"),
+        sample: .scalar("100")) == .changed)
+    // Ignored write (unchanged AND != requested) -> fail.
+    precondition(
+      evaluateSetValueReadback(
+        mode: .changed, expected: "200", inWebArea: false, before: .scalar("$100"),
+        sample: .scalar("$100")) == nil)
+    // Absent before and absent after -> fail.
+    precondition(
+      evaluateSetValueReadback(
+        mode: .changed, expected: "100", inWebArea: false, before: .absent,
+        sample: .absent) == nil)
+    // Absent before -> scalar after -> pass.
+    precondition(
+      evaluateSetValueReadback(
+        mode: .changed, expected: "100", inWebArea: false, before: .absent,
+        sample: .scalar("$100")) == .changed)
+    // Scalar before -> absent after -> pass with null actualValue.
+    precondition(
+      evaluateSetValueReadback(
+        mode: .changed, expected: "", inWebArea: false, before: .scalar("old"),
+        sample: .absent) == .changed)
+    let absentSuccess = setValueSuccessResult(matched: .changed, sample: .absent)
+    precondition(absentSuccess["actualValue"] is NSNull)
+    // Redacted live readback NEVER matches.
+    precondition(
+      evaluateSetValueReadback(
+        mode: .changed, expected: "abc", inWebArea: false, before: .scalar("old"),
+        sample: .redacted) == nil)
+    // Unreadable post-write readback NEVER satisfies changed (nor exact/normalized).
+    precondition(
+      evaluateSetValueReadback(
+        mode: .changed, expected: "new", inWebArea: false, before: .scalar("old"),
+        sample: .unreadable(.cannotComplete)) == nil)
+    precondition(
+      evaluateSetValueReadback(
+        mode: .changed, expected: "", inWebArea: false, before: .scalar("old"),
+        sample: .unreadable(.attributeUnsupported)) == nil)
+    precondition(
+      evaluateSetValueReadback(
+        mode: .changed, expected: "100", inWebArea: false, before: .absent,
+        sample: .unreadable(.cannotComplete)) == nil)
+    precondition(
+      evaluateSetValueReadback(
+        mode: .exact, expected: "100", inWebArea: false, before: nil,
+        sample: .unreadable(.cannotComplete)) == nil)
+    precondition(
+      evaluateSetValueReadback(
+        mode: .normalized, expected: "100", inWebArea: false, before: nil,
+        sample: .unreadable(.cannotComplete)) == nil)
+    // Unreadable pre-write baseline fails closed even when post-write read succeeds.
+    precondition(
+      evaluateSetValueReadback(
+        mode: .changed, expected: "100", inWebArea: false,
+        before: .unreadable(.cannotComplete), sample: .scalar("$100")) == nil)
+    precondition(
+      evaluateSetValueReadback(
+        mode: .changed, expected: "100", inWebArea: false,
+        before: .unreadable(.cannotComplete), sample: .scalar("100")) == nil)
+    precondition(
+      evaluateSetValueReadback(
+        mode: .changed, expected: "100", inWebArea: false,
+        before: .unreadable(.cannotComplete), sample: .absent) == nil)
+    precondition(
+      evaluateSetValueReadback(
+        mode: .changed, expected: "100", inWebArea: false,
+        before: .unreadable(.cannotComplete), sample: .unreadable(.cannotComplete)) == nil)
+    // Missing baseline in changed mode also fails closed.
+    precondition(
+      evaluateSetValueReadback(
+        mode: .changed, expected: "100", inWebArea: false, before: nil,
+        sample: .scalar("$100")) == nil)
+  }
+
+  private static func checkVerificationErrorFormatting() {
+    // Short string actual.
+    let shortErr = setValueVerificationError(
+      mode: .exact, sample: .scalar("$100"), dispatched: true)
+    precondition(shortErr.code == .verificationFailed)
+    precondition(shortErr.message.contains("$100"))
+    let shortDetails = shortErr.details as? Object
+    precondition(shortDetails?["dispatched"] as? Bool == true)
+    precondition(shortDetails?["verify"] as? String == "exact")
+    precondition(shortDetails?["actual"] as? String == "$100")
+    precondition(shortDetails?["actualTruncated"] == nil)
+
+    // Long string (>500 UTF-16 units) with surrogate pairs at boundaries 120 and 500.
+    let longActual =
+      String(repeating: "x", count: 119) + "🦊"
+      + String(repeating: "y", count: 378) + "🦊tail"
+    let longErr = setValueVerificationError(
+      mode: .exact, sample: .scalar(longActual), dispatched: true)
+    precondition(longErr.message.hasSuffix("..."))
+    precondition(!longErr.message.contains("tail"))
+    precondition(!longErr.message.contains("🦊"))
+    let longDetails = longErr.details as? Object
+    precondition(longDetails?["dispatched"] as? Bool == true)
+    precondition(longDetails?["actualTruncated"] as? Bool == true)
+    let boundedActual = longDetails?["actual"] as? String
+    precondition(boundedActual != nil && boundedActual!.utf16.count <= 500)
+    precondition(boundedActual == String(repeating: "x", count: 119) + "🦊" + String(repeating: "y", count: 378))
+
+    // Numeric & boolean actual.
+    let boolErr = setValueVerificationError(
+      mode: .exact, sample: .scalar(kCFBooleanFalse as NSNumber), dispatched: true)
+    precondition(boolErr.message.contains("false"))
+    let boolDetails = boolErr.details as? Object
+    precondition(
+      (boolDetails?["actual"] as? NSNumber).map {
+        CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue == false
+      } == true)
+
+    // Absent (nil) actual.
+    let nilErr = setValueVerificationError(mode: .changed, sample: .absent, dispatched: true)
+    precondition(nilErr.message.contains("actual nil"))
+    let nilDetails = nilErr.details as? Object
+    precondition(nilDetails?["actual"] is NSNull)
+    precondition(nilDetails?["actualType"] as? String == "nil")
+    precondition(nilDetails?["dispatched"] as? Bool == true)
+
+    // Non-scalar actual.
+    let nonScalarErr = setValueVerificationError(
+      mode: .exact, sample: .nonScalar("AXValue"), dispatched: true)
+    precondition(nonScalarErr.message.contains("AXValue"))
+    let nonScalarDetails = nonScalarErr.details as? Object
+    precondition(nonScalarDetails?["actual"] is NSNull)
+    precondition(nonScalarDetails?["actualType"] as? String == "AXValue")
+
+    // Unreadable post-write AX error.
+    let unreadableErr = setValueVerificationError(
+      mode: .changed, sample: .unreadable(.cannotComplete), dispatched: true)
+    precondition(unreadableErr.code == .verificationFailed)
+    precondition(unreadableErr.message.contains("\(AXError.cannotComplete.rawValue)"))
+    let unreadableDetails = unreadableErr.details as? Object
+    precondition(unreadableDetails?["dispatched"] as? Bool == true)
+    precondition(unreadableDetails?["actual"] is NSNull)
+    precondition(unreadableDetails?["actualType"] as? String == "unreadable")
+    precondition(unreadableDetails?["axError"] as? Int == Int(AXError.cannotComplete.rawValue))
+
+    // Unreadable pre-write baseline error.
+    let baselineErr = setValueVerificationError(
+      mode: .changed, sample: .unreadable(.attributeUnsupported), dispatched: false,
+      baselineUnreadable: true)
+    precondition(baselineErr.code == .verificationFailed)
+    precondition(baselineErr.message.contains("baseline"))
+    let baselineDetails = baselineErr.details as? Object
+    precondition(baselineDetails?["dispatched"] as? Bool == false)
+    precondition(baselineDetails?["baselineUnreadable"] as? Bool == true)
+    precondition(baselineDetails?["actualType"] as? String == "unreadable")
+    precondition(
+      baselineDetails?["axError"] as? Int == Int(AXError.attributeUnsupported.rawValue))
+
+    // Live-redacted secure field.
+    let redactedErr = setValueVerificationError(mode: .exact, sample: .redacted, dispatched: true)
+    precondition(redactedErr.message.contains("redacted"))
+    let redactedDetails = redactedErr.details as? Object
+    precondition(redactedDetails?["actualRedacted"] as? Bool == true)
+    precondition(redactedDetails?["secure"] as? Bool == true)
+    precondition(redactedDetails?["actual"] == nil)
+    precondition(redactedDetails?["dispatched"] as? Bool == true)
+  }
+
+  private static func checkSecureFieldVerificationAndRedaction() {
+    let appEl = AXUIElementCreateApplication(getpid())
+
+    // sampleSecureAXLength ONLY reads AXNumberOfCharacters, accepts 0, and NEVER reads AXValue.
+    var queriedAttrs = [String]()
+    let zeroCount = sampleSecureAXLength(appEl) { _, attr in
+      queriedAttrs.append(attr)
+      precondition(attr == kAXNumberOfCharactersAttribute, "Unexpected secure attr read: \(attr)")
+      return (.success, NSNumber(value: 0))
+    }
+    precondition(zeroCount == 0)
+    precondition(queriedAttrs == [kAXNumberOfCharactersAttribute])
+    precondition(
+      evaluateSecureSetValueLength(
+        mode: .exact, expectedLength: 0, beforeLength: nil, actualLength: zeroCount) == .length)
+
+    queriedAttrs.removeAll()
+    let positiveCount = sampleSecureAXLength(appEl) { _, attr in
+      queriedAttrs.append(attr)
+      precondition(attr == kAXNumberOfCharactersAttribute, "Unexpected secure attr read: \(attr)")
+      return (.success, NSNumber(value: 14))
+    }
+    precondition(positiveCount == 14)
+    precondition(queriedAttrs == [kAXNumberOfCharactersAttribute])
+
+    // When AXNumberOfCharacters is unavailable, return nil without touching AXValue.
+    for rc: AXError in [.attributeUnsupported, .noValue, .cannotComplete] {
+      queriedAttrs.removeAll()
+      let missing = sampleSecureAXLength(appEl) { _, attr in
+        queriedAttrs.append(attr)
+        precondition(attr != kAXValueAttribute, "Secure verification must never read AXValue")
+        return (rc, nil)
+      }
+      precondition(missing == nil)
+      precondition(queriedAttrs == [kAXNumberOfCharactersAttribute])
+      precondition(
+        evaluateSecureSetValueLength(
+          mode: .exact, expectedLength: 8, beforeLength: nil, actualLength: missing) == nil)
+    }
+
+    // Reject negative counts and booleans.
+    precondition(
+      sampleSecureAXLength(appEl) { _, _ in (.success, NSNumber(value: -1)) } == nil)
+    precondition(
+      sampleSecureAXLength(appEl) { _, _ in (.success, kCFBooleanFalse) } == nil)
+
+    // Exact / normalized verify length only.
+    precondition(
+      evaluateSecureSetValueLength(
+        mode: .exact, expectedLength: 10, beforeLength: nil, actualLength: 10) == .length)
+    precondition(
+      evaluateSecureSetValueLength(
+        mode: .exact, expectedLength: 10, beforeLength: nil, actualLength: 8) == nil)
+    precondition(
+      evaluateSecureSetValueLength(
+        mode: .exact, expectedLength: 10, beforeLength: nil, actualLength: nil) == nil)
+    precondition(
+      evaluateSecureSetValueLength(
+        mode: .normalized, expectedLength: 5, beforeLength: nil, actualLength: 5) == .length)
+
+    // Changed mode on secure field.
+    precondition(
+      evaluateSecureSetValueLength(
+        mode: .changed, expectedLength: 10, beforeLength: 0, actualLength: 8) == .changed)
+    precondition(
+      evaluateSecureSetValueLength(
+        mode: .changed, expectedLength: 8, beforeLength: 8, actualLength: 8) == .changed)
+    precondition(
+      evaluateSecureSetValueLength(
+        mode: .changed, expectedLength: 10, beforeLength: 8, actualLength: 8) == nil)
+    precondition(
+      evaluateSecureSetValueLength(
+        mode: .changed, expectedLength: 10, beforeLength: 0, actualLength: nil) == nil)
+    precondition(
+      evaluateSecureSetValueLength(
+        mode: .changed, expectedLength: 10, beforeLength: nil, actualLength: 8) == nil)
+    precondition(
+      evaluateSecureSetValueLength(
+        mode: .changed, expectedLength: 0, beforeLength: 5, actualLength: 0) == .changed)
+
+    // Error details never contain secret text or actual value.
+    let errWithLen = secureSetValueVerificationError(
+      mode: .exact, expectedLength: 12, actualLength: 4, dispatched: true)
+    precondition(errWithLen.code == .verificationFailed)
+    precondition(errWithLen.message.contains("expected length 12, actual length 4"))
+    precondition(errWithLen.message.contains("redacted"))
+    let detailsWithLen = errWithLen.details as? Object
+    precondition(detailsWithLen?["dispatched"] as? Bool == true)
+    precondition(detailsWithLen?["secure"] as? Bool == true)
+    precondition(detailsWithLen?["actualRedacted"] as? Bool == true)
+    precondition(detailsWithLen?["expectedLength"] as? Int == 12)
+    precondition(detailsWithLen?["actualLength"] as? Int == 4)
+    precondition(detailsWithLen?["actual"] == nil)
+
+    let errNoLen = secureSetValueVerificationError(
+      mode: .exact, expectedLength: 12, actualLength: nil, dispatched: true)
+    let detailsNoLen = errNoLen.details as? Object
+    precondition(detailsNoLen?["secure"] as? Bool == true)
+    precondition(detailsNoLen?["actualRedacted"] as? Bool == true)
+    precondition(detailsNoLen?["actualType"] as? String == "nil")
+    precondition(detailsNoLen?["actual"] == nil)
+
+    // Secure field line in AX observation renders settable + secure without any value.
+    let line = AXText.treeLine(
+      ref: "e3", role: "AXSecureTextField",
+      fields: ["title": "Password", "settable": true, "secure": true, "actions": [String]()],
+      notificationContainer: false, frame: nil, indent: 0)
+    precondition(line == #"[e3] AXSecureTextField "Password" (settable, secure)"#, "Got: \(line)")
+  }
+
+  @MainActor private static func checkPerformSetValuePreDispatchValidation() async throws {
+    var remoteBirths = [pid_t: String?]()
+    let pid = getpid()
+    let appEl = AXUIElementCreateApplication(pid)
+    let secureRef = StoredElement(
+      el: appEl, role: "AXSecureTextField", enabled: true, secure: true, inWebArea: false,
+      hostPid: pid, remoteBirths: &remoteBirths)
+    let normalRef = StoredElement(
+      el: appEl, role: "AXTextField", enabled: true, secure: false, inWebArea: false,
+      hostPid: pid, remoteBirths: &remoteBirths)
+
+    let d1 = ActionDispatch()
+    await expectError(.invalidArgument, "invalid verify mode") {
+      _ = try await performSetValue(
+        ["value": "abc", "verify": "bogus"], pid: pid, ref: normalRef, dispatch: d1)
+    }
+    precondition(!d1.sent)
+
+    let d2 = ActionDispatch()
+    await expectError(.invalidArgument, "non-scalar value") {
+      _ = try await performSetValue(
+        ["value": ["nested"]], pid: pid, ref: normalRef, dispatch: d2)
+    }
+    precondition(!d2.sent)
+
+    let d3 = ActionDispatch()
+    await expectError(.invalidArgument, "non-string secure value") {
+      _ = try await performSetValue(
+        ["value": NSNumber(value: 1234)], pid: pid, ref: secureRef, dispatch: d3)
+    }
+    precondition(!d3.sent)
+  }
+
+  @MainActor private static func checkWriteAndVerifyAXAsyncNativeFormatter() async throws {
+    let pid = getpid()
+    let appEl = AXUIElementCreateApplication(pid)
+
+    // Simulate a native field whose formatter updates AXValue asynchronously after dispatch.
+    var value = "old"
+    var checks = 0
+    let verified = try await writeAndVerifyAX(
+      pid: pid, element: appEl, waitForReadback: true,
+      notifications: [kAXValueChangedNotification],
+      write: {
+        Task { @MainActor in
+          try? await Task.sleep(for: .milliseconds(30))
+          value = "$100.00"
+        }
+      },
+      matches: {
+        checks += 1
+        return evaluateSetValueReadback(
+          mode: .changed, expected: "100", inWebArea: false, before: .scalar("old"),
+          sample: .scalar(value)) == .changed
+      })
+    precondition(verified, "Expected async native formatter update to verify under changed mode")
+    precondition(checks >= 2, "Expected at least one retry after initial stale read")
+  }
+}

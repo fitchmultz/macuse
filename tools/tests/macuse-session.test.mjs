@@ -1194,3 +1194,115 @@ nodeTest(
     assert.deepEqual(calls, []);
   },
 );
+
+nodeTest(
+  "set_value schema exposes optional verify modes and preserves readback evidence",
+  async () => {
+    const { tools } = await import("../../lib/tools.mjs");
+    const act = tools.find((spec) => spec.name === "macuse_act");
+    assert.ok(act);
+    const actionSchema = act.inputSchema.properties.action;
+    assert.ok(isObject(actionSchema) && Array.isArray(actionSchema.oneOf));
+    const setValueBranch = actionSchema.oneOf.find((branch) => {
+      const props = isObject(branch) ? branch.properties : undefined;
+      const typeProp = isObject(props) ? props.type : undefined;
+      return isObject(typeProp) && typeProp.const === "set_value";
+    });
+    assert.ok(isObject(setValueBranch) && isObject(setValueBranch.properties));
+    assert.deepEqual(setValueBranch.required, ["type", "ref", "value"]);
+    assert.deepEqual(setValueBranch.properties.verify, {
+      type: "string",
+      enum: ["exact", "normalized", "changed", "none"],
+      default: "exact",
+    });
+
+    const validActions = [
+      { type: "set_value", ref: "e4", value: "hello" },
+      { type: "set_value", ref: "e4", value: "hello", verify: "exact" },
+      { type: "set_value", ref: "e4", value: "hello", verify: "normalized" },
+      { type: "set_value", ref: "e4", value: "100", verify: "changed" },
+      { type: "set_value", ref: "e4", value: "secret", verify: "none" },
+    ];
+    const { session, calls } = fixture({
+      steps: [
+        {
+          type: "set_value",
+          status: "ok",
+          dispatched: true,
+          verified: true,
+          readbackMatched: "normalized",
+          actualValue: "\uFEFFhello",
+        },
+      ],
+    });
+    for (const action of validActions) {
+      const result = await session.callTool("macuse_act", {
+        windowId: 7,
+        snapshotId: "snap-1",
+        ...approval,
+        action,
+      });
+      assert.equal(result.isError, false, JSON.stringify(result.content));
+    }
+    assert.deepEqual(
+      calls.map((call) => call.params.actions),
+      validActions.map((action) => [action]),
+    );
+
+    for (const badVerify of ["fuzzy", "", 1, true]) {
+      const result = await session.callTool("macuse_act", {
+        windowId: 7,
+        snapshotId: "snap-1",
+        ...approval,
+        action: { type: "set_value", ref: "e4", value: "hello", verify: badVerify },
+      });
+      assert.equal(result.isError, true, JSON.stringify(badVerify));
+      assert.equal(result.details.macuse.dispatched, false);
+      assert.equal(result.details.macuse.outcome, "not_dispatched");
+    }
+
+    const failure = fixture({
+      isError: true,
+      dispatched: true,
+      completedCount: 0,
+      totalCount: 1,
+      summary: 'AX value readback differed: actual "$100"',
+      error: {
+        code: "verification_failed",
+        message: 'AX value readback differed: actual "$100"',
+        details: { dispatched: true, verify: "exact", actual: "$100" },
+      },
+      steps: [
+        {
+          type: "set_value",
+          status: "failed",
+          dispatched: true,
+          error: {
+            code: "verification_failed",
+            message: 'AX value readback differed: actual "$100"',
+            details: { dispatched: true, verify: "exact", actual: "$100" },
+          },
+        },
+      ],
+    });
+    const failed = await failure.session.callTool("macuse_act", {
+      windowId: 7,
+      snapshotId: "snap-1",
+      ...approval,
+      action: { type: "set_value", ref: "e4", value: "100" },
+    });
+    assert.equal(failed.isError, true);
+    assert.equal(failed.details.macuse.dispatched, true);
+    assert.deepEqual(failed.details.macuse.error, {
+      code: "verification_failed",
+      message: 'AX value readback differed: actual "$100"',
+      details: { dispatched: true, verify: "exact", actual: "$100" },
+    });
+    assert.ok(
+      failed.content.some(
+        (block) =>
+          block.type === "text" && block.text.includes('AX value readback differed: actual "$100"'),
+      ),
+    );
+  },
+);
