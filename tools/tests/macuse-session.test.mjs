@@ -1579,3 +1579,71 @@ nodeTest(
     assert.deepEqual(invalidSession.calls, []);
   },
 );
+
+nodeTest(
+  "observe preserves conditional maxDepth omission and forwards truncatedReasons and visitedCount",
+  async () => {
+    const { tools } = await import("../../lib/tools.mjs");
+    const observe = tools.find((spec) => spec.name === "macuse_observe");
+    assert.ok(observe);
+    const maxDepth = observe.inputSchema.properties.maxDepth;
+    assert.ok(isObject(maxDepth));
+    assert.equal(maxDepth.type, "integer");
+    assert.equal(maxDepth.minimum, 1);
+    assert.equal(maxDepth.maximum, 60);
+    assert.equal("default" in maxDepth, false);
+
+    const { session, calls } = fixture({
+      window: { windowId: 7 },
+      snapshotId: "s1",
+      elements: [{ ref: "e1", role: "AXButton", title: "Authorize" }],
+      truncated: true,
+      truncatedReasons: ["visit_limit", "max_depth"],
+      visitedCount: 50_000,
+      axText: '[e1] AXButton "Authorize"',
+    });
+    const result = await session.callTool("macuse_observe", {
+      windowId: 7,
+      query: "Authorize",
+      maxElements: 30,
+    });
+    assert.equal(result.isError, false);
+    assert.deepEqual(calls, [
+      { method: "observe", params: { windowId: 7, query: "Authorize", maxElements: 30 } },
+    ]);
+    assert.equal(result.details.macuse.truncated, true);
+    assert.deepEqual(result.details.macuse.truncatedReasons, ["visit_limit", "max_depth"]);
+    assert.equal(result.details.macuse.visitedCount, 50_000);
+    const footer = result.content.at(-1);
+    assert.ok(footer?.type === "text");
+    const metadata = /** @type {unknown} */ (JSON.parse(footer.text));
+    assert.ok(isObject(metadata));
+    assert.deepEqual(metadata.truncatedReasons, ["visit_limit", "max_depth"]);
+    assert.equal(metadata.visitedCount, 50_000);
+
+    const waitFixture = fixture({
+      matched: false,
+      elapsedMs: 1000,
+      observation: {
+        window: { windowId: 7 },
+        element: null,
+        truncated: true,
+        truncatedReasons: ["timeout"],
+        visitedCount: 12_345,
+      },
+    });
+    const waitResult = await waitFixture.session.callTool("macuse_wait", {
+      windowId: 7,
+      condition: { kind: "element_present", role: "AXButton", title: "Authorize" },
+      timeoutMs: 1000,
+    });
+    assert.equal(waitResult.isError, false);
+    assert.deepEqual(waitResult.details.macuse.observation, {
+      window: { windowId: 7 },
+      element: null,
+      truncated: true,
+      truncatedReasons: ["timeout"],
+      visitedCount: 12_345,
+    });
+  },
+);

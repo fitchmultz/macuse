@@ -29,6 +29,33 @@ enum ErrorCode: String {
   case alreadyRecording = "already_recording"
 }
 
+enum TruncationReason: String, Equatable, Hashable {
+  case maxElements = "max_elements"
+  case visitLimit = "visit_limit"
+  case maxDepth = "max_depth"
+  case timeout = "timeout"
+  case axError = "ax_error"
+}
+
+struct TruncationTracker: Equatable {
+  private(set) var reasons: [TruncationReason] = []
+
+  var isTruncated: Bool { !reasons.isEmpty }
+  var rawValues: [String] { reasons.map(\.rawValue) }
+
+  mutating func record(_ reason: TruncationReason) {
+    if !reasons.contains(reason) {
+      reasons.append(reason)
+    }
+  }
+
+  mutating func merge(_ other: Self) {
+    for reason in other.reasons {
+      record(reason)
+    }
+  }
+}
+
 struct RPCError: Error {
   let code: ErrorCode, message: String, details: Any?
   init(_ code: ErrorCode, _ message: String, _ details: Any? = nil) {

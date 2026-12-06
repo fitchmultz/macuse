@@ -50,5 +50,10 @@ nodeTest(
       /Passed offline text matching, AXFilter, and AXProjection equality checks/u,
     );
     assert.match(stdout, /Passed offline WaitPredicate matchMode and strict validation checks/u);
+    assert.match(
+      stdout,
+      /Passed offline walk budgets, truncation reasons, and waitMatch deadline checks/u,
+    );
+    assert.match(stdout, /Passed offline timed-out AX diff checks/u);
   },
 );
