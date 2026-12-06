@@ -163,6 +163,9 @@ private let actionChanges =
   guard !actions.isEmpty else { throw RPCError(.invalidArgument, "Empty actions.") }
   let typedActions = try actions.map { action in (try action.string("type"), action) }
   let hasLaunchApp = typedActions.contains(where: { $0.0 == GlobalAction.launchApp.rawValue })
+  let needsLiveWindow =
+    observePlan.captureAfter || settleMs > 0
+    || typedActions.contains(where: { GlobalAction(rawValue: $0.0) == nil })
   var steps = [Object]()
   var target = p
   var pinned: NativeWindow?
@@ -179,7 +182,7 @@ private let actionChanges =
       if let app = target["app"] {
         _ = try Discovery().resolveApp(["app": app, "pid": prior.pid])
       }
-      if !hasLaunchApp {
+      if !hasLaunchApp && needsLiveWindow {
         let live = try Discovery().resolveWindow(target)
         try prior.validate(live)
         pinned = live
