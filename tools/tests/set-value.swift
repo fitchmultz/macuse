@@ -416,13 +416,13 @@ import Foundation
       evaluateSecureSetValueLength(
         mode: .normalized, expectedLength: 5, beforeLength: nil, actualLength: 5) == .length)
 
-    // Changed mode on secure field.
+    // Changed mode on secure field: requires a readable baseline and a different post-write count.
     precondition(
       evaluateSecureSetValueLength(
         mode: .changed, expectedLength: 10, beforeLength: 0, actualLength: 8) == .changed)
     precondition(
       evaluateSecureSetValueLength(
-        mode: .changed, expectedLength: 8, beforeLength: 8, actualLength: 8) == .changed)
+        mode: .changed, expectedLength: 8, beforeLength: 8, actualLength: 8) == nil)
     precondition(
       evaluateSecureSetValueLength(
         mode: .changed, expectedLength: 10, beforeLength: 8, actualLength: 8) == nil)
@@ -435,6 +435,16 @@ import Foundation
     precondition(
       evaluateSecureSetValueLength(
         mode: .changed, expectedLength: 0, beforeLength: 5, actualLength: 0) == .changed)
+
+    let errBaseline = secureSetValueVerificationError(
+      mode: .changed, expectedLength: 8, actualLength: nil, dispatched: false,
+      baselineUnreadable: true)
+    precondition(errBaseline.code == .verificationFailed)
+    let baselineDetails = errBaseline.details as? Object
+    precondition(baselineDetails?["dispatched"] as? Bool == false)
+    precondition(baselineDetails?["baselineUnreadable"] as? Bool == true)
+    precondition(baselineDetails?["secure"] as? Bool == true)
+    precondition(baselineDetails?["actualRedacted"] as? Bool == true)
 
     // Error details never contain secret text or actual value.
     let errWithLen = secureSetValueVerificationError(

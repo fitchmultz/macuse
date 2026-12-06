@@ -248,7 +248,6 @@ func evaluateSecureSetValueLength(
   case .exact, .normalized:
     return actualLength == expectedLength ? .length : nil
   case .changed:
-    if actualLength == expectedLength { return .changed }
     guard let beforeLength else { return nil }
     return actualLength != beforeLength ? .changed : nil
   case .none:
@@ -256,7 +255,8 @@ func evaluateSecureSetValueLength(
   }
 }
 func secureSetValueVerificationError(
-  mode: SetValueVerifyMode, expectedLength: Int, actualLength: Int?, dispatched: Bool
+  mode: SetValueVerifyMode, expectedLength: Int, actualLength: Int?, dispatched: Bool,
+  baselineUnreadable: Bool = false
 ) -> RPCError {
   var details: Object = [
     "dispatched": dispatched,
@@ -265,6 +265,14 @@ func secureSetValueVerificationError(
     "actualRedacted": true,
     "expectedLength": expectedLength,
   ]
+  if baselineUnreadable {
+    details["actualType"] = "nil"
+    details["baselineUnreadable"] = true
+    return RPCError(
+      .verificationFailed,
+      "Secure AX value baseline character count could not be read before writing (value redacted).",
+      details)
+  }
   if let actualLength {
     details["actualLength"] = actualLength
     return RPCError(
@@ -295,7 +303,20 @@ func secureSetValueVerificationError(
       return ["verified": false, "secure": true]
     }
     let expectedLength = text.utf16.count
-    let beforeLength = mode == .changed ? sampleSecureAXLength(el) : nil
+    let beforeLength: Int?
+    if mode == .changed {
+      guard isSettable(el, kAXValueAttribute) else {
+        throw RPCError(.unsupportedAction, "AXValue is not settable.")
+      }
+      beforeLength = sampleSecureAXLength(el)
+      if beforeLength == nil {
+        throw secureSetValueVerificationError(
+          mode: mode, expectedLength: expectedLength, actualLength: nil,
+          dispatched: false, baselineUnreadable: true)
+      }
+    } else {
+      beforeLength = nil
+    }
     var lastLength: Int?
     var matched: SetValueMatchKind?
     let verified = try await writeAndVerifyAX(
