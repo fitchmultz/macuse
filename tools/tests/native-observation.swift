@@ -185,38 +185,76 @@ import Carbon.HIToolbox
       try ActObservePlan(p).validatePreDispatch(
         topParams: p, target: targetB, surface: nil, priorWindow: nil, store: store)
     }
-    let sameFramePin = NativeWindow(
-      app: selfApp, birth: hostBirth, el: axA, id: 101, cg: nil, role: kAXWindowRole,
-      title: "A", document: nil, frame: CGRect(x: 0, y: 0, width: 400, height: 300),
+    // Same-process live element (appEl owned by hostPid) inside a snapshot pinned to a distinct
+    // window element (subEl) passes hasLiveProcess and must fail specifically on membership.
+    let appEl = AXUIElementCreateApplication(hostPid)
+    let detachedSameProcess = StoredElement(
+      el: appEl, role: kAXApplicationRole, enabled: nil, secure: false, inWebArea: false,
+      hostPid: hostPid, remoteBirths: &remoteBirths)
+    let windowDetached = WindowSnapshot(
+      pid: hostPid, birthToken: hostBirth, windowId: 103, windowDocument: nil,
+      windowFrame: CGRect(x: 0, y: 0, width: 400, height: 300), windowElement: subEl, menuBar: nil,
+      elements: ["e1": detachedSameProcess], root: subEl, projection: projection, records: [],
+      truncated: false)
+    let windowDetachedSubtree = WindowSnapshot(
+      pid: hostPid, birthToken: hostBirth, windowId: 103, windowDocument: nil,
+      windowFrame: CGRect(x: 0, y: 0, width: 400, height: 300), windowElement: subEl, menuBar: nil,
+      elements: ["e1": detachedSameProcess], root: appEl, projection: projection, records: [],
+      truncated: false)
+    let snapDetached = store.retain(.window(windowDetached))
+    let snapDetachedSubtree = store.retain(.window(windowDetachedSubtree))
+    let targetDetached: Object = ["windowId": 103, "pid": hostPid]
+    let detachedPin = NativeWindow(
+      app: selfApp, birth: hostBirth, el: subEl, id: 103, cg: nil, role: kAXWindowRole,
+      title: "Detached", document: nil, frame: CGRect(x: 0, y: 0, width: 400, height: 300),
       minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
-    expectRPCError(.targetChanged, "stale live rootRef membership pre-dispatch") {
-      let p: Object = [
-        "windowId": 101, "observeOptions": ["rootRef": "e1", "snapshotId": snapA],
-      ]
-      try ActObservePlan(p).validatePreDispatch(
-        topParams: p, target: targetA, surface: nil, priorWindow: nil, pinned: sameFramePin,
-        store: store)
+    func expectMembershipRejected(_ label: String, requireExactMessage: Bool, _ block: () throws -> Void) {
+      do {
+        try block()
+        preconditionFailure("Expected target_changed membership rejection for \(label)")
+      } catch let error as RPCError {
+        precondition(
+          error.code == .targetChanged,
+          "Expected target_changed for \(label), got \(error.code.rawValue)")
+        if requireExactMessage {
+          precondition(
+            error.message.contains("no longer belongs to the observed target"),
+            "Expected membership rejection message for \(label), got: \(error.message)")
+        }
+      } catch {
+        preconditionFailure("Expected RPCError for \(label), got \(error)")
+      }
     }
-    expectRPCError(.targetChanged, "stale live diff rootRef membership pre-dispatch") {
+    expectMembershipRejected("stale live diff rootRef membership pre-dispatch", requireExactMessage: true) {
       let p: Object = [
-        "windowId": 101,
+        "windowId": 103,
         "observeOptions": [
-          "diffFromSnapshotId": snapASubtree, "rootRef": "e1", "snapshotId": snapA,
+          "diffFromSnapshotId": snapDetachedSubtree, "rootRef": "e1", "snapshotId": snapDetached,
         ],
       ]
       try ActObservePlan(p).validatePreDispatch(
-        topParams: p, target: targetA, surface: nil, priorWindow: nil, pinned: sameFramePin,
+        topParams: p, target: targetDetached, surface: nil, priorWindow: nil, pinned: detachedPin,
         store: store)
     }
-    expectRPCError(.targetChanged, "stale live textRange rootRef membership pre-dispatch") {
+    // On trusted AX hosts, resolve reads live kAXApplicationRole on appEl and reaches validateMembership directly.
+    let axTrusted = AXIsProcessTrusted() && (ax(appEl, kAXRoleAttribute) as? String == kAXApplicationRole)
+    expectMembershipRejected("stale live rootRef membership pre-dispatch", requireExactMessage: axTrusted) {
       let p: Object = [
-        "windowId": 101,
+        "windowId": 103, "observeOptions": ["rootRef": "e1", "snapshotId": snapDetached],
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetDetached, surface: nil, priorWindow: nil, pinned: detachedPin,
+        store: store)
+    }
+    expectMembershipRejected("stale live textRange rootRef membership pre-dispatch", requireExactMessage: axTrusted) {
+      let p: Object = [
+        "windowId": 103,
         "observeOptions": [
-          "rootRef": "e1", "snapshotId": snapA, "textRange": ["location": 0, "length": 5],
+          "rootRef": "e1", "snapshotId": snapDetached, "textRange": ["location": 0, "length": 5],
         ],
       ]
       try ActObservePlan(p).validatePreDispatch(
-        topParams: p, target: targetA, surface: nil, priorWindow: nil, pinned: sameFramePin,
+        topParams: p, target: targetDetached, surface: nil, priorWindow: nil, pinned: detachedPin,
         store: store)
     }
     expectRPCError(.invalidArgument, "diffFromSnapshotId root mismatch") {
