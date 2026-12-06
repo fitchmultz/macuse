@@ -387,9 +387,9 @@ import Carbon.HIToolbox
       "pid": remotePid, "observeOptions": ["diffFromSnapshotId": snapB],
     ]
     try ActObservePlan(matchingBaselineParams).preflightLiveWindow(
-      topParams: matchingBaselineParams, preflightTarget: foldedTarget,
+      topParams: matchingBaselineParams, actions: mixedActions, preflightTarget: foldedTarget,
       target: &dispatchTarget, pinned: &dispatchPinned, surface: nil, priorWindow: nil,
-      hasLaunchApp: false, store: store, resolveWindow: twoWindowResolve)
+      store: store, resolveWindow: twoWindowResolve)
     precondition(
       dispatchPinned == nil && dispatchTarget["windowId"] == nil,
       "open_url-seeded live preflight must not seed dispatch target or pin earlier steps")
@@ -403,9 +403,10 @@ import Carbon.HIToolbox
       "windowId": 202, "pid": remotePid, "observeOptions": ["diffFromSnapshotId": snapB],
     ]
     try ActObservePlan(explicitParams).preflightLiveWindow(
-      topParams: explicitParams, preflightTarget: explicitTarget,
+      topParams: explicitParams, actions: [("scroll", ["type": "scroll"])],
+      preflightTarget: explicitTarget,
       target: &explicitTarget, pinned: &explicitPinned, surface: nil, priorWindow: nil,
-      hasLaunchApp: false, store: store, resolveWindow: twoWindowResolve)
+      store: store, resolveWindow: twoWindowResolve)
     precondition(explicitPinned?.id == 202)
 
     expectRPCError(.targetChanged, "action-level open_url.windowId vs wrong-window diff baseline") {
@@ -413,10 +414,46 @@ import Carbon.HIToolbox
       var wrongTarget: Object = ["pid": remotePid]
       var wrongPinned: NativeWindow?
       try ActObservePlan(p).preflightLiveWindow(
-        topParams: p, preflightTarget: foldedTarget, target: &wrongTarget, pinned: &wrongPinned,
-        surface: nil, priorWindow: nil, hasLaunchApp: false, store: store,
+        topParams: p, actions: mixedActions, preflightTarget: foldedTarget,
+        target: &wrongTarget, pinned: &wrongPinned,
+        surface: nil, priorWindow: nil, store: store,
         resolveWindow: twoWindowResolve)
     }
+    // 5. A later launch_app must not bypass live preflight for an already-selected window,
+    //    whereas a leading launch_app for an app-only batch still defers live resolution.
+    expectRPCError(.targetChanged, "scroll then launch_app rejects moved cropRef pre-dispatch") {
+      let p: Object = [
+        "windowId": 101,
+        "observeOptions": ["cropRef": "e1", "snapshotId": snapA],
+      ]
+      var t: Object = ["windowId": CGWindowID(101), "pid": hostPid]
+      var pin: NativeWindow?
+      let acts: [(String, Object)] = [
+        ("scroll", ["type": "scroll", "x": 10, "y": 10, "deltaY": -20]),
+        ("launch_app", ["type": "launch_app", "app": "Calculator"]),
+      ]
+      try ActObservePlan(p).preflightLiveWindow(
+        topParams: p, actions: acts, preflightTarget: t, target: &t, pinned: &pin,
+        surface: nil, priorWindow: nil, store: store, resolveWindow: { _ in movedPin })
+    }
+    var launchResolveCalls = 0
+    var appOnlyTarget: Object = ["app": "Calculator"]
+    var appOnlyPinned: NativeWindow?
+    let launchParams: Object = [
+      "app": "Calculator", "observeOptions": ["diffFromSnapshotId": snapA],
+    ]
+    try ActObservePlan(launchParams).preflightLiveWindow(
+      topParams: launchParams,
+      actions: [("launch_app", ["type": "launch_app", "app": "Calculator"])],
+      preflightTarget: appOnlyTarget, target: &appOnlyTarget, pinned: &appOnlyPinned,
+      surface: nil, priorWindow: nil, store: store,
+      resolveWindow: { _ in
+        launchResolveCalls += 1
+        return movedPin
+      })
+    precondition(
+      launchResolveCalls == 0 && appOnlyPinned == nil,
+      "Leading launch_app on app-only batch must defer live window preflight")
     expectRPCError(.invalidArgument, "conflicting open_url.windowId vs batch windowId") {
       _ = try GlobalAction.preflightTarget(
         for: [("open_url", ["type": "open_url", "url": "https://example.com", "windowId": 202])],

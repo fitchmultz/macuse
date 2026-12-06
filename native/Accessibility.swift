@@ -2691,19 +2691,22 @@ struct ActObservePlan {
 
   func preflightLiveWindow(
     topParams p: Object,
+    actions: [(String, Object)],
     preflightTarget: Object,
     target: inout Object,
     pinned: inout NativeWindow?,
     surface: SurfaceSnapshot?,
     priorWindow: WindowSnapshot?,
-    hasLaunchApp: Bool,
     store: SnapshotStore,
     resolveWindow: (Object) throws -> NativeWindow = { try Discovery().resolveWindow($0) }
   ) throws {
     try validatePreDispatch(
       topParams: p, target: preflightTarget, surface: surface, priorWindow: priorWindow,
       pinned: pinned, store: store)
-    guard pinned == nil, surface == nil, !hasLaunchApp, referencesRetainedSnapshot,
+    let deferForLaunch =
+      GlobalAction.launchesBeforeWindowAction(actions) && target["windowId"] == nil
+      && priorWindow == nil
+    guard pinned == nil, surface == nil, !deferForLaunch, referencesRetainedSnapshot,
       preflightTarget["windowId"] != nil || preflightTarget["pid"] != nil
         || preflightTarget["app"] != nil
     else { return }

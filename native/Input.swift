@@ -875,6 +875,15 @@ enum GlobalAction: String {
     return Self(rawValue: kind)
   }
 
+  /// Returns true only when `launch_app` appears before any window-local action.
+  static func launchesBeforeWindowAction(_ actions: [(String, Object)]) -> Bool {
+    for (kind, action) in actions {
+      if kind == Self.launchApp.rawValue { return true }
+      if Self.match(kind, action) == nil { return false }
+    }
+    return false
+  }
+
   /// Returns a preflight target with any action-level `open_url.windowId` folded in,
   /// without mutating the caller's step-order dispatch target.
   static func preflightTarget(
