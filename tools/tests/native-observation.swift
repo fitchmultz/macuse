@@ -8,9 +8,31 @@ import Carbon.HIToolbox
     try checkElementProcessPins()
     try checkBrowserMetadata()
     checkRemoteViewDiagnostics()
+    checkCloseSheetConfirmation()
     print(
       "Passed primary, above, below and side-by-side display coordinates, AX state, shortcuts and Dock URLs"
     )
+  }
+
+  private static func checkCloseSheetConfirmation() {
+    let buttons = [
+      CloseSheetButton(id: 1, title: "Cancel"),
+      CloseSheetButton(id: 2, title: "Close All"),
+    ]
+    precondition(
+      selectCloseSheetConfirmation(
+        sheetRole: kAXSheetRole, buttons: buttons, complete: true, cancelId: 1) == 2)
+    precondition(
+      selectCloseSheetConfirmation(
+        sheetRole: kAXSheetRole, buttons: buttons, complete: false, cancelId: 1) == nil)
+    precondition(
+      selectCloseSheetConfirmation(
+        sheetRole: kAXPopoverRole, buttons: buttons, complete: true, cancelId: 1) == nil)
+    precondition(
+      selectCloseSheetConfirmation(
+        sheetRole: kAXSheetRole,
+        buttons: [CloseSheetButton(id: 1, title: "Close"), CloseSheetButton(id: 2, title: "Leave")],
+        complete: true, cancelId: nil) == nil)
   }
 
   private static func checkBrowserMetadata() throws {

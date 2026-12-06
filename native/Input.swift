@@ -884,41 +884,82 @@ private func actionURL(_ p: Object) throws -> URL {
   return [:]
 }
 
+struct CloseSheetButton<ID: Equatable> {
+  let id: ID, title: String
+  var label: String { title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+  var confirmsClose: Bool {
+    ["close", "close all", "close tabs", "close window", "leave", "leave page", "leave site"]
+      .contains(label)
+  }
+}
+
+func selectCloseSheetConfirmation<ID: Equatable>(
+  sheetRole: String?, buttons: [CloseSheetButton<ID>], complete: Bool, cancelId: ID?
+) -> ID? {
+  guard complete, sheetRole == kAXSheetRole else { return nil }
+  let matches = buttons.filter { $0.confirmsClose && $0.id != cancelId }
+  return matches.count == 1 ? matches.first?.id : nil
+}
+
 private struct CloseSheet {
   let el: AXUIElement, windowId: CGWindowID?
 
-  struct Button {
-    let el: AXUIElement, title: String
-    var label: String { title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-    var confirmsClose: Bool {
-      ["close", "close all", "close tabs", "close window", "leave", "leave page", "leave site"]
-        .contains(label)
-    }
-  }
-
-  var buttons: [Button] {
+  func scanButtons() -> (buttons: [CloseSheetButton<AXUIElement>], complete: Bool) {
     var seen = Set<AXUIElement>()
     var pending = [el]
-    var result = [Button]()
+    var result = [CloseSheetButton<AXUIElement>]()
+    var complete = true
     while let element = pending.popLast() {
-      guard seen.insert(element).inserted, let role = ax(element, kAXRoleAttribute) as? String
-      else { continue }
+      guard seen.insert(element).inserted else { continue }
+      let role: String
+      do {
+        guard let value = try readAX(element, kAXRoleAttribute) as? String else { continue }
+        role = value
+      } catch {
+        complete = false
+        continue
+      }
       if role == kAXButtonRole {
-        let title = ax(element, kAXTitleAttribute) as? String
-          ?? ax(element, kAXDescriptionAttribute) as? String ?? ""
-        result.append(Button(el: element, title: title))
+        var title = ""
+        do {
+          if let t = try readAX(element, kAXTitleAttribute) as? String {
+            title = t
+          } else if let d = try readAX(element, kAXDescriptionAttribute) as? String {
+            title = d
+          }
+        } catch {
+          complete = false
+        }
+        result.append(CloseSheetButton(id: element, title: title))
       } else if CFEqual(element, el) || ![kAXWindowRole, kAXSheetRole, kAXPopoverRole].contains(role) {
-        pending.append(contentsOf: ((try? childrenAX(element)) ?? []).reversed())
+        do {
+          pending.append(contentsOf: try childrenAX(element).reversed())
+        } catch {
+          complete = false
+        }
       }
     }
-    return result
+    return (result, complete)
   }
 
-  func confirmation(in buttons: [Button]) -> AXUIElement? {
-    guard ax(el, kAXRoleAttribute) as? String == kAXSheetRole else { return nil }
-    let cancel = axElement(el, kAXCancelButtonAttribute)
-    let matches = buttons.filter { $0.confirmsClose && $0.el != cancel }
-    return matches.count == 1 ? matches.first?.el : nil
+  func confirmation(in scan: (buttons: [CloseSheetButton<AXUIElement>], complete: Bool)) -> AXUIElement? {
+    guard scan.complete else { return nil }
+    let sheetRole: String?
+    let cancel: AXUIElement?
+    do {
+      sheetRole = try readAX(el, kAXRoleAttribute) as? String
+      if let rawCancel = try readAX(el, kAXCancelButtonAttribute),
+        CFGetTypeID(rawCancel) == AXUIElementGetTypeID()
+      {
+        cancel = (rawCancel as! AXUIElement)
+      } else {
+        cancel = nil
+      }
+    } catch {
+      return nil
+    }
+    return selectCloseSheetConfirmation(
+      sheetRole: sheetRole, buttons: scan.buttons, complete: true, cancelId: cancel)
   }
 }
 
@@ -985,7 +1026,8 @@ private struct CloseSheet {
   guard let sheet = outcomeAfterPress.sheets.first else {
     return ["closed": outcomeAfterPress.closed, "verified": outcomeAfterPress.closed]
   }
-  let buttons = sheet.buttons
+  let scan = sheet.scanButtons()
+  let buttons = scan.buttons
   let summary: Object = [
     "windowId": nullable(sheet.windowId), "parentWindowId": nullable(w.id),
     "role": nullable(ax(sheet.el, kAXRoleAttribute) as? String),
@@ -993,7 +1035,7 @@ private struct CloseSheet {
   ]
   var result: Object = ["closed": false, "verified": true, "blockingSheet": summary]
   if confirmSheet {
-    guard outcomeAfterPress.sheets.count == 1, let confirm = sheet.confirmation(in: buttons) else {
+    guard outcomeAfterPress.sheets.count == 1, let confirm = sheet.confirmation(in: scan) else {
       result["confirmedSheet"] = false
       return result
     }
