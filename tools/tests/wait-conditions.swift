@@ -7,14 +7,14 @@ import AppKit
 }
 
 @main enum WaitConditionsTest {
-  static func main() throws {
+  static func main() async throws {
     try checkWindowTitleAndURLPredicates()
     try checkBrowserActiveURL()
     try checkAnyOfParsingAndValidation()
     try checkMultiPredicateSurfaceEvaluation()
     try checkSurfaceMixedRefAndReflessProbe()
     try checkWaitProbeDeadlineSettlement()
-    try checkMultiPredicateTreeAndDeadlines()
+    try await checkMultiPredicateTreeAndDeadlines()
     print("Passed window_title, window_url, anyOf validation, and single-pass multi-predicate waits")
   }
 
@@ -703,7 +703,7 @@ import AppKit
     precondition(zeroTimeoutMatch.matched && !zeroTimeoutMatch.timedOut)
   }
 
-  private static func checkMultiPredicateTreeAndDeadlines() throws {
+  @MainActor private static func checkMultiPredicateTreeAndDeadlines() async throws {
     let waitProjection = try AXProjection(["compact": false], defaultFilteredDepth: true)
     let dummyEl = AXUIElementCreateApplication(0)
     let pButton = try WaitPredicate(["role": "AXButton"], kind: "element_present")
@@ -781,5 +781,52 @@ import AppKit
     precondition(postDeadlineMulti.matches.isEmpty && postDeadlineMulti.truncated)
     precondition(postDeadlineMulti.truncatedReasons == [.timeout])
     precondition(postDeadlineMulti.winner(in: entries) == nil)
+
+    // Positive-timeout anyOf stops probing after a child-window branch expires without launching later probes,
+    // while timeoutMs: 0 (deadline: nil) preserves immediate probing across all branches.
+    let childParsed = try ParsedWaitCondition([
+      "kind": "anyOf",
+      "conditions": [
+        ["kind": "window_present", "role": "AXSheet"],
+        ["kind": "window_present", "role": "AXPopover"],
+      ],
+    ])
+    let childBranches = childParsed.branches.map { ResolvedWaitBranch(parsed: $0, expected: nil) }
+    var probeTarget: Object = ["windowId": 1, "pid": getpid()]
+    var probeIdentity: NativeWindow? = syntheticWindow
+    var childCalls = 0
+    var simulatedNow = baseTime
+    let expiredChildProbe = try await windowWaitProbe(
+      target: &probeTarget, branches: childBranches, identity: &probeIdentity,
+      deadline: baseTime.advanced(by: .milliseconds(10)),
+      now: { simulatedNow },
+      resolveWindow: { _, childRole, _ in
+        guard let childRole else { return syntheticWindow }
+        childCalls += 1
+        if childRole == "AXSheet" {
+          simulatedNow = baseTime.advanced(by: .milliseconds(20))
+          throw RPCError(.targetNotFound, "No sheet.")
+        }
+        throw RPCError(.ambiguousTarget, "Later child branch must not be probed after expiry.")
+      })
+    precondition(
+      expiredChildProbe.timedOut && !expiredChildProbe.matched && childCalls == 1,
+      "Expired child-window branch must stop probing and mark timedOut")
+
+    var immediateCalls = 0
+    var immediateTarget: Object = ["windowId": 1, "pid": getpid()]
+    var immediateIdentity: NativeWindow? = syntheticWindow
+    let immediateProbe = try await windowWaitProbe(
+      target: &immediateTarget, branches: childBranches, identity: &immediateIdentity,
+      deadline: nil,
+      resolveWindow: { _, childRole, _ in
+        guard let childRole else { return syntheticWindow }
+        immediateCalls += 1
+        if childRole == "AXSheet" { throw RPCError(.targetNotFound, "No sheet.") }
+        return syntheticWindow
+      })
+    precondition(
+      immediateProbe.matched && immediateProbe.matchedIndex == 1 && immediateCalls == 2,
+      "timeoutMs: 0 (deadline: nil) must keep probing all child-window branches immediately")
   }
 }

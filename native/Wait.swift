@@ -318,18 +318,20 @@ private struct WindowBranchWin {
   let urlResult: BrowserURLResult?
 }
 
-@MainActor private func windowWaitProbe(
+@MainActor func windowWaitProbe(
   target: inout Object, branches: [ResolvedWaitBranch],
   identity: inout NativeWindow?,
   deadline: ContinuousClock.Instant?,
-  now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
+  now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
+  resolveWindow: (Object, String?, String?) throws -> NativeWindow = {
+    try Discovery().resolveWindow($0, childRole: $1, title: $2)
+  }
 ) async throws -> WaitProbe {
-  let discovery = Discovery()
   let needsBaseWindow = branches.contains { $0.childRole == nil }
   let baseWindow: NativeWindow?
   if needsBaseWindow {
     do {
-      baseWindow = try discovery.resolveWindow(target)
+      baseWindow = try resolveWindow(target, nil, nil)
     } catch let error as RPCError where error.code == .targetNotFound { baseWindow = nil }
   } else {
     baseWindow = nil
@@ -352,23 +354,23 @@ private struct WindowBranchWin {
   var lastRefBlocking: WaitMatch?
 
   for branch in branches {
+    if let deadline, now() >= deadline {
+      probe.timedOut = true
+      break
+    }
     let kind = branch.predicate.kind
     if let childRole = branch.childRole {
       let childWin: NativeWindow?
       do {
-        childWin = try discovery.resolveWindow(
-          target, childRole: childRole, title: branch.predicate.title)
+        childWin = try resolveWindow(target, childRole, branch.predicate.title)
       } catch let error as RPCError where error.code == .targetNotFound { childWin = nil }
       childWindows[branch.index] = childWin
       let ok = kind == "window_present" ? childWin != nil : childWin == nil
       if ok {
         cheapWinner = WindowBranchWin(branch: branch, window: childWin, match: nil, urlResult: nil)
-        break
       }
-      continue
-    }
-
-    switch kind {
+    } else {
+      switch kind {
     case "window_present":
       if baseWindow != nil {
         cheapWinner = WindowBranchWin(branch: branch, window: baseWindow, match: nil, urlResult: nil)
@@ -420,6 +422,7 @@ private struct WindowBranchWin {
       }
     default:
       throw RPCError(.invalidArgument, "Unknown wait condition \(kind).")
+    }
     }
 
     if probe.timedOut || cheapWinner != nil { break }
@@ -517,16 +520,17 @@ private struct WindowBranchWin {
       probe.observation["truncatedReasons"] = truncation.rawValues
     }
   }
+  if probe.timedOut { return probe }
 
   let hasChildBranch = branches.contains { $0.childRole != nil }
   let parentForChild: NativeWindow? =
-    hasChildBranch ? (baseWindow ?? (try? discovery.resolveWindow(target))) : nil
+    hasChildBranch ? (baseWindow ?? (try? resolveWindow(target, nil, nil))) : nil
   let anyChildWindow = childWindows.values.compactMap { $0 }.first
   probe.pid =
     baseWindow?.pid
     ?? anyChildWindow?.pid
     ?? parentForChild?.pid
-    ?? (try? discovery.resolveApp(target))?.processIdentifier
+    ?? (try? Discovery().resolveApp(target))?.processIdentifier
 
   if let pid = probe.pid {
     for branch in branches {
