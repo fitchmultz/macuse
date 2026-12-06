@@ -154,7 +154,7 @@ const observeOperation = (args: Evidence | undefined): string => {
   }
   const textSlice = textRangeCallLabel(args);
   if (textSlice !== undefined) {
-    return textSlice;
+    return filter !== "" && args?.includeAx !== false ? `${textSlice} ${filter}` : textSlice;
   }
   const scope = stringField(args, "scope");
   if (scope === "clipboard") {

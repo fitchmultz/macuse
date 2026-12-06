@@ -802,6 +802,39 @@ nodeTest("observe and wait cards render role, query/text, and non-default matchM
     { width: 100 },
   );
   assert.match(obsFilteredDiff, /AX diff AXButton exact:"Save"/);
+
+  const obsFilteredTextSlice = renderCard(
+    "macuse_observe",
+    {
+      windowId: 7,
+      snapshotId: "s1",
+      rootRef: "e1",
+      textRange: { location: 0, length: 12 },
+      role: "AXButton",
+      query: "Save",
+      matchMode: "exact",
+    },
+    { content: [], details: { macuse: { window: { windowId: 7 } } }, isError: false },
+    { width: 120 },
+  );
+  assert.match(obsFilteredTextSlice, /text e1 0\.\.12 AXButton exact:"Save"/);
+
+  const obsNoAxTextSlice = renderCard(
+    "macuse_observe",
+    {
+      windowId: 7,
+      snapshotId: "s1",
+      rootRef: "e1",
+      textRange: { location: 0, length: 12 },
+      includeAx: false,
+      role: "AXButton",
+      query: "Save",
+    },
+    { content: [], details: { macuse: { window: { windowId: 7 } } }, isError: false },
+    { width: 120 },
+  );
+  assert.match(obsNoAxTextSlice, /text e1 0\.\.12/);
+  assert.doesNotMatch(obsNoAxTextSlice, /AXButton/);
 });
 
 nodeTest("extras cards show the scope, item count, and owner without window metadata", () => {
