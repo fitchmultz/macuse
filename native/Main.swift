@@ -2,8 +2,10 @@ import AppKit
 import Darwin
 
 @MainActor func observe(
-  _ p: Object, _ store: SnapshotStore, geometry: ObserveGeometry? = nil, pinned: NativeWindow? = nil
+  _ p: Object, _ store: SnapshotStore, geometry: ObserveGeometry? = nil, pinned: NativeWindow? = nil,
+  requestDeadline: DispatchTime? = nil
 ) async throws -> Object {
+  let requestDeadline = try requestDeadline ?? requestWorkDeadline(optionalTimeoutMs(p))
   if p["scope"] as? String == "clipboard" {
     guard let note = p["safetyNote"] as? String,
       !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -60,7 +62,17 @@ import Darwin
       let prior = try store.get(p.string("snapshotId")).requireWindow()
       crop = try prior.cropBounds(cropRef, w)
     }
-    let browser = try includeBrowserMetadata ? browserMetadata(p, w) : nil
+    let browser: Object?
+    if includeBrowserMetadata {
+      let depth = try p.int("maxDepth", 24)
+      guard depth >= 0 else { throw RPCError(.invalidArgument, "maxDepth must be nonnegative.") }
+      let siblings = (try? Discovery().windows(w.app)) ?? []
+      let scripting = await scriptedBrowserMetadata(
+        for: [w], siblings: siblings, requestDeadline: requestDeadline)
+      browser = browserMetadata(w, maxDepth: depth, scripting: w.id.flatMap { scripting[$0] } ?? [:])
+    } else {
+      browser = nil
+    }
     result["window"] = w.json
     if try p.flag("includeAx", true) {
       result = try snapshot(
@@ -90,9 +102,6 @@ import Darwin
   }
   return result
 }
-func errorFor(_ e: Error) -> RPCError {
-  e as? RPCError ?? RPCError(.actionFailed, e.localizedDescription)
-}
 private func failedStep(_ error: RPCError) -> String {
   switch error.code {
   case .unknownOutcome: return "unknown"
@@ -100,11 +109,6 @@ private func failedStep(_ error: RPCError) -> String {
   default: return "refused"
   }
 }
-func sameWindow(_ live: NativeWindow, _ pinned: NativeWindow) -> Bool {
-  live.pid == pinned.pid && live.id == pinned.id && live.birth == pinned.birth
-    && CFEqual(live.el, pinned.el)
-}
-
 let treeChanges = [
   kAXCreatedNotification, kAXUIElementDestroyedNotification,
   kAXLayoutChangedNotification, kAXValueChangedNotification, kAXTitleChangedNotification,
@@ -131,6 +135,7 @@ private let actionChanges =
   guard (0...5000).contains(settleMs) else {
     throw RPCError(.invalidArgument, "settleMs must be 0...5000.")
   }
+  let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(p))
   let observePlan = try ActObservePlan(p)
   let captureAfter = observePlan.captureAfter
   let wake = settleMs > 0 ? AXWake() : nil
@@ -156,6 +161,8 @@ private let actionChanges =
   } else if let flat = p["action"] as? String {
     var single = p
     single["type"] = flat
+    // The legacy flat form's windowId selects post-action observation for global open_url.
+    if flat == GlobalAction.openURL.rawValue { single.removeValue(forKey: "windowId") }
     actions = [single]
   } else {
     throw RPCError(.invalidArgument, "Expected actions.")
@@ -230,7 +237,7 @@ private let actionChanges =
     target["windowId"] != nil || target["pid"] != nil || target["app"] != nil
     || surface != nil
   if (captureAfter || wake != nil), !hasTarget,
-    typedActions.allSatisfy({ GlobalAction(rawValue: $0.0) != nil }),
+    typedActions.allSatisfy({ GlobalAction.match($0.0, $0.1) != nil }),
     !hasLaunchApp
   {
     throw RPCError(
@@ -293,7 +300,14 @@ private let actionChanges =
         }
       } else {
         var w: NativeWindow?
-        if GlobalAction(rawValue: kind) == nil {
+        if GlobalAction.match(kind, action) == nil {
+          if kind == GlobalAction.openURL.rawValue {
+            let explicit: CGWindowID = try action.integer("windowId")
+            if target["windowId"] != nil, try target.integer("windowId", as: CGWindowID.self) != explicit {
+              throw RPCError(.invalidArgument, "open_url.windowId must match the action batch's windowId.")
+            }
+            target["windowId"] = explicit
+          }
           let live = try Discovery().resolveWindow(target)
           if let pinned, !sameWindow(live, pinned) {
             throw RPCError(.targetChanged, "Target window changed during batch.")
@@ -309,7 +323,9 @@ private let actionChanges =
         var args = action
         args["allowFocus"] = p["allowFocus"]
         args["snapshotId"] = p["snapshotId"]
-        details = try await dispatchAction(kind, args, w, store, dispatch) { el in
+        details = try await dispatchAction(
+          kind, args, w, store, dispatch, requestDeadline: requestDeadline
+        ) { el in
           if let w, wake != nil { arm(w.pid, [el]) }
         }
         if captureAfter || wake != nil {
@@ -354,7 +370,9 @@ private let actionChanges =
   }
   var result = report(completed: steps.count)
   result["isError"] = false
-  if wake != nil || captureAfter {
+  if captureAfter && steps.contains(where: { $0["closed"] as? Bool == true }) {
+    result["observationSkipped"] = "window_closed"
+  } else if wake != nil || captureAfter {
     do {
       if pinned == nil, let lastLaunch { target["pid"] = lastLaunch.pid }
       if let wake {
@@ -388,7 +406,8 @@ private let actionChanges =
           topParams: p, target: target, surface: surface, priorWindow: priorWindow)
         let geometry = try ObserveGeometry(observeParams)
         var observation = try await observe(
-          observeParams, store, geometry: geometry, pinned: pinned)
+          observeParams, store, geometry: geometry, pinned: pinned,
+          requestDeadline: requestDeadline)
         result.merge(observation) { a, _ in a }
         if var image = observation["screenshot"] as? Object {
           image.removeValue(forKey: "base64")
@@ -406,16 +425,79 @@ private let actionChanges =
   return result
 }
 
+@MainActor func list(_ p: Object) async throws -> Object {
+  let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(p))
+  var access = try permissions(
+    promptAccessibility: p.flag("promptAccessibility"),
+    promptScreenCapture: p.flag("promptScreenCapture"))
+  let discovery = Discovery()
+  let kind = p["kind"] as? String
+  let apps = try p["app"] != nil || p["pid"] != nil ? [discovery.resolveApp(p)] : discovery.apps
+  let promptAutomation = try p.flag("promptAutomation")
+  let includeBrowserTabs = try p.flag("includeBrowserTabs")
+  if promptAutomation {
+    access.merge(
+      await browserAutomationPermissionReport(apps, prompt: true, requestDeadline: requestDeadline)
+    ) {
+      _, status in status
+    }
+  }
+  var result: Object = ["permissions": access]
+  if try p.flag("includeApps", kind == nil || kind == "apps") {
+    result["apps"] = apps.map(discovery.appInfo)
+  }
+  if try p.flag("includeWindows", kind == nil || kind == "windows") {
+    try requireAX()
+    let minimized = try p.flag("includeMinimized", true)
+    var windows = [NativeWindow]()
+    var unavailable = [Object]()
+    var browser = [pid_t: [CGWindowID: Object]]()
+    for app in apps {
+      do {
+        let siblings = try discovery.windows(app)
+        let shown = siblings.filter { minimized || !$0.minimized }
+        windows += shown
+        if includeBrowserTabs, BrowserFamily(app: app) != nil {
+          browser[app.processIdentifier] = await scriptedBrowserMetadata(
+            for: shown, siblings: siblings, requestDeadline: requestDeadline)
+        }
+      } catch let e as RPCError {
+        if p["app"] != nil || p["pid"] != nil { throw e }
+        unavailable.append(["pid": app.processIdentifier, "error": e.json])
+      }
+    }
+    result["windows"] = windows.sorted {
+      ($0.cg?.zOrder ?? .max) < ($1.cg?.zOrder ?? .max)
+    }.map { window in
+      var json = window.json
+      if let scripted = browser[window.pid], window.role == kAXWindowRole {
+        json["browser"] = browserMetadata(window, scripting: window.id.flatMap { scripted[$0] } ?? [:])
+      }
+      return json
+    }
+    if !unavailable.isEmpty { result["unavailable"] = unavailable }
+  }
+  if try p.flag("includeDisplays", kind == "displays") { result["displays"] = listDisplays() }
+  return result
+}
+
 @MainActor private func dispatch(_ method: String, _ params: Object, _ store: SnapshotStore)
   async throws -> Object
 {
   switch method {
   case "ping": return ["pong": true, "pid": getpid(), "version": "1.0"]
   case "permissions":
-    return try permissions(
+    let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(params))
+    var access = try permissions(
       promptAccessibility: params.flag("promptAccessibility"),
       promptScreenCapture: params.flag("promptScreenCapture"))
-  case "list": return try list(params)
+    access.merge(
+      try await browserAutomationPermissionReport(
+        Discovery().apps, prompt: params.flag("promptAutomation"),
+        requestDeadline: requestDeadline)
+    ) { _, status in status }
+    return access
+  case "list": return try await list(params)
   case "observe": return try await observe(params, store, geometry: ObserveGeometry(params))
   case "snapshot":
     let baseline = try diffBaseline(params, store)

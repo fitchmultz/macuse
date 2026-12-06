@@ -241,15 +241,9 @@ enum AXWalkDefaults {
 func observeScanDeadline(_ p: Object, now: ContinuousClock.Instant = ContinuousClock().now) throws
   -> ContinuousClock.Instant
 {
-  if p["timeoutMs"] != nil {
-    let ms = try p.integer("timeoutMs", as: Int.self)
-    guard ms >= 1 else {
-      throw RPCError(.invalidArgument, "timeoutMs must be at least 1.")
-    }
+  if let ms = try optionalTimeoutMs(p) {
     // Leave margin for serialization so a partial observation returns before the client RPC times out.
-    let marginMs = min(500, ms / 4)
-    let budgetMs = max(1, ms - marginMs)
-    return now.advanced(by: .milliseconds(budgetMs))
+    return now.advanced(by: .milliseconds(requestWorkBudgetMs(ms)))
   }
   return now.advanced(by: .milliseconds(AXWalkDefaults.observeScanBudgetMs))
 }

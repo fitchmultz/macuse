@@ -2,12 +2,15 @@ import AppKit
 import Carbon.HIToolbox
 
 @main enum NativeObservationTest {
-  static func main() throws {
+  static func main() async throws {
     checkDisplayRects()
     checkAXLines()
     try checkElementProcessPins()
     try checkPreDispatchActValidation()
     try checkSurfaceSettleWatchArming()
+    try await checkBrowserMetadata()
+    checkRemoteViewDiagnostics()
+    checkCloseSheetConfirmation()
     try checkTextMatchingAndFilters()
     try checkWaitPredicates()
     try printObserveOptionKeys()
@@ -438,6 +441,168 @@ import Carbon.HIToolbox
     }
     precondition(watches.count == 2)
     print("Passed surface sleep settle watch arming")
+  }
+
+  private static func checkCloseSheetConfirmation() {
+    let buttons = [
+      CloseSheetButton(id: 1, title: "Cancel"),
+      CloseSheetButton(id: 2, title: "Close All"),
+    ]
+    precondition(
+      selectCloseSheetConfirmation(
+        sheetRole: kAXSheetRole, buttons: buttons, complete: true, cancelId: 1) == 2)
+    precondition(
+      selectCloseSheetConfirmation(
+        sheetRole: kAXSheetRole, buttons: buttons, complete: false, cancelId: 1) == nil)
+    precondition(
+      selectCloseSheetConfirmation(
+        sheetRole: kAXPopoverRole, buttons: buttons, complete: true, cancelId: 1) == nil)
+    precondition(
+      selectCloseSheetConfirmation(
+        sheetRole: kAXSheetRole,
+        buttons: [CloseSheetButton(id: 1, title: "Close"), CloseSheetButton(id: 2, title: "Leave")],
+        complete: true, cancelId: nil) == nil)
+  }
+
+  private static func checkBrowserMetadata() async throws {
+    let tinySnapshot = try axWalkLimits(["maxDepth": 1, "maxElements": 1])
+    var scan = BrowserScan(maxDepth: tinySnapshot.maxDepth)
+    for pid in 1...4000 {
+      precondition(scan.admit(AXUIElementCreateApplication(pid_t(pid)), depth: 24))
+    }
+    precondition(scan.admit(AXUIElementCreateApplication(2), depth: 24))
+    precondition(!scan.truncated && scan.walked.isEmpty)
+    scan.webAreaUrls = ["https://example.com/"]
+    precondition(scan.result(document: nil)["urlSource"] as? String == "AXURL")
+    precondition(!scan.admit(AXUIElementCreateApplication(4001), depth: 1))
+    precondition(scan.truncated && scan.result(document: nil)["url"] is NSNull)
+    precondition(scan.result(document: "https://example.com/")["urlSource"] as? String == "AXDocument")
+
+    let frame = CGRect(x: -1210, y: 88, width: 1024, height: 768)
+    let target = BrowserWindowSignature(index: 2, bounds: frame, url: "https://example.com/", title: "Example")
+    let firstOnScreen = BrowserWindowSignature(index: 1, bounds: frame, url: target.url, title: target.title)
+    let moved = BrowserWindowSignature(
+      index: 2, bounds: frame.offsetBy(dx: 8, dy: 0), url: target.url, title: target.title)
+    let otherTab = BrowserWindowSignature(index: 2, bounds: frame, url: "https://other.example/", title: target.title)
+    let renamed = BrowserWindowSignature(index: 2, bounds: frame, url: target.url, title: "Other")
+    let rounded = BrowserWindowSignature(
+      index: 2, bounds: frame.offsetBy(dx: 1, dy: -1), url: target.url, title: target.title)
+    let match = try correlatedBrowserWindow(target, [otherTab, rounded])
+    precondition(match == 1)
+    do {
+      _ = try correlatedBrowserWindow(target, [firstOnScreen, moved, otherTab, renamed])
+      preconditionFailure("A changed index, bounds, URL or title must refuse correlation.")
+    } catch let error as RPCError {
+      precondition(error.code == .targetChanged)
+    }
+    do {
+      _ = try correlatedBrowserWindow(target, [target, rounded])
+      preconditionFailure("An ambiguous browser window must refuse correlation.")
+    } catch let error as RPCError {
+      precondition(error.code == .ambiguousTarget)
+    }
+    do {
+      // The hidden scripting window can claim index 1 while the intended window is first only on-screen.
+      _ = try correlatedBrowserWindow(firstOnScreen, [firstOnScreen, target])
+      preconditionFailure("Different scripting indices cannot disambiguate otherwise identical windows across Spaces.")
+    } catch let error as RPCError {
+      precondition(error.code == .ambiguousTarget)
+    }
+
+    // Chromium AXTitle includes a browser/profile suffix while AppleScript pName and kCGWindowName use native NSWindow.title.
+    let chromiumWithNative = BrowserWindowSignature(
+      index: 2, bounds: frame, url: target.url,
+      title: "Example - Google Chrome - Personal", nativeTitle: "Example")
+    let chromiumWithoutNative = BrowserWindowSignature(
+      index: 2, bounds: frame, url: target.url,
+      title: "Example - Google Chrome - Personal", nativeTitle: nil)
+    let nativeCandidate = BrowserWindowSignature(
+      index: 2, bounds: frame, url: target.url, title: "Example")
+    let axOnlyCandidate = BrowserWindowSignature(
+      index: 2, bounds: frame, url: target.url, title: "Example - Google Chrome - Personal")
+    let emptyCandidate = BrowserWindowSignature(
+      index: 2, bounds: frame, url: target.url, title: "")
+    let nativeMatch = try correlatedBrowserWindow(chromiumWithNative, [otherTab, nativeCandidate])
+    precondition(nativeMatch == 1)
+    let fallbackMatch = try correlatedBrowserWindow(chromiumWithoutNative, [otherTab, nativeCandidate])
+    precondition(fallbackMatch == 1)
+    // Audio-decorated NSWindow.title ("Example 🔊") with AXTitle ("Example - Audio playing - Google Chrome")
+    // correlates via activeTabTitle when kCGWindowName is unavailable, and RTL/localized suffix works too.
+    let chromiumAudioAX = BrowserWindowSignature(
+      index: 2, bounds: frame, url: target.url,
+      title: "Example - Audio playing - Google Chrome", nativeTitle: nil)
+    let audioCandidate = BrowserWindowSignature(
+      index: 2, bounds: frame, url: target.url, title: "Example \u{1F50A}", activeTabTitle: "Example")
+    let audioMatch = try correlatedBrowserWindow(chromiumAudioAX, [otherTab, audioCandidate])
+    precondition(audioMatch == 1)
+    let chromiumRtlAX = BrowserWindowSignature(
+      index: 2, bounds: frame, url: target.url,
+      title: "Google Chrome - Example", nativeTitle: nil)
+    let rtlMatch = try correlatedBrowserWindow(chromiumRtlAX, [otherTab, nativeCandidate])
+    precondition(rtlMatch == 1)
+    // Browser scripting work budget caps at 4s (30s for consent prompt) and honors remaining
+    // request-wide timeoutMs budget across multi-step batches.
+    let t0 = DispatchTime(uptimeNanoseconds: 10_000_000_000)
+    precondition(browserWorkBudgetMs(prompt: false, requestDeadline: nil, now: t0) == 4_000)
+    precondition(browserWorkBudgetMs(prompt: true, requestDeadline: nil, now: t0) == 30_000)
+    let d2000 = requestWorkDeadline(2_000, now: t0)
+    precondition(browserWorkBudgetMs(prompt: false, requestDeadline: d2000, now: t0) == 1_500)
+    // After 1,200 ms elapsed in an earlier step, only 300 ms remains on the request deadline.
+    precondition(
+      browserWorkBudgetMs(prompt: false, requestDeadline: d2000, now: t0 + .milliseconds(1_200))
+        == 300)
+    // Once the request deadline is reached, refuse before dispatching browser work.
+    precondition(
+      browserWorkBudgetMs(prompt: false, requestDeadline: d2000, now: t0 + .milliseconds(1_500))
+        == nil)
+    precondition(
+      browserWorkBudgetMs(prompt: false, requestDeadline: requestWorkDeadline(400, now: t0), now: t0)
+        == 300)
+    precondition(
+      browserWorkBudgetMs(
+        prompt: false, requestDeadline: requestWorkDeadline(10_000, now: t0), now: t0) == 4_000)
+    let (expiredResult, expiredSent) = await browserWork(
+      requestDeadline: DispatchTime.now() - .milliseconds(10)
+    ) { _ in
+      preconditionFailure("Expired request deadline must refuse before running browser work.")
+    }
+    precondition(!expiredSent)
+    if case .failure(let err as RPCError) = expiredResult {
+      precondition(err.code == .actionFailed)
+    } else {
+      preconditionFailure("Expected pre-dispatch actionFailed error for expired request deadline.")
+    }
+    do {
+      _ = try correlatedBrowserWindow(chromiumWithNative, [axOnlyCandidate])
+      preconditionFailure("When kCGWindowName is present, correlation must require exact native title equality.")
+    } catch let error as RPCError {
+      precondition(error.code == .targetChanged)
+    }
+    do {
+      _ = try correlatedBrowserWindow(chromiumWithoutNative, [emptyCandidate, renamed])
+      preconditionFailure("Empty or mismatched native titles must not match a suffixed Chromium AXTitle.")
+    } catch let error as RPCError {
+      precondition(error.code == .targetChanged)
+    }
+    do {
+      let otherSpaceNative = BrowserWindowSignature(
+        index: 1, bounds: frame, url: target.url, title: "Example")
+      _ = try correlatedBrowserWindow(chromiumWithoutNative, [otherSpaceNative, nativeCandidate])
+      preconditionFailure("Suffixed Chromium AXTitle correlation must still reject ambiguous windows across Spaces.")
+    } catch let error as RPCError {
+      precondition(error.code == .ambiguousTarget)
+    }
+    print("Passed offline browser scan and window correlation")
+  }
+
+  private static func checkRemoteViewDiagnostics() {
+    precondition(remoteViewDescription(role: kAXWindowRole, pid: 42)
+      == "Window containing a remote/out-of-process view (pid 42)")
+    for role in [kAXSheetRole, kAXPopoverRole] {
+      precondition(remoteViewDescription(role: role, pid: 42)
+        == "Out-of-process XPC sheet (remote pid 42)")
+    }
+    print("Passed remote sheet and window diagnostics")
   }
 
   private static func checkElementProcessPins() throws {
@@ -1101,6 +1266,23 @@ import Carbon.HIToolbox
     precondition((nonTimeoutTruncatedDiff.data["removed"] as? [Object])?.count == 2)
     precondition(nonTimeoutTruncatedDiff.data["removalsUnknown"] == nil)
     precondition(nonTimeoutTruncatedDiff.text.contains("AX diff: 0 added, 2 removed, 0 changed"))
+
+    // Window close confirmation must not report closed on inconclusive CG lookup while AX is valid.
+    precondition(
+      !isWindowCloseConfirmed(axRoleError: .success, cgLookup: .unavailable, expectedPid: 42),
+      "Inconclusive CG lookup must not confirm closure")
+    precondition(
+      !isWindowCloseConfirmed(axRoleError: .success, cgLookup: .owned(42), expectedPid: 42),
+      "Same-PID CG owner must not confirm closure")
+    precondition(
+      isWindowCloseConfirmed(axRoleError: .success, cgLookup: .owned(99), expectedPid: 42),
+      "Different-PID CG owner confirms closure")
+    precondition(
+      isWindowCloseConfirmed(axRoleError: .success, cgLookup: .absent, expectedPid: 42),
+      "Authoritative CG absence confirms closure")
+    precondition(
+      isWindowCloseConfirmed(axRoleError: .invalidUIElement, cgLookup: .unavailable, expectedPid: 42),
+      "AX invalidation confirms closure even when CG lookup is unavailable")
 
     print("Passed offline timed-out AX diff checks")
   }
