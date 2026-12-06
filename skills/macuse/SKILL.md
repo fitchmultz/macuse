@@ -89,8 +89,8 @@ Zero cursor movement, zero app activation, zero key-window change — safe even 
 
 - `press` (`{ type: "press", ref }`) — Native `AXPress`.
 - `action` (`{ type: "action", ref, name }`) — `AXPress` or any action listed in the element's `actions` array.
-- `set_value` (`{ type: "set_value", ref, value }`) — Replaces a non-secure settable field's scalar string/number value and verifies exact readback automatically. Refuses `AXSecureTextField`.
-- `set_selected_text` (`{ type: "set_selected_text", ref, text }`) — Replaces the current selection inside a non-secure settable field. Refuses `AXSecureTextField`.
+- `set_value` (`{ type: "set_value", ref, value, verify?: "exact"|"normalized"|"changed"|"none" }`) — Replaces a settable field's scalar string/number value and verifies readback (default `"exact"`). Inside `AXWebArea`, `"exact"` automatically tolerates invisible `\uFEFF`/`\u200B` markers and `\r\n`→`\n` (`readbackMatched: "normalized"`, bounded `actualValue`) while failing closed on any visible difference with bounded `actual` in `verification_failed`. Use `"normalized"` (trims whitespace, strips `\uFEFF`/`\u200B`, normalizes `\r\n`→`\n`, matches bool/1-0), `"changed"` (for fields that reformat values such as currency/phone masks), or `"none"` (skip readback). On `AXSecureTextField`, writes strings and verifies character count only without exposing plaintext (`secure: true`).
+- `set_selected_text` (`{ type: "set_selected_text", ref, text }`) — Replaces the current selection inside a settable field without reading back plaintext (works on settable `AXSecureTextField` while reads stay redacted).
 - `set_selected_range` (`{ type: "set_selected_range", ref, location, length }`) — Sets the UTF-16 selection/caret range (`AXSelectedTextRange`) with exact readback verification; pair with `set_selected_text` for surgical background edits. Refuses `AXSecureTextField`.
 - `select_rows` (`{ type: "select_rows", ref, rowRefs }`) — Selects rows in a table/outline (`AXSelectedRows`, or exact per-row `AXSelected` replacement fallback when `AXSelectedRows` is readable; refuses with `unsupported_action` if exact replacement is unavailable) and verifies readback; pass `rowRefs: []` to clear selection.
 - `set_disclosing` (`{ type: "set_disclosing", ref, disclosing }`) — Expands (`true`) or collapses (`false`) an outline row (`AXDisclosing`) with exact readback verification.
@@ -152,5 +152,5 @@ Use `macuse_observe` with `screenshot: true` and/or `ocr: true` for Canvas, Elec
   - `ambiguous_target` — Pin one `windowId` or `pid` from the returned candidates.
   - `stale_snapshot` / `target_changed` — Window, document, process birth token, frame, or element changed (16 snapshots retained); re-observe before acting.
   - `focus_required` — Drop to Rung 1 (`press`/`set_value`), use `agent_browser` for web pages, or pass `allowFocus: true` if interrupting focus is authorized.
-  - `verification_failed` — `set_value` readback differed or `focusWindow` could not verify focus; inspect fresh state before retrying.
+  - `verification_failed` — `set_value` readback differed (check `error.details.actual` or `actualRedacted` for secure fields; use `verify: "normalized"`, `"changed"`, or `"none"` when a control reformats input) or `focusWindow` could not verify focus; inspect fresh state before retrying.
 - **Honest reporting:** Report the pinned target, dispatched actions, verified final state, any `focusChanged: true`, saved artifacts, and any uncertain outcomes. Never hide a focus switch.
