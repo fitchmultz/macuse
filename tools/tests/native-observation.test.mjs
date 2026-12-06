@@ -8,6 +8,7 @@ import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { isObject } from "../../lib/guards.mjs";
+import { observeOptionProperties } from "../../lib/tools.mjs";
 
 const exec = promisify(execFile);
 /** @param {string} relative */
@@ -48,6 +49,26 @@ nodeTest(
       /Passed pre-dispatch act validation: refs, diff baseline identity, and snapshot target/u,
     );
     assert.match(stdout, /Passed surface sleep settle watch arming/u);
+    assert.match(
+      stdout,
+      /Passed offline text matching, AXFilter, and AXProjection equality checks/u,
+    );
+    assert.match(stdout, /Passed offline WaitPredicate matchMode and strict validation checks/u);
+    const keysMatch = /^OBSERVE_OPTION_KEYS=(.+)$/mu.exec(stdout);
+    assert.ok(keysMatch?.[1] !== undefined, "missing OBSERVE_OPTION_KEYS output from Swift");
+    const swiftKeys = /** @type {unknown} */ (JSON.parse(keysMatch[1]));
+    assert.ok(isObject(swiftKeys));
+    const expectedAllowed = Object.keys(observeOptionProperties).sort();
+    const nonAxKeys = new Set([
+      "includeBrowserMetadata",
+      "cropRef",
+      "cropRect",
+      "annotate",
+      "snapshotId",
+    ]);
+    const expectedAx = expectedAllowed.filter((key) => !nonAxKeys.has(key));
+    assert.deepEqual(swiftKeys.allowed, expectedAllowed);
+    assert.deepEqual(swiftKeys.ax, expectedAx);
   },
 );
 
@@ -148,6 +169,44 @@ nodeTest(
           action: sleep,
           observeAfter: false,
           observeOptions: { annotate: true },
+        },
+        code: "invalid_argument",
+      },
+      {
+        params: {
+          ...approval,
+          windowId: 7,
+          action: sleep,
+          observeAfter: false,
+          observeOptions: { role: "AXButton" },
+        },
+        code: "invalid_argument",
+      },
+      {
+        params: {
+          ...approval,
+          windowId: 7,
+          action: sleep,
+          observeAfter: false,
+          observeOptions: { matchMode: "exact" },
+        },
+        code: "invalid_argument",
+      },
+      {
+        params: {
+          ...approval,
+          windowId: 7,
+          action: sleep,
+          observeOptions: { role: "" },
+        },
+        code: "invalid_argument",
+      },
+      {
+        params: {
+          ...approval,
+          windowId: 7,
+          action: sleep,
+          observeOptions: { matchMode: "regex" },
         },
         code: "invalid_argument",
       },

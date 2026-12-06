@@ -160,15 +160,80 @@ extension CGRect {
     return local.isMeasurable ? local : nil
   }
 }
+enum TextMatchMode: String {
+  case contains, exact, prefix
+
+  init(_ raw: Any?) throws {
+    guard let raw else {
+      self = .contains
+      return
+    }
+    guard let value = raw as? String, let mode = Self(rawValue: value) else {
+      throw RPCError(.invalidArgument, "matchMode must be contains, exact, or prefix.")
+    }
+    self = mode
+  }
+}
+
+func matchesText(
+  _ candidates: [String?], query: String, mode: TextMatchMode, caseSensitive: Bool = false
+) -> Bool {
+  guard !query.isEmpty else { return false }
+  return candidates.contains { candidate in
+    guard let candidate else { return false }
+    switch mode {
+    case .contains:
+      return caseSensitive
+        ? candidate.contains(query)
+        : candidate.localizedCaseInsensitiveContains(query)
+    case .exact:
+      return caseSensitive
+        ? candidate == query
+        : candidate.localizedCaseInsensitiveCompare(query) == .orderedSame
+    case .prefix:
+      return caseSensitive
+        ? candidate.hasPrefix(query)
+        : candidate.range(of: query, options: [.caseInsensitive, .anchored]) != nil
+    }
+  }
+}
+
+struct AXFilter: Equatable {
+  let query: String?, role: String?, matchMode: TextMatchMode
+
+  init(_ p: Object) throws {
+    query = try p["query"].map { _ in try p.string("query") }
+    if let role = try p["role"].map({ _ in try p.string("role") }) {
+      guard !role.isEmpty else {
+        throw RPCError(.invalidArgument, "role must be a non-empty string.")
+      }
+      self.role = role
+    } else {
+      self.role = nil
+    }
+    matchMode = try TextMatchMode(p["matchMode"])
+  }
+
+  func matches(role: String, candidates: [String?]) -> Bool {
+    if let wantedRole = self.role, wantedRole != role { return false }
+    guard let query else { return true }
+    return matchesText(candidates, query: query, mode: matchMode, caseSensitive: false)
+  }
+}
+
 struct AXProjection: Equatable {
-  let compact: Bool, interactiveOnly: Bool, includeBounds: Bool, query: String?, maxDepth: Int,
-    maxElements: Int
+  let compact: Bool, interactiveOnly: Bool, includeBounds: Bool, filter: AXFilter,
+    maxDepth: Int, maxElements: Int
+
+  var query: String? { filter.query }
+  var role: String? { filter.role }
+  var matchMode: TextMatchMode { filter.matchMode }
 
   init(_ p: Object) throws {
     self.compact = try p.flag("compact", true)
     self.interactiveOnly = try p.flag("interactiveOnly")
     self.includeBounds = try p.flag("includeBounds")
-    self.query = p["query"] as? String
+    self.filter = try AXFilter(p)
     let (maxDepth, maxElements) = try axWalkLimits(p)
     self.maxDepth = maxDepth
     self.maxElements = maxElements
@@ -555,13 +620,31 @@ final class SnapshotStore {
   }
 }
 struct WaitPredicate {
-  let kind: String, role: String?, title: String?, text: String?, value: Any?
+  private static let elementKinds: Set<String> = [
+    "element_present", "element_absent", "element_value", "element_enabled",
+  ]
+
+  let kind: String, role: String?, title: String?, text: String?, matchMode: TextMatchMode,
+    value: Any?
 
   init(_ condition: Object, kind: String) throws {
     self.kind = kind
     role = try condition["role"].map { _ in try condition.string("role") }
     title = try condition["title"].map { _ in try condition.string("title") }
-    text = condition["text"] as? String
+    text = try condition["text"].map { _ in try condition.string("text") }
+    if condition["matchMode"] != nil {
+      guard Self.elementKinds.contains(kind) else {
+        throw RPCError(
+          .invalidArgument,
+          "condition.matchMode is only supported for element_* wait conditions.")
+      }
+      guard text != nil else {
+        throw RPCError(.invalidArgument, "condition.matchMode requires condition.text.")
+      }
+      matchMode = try TextMatchMode(condition["matchMode"])
+    } else {
+      matchMode = .contains
+    }
     value = condition["value"]
     if kind == "element_value", value == nil {
       throw RPCError(.invalidArgument, "element_value needs value.")
@@ -575,7 +658,8 @@ struct WaitPredicate {
   func matches(title: String?, desc: String?, id: String?, value: Any?, enabled: Bool?) -> Bool {
     if let wanted = self.title, wanted != title { return false }
     if let text,
-      ![title, desc, id, value as? String].contains(where: { $0?.contains(text) == true })
+      !matchesText(
+        [title, desc, id, value as? String], query: text, mode: matchMode, caseSensitive: true)
     {
       return false
     }
@@ -782,6 +866,8 @@ private struct Tree {
     if let predicate {
       projectedCount += 1
       if !predicate.accepts(role: role) { return true }
+    } else if let wantedRole = projection.role, role != wantedRole {
+      return false
     }
     let title = ax(el, kAXTitleAttribute) as? String
     let subrole = ax(el, kAXSubroleAttribute) as? String
@@ -825,12 +911,11 @@ private struct Tree {
       projection.compact && childCount == 1 && anonymous && !interactive && !isFocused
       && !notificationContainer
       && ["AXGroup", "AXSplitGroup", "AXScrollArea"].contains(role)
-    let strings = [title, desc, id, role, subrole, value.map { String(describing: $0) }]
-      .compactMap { $0 }
     let visible =
       !wrapper && (!projection.interactiveOnly || interactive)
-      && (projection.query.map { q in strings.contains { $0.localizedCaseInsensitiveContains(q) } }
-        ?? true)
+      && projection.filter.matches(
+        role: role,
+        candidates: [title, desc, id, role, subrole, value.map { String(describing: $0) }])
     if visible {
       if predicate == nil { projectedCount += 1 }
       let ref = "e\(refOffset + records.count + 1)"
@@ -1091,7 +1176,7 @@ private func extrasSnapshot(_ p: Object) throws -> SurfaceObservation {
   guard (1...2000).contains(limit) else {
     throw RPCError(.invalidArgument, "maxElements must be 1...2000.")
   }
-  let query = p["query"] as? String
+  let filter = try AXFilter(p)
   var (owners, unavailable) = try Discovery().extrasOwners(p)
   var records = [Object]()
   var refs = [String: SurfaceItem]()
@@ -1102,13 +1187,14 @@ private func extrasSnapshot(_ p: Object) throws -> SurfaceObservation {
     do {
       for el in try extrasItems(under: owner.root) {
         let role = kAXMenuBarItemRole
+        if let wantedRole = filter.role, wantedRole != role { continue }
         let title = try readAX(el, kAXTitleAttribute) as? String
         let description = axDescription(el)
         let identifier = try readAX(el, kAXIdentifierAttribute) as? String
         let subrole = try readAX(el, kAXSubroleAttribute) as? String
-        if let query,
-          ![title, description, identifier, role, subrole, owner.appName, owner.bundleId]
-            .contains(where: { $0?.localizedCaseInsensitiveContains(query) == true })
+        if !filter.matches(
+          role: role,
+          candidates: [title, description, identifier, role, subrole, owner.appName, owner.bundleId])
         {
           continue
         }
@@ -1156,7 +1242,7 @@ private func dockSnapshot(_ p: Object) throws -> SurfaceObservation {
   guard (1...2000).contains(limit) else {
     throw RPCError(.invalidArgument, "maxElements must be 1...2000.")
   }
-  let query = p["query"] as? String
+  let filter = try AXFilter(p)
   let dock = try Discovery().dockApp()
   let pid = dock.processIdentifier
   let birth = try processBirthToken(pid: pid)
@@ -1177,6 +1263,7 @@ private func dockSnapshot(_ p: Object) throws -> SurfaceObservation {
     for el in try childrenAX(list) {
       guard try readAX(el, kAXRoleAttribute) as? String == kAXDockItemRole else { continue }
       let role = kAXDockItemRole
+      if let wantedRole = filter.role, wantedRole != role { continue }
       let subrole = try readAX(el, kAXSubroleAttribute) as? String
       let title = try readAX(el, kAXTitleAttribute) as? String
       let badge = dockBadge(el)
@@ -1186,10 +1273,7 @@ private func dockSnapshot(_ p: Object) throws -> SurfaceObservation {
       let enabled = try readAX(el, kAXEnabledAttribute) as? Bool
       let actions = actionNames(el)
       if interactiveOnly && actions.isEmpty { continue }
-      if let query,
-        ![title, subrole, role, badge, url]
-          .contains(where: { $0?.localizedCaseInsensitiveContains(query) == true })
-      {
+      if !filter.matches(role: role, candidates: [title, subrole, role, badge, url]) {
         continue
       }
       guard records.count < limit else {
@@ -1349,7 +1433,7 @@ private func menusSnapshot(_ p: Object) throws -> SurfaceObservation {
   let (maxDepth, limit) = try axWalkLimits(p)
   let bounds = try p.flag("includeBounds")
   let interactiveOnly = try p.flag("interactiveOnly")
-  let query = p["query"] as? String
+  let filter = try AXFilter(p)
   let discovery = Discovery()
   let targets = try discovery.menuTargets(p)
   let singleTarget = p["pid"] != nil || p["app"] != nil
@@ -1370,12 +1454,12 @@ private func menusSnapshot(_ p: Object) throws -> SurfaceObservation {
     let menuSubrole = ax(menuEl, kAXSubroleAttribute) as? String
     let menuEnabled = ax(menuEl, kAXEnabledAttribute) as? Bool
     let menuActions = actionNames(menuEl)
-    let menuMatchesQuery =
-      query.map { q in
-        [menuTitle, menuDesc, menuId, kAXMenuRole, menuSubrole, owner.appName, owner.bundleId]
-          .contains { $0?.localizedCaseInsensitiveContains(q) == true }
-      } ?? true
-    if !interactiveOnly && menuMatchesQuery {
+    let menuMatches = filter.matches(
+      role: kAXMenuRole,
+      candidates: [
+        menuTitle, menuDesc, menuId, kAXMenuRole, menuSubrole, owner.appName, owner.bundleId,
+      ])
+    if !interactiveOnly && menuMatches {
       if records.count >= limit {
         truncated = true
         return
@@ -1429,14 +1513,13 @@ private func menusSnapshot(_ p: Object) throws -> SurfaceObservation {
         }
       let hasSubmenu = subMenu != nil
       let isInteractive = !actions.isEmpty || enabled != false
-      let matchesQuery =
-        query.map { q in
-          [
-            title, desc, id, kAXMenuItemRole, subrole, owner.appName, owner.bundleId, markChar,
-            cmdChar,
-          ].contains { $0?.localizedCaseInsensitiveContains(q) == true }
-        } ?? true
-      if (!interactiveOnly || isInteractive) && matchesQuery {
+      let matchesFilter = filter.matches(
+        role: kAXMenuItemRole,
+        candidates: [
+          title, desc, id, kAXMenuItemRole, subrole, owner.appName, owner.bundleId, markChar,
+          cmdChar,
+        ])
+      if (!interactiveOnly || isInteractive) && matchesFilter {
         if records.count >= limit {
           truncated = true
           return
@@ -1762,16 +1845,18 @@ func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
   return (id, try store.get(id).requireWindow())
 }
 
-private let allowedObserveOptionKeys: Set<String> = [
-  "compact", "interactiveOnly", "includeBounds", "query", "rootRef", "snapshotId",
-  "textRange", "diffFromSnapshotId", "maxDepth", "maxElements", "enableManualAX",
-  "includeBrowserMetadata", "cropRef", "cropRect", "annotate",
+let allowedObserveOptionKeys: Set<String> = [
+  "compact", "interactiveOnly", "includeBounds", "query", "role", "matchMode",
+  "rootRef", "snapshotId", "textRange", "diffFromSnapshotId", "maxDepth", "maxElements",
+  "enableManualAX", "includeBrowserMetadata", "cropRef", "cropRect", "annotate",
 ]
 
-private let axObserveOptionKeys: Set<String> = [
-  "compact", "interactiveOnly", "includeBounds", "query", "rootRef",
-  "textRange", "diffFromSnapshotId", "maxDepth", "maxElements", "enableManualAX",
+private let nonAxObserveOptionKeys: Set<String> = [
+  "includeBrowserMetadata", "cropRef", "cropRect", "annotate", "snapshotId",
 ]
+
+let axObserveOptionKeys: Set<String> = allowedObserveOptionKeys.subtracting(
+  nonAxObserveOptionKeys)
 
 private let topLevelScreenshotKeys = [
   "screenshotFormat", "screenshotQuality", "maxImageDimension", "saveImagePath",
@@ -1880,7 +1965,6 @@ struct ActObservePlan {
     if let surface {
       try validateSurfaceObserveArgs(surface.scope, obs)
       _ = try AXProjection(obs)
-      if obs["query"] != nil { _ = try obs.string("query") }
       return
     }
     let scope = obs["scope"] as? String ?? "window"
@@ -1891,7 +1975,6 @@ struct ActObservePlan {
     let textRange = try TextRangeRequest(obs)
     let baseline = try diffBaseline(obs, store)
     let projection = try AXProjection(obs)
-    if obs["query"] != nil { _ = try obs.string("query") }
     var rootEntry: StoredElement?
     if let textRange {
       let prior = try store.get(textRange.snapshotId).requireWindow()

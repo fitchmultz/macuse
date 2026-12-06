@@ -10,6 +10,7 @@ import {
   arrayField,
   booleanField,
   clipInline,
+  clipLiteralInline,
   countImageBlocks,
   extractMacuseMeta,
   extractTextBlocks,
@@ -125,19 +126,41 @@ const textRangeCallLabel = (args: Evidence | undefined): string | undefined => {
   return ref === undefined ? `text ${slice}` : `text ${ref} ${slice}`;
 };
 
+const queryCallLabel = (text: string | undefined, matchMode: string | undefined): string => {
+  if (text === undefined) {
+    return "";
+  }
+  const quoted = JSON.stringify(clipLiteralInline(text, 24));
+  return matchMode === "exact" || matchMode === "prefix" ? `${matchMode}:${quoted}` : quoted;
+};
+
+const surfaceCallLabel = (args: Evidence | undefined): string => {
+  const scope = stringField(args, "scope");
+  return scope === undefined ? "" : (surfaceLabels[scope]?.call ?? "");
+};
+
+const observeFilterLabel = (args: Evidence | undefined): string =>
+  [
+    stringField(args, "role"),
+    queryCallLabel(stringField(args, "query"), stringField(args, "matchMode")),
+  ]
+    .filter(Boolean)
+    .join(" ");
+
 const observeOperation = (args: Evidence | undefined): string => {
+  const filter = observeFilterLabel(args);
   if (stringField(args, "diffFromSnapshotId") !== undefined) {
-    return "AX diff";
+    return filter === "" ? "AX diff" : `AX diff ${filter}`;
   }
   const textSlice = textRangeCallLabel(args);
   if (textSlice !== undefined) {
-    return textSlice;
+    return filter !== "" && args?.includeAx !== false ? `${textSlice} ${filter}` : textSlice;
   }
   const scope = stringField(args, "scope");
   if (scope === "clipboard") {
     return `clipboard · ${stringField(recordField(args, "clipboard"), "format") ?? "read"}`;
   }
-  return scope === undefined ? "" : (surfaceLabels[scope]?.call ?? "");
+  return [surfaceCallLabel(args), filter].filter(Boolean).join(" ");
 };
 
 const callOperation = (args: Evidence | undefined, action: Evidence | undefined): string => {
@@ -148,7 +171,12 @@ const callOperation = (args: Evidence | undefined, action: Evidence | undefined)
   }
   const condition = recordField(args, "condition");
   if (condition !== undefined) {
-    return [observeOperation(args), stringField(condition, "kind"), stringField(condition, "role")]
+    return [
+      surfaceCallLabel(args),
+      stringField(condition, "kind"),
+      stringField(condition, "role"),
+      queryCallLabel(stringField(condition, "text"), stringField(condition, "matchMode")),
+    ]
       .filter(Boolean)
       .join(" ");
   }
@@ -168,7 +196,7 @@ const formatCall = (name: string, args: Evidence | undefined, theme: Theme): str
   return [
     theme.fg("toolTitle", theme.bold(name)),
     targetText === "" ? "" : theme.fg("accent", targetText),
-    operation === "" ? "" : theme.fg("muted", clipInline(operation, 36)),
+    operation === "" ? "" : theme.fg("muted", clipInline(operation, 48)),
     ...callBadges(args, theme),
   ]
     .filter(Boolean)

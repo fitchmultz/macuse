@@ -1240,7 +1240,7 @@ nodeTest(
 nodeTest(
   "act.observeOptions shares the canonical observe option schema without target or scope overrides",
   async () => {
-    const { tools } = await import("../../lib/tools.mjs");
+    const { observeOptionProperties, tools } = await import("../../lib/tools.mjs");
     const observe = tools.find((spec) => spec.name === "macuse_observe");
     const act = tools.find((spec) => spec.name === "macuse_act");
     assert.ok(observe && act);
@@ -1248,25 +1248,12 @@ nodeTest(
     assert.ok(isObject(observeOptions) && isObject(observeOptions.properties));
     assert.equal(observeOptions.type, "object");
     assert.equal(observeOptions.additionalProperties, false);
-    const expectedKeys = [
-      "annotate",
-      "compact",
-      "cropRect",
-      "cropRef",
-      "diffFromSnapshotId",
-      "enableManualAX",
-      "includeBounds",
-      "includeBrowserMetadata",
-      "interactiveOnly",
-      "maxDepth",
-      "maxElements",
-      "query",
-      "rootRef",
-      "snapshotId",
-      "textRange",
-    ];
+    const expectedKeys = Object.keys(observeOptionProperties).sort();
+    assert.ok(expectedKeys.includes("role"));
+    assert.ok(expectedKeys.includes("matchMode"));
     assert.deepEqual(Object.keys(observeOptions.properties).sort(), expectedKeys);
     for (const key of expectedKeys) {
+      assert.deepEqual(observeOptions.properties[key], observeOptionProperties[key], key);
       assert.deepEqual(observeOptions.properties[key], observe.inputSchema.properties[key], key);
     }
     for (const forbidden of [
@@ -1298,6 +1285,9 @@ nodeTest(
       { interactiveOnly: true },
       { includeBounds: true },
       { query: "Save" },
+      { role: "AXButton" },
+      { matchMode: "exact" },
+      { role: "AXButton", query: "Save", matchMode: "prefix" },
       { rootRef: "e2" },
       { rootRef: "e4", textRange: { location: 0, length: 5 } },
       { diffFromSnapshotId: "snap-1" },
@@ -1381,6 +1371,8 @@ nodeTest(
       { ...base, observeAfter: false, observeOptions: { interactiveOnly: true } },
       { ...base, observeAfter: false, observeOptions: { includeBounds: true } },
       { ...base, observeAfter: false, observeOptions: { query: "Save" } },
+      { ...base, observeAfter: false, observeOptions: { role: "AXButton" } },
+      { ...base, observeAfter: false, observeOptions: { matchMode: "exact" } },
       { ...base, snapshotId: "snap-1", observeAfter: false, observeOptions: { rootRef: "e2" } },
       {
         ...base,
@@ -1393,6 +1385,12 @@ nodeTest(
       { ...base, observeAfter: false, observeOptions: { maxElements: 100 } },
       { ...base, observeAfter: false, observeOptions: { enableManualAX: true } },
       { ...base, observeAfter: false, observeOptions: { annotate: true } },
+      // Invalid role and matchMode filter values
+      { ...base, observeOptions: { role: "" } },
+      { ...base, observeOptions: { role: 42 } },
+      { ...base, observeOptions: { matchMode: "regex" } },
+      { ...base, observeOptions: { matchMode: "" } },
+      { ...base, observeOptions: { matchMode: true } },
       // Cross-field validation failures
       { ...base, observeOptions: { cropRef: "e2" } },
       { ...base, snapshotId: "snap-1", observeOptions: { cropRef: "e2", snapshotId: "" } },
@@ -1472,5 +1470,128 @@ nodeTest(
       ),
       false,
     );
+  },
+);
+
+nodeTest(
+  "observe exposes and forwards role and matchMode across AX scopes and rejects invalid values",
+  async () => {
+    const { tools } = await import("../../lib/tools.mjs");
+    const observe = tools.find((spec) => spec.name === "macuse_observe");
+    const wait = tools.find((spec) => spec.name === "macuse_wait");
+    assert.ok(observe && wait);
+    const observeRole = observe.inputSchema.properties.role;
+    const observeMatchMode = observe.inputSchema.properties.matchMode;
+    assert.ok(isObject(observeRole) && isObject(observeMatchMode));
+    assert.equal(observeRole.type, "string");
+    assert.equal(observeRole.minLength, 1);
+    assert.deepEqual(observeMatchMode.enum, ["contains", "exact", "prefix"]);
+    assert.equal(observeMatchMode.default, "contains");
+    const waitCondition = wait.inputSchema.properties.condition;
+    assert.ok(isObject(waitCondition) && isObject(waitCondition.properties));
+    const waitMatchMode = waitCondition.properties.matchMode;
+    assert.ok(isObject(waitMatchMode));
+    assert.deepEqual(waitMatchMode.enum, ["contains", "exact", "prefix"]);
+
+    const { session, calls } = fixture({ snapshotId: "s", elements: [] });
+    const validInputs = [
+      { windowId: 7, role: "AXButton", query: "Save", matchMode: "exact" },
+      { windowId: 7, scope: "menubar", role: "AXMenuItem", query: "Export", matchMode: "prefix" },
+      { scope: "extras", role: "AXMenuBarItem", query: "Wi-Fi", matchMode: "contains" },
+      { scope: "dock", role: "AXDockItem", query: "Finder", matchMode: "exact" },
+      { scope: "notifications", role: "AXButton", query: "Reply", matchMode: "prefix" },
+      { scope: "menus", role: "AXMenuItem", query: "Copy", matchMode: "exact" },
+      { windowId: 7, query: "" },
+    ];
+    for (const input of validInputs) {
+      const result = await session.callTool("macuse_observe", input);
+      assert.equal(result.isError, false, JSON.stringify(result.content));
+    }
+    assert.deepEqual(
+      calls,
+      validInputs.map((params) => ({ method: "observe", params })),
+    );
+
+    const invalidSession = fixture({});
+    for (const invalid of [
+      { windowId: 7, role: "" },
+      { windowId: 7, role: 42 },
+      { windowId: 7, matchMode: "regex" },
+      { windowId: 7, matchMode: "" },
+      { windowId: 7, matchMode: true },
+      { ...clipboardRead, role: "AXButton" },
+      { ...clipboardRead, matchMode: "exact" },
+    ]) {
+      const result = await invalidSession.session.callTool("macuse_observe", invalid);
+      assert.equal(result.isError, true, JSON.stringify(invalid));
+      assert.equal(result.details.macuse.dispatched, false);
+      assert.equal(result.details.macuse.outcome, "not_dispatched");
+    }
+    assert.deepEqual(invalidSession.calls, []);
+  },
+);
+
+nodeTest(
+  "wait forwards condition.matchMode on element_* conditions with text and refuses invalid uses",
+  async () => {
+    const { session, calls } = fixture({ matched: true });
+    const validInputs = [
+      {
+        windowId: 7,
+        condition: { kind: "element_present", role: "AXButton", text: "Save", matchMode: "exact" },
+      },
+      {
+        windowId: 7,
+        condition: { kind: "element_absent", text: "Loading", matchMode: "prefix" },
+      },
+      {
+        scope: "menus",
+        pid: 42,
+        condition: { kind: "element_enabled", text: "Copy", matchMode: "contains" },
+      },
+      {
+        windowId: 7,
+        condition: {
+          kind: "element_value",
+          text: "status",
+          matchMode: "prefix",
+          value: "Ready",
+        },
+      },
+    ];
+    for (const input of validInputs) {
+      const result = await session.callTool("macuse_wait", input);
+      assert.equal(result.isError, false, JSON.stringify(result.content));
+    }
+    assert.deepEqual(
+      calls,
+      validInputs.map((params) => ({ method: "wait", params })),
+    );
+
+    const invalidSession = fixture({});
+    for (const invalid of [
+      { windowId: 7, condition: { kind: "element_present", matchMode: "exact" } },
+      { windowId: 7, condition: { kind: "element_present", title: "Save", matchMode: "exact" } },
+      {
+        windowId: 7,
+        condition: { kind: "element_present", text: "Save", matchMode: "regex" },
+      },
+      { windowId: 7, condition: { kind: "window_present", matchMode: "exact" } },
+      { windowId: 7, condition: { kind: "window_absent", matchMode: "prefix" } },
+      {
+        windowId: 7,
+        condition: { kind: "title_contains", text: "Report", matchMode: "exact" },
+      },
+      {
+        windowId: 7,
+        condition: { kind: "document_contains", text: "file://", matchMode: "prefix" },
+      },
+    ]) {
+      const result = await invalidSession.session.callTool("macuse_wait", invalid);
+      assert.equal(result.isError, true, JSON.stringify(invalid));
+      assert.equal(result.details.macuse.dispatched, false);
+      assert.equal(result.details.macuse.outcome, "not_dispatched");
+    }
+    assert.deepEqual(invalidSession.calls, []);
   },
 );

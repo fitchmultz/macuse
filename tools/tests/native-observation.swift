@@ -8,9 +8,20 @@ import Carbon.HIToolbox
     try checkElementProcessPins()
     try checkPreDispatchActValidation()
     try checkSurfaceSettleWatchArming()
+    try checkTextMatchingAndFilters()
+    try checkWaitPredicates()
+    try printObserveOptionKeys()
     print(
       "Passed primary, above, below and side-by-side display coordinates, AX state, shortcuts and Dock URLs"
     )
+  }
+
+  private static func printObserveOptionKeys() throws {
+    let payload = try JSONSerialization.data(withJSONObject: [
+      "allowed": allowedObserveOptionKeys.sorted(),
+      "ax": axObserveOptionKeys.sorted(),
+    ])
+    print("OBSERVE_OPTION_KEYS=" + String(decoding: payload, as: UTF8.self))
   }
 
   private static func expectRPCError(
@@ -195,6 +206,68 @@ import Carbon.HIToolbox
       try ActObservePlan(p).validatePreDispatch(
         topParams: p, target: [:], surface: nil, priorWindow: nil, store: store)
     }()
+
+    // 2b. observeOptions role and matchMode validation (window, diff projection, and surface).
+    try {
+      let p: Object = [
+        "windowId": 101,
+        "observeOptions": ["role": "AXButton", "query": "Save", "matchMode": "prefix"],
+      ]
+      let plan = try ActObservePlan(p)
+      precondition(plan.observeAfter)
+      try plan.validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: nil, store: store)
+    }()
+    expectRPCError(.invalidArgument, "observeOptions role with observeAfter false") {
+      _ = try ActObservePlan(["observeAfter": false, "observeOptions": ["role": "AXButton"]])
+    }
+    expectRPCError(.invalidArgument, "observeOptions matchMode with observeAfter false") {
+      _ = try ActObservePlan(["observeAfter": false, "observeOptions": ["matchMode": "exact"]])
+    }
+    expectRPCError(.invalidArgument, "observeOptions empty role") {
+      let p: Object = ["windowId": 101, "observeOptions": ["role": ""]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: nil, store: store)
+    }
+    expectRPCError(.invalidArgument, "observeOptions invalid matchMode") {
+      let p: Object = ["windowId": 101, "observeOptions": ["matchMode": "regex"]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: nil, store: store)
+    }
+    expectRPCError(.invalidArgument, "observeOptions diffFromSnapshotId role mismatch") {
+      let p: Object = [
+        "windowId": 101,
+        "observeOptions": ["diffFromSnapshotId": snapA, "role": "AXButton"],
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: nil, store: store)
+    }
+    expectRPCError(.invalidArgument, "observeOptions diffFromSnapshotId matchMode mismatch") {
+      let p: Object = [
+        "windowId": 101,
+        "observeOptions": ["diffFromSnapshotId": snapA, "matchMode": "exact"],
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetA, surface: nil, priorWindow: nil, store: store)
+    }
+    let surface = SurfaceSnapshot(scope: .menus, elements: [:], owners: [])
+    try {
+      let p: Object = [
+        "observeOptions": ["role": "AXMenuItem", "query": "Copy", "matchMode": "exact"]
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: [:], surface: surface, priorWindow: nil, store: store)
+    }()
+    expectRPCError(.invalidArgument, "surface observeOptions empty role") {
+      let p: Object = ["observeOptions": ["role": ""]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: [:], surface: surface, priorWindow: nil, store: store)
+    }
+    expectRPCError(.invalidArgument, "surface observeOptions invalid matchMode") {
+      let p: Object = ["observeOptions": ["matchMode": "regex"]]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: [:], surface: surface, priorWindow: nil, store: store)
+    }
 
     // 3. Conflicting top-level snapshotId vs explicit target windowId/pid.
     expectRPCError(.targetChanged, "conflicting snapshotId + windowId") {
@@ -393,5 +466,131 @@ import Carbon.HIToolbox
     precondition(
       extrasEmpty == #"[e2] Clock pid=43 "10:00""#,
       "Extras clean line: \(extrasEmpty)")
+  }
+
+  private static func expectInvalidArg(_ block: () throws -> Void, _ label: String) {
+    do {
+      try block()
+      preconditionFailure("Expected invalid_argument for \(label)")
+    } catch let error as RPCError {
+      precondition(
+        error.code == .invalidArgument,
+        "Expected invalid_argument for \(label), got \(error.code.rawValue)")
+    } catch {
+      preconditionFailure("Expected RPCError for \(label), got \(error)")
+    }
+  }
+
+  private static func checkTextMatchingAndFilters() throws {
+    // Empty query always fails across all modes and case settings, even against empty candidates.
+    for mode in [TextMatchMode.contains, .exact, .prefix] {
+      for caseSensitive in [false, true] {
+        precondition(
+          !matchesText(["", "Save", nil], query: "", mode: mode, caseSensitive: caseSensitive),
+          "Empty query must not match for \(mode) caseSensitive=\(caseSensitive)")
+      }
+    }
+
+    // Candidates are tested individually, never concatenated.
+    precondition(!matchesText(["Save", "As"], query: "Save As", mode: .contains, caseSensitive: false))
+    precondition(!matchesText(["Save", "As"], query: "veA", mode: .contains, caseSensitive: false))
+
+    // Case-insensitive modes (observe).
+    precondition(matchesText([nil, "Save As"], query: "ave a", mode: .contains, caseSensitive: false))
+    precondition(!matchesText(["Save As"], query: "save", mode: .exact, caseSensitive: false))
+    precondition(matchesText(["Save", "Save As"], query: "save", mode: .exact, caseSensitive: false))
+    precondition(matchesText(["Save As"], query: "save", mode: .prefix, caseSensitive: false))
+    precondition(!matchesText(["AutoSave"], query: "save", mode: .prefix, caseSensitive: false))
+
+    // Case-sensitive modes (wait).
+    precondition(matchesText(["Save As"], query: "Save", mode: .contains, caseSensitive: true))
+    precondition(!matchesText(["Save As"], query: "save", mode: .contains, caseSensitive: true))
+    precondition(matchesText(["Save"], query: "Save", mode: .exact, caseSensitive: true))
+    precondition(!matchesText(["Save"], query: "save", mode: .exact, caseSensitive: true))
+    precondition(!matchesText(["Save As"], query: "Save", mode: .exact, caseSensitive: true))
+    precondition(matchesText(["Save As"], query: "Save", mode: .prefix, caseSensitive: true))
+    precondition(!matchesText(["Save As"], query: "save", mode: .prefix, caseSensitive: true))
+    precondition(!matchesText(["AutoSave"], query: "Save", mode: .prefix, caseSensitive: true))
+
+    // AXFilter: exact role (never substring) + query + matchMode.
+    let buttonOnly = try AXFilter(["role": "AXButton"])
+    precondition(buttonOnly.matches(role: "AXButton", candidates: ["OK"]))
+    precondition(!buttonOnly.matches(role: "AXRadioButton", candidates: ["OK"]))
+
+    let exactButton = try AXFilter(["role": "AXButton", "query": "save", "matchMode": "exact"])
+    precondition(exactButton.matches(role: "AXButton", candidates: ["Save", nil, "AXButton"]))
+    precondition(!exactButton.matches(role: "AXButton", candidates: ["Save As", nil, "AXButton"]))
+    precondition(!exactButton.matches(role: "AXRadioButton", candidates: ["Save", nil, "AXRadioButton"]))
+
+    let prefixSubrole = try AXFilter(["query": "axclose", "matchMode": "prefix"])
+    precondition(prefixSubrole.matches(role: "AXButton", candidates: [nil, "AXCloseButton"]))
+    precondition(!prefixSubrole.matches(role: "AXButton", candidates: [nil, "MyAXCloseButton"]))
+
+    // AXProjection equality: omitted matchMode and explicit "contains" normalize identically.
+    let baselineDefault = try AXProjection(["query": "Save", "role": "AXButton"])
+    let baselineExplicit = try AXProjection([
+      "query": "Save", "role": "AXButton", "matchMode": "contains",
+    ])
+    let differentMode = try AXProjection([
+      "query": "Save", "role": "AXButton", "matchMode": "exact",
+    ])
+    let differentRole = try AXProjection(["query": "Save", "role": "AXLink"])
+    precondition(baselineDefault == baselineExplicit)
+    precondition(baselineDefault != differentMode)
+    precondition(baselineDefault != differentRole)
+
+    expectInvalidArg({ _ = try AXProjection(["role": ""]) }, "empty role")
+    expectInvalidArg({ _ = try AXProjection(["role": 42]) }, "non-string role")
+    expectInvalidArg({ _ = try AXProjection(["query": 42]) }, "non-string query")
+    expectInvalidArg({ _ = try AXProjection(["matchMode": "regex"]) }, "invalid matchMode")
+    expectInvalidArg({ _ = try AXProjection(["matchMode": true]) }, "boolean matchMode")
+    print("Passed offline text matching, AXFilter, and AXProjection equality checks")
+  }
+
+  private static func checkWaitPredicates() throws {
+    // Omitted matchMode stays case-sensitive contains on text and exact on title.
+    let omitted = try WaitPredicate(["text": "Save"], kind: "element_present")
+    precondition(omitted.matchMode == .contains)
+    precondition(omitted.matches(title: "Save As", desc: nil, id: nil, value: nil, enabled: true))
+    precondition(!omitted.matches(title: "save as", desc: nil, id: nil, value: nil, enabled: true))
+
+    // Explicit matchMode governs text (case-sensitive) without relaxing exact title matching.
+    let exactText = try WaitPredicate(
+      ["text": "Save", "matchMode": "exact"], kind: "element_present")
+    precondition(exactText.matches(title: "Save", desc: nil, id: nil, value: nil, enabled: true))
+    precondition(!exactText.matches(title: "Save As", desc: nil, id: nil, value: nil, enabled: true))
+    precondition(!exactText.matches(title: "save", desc: nil, id: nil, value: nil, enabled: true))
+
+    let prefixWithTitle = try WaitPredicate(
+      ["title": "Export", "text": "doc-", "matchMode": "prefix"], kind: "element_enabled")
+    precondition(
+      prefixWithTitle.matches(title: "Export", desc: nil, id: "doc-1", value: nil, enabled: true))
+    precondition(
+      !prefixWithTitle.matches(title: "Export PDF", desc: nil, id: "doc-1", value: nil, enabled: true))
+    precondition(
+      !prefixWithTitle.matches(title: "Export", desc: nil, id: "my-doc-1", value: nil, enabled: true))
+
+    // Empty text never matches even with exact or prefix.
+    for mode in ["contains", "exact", "prefix"] {
+      let empty = try WaitPredicate(["text": "", "matchMode": mode], kind: "element_present")
+      precondition(!empty.matches(title: "", desc: "", id: "", value: "", enabled: true))
+    }
+
+    // Strict type check on text and scope/text requirements for matchMode.
+    expectInvalidArg(
+      { _ = try WaitPredicate(["text": 123], kind: "element_present") }, "non-string wait text")
+    expectInvalidArg(
+      { _ = try WaitPredicate(["title": "Save", "matchMode": "exact"], kind: "element_present") },
+      "matchMode without text")
+    expectInvalidArg(
+      { _ = try WaitPredicate(["text": "Save", "matchMode": "regex"], kind: "element_present") },
+      "invalid wait matchMode")
+    for nonElementKind in ["window_present", "window_absent", "title_contains", "document_contains"]
+    {
+      expectInvalidArg(
+        { _ = try WaitPredicate(["text": "Save", "matchMode": "exact"], kind: nonElementKind) },
+        "matchMode on \(nonElementKind)")
+    }
+    print("Passed offline WaitPredicate matchMode and strict validation checks")
   }
 }
