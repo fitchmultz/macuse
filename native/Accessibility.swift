@@ -1204,7 +1204,7 @@ struct SurfaceObservation {
         truncatedReasons: effectiveTruncation.reasons,
         visitedCount: visitedCount)
     }
-    if effectiveTruncation.reasons.contains(.timeout) {
+    if deadline != nil, effectiveTruncation.reasons.contains(.timeout) {
       return timedOut()
     }
     if let deadline, now() >= deadline {

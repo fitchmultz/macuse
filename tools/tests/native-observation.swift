@@ -505,9 +505,14 @@ import Carbon.HIToolbox
     precondition(rejectedAlreadyTimedOut.el == nil && rejectedAlreadyTimedOut.truncated)
     precondition(rejectedAlreadyTimedOut.truncatedReasons == [.timeout])
 
-    let rejectedTimedOutNilDeadline = timedOutSurfaceWithMatch.match(rolePredicate, deadline: nil)
-    precondition(rejectedTimedOutNilDeadline.el == nil && rejectedTimedOutNilDeadline.truncated)
-    precondition(rejectedTimedOutNilDeadline.truncatedReasons == [.timeout])
+    // Zero-timeout single probe (deadline == nil) still returns a match already present in retained records,
+    // while preserving timeout truncation on a miss so element_absent cannot succeed from a partial scan.
+    let acceptedTimedOutNilDeadline = timedOutSurfaceWithMatch.match(rolePredicate, deadline: nil)
+    precondition(acceptedTimedOutNilDeadline.el != nil && !acceptedTimedOutNilDeadline.truncated)
+    let missPredicate = try WaitPredicate(["role": "AXTextField"], kind: "element_present")
+    let missedTimedOutNilDeadline = timedOutSurfaceWithMatch.match(missPredicate, deadline: nil)
+    precondition(missedTimedOutNilDeadline.el == nil && missedTimedOutNilDeadline.truncated)
+    precondition(missedTimedOutNilDeadline.truncatedReasons == [.timeout])
 
     let cleanSurfaceWithMatch = SurfaceObservation(
       snapshot: surfaceSnap, records: [surfaceRecord], text: "Menus",
