@@ -18,6 +18,7 @@ import {
   numberField,
   recordField,
   resetContainer,
+  sanitizeInlineText,
   stringField,
   styleOutputBlocks,
   type RenderContext,
@@ -203,6 +204,17 @@ const formatCall = (name: string, args: Evidence | undefined, theme: Theme): str
     .join(" ");
 };
 
+const truncationTag = (source: Evidence | undefined): string => {
+  if (booleanField(source, "truncated") !== true) {
+    return "";
+  }
+  const reasons = arrayField(source, "truncatedReasons")
+    .filter((reason): reason is string => typeof reason === "string")
+    .map((reason) => sanitizeInlineText(reason))
+    .filter(Boolean);
+  return reasons.length > 0 ? `[truncated: ${reasons.join(", ")}]` : "[truncated]";
+};
+
 const resultStatus = (meta: Evidence, theme: Theme, isError: boolean): string => {
   const outcome = stringField(meta, "outcome");
   if (outcome === "unknown") {
@@ -218,8 +230,8 @@ const resultStatus = (meta: Evidence, theme: Theme, isError: boolean): string =>
     return theme.fg("error", "✗ failed");
   }
   if (booleanField(meta, "matched") === false) {
-    const truncated = recordField(meta, "observation")?.truncated === true ? " [truncated]" : "";
-    return theme.fg("warning", `Condition not met${truncated}`);
+    const tag = truncationTag(recordField(meta, "observation"));
+    return theme.fg("warning", tag === "" ? "Condition not met" : `Condition not met ${tag}`);
   }
   return theme.fg(
     "success",
@@ -294,6 +306,18 @@ const textSliceSummary = (meta: Evidence): string => {
   return `[slice ${loc}..${loc + len}${chars === undefined ? "" : ` / ${chars} chars`}]`;
 };
 
+const headerBadges = (meta: Evidence, theme: Theme): string[] => {
+  const settle = stringField(recordField(meta, "settle"), "reason");
+  const truncated = booleanField(meta, "matched") === undefined ? truncationTag(meta) : "";
+  return [
+    meta.focusChanged === true ? theme.fg("warning", "[focus changed]") : "",
+    truncated === "" ? "" : theme.fg("warning", truncated),
+    settle === "deadline" || settle === "timer_only"
+      ? theme.fg("muted", `[settle: ${settle}]`)
+      : "",
+  ];
+};
+
 const resultHeader = (
   meta: Evidence,
   theme: Theme,
@@ -305,14 +329,10 @@ const resultHeader = (
   const target = window === undefined ? surfaceSummary(meta) : targetLabel(window);
   const browser = browserSummary(window);
   const slice = textSliceSummary(meta);
-  const settle = stringField(recordField(meta, "settle"), "reason");
   return [
     resultStatus(meta, theme, context.isError),
     target === "" ? "" : theme.fg("accent", target),
-    meta.focusChanged === true ? theme.fg("warning", "[focus changed]") : "",
-    settle === "deadline" || settle === "timer_only"
-      ? theme.fg("muted", `[settle: ${settle}]`)
-      : "",
+    ...headerBadges(meta, theme),
     browser === "" ? "" : theme.fg("muted", browser),
     slice === "" ? "" : theme.fg("muted", slice),
     ...mediaSummary(meta, imageCount).map((part) => theme.fg("muted", part)),
@@ -386,6 +406,7 @@ const compactDiff = (record: Evidence): Evidence => {
         diff: {
           fromSnapshotId: diff.fromSnapshotId,
           baselineTruncated: diff.baselineTruncated,
+          ...(diff.removalsUnknown === true ? { removalsUnknown: true } : {}),
         },
       };
 };

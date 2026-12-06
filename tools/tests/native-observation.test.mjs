@@ -69,6 +69,11 @@ nodeTest(
     const expectedAx = expectedAllowed.filter((key) => !nonAxKeys.has(key));
     assert.deepEqual(swiftKeys.allowed, expectedAllowed);
     assert.deepEqual(swiftKeys.ax, expectedAx);
+    assert.match(
+      stdout,
+      /Passed offline walk budgets, truncation reasons, and waitMatch deadline checks/u,
+    );
+    assert.match(stdout, /Passed offline timed-out AX diff checks/u);
   },
 );
 
