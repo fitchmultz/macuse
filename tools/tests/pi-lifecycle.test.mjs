@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { findPackageJSON } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Type } from "typebox";
+import { NativeClient } from "../../lib/native-client.mjs";
 import { primaryTools, recordingTools } from "../../lib/tools.mjs";
 
 const originalFetch = globalThis.fetch;
@@ -417,6 +418,63 @@ nodeTest(
     assert.deepEqual(f.errors, []);
   },
 );
+
+nodeTest("Pi codemode displays macuse images and receives structured errors", mac, async (t) => {
+  const data =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/R1sAAAAASUVORK5CYII=";
+  const native = t.mock.method(NativeClient.prototype, "call", async () => ({
+    snapshotId: "fixture-snapshot",
+    screenshot: { base64: data, mimeType: "image/png", width: 1, height: 1 },
+  }));
+  const f = await scriptedFixture(
+    t,
+    [
+      fauxToolCall("codemode", {
+        code: `
+          const res = await tools.macuse_observe({ windowId: 7, screenshot: true });
+          image(res.image);
+          text(res.snapshotId);
+          const refused = await tools.macuse_observe({});
+          text([refused.isError, refused.dispatched, refused.outcome, refused.error.message]);
+        `,
+      }),
+      undefined,
+    ],
+    [createCodemodeExtension({ mode: "only", models: false })],
+  );
+  const oldTmp = process.env.TMPDIR;
+  process.env.TMPDIR = f.dir;
+  try {
+    f.session.setActiveToolsByName([...f.session.getActiveToolNames(), "codemode"]);
+    await f.session.prompt("Observe an offline fixture and show the screenshot from codemode.");
+  } finally {
+    if (oldTmp === undefined) {
+      delete process.env.TMPDIR;
+    } else {
+      process.env.TMPDIR = oldTmp;
+    }
+  }
+  const result = f.session.messages.find(
+    (m) => m.role === "toolResult" && m.toolName === "codemode",
+  );
+  assert.ok(result?.role === "toolResult");
+  assert.equal(result.isError, false, JSON.stringify(result.content));
+  assert.deepEqual(
+    result.content.find((part) => part.type === "image"),
+    {
+      type: "image",
+      data,
+      mimeType: "image/png",
+    },
+  );
+  assert.match(f.requests[1]?.results ?? "", /fixture-snapshot/u);
+  assert.match(
+    f.requests[1]?.results ?? "",
+    /true[\s,]+false[\s,]+"?not_dispatched"?[\s,]+"?macuse_observe requires windowId/u,
+  );
+  assert.equal(native.mock.callCount(), 1);
+  assert.deepEqual(f.errors, []);
+});
 
 nodeTest(
   "macuse activates the host tool_search on start and tree navigation unless the branch removed it",

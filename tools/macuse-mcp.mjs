@@ -2,9 +2,33 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { MacuseSession } from "../lib/macuse-session.mjs";
+import { failureResult, MacuseSession } from "../lib/macuse-session.mjs";
 import { tools } from "../lib/tools.mjs";
 import { VERSION } from "./macuse-utils.mjs";
+
+// Keep small clipboard reads inline for clients that only consume content.
+const INLINE_CLIPBOARD_BYTES = 1024 * 1024;
+
+/** @param {import("../lib/macuse-session.mjs").MacuseResult} result */
+function mcpContent({ content, structuredContent }) {
+  if (structuredContent.clipboardData === undefined) {
+    return content;
+  }
+  return content.map((part) => {
+    // The session puts clipboard data in a dedicated JSON block, outside the evidence footer.
+    if (
+      part.type === "text" &&
+      part.text.startsWith('{"clipboardData":') &&
+      Buffer.byteLength(part.text) > INLINE_CLIPBOARD_BYTES
+    ) {
+      return {
+        type: "text",
+        text: "Clipboard data is available in structuredContent.clipboardData.",
+      };
+    }
+    return part;
+  });
+}
 
 const session = new MacuseSession({ cwd: process.env.MACUSE_CWD ?? process.cwd() });
 // The low-level Server publishes the shared JSON Schemas, including action unions.
@@ -14,27 +38,21 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: tools.map(({ exposure: _exposure, ...spec }) => spec),
 }));
 server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
-  try {
-    const { content, isError, details } = await session.callTool(
-      request.params.name,
-      request.params.arguments,
-      { signal },
+  const { name, arguments: args } = request.params;
+  const result = await session
+    .callTool(name, args, { signal })
+    .catch((/** @type {unknown} */ error) =>
+      failureResult(
+        name,
+        `macuse failed: ${
+          error instanceof Error ? error.message : String(error)
+        }. Inspect application state; do not automatically replay an action.`,
+        "unknown",
+      ),
     );
-    return { content, isError, _meta: details };
-  } catch (error) {
-    return {
-      content: [
-        {
-          type: "text",
-          text: `macuse failed: ${
-            error instanceof Error ? error.message : String(error)
-          }. Inspect application state; do not automatically replay an action.`,
-        },
-      ],
-      isError: true,
-      _meta: { macuse: { outcome: "unknown" } },
-    };
-  }
+  const { isError, details, structuredContent } = result;
+  // The screenshot bytes travel once in content so the reply can fit the SDK's stdio buffer.
+  return { content: mcpContent(result), isError, structuredContent, _meta: details };
 });
 const signals = /** @type {const} */ (["SIGINT", "SIGTERM", "SIGHUP"]);
 /** @type {Promise<void> | undefined} */

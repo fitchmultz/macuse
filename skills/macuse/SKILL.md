@@ -26,6 +26,8 @@ Five main tools (active by default in Pi; exposed directly in MCP):
 
 If Pi's `toolExposure` defers a tool, use `tool_search` or `codemode` where available.
 
+In Pi codemode, `await tools.macuse_observe({ windowId, screenshot: true })` returns the structured result. Check `res.isError` and `res.error`, and use `if (res.image) image(res.image)` to show the screenshot without exporting or reading a file yourself. The same applies to captures from `macuse_act` and `macuse_wait`. All eight tools include structured error and outcome evidence. In MCP, read metadata from `structuredContent` and image bytes from the `content` image block.
+
 ### Record a workflow
 
 Find the deferred `macuse_record_start`, `macuse_record_status`, and `macuse_record_stop` tools via `tool_search` or `codemode`. MCP exposes them directly.

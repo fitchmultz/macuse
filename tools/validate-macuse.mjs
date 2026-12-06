@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { STDIO_DEFAULT_MAX_BUFFER_SIZE } from "@modelcontextprotocol/sdk/shared/stdio.js";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { NativeClient, NativeRpcError } from "../lib/native-client.mjs";
 import { tools } from "../lib/tools.mjs";
@@ -57,21 +58,103 @@ async function quick() {
     await client.stop();
   }
 }
+const smallClipboard = "Copied text from the fixture.";
+const largeClipboardBytes = 6 * 1024 * 1024;
+
+function offlineMcpTransport() {
+  // Choose a payload that fits once but not twice in the SDK's real stdio buffer.
+  const imageBytes = Math.floor(STDIO_DEFAULT_MAX_BUFFER_SIZE * 0.4);
+  const preload = `
+    import { mock } from "node:test";
+    import { NativeClient } from ${JSON.stringify(new URL("../lib/native-client.mjs", import.meta.url).href)};
+    import { MacuseSession } from ${JSON.stringify(new URL("../lib/macuse-session.mjs", import.meta.url).href)};
+    mock.method(NativeClient.prototype, "call", async (method, params) => {
+      if (method !== "observe") throw new Error("Unexpected native call: " + method);
+      if (params.scope === "clipboard") {
+        return {
+          scope: "clipboard", format: "text",
+          clipboardData: params.clipboard.itemIndex === 1 ? "x".repeat(${largeClipboardBytes}) : ${JSON.stringify(smallClipboard)},
+        };
+      }
+      return {
+        snapshotId: "mcp-fixture",
+        screenshot: {
+          base64: Buffer.alloc(${imageBytes}).toString("base64"),
+          mimeType: "image/png", width: 2048, height: 2048, bytes: ${imageBytes},
+        },
+      };
+    });
+    const callTool = MacuseSession.prototype.callTool;
+    mock.method(MacuseSession.prototype, "callTool", async function (name, ...args) {
+      if (name === "macuse_reset") throw new Error("Unexpected session failure");
+      return callTool.call(this, name, ...args);
+    });
+  `;
+  return new StdioClientTransport({
+    command: process.execPath,
+    args: [
+      "--import",
+      `data:text/javascript,${encodeURIComponent(preload)}`,
+      script("./macuse-mcp.mjs"),
+    ],
+  });
+}
+
+/** @param {Client} client */
+async function checkMcpClipboard(client) {
+  for (const [itemIndex, clipboardData] of [
+    [0, smallClipboard],
+    [1, "x".repeat(largeClipboardBytes)],
+  ]) {
+    const result = await client.callTool(
+      {
+        name: "macuse_observe",
+        arguments: {
+          scope: "clipboard",
+          clipboard: { format: "text", itemIndex },
+          safetyNote: "Read one fixture clipboard item; no system clipboard access.",
+        },
+      },
+      undefined,
+      { timeout: 5_000 },
+    );
+    assert.equal(result.isError, false);
+    assert.ok(isObject(result.structuredContent));
+    assert.ok(
+      result.structuredContent.clipboardData === clipboardData,
+      "Incomplete clipboard data",
+    );
+    assert.ok(isUnknownArray(result.content));
+    const text = result.content.flatMap((part) =>
+      isObject(part) && part.type === "text" && typeof part.text === "string" ? [part.text] : [],
+    );
+    const inlineClipboard = text.find((block) => block.startsWith('{"clipboardData":'));
+    if (itemIndex === 0) {
+      assert.equal(inlineClipboard, JSON.stringify({ clipboardData }));
+    } else {
+      assert.ok(inlineClipboard === undefined, "Large clipboard data was also returned inline");
+      assert.ok(text.some((block) => block.includes("structuredContent.clipboardData")));
+    }
+  }
+}
+
 async function offlineMcp() {
   const client = new Client({ name: "macuse-validation", version: VERSION });
   try {
-    await client.connect(
-      new StdioClientTransport({ command: process.execPath, args: [script("./macuse-mcp.mjs")] }),
-    );
+    await client.connect(offlineMcpTransport());
     const list = await client.listTools();
     assert.deepEqual(
-      list.tools.map((t) => [t.name, t.inputSchema]),
-      tools.map((t) => [t.name, t.inputSchema]),
+      list.tools.map((t) => [t.name, t.inputSchema, t.outputSchema]),
+      tools.map((t) => [t.name, t.inputSchema, t.outputSchema]),
     );
     for (const name of ["macuse_act", "macuse_unknown"]) {
       const r = await client.callTool({ name, arguments: {} });
       assert.equal(r.isError, true);
       assert.ok(isObject(r._meta?.macuse) && r._meta.macuse.dispatched === false);
+      assert.ok(isObject(r.structuredContent));
+      assert.equal(r.structuredContent.isError, true);
+      assert.equal(r.structuredContent.dispatched, false);
+      assert.equal(r.structuredContent.outcome, "not_dispatched");
     }
     const browserOnDisplay = await client.callTool({
       name: "macuse_observe",
@@ -82,6 +165,48 @@ async function offlineMcp() {
       isObject(browserOnDisplay._meta?.macuse) &&
         browserOnDisplay._meta.macuse.dispatched === false,
     );
+    assert.ok(isObject(browserOnDisplay.structuredContent));
+    assert.equal(browserOnDisplay.structuredContent.dispatched, false);
+    const capture = await client.callTool(
+      { name: "macuse_observe", arguments: { windowId: 7, screenshot: true } },
+      undefined,
+      { timeout: 5_000 },
+    );
+    assert.equal(capture.isError, false);
+    assert.ok(isObject(capture.structuredContent));
+    assert.equal(capture.structuredContent.snapshotId, "mcp-fixture");
+    assert.equal(capture.structuredContent.image, undefined);
+    assert.equal(capture.structuredContent.savedImage, null);
+    assert.ok(isUnknownArray(capture.content));
+    const images = capture.content.filter((part) => isObject(part) && part.type === "image");
+    assert.equal(images.length, 1);
+    const image = images[0];
+    assert.ok(isObject(image) && typeof image.data === "string");
+    assert.equal(image.mimeType, "image/png");
+    assert.ok(image.data.length > STDIO_DEFAULT_MAX_BUFFER_SIZE / 2);
+    assert.deepEqual(capture.structuredContent.screenshot, {
+      mimeType: "image/png",
+      width: 2048,
+      height: 2048,
+      bytes: Buffer.byteLength(image.data, "base64"),
+    });
+    await checkMcpClipboard(client);
+    const unexpected = await client.callTool({ name: "macuse_reset" });
+    assert.equal(unexpected.isError, true);
+    assert.deepEqual(unexpected.structuredContent, {
+      tool: "macuse_reset",
+      isError: true,
+      error: {
+        message:
+          "macuse failed: Unexpected session failure. Inspect application state; do not automatically replay an action.",
+      },
+      dispatched: null,
+      outcome: "unknown",
+      steps: [],
+      completedCount: null,
+      totalCount: null,
+      savedImage: null,
+    });
     return list.tools.length;
   } finally {
     await client.close();
