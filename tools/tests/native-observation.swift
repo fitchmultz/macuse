@@ -363,11 +363,16 @@ import Carbon.HIToolbox
     try windowA.validateExplicitTarget(["windowId": 101, "pid": hostPid])
     try windowA.validateExplicitTarget([:])
 
-    // 4. Action-level open_url.windowId folds into target before diff baseline preflight.
-    var foldedTarget: Object = [:]
-    try GlobalAction.foldOpenURLWindowTarget(
-      [("open_url", ["type": "open_url", "url": "https://example.com", "windowId": 202])],
-      into: &foldedTarget)
+    // 4. Action-level open_url.windowId folds into a separate preflight target without seeding
+    //    the step-order dispatch target for earlier actions (e.g. scroll before open_url).
+    let mixedDispatchTarget: Object = ["pid": hostPid]
+    let foldedTarget = try GlobalAction.preflightTarget(
+      for: [
+        ("scroll", ["type": "scroll", "x": 10, "y": 10, "deltaY": -20]),
+        ("open_url", ["type": "open_url", "url": "https://example.com", "windowId": 202]),
+      ],
+      baseTarget: mixedDispatchTarget)
+    precondition(mixedDispatchTarget["windowId"] == nil)
     precondition(foldedTarget["windowId"] as? CGWindowID == 202)
     expectRPCError(.targetChanged, "action-level open_url.windowId vs wrong-window diff baseline") {
       let p: Object = ["observeOptions": ["diffFromSnapshotId": snapA]]
@@ -375,10 +380,9 @@ import Carbon.HIToolbox
         topParams: p, target: foldedTarget, surface: nil, priorWindow: nil, store: store)
     }
     expectRPCError(.invalidArgument, "conflicting open_url.windowId vs batch windowId") {
-      var conflictTarget: Object = ["windowId": 101]
-      try GlobalAction.foldOpenURLWindowTarget(
-        [("open_url", ["type": "open_url", "url": "https://example.com", "windowId": 202])],
-        into: &conflictTarget)
+      _ = try GlobalAction.preflightTarget(
+        for: [("open_url", ["type": "open_url", "url": "https://example.com", "windowId": 202])],
+        baseTarget: ["windowId": 101])
     }
     print("Passed pre-dispatch act validation: refs, diff baseline identity, and snapshot target")
   }

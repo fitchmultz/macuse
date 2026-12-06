@@ -178,15 +178,17 @@ private let actionChanges =
   var pinned: NativeWindow?
   var priorWindow: WindowSnapshot?
   var surface: SurfaceSnapshot?
-  try GlobalAction.foldOpenURLWindowTarget(typedActions, into: &target)
+  var preflightTarget = try GlobalAction.preflightTarget(for: typedActions, baseTarget: target)
   if p["snapshotId"] != nil {
     let id = try p.string("snapshotId")
     switch try store.get(id) {
     case .window(let prior):
       priorWindow = prior
-      try prior.validateExplicitTarget(target)
+      try prior.validateExplicitTarget(preflightTarget)
       target["windowId"] = prior.windowId
       target["pid"] = prior.pid
+      preflightTarget["windowId"] = prior.windowId
+      preflightTarget["pid"] = prior.pid
       if let app = target["app"] {
         _ = try Discovery().resolveApp(["app": app, "pid": prior.pid])
       }
@@ -196,7 +198,7 @@ private let actionChanges =
         pinned = live
       }
     case .surface(let snapshot):
-      guard target["windowId"] == nil, target["displayId"] == nil,
+      guard preflightTarget["windowId"] == nil, target["displayId"] == nil,
         p["saveImagePath"] == nil,
         !observePlan.screenshotAfter, !observePlan.ocrAfter
       else {
@@ -222,17 +224,22 @@ private let actionChanges =
     }
   }
   try observePlan.validatePreDispatch(
-    topParams: p, target: target, surface: surface, priorWindow: priorWindow, pinned: pinned,
-    store: store)
+    topParams: p, target: preflightTarget, surface: surface, priorWindow: priorWindow,
+    pinned: pinned, store: store)
   if pinned == nil && surface == nil && !hasLaunchApp && observePlan.referencesRetainedSnapshot,
-    target["windowId"] != nil || target["pid"] != nil || target["app"] != nil
+    preflightTarget["windowId"] != nil || preflightTarget["pid"] != nil
+      || preflightTarget["app"] != nil
   {
-    let live = try Discovery().resolveWindow(target)
+    let seededByOpenURL = target["windowId"] == nil && preflightTarget["windowId"] != nil
+    let live = try Discovery().resolveWindow(preflightTarget)
     try observePlan.validatePreDispatch(
-      topParams: p, target: target, surface: nil, priorWindow: nil, pinned: live, store: store)
-    pinned = live
-    target["windowId"] = live.id
-    target["pid"] = live.pid
+      topParams: p, target: preflightTarget, surface: nil, priorWindow: nil, pinned: live,
+      store: store)
+    if !seededByOpenURL {
+      pinned = live
+      target["windowId"] = live.id
+      target["pid"] = live.pid
+    }
   }
   let hasTarget =
     target["windowId"] != nil || target["pid"] != nil || target["app"] != nil

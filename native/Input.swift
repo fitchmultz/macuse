@@ -875,23 +875,27 @@ enum GlobalAction: String {
     return Self(rawValue: kind)
   }
 
-  static func foldOpenURLWindowTarget(
-    _ actions: [(String, Object)], into target: inout Object
-  ) throws {
+  /// Returns a preflight target with any action-level `open_url.windowId` folded in,
+  /// without mutating the caller's step-order dispatch target.
+  static func preflightTarget(
+    for actions: [(String, Object)], baseTarget: Object
+  ) throws -> Object {
+    var result = baseTarget
     var explicitWindow: CGWindowID?
     for (kind, action) in actions where kind == Self.openURL.rawValue && action["windowId"] != nil {
       let id: CGWindowID = try action.integer("windowId")
       if let existing = explicitWindow, existing != id {
         throw RPCError(.invalidArgument, "open_url.windowId must match the action batch's windowId.")
       }
-      if target["windowId"] != nil, try target.integer("windowId", as: CGWindowID.self) != id {
+      if result["windowId"] != nil, try result.integer("windowId", as: CGWindowID.self) != id {
         throw RPCError(.invalidArgument, "open_url.windowId must match the action batch's windowId.")
       }
       explicitWindow = id
     }
     if let explicitWindow {
-      target["windowId"] = explicitWindow
+      result["windowId"] = explicitWindow
     }
+    return result
   }
 
   @MainActor func dispatch(_ p: Object, _ evidence: ActionDispatch) async throws -> Object {
