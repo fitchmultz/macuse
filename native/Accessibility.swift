@@ -1991,6 +1991,8 @@ struct ActObservePlan {
       guard !entry.secure else {
         throw RPCError(.permissionDenied, "Cannot read text range from a secure field.")
       }
+      // Do not check AXNumberOfCharacters before dispatch: the batch itself may populate or
+      // lengthen the text field (e.g., set_value/type/paste/load) before post-action readTextSlice.
     }
     if obs["rootRef"] != nil {
       let rootRef = try obs.string("rootRef")
