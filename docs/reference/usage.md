@@ -126,7 +126,7 @@ Inspect a pinned window (including sheets and popovers), an app's menu bar, a di
 
 Use only `scope`, `clipboard`, `safetyNote`, and optional `timeoutMs` for a clipboard read. The helper reads only the requested representation, without AX, screenshots or a window. `clipboard.itemIndex` is zero-based. Text, HTML, RTF and PNG default to item 0. Without an index, `fileURLs` returns ordered URL/path references from all file items without opening them.
 
-Text, HTML, and file references arrive as a separate JSON text block (`clipboardData`), outside the evidence footer. In MCP, read the full value from `structuredContent.clipboardData`. If the clipboard JSON text block exceeds 1 MiB, the server replaces that block with a notice so a second copy does not consume the stdio buffer.
+Text, HTML, and file references arrive as a separate JSON text block (`clipboardData`), outside the evidence footer. In MCP, read the value from `structuredContent.clipboardData`. The MCP server budgets the complete serialized reply against the stdio limit: when both copies would exceed the budget, it drops `_meta` and replaces the inline text copy with a pointer to `structuredContent`; if `structuredContent.clipboardData` alone cannot fit, the server omits the payload and reports the omission in `structuredContent.mcpNotice`.
 
 For `rtf` and `png`, provide `clipboard.outputPath` as an absolute or tilde-prefixed path in an existing directory. The helper exports exact bytes to a new private file; `artifact` reports its path, byte count, SHA-256, and (PNG only) dimensions.
 
