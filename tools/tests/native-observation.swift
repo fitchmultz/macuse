@@ -476,6 +476,27 @@ import Carbon.HIToolbox
     precondition(nilDeadlineMiss.el == nil && !nilDeadlineMiss.truncated)
     precondition(nilDeadlineMiss.truncatedReasons.isEmpty)
 
+    // An empty AXWebArea followed by an on-time predicate match must not trigger the Chromium
+    // AXManualAccessibility retry (which would discard the accepted match and risk timing out).
+    var emptyWebMatchChecks = 0
+    var emptyWebMatchTree = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(), predicate: rolePredicate,
+      deadline: baseTime.advanced(by: .milliseconds(10)),
+      now: {
+        emptyWebMatchChecks += 1
+        return emptyWebMatchChecks <= 2 ? baseTime : baseTime.advanced(by: .milliseconds(20))
+      })
+    emptyWebMatchTree.emptyWebArea = true
+    precondition(emptyWebMatchTree.shouldRetryChromiumManualAX)
+    let matchedAfterEmptyWeb = emptyWebMatchTree.project(
+      dummyEl, role: "AXButton", inWeb: false, childCount: 0, indent: 0, selectableRows: false)
+    precondition(matchedAfterEmptyWeb && emptyWebMatchTree.records.count == 1)
+    precondition(!emptyWebMatchTree.shouldRetryChromiumManualAX)
+    let preservedMatch = emptyWebMatchTree.waitMatchResult()
+    precondition(preservedMatch.el != nil && !preservedMatch.truncated)
+    precondition(preservedMatch.truncatedReasons.isEmpty)
+
     // Unavailable surface owners record ax_error consistently for both observe (retain) and wait (match).
     let store = SnapshotStore()
     let unavailableEntry: Object = [

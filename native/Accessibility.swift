@@ -1019,6 +1019,10 @@ struct Tree {
   }
 }
 extension Tree {
+  var shouldRetryChromiumManualAX: Bool {
+    emptyWebArea && !truncatedReasons.contains(.timeout) && (predicate == nil || records.isEmpty)
+  }
+
   fileprivate func collect(root: AXUIElement, window: NativeWindow, web: Bool, manual: Bool) -> Self
   {
     func enable() {
@@ -1028,7 +1032,7 @@ extension Tree {
     if manual { enable() }
     var tree = self
     tree.walk(root, depth: 0, indent: 0, web: web)
-    if !manual && tree.emptyWebArea && !tree.truncatedReasons.contains(.timeout),
+    if !manual && tree.shouldRetryChromiumManualAX,
       let frameworks = window.app.bundleURL?.appendingPathComponent("Contents/Frameworks"),
       (try? FileManager.default.contentsOfDirectory(atPath: frameworks.path))?.contains(where: {
         $0.contains("Chromium") || $0.contains("Electron") || $0.contains("Chrome Framework")
