@@ -325,23 +325,14 @@ private struct WindowBranchWin {
   now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
   resolveWindow: ((Object, String?, String?) throws -> NativeWindow)? = nil
 ) async throws -> WaitProbe {
-  var cachedDiscovery: Discovery?
-  func sharedDiscovery() -> Discovery {
-    if let existing = cachedDiscovery { return existing }
-    let created = Discovery()
-    cachedDiscovery = created
-    return created
-  }
+  lazy var discovery = Discovery()
   func resolve(_ p: Object, childRole: String? = nil, title: String? = nil) throws -> NativeWindow {
     if let resolveWindow { return try resolveWindow(p, childRole, title) }
-    return try sharedDiscovery().resolveWindow(p, childRole: childRole, title: title)
+    return try discovery.resolveWindow(p, childRole: childRole, title: title)
   }
   var probe = WaitProbe(observation: ["window": NSNull()])
-  var baseWindowResolved = false
   var baseWindow: NativeWindow?
-  func resolveBaseWindow() throws -> NativeWindow? {
-    if baseWindowResolved { return baseWindow }
-    baseWindowResolved = true
+  lazy var baseResult: Result<NativeWindow?, Error> = Result {
     do {
       let w = try resolve(target)
       if let identity, !sameWindow(w, identity) {
@@ -352,10 +343,10 @@ private struct WindowBranchWin {
       target["pid"] = w.pid
       baseWindow = w
       probe.observation["window"] = nullable(w.json)
+      return w
     } catch let error as RPCError where error.code == .targetNotFound {
-      baseWindow = nil
+      return nil
     }
-    return baseWindow
   }
 
   var cheapWinner: WindowBranchWin?
@@ -381,7 +372,7 @@ private struct WindowBranchWin {
         cheapWinner = WindowBranchWin(branch: branch, window: childWin, match: nil, urlResult: nil)
       }
     } else {
-      let base = try resolveBaseWindow()
+      let base = try baseResult.get()
       switch kind {
     case "window_present":
       if base != nil {
@@ -542,7 +533,7 @@ private struct WindowBranchWin {
     baseWindow?.pid
     ?? anyChildWindow?.pid
     ?? parentForChild?.pid
-    ?? (try? sharedDiscovery().resolveApp(target))?.processIdentifier
+    ?? (try? discovery.resolveApp(target))?.processIdentifier
 
   if let pid = probe.pid {
     for branch in branches {
