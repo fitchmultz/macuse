@@ -415,6 +415,13 @@ import Carbon.HIToolbox
     precondition(allExtras.count == 2)
     let filteredExtras = try extras.settleWatchTargets(filterParams: ["pid": hostPid])
     precondition(filteredExtras.count == 1 && filteredExtras[0].pid == hostPid)
+    // Stale-birth retained owner (simulating a recycled PID) must not arm settle watches.
+    let staleOwner = SurfaceOwner(
+      pid: hostPid, birth: "stale-birth-token", bundleId: "com.example.stale", appName: "Stale",
+      root: rootA)
+    let staleExtras = SurfaceSnapshot(scope: .extras, elements: [:], owners: [staleOwner])
+    let staleTargets = try staleExtras.settleWatchTargets(filterParams: [:])
+    precondition(staleTargets.isEmpty, "Stale-birth surface owner must not arm settle watches")
     expectRPCError(.invalidArgument, "invalid pid filter") {
       _ = try extras.settleWatchTargets(filterParams: ["pid": "bad"])
     }

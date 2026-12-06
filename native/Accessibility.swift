@@ -538,6 +538,7 @@ struct SurfaceSnapshot {
     var matched = [(pid: pid_t, elements: [AXUIElement])]()
     for owner in uniqueOwners {
       if let filterPid, owner.pid != filterPid { continue }
+      guard processAlive(owner.pid, birth: owner.birth) else { continue }
       if let filterApp, (try? discovery.resolveApp(["app": filterApp, "pid": owner.pid])) == nil {
         continue
       }
