@@ -12,7 +12,11 @@ import {
   resizeImage,
 } from "@earendil-works/pi-coding-agent";
 import { TuiMainScreen } from "@earendil-works/pi-tui";
-import { restoreMacuseImages, retainMacuseOriginals } from "../../lib/pi-images.mjs";
+import {
+  canRestoreMacuseImages,
+  restoreMacuseImages,
+  retainMacuseOriginals,
+} from "../../lib/pi-images.mjs";
 import { tools as specs } from "../../lib/tools.mjs";
 import { NativeClient } from "../../lib/native-client.mjs";
 
@@ -1105,11 +1109,82 @@ for (const toolName of ["macuse_observe", "macuse_act", "macuse_reset"]) {
 }
 nodeTest("text-only turns return synchronously without opening the journal", mac, () => {
   const handlers = extensionFixture().handlers;
-  const ctx = { model: { id: "gpt-6-astra", api: "openai-responses" }, sessionManager: {} };
+  const ctx = {
+    model: { id: "gpt-6-astra", api: "openai-responses", input: ["text", "image"] },
+    sessionManager: {},
+  };
   const message = { role: "user", content: [{ type: "text", text: "hello" }] };
   assert.equal(handlers.get("message_end")?.({ message }, ctx), undefined);
   assert.equal(handlers.get("context_with_system")?.({ messages: [message] }, ctx), undefined);
 });
+
+nodeTest(
+  "canRestoreMacuseImages matches vision-capable OpenAI Responses API models and rejects others",
+  () => {
+    for (const api of ["openai-responses", "openai-codex-responses", "azure-openai-responses"]) {
+      for (const id of [
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6.2-astra",
+        "gpt-daybreak-blue-latest",
+      ]) {
+        assert.equal(
+          canRestoreMacuseImages({ id, api, input: ["text", "image"] }),
+          true,
+          `${id} on ${api}`,
+        );
+      }
+      assert.equal(
+        canRestoreMacuseImages({ id: "gpt-6.2-sol", api, input: ["text"] }),
+        false,
+        `text-only on ${api}`,
+      );
+      assert.equal(
+        canRestoreMacuseImages({ id: "gpt-6.2-sol", api }),
+        false,
+        `missing input on ${api}`,
+      );
+    }
+    for (const model of [
+      { id: "claude-sonnet-4-5", api: "anthropic-messages", input: ["text", "image"] },
+      { id: "gemini-2.5-pro", api: "google-generative-ai", input: ["text", "image"] },
+      { id: "gpt-6.2-sol", api: "openai-completions", input: ["text", "image"] },
+      undefined,
+      null,
+    ]) {
+      assert.equal(canRestoreMacuseImages(model), false);
+    }
+  },
+);
+
+nodeTest(
+  "idle /macuse-reset notifies without creating a session or starting helper",
+  mac,
+  async () => {
+    const f = extensionFixture();
+    const resetCommand = f.commands.get("macuse-reset");
+    const statusCommand = f.commands.get("macuse-status");
+    if (resetCommand === undefined || statusCommand === undefined) {
+      assert.fail("missing macuse commands");
+    }
+    /** @type {{ text: string, level: string }[]} */
+    const notices = [];
+    const ctx = {
+      hasUI: true,
+      ui: {
+        notify: (/** @type {string} */ value, /** @type {string} */ level) => {
+          notices.push({ text: value, level });
+        },
+      },
+    };
+    await resetCommand.handler("", ctx);
+    await statusCommand.handler("", ctx);
+    assert.deepEqual(notices, [
+      { text: "macuse is stopped; no snapshots to clear.", level: "info" },
+      { text: "macuse is stopped; starts on first tool call.", level: "info" },
+    ]);
+  },
+);
 
 /**
  * @param {string} data
@@ -1199,10 +1274,14 @@ const output = [
 ];
 
 nodeTest(
-  "Astra restores only matching retained macuse images and removes only its obsolete resize note",
+  "Responses vision models restore only matching retained macuse images and remove only obsolete resize notes",
   () => {
-    const models = ["gpt-6-astra", "gpt-6.2-astra"].flatMap((id) =>
-      ["openai-responses", "openai-codex-responses"].map((api) => ({ id, api })),
+    const models = ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.2-astra"].flatMap((id) =>
+      ["openai-responses", "openai-codex-responses", "azure-openai-responses"].map((api) => ({
+        id,
+        api,
+        input: ["text", "image"],
+      })),
     );
     for (const model of models) {
       const { api } = model;
@@ -1250,8 +1329,17 @@ nodeTest(
         }
         assert.equal(
           restoreMacuseImages(payload, new Map([["call_one", entry.message]]), {
-            id: "other-model",
+            id: "text-only-model",
             api,
+            input: ["text"],
+          }),
+          undefined,
+        );
+        assert.equal(
+          restoreMacuseImages(payload, new Map([["call_one", entry.message]]), {
+            id: model.id,
+            api: "openai-completions",
+            input: ["text", "image"],
           }),
           undefined,
         );
@@ -1292,9 +1380,12 @@ nodeTest(
       },
     };
     /**
-     * @type {{ sessionManager: Record<string, unknown>, model: { id: string, api: string, inputLimits?: { images: { resize: { maxWidth: number } } } } }}
+     * @type {{ sessionManager: Record<string, unknown>, model: { id: string, api: string, input?: string[], inputLimits?: { images: { resize: { maxWidth: number } } } } }}
      */
-    const ctx = { sessionManager: sm, model: { id: "other", api: "openai-responses" } };
+    const ctx = {
+      sessionManager: sm,
+      model: { id: "claude-sonnet-4-5", api: "anthropic-messages", input: ["text", "image"] },
+    };
     const payload = { input: [{ type: "function_call_output", call_id: "call_one", output }] };
     const contextHandler = f.handlers.get("context_with_system");
     const requestHandler = f.handlers.get("before_provider_request");
@@ -1398,7 +1489,8 @@ nodeTest(
     };
     await runNonTargetPass();
     assert.equal(projections + reads, 0, "non-target models must not touch history");
-    ctx.model.id = "gpt-6-astra";
+    ctx.model.id = "gpt-6.2-sol";
+    ctx.model.api = "openai-responses";
     assert.equal(
       pick(await request(), "input", 0, "output", 1, "image_url"),
       `data:image/png;base64,${originalBytes}`,
@@ -1432,7 +1524,7 @@ nodeTest(
     const restored = restoreMacuseImages(
       { input: [{ type: "custom_tool_call_output", call_id: "call_one", output }] },
       new Map([["call_one", message]]),
-      { id: "gpt-6-astra", api: "openai-responses" },
+      { id: "gpt-6.2-sol", api: "openai-responses", input: ["text", "image"] },
     );
     assert.equal(pick(restored, "input", 0, "output", 0, "text"), "Observed");
     assert.equal(
@@ -1451,7 +1543,7 @@ nodeTest(
           ],
         },
         new Map([["call_one", message]]),
-        { id: "gpt-6-astra", api: "openai-responses" },
+        { id: "gpt-6.2-sol", api: "openai-responses", input: ["text", "image"] },
       ),
       undefined,
     );
@@ -1533,7 +1625,7 @@ nodeTest(
         ],
       },
       new Map([["call_two", message]]),
-      { id: "gpt-6-astra", api: "openai-responses" },
+      { id: "gpt-6.2-sol", api: "openai-responses", input: ["text", "image"] },
     );
     assert.deepEqual(
       [0, 1, 2, 3].map((i) =>
@@ -1547,13 +1639,13 @@ nodeTest(
   },
 );
 for (const toolName of ["macuse_observe", "macuse_act", "macuse_wait"]) {
-  nodeTest(`Astra restores a host-resized ${toolName} image`, async () => {
+  nodeTest(`Responses vision model restores a host-resized ${toolName} image`, async () => {
     const message = { ...structuredClone(entry.message), toolName };
     await retainMacuseOriginals(message);
     const restored = restoreMacuseImages(
       { input: [{ type: "function_call_output", call_id: "call_one", output }] },
       new Map([["call_one", message]]),
-      { id: "gpt-6-astra", api: "openai-responses" },
+      { id: "gpt-6.2-sol", api: "openai-responses", input: ["text", "image"] },
     );
     assert.equal(
       pick(restored, "input", 0, "output", 1, "image_url"),
