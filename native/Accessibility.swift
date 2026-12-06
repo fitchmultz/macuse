@@ -19,11 +19,14 @@ func actionNames(_ el: AXUIElement) -> [String] {
 func isSecure(_ el: AXUIElement) -> Bool {
   isSecureAXRole(ax(el, kAXRoleAttribute) as? String, ax(el, kAXSubroleAttribute) as? String)
 }
-func axScalar(_ el: AXUIElement) -> Any? {
-  guard !isSecure(el), let v = ax(el, kAXValueAttribute) else { return nil }
+func axScalar(_ el: AXUIElement, secure: Bool) -> Any? {
+  guard !secure, let v = ax(el, kAXValueAttribute) else { return nil }
   if let s = v as? String { return s }
   if let n = v as? NSNumber { return n }
   return nil
+}
+func axScalar(_ el: AXUIElement) -> Any? {
+  axScalar(el, secure: isSecure(el))
 }
 func asAXInt(_ raw: CFTypeRef?) -> Int? {
   guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else {
@@ -204,6 +207,8 @@ func matchesText(
 struct AXFilter: Equatable {
   let query: String?, role: String?, matchMode: TextMatchMode
 
+  var isActive: Bool { query != nil || role != nil }
+
   init(_ p: Object) throws {
     query = try p["query"].map { _ in try p.string("query") }
     if let role = try p["role"].map({ _ in try p.string("role") }) {
@@ -224,6 +229,31 @@ struct AXFilter: Equatable {
   }
 }
 
+enum AXWalkDefaults {
+  static let unfilteredMaxDepth = 24
+  static let filteredMaxDepth = 48
+  static let maxElements = 600
+  static let unfilteredVisitLimitFloor = 8_000
+  static let filteredVisitLimit = 50_000
+  static let observeScanBudgetMs = 10_000
+}
+
+func observeScanDeadline(_ p: Object, now: ContinuousClock.Instant = ContinuousClock().now) throws
+  -> ContinuousClock.Instant
+{
+  if p["timeoutMs"] != nil {
+    let ms = try p.integer("timeoutMs", as: Int.self)
+    guard ms >= 1 else {
+      throw RPCError(.invalidArgument, "timeoutMs must be at least 1.")
+    }
+    // Leave margin for serialization so a partial observation returns before the client RPC times out.
+    let marginMs = min(500, ms / 4)
+    let budgetMs = max(1, ms - marginMs)
+    return now.advanced(by: .milliseconds(budgetMs))
+  }
+  return now.advanced(by: .milliseconds(AXWalkDefaults.observeScanBudgetMs))
+}
+
 struct AXProjection: Equatable {
   let compact: Bool, interactiveOnly: Bool, includeBounds: Bool, filter: AXFilter,
     maxDepth: Int, maxElements: Int
@@ -232,17 +262,29 @@ struct AXProjection: Equatable {
   var role: String? { filter.role }
   var matchMode: TextMatchMode { filter.matchMode }
 
-  init(_ p: Object) throws {
+  init(_ p: Object, defaultFilteredDepth: Bool = false) throws {
     self.compact = try p.flag("compact", true)
     self.interactiveOnly = try p.flag("interactiveOnly")
     self.includeBounds = try p.flag("includeBounds")
     self.filter = try AXFilter(p)
-    let (maxDepth, maxElements) = try axWalkLimits(p)
+    let defaultDepth =
+      (self.filter.isActive || defaultFilteredDepth)
+      ? AXWalkDefaults.filteredMaxDepth
+      : AXWalkDefaults.unfilteredMaxDepth
+    let (maxDepth, maxElements) = try axWalkLimits(p, defaultMaxDepth: defaultDepth)
     self.maxDepth = maxDepth
     self.maxElements = maxElements
   }
+
+  func effectiveVisitLimit(hasPredicate: Bool = false) -> Int {
+    let floor =
+      (filter.isActive || hasPredicate)
+      ? AXWalkDefaults.filteredVisitLimit
+      : AXWalkDefaults.unfilteredVisitLimitFloor
+    return max(maxElements * 12, floor)
+  }
 }
-private struct ObservedElement {
+struct ObservedElement {
   let ref: String, stored: StoredElement, fields: Object
   var record: Object { fields.merging(["ref": ref]) { _, ref in ref } }
 
@@ -263,8 +305,8 @@ struct WindowSnapshot {
   let pid: pid_t, birthToken: String, windowId: CGWindowID,
     windowDocument: String?, windowFrame: CGRect?
   let windowElement: AXUIElement, menuBar: AXUIElement?, elements: [String: StoredElement]
-  fileprivate let root: AXUIElement, projection: AXProjection, records: [ObservedElement],
-    truncated: Bool
+  let root: AXUIElement, projection: AXProjection, records: [ObservedElement],
+    truncated: Bool, truncatedReasons: [TruncationReason]
 
   private func pins(_ w: NativeWindow) -> Bool {
     w.pid == pid && w.birth == birthToken && w.id == windowId && CFEqual(w.el, windowElement)
@@ -281,7 +323,7 @@ struct WindowSnapshot {
       throw RPCError(.targetChanged, "Diff window, process or menu bar changed. Observe again.")
     }
   }
-  fileprivate func diff(from baseline: Self, id: String) -> (data: Object, text: String) {
+  func diff(from baseline: Self, id: String) -> (data: Object, text: String) {
     let previous = Dictionary(uniqueKeysWithValues: baseline.records.map { ($0.stored.el, $0) })
     let current = Set(records.map { $0.stored.el })
     var added = [Object]()
@@ -298,19 +340,25 @@ struct WindowSnapshot {
         added.append(item.record)
       }
     }
-    let removed = baseline.records.filter { !current.contains($0.stored.el) }.map(\.record)
-    var lines = [
-      "AX diff: \(added.count) added, \(removed.count) removed, \(changed.count) changed"
-    ]
+    let removalsUnknown = truncatedReasons.contains(.timeout)
+    let removed =
+      removalsUnknown
+      ? [Object]()
+      : baseline.records.filter { !current.contains($0.stored.el) }.map(\.record)
+    let summary =
+      removalsUnknown
+      ? "AX diff: \(added.count) added, removals unknown (timed out), \(changed.count) changed"
+      : "AX diff: \(added.count) added, \(removed.count) removed, \(changed.count) changed"
+    var lines = [summary]
     if !changedRefs.isEmpty { lines.append("Changed refs: " + changedRefs.joined(separator: ", ")) }
     if baseline.truncated { lines.append("Baseline AX snapshot was truncated.") }
     if truncated { lines.append("New AX snapshot was truncated.") }
-    return (
-      [
-        "fromSnapshotId": id, "baselineTruncated": baseline.truncated,
-        "added": added, "removed": removed, "changed": changed,
-      ], lines.joined(separator: "\n")
-    )
+    var data: Object = [
+      "fromSnapshotId": id, "baselineTruncated": baseline.truncated,
+      "added": added, "removed": removed, "changed": changed,
+    ]
+    if removalsUnknown { data["removalsUnknown"] = true }
+    return (data, lines.joined(separator: "\n"))
   }
   fileprivate func element(_ ref: String) throws -> StoredElement {
     guard let e = elements[ref] else {
@@ -669,24 +717,42 @@ enum AXText {
   }
 }
 
-private struct Tree {
+struct Tree {
+  private static let textRoles: Set<String> = [
+    "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField",
+  ]
+  private static let interactiveRoles: Set<String> = [
+    "AXButton", "AXCheckBox", "AXRadioButton", "AXTextField", "AXTextArea", "AXLink", "AXTab",
+    "AXMenuItem", "AXSlider", "AXPopUpButton", "AXComboBox", "AXSearchField",
+  ]
+  private static let wrapperRoles: Set<String> = ["AXGroup", "AXSplitGroup", "AXScrollArea"]
+
   let projection: AXProjection, focused: AXUIElement?, menu: Bool, renderLines: Bool
   let markWindow: (root: AXUIElement, origin: CGPoint)?
   let hostPid: pid_t
   private var remoteBirths = [pid_t: String?]()
   var predicate: WaitPredicate?
   private(set) var projectedCount = 0
-  let refOffset: Int, maxRecords: Int
+  let refOffset: Int, maxRecords: Int, visitLimit: Int
+  let deadline: ContinuousClock.Instant?
+  let now: () -> ContinuousClock.Instant
   var records = [ObservedElement](), lines = [String](), seen = Set<AXUIElement>(),
     marks = [ScreenshotMark]()
-  var focusedRef: String?, truncated = false, emptyWebArea = false
-  private var stopped: Bool { predicate != nil && !records.isEmpty }
+  var focusedRef: String?, truncation = TruncationTracker(), emptyWebArea = false
+  var truncated: Bool { truncation.isTruncated }
+  var truncatedReasons: [TruncationReason] { truncation.reasons }
+  var visitedCount: Int { seen.count }
+  private var stopped: Bool {
+    (predicate != nil && !records.isEmpty) || truncation.reasons.contains(.timeout)
+  }
 
   init(
     projection: AXProjection, focused: AXUIElement?, menu: Bool, renderLines: Bool,
     markWindow: (root: AXUIElement, origin: CGPoint)?, hostPid: pid_t,
     predicate: WaitPredicate? = nil,
-    refOffset: Int = 0, maxRecords: Int? = nil
+    refOffset: Int = 0, maxRecords: Int? = nil, visitLimit: Int? = nil,
+    deadline: ContinuousClock.Instant? = nil,
+    now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
   ) {
     self.projection = projection
     self.focused = focused
@@ -697,82 +763,156 @@ private struct Tree {
     self.predicate = predicate
     self.refOffset = refOffset
     self.maxRecords = maxRecords ?? projection.maxElements
+    self.visitLimit = visitLimit ?? projection.effectiveVisitLimit(hasPredicate: predicate != nil)
+    self.deadline = deadline
+    self.now = now
+  }
+
+  mutating func checkBudget() -> Bool {
+    if projectedCount >= maxRecords {
+      truncation.record(.maxElements)
+      return true
+    }
+    if seen.count >= visitLimit {
+      truncation.record(.visitLimit)
+      return true
+    }
+    if let deadline, now() >= deadline {
+      truncation.record(.timeout)
+      return true
+    }
+    return false
   }
 
   mutating func walk(
     _ el: AXUIElement, depth: Int, indent: Int, web: Bool, selectableRows: Bool = false
   ) {
     guard !stopped else { return }
-    let visitLimit = max(projection.maxElements * 12, 8000)
-    guard projectedCount < maxRecords, seen.count < visitLimit else {
-      truncated = true
-      return
-    }
+    if checkBudget() { return }
     guard seen.insert(el).inserted else { return }
     AXUIElementSetMessagingTimeout(el, 2)
     guard let role = ax(el, kAXRoleAttribute) as? String else {
-      truncated = true
+      truncation.record(.axError)
       return
     }
     var rawChildren: CFTypeRef?
     let rc = AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &rawChildren)
-    if rc != .success && rc != .noValue && rc != .attributeUnsupported { truncated = true }
-    let children = rawChildren as? [AXUIElement] ?? []
+    let children: [AXUIElement]
+    if rc == .success {
+      if let list = rawChildren as? [AXUIElement] {
+        children = list
+      } else {
+        truncation.record(.axError)
+        children = []
+      }
+    } else {
+      if rc != .noValue && rc != .attributeUnsupported {
+        truncation.record(.axError)
+      }
+      children = []
+    }
     let inWeb = web || role == "AXWebArea"
     if role == "AXWebArea" && children.isEmpty { emptyWebArea = true }
     let isTableOrOutline = role == kAXTableRole || role == kAXOutlineRole
     let childSelectableRows =
-      isTableOrOutline ? isSettable(el, kAXSelectedRowsAttribute) : selectableRows
+      predicate == nil && isTableOrOutline
+      ? isSettable(el, kAXSelectedRowsAttribute) : selectableRows
     let visible = project(
       el, role: role, inWeb: inWeb, childCount: children.count, indent: indent,
       selectableRows: selectableRows)
     if stopped { return }
     if depth == projection.maxDepth {
-      if !children.isEmpty { truncated = true }
+      if !children.isEmpty { truncation.record(.maxDepth) }
       return
     }
     for child in children {
       if stopped { break }
-      if projectedCount >= maxRecords || seen.count >= visitLimit {
-        truncated = true
-        break
-      }
+      if checkBudget() { break }
       walk(
         child, depth: depth + 1, indent: indent + (visible ? 1 : 0), web: inWeb,
         selectableRows: childSelectableRows)
     }
   }
 
-  private mutating func project(
+  mutating func project(
     _ el: AXUIElement, role: String, inWeb: Bool, childCount: Int,
     indent: Int, selectableRows: Bool
   ) -> Bool {
-    // The wait projection counts every valid role, just like a non-compact snapshot.
+    let title: String?
+    let subrole: String?
+    let desc: String?
+    let id: String?
+    let secure: Bool
+    let value: Any?
+    let enabled: Bool?
     if let predicate {
-      projectedCount += 1
-      if !predicate.accepts(role: role) { return true }
-    } else if let wantedRole = projection.role, role != wantedRole {
-      return false
-    }
-    let title = ax(el, kAXTitleAttribute) as? String
-    let subrole = ax(el, kAXSubroleAttribute) as? String
-    let desc = axDescription(el)
-    let id = ax(el, kAXIdentifierAttribute) as? String
-    let secure = isSecure(el)
-    let value = secure ? nil : axScalar(el)
-    let enabled = ax(el, kAXEnabledAttribute) as? Bool
-    if let predicate,
-      !predicate.matches(
-        title: title, desc: desc, id: id,
-        value: value, enabled: enabled)
-    {
-      return true
+      if !predicate.accepts(role: role) { return false }
+      var fetchedTitle: String?
+      if let wantedTitle = predicate.title {
+        fetchedTitle = ax(el, kAXTitleAttribute) as? String
+        if fetchedTitle != wantedTitle { return false }
+      }
+      var fetchedEnabled: Bool?
+      if predicate.kind == "element_enabled" {
+        fetchedEnabled = ax(el, kAXEnabledAttribute) as? Bool
+        if fetchedEnabled != true { return false }
+      }
+      let resolvedTitle =
+        predicate.title != nil ? fetchedTitle : (ax(el, kAXTitleAttribute) as? String)
+      let fetchedSubrole = ax(el, kAXSubroleAttribute) as? String
+      let isSec = isSecureAXRole(role, fetchedSubrole)
+      var fetchedDesc: String?
+      var fetchedId: String?
+      var fetchedValue: Any?
+      if predicate.text != nil || predicate.kind == "element_value" {
+        if predicate.text != nil {
+          fetchedDesc = axDescription(el)
+          fetchedId = ax(el, kAXIdentifierAttribute) as? String
+        }
+        fetchedValue = axScalar(el, secure: isSec)
+        if !predicate.matches(
+          title: resolvedTitle, desc: fetchedDesc, id: fetchedId,
+          value: fetchedValue, enabled: predicate.kind == "element_enabled" ? fetchedEnabled : true)
+        {
+          return false
+        }
+      }
+      if let deadline, now() >= deadline {
+        truncation.record(.timeout)
+        return false
+      }
+      title = resolvedTitle
+      subrole = fetchedSubrole
+      desc = predicate.text != nil ? fetchedDesc : axDescription(el)
+      id = predicate.text != nil ? fetchedId : (ax(el, kAXIdentifierAttribute) as? String)
+      secure = isSec
+      value =
+        (predicate.text != nil || predicate.kind == "element_value")
+        ? fetchedValue : axScalar(el, secure: isSec)
+      enabled =
+        predicate.kind == "element_enabled"
+        ? fetchedEnabled : (ax(el, kAXEnabledAttribute) as? Bool)
+    } else {
+      if let wantedRole = projection.role, role != wantedRole { return false }
+      title = ax(el, kAXTitleAttribute) as? String
+      subrole = ax(el, kAXSubroleAttribute) as? String
+      desc = axDescription(el)
+      id = ax(el, kAXIdentifierAttribute) as? String
+      secure = isSecureAXRole(role, subrole)
+      value = axScalar(el, secure: secure)
+      if projection.filter.query != nil,
+        !projection.filter.matches(
+          role: role,
+          candidates: [title, desc, id, role, subrole, value.map { String(describing: $0) }])
+      {
+        return false
+      }
+      enabled = ax(el, kAXEnabledAttribute) as? Bool
     }
     let actions = actionNames(el)
     let settable = isSettable(el, kAXValueAttribute)
-    let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
     let isTextElement =
-      !secure && (textRoles.contains(role) || isSettable(el, kAXSelectedTextRangeAttribute))
+      !secure && (Self.textRoles.contains(role) || isSettable(el, kAXSelectedTextRangeAttribute))
     let isTableOrOutline = role == kAXTableRole || role == kAXOutlineRole
     let isRowOrCell =
       role == kAXRowRole || role == kAXCellRole || subrole == kAXOutlineRowSubrole
@@ -784,32 +924,20 @@ private struct Tree {
     let isFocused =
       focused.map { CFEqual($0, el) } == true || ax(el, kAXFocusedAttribute) as? Bool == true
     let interactive =
-      !actions.isEmpty || settable || secure || isSettable(el, kAXFocusedAttribute)
-      || isTextElement || rowInteractive || tableInteractive
-      || [
-        "AXButton", "AXCheckBox", "AXRadioButton", "AXTextField", "AXTextArea", "AXLink", "AXTab",
-        "AXMenuItem", "AXSlider", "AXPopUpButton", "AXComboBox", "AXSearchField",
-      ].contains(role)
+      !actions.isEmpty || settable || secure || isTextElement || rowInteractive || tableInteractive
+      || Self.interactiveRoles.contains(role) || isSettable(el, kAXFocusedAttribute)
     let anonymous = [title, desc, id].allSatisfy { $0?.isEmpty != false } && value == nil
     let notificationContainer = subrole?.hasPrefix("AXNotificationCenter") == true
     let wrapper =
       projection.compact && childCount == 1 && anonymous && !interactive && !isFocused
       && !notificationContainer
-      && ["AXGroup", "AXSplitGroup", "AXScrollArea"].contains(role)
-    let visible =
-      !wrapper && (!projection.interactiveOnly || interactive)
-      && projection.filter.matches(
-        role: role,
-        candidates: [title, desc, id, role, subrole, value.map { String(describing: $0) }])
+      && Self.wrapperRoles.contains(role)
+    let visible = !wrapper && (!projection.interactiveOnly || interactive)
     if visible {
-      if predicate == nil { projectedCount += 1 }
       let ref = "e\(refOffset + records.count + 1)"
       let markOrigin: CGPoint? =
         interactive ? markWindow.flatMap { CFEqual(el, $0.root) ? nil : $0.origin } : nil
       let frame = projection.includeBounds || markOrigin != nil ? axFrame(el) : nil
-      if let markOrigin, let bounds = frame?.measuredRelative(to: markOrigin) {
-        marks.append(ScreenshotMark(ref: ref, frame: bounds))
-      }
       let stored = StoredElement(
         el: el, role: role, enabled: enabled, secure: secure, inWebArea: inWeb,
         hostPid: hostPid, remoteBirths: &remoteBirths)
@@ -870,6 +998,14 @@ private struct Tree {
         item["cmdVirtualKey"] = ax(el, kAXMenuItemCmdVirtualKeyAttribute) as? NSNumber
         item["cmdGlyph"] = ax(el, kAXMenuItemCmdGlyphAttribute) as? NSNumber
       }
+      if predicate != nil, let deadline, now() >= deadline {
+        truncation.record(.timeout)
+        return false
+      }
+      projectedCount += 1
+      if let markOrigin, let bounds = frame?.measuredRelative(to: markOrigin) {
+        marks.append(ScreenshotMark(ref: ref, frame: bounds))
+      }
       records.append(ObservedElement(ref: ref, stored: stored, fields: item))
       if isFocused { focusedRef = ref }
       if renderLines {
@@ -883,6 +1019,10 @@ private struct Tree {
   }
 }
 extension Tree {
+  var shouldRetryChromiumManualAX: Bool {
+    emptyWebArea && !truncatedReasons.contains(.timeout) && (predicate == nil || records.isEmpty)
+  }
+
   fileprivate func collect(root: AXUIElement, window: NativeWindow, web: Bool, manual: Bool) -> Self
   {
     func enable() {
@@ -892,7 +1032,7 @@ extension Tree {
     if manual { enable() }
     var tree = self
     tree.walk(root, depth: 0, indent: 0, web: web)
-    if !manual && tree.emptyWebArea,
+    if !manual && tree.shouldRetryChromiumManualAX,
       let frameworks = window.app.bundleURL?.appendingPathComponent("Contents/Frameworks"),
       (try? FileManager.default.contentsOfDirectory(atPath: frameworks.path))?.contains(where: {
         $0.contains("Chromium") || $0.contains("Electron") || $0.contains("Chrome Framework")
@@ -904,9 +1044,39 @@ extension Tree {
     }
     return tree
   }
+
+  mutating func waitMatchResult() -> WaitMatch {
+    if let first = records.first {
+      return WaitMatch(
+        fields: first.fields, el: first.stored.el, truncated: truncated,
+        truncatedReasons: truncatedReasons, visitedCount: visitedCount)
+    }
+    if let deadline, now() >= deadline {
+      truncation.record(.timeout)
+    }
+    return WaitMatch(
+      truncated: truncated, truncatedReasons: truncatedReasons, visitedCount: visitedCount)
+  }
 }
 
-typealias WaitMatch = (fields: Object?, el: AXUIElement?, truncated: Bool)
+struct WaitMatch {
+  let fields: Object?
+  let el: AXUIElement?
+  let truncated: Bool
+  let truncatedReasons: [TruncationReason]
+  let visitedCount: Int?
+
+  init(
+    fields: Object? = nil, el: AXUIElement? = nil, truncated: Bool = false,
+    truncatedReasons: [TruncationReason] = [], visitedCount: Int? = nil
+  ) {
+    self.fields = fields
+    self.el = el
+    self.truncated = truncated
+    self.truncatedReasons = truncatedReasons
+    self.visitedCount = visitedCount
+  }
+}
 
 enum WaitRef {
   case window(WindowSnapshot, StoredElement)
@@ -938,46 +1108,49 @@ enum WaitRef {
     case .window(let snapshot, _):
       guard let window else { throw RPCError(.targetChanged, "Snapshot window disappeared.") }
       try snapshot.validate(window)
-      guard stored.hasLiveProcess(hostPid: window.pid) else { return (nil, nil, false) }
+      guard stored.hasLiveProcess(hostPid: window.pid) else { return WaitMatch() }
       do { try snapshot.validateMembership(element, window) } catch let error as RPCError
         where error.code == .targetChanged
-      { return (nil, nil, false) }
+      { return WaitMatch() }
     case .surface(let snapshot, let item):
       try snapshot.validateOwner(item.owner, pidFilter: pidFilter)
-      guard stored.hasLiveProcess(hostPid: item.owner.pid) else { return (nil, nil, false) }
+      guard stored.hasLiveProcess(hostPid: item.owner.pid) else { return WaitMatch() }
       do { try snapshot.validateMembership(item, direct: true) } catch let error as RPCError
         where error.code == .targetChanged
-      { return (nil, nil, false) }
+      { return WaitMatch() }
     }
     guard let role = ax(element, kAXRoleAttribute) as? String, predicate.accepts(role: role)
-    else { return (nil, nil, false) }
+    else { return WaitMatch() }
+    let subrole = ax(element, kAXSubroleAttribute) as? String
     let title = ax(element, kAXTitleAttribute) as? String
     let desc = axDescription(element)
     let id = ax(element, kAXIdentifierAttribute) as? String
-    let secure = stored.secure || isSecure(element)
-    let value = secure ? nil : axScalar(element)
+    let secure = stored.secure || isSecureAXRole(role, subrole)
+    let value = axScalar(element, secure: secure)
     let enabled = ax(element, kAXEnabledAttribute) as? Bool
     guard predicate.matches(title: title, desc: desc, id: id, value: value, enabled: enabled)
-    else { return (nil, nil, false) }
+    else { return WaitMatch() }
     var fields: Object = ["role": role, "secure": secure]
-    fields["subrole"] = ax(element, kAXSubroleAttribute) as? String
+    fields["subrole"] = subrole
     fields["title"] = title
     fields["description"] = desc
     fields["identifier"] = id
     fields["value"] = value
     fields["enabled"] = enabled
-    return (fields, element, false)
+    return WaitMatch(fields: fields, el: element)
   }
 }
 
-func waitMatch(_ predicate: WaitPredicate, in w: NativeWindow) throws -> WaitMatch {
-  let tree = try Tree(
-    projection: AXProjection(["compact": false]), focused: nil, menu: false,
-    renderLines: false, markWindow: nil, hostPid: w.pid, predicate: predicate
+func waitMatch(
+  _ predicate: WaitPredicate, in w: NativeWindow, deadline: ContinuousClock.Instant? = nil
+) throws -> WaitMatch {
+  var tree = try Tree(
+    projection: AXProjection(["compact": false], defaultFilteredDepth: true), focused: nil,
+    menu: false, renderLines: false, markWindow: nil, hostPid: w.pid, predicate: predicate,
+    deadline: deadline
   )
   .collect(root: w.el, window: w, web: false, manual: false)
-  let first = tree.records.first
-  return (first?.fields, first?.stored.el, tree.truncated)
+  return tree.waitMatchResult()
 }
 
 func validateSurfaceObserveArgs(_ scope: SurfaceScope, _ p: Object) throws {
@@ -994,28 +1167,70 @@ func validateSurfaceObserveArgs(_ scope: SurfaceScope, _ p: Object) throws {
   }
 }
 
-func surfaceSnapshot(_ scope: SurfaceScope, _ p: Object, _ store: SnapshotStore) throws -> Object {
-  try scanSurface(scope, p).retain(in: store)
+func surfaceSnapshot(
+  _ scope: SurfaceScope, _ p: Object, _ store: SnapshotStore,
+  deadline: ContinuousClock.Instant? = nil
+) throws -> Object {
+  try scanSurface(scope, p, deadline: deadline).retain(in: store)
 }
 
 struct SurfaceObservation {
   let snapshot: SurfaceSnapshot
   let records: [Object]
   let text: String
-  let truncated: Bool
-  var unavailable: [Object] = []
+  let truncation: TruncationTracker
+  let visitedCount: Int
+  let unavailable: [Object]
+  var truncated: Bool { truncation.isTruncated }
+  var truncatedReasons: [TruncationReason] { truncation.reasons }
+
+  init(
+    snapshot: SurfaceSnapshot, records: [Object], text: String,
+    truncation: TruncationTracker, visitedCount: Int, unavailable: [Object] = []
+  ) {
+    self.snapshot = snapshot
+    self.records = records
+    self.text = text
+    var effectiveTruncation = truncation
+    if !unavailable.isEmpty { effectiveTruncation.record(.axError) }
+    self.truncation = effectiveTruncation
+    self.visitedCount = visitedCount
+    self.unavailable = unavailable
+  }
 
   func retain(in store: SnapshotStore) -> Object {
     var result: Object = [
       "scope": snapshot.scope.rawValue, "snapshotId": store.retain(.surface(snapshot)),
       "elements": records, "text": text, "truncated": truncated,
+      "visitedCount": visitedCount,
     ]
+    if !truncatedReasons.isEmpty { result["truncatedReasons"] = truncation.rawValues }
     if !unavailable.isEmpty { result["unavailable"] = unavailable }
     return result
   }
 
-  func match(_ predicate: WaitPredicate) -> WaitMatch {
-    for record in records {
+  func match(
+    _ predicate: WaitPredicate, deadline: ContinuousClock.Instant? = nil,
+    now: () -> ContinuousClock.Instant = { ContinuousClock.now }
+  ) -> WaitMatch {
+    var effectiveTruncation = truncation
+    func timedOut() -> WaitMatch {
+      effectiveTruncation.record(.timeout)
+      return WaitMatch(
+        truncated: true,
+        truncatedReasons: effectiveTruncation.reasons,
+        visitedCount: visitedCount)
+    }
+    if deadline != nil, effectiveTruncation.reasons.contains(.timeout) {
+      return timedOut()
+    }
+    if let deadline, now() >= deadline {
+      return timedOut()
+    }
+    for (index, record) in records.enumerated() {
+      if index > 0, let deadline, now() >= deadline {
+        return timedOut()
+      }
       guard let role = record["role"] as? String, predicate.accepts(role: role),
         let ref = record["ref"] as? String, let item = snapshot.elements[ref]
       else { continue }
@@ -1023,7 +1238,7 @@ struct SurfaceObservation {
       let value =
         record["value"]
         ?? ((predicate.kind == "element_value" || predicate.text != nil)
-          && !item.stored.secure ? axScalar(item.stored.el) : nil)
+          ? axScalar(item.stored.el, secure: item.stored.secure || isSecure(item.stored.el)) : nil)
       let desc =
         record["description"] as? String
         ?? (predicate.text == nil ? nil : axDescription(item.stored.el))
@@ -1034,28 +1249,42 @@ struct SurfaceObservation {
         title: record["title"] as? String, desc: desc, id: identifier,
         value: value, enabled: item.stored.enabled)
       {
+        if let deadline, now() >= deadline {
+          return timedOut()
+        }
         var fields = record
         fields.removeValue(forKey: "ref")  // Refs are returned only with a retained observation.
         fields["value"] = value
-        return (fields, item.stored.el, false)
+        return WaitMatch(fields: fields, el: item.stored.el, visitedCount: visitedCount)
       }
     }
-    return (nil, nil, truncated || !unavailable.isEmpty)
+    if let deadline, now() >= deadline {
+      return timedOut()
+    }
+    return WaitMatch(
+      truncated: effectiveTruncation.isTruncated,
+      truncatedReasons: effectiveTruncation.reasons,
+      visitedCount: visitedCount)
   }
 }
 
-func scanSurface(_ scope: SurfaceScope, _ p: Object) throws -> SurfaceObservation {
+func scanSurface(
+  _ scope: SurfaceScope, _ p: Object, deadline: ContinuousClock.Instant? = nil
+) throws -> SurfaceObservation {
   try validateSurfaceObserveArgs(scope, p)
   try requireAX()
+  let effectiveDeadline = try deadline ?? observeScanDeadline(p)
   switch scope {
-  case .extras: return try extrasSnapshot(p)
-  case .dock: return try dockSnapshot(p)
-  case .notifications: return try notificationsSnapshot(p)
-  case .menus: return try menusSnapshot(p)
+  case .extras: return try extrasSnapshot(p, deadline: effectiveDeadline)
+  case .dock: return try dockSnapshot(p, deadline: effectiveDeadline)
+  case .notifications: return try notificationsSnapshot(p, deadline: effectiveDeadline)
+  case .menus: return try menusSnapshot(p, deadline: effectiveDeadline)
   }
 }
 
-private func extrasSnapshot(_ p: Object) throws -> SurfaceObservation {
+private func extrasSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) throws
+  -> SurfaceObservation
+{
   let limit = try p.int("maxElements", 600)
   let bounds = try p.flag("includeBounds")
   guard (1...2000).contains(limit) else {
@@ -1066,11 +1295,22 @@ private func extrasSnapshot(_ p: Object) throws -> SurfaceObservation {
   var records = [Object]()
   var refs = [String: SurfaceItem]()
   var lines = ["Extras"]
-  var truncated = false
+  var truncation = TruncationTracker()
+  if !unavailable.isEmpty { truncation.record(.axError) }
+  var visitedCount = 0
   var remoteBirths = [pid_t: String?]()
   inventory: for owner in owners {
+    if let deadline, ContinuousClock().now >= deadline {
+      truncation.record(.timeout)
+      break inventory
+    }
     do {
       for el in try extrasItems(under: owner.root) {
+        if let deadline, ContinuousClock().now >= deadline {
+          truncation.record(.timeout)
+          break inventory
+        }
+        visitedCount += 1
         let role = kAXMenuBarItemRole
         if let wantedRole = filter.role, wantedRole != role { continue }
         let title = try readAX(el, kAXTitleAttribute) as? String
@@ -1084,7 +1324,7 @@ private func extrasSnapshot(_ p: Object) throws -> SurfaceObservation {
           continue
         }
         guard records.count < limit else {
-          truncated = true
+          truncation.record(.maxElements)
           break inventory
         }
         let enabled = try readAX(el, kAXEnabledAttribute) as? Bool
@@ -1113,14 +1353,18 @@ private func extrasSnapshot(_ p: Object) throws -> SurfaceObservation {
       }
     } catch let error as RPCError {
       unavailable.append(["pid": owner.pid, "error": error.json])
+      truncation.record(.axError)
     }
   }
   return SurfaceObservation(
     snapshot: SurfaceSnapshot(scope: .extras, elements: refs), records: records,
-    text: lines.joined(separator: "\n"), truncated: truncated, unavailable: unavailable)
+    text: lines.joined(separator: "\n"), truncation: truncation, visitedCount: visitedCount,
+    unavailable: unavailable)
 }
 
-private func dockSnapshot(_ p: Object) throws -> SurfaceObservation {
+private func dockSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) throws
+  -> SurfaceObservation
+{
   let limit = try p.int("maxElements", 600)
   let bounds = try p.flag("includeBounds")
   let interactiveOnly = try p.flag("interactiveOnly")
@@ -1137,13 +1381,19 @@ private func dockSnapshot(_ p: Object) throws -> SurfaceObservation {
   var records = [Object]()
   var refs = [String: SurfaceItem]()
   var lines = ["Dock"]
-  var truncated = false
+  var truncation = TruncationTracker()
+  var visitedCount = 0
   var remoteBirths = [pid_t: String?]()
   inventory: for list in lists {
     let owner = SurfaceOwner(
       pid: pid, birth: birth, bundleId: dock.bundleIdentifier, appName: dock.localizedName,
       root: list)
     for el in try childrenAX(list) {
+      if let deadline, ContinuousClock().now >= deadline {
+        truncation.record(.timeout)
+        break inventory
+      }
+      visitedCount += 1
       guard try readAX(el, kAXRoleAttribute) as? String == kAXDockItemRole else { continue }
       let role = kAXDockItemRole
       if let wantedRole = filter.role, wantedRole != role { continue }
@@ -1160,14 +1410,15 @@ private func dockSnapshot(_ p: Object) throws -> SurfaceObservation {
         continue
       }
       guard records.count < limit else {
-        truncated = true
+        truncation.record(.maxElements)
         break inventory
       }
       let ref = "e\(records.count + 1)"
       refs[ref] = SurfaceItem(
         owner: owner,
         stored: StoredElement(
-          el: el, role: role, enabled: enabled, secure: isSecure(el), inWebArea: false,
+          el: el, role: role, enabled: enabled, secure: isSecureAXRole(role, subrole),
+          inWebArea: false,
           hostPid: pid, remoteBirths: &remoteBirths),
         subrole: subrole)
       let frame = bounds ? axFrame(el) : nil
@@ -1183,10 +1434,12 @@ private func dockSnapshot(_ p: Object) throws -> SurfaceObservation {
   }
   return SurfaceObservation(
     snapshot: SurfaceSnapshot(scope: .dock, elements: refs), records: records,
-    text: lines.joined(separator: "\n"), truncated: truncated)
+    text: lines.joined(separator: "\n"), truncation: truncation, visitedCount: visitedCount)
 }
 
-private func notificationsSnapshot(_ p: Object) throws -> SurfaceObservation {
+private func notificationsSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) throws
+  -> SurfaceObservation
+{
   let projection = try AXProjection(p)
   let nc = try Discovery().notificationCenterApp()
   let pid = nc.processIdentifier
@@ -1208,20 +1461,26 @@ private func notificationsSnapshot(_ p: Object) throws -> SurfaceObservation {
   var records = [Object]()
   var refs = [String: SurfaceItem]()
   var lines = ["Notifications"]
-  var truncated = false
+  var truncation = TruncationTracker()
+  var visitedCount = 0
   for win in windows {
+    if let deadline, ContinuousClock().now >= deadline {
+      truncation.record(.timeout)
+      break
+    }
     let remaining = projection.maxElements - records.count
     if remaining <= 0 {
-      truncated = true
+      truncation.record(.maxElements)
       break
     }
     let owner = SurfaceOwner(
       pid: pid, birth: birth, bundleId: nc.bundleIdentifier, appName: nc.localizedName, root: win)
     var tree = Tree(
       projection: projection, focused: focused, menu: false, renderLines: true, markWindow: nil,
-      hostPid: pid, refOffset: records.count, maxRecords: remaining)
+      hostPid: pid, refOffset: records.count, maxRecords: remaining, deadline: deadline)
     tree.walk(win, depth: 0, indent: 0, web: false)
-    if tree.truncated { truncated = true }
+    truncation.merge(tree.truncation)
+    visitedCount += tree.visitedCount
     for obs in tree.records {
       refs[obs.ref] = SurfaceItem(
         owner: owner, stored: obs.stored, subrole: obs.fields["subrole"] as? String)
@@ -1231,15 +1490,25 @@ private func notificationsSnapshot(_ p: Object) throws -> SurfaceObservation {
   }
   return SurfaceObservation(
     snapshot: SurfaceSnapshot(scope: .notifications, elements: refs), records: records,
-    text: lines.joined(separator: "\n"), truncated: truncated)
+    text: lines.joined(separator: "\n"), truncation: truncation, visitedCount: visitedCount)
 }
 
-private func openMenus(for app: NativeApp) throws -> [AXUIElement] {
+private func openMenus(
+  for app: NativeApp, deadline: ContinuousClock.Instant?, timedOut: inout Bool
+) throws -> [AXUIElement] {
+  func expired() -> Bool {
+    if let deadline, ContinuousClock.now >= deadline {
+      timedOut = true
+      return true
+    }
+    return false
+  }
+  if expired() { return [] }
   let pid = app.processIdentifier
   let appEl = appAX(pid)
   var found = [AXUIElement]()
   func consider(_ candidate: AXUIElement?) {
-    guard let el = candidate,
+    guard !expired(), let el = candidate,
       ax(el, kAXRoleAttribute) as? String == kAXMenuRole,
       axFrame(el)?.isMeasurable == true,
       !found.contains(where: { CFEqual($0, el) })
@@ -1247,15 +1516,22 @@ private func openMenus(for app: NativeApp) throws -> [AXUIElement] {
     found.append(el)
   }
   func optionalChildren(_ el: AXUIElement) -> [AXUIElement] {
-    (ax(el, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+    guard !expired() else { return [] }
+    return (ax(el, kAXChildrenAttribute) as? [AXUIElement]) ?? []
   }
 
   // Direct app AXMenu children
-  for child in try childrenAX(appEl) { consider(child) }
+  let directChildren = try childrenAX(appEl)
+  for child in directChildren {
+    if expired() { return [] }
+    consider(child)
+  }
 
   // Direct window AXMenu children
+  if expired() { return [] }
   var windows = (ax(appEl, kAXWindowsAttribute) as? [AXUIElement]) ?? []
-  for child in optionalChildren(appEl) {
+  for child in directChildren {
+    if expired() { return [] }
     let role = ax(child, kAXRoleAttribute) as? String
     if [kAXWindowRole, kAXSheetRole, kAXPopoverRole].contains(role ?? ""),
       !windows.contains(where: { CFEqual($0, child) })
@@ -1264,56 +1540,82 @@ private func openMenus(for app: NativeApp) throws -> [AXUIElement] {
     }
   }
   for win in windows {
-    for child in optionalChildren(win) { consider(child) }
+    if expired() { return [] }
+    for child in optionalChildren(win) {
+      if expired() { return [] }
+      consider(child)
+    }
   }
 
   // AXShownMenuUIElement on app and focused element
+  if expired() { return [] }
   consider(axElement(appEl, kAXShownMenuUIElementAttribute))
+  if expired() { return [] }
   if let focused = axElement(appEl, kAXFocusedUIElementAttribute) {
     consider(axElement(focused, kAXShownMenuUIElementAttribute))
-    if ax(focused, kAXRoleAttribute) as? String == kAXMenuRole { consider(focused) }
+    if !expired(), ax(focused, kAXRoleAttribute) as? String == kAXMenuRole { consider(focused) }
   }
 
   // Dock items' AXShownMenuUIElement
-  if app.bundleIdentifier == "com.apple.dock" {
-    for child in optionalChildren(appEl) where ax(child, kAXRoleAttribute) as? String == kAXListRole {
-      for dockItem in optionalChildren(child)
-      where ax(dockItem, kAXRoleAttribute) as? String == kAXDockItemRole {
+  if !expired(), app.bundleIdentifier == "com.apple.dock" {
+    for child in directChildren {
+      if expired() { return [] }
+      guard ax(child, kAXRoleAttribute) as? String == kAXListRole else { continue }
+      for dockItem in optionalChildren(child) {
+        if expired() { return [] }
+        guard ax(dockItem, kAXRoleAttribute) as? String == kAXDockItemRole else { continue }
         consider(axElement(dockItem, kAXShownMenuUIElementAttribute))
-        for sub in optionalChildren(dockItem) { consider(sub) }
+        for sub in optionalChildren(dockItem) {
+          if expired() { return [] }
+          consider(sub)
+        }
       }
     }
   }
 
   // Extras items' AXShownMenuUIElement and direct AXMenu children
-  if let extrasRoot = axElement(appEl, kAXExtrasMenuBarAttribute),
+  if !expired(), let extrasRoot = axElement(appEl, kAXExtrasMenuBarAttribute),
     let items = try? extrasItems(under: extrasRoot)
   {
     for item in items {
+      if expired() { return [] }
       consider(axElement(item, kAXShownMenuUIElementAttribute))
-      for sub in optionalChildren(item) { consider(sub) }
+      for sub in optionalChildren(item) {
+        if expired() { return [] }
+        consider(sub)
+      }
     }
   }
 
   // Menu bar items' AXShownMenuUIElement and open AXMenu children
-  if let menuBar = axElement(appEl, kAXMenuBarAttribute) {
+  if !expired(), let menuBar = axElement(appEl, kAXMenuBarAttribute) {
     for item in optionalChildren(menuBar) {
+      if expired() { return [] }
       consider(axElement(item, kAXShownMenuUIElementAttribute))
-      for sub in optionalChildren(item) { consider(sub) }
+      for sub in optionalChildren(item) {
+        if expired() { return [] }
+        consider(sub)
+      }
     }
   }
 
+  if expired() { return [] }
   // Drop submenus that are already descendants of another discovered open AXMenu
   return found.filter { menu in
     !found.contains { other in !CFEqual(menu, other) && isDescendant(menu, of: other) }
   }
 }
 
-private func menusSnapshot(_ p: Object) throws -> SurfaceObservation {
-  let (maxDepth, limit) = try axWalkLimits(p)
+private func menusSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) throws
+  -> SurfaceObservation
+{
+  let filter = try AXFilter(p)
+  let (maxDepth, limit) = try axWalkLimits(
+    p,
+    defaultMaxDepth: filter.isActive
+      ? AXWalkDefaults.filteredMaxDepth : AXWalkDefaults.unfilteredMaxDepth)
   let bounds = try p.flag("includeBounds")
   let interactiveOnly = try p.flag("interactiveOnly")
-  let filter = try AXFilter(p)
   let discovery = Discovery()
   let targets = try discovery.menuTargets(p)
   let singleTarget = p["pid"] != nil || p["app"] != nil
@@ -1321,11 +1623,15 @@ private func menusSnapshot(_ p: Object) throws -> SurfaceObservation {
   var refs = [String: SurfaceItem]()
   var lines = ["Menus"]
   var unavailable = [Object]()
-  var truncated = false
+  var truncation = TruncationTracker()
   var seen = Set<AXUIElement>()
   var remoteBirths = [pid_t: String?]()
 
   func walkMenu(_ menuEl: AXUIElement, owner: SurfaceOwner, depth: Int, indent: Int) {
+    if let deadline, ContinuousClock().now >= deadline {
+      truncation.record(.timeout)
+      return
+    }
     guard seen.insert(menuEl).inserted else { return }
     let menuTitle = ax(menuEl, kAXTitleAttribute) as? String
     let menuDesc = axDescription(menuEl)
@@ -1340,14 +1646,15 @@ private func menusSnapshot(_ p: Object) throws -> SurfaceObservation {
       ])
     if !interactiveOnly && menuMatches {
       if records.count >= limit {
-        truncated = true
+        truncation.record(.maxElements)
         return
       }
       let ref = "e\(records.count + 1)"
       refs[ref] = SurfaceItem(
         owner: owner,
         stored: StoredElement(
-          el: menuEl, role: kAXMenuRole, enabled: menuEnabled, secure: isSecure(menuEl),
+          el: menuEl, role: kAXMenuRole, enabled: menuEnabled,
+          secure: isSecureAXRole(kAXMenuRole, menuSubrole),
           inWebArea: false, hostPid: owner.pid, remoteBirths: &remoteBirths),
         subrole: menuSubrole)
       let frame = bounds ? axFrame(menuEl) : nil
@@ -1365,16 +1672,39 @@ private func menusSnapshot(_ p: Object) throws -> SurfaceObservation {
       if bounds, let frame { parts.append("bounds=\(frame)") }
       lines.append(String(repeating: "  ", count: indent) + parts.joined(separator: " "))
     }
-    if depth >= maxDepth {
-      if ((ax(menuEl, kAXChildrenAttribute) as? [AXUIElement]) ?? []).isEmpty == false {
-        truncated = true
+    let (childrenRc, rawChildren) = axResult(menuEl, kAXChildrenAttribute)
+    let children: [AXUIElement]
+    if childrenRc == .success {
+      if let list = rawChildren as? [AXUIElement] {
+        children = list
+      } else {
+        truncation.record(.axError)
+        children = []
       }
+    } else {
+      if childrenRc != .noValue && childrenRc != .attributeUnsupported {
+        truncation.record(.axError)
+      }
+      children = []
+    }
+    if depth >= maxDepth {
+      if !children.isEmpty { truncation.record(.maxDepth) }
       return
     }
-    let children = (ax(menuEl, kAXChildrenAttribute) as? [AXUIElement]) ?? []
     for child in children {
+      if let deadline, ContinuousClock().now >= deadline {
+        truncation.record(.timeout)
+        return
+      }
       guard seen.insert(child).inserted else { continue }
-      guard ax(child, kAXRoleAttribute) as? String == kAXMenuItemRole else { continue }
+      let (roleRc, rawRole) = axResult(child, kAXRoleAttribute)
+      if roleRc != .success {
+        if roleRc != .noValue && roleRc != .attributeUnsupported {
+          truncation.record(.axError)
+        }
+        continue
+      }
+      guard rawRole as? String == kAXMenuItemRole else { continue }
       let title = ax(child, kAXTitleAttribute) as? String
       let desc = axDescription(child)
       let id = ax(child, kAXIdentifierAttribute) as? String
@@ -1400,14 +1730,15 @@ private func menusSnapshot(_ p: Object) throws -> SurfaceObservation {
         ])
       if (!interactiveOnly || isInteractive) && matchesFilter {
         if records.count >= limit {
-          truncated = true
+          truncation.record(.maxElements)
           return
         }
         let ref = "e\(records.count + 1)"
         refs[ref] = SurfaceItem(
           owner: owner,
           stored: StoredElement(
-            el: child, role: kAXMenuItemRole, enabled: enabled, secure: isSecure(child),
+            el: child, role: kAXMenuItemRole, enabled: enabled,
+            secure: isSecureAXRole(kAXMenuItemRole, subrole),
             inWebArea: false, hostPid: owner.pid, remoteBirths: &remoteBirths),
           subrole: subrole)
         let frame = bounds ? axFrame(child) : nil
@@ -1437,40 +1768,63 @@ private func menusSnapshot(_ p: Object) throws -> SurfaceObservation {
       }
       if let subMenu, axFrame(subMenu)?.isMeasurable == true {
         walkMenu(subMenu, owner: owner, depth: depth + 1, indent: indent + 2)
+        if truncation.reasons.contains(.timeout) || truncation.reasons.contains(.maxElements) {
+          return
+        }
       }
     }
   }
 
-  for app in targets {
+  inventory: for app in targets {
+    if let deadline, ContinuousClock.now >= deadline {
+      truncation.record(.timeout)
+      break inventory
+    }
     let pid = app.processIdentifier
     do {
-      let menus = try openMenus(for: app)
+      var timedOut = false
+      let menus = try openMenus(for: app, deadline: deadline, timedOut: &timedOut)
+      if timedOut {
+        truncation.record(.timeout)
+        break inventory
+      }
       guard !menus.isEmpty else { continue }
       let birth = try processBirthToken(pid: pid)
       for menuEl in menus {
+        if let deadline, ContinuousClock.now >= deadline {
+          truncation.record(.timeout)
+          break inventory
+        }
         if records.count >= limit {
-          truncated = true
-          break
+          truncation.record(.maxElements)
+          break inventory
         }
         let owner = SurfaceOwner(
           pid: pid, birth: birth, bundleId: app.bundleIdentifier, appName: app.localizedName,
           root: menuEl)
         walkMenu(menuEl, owner: owner, depth: 0, indent: 0)
+        if truncation.reasons.contains(.timeout) || truncation.reasons.contains(.maxElements) {
+          break inventory
+        }
       }
     } catch let error as RPCError {
       if singleTarget { throw error }
       unavailable.append(["pid": pid, "error": error.json])
+      truncation.record(.axError)
     }
   }
 
   return SurfaceObservation(
     snapshot: SurfaceSnapshot(scope: .menus, elements: refs), records: records,
-    text: lines.joined(separator: "\n"), truncated: truncated, unavailable: unavailable)
+    text: lines.joined(separator: "\n"), truncation: truncation, visitedCount: seen.count,
+    unavailable: unavailable)
 }
 
-func axWalkLimits(_ p: Object) throws -> (maxDepth: Int, maxElements: Int) {
-  let maxDepth = try p.int("maxDepth", 24)
-  let maxElements = try p.int("maxElements", 600)
+func axWalkLimits(
+  _ p: Object, defaultMaxDepth: Int = AXWalkDefaults.unfilteredMaxDepth
+) throws -> (maxDepth: Int, maxElements: Int) {
+  let maxDepth = try p.int("maxDepth", defaultMaxDepth)
+  let maxElements = try p.int("maxElements", AXWalkDefaults.maxElements)
   guard maxDepth >= 0, (1...2000).contains(maxElements) else {
     throw RPCError(
       .invalidArgument, "maxDepth must be nonnegative and maxElements must be 1...2000.")
@@ -1480,7 +1834,8 @@ func axWalkLimits(_ p: Object) throws -> (maxDepth: Int, maxElements: Int) {
 func snapshot(
   _ p: Object, _ w: NativeWindow, _ store: SnapshotStore,
   collectMarks: (([ScreenshotMark]) -> Void)? = nil,
-  baseline: (id: String, snapshot: WindowSnapshot)? = nil
+  baseline: (id: String, snapshot: WindowSnapshot)? = nil,
+  deadline: ContinuousClock.Instant? = nil
 ) throws -> Object {
   guard let wid = w.id else { throw RPCError(.targetChanged, "No verified window ID.") }
   let app = appAX(w.pid)
@@ -1528,16 +1883,19 @@ func snapshot(
     throw RPCError(
       .invalidArgument, "Diff projection changed. Use the baseline filters, limits and root.")
   }
+  let effectiveDeadline = try deadline ?? observeScanDeadline(p)
   let base = Tree(
     projection: projection, focused: axElement(app, kAXFocusedUIElementAttribute),
-    menu: menu, renderLines: baseline == nil, markWindow: markWindow, hostPid: w.pid)
+    menu: menu, renderLines: baseline == nil, markWindow: markWindow, hostPid: w.pid,
+    deadline: effectiveDeadline)
   let tree = try base.collect(root: root, window: w, web: web, manual: p.flag("enableManualAX"))
   let observed = WindowSnapshot(
     pid: w.pid, birthToken: w.birth, windowId: wid,
     windowDocument: w.document, windowFrame: w.frame,
     windowElement: w.el, menuBar: menuRoot,
     elements: Dictionary(uniqueKeysWithValues: tree.records.map { ($0.ref, $0.stored) }),
-    root: root, projection: projection, records: tree.records, truncated: tree.truncated)
+    root: root, projection: projection, records: tree.records, truncated: tree.truncated,
+    truncatedReasons: tree.truncatedReasons)
   let id = store.retain(.window(observed))
   collectMarks?(tree.marks)
   let header =
@@ -1546,7 +1904,11 @@ func snapshot(
   var result: Object = [
     "window": w.json, "snapshotId": id,
     "focusedRef": nullable(tree.focusedRef), "truncated": tree.truncated,
+    "visitedCount": tree.visitedCount,
   ]
+  if !tree.truncatedReasons.isEmpty {
+    result["truncatedReasons"] = tree.truncatedReasons.map(\.rawValue)
+  }
   if let baseline {
     let diff = observed.diff(from: baseline.snapshot, id: baseline.id)
     result["diff"] = diff.data
