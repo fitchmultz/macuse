@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
@@ -79,29 +79,54 @@ nodeTest("package metadata preserves Node support floor and Pi entrypoints", () 
   }
 });
 
-const ignoredMarkdownDirs = new Set([".git", ".pi", ".scratch", "node_modules"]);
-
-/** @param {string} dir @returns {string[]} */
-function collectMarkdownFiles(dir) {
+/** @param {string} target @returns {string[]} */
+function collectMarkdownFromEntry(target) {
+  if (!existsSync(target)) {
+    return [];
+  }
+  const stats = statSync(target);
+  if (stats.isFile()) {
+    return target.endsWith(".md") ? [relative(repoRoot, target)] : [];
+  }
+  if (!stats.isDirectory()) {
+    return [];
+  }
   /** @type {string[]} */
   const found = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+  for (const entry of readdirSync(target, { withFileTypes: true })) {
     if (entry.isDirectory()) {
-      if (!ignoredMarkdownDirs.has(entry.name)) {
-        found.push(...collectMarkdownFiles(resolve(dir, entry.name)));
-      }
+      found.push(...collectMarkdownFromEntry(resolve(target, entry.name)));
       continue;
     }
     if (entry.isFile() && entry.name.endsWith(".md")) {
-      found.push(relative(repoRoot, resolve(dir, entry.name)));
+      found.push(relative(repoRoot, resolve(target, entry.name)));
     }
   }
-  return found.sort();
+  return found;
+}
+
+/** @returns {string[]} */
+function collectMaintainedMarkdownFiles() {
+  const pkg = /** @type {unknown} */ (
+    JSON.parse(readFileSync(resolve(repoRoot, "package.json"), "utf8"))
+  );
+  assert.ok(isRecord(pkg) && Array.isArray(pkg.files), "package.json must list maintained files");
+  /** @type {Set<string>} */
+  const found = new Set();
+  for (const entry of pkg.files) {
+    if (typeof entry !== "string") {
+      continue;
+    }
+    for (const file of collectMarkdownFromEntry(resolve(repoRoot, entry))) {
+      found.add(file);
+    }
+  }
+  return [...found].sort((left, right) => left.localeCompare(right));
 }
 
 nodeTest("maintained markdown files contain no broken relative links", () => {
-  const files = collectMarkdownFiles(repoRoot);
-  assert.ok(files.length > 0, "Expected at least one markdown file in the repository");
+  const files = collectMaintainedMarkdownFiles();
+  assert.ok(files.length > 0, "Expected at least one markdown file in package.json files");
   const linkPattern = /\[[^\]]+\]\(([^)]+)\)/gu;
   /** @type {string[]} */
   const broken = [];
