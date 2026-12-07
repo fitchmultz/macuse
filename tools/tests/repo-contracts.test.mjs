@@ -6,6 +6,9 @@ import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import GithubSlugger from "github-slugger";
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { toString as mdastToString } from "mdast-util-to-string";
+import semver from "semver";
+import { visit } from "unist-util-visit";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
 import { tools } from "../../lib/tools.mjs";
 
@@ -42,30 +45,6 @@ function shippedMarkdownFiles() {
   return files.sort((left, right) => left.localeCompare(right));
 }
 
-/** @param {unknown} node @param {(entry: Record<string, unknown>) => void} visit */
-function walkAst(node, visit) {
-  if (!isRecord(node)) {
-    return;
-  }
-  visit(node);
-  if (Array.isArray(node.children)) {
-    for (const child of node.children) {
-      walkAst(child, visit);
-    }
-  }
-}
-
-/** @param {Record<string, unknown>} node @returns {string} */
-function nodePlainText(node) {
-  if (typeof node.value === "string") {
-    return node.value;
-  }
-  if (!Array.isArray(node.children)) {
-    return "";
-  }
-  return node.children.map((child) => (isRecord(child) ? nodePlainText(child) : "")).join("");
-}
-
 /** @param {string} absPath @param {Map<string, Set<string>>} cache @returns {Set<string>} */
 function headingSlugsFor(absPath, cache) {
   const cached = cache.get(absPath);
@@ -75,10 +54,8 @@ function headingSlugsFor(absPath, cache) {
   const slugger = new GithubSlugger();
   /** @type {Set<string>} */
   const slugs = new Set();
-  walkAst(fromMarkdown(readFileSync(absPath, "utf8")), (node) => {
-    if (node.type === "heading") {
-      slugs.add(slugger.slug(nodePlainText(node)));
-    }
+  visit(fromMarkdown(readFileSync(absPath, "utf8")), "heading", (node) => {
+    slugs.add(slugger.slug(mdastToString(node)));
   });
   cache.set(absPath, slugs);
   return slugs;
@@ -104,6 +81,41 @@ function checkRelativeLink(file, abs, rawUrl, headingCache, broken) {
       broken.push(`${file} -> ${rawUrl} (missing heading #${anchor})`);
     }
   }
+}
+
+/** @param {readonly semver.Comparator[]} comparators @returns {string} */
+function formatEngineBranch(comparators) {
+  assert.ok(
+    comparators.length === 1 || comparators.length === 2,
+    `Unsupported engines.node branch: ${comparators.map((item) => item.value).join(" ")}`,
+  );
+  const [lower, upper] = comparators;
+  assert.ok(lower !== undefined && lower.value !== "", "engines.node must not contain ANY branch");
+  assert.equal(lower.operator, ">=", `Expected >= floor in engines.node: ${lower.value}`);
+  assert.equal(
+    lower.semver.prerelease.length,
+    0,
+    `Unexpected prerelease floor in engines.node: ${lower.value}`,
+  );
+  if (upper === undefined) {
+    return `\`${lower.semver.version}+\``;
+  }
+  assert.equal(upper.operator, "<", `Expected < upper bound in engines.node: ${upper.value}`);
+  assert.equal(
+    upper.semver.major,
+    lower.semver.major + 1,
+    `Unexpected upper bound major in engines.node: ${upper.value}`,
+  );
+  assert.equal(upper.semver.minor, 0, `Unexpected upper bound minor: ${upper.value}`);
+  assert.equal(upper.semver.patch, 0, `Unexpected upper bound patch: ${upper.value}`);
+  return `\`${lower.semver.version}+\` (${lower.semver.major}.x)`;
+}
+
+/** @param {string} range @returns {string} */
+function documentedNodeSupport(range) {
+  const parsed = new semver.Range(range);
+  assert.ok(parsed.set.length >= 1, `Invalid engines.node range: ${range}`);
+  return parsed.set.map(formatEngineBranch).join(" or ");
 }
 
 nodeTest("tool surface enforces exact 5 direct + 3 deferred tools with safety gates", () => {
@@ -148,33 +160,6 @@ nodeTest("tool surface enforces exact 5 direct + 3 deferred tools with safety ga
     const: true,
   });
 });
-
-/** @param {string} range @returns {string} */
-function documentedNodeSupport(range) {
-  const branches = range.split("||").map((branch) => branch.trim());
-  assert.ok(branches.length >= 1, `Invalid engines.node range: ${range}`);
-  return branches
-    .map((branch) => {
-      const bounded = /^>=(\d+)\.(\d+)\.(\d+)\s+<(\d+)$/u.exec(branch);
-      if (bounded !== null) {
-        const [, major, minor, patch, upper] = bounded;
-        assert.ok(
-          major !== undefined && minor !== undefined && patch !== undefined && upper !== undefined,
-        );
-        assert.equal(
-          Number(upper),
-          Number(major) + 1,
-          `Unexpected upper bound in engines.node branch: ${branch}`,
-        );
-        return `\`${major}.${minor}.${patch}+\` (${major}.x)`;
-      }
-      const open = /^>=(\d+\.\d+\.\d+)$/u.exec(branch);
-      const openVersion = open?.[1];
-      assert.ok(openVersion !== undefined, `Unsupported engines.node branch format: ${branch}`);
-      return `\`${openVersion}+\``;
-    })
-    .join(" or ");
-}
 
 nodeTest("package metadata keeps Pi entrypoints present and docs aligned with engines.node", () => {
   const pkg = /** @type {unknown} */ (
@@ -226,11 +211,8 @@ nodeTest("shipped markdown files contain no broken relative links or heading anc
   for (const file of files) {
     const abs = resolve(repoRoot, file);
     const tree = fromMarkdown(readFileSync(abs, "utf8"));
-    walkAst(tree, (node) => {
-      if (
-        (node.type === "link" || node.type === "definition" || node.type === "image") &&
-        typeof node.url === "string"
-      ) {
+    visit(tree, ["link", "definition", "image"], (node) => {
+      if ("url" in node && typeof node.url === "string") {
         checkRelativeLink(file, abs, node.url, headingCache, broken);
       }
     });
