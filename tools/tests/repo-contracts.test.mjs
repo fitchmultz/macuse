@@ -149,6 +149,36 @@ nodeTest("tool surface enforces exact 5 direct + 3 deferred tools with safety ga
   });
 });
 
+/** @param {string} range @returns {string} */
+function documentedNodeSupport(range) {
+  const branches = range
+    .split("||")
+    .map((branch) => branch.trim())
+    .filter((branch) => branch !== "");
+  assert.ok(branches.length >= 1, `Invalid engines.node range: ${range}`);
+  return branches
+    .map((branch) => {
+      const bounded = /^>=(\d+)\.(\d+)\.(\d+)\s+<(\d+)$/u.exec(branch);
+      if (bounded !== null) {
+        const [, major, minor, patch, upper] = bounded;
+        assert.ok(
+          major !== undefined && minor !== undefined && patch !== undefined && upper !== undefined,
+        );
+        assert.equal(
+          Number(upper),
+          Number(major) + 1,
+          `Unexpected upper bound in engines.node branch: ${branch}`,
+        );
+        return `\`${major}.${minor}.${patch}+\` (${major}.x)`;
+      }
+      const open = /^>=(\d+\.\d+\.\d+)$/u.exec(branch);
+      const openVersion = open?.[1];
+      assert.ok(openVersion !== undefined, `Unsupported engines.node branch format: ${branch}`);
+      return `\`${openVersion}+\``;
+    })
+    .join(" or ");
+}
+
 nodeTest("package metadata keeps Pi entrypoints present and docs aligned with engines.node", () => {
   const pkg = /** @type {unknown} */ (
     JSON.parse(readFileSync(resolve(repoRoot, "package.json"), "utf8"))
@@ -159,22 +189,17 @@ nodeTest("package metadata keeps Pi entrypoints present and docs aligned with en
       typeof pkg.engines.node === "string" &&
       isRecord(pkg.pi),
   );
-  const floors = [...pkg.engines.node.matchAll(/>=(\d+\.\d+\.\d+)/gu)].map(
-    (match) => match[1] ?? "",
-  );
-  assert.ok(floors.length >= 2, `Expected semver floors in engines.node: ${pkg.engines.node}`);
+  const expectedSupport = documentedNodeSupport(pkg.engines.node);
   for (const doc of [
     "README.md",
     "docs/reference/local-install.md",
     "docs/reference/cursor-mcp-setup.md",
   ]) {
     const content = readFileSync(resolve(repoRoot, doc), "utf8");
-    for (const floor of floors) {
-      assert.ok(
-        content.includes(`${floor}+`),
-        `${doc} is out of sync with package.json engines.node (missing ${floor}+)`,
-      );
-    }
+    assert.ok(
+      content.includes(expectedSupport),
+      `${doc} is out of sync with package.json engines.node (expected ${expectedSupport})`,
+    );
   }
 
   /** @type {string[]} */
