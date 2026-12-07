@@ -7,7 +7,7 @@
 GUI automation runs locally through macuse's signed Swift helper (`MacuseHelper.app`) using Accessibility, CoreGraphics/Quartz, ScreenCaptureKit, and Apple Vision OCR.
 
 > [!NOTE]
-> Observations, screenshots, and workflow recordings can contain private content. Keep captures and transcripts local unless sharing is authorized. Read the [safety policy](docs/reference/safety-policy.md) before granting permissions or starting a recording.
+> Observations, screenshots, and workflow recordings can contain private content. Keep captures and transcripts local unless sharing is authorized.
 
 ## Why native macuse
 
@@ -50,9 +50,7 @@ Eight native tools total. The five entry tools are active by default in Pi (unle
 | `macuse_wait`    | Wait for a window or AX condition (`window_present`, `element_value`, etc.) without mutating state. |
 | `macuse_reset`   | Clear held snapshots, or end recording and restart `MacuseHelper.app` (`restart: true`).            |
 
-See [tool selection](docs/reference/usage.md#tool-selection) for Pi's tool settings.
-
-**Workflow recording:** Load `macuse_record_start`, `macuse_record_status`, and `macuse_record_stop` through Pi's `tool_search` or `codemode`. MCP and the CLI expose them directly. With explicit authorization, record a demonstration as semantic steps in private local files. Recording lasts at most 30 minutes and needs Accessibility only. See the [recording reference](docs/reference/usage.md#6-workflow-recording).
+**Workflow recording:** Load `macuse_record_start`, `macuse_record_status`, and `macuse_record_stop` through Pi's `tool_search` or `codemode`. MCP and the CLI expose them directly. With explicit authorization, record a demonstration as semantic steps in private local files. Recording lasts at most 30 minutes and needs Accessibility only.
 
 ## Quick examples
 
@@ -133,9 +131,6 @@ Use `node tools/macuse.mjs session` (one JSON `{ "tool": "...", "input": { ... }
 
 ## Further reading
 
-- [Tool & action reference](docs/reference/usage.md) — all eight tools, including workflow recording, actions, wait conditions, OCR, and CLI/session usage.
-- [Architecture](docs/reference/architecture.md) — `MacuseHelper.app` Swift helper, LaunchServices transport, focus guards, ScreenCaptureKit, and Vision OCR.
-- [Safety policy](docs/reference/safety-policy.md) — authorization boundaries, focus reporting, unknown-outcome recovery, and macOS permissions.
 - [Local installation & permissions](docs/reference/local-install.md) — macOS 14+ setup, code signing, Accessibility/Screen Recording, Pi/SDK selection, and troubleshooting.
 - [MCP setup](docs/reference/cursor-mcp-setup.md) — Cursor, Claude Desktop, and standard MCP clients.
 - [Agent usage skill](skills/macuse/SKILL.md) — concise playbook for coding agents.
