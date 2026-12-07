@@ -151,10 +151,7 @@ nodeTest("tool surface enforces exact 5 direct + 3 deferred tools with safety ga
 
 /** @param {string} range @returns {string} */
 function documentedNodeSupport(range) {
-  const branches = range
-    .split("||")
-    .map((branch) => branch.trim())
-    .filter((branch) => branch !== "");
+  const branches = range.split("||").map((branch) => branch.trim());
   assert.ok(branches.length >= 1, `Invalid engines.node range: ${range}`);
   return branches
     .map((branch) => {
