@@ -413,7 +413,11 @@ nodeTest(
     }
     assert.ok(first.tools.includes("codemode"));
     assert.ok(!first.tools.includes("macuse_observe"));
-    assert.equal(guidanceCount(first.prompt), 0);
+    assert.equal(first.sections.macos, undefined);
+    // Synced Pi lists active direct tools hidden by mode: "only" (with their guidelines) in
+    // `<codemode>`; earlier Pi had no `<codemode>` section and kept the prompt guidance-free.
+    const codemodeSection = first.sections.codemode ?? "";
+    assert.equal(guidanceCount(first.prompt), guidanceCount(codemodeSection));
     assert.equal(guidanceCount(afterLookup.results), 1, afterLookup.results);
     assert.deepEqual(f.errors, []);
   },
