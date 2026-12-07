@@ -55,7 +55,7 @@ function headingSlugsFor(absPath, cache) {
   /** @type {Set<string>} */
   const slugs = new Set();
   visit(fromMarkdown(readFileSync(absPath, "utf8")), "heading", (node) => {
-    slugs.add(slugger.slug(mdastToString(node)));
+    slugs.add(slugger.slug(mdastToString(node, { includeImageAlt: false })));
   });
   cache.set(absPath, slugs);
   return slugs;
