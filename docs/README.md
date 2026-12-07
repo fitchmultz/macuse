@@ -1,22 +1,11 @@
 # macuse documentation
 
-`macuse` v1.0 provides background-first native macOS desktop automation for Pi, CLI, and MCP clients through its own lazily compiled, signed Swift helper (`MacuseHelper.app`).
-
-## Start here
-
-- [Install & quickstart](../README.md) — overview, native desktop tools and workflow recording, quick examples, and CLI/MCP install.
-- [Agent usage skill](../skills/macuse/SKILL.md) — concise operating playbook and background-first action ladder for agents.
-
-## Core reference
-
-- [Tool & session reference](reference/usage.md) — complete schemas and examples for observation, actions, waits, reset, workflow recording, and CLI/session mode.
-- [Architecture](reference/architecture.md) — `MacuseHelper.app` Swift compilation and signing, LaunchServices Unix socket transport, window/process-birth identity pinning, background dispatch and focus guards, occlusion-proof ScreenCaptureKit capture, and Vision OCR.
-- [Safety policy](reference/safety-policy.md) — user authorization boundaries, mutation gates, focus guards, secure-field exclusions, unknown-outcome recovery, and macOS permissions.
-- [Local installation & permissions](reference/local-install.md) — macOS 14+ requirements, `xcrun swiftc`, code signing, Accessibility and Screen Recording grants, Pi/SDK tool selection, and troubleshooting.
-- [MCP setup](reference/cursor-mcp-setup.md) — Cursor, Claude Desktop, and standard stdio MCP client setup.
-
-## Engineering standard & history
-
-- [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md) — canonical strict Oxlint, Oxfmt, TypeScript, and verification standard.
-- [Engineering standard records](reference/engineering-standard-records.md) — repository adoption record, quality exceptions, and compliance inventory.
-- [Changelog](../CHANGELOG.md) — release history and breaking changes.
+- [Install & quickstart](../README.md) — overview, quick examples, and Pi/CLI/MCP setup.
+- [Agent usage skill](../skills/macuse/SKILL.md) — background-first action ladder and operating playbook.
+- [Tool & session reference](reference/usage.md) — parameters, actions, wait conditions, workflow recording, error codes, and CLI/session mode.
+- [Architecture](reference/architecture.md) — `MacuseHelper.app` build/signing, LaunchServices socket transport, identity pinning, focus guards, ScreenCaptureKit, and Vision OCR.
+- [Safety policy](reference/safety-policy.md) — authorization boundaries, focus reporting, secure fields, unknown-outcome recovery, and permissions.
+- [Local installation & permissions](reference/local-install.md) — macOS 14+ requirements, signing, Accessibility/Screen Recording/Automation grants, and troubleshooting.
+- [MCP setup](reference/cursor-mcp-setup.md) — Cursor, Claude Desktop, and stdio MCP configuration.
+- [Engineering standard records](reference/engineering-standard-records.md) — active lint/type quality exceptions.
+- [Changelog](../CHANGELOG.md) — release history.
