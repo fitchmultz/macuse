@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, relative, resolve } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
@@ -80,13 +79,29 @@ nodeTest("package metadata preserves Node support floor and Pi entrypoints", () 
   }
 });
 
-nodeTest("tracked markdown files contain no broken relative links", () => {
-  const files = execFileSync("git", ["ls-files", "-z", "--", "*.md"], {
-    cwd: repoRoot,
-    encoding: "utf8",
-  })
-    .split("\0")
-    .filter((file) => file !== "");
+const ignoredMarkdownDirs = new Set([".git", ".pi", ".scratch", "node_modules"]);
+
+/** @param {string} dir @returns {string[]} */
+function collectMarkdownFiles(dir) {
+  /** @type {string[]} */
+  const found = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (!ignoredMarkdownDirs.has(entry.name)) {
+        found.push(...collectMarkdownFiles(resolve(dir, entry.name)));
+      }
+      continue;
+    }
+    if (entry.isFile() && entry.name.endsWith(".md")) {
+      found.push(relative(repoRoot, resolve(dir, entry.name)));
+    }
+  }
+  return found.sort();
+}
+
+nodeTest("maintained markdown files contain no broken relative links", () => {
+  const files = collectMarkdownFiles(repoRoot);
+  assert.ok(files.length > 0, "Expected at least one markdown file in the repository");
   const linkPattern = /\[[^\]]+\]\(([^)]+)\)/gu;
   /** @type {string[]} */
   const broken = [];
