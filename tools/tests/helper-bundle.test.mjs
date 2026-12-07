@@ -69,6 +69,15 @@ nodeTest(
     const firstBuild = join(root, "bundles", firstHash, appName);
     const cachedInode = (await lstat(firstBuild)).ino;
     assert.notEqual(firstInode, cachedInode);
+    const { stdout: lsui } = await execute("/usr/bin/plutil", [
+      "-extract",
+      "LSUIElement",
+      "raw",
+      "-o",
+      "-",
+      join(appPath, "Contents", "Info.plist"),
+    ]);
+    assert.equal(lsui.trim(), "true", "MacuseHelper.app must declare LSUIElement = true");
     const { stdout: description } = await execute("/usr/bin/plutil", [
       "-extract",
       "NSScreenCaptureUsageDescription",
@@ -123,6 +132,54 @@ nodeTest(
       await readFile(join(firstBuild, executable)),
     );
     assert.equal((await lstat(firstBuild)).ino, cachedInode);
+  },
+);
+
+nodeTest(
+  "compiled MacuseHelper binary links no cursor-warp or event-tap APIs",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "macuse-helper-symbols-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const { stdout } = await execute(
+      process.execPath,
+      [
+        "--input-type=module",
+        "--eval",
+        "const { ensureHelperBundle } = await import(process.argv[1]); console.log(JSON.stringify(await ensureHelperBundle()));",
+        new URL("../../lib/helper-bundle.mjs", import.meta.url).href,
+      ],
+      { env: { ...process.env, MACUSE_HELPER_DIR: root, MACUSE_HELPER_SIGN_IDENTITY: "-" } },
+    );
+    const built = /** @type {unknown} */ (JSON.parse(stdout));
+    assert.ok(
+      typeof built === "object" &&
+        built !== null &&
+        "appPath" in built &&
+        typeof built.appPath === "string" &&
+        "bundleId" in built &&
+        built.bundleId === bundleId,
+    );
+    const { stdout: undefinedSymbols } = await execute("/usr/bin/nm", [
+      "-u",
+      join(built.appPath, executable),
+    ]);
+    const forbidden = [
+      "CGWarpMouseCursorPosition",
+      "CGDisplayMoveCursorToPoint",
+      "CGAssociateMouseAndMouseCursorPosition",
+      "CGEventTapCreate",
+      "CGEventTapCreateForPid",
+      "CGEventTapCreateForPSN",
+      "CGEventTapEnable",
+    ];
+    for (const symbol of forbidden) {
+      assert.doesNotMatch(
+        undefinedSymbols,
+        new RegExp(`_${symbol}\\b`, "u"),
+        `MacuseHelper must not link forbidden API ${symbol}`,
+      );
+    }
   },
 );
 

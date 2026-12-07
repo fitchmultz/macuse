@@ -30,4 +30,4 @@ Flags: `--out <path>`, `--server <name>` (default `macuse`), `--cwd <path>` (set
 
 Optional `env` overrides: `MACUSE_HELPER_DIR` (helper cache + installed bundle directory) and `MACUSE_HELPER_SIGN_IDENTITY` (code-signing identity). Ensure `command` points to Node `24.22.3+` (24.x) or `26.13.1+`, keep the checkout at its configured path, and restart the MCP server after updating code, dependencies, or `native/*.swift`.
 
-See the [tool reference](usage.md) (including [workflow recording](usage.md#6-workflow-recording)) and [safety policy](safety-policy.md) for usage and authorization rules.
+See the [agent usage skill](../../skills/macuse/SKILL.md) for background-first workflow and authorization rules.
