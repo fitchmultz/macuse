@@ -84,8 +84,8 @@ jobs:
           node --input-type=module <<'NODE'
           import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
           import { join } from 'node:path';
-          import { createRequire, findPackageJSON } from 'node:module';
-          const { valid, gte } = createRequire(findPackageJSON('@earendil-works/pi-coding-agent', import.meta.url))('semver');
+          import semver from 'semver';
+          const { valid, gte } = semver;
           const version = JSON.parse(readFileSync('fork/packages/coding-agent/package.json', 'utf8')).version;
           if (!valid(version)) throw new Error(`Invalid fork version: ${version}`);
           const floor = JSON.parse(readFileSync('package.json', 'utf8')).devDependencies?.['@earendil-works/pi-coding-agent'];
