@@ -2,8 +2,8 @@
 
 ## Requirements
 
-- **macOS 14.0+** with Xcode Command Line Tools (`xcode-select --install` for `/usr/bin/xcrun swiftc`).
-- **Node.js** `24.22.3+` (24.x) or `26.13.1+`, and **Pi** `1.8.0+` (Official Pi or `fitchmultz/pi`) for the Pi package.
+- **Apple Silicon Mac with macOS 14.0+** with Xcode Command Line Tools (`xcode-select --install` for `/usr/bin/xcrun swiftc`).
+- **Node.js** `24.22.3+` (24.x) or `26.13.1+`, and **Pi** `1.9.0+` (Official Pi or `fitchmultz/pi`) for the Pi package.
 - **Permissions for `Macuse Helper`** (`com.fitchmultz.macuse.helper`): **Accessibility** (listing, AX observation, actions, workflow recording), **Screen Recording** (`screenshot`, `ocr`, `scope: "display"`), and per-browser **Automation** (pinned browser navigation and scripted tab URLs).
 
 ## Helper build, signing, and stable path

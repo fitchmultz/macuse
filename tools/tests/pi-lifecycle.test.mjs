@@ -284,6 +284,11 @@ nodeTest(
       .getAllTools()
       .filter((tool) => tool.sourceInfo.source !== "builtin");
     assert.deepEqual(registered.map(({ name }) => name).sort(), [...entries, ...recorders].sort());
+    for (const tool of registered) {
+      const spec = [...primaryTools, ...recordingTools].find(({ name }) => name === tool.name);
+      assert.ok(spec, tool.name);
+      assert.deepEqual(tool.outputSchema, spec.outputSchema, tool.name);
+    }
     for (const name of entries) {
       assert.ok(f.session.getActiveToolNames().includes(name), name);
       assert.equal(f.session.getToolDefinition(name)?.exposure, "direct", name);
@@ -394,15 +399,12 @@ nodeTest(
 );
 
 nodeTest(
-  "with macuse callable only from codemode scripts, a run has no macos section and a script that looks macuse up gets the guidance",
+  "with macuse callable only from codemode scripts, a run has no macos section and a script can look up the macuse signature",
   mac,
   async (t) => {
     const f = await scriptedFixture(
       t,
-      [
-        fauxToolCall("codemode", { code: 'return await describeTool("macuse_observe")' }),
-        undefined,
-      ],
+      [fauxToolCall("codemode", { code: 'return await api("macuse_observe")' }), undefined],
       [createCodemodeExtension({ mode: "only", models: false })],
     );
     f.session.setActiveToolsByName([...f.session.getActiveToolNames(), "codemode"]);
@@ -414,11 +416,11 @@ nodeTest(
     assert.ok(first.tools.includes("codemode"));
     assert.ok(!first.tools.includes("macuse_observe"));
     assert.equal(first.sections.macos, undefined);
-    // Synced Pi lists active direct tools hidden by mode: "only" (with their guidelines) in
-    // `<codemode>`; earlier Pi had no `<codemode>` section and kept the prompt guidance-free.
-    const codemodeSection = first.sections.codemode ?? "";
+    const codemodeSection = first.sections.codemode;
+    assert.ok(typeof codemodeSection === "string", "missing codemode section");
+    assert.match(codemodeSection, /macuse_observe/u);
     assert.equal(guidanceCount(first.prompt), guidanceCount(codemodeSection));
-    assert.equal(guidanceCount(afterLookup.results), 1, afterLookup.results);
+    assert.match(afterLookup.results, /macuse_observe\(args:/u);
     assert.deepEqual(f.errors, []);
   },
 );

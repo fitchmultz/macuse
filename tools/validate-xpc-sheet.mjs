@@ -71,7 +71,7 @@ async function buildFixture(dir) {
     "swiftc",
     "-parse-as-library",
     "-target",
-    `${process.arch === "arm64" ? "arm64" : "x86_64"}-apple-macosx14.0`,
+    "arm64-apple-macosx14.0",
     join(root, "native/Protocol.swift"),
     join(root, "native/Discovery.swift"),
     join(root, "tools/fixtures/xpc-sheet.swift"),

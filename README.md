@@ -20,14 +20,14 @@ GUI automation runs locally through macuse's signed Swift helper (`MacuseHelper.
 
 ## Requirements
 
-- **macOS 14.0+** with Xcode Command Line Tools (`xcrun swiftc`)
+- **Apple Silicon Mac with macOS 14.0+** and Xcode Command Line Tools (`xcrun swiftc`)
 - **Node.js** `24.22.3+` (24.x) or `26.13.1+`
-- **Pi** `1.8.0+` (official Pi or `fitchmultz/pi`) for the Pi package
+- **Pi** `1.9.0+` (official Pi or `fitchmultz/pi`) for the Pi package
 - **macOS permissions for `Macuse Helper`** (`com.fitchmultz.macuse.helper`):
   - **Accessibility** (required for window listing, AX inspection, actions, and workflow recording)
   - **Screen Recording** (required only for screenshots, Vision OCR, and display capture)
 
-See [local installation & permissions](docs/reference/local-install.md) for code signing, permission prompting, and troubleshooting.
+See [local installation & permissions](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md) for code signing, permission prompting, and troubleshooting.
 
 ## Install in Pi
 
@@ -127,14 +127,14 @@ node tools/macuse-config.mjs claude-desktop --pretty
 node tools/macuse-config.mjs generic --pretty
 ```
 
-Use `node tools/macuse.mjs session` (one JSON `{ "tool": "...", "input": { ... } }` per line) to share snapshots or maintain a recording across calls. See [MCP setup](docs/reference/cursor-mcp-setup.md) for client configuration.
+Use `node tools/macuse.mjs session` (one JSON `{ "tool": "...", "input": { ... } }` per line) to share snapshots or maintain a recording across calls. See [MCP setup](https://github.com/fitchmultz/macuse/blob/main/docs/reference/cursor-mcp-setup.md) for client configuration.
 
 ## Further reading
 
-- [Local installation & permissions](docs/reference/local-install.md) — macOS 14+ setup, code signing, Accessibility/Screen Recording, Pi/SDK selection, and troubleshooting.
-- [MCP setup](docs/reference/cursor-mcp-setup.md) — Cursor, Claude Desktop, and standard MCP clients.
+- [Local installation & permissions](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md) — macOS 14+ setup, code signing, Accessibility/Screen Recording, Pi/SDK selection, and troubleshooting.
+- [MCP setup](https://github.com/fitchmultz/macuse/blob/main/docs/reference/cursor-mcp-setup.md) — Cursor, Claude Desktop, and standard MCP clients.
 - [Agent usage skill](skills/macuse/SKILL.md) — concise playbook for coding agents.
-- [Documentation index](docs/README.md) — full documentation map.
+- [Documentation index](https://github.com/fitchmultz/macuse/blob/main/docs/README.md) — full documentation map.
 - [Changelog](CHANGELOG.md) — release history.
 
 ## License
