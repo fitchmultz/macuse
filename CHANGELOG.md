@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Require Apple Silicon for the native helper and ship only runtime files in the npm package (PEA-243).
+
 - Document how to use a temporary desktop browser window for authorized extension and browser chrome workflows (MAC-226).
 - Report whether an action reached the target, including partial batches, and show post-action observation failures. Lost helper replies have an unknown outcome for all tools.
 - Request a screenshot when saving an observation or action result. Relative paths use Pi’s current directory. A wait timeout writes no screenshot.
