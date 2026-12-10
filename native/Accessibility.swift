@@ -887,11 +887,12 @@ struct MultiWaitResult {
   let truncated: Bool
   let truncatedReasons: [TruncationReason]
   let visitedCount: Int
+  var lazyWebPending = false
 
   func winner(in entries: [IndexedWaitPredicate]) -> (index: Int, match: WaitMatch)? {
     for entry in entries {
       if entry.predicate.kind == "element_absent" {
-        if !eliminated.contains(entry.index) && !truncated {
+        if !eliminated.contains(entry.index) && !truncated && !lazyWebPending {
           return (
             entry.index,
             WaitMatch(
@@ -1059,7 +1060,7 @@ struct Tree {
   var records = [ObservedElement](), lines = [String](), seen = Set<AXUIElement>(),
     marks = [ScreenshotMark]()
   var focusedRef: String?, truncation = TruncationTracker(), emptyWebArea = false,
-    sawPopulatedWebArea = false
+    sawPopulatedWebArea = false, lazyWebPending = false
   var truncated: Bool { truncation.isTruncated }
   var truncatedReasons: [TruncationReason] { truncation.reasons }
   var visitedCount: Int { seen.count }
@@ -1403,43 +1404,64 @@ extension Tree {
       && (!hasWaitPredicates || hasUndecidedWaitPredicate)
   }
 
-  @MainActor fileprivate func collect(
-    root: AXUIElement, window: NativeWindow, web: Bool, manual: Bool
+  @MainActor func collect(
+    root: AXUIElement, window: NativeWindow, web: Bool, manual: Bool,
+    lazyWebWakeUntil: inout ContinuousClock.Instant?,
+    isLazyHost: (NativeApp) -> Bool = supportsLazyWebAccessibility,
+    wakeLazyAX: (pid_t) -> Bool = wakeLazyWebAccessibility
   ) async throws -> Self {
-    let lazyHost = !menu && supportsLazyWebAccessibility(window.app)
+    let lazyHost = !menu && isLazyHost(window.app)
     var justWoke = false
-    if manual { justWoke = wakeLazyWebAccessibility(pid: window.pid) }
+    if manual { justWoke = wakeLazyAX(window.pid) }
     var tree = self
     tree.walk(root, depth: 0, indent: 0, web: web)
     if !manual && tree.shouldRetryLazyWebAX(lazyHost: lazyHost) {
-      justWoke = wakeLazyWebAccessibility(pid: window.pid)
+      justWoke = wakeLazyAX(window.pid)
       if justWoke {
         tree = self
         tree.walk(root, depth: 0, indent: 0, web: web)
       }
     }
-    if justWoke && !tree.hasWaitPredicates && !tree.sawPopulatedWebArea
-      && tree.shouldRetryLazyWebAX(lazyHost: true)
+    if tree.sawPopulatedWebArea {
+      lazyWebWakeUntil = nil
+    } else if justWoke {
+      lazyWebWakeUntil = self.now().advanced(by: .milliseconds(2500))
+    }
+    if let wakeUntil = lazyWebWakeUntil, !tree.sawPopulatedWebArea,
+      self.now() < wakeUntil, tree.shouldRetryLazyWebAX(lazyHost: true)
     {
-      // Cold Chromium/Brave renderer AXWebArea takes ~2.0s to materialize after
-      // AXEnhancedUserInterface transitions 0 -> 1. Await AXWake on the main run loop so
-      // AXObserver sources fire without blocking the main actor, bounded to 2.5s or deadline.
-      let wake = AXWake()
-      defer { wake.invalidate() }
-      wake.setWatches(
-        AXWatch.on(window.pid, appAX(window.pid), treeChanges)
-          + AXWatch.on(axPid(window.el) ?? window.pid, window.el, treeChanges))
-      let pollCap = self.now().advanced(by: .milliseconds(2500))
-      let pollEnd = self.deadline.map { min($0, pollCap) } ?? pollCap
-      while !tree.sawPopulatedWebArea && self.now() < pollEnd
-        && tree.shouldRetryLazyWebAX(lazyHost: true)
-      {
-        let seen = wake.revision
-        let stepEnd = min(pollEnd, self.now().advanced(by: .milliseconds(100)))
-        try await wake.wait(after: seen, until: stepEnd)
-        if let deadline = self.deadline, self.now() >= deadline { break }
-        tree = self
-        tree.walk(root, depth: 0, indent: 0, web: web)
+      if tree.hasWaitPredicates {
+        tree.lazyWebPending = true
+      } else {
+        // Cold Chromium/Brave renderer AXWebArea takes ~2.0s to materialize after
+        // AXEnhancedUserInterface transitions 0 -> 1. Await AXWake on the main run loop so
+        // AXObserver sources fire without blocking the main actor, bounded to 2.5s or deadline.
+        let wake = AXWake()
+        defer { wake.invalidate() }
+        wake.setWatches(
+          AXWatch.on(window.pid, appAX(window.pid), treeChanges)
+            + AXWatch.on(axPid(window.el) ?? window.pid, window.el, treeChanges))
+        let pollEnd = self.deadline.map { min($0, wakeUntil) } ?? wakeUntil
+        while !tree.sawPopulatedWebArea && self.now() < pollEnd
+          && tree.shouldRetryLazyWebAX(lazyHost: true)
+        {
+          let seen = wake.revision
+          let stepEnd = min(pollEnd, self.now().advanced(by: .milliseconds(100)))
+          try await wake.wait(after: seen, until: stepEnd)
+          if let deadline = self.deadline, self.now() >= deadline { break }
+          tree = self
+          tree.walk(root, depth: 0, indent: 0, web: web)
+        }
+        if tree.sawPopulatedWebArea || self.now() >= wakeUntil {
+          lazyWebWakeUntil = nil
+        }
+      }
+    } else {
+      if let wakeUntil = lazyWebWakeUntil, self.now() >= wakeUntil {
+        lazyWebWakeUntil = nil
+      }
+      if tree.hasWaitPredicates && (tree.emptyWebArea || (lazyHost && !tree.sawPopulatedWebArea)) {
+        tree.lazyWebPending = true
       }
     }
     return tree
@@ -1466,12 +1488,12 @@ extension Tree {
       return MultiWaitResult(
         matches: [:], eliminated: [],
         truncated: true, truncatedReasons: truncatedReasons,
-        visitedCount: visitedCount)
+        visitedCount: visitedCount, lazyWebPending: lazyWebPending)
     }
     return MultiWaitResult(
       matches: waitMatches, eliminated: waitEliminated,
       truncated: truncated, truncatedReasons: truncatedReasons,
-      visitedCount: visitedCount)
+      visitedCount: visitedCount, lazyWebPending: lazyWebPending)
   }
 }
 
@@ -1560,15 +1582,27 @@ enum WaitRef {
 @MainActor func waitMatchAny(
   _ predicates: [IndexedWaitPredicate], in w: NativeWindow,
   indexCap: Int = Int.max, deadline: ContinuousClock.Instant? = nil,
-  now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
+  now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
+  lazyWebWakeUntil: inout ContinuousClock.Instant?
 ) async throws -> MultiWaitResult {
   var tree = try await Tree(
     projection: AXProjection(["compact": false], defaultFilteredDepth: true), focused: nil,
     menu: false, renderLines: false, markWindow: nil, hostPid: w.pid,
     waitPredicates: predicates, waitIndexCap: indexCap, deadline: deadline, now: now
   )
-  .collect(root: w.el, window: w, web: false, manual: false)
+  .collect(root: w.el, window: w, web: false, manual: false, lazyWebWakeUntil: &lazyWebWakeUntil)
   return tree.multiWaitResult()
+}
+
+@MainActor func waitMatchAny(
+  _ predicates: [IndexedWaitPredicate], in w: NativeWindow,
+  indexCap: Int = Int.max, deadline: ContinuousClock.Instant? = nil,
+  now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
+) async throws -> MultiWaitResult {
+  var lazyWebWakeUntil: ContinuousClock.Instant?
+  return try await waitMatchAny(
+    predicates, in: w, indexCap: indexCap, deadline: deadline, now: now,
+    lazyWebWakeUntil: &lazyWebWakeUntil)
 }
 
 @MainActor func waitMatch(
@@ -2357,8 +2391,10 @@ func axWalkLimits(
     projection: projection, focused: axElement(app, kAXFocusedUIElementAttribute),
     menu: menu, renderLines: baseline == nil, markWindow: markWindow, hostPid: w.pid,
     deadline: effectiveDeadline)
+  var lazyWebWakeUntil: ContinuousClock.Instant?
   let tree = try await base.collect(
-    root: root, window: w, web: web, manual: p.flag("enableManualAX"))
+    root: root, window: w, web: web, manual: p.flag("enableManualAX"),
+    lazyWebWakeUntil: &lazyWebWakeUntil)
   let observed = WindowSnapshot(
     pid: w.pid, birthToken: w.birth, windowId: wid,
     windowDocument: w.document, windowFrame: w.frame,
