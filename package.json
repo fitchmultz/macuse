@@ -2,7 +2,7 @@
   "name": "@fitchmultz/macuse",
   "version": "1.0.0",
   "private": true,
-  "description": "Background-first native macOS desktop automation for Pi, CLI, and MCP clients.",
+  "description": "Native macOS desktop automation for Pi, CLI, and MCP without moving the cursor or stealing focus.",
   "keywords": [
     "automation",
     "computer-use",
