@@ -318,7 +318,6 @@ private struct WindowBranchWin {
   target: inout Object, branches: [ResolvedWaitBranch],
   identity: inout NativeWindow?,
   deadline: ContinuousClock.Instant?,
-  lazyWebWakeUntil: inout ContinuousClock.Instant?,
   now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
   resolveWindow: ((Object, String?, String?) throws -> NativeWindow)? = nil,
   scanTree: (([IndexedWaitPredicate], NativeWindow, Int, ContinuousClock.Instant?) async throws -> MultiWaitResult)? = nil
@@ -336,7 +335,6 @@ private struct WindowBranchWin {
       if let identity, !sameWindow(w, identity) {
         throw RPCError(.targetChanged, "Window identity changed while waiting.")
       }
-      if identity == nil { lazyWebWakeUntil = nil }
       identity = w
       target["windowId"] = w.id
       target["pid"] = w.pid
@@ -450,8 +448,7 @@ private struct WindowBranchWin {
         multi = try await scanTree(indexed, w, cap, deadline)
       } else {
         multi = try await waitMatchAny(
-          indexed, in: w, indexCap: cap, deadline: deadline, now: now,
-          lazyWebWakeUntil: &lazyWebWakeUntil)
+          indexed, in: w, indexCap: cap, deadline: deadline, now: now)
       }
       treeResult = multi
       if deadline != nil && multi.truncatedReasons.contains(.timeout) {
@@ -653,7 +650,6 @@ func resolveWaitSnapshots(
   let wake = AXWake()
   defer { wake.invalidate() }
   var identity: NativeWindow?
-  var lazyWebWakeUntil: ContinuousClock.Instant?
   var nextEventProbe: ContinuousClock.Instant?
 
   while true {
@@ -665,7 +661,7 @@ func resolveWaitSnapshots(
     } else {
       probe = try await windowWaitProbe(
         target: &target, branches: resolvedBranches, identity: &identity,
-        deadline: scanDeadline, lazyWebWakeUntil: &lazyWebWakeUntil)
+        deadline: scanDeadline)
     }
     let probeNow = clock.now
     if probe.settle(
