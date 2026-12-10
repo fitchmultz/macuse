@@ -756,7 +756,7 @@ import AppKit
       app: NativeApp(pid: getpid()), birth: try processBirthToken(pid: getpid()),
       el: dummyEl, id: 1, cg: nil, role: kAXWindowRole, title: "Test", document: nil, frame: nil,
       minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
-    let expired = try waitMatchAny(
+    let expired = try await waitMatchAny(
       absentThenLink, in: syntheticWindow, deadline: ContinuousClock.now - .milliseconds(1))
     precondition(expired.truncated && expired.truncatedReasons == [.timeout])
     precondition(expired.visitedCount == 0)

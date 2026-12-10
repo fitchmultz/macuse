@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -57,11 +58,12 @@ struct TruncationTracker: Equatable {
 }
 
 struct RPCError: Error {
-  let code: ErrorCode, message: String, details: Any?
-  init(_ code: ErrorCode, _ message: String, _ details: Any? = nil) {
+  let code: ErrorCode, message: String, details: Any?, axError: AXError?
+  init(_ code: ErrorCode, _ message: String, _ details: Any? = nil, axError: AXError? = nil) {
     self.code = code
     self.message = message
     self.details = details
+    self.axError = axError
   }
   var json: Object {
     var object: Object = ["code": code.rawValue, "message": message]

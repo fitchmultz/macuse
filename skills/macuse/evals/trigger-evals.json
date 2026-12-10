@@ -7,7 +7,7 @@
   {
     "query": "Dogfood macuse on Finder in the background and report pain points.",
     "should_trigger": true,
-    "reason": "Native app QA through macuse's background-first desktop automation tools."
+    "reason": "Native app QA through macuse desktop automation tools."
   },
   {
     "query": "Use macuse to switch Activity Monitor tabs in the background and restore the original tab.",
@@ -17,7 +17,7 @@
   {
     "query": "Inspect Calendar with macuse_observe and summarize its visible controls.",
     "should_trigger": true,
-    "reason": "Native app Accessibility and OCR inspection through the v1.0 macuse tool surface."
+    "reason": "Native app Accessibility and OCR inspection through the v1.0 macuse tools."
   },
   {
     "query": "Insert or paste Unicode text at the current TextEdit selection with macuse.",

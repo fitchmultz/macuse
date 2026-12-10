@@ -68,10 +68,6 @@ struct WaitProbe {
     observation["truncatedReasons"] = reasons
   }
 
-  /// Settles a completed probe against an optional positive-timeout deadline.
-  /// When `deadline != nil`, any match found at or after the deadline (or after a timed-out
-  /// probe) is rejected as timed out with `.timeout` recorded in `truncatedReasons`.
-  /// Returns `true` when the wait should finish.
   mutating func settle(
     deadline: ContinuousClock.Instant?, waitEnd: ContinuousClock.Instant,
     now: ContinuousClock.Instant, isAnyOf: Bool
@@ -445,7 +441,7 @@ private struct WindowBranchWin {
       let indexed = activeTreeBranches.map {
         IndexedWaitPredicate(index: $0.index, predicate: $0.predicate)
       }
-      let multi = try waitMatchAny(
+      let multi = try await waitMatchAny(
         indexed, in: w, indexCap: cheapWinner?.branch.index ?? Int.max, deadline: deadline, now: now)
       treeResult = multi
       if deadline != nil && multi.truncatedReasons.contains(.timeout) {

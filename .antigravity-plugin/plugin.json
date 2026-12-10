@@ -3,7 +3,7 @@
   "name": "macuse",
   "displayName": "macuse",
   "version": "1.0.0",
-  "description": "Background-first native macOS desktop automation without moving the cursor.",
+  "description": "Native macOS desktop automation for coding agents without moving the cursor.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "List open macOS apps and windows with macuse without stealing focus",

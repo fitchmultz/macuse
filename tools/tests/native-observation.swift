@@ -14,7 +14,7 @@ import Carbon.HIToolbox
     try checkTextMatchingAndFilters()
     try checkWaitPredicates()
     try printObserveOptionKeys()
-    try checkWalkBudgetsAndTruncation()
+    try await checkWalkBudgetsAndTruncation()
     try checkTimedOutDiff()
     print(
       "Passed primary, above, below and side-by-side display coordinates, AX state, shortcuts and Dock URLs"
@@ -982,7 +982,7 @@ import Carbon.HIToolbox
     print("Passed offline WaitPredicate matchMode and strict validation checks")
   }
 
-  private static func checkWalkBudgetsAndTruncation() throws {
+  @MainActor private static func checkWalkBudgetsAndTruncation() async throws {
     // Unfiltered vs filtered maxDepth and visitLimit decoupling.
     let unfiltered = try AXProjection([:])
     precondition(unfiltered.maxDepth == 24)
@@ -1126,12 +1126,12 @@ import Carbon.HIToolbox
       app: NativeApp(pid: getpid()), birth: try processBirthToken(pid: getpid()),
       el: dummyEl, id: 1, cg: nil, role: kAXWindowRole, title: "Test", document: nil, frame: nil,
       minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
-    let timedOut = try waitMatch(
+    let timedOut = try await waitMatch(
       predicate, in: syntheticWindow, deadline: ContinuousClock().now - .milliseconds(1))
     precondition(timedOut.el == nil && timedOut.truncated)
     precondition(timedOut.truncatedReasons == [.timeout] && timedOut.visitedCount == 0)
 
-    let unreadable = try waitMatch(
+    let unreadable = try await waitMatch(
       predicate, in: syntheticWindow, deadline: ContinuousClock().now + .seconds(5))
     precondition(unreadable.el == nil && unreadable.truncated)
     precondition(unreadable.truncatedReasons == [.axError] && unreadable.visitedCount == 1)
@@ -1273,6 +1273,9 @@ import Carbon.HIToolbox
       !shouldIgnoreUnfilteredSurfaceFailure(
         bundleIdentifier: "com.apple.universalcontrol", activationPolicy: .accessory,
         hasMeasurableCGWindow: false, axError: nil))
+    let typedAXErr = RPCError(.actionFailed, "AX unavailable", axError: .cannotComplete)
+    precondition(typedAXErr.axError == .cannotComplete)
+    precondition(typedAXErr.json["axError"] == nil)
 
     // Unavailable surface owners record ax_error consistently for both observe (retain) and wait (match).
     let store = SnapshotStore()

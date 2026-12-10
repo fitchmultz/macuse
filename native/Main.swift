@@ -75,7 +75,7 @@ import Darwin
     }
     result["window"] = w.json
     if try p.flag("includeAx", true) {
-      result = try snapshot(
+      result = try await snapshot(
         p, w, store, collectMarks: annotate ? { marks = $0 } : nil, baseline: baseline)
       result["axText"] = result.removeValue(forKey: "text")
     }
@@ -454,11 +454,7 @@ private let actionChanges =
         }
       } catch let e as RPCError {
         if p["app"] != nil || p["pid"] != nil { throw e }
-        if discovery.isSilentSystemDaemon(app), e.code == .actionFailed,
-          e.message.contains("(\(AXError.cannotComplete.rawValue))")
-        {
-          continue
-        }
+        if discovery.isSilentSystemDaemon(app, axError: e.axError) { continue }
         unavailable.append(["pid": app.processIdentifier, "error": e.json])
       }
     }
@@ -500,7 +496,7 @@ private let actionChanges =
     if let raw = params["scope"] as? String, let surface = SurfaceScope(rawValue: raw) {
       return try surfaceSnapshot(surface, params, store)
     }
-    return try snapshot(params, Discovery().resolveWindow(params), store, baseline: baseline)
+    return try await snapshot(params, Discovery().resolveWindow(params), store, baseline: baseline)
   case "screenshot":
     let w =
       try params["scope"] as? String == "display" || params["displayId"] != nil
