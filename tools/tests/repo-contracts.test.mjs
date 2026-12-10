@@ -285,6 +285,42 @@ nodeTest("macuse-config supports antigravity and merges into existing mcp_config
   }
 });
 
+nodeTest("macuse-config preserves custom server fields when refreshing launch settings", () => {
+  const configBin = resolve(repoRoot, "tools/macuse-config.mjs");
+  const dir = mkdtempSync(resolve(tmpdir(), "macuse-config-"));
+  try {
+    const outPath = resolve(dir, "mcp_config.json");
+    const helperDir = resolve(dir, "custom-helper");
+    writeFileSync(
+      outPath,
+      JSON.stringify({
+        mcpServers: {
+          macuse: {
+            command: "old-node",
+            args: ["old-macuse-mcp.mjs"],
+            env: { MACUSE_HELPER_DIR: helperDir, MACUSE_CWD: "old-cwd" },
+            disabled: true,
+          },
+        },
+      }),
+    );
+    execFileSync(process.execPath, [configBin, "antigravity", "--out", outPath, "--cwd", dir]);
+    const merged = /** @type {unknown} */ (JSON.parse(readFileSync(outPath, "utf8")));
+    assert.deepEqual(merged, {
+      mcpServers: {
+        macuse: {
+          command: process.execPath,
+          args: [resolve(repoRoot, "tools/macuse-mcp.mjs")],
+          env: { MACUSE_HELPER_DIR: helperDir, MACUSE_CWD: dir },
+          disabled: true,
+        },
+      },
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 nodeTest("shipped markdown files contain no broken relative links or heading anchors", () => {
   const files = shippedMarkdownFiles();
   assert.ok(files.length > 0, "Expected at least one shipped markdown file");
