@@ -1,6 +1,6 @@
 # macuse
 
-`macuse` lets coding agents inspect and control native macOS apps and desktop surfaces in the background, without moving the cursor or stealing focus from the window you are working in. For ordinary web page DOM work, use a browser/CDP tool instead; use `macuse` for native apps, system UI, and browser chrome or dialogs.
+`macuse` lets coding agents inspect and control native macOS apps and desktop surfaces without moving the cursor, preferring background actions that avoid stealing focus from the window you are working in. For ordinary web page DOM work, use a browser/CDP tool instead; use `macuse` for native apps, system UI, and browser chrome or dialogs.
 
 On first call, `macuse` compiles and signs a local Swift helper (`MacuseHelper.app`, `com.fitchmultz.macuse.helper`) that drives macOS Accessibility, window-targeted Quartz events, ScreenCaptureKit, and Apple Vision OCR. Launching one stable app bundle through LaunchServices shares a single permission grant across Pi, the CLI, and MCP clients.
 
@@ -23,9 +23,9 @@ Every window observation returns a `windowId` and `snapshotId` pinned to the tar
 
 Actions step up only as needed:
 
-1. Window Accessibility mutations (`press`, `action`, `set_value` with readback verification, `set_selected_text`, `set_selected_range`, `select_rows`, `set_disclosing`, `focus_element`, `scroll_to_visible`) neither move the cursor nor raise the window, even while you type in another window of the same app.
-2. Window-targeted Quartz pointer events (`click`, `drag`, `scroll`) dispatch in window-local coordinates without moving the cursor.
-3. Focus-dependent input (`type`, `key`, clipboard-preserving `paste`, menu bar leaf selection, and left `click` or `drag` on a non-key window of the frontmost app) refuses with `focus_required` unless `allowFocus: true` is passed explicitly.
+1. Window Accessibility mutations (`press`, `action`, `set_value` with readback verification, `set_selected_text`, `set_selected_range`, `select_rows`, `set_disclosing`, `focus_element`, `scroll_to_visible`) never move the cursor and normally avoid raising the window or stealing focus, even alongside another window of the same app. Because target apps execute their own AX handlers (and `focus_element` updates `AXFocused`), `macuse` tracks focus before and after dispatch and reports `focusChanged`.
+2. Window-targeted Quartz pointer events (`click`, `drag`, `scroll`) dispatch in window-local coordinates without moving the cursor, though a target app can still raise or activate a clicked window.
+3. Actions that require or intentionally shift focus (`type`, `key`, clipboard-preserving `paste`, menu bar leaf selection, `window_focus`, and left `click` or `drag` on a non-key window of the frontmost app) refuse with `focus_required` unless `allowFocus: true` is passed explicitly.
 
 `ScreenCaptureKit` captures occluded background windows without raising them, and `ocr: true` extracts text in window-local coordinates via Apple Vision. Beyond windows, sheets, and popovers, `macuse_observe` also reads app menu bars, menu bar extras, the Dock, notifications, open menus, displays, and authorized clipboard formats.
 
