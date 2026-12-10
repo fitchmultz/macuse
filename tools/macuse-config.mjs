@@ -20,7 +20,7 @@ function help() {
 /**
  * @param {string} path
  * @param {string} serverName
- * @param {Record<string, unknown>} serverEntry
+ * @param {{ command: string, args: string[], env: Record<string, string> }} serverEntry
  * @returns {Record<string, unknown>}
  */
 function mergeExistingConfig(path, serverName, serverEntry) {
@@ -39,11 +39,20 @@ function mergeExistingConfig(path, serverName, serverEntry) {
   if (existingServers !== undefined && !isRecord(existingServers)) {
     throw new Error(`${path}: expected "mcpServers" to be a JSON object.`);
   }
+  const existingEntry = existingServers?.[serverName];
+  const existingEnv = isRecord(existingEntry) ? existingEntry.env : undefined;
   return {
     ...existing,
     mcpServers: {
-      ...(isRecord(existingServers) ? existingServers : {}),
-      [serverName]: serverEntry,
+      ...existingServers,
+      [serverName]: {
+        ...(isRecord(existingEntry) ? existingEntry : {}),
+        ...serverEntry,
+        env: {
+          ...(isRecord(existingEnv) ? existingEnv : {}),
+          ...serverEntry.env,
+        },
+      },
     },
   };
 }
