@@ -890,11 +890,12 @@ import AppKit
       ResolvedWaitBranch(parsed: $0, expected: nil)
     }
     var lazyWakeState: ContinuousClock.Instant?
-    let coldBaseTree = Tree(
+    var coldBaseTree = Tree(
       projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
       hostPid: getpid(),
       waitPredicates: [IndexedWaitPredicate(index: 0, predicate: absentSpinnerBranches[0].predicate)],
       now: { baseTime })
+    coldBaseTree.sawBrowserChrome = true
     var wokeCalls = 0
     var coldCollected = try await coldBaseTree.collect(
       root: dummyEl, window: syntheticWindow, web: false, manual: false,
@@ -904,7 +905,7 @@ import AppKit
         wokeCalls += 1
         return true
       })
-    // Simulate an untruncated chrome-only walk on a cold Chromium window (no AXWebArea yet).
+    // Simulate an untruncated chrome-only walk on a cold Chromium browser window (no AXWebArea yet).
     coldCollected.truncation = TruncationTracker()
     let coldMulti = coldCollected.multiWaitResult()
     precondition(wokeCalls == 1 && lazyWakeState != nil)
@@ -915,6 +916,55 @@ import AppKit
       coldMulti.winner(
         in: [IndexedWaitPredicate(index: 0, predicate: absentSpinnerBranches[0].predicate)]) == nil,
       "element_absent must not win while browser AXWebArea is still materializing")
+
+    // Complete native-only window in a lazy host (no web area, no browser chrome, no document URL):
+    // element_absent must succeed immediately without staying stuck on lazyWebPending, even if
+    // wakeLazyAX transitions app-level AXEnhancedUserInterface on that first probe.
+    var nativeDialogWakeState: ContinuousClock.Instant?
+    let nativeDialogBaseTree = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(),
+      waitPredicates: [IndexedWaitPredicate(index: 0, predicate: absentSpinnerBranches[0].predicate)],
+      now: { baseTime })
+    var nativeDialogCollected = try await nativeDialogBaseTree.collect(
+      root: dummyEl, window: syntheticWindow, web: false, manual: false,
+      lazyWebWakeUntil: &nativeDialogWakeState,
+      isLazyHost: { _ in true },
+      wakeLazyAX: { _ in true })
+    nativeDialogCollected.truncation = TruncationTracker()
+    let nativeDialogMulti = nativeDialogCollected.multiWaitResult()
+    precondition(
+      !nativeDialogMulti.lazyWebPending && nativeDialogWakeState == nil,
+      "Native-only window in a lazy host must not set lazyWebPending")
+    precondition(
+      nativeDialogMulti.winner(
+        in: [IndexedWaitPredicate(index: 0, predicate: absentSpinnerBranches[0].predicate)])?.index
+        == 0,
+      "element_absent must match on a complete native-only window in a lazy host")
+
+    // Once the 2.5s lazy-web wake grace expires without AXWebArea appearing (e.g. a chrome-bearing
+    // browser window with no active web renderer), element_absent is no longer permanently blocked.
+    var expiredWakeState: ContinuousClock.Instant? = baseTime.advanced(by: .milliseconds(2500))
+    var postGraceBaseTree = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(),
+      waitPredicates: [IndexedWaitPredicate(index: 0, predicate: absentSpinnerBranches[0].predicate)],
+      now: { baseTime.advanced(by: .milliseconds(2600)) })
+    postGraceBaseTree.sawBrowserChrome = true
+    var postGraceCollected = try await postGraceBaseTree.collect(
+      root: dummyEl, window: syntheticWindow, web: false, manual: false,
+      lazyWebWakeUntil: &expiredWakeState,
+      isLazyHost: { _ in true },
+      wakeLazyAX: { _ in false })
+    postGraceCollected.truncation = TruncationTracker()
+    let postGraceMulti = postGraceCollected.multiWaitResult()
+    precondition(
+      !postGraceMulti.lazyWebPending && expiredWakeState == nil,
+      "Expired lazy-web wake window without emptyWebArea must clear lazyWebPending")
+    precondition(
+      postGraceMulti.winner(
+        in: [IndexedWaitPredicate(index: 0, predicate: absentSpinnerBranches[0].predicate)])?.index
+        == 0)
 
     var lazyProbeStep = 0
     var lazyTarget: Object = ["windowId": 1, "pid": getpid()]

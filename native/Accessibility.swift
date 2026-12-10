@@ -1060,7 +1060,7 @@ struct Tree {
   var records = [ObservedElement](), lines = [String](), seen = Set<AXUIElement>(),
     marks = [ScreenshotMark]()
   var focusedRef: String?, truncation = TruncationTracker(), emptyWebArea = false,
-    sawPopulatedWebArea = false, lazyWebPending = false
+    sawPopulatedWebArea = false, sawBrowserChrome = false, lazyWebPending = false
   var truncated: Bool { truncation.isTruncated }
   var truncatedReasons: [TruncationReason] { truncation.reasons }
   var visitedCount: Int { seen.count }
@@ -1148,6 +1148,11 @@ struct Tree {
       children = []
     }
     let inWeb = web || role == "AXWebArea"
+    if role == "AXTabGroup" || role == "AXTab" || role == "AXTabButton"
+      || (!inWeb && role == kAXToolbarRole)
+    {
+      sawBrowserChrome = true
+    }
     if role == "AXWebArea" {
       if children.isEmpty {
         emptyWebArea = true
@@ -1410,7 +1415,8 @@ extension Tree {
     isLazyHost: (NativeApp) -> Bool = supportsLazyWebAccessibility,
     wakeLazyAX: (pid_t) -> Bool = wakeLazyWebAccessibility
   ) async throws -> Self {
-    let lazyHost = !menu && isLazyHost(window.app)
+    let lazyHost = !menu && window.role == kAXWindowRole && window.parentEl == nil
+      && isLazyHost(window.app)
     var justWoke = false
     if manual { justWoke = wakeLazyAX(window.pid) }
     var tree = self
@@ -1422,12 +1428,14 @@ extension Tree {
         tree.walk(root, depth: 0, indent: 0, web: web)
       }
     }
+    let windowExpectsWebArea =
+      tree.emptyWebArea || (lazyHost && (tree.sawBrowserChrome || window.document != nil))
     if tree.sawPopulatedWebArea {
       lazyWebWakeUntil = nil
-    } else if justWoke {
+    } else if justWoke && windowExpectsWebArea {
       lazyWebWakeUntil = self.now().advanced(by: .milliseconds(2500))
     }
-    if let wakeUntil = lazyWebWakeUntil, !tree.sawPopulatedWebArea,
+    if let wakeUntil = lazyWebWakeUntil, !tree.sawPopulatedWebArea, windowExpectsWebArea,
       self.now() < wakeUntil, tree.shouldRetryLazyWebAX(lazyHost: true)
     {
       if tree.hasWaitPredicates {
@@ -1457,10 +1465,12 @@ extension Tree {
         }
       }
     } else {
-      if let wakeUntil = lazyWebWakeUntil, self.now() >= wakeUntil {
+      if !windowExpectsWebArea {
+        lazyWebWakeUntil = nil
+      } else if let wakeUntil = lazyWebWakeUntil, self.now() >= wakeUntil {
         lazyWebWakeUntil = nil
       }
-      if tree.hasWaitPredicates && (tree.emptyWebArea || (lazyHost && !tree.sawPopulatedWebArea)) {
+      if tree.hasWaitPredicates && tree.emptyWebArea {
         tree.lazyWebPending = true
       }
     }
