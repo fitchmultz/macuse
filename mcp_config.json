@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "macuse": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/tools/macuse-mcp.mjs"]
+    }
+  }
+}

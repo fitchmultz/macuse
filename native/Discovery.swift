@@ -434,6 +434,12 @@ struct Discovery {
     }
     throw RPCError(.targetNotFound, "Notification Center is not running.")
   }
+  func hasMeasurableCGWindow(_ pid: pid_t) -> Bool {
+    cg.contains { $0.pid == pid && $0.frame.width > 0 && $0.frame.height > 0 }
+  }
+  func isSilentBackgroundAccessory(_ app: NativeApp) -> Bool {
+    app.running?.activationPolicy == .accessory && !hasMeasurableCGWindow(app.processIdentifier)
+  }
   func menuTargets(_ p: Object) throws -> [NativeApp] {
     if p["pid"] != nil || p["app"] != nil { return [try resolveApp(p)] }
     var targets = apps
@@ -446,7 +452,8 @@ struct Discovery {
     return targets
   }
   func extrasOwners(_ p: Object) throws -> (owners: [SurfaceOwner], unavailable: [Object]) {
-    let targets = try p["pid"] != nil || p["app"] != nil ? [resolveApp(p)] : apps
+    let singleTarget = p["pid"] != nil || p["app"] != nil
+    let targets = try singleTarget ? [resolveApp(p)] : apps
     var owners = [SurfaceOwner]()
     var unavailable = [Object]()
     for app in targets {
@@ -462,6 +469,8 @@ struct Discovery {
             bundleId: app.bundleIdentifier, appName: app.localizedName, root: value as! AXUIElement)
         )
       } catch let error as RPCError {
+        if singleTarget { throw error }
+        if isSilentBackgroundAccessory(app), error.code == .actionFailed { continue }
         unavailable.append(["pid": pid, "error": error.json])
       }
     }
@@ -486,7 +495,13 @@ struct Discovery {
       }
     } else if p["pid"] != nil || p["app"] != nil {
       targets = [try resolveApp(p)]
-    } else if id == nil {
+    } else if let id {
+      if childRole == nil, !cg.isEmpty {
+        // WindowServer inventory succeeded and no window exists with this CGWindowID.
+        throw RPCError(.targetNotFound, "No matching window. Use list to inspect windows.")
+      }
+      targets = apps.filter { !isSilentBackgroundAccessory($0) }
+    } else {
       throw RPCError(.invalidArgument, "Specify windowId, pid, or app.")
     }
     var matches = [NativeWindow]()
@@ -495,7 +510,9 @@ struct Discovery {
       let found: [NativeWindow]
       do { found = try windows(app) } catch let e as RPCError {
         if targets.count == 1 { throw e }
-        unavailable.append(["pid": app.processIdentifier, "error": e.json])
+        if !isSilentBackgroundAccessory(app) || e.code != .actionFailed {
+          unavailable.append(["pid": app.processIdentifier, "error": e.json])
+        }
         continue
       }
       matches += found.filter { w in

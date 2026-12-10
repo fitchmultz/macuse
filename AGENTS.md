@@ -13,7 +13,7 @@ Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/s
 - Schemas, session & validation: `lib/tools.mjs`, `lib/macuse-session.mjs`, `lib/session-validation.mjs`, `lib/image-save.mjs`, `lib/pi-images.mjs`
 - Pi extension & TUI renderers: `extensions/macuse.ts`, `extensions/macuse-renderers.ts`, `extensions/macuse-render-utils.ts`
 - CLI, MCP & diagnostics: `tools/macuse.mjs`, `tools/macuse-mcp.mjs`, `tools/macuse-config.mjs`, `tools/macuse-doctor.mjs`, `tools/validate-macuse.mjs`
-- Agent skill & setup docs: `skills/macuse/SKILL.md`, `docs/reference/local-install.md`, `docs/reference/cursor-mcp-setup.md`
+- Agent skill, Antigravity plugin & setup docs: `skills/macuse/SKILL.md`, `.agents/skills.json`, `.antigravity-plugin/plugin.json`, `mcp_config.json`, `docs/reference/local-install.md`, `docs/reference/cursor-mcp-setup.md`
 
 ## Invariants not caught by static checks alone
 

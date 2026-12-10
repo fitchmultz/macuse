@@ -263,6 +263,37 @@ import Carbon.HIToolbox
         topParams: p, target: targetDetached, surface: nil, priorWindow: nil, pinned: detachedPin,
         store: store)
     }
+    expectMembershipRejected("stale live cropRef membership pre-dispatch", requireExactMessage: axTrusted) {
+      let p: Object = [
+        "windowId": 103, "observeOptions": ["cropRef": "e1", "snapshotId": snapDetached],
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: targetDetached, surface: nil, priorWindow: nil, pinned: detachedPin,
+        store: store)
+    }
+    if axTrusted {
+      // Live preflight for cropRef allows a currently zero-bounds element (such as an off-viewport
+      // web node before scroll_to_visible) while still rejecting missing bounds in cropBounds().
+      let windowAppRoot = WindowSnapshot(
+        pid: hostPid, birthToken: hostBirth, windowId: 104, windowDocument: nil,
+        windowFrame: CGRect(x: 0, y: 0, width: 400, height: 300), windowElement: appEl,
+        menuBar: nil, elements: ["e1": detachedSameProcess], root: appEl, projection: projection,
+        records: [], truncated: false, truncatedReasons: [])
+      let snapAppRoot = store.retain(.window(windowAppRoot))
+      let appPin = NativeWindow(
+        app: selfApp, birth: hostBirth, el: appEl, id: 104, cg: nil, role: kAXWindowRole,
+        title: "AppRoot", document: nil, frame: CGRect(x: 0, y: 0, width: 400, height: 300),
+        minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+      let p: Object = [
+        "windowId": 104, "observeOptions": ["cropRef": "e1", "snapshotId": snapAppRoot],
+      ]
+      try ActObservePlan(p).validatePreDispatch(
+        topParams: p, target: ["windowId": 104, "pid": hostPid], surface: nil, priorWindow: nil,
+        pinned: appPin, store: store)
+      expectRPCError(.captureUnavailable, "zero-bounds cropBounds at capture time") {
+        _ = try windowAppRoot.cropBounds("e1", appPin)
+      }
+    }
     expectRPCError(.invalidArgument, "diffFromSnapshotId root mismatch") {
       let p: Object = ["windowId": 101, "observeOptions": ["diffFromSnapshotId": snapASubtree]]
       try ActObservePlan(p).validatePreDispatch(
@@ -810,6 +841,19 @@ import Carbon.HIToolbox
     precondition(
       extrasEmpty == #"[e2] Clock pid=43 "10:00""#,
       "Extras clean line: \(extrasEmpty)")
+    let multilineAction = "Name:Remove from Menu Bar\nTarget:0x0\nSelector:(null)"
+    let extrasMultiline = AXText.extrasLine(
+      ref: "e3", appName: "MenuBarAgent", pid: 44, role: kAXMenuBarItemRole,
+      fields: [
+        "title": "Bluetooth", "identifier": "com.apple.menuextra.bluetooth",
+        "actions": ["AXPress", multilineAction], "enabled": true,
+      ],
+      frame: nil)
+    precondition(!extrasMultiline.contains("\n"), "Extras line must stay single-line: \(extrasMultiline)")
+    precondition(
+      extrasMultiline
+        == #"[e3] MenuBarAgent pid=44 "Bluetooth" id="com.apple.menuextra.bluetooth" (AXPress, Name:Remove from Menu Bar\nTarget:0x0\nSelector:(null))"#,
+      "Extras multiline action escape: \(extrasMultiline)")
   }
 
   private static func expectInvalidArg(_ block: () throws -> Void, _ label: String) {
@@ -1183,6 +1227,16 @@ import Carbon.HIToolbox
     let preservedMatch = emptyWebMatchTree.waitMatchResult()
     precondition(preservedMatch.el != nil && !preservedMatch.truncated)
     precondition(preservedMatch.truncatedReasons.isEmpty)
+
+    // Chromium hosts without any AXWebArea yet must still trigger lazy web AX wake until a
+    // populated AXWebArea is observed (or a wait predicate already matched).
+    var coldBrowserTree = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(), deadline: baseTime.advanced(by: .milliseconds(10)), now: { baseTime })
+    precondition(!coldBrowserTree.shouldRetryLazyWebAX(lazyHost: false))
+    precondition(coldBrowserTree.shouldRetryLazyWebAX(lazyHost: true))
+    coldBrowserTree.sawPopulatedWebArea = true
+    precondition(!coldBrowserTree.shouldRetryLazyWebAX(lazyHost: true))
 
     // Unavailable surface owners record ax_error consistently for both observe (retain) and wait (match).
     let store = SnapshotStore()

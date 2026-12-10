@@ -5,23 +5,23 @@ description: Inspect, QA, or operate any native macOS app or desktop surface in 
 
 # macuse
 
-Background-first native macOS desktop automation through `MacuseHelper.app`. Tool schemas in `lib/tools.mjs` (and tool definitions in context) are the source of truth for exact parameters, defaults, and error codes.
+Background-first native macOS desktop automation through `MacuseHelper.app` across Pi, Antigravity (AGY), MCP clients, and the CLI. Active tool definitions in context (canonical schemas in `lib/tools.mjs`) are the source of truth for exact parameters, defaults, and error codes.
 
 ## Choose the right tool
 
-- **Ordinary web page DOM work:** Prefer `agent_browser --auto-connect --background` or another CDP tool, especially when the user has another window open in the same browser. Use `macuse` for native macOS UI, browser chrome/dialogs, or extension-dependent workflows.
+- **Ordinary web page DOM work:** Prefer your harness's background browser/CDP tool (for example `agent_browser --auto-connect --background` in Pi, or a headless/CDP browser tool in Antigravity/MCP), especially when the user has another window open in the same browser. Use `macuse` for native macOS UI, browser chrome/dialogs, or authenticated/extension-dependent workflows when CDP is unavailable.
 - **Native macOS UI:** Use `macuse_list`, `macuse_observe`, `macuse_act`, `macuse_wait`, and `macuse_reset`.
-- **Workflow recording:** Load deferred `macuse_record_start`, `macuse_record_status`, and `macuse_record_stop` only after explicit user authorization.
+- **Workflow recording:** Use `macuse_record_start`, `macuse_record_status`, and `macuse_record_stop` only after explicit user authorization (exposed directly over MCP/CLI; deferred via `tool_search` in Pi).
 
 ## Core loop
 
-1. **Discover:** Call `macuse_list` to find exact targets (`windowId`, `pid`, `app`, or display). Verify the window title/app before acting; never act in an ambiguous window.
-2. **Inspect:** Call `macuse_observe` on the pinned `windowId` (or non-window surface scope `menubar`, `extras`, `dock`, `notifications`, `menus`, `display`, or `clipboard`). Start with AX inspection; add `screenshot: true` or `ocr: true` only when visual layout, canvas content, or unreadable controls require pixels.
+1. **Discover:** Call `macuse_list` to find exact targets (`windowId`, `pid`, `app`, or display). Pass `includeApps: false` when you only need open windows. Verify the window title/app before acting; never act in an ambiguous window.
+2. **Inspect:** Call `macuse_observe` on the pinned `windowId` (or non-window surface scope `menubar`, `extras`, `dock`, `notifications`, `menus`, `display`, or `clipboard`). Start with AX inspection; add `screenshot: true` or `ocr: true` only when visual layout, canvas content, or unreadable controls require pixels. Note coordinate spaces: `includeBounds: true` reports screen-global `frame`/`bounds`, whereas `click`/`drag`/`scroll`, `cropRect`, and `ocr` coordinates are **window-local** logical points (`(0, 0)` at the window's top-left; prefer `ref`-targeted actions whenever an AX element exists). Pass an absolute or `~/...` `saveImagePath` when saving screenshots from a shared MCP server.
 3. **Act in background-first order:**
-   - **Pure background AX first** (`press`, `action`, `set_value`, `set_selected_text`, `set_selected_range`, `select_rows`, `set_disclosing`, `focus_element`, `scroll_to_visible`): no cursor movement and normally no focus steal, safe even alongside another window in the same app. Exception: invoking a leaf menu item from a `menubar` snapshot enforces target-window recipient focus and refuses with `focus_required` unless `allowFocus: true` (pass `allowFocus: true` only when focus interruption is authorized).
+   - **Pure background AX first** (`press`, `action`, `set_value`, `set_selected_text`, `set_selected_range`, `select_rows`, `set_disclosing`, `focus_element`, `scroll_to_visible`, `select_menu`): no cursor movement and normally no focus steal, safe even alongside another window in the same app. Exception: `select_menu` or invoking a leaf menu item from a `menubar` snapshot enforces target-window recipient focus when the app has another key window and refuses with `focus_required` unless `allowFocus: true` (pass `allowFocus: true` only when focus interruption is authorized).
    - **Window-targeted Quartz pointer second** (`click`, `drag`, `scroll`): targets window-local coordinates without moving the user's cursor. Left `click` and `drag` on a non-key window of the currently frontmost app fail closed with `focus_required` unless `allowFocus: true`.
-   - **Keyboard & clipboard-restoring paste last** (`type`, `key`, `paste`): requires the target window to be focused (or explicit `allowFocus: true` when you have permission to interrupt focus).
-4. **Wait & re-observe:** Use `macuse_wait` (or `observeAfter: true` / `settleMs` on `macuse_act`) instead of blind sleep loops. Use `diffFromSnapshotId` on repeated window/menubar checks to reduce token overhead.
+   - **Keyboard & clipboard-restoring paste last** (`type`, `key`, `paste`): posts to a background app's focused window without raising it, or requires explicit `allowFocus: true` when focus must shift from another key window. Pass `ref` on `type`/`paste` (after clicking or focusing the input) so `macuse` verifies the element owns keyboard focus before typing.
+4. **Wait & re-observe:** Use `macuse_wait` (or `observeAfter: true` / `observeOptions` / `settleMs` on `macuse_act`) instead of blind sleep loops. Pass `observeAfter`, `screenshotAfter`, and `ocrAfter` at the top level of `macuse_act` (not inside `observeOptions`). Use `diffFromSnapshotId` on repeated window/menubar checks to reduce token overhead.
 5. **Recover honestly:** On `stale_snapshot` or `target_changed`, re-observe before retrying. On `unknown_outcome` or timeout after dispatch (`dispatched: true`), **re-observe first — never blindly replay a dispatched mutation.**
 
 ## Safety & authorization boundaries

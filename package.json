@@ -22,8 +22,12 @@
     "macuse-mcp": "tools/macuse-mcp.mjs"
   },
   "files": [
+    ".agents",
+    ".antigravity-plugin",
+    "assets",
     "extensions",
     "lib",
+    "mcp_config.json",
     "native",
     "tools/macuse.mjs",
     "tools/macuse-config.mjs",

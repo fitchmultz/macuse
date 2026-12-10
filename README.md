@@ -2,11 +2,15 @@
 
 `macuse` lets coding agents inspect and control native macOS apps and desktop surfaces without moving the cursor, preferring background actions that avoid stealing focus from the window you are working in. For ordinary web page DOM work, use a browser/CDP tool instead; use `macuse` for native apps, system UI, and browser chrome or dialogs.
 
-On first call, `macuse` compiles and signs a local Swift helper (`MacuseHelper.app`, `com.fitchmultz.macuse.helper`) that drives macOS Accessibility, window-targeted Quartz events, ScreenCaptureKit, and Apple Vision OCR. Launching one stable app bundle through LaunchServices shares a single permission grant across Pi, the CLI, and MCP clients.
+On first call, `macuse` compiles and signs a local Swift helper (`MacuseHelper.app`, `com.fitchmultz.macuse.helper`) that drives macOS Accessibility, window-targeted Quartz events, ScreenCaptureKit, and Apple Vision OCR. Launching one stable app bundle through LaunchServices shares a single permission grant across Pi, Google Antigravity (`agy`), the CLI, and MCP clients.
 
 ## Install
 
-Requires an Apple Silicon Mac on macOS 14.0+ with Xcode Command Line Tools (`xcode-select --install`) and Node.js `24.22.3+` (24.x) or `26.13.1+`. The Pi package requires Pi `1.9.0+` (official Pi or [fitchmultz/pi](https://github.com/fitchmultz/pi)).
+Requires an Apple Silicon Mac on macOS 14.0+ with Xcode Command Line Tools (`xcode-select --install`) and Node.js `24.22.3+` (24.x) or `26.13.1+`.
+
+### Pi
+
+Requires Pi `1.9.0+` (official Pi or [fitchmultz/pi](https://github.com/fitchmultz/pi)):
 
 ```bash
 pi install git:github.com/fitchmultz/macuse
@@ -15,7 +19,26 @@ pi
 
 The package bundles the Pi extension (`extensions/macuse.ts`, registering `/macuse-status`, `/macuse-reset`, and `/macuse-stop`) and the agent skill ([skills/macuse/SKILL.md](skills/macuse/SKILL.md)). Off macOS, the extension registers nothing.
 
-`Macuse Helper` needs **Accessibility** in System Settings -> Privacy & Security (window discovery, inspection, actions, and workflow recording) and **Screen Recording** when taking screenshots, running OCR, or capturing displays. Scripted browser tab URLs and pinned browser navigation also use per-browser **Automation** consent. Trigger native prompts from Pi via `macuse_list` (`promptAccessibility`, `promptScreenCapture`, `promptAutomation`) or from a checkout with `node tools/macuse-doctor.mjs --prompt`. See [local installation and permissions](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md) for code signing and troubleshooting.
+### Google Antigravity (`agy`)
+
+Install from a local checkout (with production dependencies installed) either as a full Antigravity plugin (bundling the `macuse` MCP server and `/macuse` skill) or by merging into `~/.gemini/config/mcp_config.json`:
+
+```bash
+git clone https://github.com/fitchmultz/macuse.git
+npm ci --prefix ./macuse --omit=dev --ignore-scripts
+
+# Option A: install bundled Antigravity plugin (MCP server + skill)
+agy plugin install ./macuse
+
+# Option B: merge into global Antigravity MCP config + register skill
+node ./macuse/tools/macuse-config.mjs antigravity --pretty --out ~/.gemini/config/mcp_config.json
+```
+
+Opening a `macuse` checkout directly in Antigravity also auto-discovers `skills/macuse/SKILL.md` via `.agents/skills.json`.
+
+### Permissions
+
+`Macuse Helper` needs **Accessibility** in System Settings -> Privacy & Security (window discovery, inspection, actions, and workflow recording) and **Screen Recording** when taking screenshots, running OCR, or capturing displays. Scripted browser tab URLs and pinned browser navigation also use per-browser **Automation** consent. Trigger native prompts via `macuse_list` (`promptAccessibility`, `promptScreenCapture`, `promptAutomation`) or from a checkout with `node tools/macuse-doctor.mjs --prompt`. See [local installation and permissions](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md) for code signing and troubleshooting.
 
 ## How background control works
 
@@ -31,7 +54,7 @@ Actions step up only as needed:
 
 ## Tools
 
-Pi activates the five core tools by default and loads the three workflow-recording tools on demand through `tool_search` or `codemode`. The CLI and MCP server expose all eight tools directly:
+Pi activates the five core tools by default and loads the three workflow-recording tools on demand through `tool_search` or `codemode`. Antigravity, the CLI, and MCP clients expose all eight tools directly:
 
 | Tool                   | Purpose                                                                                                   |
 | ---------------------- | --------------------------------------------------------------------------------------------------------- |
@@ -63,7 +86,8 @@ node tools/macuse.mjs tools --pretty
 node tools/macuse.mjs call macuse_list '{"includeDisplays":true}'
 node tools/macuse.mjs call macuse_observe --file observe-args.json
 
-# Print MCP client config (cursor, claude-desktop, or generic)
+# Print or merge MCP client config (antigravity, cursor, claude-desktop, or generic)
+node tools/macuse-config.mjs antigravity --pretty
 node tools/macuse-config.mjs cursor --pretty
 ```
 
@@ -72,7 +96,7 @@ To keep snapshots or an active recording across multiple CLI calls, run `node to
 ## Docs
 
 - [Local installation and permissions](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md)
-- [MCP setup](https://github.com/fitchmultz/macuse/blob/main/docs/reference/cursor-mcp-setup.md)
+- [MCP & Antigravity setup](https://github.com/fitchmultz/macuse/blob/main/docs/reference/cursor-mcp-setup.md)
 - [Agent usage skill](skills/macuse/SKILL.md)
 - [Documentation index](https://github.com/fitchmultz/macuse/blob/main/docs/README.md)
 - [Changelog](CHANGELOG.md)

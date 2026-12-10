@@ -454,6 +454,7 @@ private let actionChanges =
         }
       } catch let e as RPCError {
         if p["app"] != nil || p["pid"] != nil { throw e }
+        if discovery.isSilentBackgroundAccessory(app), e.code == .actionFailed { continue }
         unavailable.append(["pid": app.processIdentifier, "error": e.json])
       }
     }
