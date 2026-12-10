@@ -454,7 +454,11 @@ private let actionChanges =
         }
       } catch let e as RPCError {
         if p["app"] != nil || p["pid"] != nil { throw e }
-        if discovery.isSilentBackgroundAccessory(app), e.code == .actionFailed { continue }
+        if discovery.isSilentSystemDaemon(app), e.code == .actionFailed,
+          e.message.contains("(\(AXError.cannotComplete.rawValue))")
+        {
+          continue
+        }
         unavailable.append(["pid": app.processIdentifier, "error": e.json])
       }
     }

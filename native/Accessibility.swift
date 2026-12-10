@@ -2274,7 +2274,11 @@ private func menusSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) thro
       }
     } catch let error as RPCError {
       if singleTarget { throw error }
-      if discovery.isSilentBackgroundAccessory(app), error.code == .actionFailed { continue }
+      if discovery.isSilentSystemDaemon(app), error.code == .actionFailed,
+        error.message.contains("AX error \(AXError.cannotComplete.rawValue)")
+      {
+        continue
+      }
       unavailable.append(["pid": pid, "error": error.json])
       truncation.record(.axError)
     }

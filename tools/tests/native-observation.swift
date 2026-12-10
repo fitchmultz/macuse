@@ -1238,6 +1238,42 @@ import Carbon.HIToolbox
     coldBrowserTree.sawPopulatedWebArea = true
     precondition(!coldBrowserTree.shouldRetryLazyWebAX(lazyHost: true))
 
+    // Unfiltered surface/window scans ignore only known non-UI macOS system daemons
+    // (ARDAgent, Universal Control) when windowless and returning cannotComplete; real windowless
+    // menu-bar accessory apps (e.g. Amphetamine) or invalid roots remain reported in unavailable.
+    precondition(
+      shouldIgnoreUnfilteredSurfaceFailure(
+        bundleIdentifier: "com.apple.universalcontrol", activationPolicy: .accessory,
+        hasMeasurableCGWindow: false, axError: .cannotComplete))
+    precondition(
+      shouldIgnoreUnfilteredSurfaceFailure(
+        bundleIdentifier: "com.apple.RemoteDesktopAgent", activationPolicy: .accessory,
+        hasMeasurableCGWindow: false, axError: .cannotComplete))
+    precondition(
+      !shouldIgnoreUnfilteredSurfaceFailure(
+        bundleIdentifier: "com.if.Amphetamine", activationPolicy: .accessory,
+        hasMeasurableCGWindow: false, axError: .cannotComplete))
+    precondition(
+      !shouldIgnoreUnfilteredSurfaceFailure(
+        bundleIdentifier: nil, activationPolicy: .accessory,
+        hasMeasurableCGWindow: false, axError: .cannotComplete))
+    precondition(
+      !shouldIgnoreUnfilteredSurfaceFailure(
+        bundleIdentifier: "com.apple.universalcontrol", activationPolicy: .regular,
+        hasMeasurableCGWindow: false, axError: .cannotComplete))
+    precondition(
+      !shouldIgnoreUnfilteredSurfaceFailure(
+        bundleIdentifier: "com.apple.universalcontrol", activationPolicy: .accessory,
+        hasMeasurableCGWindow: true, axError: .cannotComplete))
+    precondition(
+      !shouldIgnoreUnfilteredSurfaceFailure(
+        bundleIdentifier: "com.apple.universalcontrol", activationPolicy: .accessory,
+        hasMeasurableCGWindow: false, axError: .failure))
+    precondition(
+      !shouldIgnoreUnfilteredSurfaceFailure(
+        bundleIdentifier: "com.apple.universalcontrol", activationPolicy: .accessory,
+        hasMeasurableCGWindow: false, axError: nil))
+
     // Unavailable surface owners record ax_error consistently for both observe (retain) and wait (match).
     let store = SnapshotStore()
     let unavailableEntry: Object = [
