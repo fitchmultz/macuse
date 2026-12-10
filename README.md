@@ -1,142 +1,82 @@
 # macuse
 
-**Background-first native macOS desktop automation for Pi, CLI, and MCP clients.**
+`macuse` lets coding agents inspect and control native macOS apps and desktop surfaces without moving the cursor, preferring background actions that avoid stealing focus from the window you are working in. For ordinary web page DOM work, use a browser/CDP tool instead; use `macuse` for native apps, system UI, and browser chrome or dialogs.
 
-`macuse` lets coding agents inspect, wait on, and operate native macOS applications and system surfaces without moving your cursor or stealing focus from the window you are working in.
+On first call, `macuse` compiles and signs a local Swift helper (`MacuseHelper.app`, `com.fitchmultz.macuse.helper`) that drives macOS Accessibility, window-targeted Quartz events, ScreenCaptureKit, and Apple Vision OCR. Launching one stable app bundle through LaunchServices shares a single permission grant across Pi, the CLI, and MCP clients.
 
-GUI automation runs locally through macuse's signed Swift helper (`MacuseHelper.app`) using Accessibility, CoreGraphics/Quartz, ScreenCaptureKit, and Apple Vision OCR.
+## Install
 
-> [!NOTE]
-> Observations, screenshots, and workflow recordings can contain private content. Keep captures and transcripts local unless sharing is authorized.
-
-## Why native macuse
-
-- **Background-first action ladder:** Starts with pure Accessibility mutations (`press`, `set_value`, `set_selected_text`, `set_selected_range`, `select_rows`, `set_disclosing`, `scroll_to_visible`) that work safely even while you type in another window of the _same_ app, then window-targeted Quartz events (`click`, `drag`, `scroll`) with zero cursor warp.
-- **Fail-closed focus guards:** Keyboard, paste, and same-app frontmost left-click/drag actions refuse with `focus_required` rather than leaking input into your active window, unless `allowFocus: true` is explicitly authorized.
-- **Multi-window pinning:** Every observation returns a `windowId` and `snapshotId` bound to the window's PID, process birth token, `AXUIElement`, document, and frame — rejecting drift before acting.
-- **Occlusion-proof screenshots + Vision OCR:** Captures covered background windows via `ScreenCaptureKit` without raising them and extracts text with window-local logical coordinates via Apple Vision (`ocr: true`).
-- **Unicode everywhere:** Full Unicode `type`, clipboard-preserving `paste` (`text`, `md`, `html`), and exact-readback-verified `set_value`.
-- **Single macOS permission identity:** `MacuseHelper.app` (`com.fitchmultz.macuse.helper`) launches through LaunchServices so one Accessibility grant (plus Screen Recording for captures) covers Pi, CLI, and MCP hosts.
-
-## Requirements
-
-- **Apple Silicon Mac with macOS 14.0+** and Xcode Command Line Tools (`xcrun swiftc`)
-- **Node.js** `24.22.3+` (24.x) or `26.13.1+`
-- **Pi** `1.9.0+` (official Pi or `fitchmultz/pi`) for the Pi package
-- **macOS permissions for `Macuse Helper`** (`com.fitchmultz.macuse.helper`):
-  - **Accessibility** (required for window listing, AX inspection, actions, and workflow recording)
-  - **Screen Recording** (required only for screenshots, Vision OCR, and display capture)
-
-See [local installation & permissions](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md) for code signing, permission prompting, and troubleshooting.
-
-## Install in Pi
+Requires an Apple Silicon Mac on macOS 14.0+ with Xcode Command Line Tools (`xcode-select --install`) and Node.js `24.22.3+` (24.x) or `26.13.1+`. The Pi package requires Pi `1.9.0+` (official Pi or [fitchmultz/pi](https://github.com/fitchmultz/pi)).
 
 ```bash
 pi install git:github.com/fitchmultz/macuse
 pi
 ```
 
-The package bundles the Pi extension (`extensions/macuse.ts`) and the usage skill (`skills/macuse/SKILL.md`). Off macOS, the extension registers no tools or commands.
+The package bundles the Pi extension (`extensions/macuse.ts`, registering `/macuse-status`, `/macuse-reset`, and `/macuse-stop`) and the agent skill ([skills/macuse/SKILL.md](skills/macuse/SKILL.md)). Off macOS, the extension registers nothing.
+
+`Macuse Helper` needs **Accessibility** in System Settings -> Privacy & Security (window discovery, inspection, actions, and workflow recording) and **Screen Recording** when taking screenshots, running OCR, or capturing displays. Scripted browser tab URLs and pinned browser navigation also use per-browser **Automation** consent. Trigger native prompts from Pi via `macuse_list` (`promptAccessibility`, `promptScreenCapture`, `promptAutomation`) or from a checkout with `node tools/macuse-doctor.mjs --prompt`. See [local installation and permissions](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md) for code signing and troubleshooting.
+
+## How background control works
+
+Every window observation returns a `windowId` and `snapshotId` pinned to the target's PID, process birth token, `AXUIElement`, document, and frame. Stale or drifted snapshots fail before dispatch.
+
+Actions step up only as needed:
+
+1. Window Accessibility mutations (`press`, `action`, `set_value` with readback verification, `set_selected_text`, `set_selected_range`, `select_rows`, `set_disclosing`, `focus_element`, `scroll_to_visible`) never move the cursor and normally avoid raising the window or stealing focus, even alongside another window of the same app. Because target apps execute their own AX handlers (and `focus_element` updates `AXFocused`), `macuse` tracks focus before and after dispatch and reports `focusChanged`.
+2. Window-targeted Quartz pointer events (`click`, `drag`, `scroll`) dispatch in window-local coordinates without moving the cursor, though a target app can still raise or activate a clicked window.
+3. Actions that require or intentionally shift focus (`type`, `key`, clipboard-preserving `paste`, menu bar leaf selection, `window_focus`, and left `click` or `drag` on a non-key window of the frontmost app) refuse with `focus_required` unless `allowFocus: true` is passed explicitly.
+
+`ScreenCaptureKit` captures occluded background windows without raising them, and `ocr: true` extracts text in window-local coordinates via Apple Vision. Beyond windows, sheets, and popovers, `macuse_observe` also reads app menu bars, menu bar extras, the Dock, notifications, open menus, displays, and authorized clipboard formats.
 
 ## Tools
 
-Eight native tools total. The five entry tools are active by default in Pi (unless deferred by host `toolExposure`), and all eight tools are exposed directly in MCP and the CLI:
+Pi activates the five core tools by default and loads the three workflow-recording tools on demand through `tool_search` or `codemode`. The CLI and MCP server expose all eight tools directly:
 
-| Tool             | Purpose                                                                                             |
-| ---------------- | --------------------------------------------------------------------------------------------------- |
-| `macuse_list`    | List running apps, windows (`windowId`, `pid`, bounds, z-order), displays, and permission status.   |
-| `macuse_observe` | Read a pinned window's AX tree (`snapshotId` + refs), menu bar, or display, with screenshot & OCR.  |
-| `macuse_act`     | Run 1–25 authorized actions in order with `allowMutating: true` and `safetyNote` + optional verify. |
-| `macuse_wait`    | Wait for a window or AX condition (`window_present`, `element_value`, etc.) without mutating state. |
-| `macuse_reset`   | Clear held snapshots, or end recording and restart `MacuseHelper.app` (`restart: true`).            |
+| Tool                   | Purpose                                                                                                   |
+| ---------------------- | --------------------------------------------------------------------------------------------------------- |
+| `macuse_list`          | List running apps, windows (including sheets and popovers), browser tabs, displays, and permission state. |
+| `macuse_observe`       | Inspect a pinned window, menu bar, system surface, display, or clipboard; optional screenshot and OCR.    |
+| `macuse_act`           | Run one action or an ordered batch (`allowMutating: true` and `safetyNote`), with optional post-observe.  |
+| `macuse_wait`          | Wait for a window, title/URL, sheet/popover, element, or `anyOf` condition without polling loops.         |
+| `macuse_reset`         | Clear held snapshots, or stop recording and restart `MacuseHelper.app` (`restart: true`).                 |
+| `macuse_record_start`  | Record an authorized user demonstration (`allowRecording: true` and `safetyNote`) via Accessibility only. |
+| `macuse_record_status` | Inspect active or recent recording state in the current helper session.                                   |
+| `macuse_record_stop`   | Stop recording and write semantic steps to private local files (30-minute cap, password fields redacted). |
 
-**Workflow recording:** Load `macuse_record_start`, `macuse_record_status`, and `macuse_record_stop` through Pi's `tool_search` or `codemode`. MCP and the CLI expose them directly. With explicit authorization, record a demonstration as semantic steps in private local files. Recording lasts at most 30 minutes and needs Accessibility only.
-
-## Quick examples
-
-**1. List windows and check permissions (`macuse_list`)**
-
-```json
-{ "app": "Activity Monitor", "includeApps": false }
-```
-
-**2. Observe a pinned window with AX refs + Vision OCR (`macuse_observe`)**
-
-```json
-{
-  "windowId": 412,
-  "interactiveOnly": true,
-  "screenshot": true,
-  "ocr": true
-}
-```
-
-**3. Perform authorized background actions and verify (`macuse_act`)**
-
-```json
-{
-  "windowId": 412,
-  "snapshotId": "uuid-from-observe",
-  "allowMutating": true,
-  "safetyNote": "Activity Monitor window 412 only: press the Memory tab; do not stop processes.",
-  "action": { "type": "press", "ref": "e14" },
-  "observeAfter": true
-}
-```
-
-**4. Wait for an async UI condition (`macuse_wait`)**
-
-```json
-{
-  "windowId": 412,
-  "condition": { "kind": "element_present", "role": "AXStaticText", "text": "Memory Pressure" },
-  "timeoutMs": 5000
-}
-```
-
-**5. Clear held snapshots or restart the helper (`macuse_reset`)**
-
-```json
-{ "restart": false }
-```
-
-## Safety and routing
-
-- **Observe before acting:** Pin `windowId` and pass a fresh `snapshotId` for element refs.
-- **Explicit mutation gates:** Every `macuse_act` call requires `allowMutating: true` and a non-empty `safetyNote` naming the target, intended effect, and stop boundary.
-- **No blind replay:** Never automatically replay a dispatched or `unknown_outcome` mutation after an error, timeout, or reset.
-- **Prefer browser tools for web pages:** For ordinary web page DOM clicking and typing (especially when you have another window open in the same browser), use a browser/CDP tool such as `agent_browser` when available; use `macuse` for native macOS UI and browser chrome/dialogs.
+Every `macuse_act` call requires `allowMutating: true` and a `safetyNote` stating the target, intended change, and stop boundary. Dispatched or `unknown_outcome` mutations are reported as such and must be re-observed rather than blindly replayed (`macuse_reset` clears snapshots without undoing app state). Observations, screenshots, clipboard reads, and workflow recordings can contain private screen data; keep artifacts local unless sharing is authorized.
 
 ## CLI and MCP
 
-Clone the repository for standalone CLI or MCP server use:
+For standalone CLI or MCP use:
 
 ```bash
 git clone https://github.com/fitchmultz/macuse.git
 npm ci --prefix ./macuse --ignore-scripts
 cd macuse
 
-# Inspect schemas and list windows
+# Verify build, signing, and macOS permissions
+node tools/macuse-doctor.mjs --prompt
+
+# Inspect tool schemas or call a tool once
 node tools/macuse.mjs tools --pretty
 node tools/macuse.mjs call macuse_list '{"includeDisplays":true}'
 node tools/macuse.mjs call macuse_observe --file observe-args.json
 
-# Generate MCP config for Cursor, Claude Desktop, or a generic MCP client
+# Print MCP client config (cursor, claude-desktop, or generic)
 node tools/macuse-config.mjs cursor --pretty
-node tools/macuse-config.mjs claude-desktop --pretty
-node tools/macuse-config.mjs generic --pretty
 ```
 
-Use `node tools/macuse.mjs session` (one JSON `{ "tool": "...", "input": { ... } }` per line) to share snapshots or maintain a recording across calls. See [MCP setup](https://github.com/fitchmultz/macuse/blob/main/docs/reference/cursor-mcp-setup.md) for client configuration.
+To keep snapshots or an active recording across multiple CLI calls, run `node tools/macuse.mjs session` and send one `{"tool":"...","input":{...}}` JSON line per request. See [MCP setup](https://github.com/fitchmultz/macuse/blob/main/docs/reference/cursor-mcp-setup.md) for client configuration.
 
-## Further reading
+## Docs
 
-- [Local installation & permissions](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md) — macOS 14+ setup, code signing, Accessibility/Screen Recording, Pi/SDK selection, and troubleshooting.
-- [MCP setup](https://github.com/fitchmultz/macuse/blob/main/docs/reference/cursor-mcp-setup.md) — Cursor, Claude Desktop, and standard MCP clients.
-- [Agent usage skill](skills/macuse/SKILL.md) — concise playbook for coding agents.
-- [Documentation index](https://github.com/fitchmultz/macuse/blob/main/docs/README.md) — full documentation map.
-- [Changelog](CHANGELOG.md) — release history.
+- [Local installation and permissions](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md)
+- [MCP setup](https://github.com/fitchmultz/macuse/blob/main/docs/reference/cursor-mcp-setup.md)
+- [Agent usage skill](skills/macuse/SKILL.md)
+- [Documentation index](https://github.com/fitchmultz/macuse/blob/main/docs/README.md)
+- [Changelog](CHANGELOG.md)
 
 ## License
 
-[MIT](LICENSE) · Created by [Mitch Fultz](https://github.com/fitchmultz).
+[MIT](LICENSE)
