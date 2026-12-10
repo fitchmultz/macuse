@@ -35,6 +35,11 @@
     "LICENSE",
     "skills"
   ],
+  "os": [
+    "darwin",
+    "linux",
+    "android"
+  ],
   "type": "module",
   "scripts": {
     "lint": "oxlint --deny-warnings .",
