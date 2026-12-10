@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
@@ -198,6 +199,89 @@ nodeTest("package metadata keeps Pi entrypoints present and docs aligned with en
   assert.ok(paths.length > 0);
   for (const entry of paths) {
     assert.ok(existsSync(resolve(repoRoot, entry)), `Missing Pi entrypoint: ${entry}`);
+  }
+});
+
+nodeTest(
+  "Antigravity plugin manifest, workspace skills config, and MCP config stay aligned",
+  () => {
+    const pkg = /** @type {unknown} */ (
+      JSON.parse(readFileSync(resolve(repoRoot, "package.json"), "utf8"))
+    );
+    const plugin = /** @type {unknown} */ (
+      JSON.parse(readFileSync(resolve(repoRoot, ".antigravity-plugin/plugin.json"), "utf8"))
+    );
+    const mcpConfig = /** @type {unknown} */ (
+      JSON.parse(readFileSync(resolve(repoRoot, "mcp_config.json"), "utf8"))
+    );
+    const skillsConfig = /** @type {unknown} */ (
+      JSON.parse(readFileSync(resolve(repoRoot, ".agents/skills.json"), "utf8"))
+    );
+
+    assert.ok(isRecord(pkg) && typeof pkg.version === "string");
+    assert.ok(isRecord(plugin));
+    assert.equal(plugin.name, "macuse");
+    assert.equal(plugin.version, pkg.version);
+    assert.equal(typeof plugin.logo, "string");
+    assert.ok(existsSync(resolve(repoRoot, String(plugin.logo))));
+
+    assert.ok(isRecord(mcpConfig) && isRecord(mcpConfig.mcpServers));
+    assert.deepEqual(mcpConfig.mcpServers.macuse, {
+      command: "node",
+      args: ["${PLUGIN_ROOT}/tools/macuse-mcp.mjs"],
+    });
+
+    assert.ok(isRecord(skillsConfig) && Array.isArray(skillsConfig.entries));
+    assert.deepEqual(skillsConfig.entries, [{ path: "skills" }]);
+    assert.ok(existsSync(resolve(repoRoot, "skills/macuse/SKILL.md")));
+  },
+);
+
+nodeTest("macuse-config supports antigravity and merges into existing mcp_config.json", () => {
+  const configBin = resolve(repoRoot, "tools/macuse-config.mjs");
+  for (const client of ["antigravity", "cursor", "claude-desktop", "generic"]) {
+    const stdout = execFileSync(process.execPath, [configBin, client, "--pretty"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    const parsed = /** @type {unknown} */ (JSON.parse(stdout));
+    assert.ok(
+      isRecord(parsed) && isRecord(parsed.mcpServers) && isRecord(parsed.mcpServers.macuse),
+    );
+    assert.equal(parsed.mcpServers.macuse.command, process.execPath);
+  }
+
+  const dir = mkdtempSync(resolve(tmpdir(), "macuse-config-"));
+  try {
+    const outPath = resolve(dir, "mcp_config.json");
+    writeFileSync(
+      outPath,
+      JSON.stringify(
+        {
+          mcpServers: {
+            existing: { command: "npx", args: ["-y", "existing-mcp"] },
+          },
+          extraKey: true,
+        },
+        null,
+        2,
+      ),
+    );
+    execFileSync(process.execPath, [configBin, "antigravity", "--out", outPath], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    const merged = /** @type {unknown} */ (JSON.parse(readFileSync(outPath, "utf8")));
+    assert.ok(isRecord(merged) && isRecord(merged.mcpServers));
+    assert.equal(merged.extraKey, true);
+    assert.deepEqual(merged.mcpServers.existing, {
+      command: "npx",
+      args: ["-y", "existing-mcp"],
+    });
+    assert.ok(isRecord(merged.mcpServers.macuse));
+    assert.equal(merged.mcpServers.macuse.command, process.execPath);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

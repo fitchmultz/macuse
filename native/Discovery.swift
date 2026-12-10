@@ -28,7 +28,8 @@ func readAX(_ element: AXUIElement, _ key: String) throws -> CFTypeRef? {
   guard rc == .success else {
     throw RPCError(
       rc == .apiDisabled ? .permissionDenied : .actionFailed,
-      "Reading \(key) returned AX error \(rc.rawValue).")
+      "Reading \(key) returned AX error \(rc.rawValue).",
+      axError: rc)
   }
   return value
 }
@@ -174,6 +175,22 @@ func extrasItems(under root: AXUIElement) throws -> [AXUIElement] {
   return items
 }
 
+func isKnownAXInaccessibleSystemDaemon(bundleIdentifier: String?) -> Bool {
+  guard let bundleIdentifier else { return false }
+  return [
+    "com.apple.RemoteDesktopAgent",
+    "com.apple.universalcontrol",
+  ].contains(bundleIdentifier)
+}
+
+func shouldIgnoreUnfilteredSurfaceFailure(
+  bundleIdentifier: String?, activationPolicy: NSApplication.ActivationPolicy?,
+  hasMeasurableCGWindow: Bool, axError: AXError?
+) -> Bool {
+  activationPolicy == .accessory && !hasMeasurableCGWindow && axError == .cannotComplete
+    && isKnownAXInaccessibleSystemDaemon(bundleIdentifier: bundleIdentifier)
+}
+
 struct Discovery {
   let apps = NSWorkspace.shared.runningApplications.filter {
     !$0.isTerminated && [.regular, .accessory].contains($0.activationPolicy)
@@ -238,7 +255,11 @@ struct Discovery {
       var raw: CFTypeRef?
       let rc = AXUIElementCopyAttributeValue(a, key as CFString, &raw)
       if rc == .attributeUnsupported || rc == .noValue { return [] }
-      guard rc == .success, let items = raw as? [AXUIElement] else {
+      guard rc == .success else {
+        throw RPCError(
+          .actionFailed, "AX \(key) unavailable for pid \(pid) (\(rc.rawValue)).", axError: rc)
+      }
+      guard let items = raw as? [AXUIElement] else {
         throw RPCError(.actionFailed, "AX \(key) unavailable for pid \(pid) (\(rc.rawValue)).")
       }
       return items
@@ -434,6 +455,16 @@ struct Discovery {
     }
     throw RPCError(.targetNotFound, "Notification Center is not running.")
   }
+  func hasMeasurableCGWindow(_ pid: pid_t) -> Bool {
+    cg.contains { $0.pid == pid && $0.frame.width > 0 && $0.frame.height > 0 }
+  }
+  func isSilentSystemDaemon(_ app: NativeApp, axError: AXError?) -> Bool {
+    shouldIgnoreUnfilteredSurfaceFailure(
+      bundleIdentifier: app.bundleIdentifier,
+      activationPolicy: app.running?.activationPolicy,
+      hasMeasurableCGWindow: hasMeasurableCGWindow(app.processIdentifier),
+      axError: axError)
+  }
   func menuTargets(_ p: Object) throws -> [NativeApp] {
     if p["pid"] != nil || p["app"] != nil { return [try resolveApp(p)] }
     var targets = apps
@@ -446,7 +477,8 @@ struct Discovery {
     return targets
   }
   func extrasOwners(_ p: Object) throws -> (owners: [SurfaceOwner], unavailable: [Object]) {
-    let targets = try p["pid"] != nil || p["app"] != nil ? [resolveApp(p)] : apps
+    let singleTarget = p["pid"] != nil || p["app"] != nil
+    let targets = try singleTarget ? [resolveApp(p)] : apps
     var owners = [SurfaceOwner]()
     var unavailable = [Object]()
     for app in targets {
@@ -462,6 +494,8 @@ struct Discovery {
             bundleId: app.bundleIdentifier, appName: app.localizedName, root: value as! AXUIElement)
         )
       } catch let error as RPCError {
+        if singleTarget { throw error }
+        if isSilentSystemDaemon(app, axError: error.axError) { continue }
         unavailable.append(["pid": pid, "error": error.json])
       }
     }
@@ -486,7 +520,11 @@ struct Discovery {
       }
     } else if p["pid"] != nil || p["app"] != nil {
       targets = [try resolveApp(p)]
-    } else if id == nil {
+    } else if let id {
+      if childRole == nil, !cg.isEmpty {
+        throw RPCError(.targetNotFound, "No matching window. Use list to inspect windows.")
+      }
+    } else {
       throw RPCError(.invalidArgument, "Specify windowId, pid, or app.")
     }
     var matches = [NativeWindow]()
@@ -495,7 +533,9 @@ struct Discovery {
       let found: [NativeWindow]
       do { found = try windows(app) } catch let e as RPCError {
         if targets.count == 1 { throw e }
-        unavailable.append(["pid": app.processIdentifier, "error": e.json])
+        if !isSilentSystemDaemon(app, axError: e.axError) {
+          unavailable.append(["pid": app.processIdentifier, "error": e.json])
+        }
         continue
       }
       matches += found.filter { w in

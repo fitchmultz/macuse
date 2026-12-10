@@ -875,7 +875,6 @@ enum GlobalAction: String {
     return Self(rawValue: kind)
   }
 
-  /// Returns true only when `launch_app` appears before any window-local action.
   static func launchesBeforeWindowAction(_ actions: [(String, Object)]) -> Bool {
     for (kind, action) in actions {
       if kind == Self.launchApp.rawValue { return true }
@@ -884,8 +883,6 @@ enum GlobalAction: String {
     return false
   }
 
-  /// Returns a preflight target with any action-level `open_url.windowId` folded in,
-  /// without mutating the caller's step-order dispatch target.
   static func preflightTarget(
     for actions: [(String, Object)], baseTarget: Object
   ) throws -> Object {
@@ -1014,7 +1011,7 @@ private func actionURL(_ p: Object) throws -> URL {
     {
       throw RPCError(
         error.code,
-        "\(error.message) The web element did not advertise AXPress. Use agent_browser --auto-connect --background for a background DOM click, or click with allowFocus: true if a focus change is authorized.",
+        "\(error.message) The web element did not advertise AXPress. Use a background browser/CDP tool for a DOM click, or click with allowFocus: true if a focus change is authorized.",
         ["actions": advertised])
     }
   case "set_value", "set_selected_text", "focus_element", "scroll_to_visible":
@@ -1215,7 +1212,7 @@ private func actionURL(_ p: Object) throws -> URL {
       try await checkRecipient(
         w, dispatch, allowFocus: allow,
         refusal:
-          "Keyboard input goes to another key window. Use set_value/set_selected_text, agent_browser for web pages, or allowFocus: true."
+          "Keyboard input goes to another key window. Use set_value/set_selected_text, a background browser/CDP tool for web pages, or allowFocus: true."
       )
     }
     if let ref = entry {

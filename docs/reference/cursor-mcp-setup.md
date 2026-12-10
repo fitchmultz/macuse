@@ -1,18 +1,36 @@
-# MCP setup
+# MCP and Antigravity setup
 
-`tools/macuse-mcp.mjs` exposes all eight `macuse` tools directly over stdio MCP, sharing `MacuseHelper.app` (launched lazily on first tool call; active workflow recordings stop if the client disconnects). Complete [local installation and permissions](local-install.md) first.
+`tools/macuse-mcp.mjs` exposes all eight `macuse` tools directly over stdio MCP and shares `MacuseHelper.app`, which launches on the first tool call and stops active workflow recordings if the client disconnects. Complete [local installation and permissions](local-install.md) first.
 
-## Generate client configuration
+## Google Antigravity
+
+From a checkout with runtime dependencies installed (`npm ci --omit=dev --ignore-scripts`):
+
+```bash
+# Install as an Antigravity plugin (bundles the MCP server and /macuse skill)
+agy plugin install /absolute/path/to/macuse
+
+# Or merge into ~/.gemini/config/mcp_config.json while preserving existing servers
+node /absolute/path/to/macuse/tools/macuse-config.mjs antigravity --pretty --out ~/.gemini/config/mcp_config.json
+
+# Or register directly through the agy CLI
+agy mcp add macuse "$(command -v node)" /absolute/path/to/macuse/tools/macuse-mcp.mjs
+```
+
+Opening the `macuse` repository in Antigravity also loads `skills/macuse/SKILL.md` through `.agents/skills.json`. To load the skill across all workspaces without installing the plugin, add `{ "path": "/absolute/path/to/macuse/skills" }` to `entries` in `~/.gemini/config/skills.json`.
+
+## Cursor, Claude Desktop, and generic MCP clients
 
 From an installed checkout (`npm ci --ignore-scripts`):
 
 ```bash
+node tools/macuse-config.mjs antigravity --pretty
 node tools/macuse-config.mjs cursor --pretty
 node tools/macuse-config.mjs claude-desktop --pretty
 node tools/macuse-config.mjs generic --pretty
 ```
 
-Flags: `--out <path>`, `--server <name>` (default `macuse`), `--cwd <path>` (sets `MACUSE_CWD` for relative `saveImagePath`, default repo root), `--pretty`.
+Flags include `--out <path>` to create or merge `mcpServers.<name>` into an existing JSON config file without clobbering other servers, `--server <name>` (default `macuse`), `--cwd <path>` to set `MACUSE_CWD` for relative `saveImagePath` values (default repo root), and `--pretty`.
 
 ```json
 {
@@ -28,6 +46,6 @@ Flags: `--out <path>`, `--server <name>` (default `macuse`), `--cwd <path>` (set
 }
 ```
 
-Optional `env` overrides: `MACUSE_HELPER_DIR` (helper cache + installed bundle directory) and `MACUSE_HELPER_SIGN_IDENTITY` (code-signing identity). Ensure `command` points to Node `24.22.3+` (24.x) or `26.13.1+`, keep the checkout at its configured path, and restart the MCP server after updating code, dependencies, or `native/*.swift`.
+Optional `env` overrides include `MACUSE_HELPER_DIR` for the helper cache and installed bundle directory, and `MACUSE_HELPER_SIGN_IDENTITY` for the code-signing identity. Ensure `command` points to Node `24.22.3+` (24.x) or `26.13.1+`, keep the checkout at its configured path, and restart the MCP server after updating code, dependencies, or `native/*.swift`.
 
-See the [agent usage skill](../../skills/macuse/SKILL.md) for background-first workflow and authorization rules.
+See the [agent usage skill](../../skills/macuse/SKILL.md) for action ordering and authorization rules.

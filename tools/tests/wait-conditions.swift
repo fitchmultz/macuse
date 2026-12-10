@@ -756,7 +756,7 @@ import AppKit
       app: NativeApp(pid: getpid()), birth: try processBirthToken(pid: getpid()),
       el: dummyEl, id: 1, cg: nil, role: kAXWindowRole, title: "Test", document: nil, frame: nil,
       minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
-    let expired = try waitMatchAny(
+    let expired = try await waitMatchAny(
       absentThenLink, in: syntheticWindow, deadline: ContinuousClock.now - .milliseconds(1))
     precondition(expired.truncated && expired.truncatedReasons == [.timeout])
     precondition(expired.visitedCount == 0)
@@ -796,9 +796,11 @@ import AppKit
     var probeIdentity: NativeWindow? = syntheticWindow
     var childCalls = 0
     var simulatedNow = baseTime
+    var unusedLazyWake: ContinuousClock.Instant?
     let expiredChildProbe = try await windowWaitProbe(
       target: &probeTarget, branches: childBranches, identity: &probeIdentity,
       deadline: baseTime.advanced(by: .milliseconds(10)),
+      lazyWebWakeUntil: &unusedLazyWake,
       now: { simulatedNow },
       resolveWindow: { _, childRole, _ in
         guard let childRole else { return syntheticWindow }
@@ -818,7 +820,7 @@ import AppKit
     var immediateIdentity: NativeWindow? = syntheticWindow
     let immediateProbe = try await windowWaitProbe(
       target: &immediateTarget, branches: childBranches, identity: &immediateIdentity,
-      deadline: nil,
+      deadline: nil, lazyWebWakeUntil: &unusedLazyWake,
       resolveWindow: { _, childRole, _ in
         guard let childRole else { return syntheticWindow }
         immediateCalls += 1
@@ -849,7 +851,7 @@ import AppKit
     var plainCalls = 0
     let sheetWinsProbe = try await windowWaitProbe(
       target: &pidOnlyTarget, branches: sheetWindowBranches, identity: &pidOnlyIdentity,
-      deadline: nil,
+      deadline: nil, lazyWebWakeUntil: &unusedLazyWake,
       resolveWindow: { _, childRole, _ in
         if childRole == "AXSheet" { return syntheticSheet }
         plainCalls += 1
@@ -866,7 +868,7 @@ import AppKit
     do {
       _ = try await windowWaitProbe(
         target: &fallbackTarget, branches: sheetWindowBranches, identity: &fallbackIdentity,
-        deadline: nil,
+        deadline: nil, lazyWebWakeUntil: &unusedLazyWake,
         resolveWindow: { _, childRole, _ in
           if childRole == "AXSheet" { throw RPCError(.targetNotFound, "No sheet.") }
           throw RPCError(.ambiguousTarget, "Multiple top-level windows.")
@@ -877,5 +879,197 @@ import AppKit
     precondition(
       sawAmbiguous,
       "Plain-window ambiguity error must still surface when a non-child branch is actually reached")
+
+    // Cold Chromium lazy-web wake: element_absent must NOT report absence before AXWebArea
+    // materializes (including beyond 2.5s when delayed renderer AX publication takes longer on a
+    // document-backed window), while chrome-only native windows without AXDocument or AXWebArea
+    // resolve absence once AX is already warm or after the wake window expires.
+    let absentSpinnerParsed = try ParsedWaitCondition([
+      "kind": "element_absent", "title": "Spinner",
+    ])
+    let absentSpinnerBranches = absentSpinnerParsed.branches.map {
+      ResolvedWaitBranch(parsed: $0, expected: nil)
+    }
+    let browserDocWindow = NativeWindow(
+      app: NativeApp(pid: getpid()), birth: try processBirthToken(pid: getpid()),
+      el: dummyEl, id: 1, cg: nil, role: kAXWindowRole, title: "Dashboard",
+      document: "https://example.com/dashboard", frame: nil,
+      minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    var lazyWakeState: ContinuousClock.Instant?
+    var coldBaseTree = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(),
+      waitPredicates: [IndexedWaitPredicate(index: 0, predicate: absentSpinnerBranches[0].predicate)],
+      now: { baseTime })
+    coldBaseTree.sawBrowserChrome = true
+    var wokeCalls = 0
+    var coldCollected = try await coldBaseTree.collect(
+      root: dummyEl, window: browserDocWindow, web: false, manual: false,
+      lazyWebWakeUntil: &lazyWakeState,
+      isLazyHost: { _ in true },
+      wakeLazyAX: { _ in
+        wokeCalls += 1
+        return true
+      })
+    // Simulate an untruncated chrome-only walk on a cold Chromium browser window (no AXWebArea yet).
+    coldCollected.truncation = TruncationTracker()
+    let coldMulti = coldCollected.multiWaitResult()
+    precondition(wokeCalls == 1 && lazyWakeState != nil)
+    precondition(
+      coldMulti.lazyWebPending && !coldMulti.truncated,
+      "Cold lazy-web readiness must stay distinct from truncation")
+    precondition(
+      coldMulti.winner(
+        in: [IndexedWaitPredicate(index: 0, predicate: absentSpinnerBranches[0].predicate)]) == nil,
+      "element_absent must not win while browser AXWebArea is still materializing")
+
+    // Complete native-only window in a lazy host (no web area, no browser chrome, no document URL):
+    // element_absent must succeed immediately without staying stuck on lazyWebPending, even if
+    // wakeLazyAX transitions app-level AXEnhancedUserInterface on that first probe.
+    var nativeDialogWakeState: ContinuousClock.Instant?
+    let nativeDialogBaseTree = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(),
+      waitPredicates: [IndexedWaitPredicate(index: 0, predicate: absentSpinnerBranches[0].predicate)],
+      now: { baseTime })
+    var nativeDialogCollected = try await nativeDialogBaseTree.collect(
+      root: dummyEl, window: syntheticWindow, web: false, manual: false,
+      lazyWebWakeUntil: &nativeDialogWakeState,
+      isLazyHost: { _ in true },
+      wakeLazyAX: { _ in true })
+    nativeDialogCollected.truncation = TruncationTracker()
+    let nativeDialogMulti = nativeDialogCollected.multiWaitResult()
+    precondition(
+      !nativeDialogMulti.lazyWebPending && nativeDialogWakeState == nil,
+      "Native-only window in a lazy host must not set lazyWebPending")
+    precondition(
+      nativeDialogMulti.winner(
+        in: [IndexedWaitPredicate(index: 0, predicate: absentSpinnerBranches[0].predicate)])?.index
+        == 0,
+      "element_absent must match on a complete native-only window in a lazy host")
+
+    // Native chrome-only window (has AXToolbar/tab controls, no AXDocument, no AXWebArea) in a
+    // lazy host: when AX is already enabled (or after the 2.5s cold wake grace expires),
+    // element_absent must succeed rather than blocking until wait timeout.
+    var warmChromeWakeState: ContinuousClock.Instant?
+    var warmChromeBaseTree = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(),
+      waitPredicates: [IndexedWaitPredicate(index: 0, predicate: absentSpinnerBranches[0].predicate)],
+      now: { baseTime })
+    warmChromeBaseTree.sawBrowserChrome = true
+    var warmChromeCollected = try await warmChromeBaseTree.collect(
+      root: dummyEl, window: syntheticWindow, web: false, manual: false,
+      lazyWebWakeUntil: &warmChromeWakeState,
+      isLazyHost: { _ in true },
+      wakeLazyAX: { _ in false })
+    warmChromeCollected.truncation = TruncationTracker()
+    let warmChromeMulti = warmChromeCollected.multiWaitResult()
+    precondition(
+      !warmChromeMulti.lazyWebPending && warmChromeWakeState == nil,
+      "Warm native chrome-only window without AXDocument or AXWebArea must not block absence")
+    precondition(
+      warmChromeMulti.winner(
+        in: [IndexedWaitPredicate(index: 0, predicate: absentSpinnerBranches[0].predicate)])?.index
+        == 0)
+
+    var expiredChromeWakeState: ContinuousClock.Instant? = baseTime.advanced(by: .milliseconds(2500))
+    var postGraceChromeTree = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(),
+      waitPredicates: [IndexedWaitPredicate(index: 0, predicate: absentSpinnerBranches[0].predicate)],
+      now: { baseTime.advanced(by: .milliseconds(2600)) })
+    postGraceChromeTree.sawBrowserChrome = true
+    var postGraceChromeCollected = try await postGraceChromeTree.collect(
+      root: dummyEl, window: syntheticWindow, web: false, manual: false,
+      lazyWebWakeUntil: &expiredChromeWakeState,
+      isLazyHost: { _ in true },
+      wakeLazyAX: { _ in false })
+    postGraceChromeCollected.truncation = TruncationTracker()
+    let postGraceChromeMulti = postGraceChromeCollected.multiWaitResult()
+    precondition(
+      !postGraceChromeMulti.lazyWebPending && expiredChromeWakeState == nil,
+      "Chrome-only window without AXDocument or emptyWebArea must clear lazyWebPending after wake grace")
+    precondition(
+      postGraceChromeMulti.winner(
+        in: [IndexedWaitPredicate(index: 0, predicate: absentSpinnerBranches[0].predicate)])?.index
+        == 0)
+
+    // Document-backed browser window whose renderer still has not exposed AXWebArea after 3.5s
+    // (>2.5s wake grace): strongRendererEvidence (window.document != nil) keeps absence undecided
+    // (lazyWebPending == true) until AXWebArea materializes, blocks when the still-present target
+    // appears at 3.8s, and matches only after the target disappears at 4.2s.
+    var expiredDocWakeState: ContinuousClock.Instant? = baseTime.advanced(by: .milliseconds(2500))
+    let delayedBaseTree = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(),
+      waitPredicates: [IndexedWaitPredicate(index: 0, predicate: absentSpinnerBranches[0].predicate)],
+      now: { baseTime.advanced(by: .milliseconds(3500)) })
+    var delayedCollected = try await delayedBaseTree.collect(
+      root: dummyEl, window: browserDocWindow, web: false, manual: false,
+      lazyWebWakeUntil: &expiredDocWakeState,
+      isLazyHost: { _ in true },
+      wakeLazyAX: { _ in false })
+    delayedCollected.truncation = TruncationTracker()
+    let delayedMulti = delayedCollected.multiWaitResult()
+    precondition(
+      delayedMulti.lazyWebPending && !delayedMulti.truncated && expiredDocWakeState == nil,
+      "Document-backed browser window missing AXWebArea after 2.5s must keep absence undecided")
+    precondition(
+      delayedMulti.winner(
+        in: [IndexedWaitPredicate(index: 0, predicate: absentSpinnerBranches[0].predicate)]) == nil)
+
+    var lazyProbeStep = 0
+    var lazyTarget: Object = ["windowId": 1, "pid": getpid()]
+    var lazyIdentity: NativeWindow? = browserDocWindow
+    var probeWakeState: ContinuousClock.Instant?
+    let probeTimes: [Duration] = [
+      .milliseconds(0), .milliseconds(3500), .milliseconds(3800), .milliseconds(4200),
+    ]
+    let runLazyProbe: () async throws -> WaitProbe = {
+      let stepTime = baseTime.advanced(by: probeTimes[min(lazyProbeStep, probeTimes.count - 1)])
+      lazyProbeStep += 1
+      return try await windowWaitProbe(
+        target: &lazyTarget, branches: absentSpinnerBranches, identity: &lazyIdentity,
+        deadline: baseTime.advanced(by: .seconds(10)), lazyWebWakeUntil: &probeWakeState,
+        now: { stepTime },
+        resolveWindow: { _, _, _ in browserDocWindow },
+        scanTree: { _, _, _, _ in
+          switch lazyProbeStep {
+          case 1:
+            // Probe 1 (t=0ms): AX just woke, no AXWebArea yet -> lazyWebPending.
+            return coldMulti
+          case 2:
+            // Probe 2 (t=3500ms, past 2.5s): renderer still hasn't exposed AXWebArea -> still lazyWebPending.
+            return delayedMulti
+          case 3:
+            // Probe 3 (t=3800ms): AXWebArea materialized after 2.5s and still-present Spinner appears!
+            return MultiWaitResult(
+              matches: [0: WaitMatch(fields: ["role": "AXStaticText", "title": "Spinner"], el: dummyEl)],
+              eliminated: [0], truncated: false, truncatedReasons: [], visitedCount: 12,
+              lazyWebPending: false)
+          default:
+            // Probe 4 (t=4200ms): Spinner disappears from populated AXWebArea -> absence matches.
+            return MultiWaitResult(
+              matches: [:], eliminated: [], truncated: false, truncatedReasons: [], visitedCount: 11,
+              lazyWebPending: false)
+          }
+        })
+    }
+    let probe1 = try await runLazyProbe()
+    precondition(!probe1.matched && !probe1.timedOut, "Probe 1 must re-probe while AXWebArea wakes")
+    precondition(probe1.observation["truncated"] == nil)
+    let probe2 = try await runLazyProbe()
+    precondition(
+      !probe2.matched && !probe2.timedOut,
+      "Probe 2 after 2.5s must still keep absence undecided while AXWebArea is missing")
+    let probe3 = try await runLazyProbe()
+    precondition(
+      !probe3.matched && !probe3.timedOut,
+      "Probe 3 must block once delayed AXWebArea exposes the still-present Spinner")
+    let probe4 = try await runLazyProbe()
+    precondition(
+      probe4.matched && probe4.matchedIndex == 0,
+      "Probe 4 must match once Spinner leaves populated AXWebArea")
   }
 }

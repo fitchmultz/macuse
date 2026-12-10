@@ -1,0 +1,21 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "macuse",
+  "displayName": "macuse",
+  "version": "1.0.0",
+  "description": "Native macOS desktop automation for coding agents without moving the cursor.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "List open macOS apps and windows with macuse without stealing focus",
+    "Inspect a background macOS app window with macuse Accessibility",
+    "Check macuse Accessibility and Screen Recording permissions"
+  ],
+  "author": {
+    "name": "Mitch Fultz",
+    "url": "https://github.com/fitchmultz"
+  },
+  "homepage": "https://github.com/fitchmultz/macuse",
+  "repository": "https://github.com/fitchmultz/macuse",
+  "license": "MIT",
+  "keywords": ["automation", "computer-use", "macos", "macuse", "accessibility", "mcp"]
+}

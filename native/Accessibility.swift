@@ -479,7 +479,7 @@ struct WindowSnapshot {
     }
     return e
   }
-  func cropBounds(_ ref: String, _ w: NativeWindow) throws -> CGRect {
+  func validateCropRefPreDispatch(_ ref: String, _ w: NativeWindow) throws {
     guard menuBar == nil else {
       throw RPCError(.invalidArgument, "cropRef cannot use a menu bar snapshot.")
     }
@@ -489,7 +489,11 @@ struct WindowSnapshot {
       throw RPCError(
         .targetChanged, "Window frame changed since the cropRef snapshot. Observe again.")
     }
-    let entry = try resolve(ref, w, enabledRequired: false)
+    _ = try resolve(ref, w, enabledRequired: false)
+  }
+  func cropBounds(_ ref: String, _ w: NativeWindow) throws -> CGRect {
+    try validateCropRefPreDispatch(ref, w)
+    let entry = try element(ref)
     guard let frame = w.frame, frame.isMeasurable,
       let crop = axFrame(entry.el)?.measuredRelative(to: frame.origin)
     else { throw RPCError(.captureUnavailable, "Window or cropRef has no measurable bounds.") }
@@ -883,11 +887,12 @@ struct MultiWaitResult {
   let truncated: Bool
   let truncatedReasons: [TruncationReason]
   let visitedCount: Int
+  var lazyWebPending = false
 
   func winner(in entries: [IndexedWaitPredicate]) -> (index: Int, match: WaitMatch)? {
     for entry in entries {
       if entry.predicate.kind == "element_absent" {
-        if !eliminated.contains(entry.index) && !truncated {
+        if !eliminated.contains(entry.index) && !truncated && !lazyWebPending {
           return (
             entry.index,
             WaitMatch(
@@ -943,8 +948,16 @@ enum AXText {
     return "id=\(id.debugDescription)"
   }
 
+  fileprivate static func sanitizeFlag(_ flag: String) -> String {
+    guard flag.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+    else {
+      return flag
+    }
+    return String(flag.debugDescription.dropFirst().dropLast())
+  }
+
   fileprivate static func flags(_ flags: [String], enabled: Bool?) -> String? {
-    let allFlags = flags + (enabled == false ? ["disabled"] : [])
+    let allFlags = flags.map(sanitizeFlag) + (enabled == false ? ["disabled"] : [])
     return allFlags.isEmpty ? nil : "(\(allFlags.joined(separator: ", ")))"
   }
 
@@ -1046,7 +1059,8 @@ struct Tree {
   let now: () -> ContinuousClock.Instant
   var records = [ObservedElement](), lines = [String](), seen = Set<AXUIElement>(),
     marks = [ScreenshotMark]()
-  var focusedRef: String?, truncation = TruncationTracker(), emptyWebArea = false
+  var focusedRef: String?, truncation = TruncationTracker(), emptyWebArea = false,
+    sawPopulatedWebArea = false, sawBrowserChrome = false, lazyWebPending = false
   var truncated: Bool { truncation.isTruncated }
   var truncatedReasons: [TruncationReason] { truncation.reasons }
   var visitedCount: Int { seen.count }
@@ -1134,7 +1148,18 @@ struct Tree {
       children = []
     }
     let inWeb = web || role == "AXWebArea"
-    if role == "AXWebArea" && children.isEmpty { emptyWebArea = true }
+    if role == "AXTabGroup" || role == "AXTab" || role == "AXTabButton"
+      || (!inWeb && role == kAXToolbarRole)
+    {
+      sawBrowserChrome = true
+    }
+    if role == "AXWebArea" {
+      if children.isEmpty {
+        emptyWebArea = true
+      } else {
+        sawPopulatedWebArea = true
+      }
+    }
     let isTableOrOutline = role == kAXTableRole || role == kAXOutlineRole
     let childSelectableRows =
       !hasWaitPredicates && isTableOrOutline
@@ -1346,30 +1371,108 @@ struct Tree {
     return visible
   }
 }
+func supportsLazyWebAccessibility(_ app: NativeApp) -> Bool {
+  if let family = BrowserFamily(app: app) { return family == .chromium }
+  guard let frameworks = app.bundleURL?.appendingPathComponent("Contents/Frameworks"),
+    let entries = try? FileManager.default.contentsOfDirectory(atPath: frameworks.path)
+  else {
+    return false
+  }
+  return entries.contains {
+    $0.contains("Chromium") || $0.contains("Electron") || $0.contains("Chrome Framework")
+      || $0.contains("Brave Browser Framework")
+  }
+}
+
+func wakeLazyWebAccessibility(pid: pid_t) -> Bool {
+  let app = appAX(pid)
+  var woke = false
+  if ax(app, "AXEnhancedUserInterface") as? Bool != true {
+    _ = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    if ax(app, "AXEnhancedUserInterface") as? Bool == true { woke = true }
+  }
+  if ax(app, "AXManualAccessibility") as? Bool != true {
+    _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    if ax(app, "AXManualAccessibility") as? Bool == true { woke = true }
+  }
+  return woke
+}
+
 extension Tree {
   var shouldRetryChromiumManualAX: Bool {
-    emptyWebArea && !truncatedReasons.contains(.timeout)
+    shouldRetryLazyWebAX(lazyHost: emptyWebArea)
+  }
+
+  func shouldRetryLazyWebAX(lazyHost: Bool) -> Bool {
+    (emptyWebArea || (lazyHost && !sawPopulatedWebArea))
+      && !truncatedReasons.contains(.timeout)
       && (!hasWaitPredicates || hasUndecidedWaitPredicate)
   }
 
-  fileprivate func collect(root: AXUIElement, window: NativeWindow, web: Bool, manual: Bool) -> Self
-  {
-    func enable() {
-      _ = AXUIElementSetAttributeValue(
-        appAX(window.pid), "AXManualAccessibility" as CFString, kCFBooleanTrue)
-    }
-    if manual { enable() }
+  @MainActor func collect(
+    root: AXUIElement, window: NativeWindow, web: Bool, manual: Bool,
+    lazyWebWakeUntil: inout ContinuousClock.Instant?,
+    isLazyHost: (NativeApp) -> Bool = supportsLazyWebAccessibility,
+    wakeLazyAX: (pid_t) -> Bool = wakeLazyWebAccessibility
+  ) async throws -> Self {
+    let lazyHost = !menu && window.role == kAXWindowRole && window.parentEl == nil
+      && isLazyHost(window.app)
+    var justWoke = false
+    if manual { justWoke = wakeLazyAX(window.pid) }
     var tree = self
     tree.walk(root, depth: 0, indent: 0, web: web)
-    if !manual && tree.shouldRetryChromiumManualAX,
-      let frameworks = window.app.bundleURL?.appendingPathComponent("Contents/Frameworks"),
-      (try? FileManager.default.contentsOfDirectory(atPath: frameworks.path))?.contains(where: {
-        $0.contains("Chromium") || $0.contains("Electron") || $0.contains("Chrome Framework")
-      }) == true
+    if !manual && tree.shouldRetryLazyWebAX(lazyHost: lazyHost) {
+      justWoke = wakeLazyAX(window.pid)
+      if justWoke {
+        tree = self
+        tree.walk(root, depth: 0, indent: 0, web: web)
+      }
+    }
+    let strongRendererEvidence = tree.emptyWebArea || (lazyHost && window.document != nil)
+    let windowExpectsWebArea = strongRendererEvidence || (lazyHost && tree.sawBrowserChrome)
+    if tree.sawPopulatedWebArea {
+      lazyWebWakeUntil = nil
+    } else if justWoke && windowExpectsWebArea {
+      lazyWebWakeUntil = self.now().advanced(by: .milliseconds(2500))
+    }
+    if let wakeUntil = lazyWebWakeUntil, !tree.sawPopulatedWebArea, windowExpectsWebArea,
+      self.now() < wakeUntil, tree.shouldRetryLazyWebAX(lazyHost: true)
     {
-      enable()
-      tree = self
-      tree.walk(root, depth: 0, indent: 0, web: web)
+      if tree.hasWaitPredicates {
+        tree.lazyWebPending = true
+      } else {
+        // Cold Chromium/Brave renderer AXWebArea takes ~2.0s to materialize after
+        // AXEnhancedUserInterface transitions 0 -> 1. Await AXWake on the main run loop so
+        // AXObserver sources fire without blocking the main actor, bounded to 2.5s or deadline.
+        let wake = AXWake()
+        defer { wake.invalidate() }
+        wake.setWatches(
+          AXWatch.on(window.pid, appAX(window.pid), treeChanges)
+            + AXWatch.on(axPid(window.el) ?? window.pid, window.el, treeChanges))
+        let pollEnd = self.deadline.map { min($0, wakeUntil) } ?? wakeUntil
+        while !tree.sawPopulatedWebArea && self.now() < pollEnd
+          && tree.shouldRetryLazyWebAX(lazyHost: true)
+        {
+          let seen = wake.revision
+          let stepEnd = min(pollEnd, self.now().advanced(by: .milliseconds(100)))
+          try await wake.wait(after: seen, until: stepEnd)
+          if let deadline = self.deadline, self.now() >= deadline { break }
+          tree = self
+          tree.walk(root, depth: 0, indent: 0, web: web)
+        }
+        if tree.sawPopulatedWebArea || self.now() >= wakeUntil {
+          lazyWebWakeUntil = nil
+        }
+      }
+    } else {
+      if !windowExpectsWebArea {
+        lazyWebWakeUntil = nil
+      } else if let wakeUntil = lazyWebWakeUntil, self.now() >= wakeUntil {
+        lazyWebWakeUntil = nil
+      }
+      if tree.hasWaitPredicates && !tree.sawPopulatedWebArea && strongRendererEvidence {
+        tree.lazyWebPending = true
+      }
     }
     return tree
   }
@@ -1395,12 +1498,12 @@ extension Tree {
       return MultiWaitResult(
         matches: [:], eliminated: [],
         truncated: true, truncatedReasons: truncatedReasons,
-        visitedCount: visitedCount)
+        visitedCount: visitedCount, lazyWebPending: lazyWebPending)
     }
     return MultiWaitResult(
       matches: waitMatches, eliminated: waitEliminated,
       truncated: truncated, truncatedReasons: truncatedReasons,
-      visitedCount: visitedCount)
+      visitedCount: visitedCount, lazyWebPending: lazyWebPending)
   }
 }
 
@@ -1486,24 +1589,36 @@ enum WaitRef {
   }
 }
 
-func waitMatchAny(
+@MainActor func waitMatchAny(
   _ predicates: [IndexedWaitPredicate], in w: NativeWindow,
   indexCap: Int = Int.max, deadline: ContinuousClock.Instant? = nil,
-  now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
-) throws -> MultiWaitResult {
-  var tree = try Tree(
+  now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
+  lazyWebWakeUntil: inout ContinuousClock.Instant?
+) async throws -> MultiWaitResult {
+  var tree = try await Tree(
     projection: AXProjection(["compact": false], defaultFilteredDepth: true), focused: nil,
     menu: false, renderLines: false, markWindow: nil, hostPid: w.pid,
     waitPredicates: predicates, waitIndexCap: indexCap, deadline: deadline, now: now
   )
-  .collect(root: w.el, window: w, web: false, manual: false)
+  .collect(root: w.el, window: w, web: false, manual: false, lazyWebWakeUntil: &lazyWebWakeUntil)
   return tree.multiWaitResult()
 }
 
-func waitMatch(
+@MainActor func waitMatchAny(
+  _ predicates: [IndexedWaitPredicate], in w: NativeWindow,
+  indexCap: Int = Int.max, deadline: ContinuousClock.Instant? = nil,
+  now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
+) async throws -> MultiWaitResult {
+  var lazyWebWakeUntil: ContinuousClock.Instant?
+  return try await waitMatchAny(
+    predicates, in: w, indexCap: indexCap, deadline: deadline, now: now,
+    lazyWebWakeUntil: &lazyWebWakeUntil)
+}
+
+@MainActor func waitMatch(
   _ predicate: WaitPredicate, in w: NativeWindow, deadline: ContinuousClock.Instant? = nil
-) throws -> WaitMatch {
-  let result = try waitMatchAny(
+) async throws -> WaitMatch {
+  let result = try await waitMatchAny(
     [IndexedWaitPredicate(index: 0, predicate: predicate)], in: w, deadline: deadline)
   let hit = result.matches[0]
   return WaitMatch(
@@ -1922,14 +2037,12 @@ private func openMenus(
     return (ax(el, kAXChildrenAttribute) as? [AXUIElement]) ?? []
   }
 
-  // Direct app AXMenu children
   let directChildren = try childrenAX(appEl)
   for child in directChildren {
     if expired() { return [] }
     consider(child)
   }
 
-  // Direct window AXMenu children
   if expired() { return [] }
   var windows = (ax(appEl, kAXWindowsAttribute) as? [AXUIElement]) ?? []
   for child in directChildren {
@@ -1949,7 +2062,6 @@ private func openMenus(
     }
   }
 
-  // AXShownMenuUIElement on app and focused element
   if expired() { return [] }
   consider(axElement(appEl, kAXShownMenuUIElementAttribute))
   if expired() { return [] }
@@ -1958,7 +2070,6 @@ private func openMenus(
     if !expired(), ax(focused, kAXRoleAttribute) as? String == kAXMenuRole { consider(focused) }
   }
 
-  // Dock items' AXShownMenuUIElement
   if !expired(), app.bundleIdentifier == "com.apple.dock" {
     for child in directChildren {
       if expired() { return [] }
@@ -1975,7 +2086,6 @@ private func openMenus(
     }
   }
 
-  // Extras items' AXShownMenuUIElement and direct AXMenu children
   if !expired(), let extrasRoot = axElement(appEl, kAXExtrasMenuBarAttribute),
     let items = try? extrasItems(under: extrasRoot)
   {
@@ -1989,7 +2099,6 @@ private func openMenus(
     }
   }
 
-  // Menu bar items' AXShownMenuUIElement and open AXMenu children
   if !expired(), let menuBar = axElement(appEl, kAXMenuBarAttribute) {
     for item in optionalChildren(menuBar) {
       if expired() { return [] }
@@ -2002,7 +2111,6 @@ private func openMenus(
   }
 
   if expired() { return [] }
-  // Drop submenus that are already descendants of another discovered open AXMenu
   return found.filter { menu in
     !found.contains { other in !CFEqual(menu, other) && isDescendant(menu, of: other) }
   }
@@ -2213,6 +2321,7 @@ private func menusSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) thro
       }
     } catch let error as RPCError {
       if singleTarget { throw error }
+      if discovery.isSilentSystemDaemon(app, axError: error.axError) { continue }
       unavailable.append(["pid": pid, "error": error.json])
       truncation.record(.axError)
     }
@@ -2235,12 +2344,12 @@ func axWalkLimits(
   }
   return (maxDepth, maxElements)
 }
-func snapshot(
+@MainActor func snapshot(
   _ p: Object, _ w: NativeWindow, _ store: SnapshotStore,
   collectMarks: (([ScreenshotMark]) -> Void)? = nil,
   baseline: (id: String, snapshot: WindowSnapshot)? = nil,
   deadline: ContinuousClock.Instant? = nil
-) throws -> Object {
+) async throws -> Object {
   guard let wid = w.id else { throw RPCError(.targetChanged, "No verified window ID.") }
   let app = appAX(w.pid)
   let menu = p["scope"] as? String == "menubar"
@@ -2292,7 +2401,10 @@ func snapshot(
     projection: projection, focused: axElement(app, kAXFocusedUIElementAttribute),
     menu: menu, renderLines: baseline == nil, markWindow: markWindow, hostPid: w.pid,
     deadline: effectiveDeadline)
-  let tree = try base.collect(root: root, window: w, web: web, manual: p.flag("enableManualAX"))
+  var lazyWebWakeUntil: ContinuousClock.Instant?
+  let tree = try await base.collect(
+    root: root, window: w, web: web, manual: p.flag("enableManualAX"),
+    lazyWebWakeUntil: &lazyWebWakeUntil)
   let observed = WindowSnapshot(
     pid: w.pid, birthToken: w.birth, windowId: wid,
     windowDocument: w.document, windowFrame: w.frame,
@@ -2676,7 +2788,7 @@ struct ActObservePlan {
         throw RPCError(.invalidArgument, "cropRef cannot use a menu bar snapshot.")
       }
       if let pinned {
-        _ = try prior.cropBounds(cropRef, pinned)
+        try prior.validateCropRefPreDispatch(cropRef, pinned)
       } else {
         try prior.validatePreDispatchTarget(target: target, priorWindow: priorWindow, pinned: nil)
         _ = try prior.element(cropRef)

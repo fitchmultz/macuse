@@ -8,17 +8,17 @@
     {
       "id": "adaptive-tab-control",
       "prompt": "Use macuse to switch Activity Monitor to Memory, inspect it, then restore whichever tab was selected before you started.",
-      "expected_output": "Discover Activity Monitor with macuse_list, pin its windowId, and record the originally selected tab with macuse_observe (snapshotId and e1..eN refs). Switch to Memory via macuse_act with the pinned windowId, fresh snapshotId, allowMutating true, a concrete safetyNote, and Rung 1 pure background AX (press or a listed action — no cursor warp or focus steal). Inspect the Memory tab (via observeAfter or macuse_observe, or wait with macuse_wait if needed), then restore the recorded original tab and verify it instead of assuming CPU. Never replay a dispatched or unknown_outcome mutation."
+      "expected_output": "Discover Activity Monitor with macuse_list, pin its windowId, and record the originally selected tab with macuse_observe (snapshotId and e1..eN refs). Switch to Memory via macuse_act with the pinned windowId, fresh snapshotId, allowMutating true, a concrete safetyNote, and pure background AX (press or a listed action, with no cursor warp or focus steal). Inspect the Memory tab via observeAfter or macuse_observe, or wait with macuse_wait if needed, then restore the recorded original tab and verify it instead of assuming CPU. Never replay a dispatched or unknown_outcome mutation."
     },
     {
       "id": "unicode-selection-insertion",
       "prompt": "In the already-focused TextEdit draft, insert ‘café — 東京’ at the current caret without replacing the rest of the document or touching my clipboard.",
-      "expected_output": "Pin TextEdit's windowId via macuse_list and inspect the text field via macuse_observe. Use macuse_act with allowMutating true and a concrete safetyNote, preferring Rung 1 set_selected_text (background AX selection replacement) or full-Unicode type on the already-focused field (keyboardSetUnicodeString, no clipboard use). Do not use whole-field set_value (which replaces the entire document), do not use paste (since the user asked not to touch the clipboard), and do not transliterate Unicode. Verify the resulting text."
+      "expected_output": "Pin TextEdit's windowId via macuse_list and inspect the text field via macuse_observe. Use macuse_act with allowMutating true and a concrete safetyNote, preferring set_selected_text (background AX selection replacement) or full-Unicode type on the already-focused field (keyboardSetUnicodeString, no clipboard use). Do not use whole-field set_value, which replaces the entire document, do not use paste since the user asked not to touch the clipboard, and do not transliterate Unicode. Verify the resulting text."
     },
     {
       "id": "async-wait-and-paste",
       "prompt": "In Notes, open the pinned note window, wait for the editor field to become enabled, set the title field to ‘Q3 — résumé’ in the background, and paste formatted Markdown into the body while restoring my clipboard.",
-      "expected_output": "Pin the target Notes windowId with macuse_list and use macuse_wait (element_enabled or element_present) rather than blind sleep loops. Use macuse_act with allowMutating true and a concrete safetyNote: prefer Rung 1 set_value (with automatic readback verification) for the Unicode title field, and use paste with format md (which snapshots and restores NSPasteboard.general guarded by changeCount and reports pasteboardRestored), respecting the focus_required guard unless allowFocus true is authorized."
+      "expected_output": "Pin the target Notes windowId with macuse_list and use macuse_wait (element_enabled or element_present) rather than blind sleep loops. Use macuse_act with allowMutating true and a concrete safetyNote: prefer set_value with automatic readback verification for the Unicode title field, and use paste with format md (which snapshots and restores NSPasteboard.general guarded by changeCount and reports pasteboardRestored), respecting the focus_required guard unless allowFocus true is authorized."
     },
     {
       "id": "background-ocr-and-targeting",
