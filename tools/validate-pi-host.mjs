@@ -497,9 +497,18 @@ try {
     assert.equal(response.stopReason, "stop", response.errorMessage);
     return requests.at(-1);
   };
+  const openai = openaiProvider();
+  const topLevelModel = openai.getModels().find((model) => model.id === "gpt-4.1");
+  assert.ok(topLevelModel !== undefined, "Installed host has no GPT-4.1 catalog model");
+  await modelRuntime.setRuntimeApiKey(topLevelModel.provider, "offline-only");
+  await session.setModel(topLevelModel);
+  const topLevelPayload = await send(openai, topLevelModel, "offline-only", messages);
+  assert.ok(topLevelPayload !== undefined, "Missing GPT-4.1 fixture request");
+  checkResponsesTools(topLevelPayload, topLevelModel.api, false);
+
   /** @type {Record<string, unknown> | undefined} */
   let payload;
-  for (const adapter of [openaiProvider(), openaiCodexProvider()]) {
+  for (const adapter of [openai, openaiCodexProvider()]) {
     const visionModels = adapter.getModels().filter((model) => model.input.includes("image"));
     // Pi 1.10.0 ships Astra; older hosts still run the same check with a catalog model.
     const current = visionModels.find((model) => model.id === "gpt-6.3-astra") ?? visionModels[0];
