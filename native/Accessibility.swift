@@ -961,6 +961,18 @@ enum AXText {
     return allFlags.isEmpty ? nil : "(\(allFlags.joined(separator: ", ")))"
   }
 
+  fileprivate static func singleLine(_ text: String) -> String {
+    var result = ""
+    for scalar in text.unicodeScalars {
+      if CharacterSet.newlines.contains(scalar) || CharacterSet.controlCharacters.contains(scalar) {
+        result += "\\u{\(String(scalar.value, radix: 16, uppercase: true))}"
+      } else {
+        result.unicodeScalars.append(scalar)
+      }
+    }
+    return result
+  }
+
   static func treeLine(
     ref: String, role: String, fields: Object, notificationContainer: Bool, frame: CGRect?,
     indent: Int
@@ -996,7 +1008,7 @@ enum AXText {
     if fields["secure"] as? Bool == true { actions.append("secure") }
     if let flags = flags(actions, enabled: fields["enabled"] as? Bool) { parts.append(flags) }
     if let frame { parts.append("bounds=\(frame)") }
-    return String(repeating: "  ", count: indent) + parts.joined(separator: " ")
+    return String(repeating: "  ", count: indent) + singleLine(parts.joined(separator: " "))
   }
 
   static func dockLine(ref: String, fields: Object, frame: CGRect?) -> String {
@@ -1014,7 +1026,7 @@ enum AXText {
       parts.append(flags)
     }
     if let frame { parts.append("bounds=\(frame)") }
-    return parts.joined(separator: " ")
+    return singleLine(parts.joined(separator: " "))
   }
 
   static func extrasLine(
@@ -1031,7 +1043,7 @@ enum AXText {
       parts.append(flags)
     }
     if let frame { parts.append("bounds=\(frame)") }
-    return parts.joined(separator: " ")
+    return singleLine(parts.joined(separator: " "))
   }
 }
 
@@ -1378,10 +1390,12 @@ func supportsLazyWebAccessibility(_ app: NativeApp) -> Bool {
   else {
     return false
   }
-  return entries.contains {
-    $0.contains("Chromium") || $0.contains("Electron") || $0.contains("Chrome Framework")
-      || $0.contains("Brave Browser Framework")
-  }
+  let rendererFrameworks: Set<String> = [
+    "Chromium Framework.framework", "Chromium Embedded Framework.framework",
+    "Electron Framework.framework", "Google Chrome Framework.framework",
+    "Brave Browser Framework.framework",
+  ]
+  return entries.contains(where: rendererFrameworks.contains)
 }
 
 func wakeLazyWebAccessibility(pid: pid_t) -> Bool {
@@ -1399,12 +1413,8 @@ func wakeLazyWebAccessibility(pid: pid_t) -> Bool {
 }
 
 extension Tree {
-  var shouldRetryChromiumManualAX: Bool {
-    shouldRetryLazyWebAX(lazyHost: emptyWebArea)
-  }
-
   func shouldRetryLazyWebAX(lazyHost: Bool) -> Bool {
-    (emptyWebArea || (lazyHost && !sawPopulatedWebArea))
+    lazyHost && !sawPopulatedWebArea
       && !truncatedReasons.contains(.timeout)
       && (!hasWaitPredicates || hasUndecidedWaitPredicate)
   }
@@ -1418,7 +1428,7 @@ extension Tree {
     let lazyHost = !menu && window.role == kAXWindowRole && window.parentEl == nil
       && isLazyHost(window.app)
     var justWoke = false
-    if manual { justWoke = wakeLazyAX(window.pid) }
+    if manual && lazyHost { justWoke = wakeLazyAX(window.pid) }
     var tree = self
     tree.walk(root, depth: 0, indent: 0, web: web)
     if !manual && tree.shouldRetryLazyWebAX(lazyHost: lazyHost) {
@@ -1428,7 +1438,7 @@ extension Tree {
         tree.walk(root, depth: 0, indent: 0, web: web)
       }
     }
-    let strongRendererEvidence = tree.emptyWebArea || (lazyHost && window.document != nil)
+    let strongRendererEvidence = lazyHost && (tree.emptyWebArea || window.document != nil)
     let windowExpectsWebArea = strongRendererEvidence || (lazyHost && tree.sawBrowserChrome)
     if tree.sawPopulatedWebArea {
       lazyWebWakeUntil = nil
@@ -1436,7 +1446,7 @@ extension Tree {
       lazyWebWakeUntil = self.now().advanced(by: .milliseconds(2500))
     }
     if let wakeUntil = lazyWebWakeUntil, !tree.sawPopulatedWebArea, windowExpectsWebArea,
-      self.now() < wakeUntil, tree.shouldRetryLazyWebAX(lazyHost: true)
+      self.now() < wakeUntil, tree.shouldRetryLazyWebAX(lazyHost: lazyHost)
     {
       if tree.hasWaitPredicates {
         tree.lazyWebPending = true
@@ -1451,7 +1461,7 @@ extension Tree {
             + AXWatch.on(axPid(window.el) ?? window.pid, window.el, treeChanges))
         let pollEnd = self.deadline.map { min($0, wakeUntil) } ?? wakeUntil
         while !tree.sawPopulatedWebArea && self.now() < pollEnd
-          && tree.shouldRetryLazyWebAX(lazyHost: true)
+          && tree.shouldRetryLazyWebAX(lazyHost: lazyHost)
         {
           let seen = wake.revision
           let stepEnd = min(pollEnd, self.now().advanced(by: .milliseconds(100)))
@@ -1459,6 +1469,9 @@ extension Tree {
           if let deadline = self.deadline, self.now() >= deadline { break }
           tree = self
           tree.walk(root, depth: 0, indent: 0, web: web)
+        }
+        if !tree.sawPopulatedWebArea, let deadline = self.deadline, self.now() >= deadline {
+          tree.truncation.record(.timeout)
         }
         if tree.sawPopulatedWebArea || self.now() >= wakeUntil {
           lazyWebWakeUntil = nil
@@ -2181,7 +2194,8 @@ private func menusSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) thro
       var parts = ["[\(ref)] \(kAXMenuRole) \(owner.appName ?? "App") pid=\(owner.pid)"]
       if let menuTitle, !menuTitle.isEmpty { parts.append(menuTitle.debugDescription) }
       if bounds, let frame { parts.append("bounds=\(frame)") }
-      lines.append(String(repeating: "  ", count: indent) + parts.joined(separator: " "))
+      lines.append(
+        String(repeating: "  ", count: indent) + AXText.singleLine(parts.joined(separator: " ")))
     }
     let (childrenRc, rawChildren) = axResult(menuEl, kAXChildrenAttribute)
     let children: [AXUIElement]
@@ -2275,7 +2289,8 @@ private func menusSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) thro
         if hasSubmenu { parts.append("submenu") }
         if let flags = AXText.flags(actions, enabled: enabled) { parts.append(flags) }
         if bounds, let frame { parts.append("bounds=\(frame)") }
-        lines.append(String(repeating: "  ", count: indent + 1) + parts.joined(separator: " "))
+        lines.append(
+          String(repeating: "  ", count: indent + 1) + AXText.singleLine(parts.joined(separator: " ")))
       }
       if let subMenu, axFrame(subMenu)?.isMeasurable == true {
         walkMenu(subMenu, owner: owner, depth: depth + 1, indent: indent + 2)
@@ -2414,9 +2429,9 @@ func axWalkLimits(
     truncatedReasons: tree.truncatedReasons)
   let id = store.retain(.window(observed))
   collectMarks?(tree.marks)
-  let header =
+  let header = AXText.singleLine(
     "\(w.app.localizedName ?? "App") pid=\(w.pid) windowId=\(wid) \((w.title ?? "").debugDescription)"
-    + (w.document.map { " document=\($0.debugDescription)" } ?? "")
+    + (w.document.map { " document=\($0.debugDescription)" } ?? ""))
   var result: Object = [
     "window": w.json, "snapshotId": id,
     "focusedRef": nullable(tree.focusedRef), "truncated": tree.truncated,

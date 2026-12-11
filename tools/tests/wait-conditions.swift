@@ -890,6 +890,28 @@ import AppKit
     let absentSpinnerBranches = absentSpinnerParsed.branches.map {
       ResolvedWaitBranch(parsed: $0, expected: nil)
     }
+    let absentSpinner = [IndexedWaitPredicate(index: 0, predicate: absentSpinnerBranches[0].predicate)]
+    var emptyWebTree = Tree(
+      projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: getpid(), waitPredicates: absentSpinner, now: { baseTime })
+    emptyWebTree.emptyWebArea = true
+    for (lazyHost, manual) in [(false, false), (false, true), (true, false)] {
+      var wakeUntil: ContinuousClock.Instant? = baseTime + .seconds(1)
+      var emptyWebWakes = 0
+      var collected = try await emptyWebTree.collect(
+        root: dummyEl, window: syntheticWindow, web: false, manual: manual,
+        lazyWebWakeUntil: &wakeUntil, isLazyHost: { _ in lazyHost },
+        wakeLazyAX: { _ in
+          emptyWebWakes += 1
+          return true
+        })
+      // The synthetic root has no AX connection. Inspect as if its empty web tree was read in full.
+      collected.truncation = TruncationTracker()
+      let result = collected.multiWaitResult()
+      precondition(emptyWebWakes == (lazyHost ? 1 : 0))
+      precondition(result.lazyWebPending == lazyHost && (wakeUntil != nil) == lazyHost)
+      precondition((result.winner(in: absentSpinner) == nil) == lazyHost)
+    }
     let browserDocWindow = NativeWindow(
       app: NativeApp(pid: getpid()), birth: try processBirthToken(pid: getpid()),
       el: dummyEl, id: 1, cg: nil, role: kAXWindowRole, title: "Dashboard",
