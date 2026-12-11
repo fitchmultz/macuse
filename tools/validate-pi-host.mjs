@@ -118,8 +118,22 @@ function checkRegisteredTools(registeredTools) {
   );
 }
 
-/** @param {unknown} toolsPayload @param {string} api */
-function checkResponsesTools(toolsPayload, api) {
+/**
+ * @param {Record<string, unknown>} payload
+ * @param {string} api
+ * @param {boolean} usesAdditionalTools
+ */
+function checkResponsesTools(payload, api, usesAdditionalTools) {
+  let toolsPayload = payload.tools;
+  if (usesAdditionalTools) {
+    assert.equal(toolsPayload, undefined, "Incremental declarations must not use top-level tools");
+    assert.ok(isUnknownArray(payload.input));
+    const initial = payload.input.find(
+      (item) => isRecord(item) && item.type === "additional_tools",
+    );
+    assert.ok(isRecord(initial), "Missing initial additional_tools declaration");
+    toolsPayload = initial.tools;
+  }
   assert.ok(isUnknownArray(toolsPayload) && toolsPayload.every(isRecord));
   // Pi's strict:prefer keeps unsupported union/condition schemas intact instead of narrowing them.
   assert.equal(toolsPayload.length, primaryTools.length);
@@ -228,12 +242,6 @@ const extensionPath =
     ? join(resolve(process.argv[3]), "extensions/macuse.ts")
     : fileURLToPath(new URL("../extensions/macuse.ts", import.meta.url));
 
-// Astra is a user-configured route, not guaranteed to be in the host catalog.
-const responsesModel = openaiProvider()
-  .getModels()
-  .find((model) => model.input.includes("image"));
-assert.ok(responsesModel !== undefined, "Installed host has no Responses image model");
-const model = { ...responsesModel, id: "gpt-6.2-astra" };
 const scratch = await mkdtemp(join(tmpdir(), "macuse-host-"));
 /** @type {PiSession | undefined} */
 let session;
@@ -489,29 +497,19 @@ try {
     assert.equal(response.stopReason, "stop", response.errorMessage);
     return requests.at(-1);
   };
-  /** @typedef {ReturnType<(typeof import("@earendil-works/pi-ai/providers/openai"))["openaiProvider"]> | ReturnType<(typeof import("@earendil-works/pi-ai/providers/openai-codex"))["openaiCodexProvider"]>} ResponsesAdapter */
-  /** @typedef {Parameters<ResponsesAdapter["streamSimple"]>[0]} ResponsesModel */
   /** @type {Record<string, unknown> | undefined} */
   let payload;
-  /** @type {("openai-responses" | "openai-codex-responses")[]} */
-  const apis = ["openai-responses", "openai-codex-responses"];
-  for (const api of apis) {
-    /** @type {ResponsesAdapter} */
-    let adapter;
-    /** @type {ResponsesModel} */
-    let current;
-    /** @type {string} */
-    let auth;
+  for (const adapter of [openaiProvider(), openaiCodexProvider()]) {
+    const visionModels = adapter.getModels().filter((model) => model.input.includes("image"));
+    // Pi 1.10.0 ships Astra; older hosts still run the same check with a catalog model.
+    const current = visionModels.find((model) => model.id === "gpt-6.3-astra") ?? visionModels[0];
+    assert.ok(current !== undefined, `Installed host has no ${adapter.id} Responses image model`);
+    const { api, provider } = current;
+    const auth = api === "openai-responses" ? "offline-only" : fakeJwt;
     if (api === "openai-responses") {
-      adapter = openaiProvider();
-      current = { ...model, api, provider: "openai" };
-      auth = "offline-only";
-      await modelRuntime.setRuntimeApiKey(current.provider, "offline-only");
+      await modelRuntime.setRuntimeApiKey(provider, auth);
     } else {
-      adapter = openaiCodexProvider();
-      current = { ...model, api, provider: "openai-codex" };
-      auth = fakeJwt;
-      await credentials.modify(current.provider, async () => ({
+      await credentials.modify(provider, async () => ({
         type: "oauth",
         access: fakeJwt,
         refresh: "offline-only",
@@ -523,7 +521,12 @@ try {
     if (payload === undefined) {
       assert.fail("Fixture request missing");
     }
-    checkResponsesTools(payload.tools, api);
+    checkResponsesTools(
+      payload,
+      api,
+      current.compat?.supportsAdditionalTools === true &&
+        current.compat.supportsMidConvoSystemMessages === true,
+    );
     const output = callOutputItem(payload);
     const outputImage = itemBlocks(output).find((p) => p.type === "input_image");
     if (outputImage === undefined) {
