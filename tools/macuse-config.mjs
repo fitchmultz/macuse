@@ -103,15 +103,22 @@ function mergeConfig(raw, path, { name, entry, pretty }) {
   }
   configMember(configMember(parseTree(raw), "mcpServers", path), name, path);
   const current = servers !== undefined && Object.hasOwn(servers, name) ? servers[name] : undefined;
-  return applyEdits(
-    raw,
-    modify(
+  const merged = mergeEntry(current, `${path}: mcpServers.${name}`, entry);
+  // Keep jsonc-parser edits strictly bounded (no formattingOptions) so unrelated lines and
+  // whitespace outside the owned mcpServers entry are never rewritten, even under --pretty.
+  const edits = modify(raw, ["mcpServers", name], merged, {});
+  if (pretty) {
+    const compactValue = JSON.stringify(merged);
+    const prettyValue = JSON.stringify(merged, null, 2);
+    return applyEdits(
       raw,
-      ["mcpServers", name],
-      mergeEntry(current, `${path}: mcpServers.${name}`, entry),
-      pretty ? { formattingOptions: { insertSpaces: true, tabSize: 2 } } : {},
-    ),
-  );
+      edits.map((edit) => ({
+        ...edit,
+        content: edit.content.replace(compactValue, () => prettyValue),
+      })),
+    );
+  }
+  return applyEdits(raw, edits);
 }
 
 /** @param {string} path */

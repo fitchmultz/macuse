@@ -184,11 +184,21 @@ nodeTest(
     await writeFile(path, prefix + suffix);
     await run("--server", "__proto__");
     const raw = await readFile(path, "utf8");
-    assert.ok(raw.startsWith(`${prefix},"mcpServers": `));
+    assert.ok(raw.startsWith(`${prefix},"mcpServers":`));
     assert.ok(raw.endsWith(suffix));
     const parsed = /** @type {unknown} */ (JSON.parse(raw));
     assert.ok(isObject(parsed) && isObject(parsed.mcpServers));
     assert.ok(Object.hasOwn(parsed.mcpServers, "__proto__"));
+
+    // --pretty must also preserve unrelated whitespace and large integer tokens byte-for-byte.
+    const prettyPrefix = '{"unrelated":   {"v": 9223372036854775807}';
+    const prettySuffix = "}\n";
+    await writeFile(path, prettyPrefix + prettySuffix);
+    await run("--pretty");
+    const prettyRaw = await readFile(path, "utf8");
+    assert.ok(prettyRaw.startsWith(`${prettyPrefix},"mcpServers":`));
+    assert.ok(prettyRaw.endsWith(prettySuffix));
+    assert.ok(prettyRaw.includes('\n  "command":'));
   },
 );
 
