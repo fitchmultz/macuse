@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 function isRecord(value) {
@@ -140,9 +140,4 @@ export function checkCoverage(files) {
       throw new Error(`Oxlint scope missing maintained source: ${path}`);
     }
   }
-}
-
-/** @param {string} path @returns {string} */
-export function readProjectFile(path) {
-  return readFileSync(path, "utf8");
 }

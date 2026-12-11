@@ -1,10 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { hash } from "node:crypto";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
-export const TOOLS_DIR = import.meta.dirname;
-export const REPO_ROOT = resolve(TOOLS_DIR, "..");
+export const REPO_ROOT = resolve(import.meta.dirname, "..");
 
 /** Canonical package version. Single source of truth; read from package.json once. */
 export const VERSION = (() => {
@@ -25,14 +23,6 @@ export const VERSION = (() => {
 })();
 
 /**
- * @param {Date} [date]
- * @returns {string}
- */
-export function nowIsoForPath(date = new Date()) {
-  return date.toISOString().replace(/[:.]/g, "-");
-}
-
-/**
  * @param {string} path
  * @returns {void}
  */
@@ -48,14 +38,6 @@ export function ensureDir(path) {
 export function writeJsonFile(path, value) {
   ensureDir(dirname(path));
   writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
-}
-
-/** Parsed JSON is untrusted until the caller validates it.
- * @param {string} path
- * @returns {unknown}
- */
-export function readJsonFile(path) {
-  return JSON.parse(readFileSync(path, "utf8"));
 }
 
 /**
@@ -109,139 +91,6 @@ export function runCommand(name, command, args = [], opts = {}) {
 }
 
 /**
- * @param {string} name
- * @param {string} command
- * @param {string[]} [args]
- * @param {import("./macuse-utils.mjs").RunCommandOptions} [opts]
- * @returns {import("./macuse-utils.mjs").RunCommandResult}
- */
-export function mustRun(name, command, args = [], opts = {}) {
-  const result = runCommand(name, command, args, opts);
-  if (!result.ok) {
-    const detail =
-      firstText([result.error, result.stderr, result.stdout]) ?? `exit ${String(result.status)}`;
-    throw new Error(`${name} failed: ${detail.trim().slice(0, 2000)}`);
-  }
-  return result;
-}
-
-/**
- * @param {string} label
- * @param {string} text
- * @returns {unknown}
- */
-export function parseJsonOutput(label, text) {
-  try {
-    return JSON.parse(text);
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new Error(`${label} returned invalid JSON: ${reason}\n${text.slice(0, 1000)}`, {
-      cause: error,
-    });
-  }
-}
-
-/**
- * @returns {{ asn: string, bundleId: string | null, name: string | null } | null}
- */
-export function frontmostApp() {
-  const front = runCommand("frontmost asn", "/usr/bin/lsappinfo", ["front"], { timeoutMs: 5000 });
-  if (!front.ok || front.stdout.trim().length === 0) {
-    return null;
-  }
-  const asn = front.stdout.trim();
-  const bundle = runCommand(
-    "frontmost bundle id",
-    "/usr/bin/lsappinfo",
-    ["info", "-only", "bundleid", asn],
-    { timeoutMs: 5000 },
-  );
-  const name = runCommand("frontmost name", "/usr/bin/lsappinfo", ["info", "-only", "name", asn], {
-    timeoutMs: 5000,
-  });
-  return {
-    asn,
-    bundleId: (bundle.stdout.match(/="([^"]+)"/) ?? [])[1] ?? null,
-    name: (name.stdout.match(/="([^"]+)"/) ?? [])[1] ?? null,
-  };
-}
-
-/**
- * @returns {{ x: number, y: number } | null}
- */
-export function mousePosition() {
-  const script =
-    "import CoreGraphics; if let e = CGEvent(source: nil) { let p = e.location; print(Int(p.x), Int(p.y)) }";
-  const result = runCommand("mouse position", "swift", ["-e", script], { timeoutMs: 10_000 });
-  if (!result.ok) {
-    return null;
-  }
-  const [x, y] = result.stdout
-    .trim()
-    .split(/\s+/)
-    .map((value) => Number(value));
-  if (
-    typeof x !== "number" ||
-    !Number.isFinite(x) ||
-    typeof y !== "number" ||
-    !Number.isFinite(y)
-  ) {
-    return null;
-  }
-  return { x, y };
-}
-
-/**
- * @param {string} path
- * @returns {string}
- */
-export function sha256File(path) {
-  return hash("sha256", readFileSync(path), "hex");
-}
-
-/**
- * @param {string} path
- * @returns {{ path: string, bytes: number, sha256: string, width: number | null, height: number | null } | null}
- */
-export function imageInfo(path) {
-  if (!existsSync(path)) {
-    return null;
-  }
-  const result = runCommand("image info", "sips", ["-g", "pixelWidth", "-g", "pixelHeight", path], {
-    timeoutMs: 10_000,
-  });
-  const width = Number((result.stdout.match(/pixelWidth:\s*(\d+)/) || [])[1]);
-  const height = Number((result.stdout.match(/pixelHeight:\s*(\d+)/) || [])[1]);
-  return {
-    path: resolve(path),
-    bytes: readFileSync(path).byteLength,
-    sha256: sha256File(path),
-    width: Number.isFinite(width) ? width : null,
-    height: Number.isFinite(height) ? height : null,
-  };
-}
-
-/** @typedef {{ content?: Array<{ type?: unknown, text?: unknown }> } | null | undefined} ToolTextSource */
-/**
- * @param {ToolTextSource} result
- * @returns {string}
- */
-export function toolText(result) {
-  return (result?.content || [])
-    .filter((block) => block.type === "text" && typeof block.text === "string")
-    .map((block) => block.text)
-    .join("\n");
-}
-
-/**
- * @param {{ result?: ToolTextSource } | null | undefined} step
- * @returns {string}
- */
-export function stepText(step) {
-  return toolText(step?.result);
-}
-
-/**
  * Render any report cell value as text. Primitives keep their String()
  * representation; composite values render as JSON instead of `[object Object]`.
  * @param {unknown} value
@@ -269,7 +118,7 @@ function cellText(value) {
  * @param {unknown} value
  * @returns {string}
  */
-export function markdownEscape(value) {
+function markdownEscape(value) {
   return cellText(value).replace(/\|/g, "\\|").replace(/\n/g, "<br>");
 }
 
@@ -283,15 +132,4 @@ export function markdownTable(headers, rows) {
   const sep = `| ${headers.map(() => "---").join(" | ")} |`;
   const body = rows.map((row) => `| ${row.map(markdownEscape).join(" | ")} |`);
   return [header, sep, ...body].join("\n");
-}
-
-/**
- * @param {string} command
- * @param {string[]} [args]
- * @returns {string}
- */
-export function commandLine(command, args = []) {
-  return [command, ...args]
-    .map((part) => (/^[A-Za-z0-9_./:=@-]+$/.test(part) ? part : JSON.stringify(part)))
-    .join(" ");
 }
