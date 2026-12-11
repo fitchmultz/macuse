@@ -1,14 +1,47 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import {
+  closeSync,
+  linkSync,
+  lstatSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
+import { applyEdits, modify, parseTree } from "jsonc-parser";
+import writeFileAtomic from "write-file-atomic";
 import { ensureDir, REPO_ROOT, VERSION } from "./macuse-utils.mjs";
 
 const supportedClients = new Set(["antigravity", "cursor", "generic", "claude-desktop"]);
+const remoteTypes = new Set([
+  "remote",
+  "http",
+  "https",
+  "sse",
+  "streamable-http",
+  "streamablehttp",
+]);
+
+/** @typedef {{ command: string, args: string[], env: Record<string, string> }} ServerEntry */
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** @param {unknown} error @param {string} code */
+function hasCode(error, code) {
+  return error instanceof Error && "code" in error && error.code === code;
 }
 
 function help() {
@@ -17,47 +50,189 @@ function help() {
   );
 }
 
-/**
- * @param {string} path
- * @param {string} serverName
- * @param {{ command: string, args: string[], env: Record<string, string> }} serverEntry
- * @returns {Record<string, unknown>}
- */
-function mergeExistingConfig(path, serverName, serverEntry) {
-  if (!existsSync(path)) {
-    return { mcpServers: { [serverName]: serverEntry } };
+/** @param {unknown} current @param {string} entryPath @param {ServerEntry} entry */
+function mergeEntry(current, entryPath, entry) {
+  if (current === undefined) {
+    return entry;
   }
-  const raw = readFileSync(path, "utf8").trim();
-  if (raw === "") {
-    return { mcpServers: { [serverName]: serverEntry } };
+  if (!isRecord(current)) {
+    throw new Error(`${entryPath} must be a JSON object.`);
   }
-  const existing = /** @type {unknown} */ (JSON.parse(raw));
+  const { env, ...custom } = current;
+  if (env !== undefined) {
+    if (!isRecord(env)) {
+      throw new Error(`${entryPath}.env must be a JSON object.`);
+    }
+    for (const [key, value] of Object.entries(env)) {
+      if (typeof value !== "string") {
+        throw new Error(`${entryPath}.env[${JSON.stringify(key)}] must be a string.`);
+      }
+    }
+  }
+  for (const key of ["serverUrl", "url", "httpUrl", "transport", "headers"]) {
+    delete custom[key];
+  }
+  if (typeof custom.type === "string" && remoteTypes.has(custom.type.toLowerCase())) {
+    delete custom.type;
+  }
+  return { ...custom, ...entry, env: { ...env, ...entry.env } };
+}
+
+/** @param {import("jsonc-parser").Node | undefined} parent @param {string} key @param {string} path */
+function configMember(parent, key, path) {
+  const members = parent?.children?.filter((node) => node.children?.[0]?.value === key) ?? [];
+  // JSON.parse validates the last occurrence, while jsonc-parser edits the first.
+  if (members.length > 1) {
+    throw new Error(`${path}: duplicate keys for ${JSON.stringify(key)}.`);
+  }
+  return members[0]?.children?.[1];
+}
+
+/** @param {string} raw @param {string} path @param {{ name: string, entry: ServerEntry, pretty: boolean }} server */
+function mergeConfig(raw, path, { name, entry, pretty }) {
+  if (raw.trim() === "") {
+    return `${JSON.stringify({ mcpServers: { [name]: entry } }, null, pretty ? 2 : 0)}\n`;
+  }
+  const existing = /** @type {unknown} */ (JSON.parse(raw.trim()));
   if (!isRecord(existing)) {
     throw new Error(`${path}: expected a JSON object.`);
   }
-  const existingServers = existing.mcpServers;
-  if (existingServers !== undefined && !isRecord(existingServers)) {
+  const servers = existing.mcpServers;
+  if (servers !== undefined && !isRecord(servers)) {
     throw new Error(`${path}: expected "mcpServers" to be a JSON object.`);
   }
-  const existingEntry = existingServers?.[serverName];
-  const existingEnv = isRecord(existingEntry) ? existingEntry.env : undefined;
-  return {
-    ...existing,
-    mcpServers: {
-      ...existingServers,
-      [serverName]: {
-        ...(isRecord(existingEntry) ? existingEntry : {}),
-        ...serverEntry,
-        env: {
-          ...(isRecord(existingEnv) ? existingEnv : {}),
-          ...serverEntry.env,
-        },
-      },
-    },
-  };
+  configMember(configMember(parseTree(raw), "mcpServers", path), name, path);
+  const current = servers !== undefined && Object.hasOwn(servers, name) ? servers[name] : undefined;
+  const merged = mergeEntry(current, `${path}: mcpServers.${name}`, entry);
+  // Keep jsonc-parser edits strictly bounded (no formattingOptions) so unrelated lines and
+  // whitespace outside the owned mcpServers entry are never rewritten, even under --pretty.
+  const edits = modify(raw, ["mcpServers", name], merged, {});
+  if (pretty) {
+    const compactValue = JSON.stringify(merged);
+    const prettyValue = JSON.stringify(merged, null, 2);
+    return applyEdits(
+      raw,
+      edits.map((edit) => ({
+        ...edit,
+        content: edit.content.replace(compactValue, () => prettyValue),
+      })),
+    );
+  }
+  return applyEdits(raw, edits);
 }
 
-function main() {
+/** @param {string} path */
+function lockOwnerIsDead(path) {
+  try {
+    const pid = Number(readFileSync(path, "utf8"));
+    if (!Number.isInteger(pid) || pid <= 0 || pid > 2_147_483_647) {
+      return false;
+    }
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    if (hasCode(error, "ENOENT") || hasCode(error, "EPERM")) {
+      return false;
+    }
+    if (hasCode(error, "ESRCH")) {
+      return true;
+    }
+    throw error;
+  }
+}
+
+/** @param {string} owner @param {string} path */
+function publishLock(owner, path) {
+  try {
+    // Like wx, link fails if the lock exists, but publishes the PID atomically with it.
+    linkSync(owner, path);
+    return true;
+  } catch (error) {
+    if (hasCode(error, "EEXIST")) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+/** @param {string} path @param {number} deadline */
+async function reapLock(path, deadline) {
+  // Serialize stale-lock recovery. Another writer may have replaced the dead owner
+  // since the first check, so recheck after claiming the recovery lock.
+  const release = await acquireLock(`${path}.reap`, deadline);
+  try {
+    if (lockOwnerIsDead(path)) {
+      unlinkSync(path);
+    }
+  } finally {
+    release();
+  }
+}
+
+/** @param {string} path @param {number} deadline @returns {Promise<() => void>} */
+async function acquireLock(path, deadline) {
+  // Atomic writes alone lost 6 of 12 concurrent registrations; proper-lockfile hasn't been maintained since 2021.
+  const owner = `${path}.${randomUUID()}`;
+  const fd = openSync(owner, "wx", 0o600);
+  try {
+    try {
+      writeFileSync(fd, `${process.pid}\n`);
+    } finally {
+      closeSync(fd);
+    }
+    let backoff = 5;
+    do {
+      if (publishLock(owner, path)) {
+        return () => unlinkSync(path);
+      }
+      if (lockOwnerIsDead(path)) {
+        await reapLock(path, deadline);
+      }
+      await delay(backoff);
+      backoff = Math.min(80, backoff * 2);
+    } while (performance.now() < deadline);
+    throw new Error(`Timed out waiting for config lock ${path}.`);
+  } finally {
+    unlinkSync(owner);
+  }
+}
+
+/** @param {string} path @param {string} content @param {number | undefined} mode */
+function writeAtomic(path, content, mode) {
+  // write-file-atomic@8 ignores short writes; verify its staged output before publishing.
+  const staging = mkdtempSync(resolve(dirname(path), ".macuse-config-"));
+  const stagedPath = resolve(staging, basename(path));
+  try {
+    writeFileAtomic.sync(stagedPath, content, { mode: mode ?? 0o600 });
+    if (statSync(stagedPath).size !== Buffer.byteLength(content)) {
+      throw new Error(`Short write while saving config ${path}.`);
+    }
+    renameSync(stagedPath, path);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+/** @param {string} path */
+function configPath(path) {
+  const seen = new Set();
+  let target = path;
+  while (true) {
+    const parent = realpathSync.native(dirname(target));
+    target = resolve(parent, basename(target));
+    if (seen.has(target)) {
+      throw new Error(`Config symlink cycle at ${target}.`);
+    }
+    if (lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink() !== true) {
+      return target;
+    }
+    seen.add(target);
+    const link = readlinkSync(target);
+    target = isAbsolute(link) ? link : `${parent}/${link}`;
+  }
+}
+
+async function main() {
   const {
     values,
     positionals: [client = "cursor", extra],
@@ -91,15 +266,26 @@ function main() {
     return;
   }
   const path = resolve(values.out);
-  const merged = mergeExistingConfig(path, values.server, serverEntry);
-  const indent = values.pretty === true || existsSync(path) ? 2 : 0;
   ensureDir(dirname(path));
-  writeFileSync(path, `${JSON.stringify(merged, null, indent)}\n`);
+  const target = configPath(path);
+  const release = await acquireLock(`${target}.lock`, performance.now() + 10_000);
+  try {
+    const info = statSync(target, { throwIfNoEntry: false });
+    const raw = info === undefined ? "" : readFileSync(target, "utf8");
+    const merged = mergeConfig(raw, target, {
+      name: values.server,
+      entry: serverEntry,
+      pretty: values.pretty === true,
+    });
+    writeAtomic(target, merged, info?.mode);
+  } finally {
+    release();
+  }
   process.stdout.write(`${path}\n`);
 }
 
 try {
-  main();
+  await main();
 } catch (error) {
   process.stderr.write(
     `macuse-config: ${error instanceof Error ? error.message : String(error)}\n`,

@@ -15,7 +15,7 @@ import Carbon.HIToolbox
     try checkWaitPredicates()
     try printObserveOptionKeys()
     try await checkWalkBudgetsAndTruncation()
-    try checkTimedOutDiff()
+    try await checkTimedOutDiff()
     print(
       "Passed primary, above, below and side-by-side display coordinates, AX state, shortcuts and Dock URLs"
     )
@@ -811,6 +811,11 @@ import Carbon.HIToolbox
     check(
       ["title": "No Shortcut", "cmdModifiers": 0], role: "AXMenuItem",
       equals: #"  [e1] AXMenuItem "No Shortcut""#)
+    let controls = "\u{85}\u{2028}\u{2029}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}"
+    let escaped = #"\u{85}\u{2028}\u{2029}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}"#
+    check(
+      ["title": "Save\(controls)", "actions": ["AXPress\(controls)"]],
+      equals: "  [e1] AXButton \"Save\(escaped)\" (AXPress\(escaped))")
     let file = AXText.dockLine(
       ref: "e1", fields: ["title": "Example", "url": "file:///Applications/My%20App.app"],
       frame: nil)
@@ -1219,11 +1224,11 @@ import Carbon.HIToolbox
         return emptyWebMatchChecks <= 2 ? baseTime : baseTime.advanced(by: .milliseconds(20))
       })
     emptyWebMatchTree.emptyWebArea = true
-    precondition(emptyWebMatchTree.shouldRetryChromiumManualAX)
+    precondition(emptyWebMatchTree.shouldRetryLazyWebAX(lazyHost: true))
     let matchedAfterEmptyWeb = emptyWebMatchTree.project(
       dummyEl, role: "AXButton", inWeb: false, childCount: 0, indent: 0, selectableRows: false)
     precondition(matchedAfterEmptyWeb && emptyWebMatchTree.records.count == 1)
-    precondition(!emptyWebMatchTree.shouldRetryChromiumManualAX)
+    precondition(!emptyWebMatchTree.shouldRetryLazyWebAX(lazyHost: true))
     let preservedMatch = emptyWebMatchTree.waitMatchResult()
     precondition(preservedMatch.el != nil && !preservedMatch.truncated)
     precondition(preservedMatch.truncatedReasons.isEmpty)
@@ -1377,7 +1382,7 @@ import Carbon.HIToolbox
     print("Passed offline walk budgets, truncation reasons, and waitMatch deadline checks")
   }
 
-  private static func checkTimedOutDiff() throws {
+  @MainActor private static func checkTimedOutDiff() async throws {
     let hostPid = getpid()
     let birth = try processBirthToken(pid: hostPid)
     let projection = try AXProjection([:])
@@ -1411,6 +1416,33 @@ import Carbon.HIToolbox
       observed("e2", elB, title: "Beta"),
       observed("e3", elC, title: "Gamma"),
     ])
+
+    // The read fails before the renderer wake wait. Reach the deadline after the wait,
+    // before the next walk can record a timeout on its own.
+    let deadline = ContinuousClock.now
+    var clockReads = 0
+    let pendingTree = Tree(
+      projection: projection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: hostPid, deadline: deadline,
+      now: {
+        clockReads += 1
+        return clockReads <= 4 ? deadline - .milliseconds(1) : deadline
+      })
+    let window = NativeWindow(
+      app: NativeApp(pid: hostPid), birth: birth, el: windowEl, id: 7, cg: nil, role: kAXWindowRole,
+      title: "Chromium fixture", document: "https://example.com", frame: nil,
+      minimized: false, focused: false, main: true, parentWindowId: nil, parentEl: nil)
+    var wakeUntil: ContinuousClock.Instant? = deadline + .seconds(1)
+    let rendererTimedOut = try await pendingTree.collect(
+      root: AXUIElementCreateApplication(Int32.max), window: window, web: false, manual: false,
+      lazyWebWakeUntil: &wakeUntil, isLazyHost: { _ in true }, wakeLazyAX: { _ in false })
+    precondition(rendererTimedOut.truncatedReasons.contains(.axError))
+    precondition(rendererTimedOut.truncatedReasons.contains(.timeout))
+    let rendererDiff = makeSnapshot(
+      rendererTimedOut.records, truncated: rendererTimedOut.truncated,
+      truncatedReasons: rendererTimedOut.truncatedReasons).diff(from: baseline, id: "baseline-1")
+    precondition(rendererDiff.data["removalsUnknown"] as? Bool == true)
+    precondition((rendererDiff.data["removed"] as? [Object])?.isEmpty == true)
 
     // Timed-out partial scan of an unchanged tree must not claim unvisited elements were removed.
     let timedOutUnchanged = makeSnapshot(

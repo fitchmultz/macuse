@@ -1,0 +1,231 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import {
+  chmod,
+  lstat,
+  mkdtemp,
+  readdir,
+  readFile,
+  readlink,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import nodeTest from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { isObject } from "../../lib/guards.mjs";
+
+const exec = promisify(execFile);
+const configBin = fileURLToPath(new URL("../macuse-config.mjs", import.meta.url));
+
+/** @param {import("node:test").TestContext} t */
+async function fixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), "macuse-config-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "mcp_config.json");
+  return {
+    dir,
+    path,
+    /** @param {...string} args */
+    run: (...args) => exec(process.execPath, [configBin, "antigravity", "--out", path, ...args]),
+  };
+}
+
+nodeTest(
+  "failed partial config write keeps the original bytes and removes the temporary file",
+  async (t) => {
+    const { dir, path } = await fixture(t);
+    const original = '{"mcpServers":{"other":{"command":"node"}}}\n';
+    await writeFile(path, original);
+    await chmod(path, 0o640);
+    const inject = `
+    import fs from "node:fs";
+    const write = fs.writeSync;
+    fs.writeSync = (fd, data, ...args) => {
+      if (typeof data === "string" && data.includes('"mcpServers"')) {
+        const written = write(fd, data.slice(0, 12), ...args);
+        if (process.env.MACUSE_TEST_WRITE_FAILURE === "EFBIG") {
+          throw Object.assign(new Error("EFBIG: file too large"), {code: "EFBIG"});
+        }
+        return written;
+      }
+      return write(fd, data, ...args);
+    };
+  `;
+    for (const [failure, message] of /** @type {const} */ ([
+      ["EFBIG", /EFBIG/u],
+      ["short", /Short write/u],
+    ])) {
+      await assert.rejects(
+        exec(
+          process.execPath,
+          [
+            "--import",
+            `data:text/javascript,${encodeURIComponent(inject)}`,
+            configBin,
+            "--out",
+            path,
+          ],
+          { env: { ...process.env, MACUSE_TEST_WRITE_FAILURE: failure } },
+        ),
+        message,
+      );
+      assert.equal(await readFile(path, "utf8"), original);
+      assert.equal((await stat(path)).mode & 0o777, 0o640);
+      assert.deepEqual(await readdir(dir), ["mcp_config.json"]);
+    }
+  },
+);
+
+nodeTest("installing through dangling config symlinks creates their final target", async (t) => {
+  const { dir, path, run } = await fixture(t);
+  const middle = join(dir, "middle.json");
+  const target = join(dir, "target.json");
+  await symlink("target.json", middle);
+  await symlink("middle.json", path);
+  await run("--cwd", "/", "--pretty");
+  assert.ok((await lstat(path)).isSymbolicLink());
+  assert.equal(await readlink(path), "middle.json");
+  assert.ok((await lstat(middle)).isSymbolicLink());
+  assert.equal(await readlink(middle), "target.json");
+  const raw = await readFile(target, "utf8");
+  assert.match(raw, /\n {4}"macuse":/u);
+  assert.deepEqual(JSON.parse(raw), {
+    mcpServers: {
+      macuse: {
+        command: process.execPath,
+        args: [fileURLToPath(new URL("../macuse-mcp.mjs", import.meta.url))],
+        env: { MACUSE_CWD: "/" },
+      },
+    },
+  });
+  assert.equal((await stat(target)).mode & 0o777, 0o600);
+});
+
+nodeTest("cyclic config symlinks are rejected without replacing the links", async (t) => {
+  const { dir, path, run } = await fixture(t);
+  const target = join(dir, "target.json");
+  await symlink("target.json", path);
+  await symlink("mcp_config.json", target);
+  await assert.rejects(run(), /Config symlink cycle/u);
+  assert.equal(await readlink(path), "target.json");
+  assert.equal(await readlink(target), "mcp_config.json");
+  assert.deepEqual((await readdir(dir)).sort(), ["mcp_config.json", "target.json"]);
+});
+
+nodeTest(
+  "12 concurrent config installers recover a dead lock and keep every registration",
+  async (t) => {
+    const { dir, path, run } = await fixture(t);
+    const { stdout: deadPid } = await exec(process.execPath, ["-p", "process.pid"]);
+    await writeFile(`${path}.lock`, deadPid, { flag: "wx" });
+    const names = Array.from({ length: 12 }, (_, i) => `macuse-${i}`);
+    await Promise.all(names.map((name) => run("--server", name)));
+    const expected = Object.fromEntries(
+      names.map((name) => [
+        name,
+        {
+          command: process.execPath,
+          args: [fileURLToPath(new URL("../macuse-mcp.mjs", import.meta.url))],
+          env: {
+            MACUSE_CWD: fileURLToPath(new URL("../../", import.meta.url)).replace(/\/$/u, ""),
+          },
+        },
+      ]),
+    );
+    assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { mcpServers: expected });
+    assert.deepEqual(await readdir(dir), ["mcp_config.json"]);
+  },
+);
+
+nodeTest(
+  "switching to stdio strips remote transport and preserves other config bytes and mode",
+  async (t) => {
+    const { path, run } = await fixture(t);
+    const prefix =
+      '\uFEFF{\r\n  "mcp\\u0053ervers": { "other" : {"id":9007199254740993},"macuse" : ';
+    const suffix = ' },\r\n  "largeId" : 9007199254740993, "outside": ["}","\\u0061"]\r\n}\r\n';
+    const remote = JSON.stringify({
+      serverUrl: "https://example.com/server",
+      url: "https://example.com",
+      httpUrl: "https://example.com/http",
+      transport: "http",
+      type: "sse",
+      headers: { Custom: "keep out of stdio" },
+      env: { CUSTOM: "keep" },
+      disabled: true,
+    });
+    await writeFile(path, prefix + remote + suffix);
+    await chmod(path, 0o640);
+    await run("--cwd", "/");
+    const raw = await readFile(path, "utf8");
+    assert.ok(raw.startsWith(prefix));
+    assert.ok(raw.endsWith(suffix));
+    assert.deepEqual(JSON.parse(raw.slice(prefix.length, -suffix.length)), {
+      command: process.execPath,
+      args: [fileURLToPath(new URL("../macuse-mcp.mjs", import.meta.url))],
+      env: { CUSTOM: "keep", MACUSE_CWD: "/" },
+      disabled: true,
+    });
+    assert.equal((await stat(path)).mode & 0o777, 0o640);
+  },
+);
+
+nodeTest(
+  "adding mcpServers to an existing config leaves its existing tokens untouched",
+  async (t) => {
+    const { path, run } = await fixture(t);
+    const prefix = ' { "largeId":9007199254740993,"nested":{"mcpServers":["}","{","\\""]}';
+    const suffix = " \n}\n";
+    await writeFile(path, prefix + suffix);
+    await run("--server", "__proto__");
+    const raw = await readFile(path, "utf8");
+    assert.ok(raw.startsWith(`${prefix},"mcpServers":`));
+    assert.ok(raw.endsWith(suffix));
+    const parsed = /** @type {unknown} */ (JSON.parse(raw));
+    assert.ok(isObject(parsed) && isObject(parsed.mcpServers));
+    assert.ok(Object.hasOwn(parsed.mcpServers, "__proto__"));
+
+    // --pretty must also preserve unrelated whitespace and large integer tokens byte-for-byte.
+    const prettyPrefix = '{"unrelated":   {"v": 9223372036854775807}';
+    const prettySuffix = "}\n";
+    await writeFile(path, prettyPrefix + prettySuffix);
+    await run("--pretty");
+    const prettyRaw = await readFile(path, "utf8");
+    assert.ok(prettyRaw.startsWith(`${prettyPrefix},"mcpServers":`));
+    assert.ok(prettyRaw.endsWith(prettySuffix));
+    assert.ok(prettyRaw.includes('\n  "command":'));
+  },
+);
+
+nodeTest("malformed or ambiguous target config is rejected without changing bytes", async (t) => {
+  const { dir, path, run } = await fixture(t);
+  /** @type {Array<[unknown, RegExp]>} */
+  const invalidEntries = [
+    [[], /mcpServers\.macuse must be a JSON object/u],
+    ["remote", /mcpServers\.macuse must be a JSON object/u],
+    [42, /mcpServers\.macuse must be a JSON object/u],
+    [{ env: [] }, /mcpServers\.macuse\.env must be a JSON object/u],
+    [{ env: { PORT: 443 } }, /mcpServers\.macuse\.env\["PORT"\] must be a string/u],
+  ];
+  for (const [entry, message] of invalidEntries) {
+    const original = ` { "mcpServers": { "macuse": ${JSON.stringify(entry)} } }\n`;
+    await writeFile(path, original);
+    await assert.rejects(run(), message);
+    assert.equal(await readFile(path, "utf8"), original);
+    assert.deepEqual(await readdir(dir), ["mcp_config.json"]);
+  }
+  for (const [original, message] of /** @type {const} */ ([
+    ['{"mcpServers":[]}', /expected "mcpServers" to be a JSON object/u],
+    ['{"mcpServers":{},"mcpServers":{}}', /duplicate keys/u],
+    ['{"mcpServers":{"macuse":{},"macuse":{}}}', /duplicate keys/u],
+  ])) {
+    await writeFile(path, original);
+    await assert.rejects(run(), message);
+    assert.equal(await readFile(path, "utf8"), original);
+  }
+});
