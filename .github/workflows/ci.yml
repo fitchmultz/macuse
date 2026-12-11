@@ -88,7 +88,8 @@ jobs:
           const { valid, gte } = semver;
           const version = JSON.parse(readFileSync('fork/packages/coding-agent/package.json', 'utf8')).version;
           if (!valid(version)) throw new Error(`Invalid fork version: ${version}`);
-          const floor = JSON.parse(readFileSync('package.json', 'utf8')).devDependencies?.['@earendil-works/pi-coding-agent'];
+          // Keep the fork runtime floor aligned with README.md / docs/reference/local-install.md, independent of the dev pin.
+          const floor = '1.9.0';
           if (!valid(floor)) throw new Error(`Invalid floor version: ${floor}`);
           const supported = gte(version, floor);
           const receipt = {
