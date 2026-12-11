@@ -69,9 +69,9 @@
     "@modelcontextprotocol/sdk": "1.32.1"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.9.0",
-    "@earendil-works/pi-coding-agent": "1.9.0",
-    "@earendil-works/pi-tui": "1.9.0",
+    "@earendil-works/pi-ai": "1.9.1",
+    "@earendil-works/pi-coding-agent": "1.9.1",
+    "@earendil-works/pi-tui": "1.9.1",
     "@types/node": "24.19.1",
     "@types/semver": "7.8.0",
     "github-slugger": "2.0.0",
