@@ -2,20 +2,24 @@
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
-  fchmodSync,
-  fsyncSync,
   linkSync,
+  lstatSync,
+  mkdtempSync,
   openSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
+import { applyEdits, modify, parseTree } from "jsonc-parser";
+import writeFileAtomic from "write-file-atomic";
 import { ensureDir, REPO_ROOT, VERSION } from "./macuse-utils.mjs";
 
 const supportedClients = new Set(["antigravity", "cursor", "generic", "claude-desktop"]);
@@ -26,13 +30,6 @@ const remoteTypes = new Set([
   "sse",
   "streamable-http",
   "streamablehttp",
-]);
-
-const jsonNesting = new Map([
-  ["{", 1],
-  ["[", 1],
-  ["}", -1],
-  ["]", -1],
 ]);
 
 /** @typedef {{ command: string, args: string[], env: Record<string, string> }} ServerEntry */
@@ -53,66 +50,11 @@ function help() {
   );
 }
 
-/**
- * Find an immediate member of an already validated JSON object. Offsets refer to the original
- * string, including all whitespace, escapes and numeric lexemes. Duplicate keys are last-wins,
- * as in JSON.parse.
- * @param {string} raw @param {number} start @param {string} name
- */
-function objectMember(raw, start, name) {
-  const tokens = /"(?:[^"\\]|\\.)*"|[{}[\]:,]|[^\s"{}[\]:,]+/gu;
-  tokens.lastIndex = start + 1;
-  let depth = 0;
-  let insertAt = start + 1;
-  let key = "";
-  /** @type {number | undefined} */
-  let valueStart;
-  /** @type {{ start: number, end: number } | undefined} */
-  let span;
-  for (const { 0: token, index } of raw.matchAll(tokens)) {
-    if (valueStart === undefined) {
-      if (token === "}") {
-        return { span, insertAt, hasMembers: insertAt > start + 1 };
-      }
-      if (token === ":" || token === ",") {
-        continue;
-      }
-      if (key === "") {
-        key = token;
-        continue;
-      }
-      valueStart = index;
-    }
-    depth += jsonNesting.get(token) ?? 0;
-    if (depth === 0) {
-      insertAt = index + token.length;
-      if (JSON.parse(key) === name) {
-        span = { start: valueStart, end: insertAt };
-      }
-      key = "";
-      valueStart = undefined;
-    }
-  }
-  throw new Error("Missing closing brace in JSON object.");
-}
-
-/** @param {string} raw @param {ReturnType<typeof objectMember>} member @param {string} key @param {unknown} value */
-function spliceMember(raw, { span, insertAt, hasMembers }, key, value) {
-  const text = JSON.stringify(value);
-  if (span !== undefined) {
-    return raw.slice(0, span.start) + text + raw.slice(span.end);
-  }
-  const property = `${hasMembers ? "," : ""}${JSON.stringify(key)}:${text}`;
-  return raw.slice(0, insertAt) + property + raw.slice(insertAt);
-}
-
-/** @param {Record<string, unknown>} servers @param {string} name @param {string} path @param {ServerEntry} entry */
-function mergeEntry(servers, name, path, entry) {
-  if (!Object.hasOwn(servers, name)) {
+/** @param {unknown} current @param {string} entryPath @param {ServerEntry} entry */
+function mergeEntry(current, entryPath, entry) {
+  if (current === undefined) {
     return entry;
   }
-  const current = servers[name];
-  const entryPath = `${path}: mcpServers.${name}`;
   if (!isRecord(current)) {
     throw new Error(`${entryPath} must be a JSON object.`);
   }
@@ -136,6 +78,16 @@ function mergeEntry(servers, name, path, entry) {
   return { ...custom, ...entry, env: { ...env, ...entry.env } };
 }
 
+/** @param {import("jsonc-parser").Node | undefined} parent @param {string} key @param {string} path */
+function configMember(parent, key, path) {
+  const members = parent?.children?.filter((node) => node.children?.[0]?.value === key) ?? [];
+  // JSON.parse validates the last occurrence, while jsonc-parser edits the first.
+  if (members.length > 1) {
+    throw new Error(`${path}: duplicate keys for ${JSON.stringify(key)}.`);
+  }
+  return members[0]?.children?.[1];
+}
+
 /** @param {string} raw @param {string} path @param {{ name: string, entry: ServerEntry, pretty: boolean }} server */
 function mergeConfig(raw, path, { name, entry, pretty }) {
   if (raw.trim() === "") {
@@ -149,12 +101,17 @@ function mergeConfig(raw, path, { name, entry, pretty }) {
   if (servers !== undefined && !isRecord(servers)) {
     throw new Error(`${path}: expected "mcpServers" to be a JSON object.`);
   }
-  const serverMap = objectMember(raw, raw.indexOf("{"), "mcpServers");
-  if (servers === undefined || serverMap.span === undefined) {
-    return spliceMember(raw, serverMap, "mcpServers", { [name]: entry });
-  }
-  const member = objectMember(raw, serverMap.span.start, name);
-  return spliceMember(raw, member, name, mergeEntry(servers, name, path, entry));
+  configMember(configMember(parseTree(raw), "mcpServers", path), name, path);
+  const current = servers !== undefined && Object.hasOwn(servers, name) ? servers[name] : undefined;
+  return applyEdits(
+    raw,
+    modify(
+      raw,
+      ["mcpServers", name],
+      mergeEntry(current, `${path}: mcpServers.${name}`, entry),
+      pretty ? { formattingOptions: { insertSpaces: true, tabSize: 2 } } : {},
+    ),
+  );
 }
 
 /** @param {string} path */
@@ -207,6 +164,7 @@ async function reapLock(path, deadline) {
 
 /** @param {string} path @param {number} deadline @returns {Promise<() => void>} */
 async function acquireLock(path, deadline) {
+  // Atomic writes alone lost 6 of 12 concurrent registrations; proper-lockfile hasn't been maintained since 2021.
   const owner = `${path}.${randomUUID()}`;
   const fd = openSync(owner, "wx", 0o600);
   try {
@@ -234,34 +192,36 @@ async function acquireLock(path, deadline) {
 
 /** @param {string} path @param {string} content @param {number | undefined} mode */
 function writeAtomic(path, content, mode) {
-  const temp = `${path}.${randomUUID()}.tmp`;
-  const fd = openSync(temp, "wx", 0o600);
+  // write-file-atomic@8 ignores short writes; verify its staged output before publishing.
+  const staging = mkdtempSync(resolve(dirname(path), ".macuse-config-"));
+  const stagedPath = resolve(staging, basename(path));
   try {
-    try {
-      writeFileSync(fd, content);
-      if (mode !== undefined) {
-        fchmodSync(fd, mode & 0o7777);
-      }
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
+    writeFileAtomic.sync(stagedPath, content, { mode: mode ?? 0o600 });
+    if (statSync(stagedPath).size !== Buffer.byteLength(content)) {
+      throw new Error(`Short write while saving config ${path}.`);
     }
-    renameSync(temp, path);
-  } catch (error) {
-    unlinkSync(temp);
-    throw error;
+    renameSync(stagedPath, path);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
   }
 }
 
 /** @param {string} path */
 function configPath(path) {
-  try {
-    return realpathSync(path);
-  } catch (error) {
-    if (!hasCode(error, "ENOENT")) {
-      throw error;
+  const seen = new Set();
+  let target = path;
+  while (true) {
+    const parent = realpathSync.native(dirname(target));
+    target = resolve(parent, basename(target));
+    if (seen.has(target)) {
+      throw new Error(`Config symlink cycle at ${target}.`);
     }
-    return resolve(realpathSync(dirname(path)), basename(path));
+    if (lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink() !== true) {
+      return target;
+    }
+    seen.add(target);
+    const link = readlinkSync(target);
+    target = isAbsolute(link) ? link : `${parent}/${link}`;
   }
 }
 

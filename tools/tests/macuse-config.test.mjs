@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmod, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdtemp,
+  readdir,
+  readFile,
+  readlink,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
@@ -30,33 +41,81 @@ nodeTest(
     const { dir, path } = await fixture(t);
     const original = '{"mcpServers":{"other":{"command":"node"}}}\n';
     await writeFile(path, original);
+    await chmod(path, 0o640);
     const inject = `
     import fs from "node:fs";
-    import {syncBuiltinESMExports} from "node:module";
-    const write = fs.writeFileSync;
-    fs.writeFileSync = (fd, data, ...args) => {
+    const write = fs.writeSync;
+    fs.writeSync = (fd, data, ...args) => {
       if (typeof data === "string" && data.includes('"mcpServers"')) {
-        write(fd, data.slice(0, 12));
-        throw Object.assign(new Error("EFBIG: file too large"), {code: "EFBIG"});
+        const written = write(fd, data.slice(0, 12), ...args);
+        if (process.env.MACUSE_TEST_WRITE_FAILURE === "EFBIG") {
+          throw Object.assign(new Error("EFBIG: file too large"), {code: "EFBIG"});
+        }
+        return written;
       }
       return write(fd, data, ...args);
     };
-    syncBuiltinESMExports();
   `;
-    await assert.rejects(
-      exec(process.execPath, [
-        "--import",
-        `data:text/javascript,${encodeURIComponent(inject)}`,
-        configBin,
-        "--out",
-        path,
-      ]),
-      /EFBIG/u,
-    );
-    assert.equal(await readFile(path, "utf8"), original);
-    assert.deepEqual(await readdir(dir), ["mcp_config.json"]);
+    for (const [failure, message] of /** @type {const} */ ([
+      ["EFBIG", /EFBIG/u],
+      ["short", /Short write/u],
+    ])) {
+      await assert.rejects(
+        exec(
+          process.execPath,
+          [
+            "--import",
+            `data:text/javascript,${encodeURIComponent(inject)}`,
+            configBin,
+            "--out",
+            path,
+          ],
+          { env: { ...process.env, MACUSE_TEST_WRITE_FAILURE: failure } },
+        ),
+        message,
+      );
+      assert.equal(await readFile(path, "utf8"), original);
+      assert.equal((await stat(path)).mode & 0o777, 0o640);
+      assert.deepEqual(await readdir(dir), ["mcp_config.json"]);
+    }
   },
 );
+
+nodeTest("installing through dangling config symlinks creates their final target", async (t) => {
+  const { dir, path, run } = await fixture(t);
+  const middle = join(dir, "middle.json");
+  const target = join(dir, "target.json");
+  await symlink("target.json", middle);
+  await symlink("middle.json", path);
+  await run("--cwd", "/", "--pretty");
+  assert.ok((await lstat(path)).isSymbolicLink());
+  assert.equal(await readlink(path), "middle.json");
+  assert.ok((await lstat(middle)).isSymbolicLink());
+  assert.equal(await readlink(middle), "target.json");
+  const raw = await readFile(target, "utf8");
+  assert.match(raw, /\n {4}"macuse":/u);
+  assert.deepEqual(JSON.parse(raw), {
+    mcpServers: {
+      macuse: {
+        command: process.execPath,
+        args: [fileURLToPath(new URL("../macuse-mcp.mjs", import.meta.url))],
+        env: { MACUSE_CWD: "/" },
+      },
+    },
+  });
+  assert.equal((await stat(target)).mode & 0o777, 0o600);
+});
+
+nodeTest("cyclic config symlinks are rejected without replacing the links", async (t) => {
+  const { dir, path, run } = await fixture(t);
+  const target = join(dir, "target.json");
+  await symlink("target.json", path);
+  await symlink("mcp_config.json", target);
+  await assert.rejects(run(), /Config symlink cycle/u);
+  assert.equal(await readlink(path), "target.json");
+  assert.equal(await readlink(target), "mcp_config.json");
+  assert.deepEqual((await readdir(dir)).sort(), ["mcp_config.json", "target.json"]);
+});
 
 nodeTest(
   "12 concurrent config installers recover a dead lock and keep every registration",
@@ -125,7 +184,7 @@ nodeTest(
     await writeFile(path, prefix + suffix);
     await run("--server", "__proto__");
     const raw = await readFile(path, "utf8");
-    assert.ok(raw.startsWith(`${prefix},"mcpServers":`));
+    assert.ok(raw.startsWith(`${prefix},"mcpServers": `));
     assert.ok(raw.endsWith(suffix));
     const parsed = /** @type {unknown} */ (JSON.parse(raw));
     assert.ok(isObject(parsed) && isObject(parsed.mcpServers));
@@ -133,7 +192,7 @@ nodeTest(
   },
 );
 
-nodeTest("malformed target entry or env is rejected without changing config", async (t) => {
+nodeTest("malformed or ambiguous target config is rejected without changing bytes", async (t) => {
   const { dir, path, run } = await fixture(t);
   /** @type {Array<[unknown, RegExp]>} */
   const invalidEntries = [
@@ -149,5 +208,14 @@ nodeTest("malformed target entry or env is rejected without changing config", as
     await assert.rejects(run(), message);
     assert.equal(await readFile(path, "utf8"), original);
     assert.deepEqual(await readdir(dir), ["mcp_config.json"]);
+  }
+  for (const [original, message] of /** @type {const} */ ([
+    ['{"mcpServers":[]}', /expected "mcpServers" to be a JSON object/u],
+    ['{"mcpServers":{},"mcpServers":{}}', /duplicate keys/u],
+    ['{"mcpServers":{"macuse":{},"macuse":{}}}', /duplicate keys/u],
+  ])) {
+    await writeFile(path, original);
+    await assert.rejects(run(), message);
+    assert.equal(await readFile(path, "utf8"), original);
   }
 });
