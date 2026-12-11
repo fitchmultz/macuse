@@ -1,12 +1,8 @@
-export const TOOLS_DIR: string;
 export const REPO_ROOT: string;
 export const VERSION: string;
 
-export function nowIsoForPath(date?: Date): string;
 export function ensureDir(path: string): void;
 export function writeJsonFile(path: string, value: unknown): void;
-/** Parsed JSON is untrusted until the caller validates it. */
-export function readJsonFile(path: string): unknown;
 
 export interface RunCommandResult {
   name: string;
@@ -34,36 +30,6 @@ export function runCommand(
   args?: string[],
   opts?: RunCommandOptions,
 ): RunCommandResult;
-export function mustRun(
-  name: string,
-  command: string,
-  args?: string[],
-  opts?: RunCommandOptions,
-): RunCommandResult;
-/** Parsed JSON is untrusted until the caller validates it. */
-export function parseJsonOutput(label: string, text: string): unknown;
-export function frontmostApp(): {
-  asn: string;
-  bundleId: string | null;
-  name: string | null;
-} | null;
-export function mousePosition(): { x: number; y: number } | null;
-export function sha256File(path: string): string;
-export function imageInfo(path: string): {
-  path: string;
-  bytes: number;
-  sha256: string;
-  width: number | null;
-  height: number | null;
-} | null;
-export function toolText(
-  result: { content?: Array<{ type?: unknown; text?: unknown }> } | null | undefined,
-): string;
-export function stepText(
-  step: { result?: Parameters<typeof toolText>[0] } | null | undefined,
-): string;
-export function markdownEscape(value: unknown): string;
 export function markdownTable(headers: unknown[], rows: unknown[][]): string;
-export function commandLine(command: string, args?: string[]): string;
 /** First nonempty text value, or null. */
 export function firstText(values: (string | null | undefined)[]): string | null;
