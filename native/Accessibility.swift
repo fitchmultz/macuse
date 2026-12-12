@@ -672,6 +672,26 @@ enum Snapshot {
     return w
   }
 }
+// Hold AX references locally while asynchronous capture finishes. Only
+// delivered observations should occupy a slot in the shared snapshot store.
+struct PendingObservation {
+  var fields: Object
+  let snapshot: Snapshot?
+
+  func withAXText() -> Self {
+    var result = self
+    result.fields["axText"] = result.fields.removeValue(forKey: "text")
+    return result
+  }
+
+  func retain(in store: SnapshotStore) throws -> Object {
+    try Task.checkCancellation()
+    var result = fields
+    if let snapshot { result["snapshotId"] = store.retain(snapshot) }
+    return result
+  }
+}
+
 final class SnapshotStore {
   private var snapshots: [(id: String, target: Snapshot)] = []
   func get(_ id: String) throws -> Snapshot {
@@ -1653,13 +1673,6 @@ func validateSurfaceObserveArgs(_ scope: SurfaceScope, _ p: Object) throws {
   }
 }
 
-func surfaceSnapshot(
-  _ scope: SurfaceScope, _ p: Object, _ store: SnapshotStore,
-  deadline: ContinuousClock.Instant? = nil
-) throws -> Object {
-  try scanSurface(scope, p, deadline: deadline).retain(in: store)
-}
-
 struct SurfaceObservation {
   let snapshot: SurfaceSnapshot
   let records: [Object]
@@ -1684,15 +1697,15 @@ struct SurfaceObservation {
     self.unavailable = unavailable
   }
 
-  func retain(in store: SnapshotStore) -> Object {
+  var observation: PendingObservation {
     var result: Object = [
-      "scope": snapshot.scope.rawValue, "snapshotId": store.retain(.surface(snapshot)),
+      "scope": snapshot.scope.rawValue,
       "elements": records, "text": text, "truncated": truncated,
       "visitedCount": visitedCount,
     ]
     if !truncatedReasons.isEmpty { result["truncatedReasons"] = truncation.rawValues }
     if !unavailable.isEmpty { result["unavailable"] = unavailable }
-    return result
+    return PendingObservation(fields: result, snapshot: .surface(snapshot))
   }
 
   func matchAny(
@@ -2364,7 +2377,7 @@ func axWalkLimits(
   collectMarks: (([ScreenshotMark]) -> Void)? = nil,
   baseline: (id: String, snapshot: WindowSnapshot)? = nil,
   deadline: ContinuousClock.Instant? = nil
-) async throws -> Object {
+) async throws -> PendingObservation {
   guard let wid = w.id else { throw RPCError(.targetChanged, "No verified window ID.") }
   let app = appAX(w.pid)
   let menu = p["scope"] as? String == "menubar"
@@ -2427,13 +2440,12 @@ func axWalkLimits(
     elements: Dictionary(uniqueKeysWithValues: tree.records.map { ($0.ref, $0.stored) }),
     root: root, projection: projection, records: tree.records, truncated: tree.truncated,
     truncatedReasons: tree.truncatedReasons)
-  let id = store.retain(.window(observed))
   collectMarks?(tree.marks)
   let header = AXText.singleLine(
     "\(w.app.localizedName ?? "App") pid=\(w.pid) windowId=\(wid) \((w.title ?? "").debugDescription)"
     + (w.document.map { " document=\($0.debugDescription)" } ?? ""))
   var result: Object = [
-    "window": w.json, "snapshotId": id,
+    "window": w.json,
     "focusedRef": nullable(tree.focusedRef), "truncated": tree.truncated,
     "visitedCount": tree.visitedCount,
   ]
@@ -2448,7 +2460,7 @@ func axWalkLimits(
     result["elements"] = tree.records.map(\.record)
     result["text"] = ([header] + tree.lines).joined(separator: "\n")
   }
-  return result
+  return PendingObservation(fields: result, snapshot: .window(observed))
 }
 
 func readTextSlice(

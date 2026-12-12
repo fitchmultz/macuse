@@ -90,12 +90,14 @@ struct WaitProbe {
     return matched || timedOut || now >= waitEnd
   }
 
-  mutating func attach(_ fresh: Object, element: AXUIElement?, store: SnapshotStore) throws {
+  mutating func attach(_ pending: PendingObservation, element: AXUIElement?, store: SnapshotStore)
+    throws
+  {
+    let fresh = try pending.retain(in: store)
     observation.merge(fresh) { _, new in new }
-    guard let element, let id = fresh["snapshotId"] as? String,
+    guard let element, let snapshot = pending.snapshot,
       let records = fresh["elements"] as? [Object]
     else { return }
-    let snapshot = try store.get(id)
     for record in records {
       guard let ref = record["ref"] as? String else { continue }
       let actual: AXUIElement?
@@ -675,8 +677,7 @@ func resolveWaitSnapshots(
         switch postMatch {
         case .surface(let scope, let observeParams, let scan, let element):
           do {
-            var fresh = try (scan ?? scanSurface(scope, observeParams)).retain(in: store)
-            fresh["axText"] = fresh.removeValue(forKey: "text")
+            let fresh = try (scan ?? scanSurface(scope, observeParams)).observation.withAXText()
             try probe.attach(fresh, element: element, store: store)
           } catch { probe.observation["error"] = errorFor(error).json }
         case .window(let window, let baseTarget, let childRole, let element):

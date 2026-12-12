@@ -1293,7 +1293,7 @@ import Carbon.HIToolbox
         snapshot: SurfaceSnapshot(scope: scope, elements: [:]),
         records: [], text: scope.rawValue, truncation: TruncationTracker(), visitedCount: 3,
         unavailable: [unavailableEntry])
-      let retained = surfaceObs.retain(in: store)
+      let retained = try surfaceObs.observation.retain(in: store)
       precondition(retained["truncated"] as? Bool == true)
       precondition(retained["truncatedReasons"] as? [String] == ["ax_error"])
       precondition((retained["unavailable"] as? [Object])?.count == 1)
@@ -1307,7 +1307,7 @@ import Carbon.HIToolbox
       snapshot: SurfaceSnapshot(scope: .menus, elements: [:]),
       records: [], text: "Menus", truncation: timedOutTracker, visitedCount: 5,
       unavailable: [unavailableEntry])
-    let retainedPartial = partialMenus.retain(in: store)
+    let retainedPartial = try partialMenus.observation.retain(in: store)
     precondition(retainedPartial["truncated"] as? Bool == true)
     precondition(retainedPartial["truncatedReasons"] as? [String] == ["timeout", "ax_error"])
     precondition((retainedPartial["unavailable"] as? [Object])?.count == 1)

@@ -2,8 +2,8 @@ import AppKit
 
 @MainActor func observe(
   _ p: Object, _ store: SnapshotStore, pinned: NativeWindow? = nil
-) async throws -> Object {
-  [:]
+) async throws -> PendingObservation {
+  PendingObservation(fields: [:], snapshot: nil)
 }
 
 @main enum WaitConditionsTest {
@@ -675,6 +675,18 @@ import AppKit
     } catch let error as RPCError {
       precondition(error.code == .invalidArgument)
     }
+
+    // Simulate a capture held across an entire FIFO of unrelated observations.
+    let pending = PendingObservation(
+      fields: ["elements": [["ref": "e1"]]], snapshot: try store.get(snapIdB))
+    let other = try store.get(snapIdA)
+    for _ in 0..<16 { _ = store.retain(other) }
+    precondition((try? store.get(snapIdB)) == nil)
+    var probe = WaitProbe(observation: [:])
+    try probe.attach(pending, element: elB, store: store)
+    precondition((probe.observation["element"] as? Object)?["ref"] as? String == "e1")
+    let delivered = try store.get(probe.observation.string("snapshotId")).requireWindow()
+    precondition(delivered.windowId == 202)
   }
 
   private static func checkWaitProbeDeadlineSettlement() throws {
