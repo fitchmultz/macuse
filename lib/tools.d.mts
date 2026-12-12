@@ -1,7 +1,7 @@
 import type { JsonSchemaType } from "@modelcontextprotocol/sdk/validation";
 
 export type ToolSpec = {
-  name: string;
+  name: `macuse_${string}`;
   exposure?: "deferred";
   description: string;
   inputSchema: JsonSchemaType & {

@@ -120,7 +120,7 @@ const registerOwnedTools = (pi: ExtensionAPI, runtime: MacuseRuntime): void => {
   }
 };
 
-const deferredToolNames = new Set(
+const deferredToolNames = new Set<string>(
   tools.filter((spec) => spec.exposure === "deferred").map((spec) => spec.name),
 );
 

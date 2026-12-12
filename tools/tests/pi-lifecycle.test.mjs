@@ -101,6 +101,7 @@ const {
   getCurrentSystemPrompt,
 } = await loadAi();
 /** @typedef {ReturnType<typeof fauxProvider>} ScriptedProvider */
+/** @type {string[]} */
 const entries = primaryTools.map(({ name }) => name);
 const recorders = recordingTools.map(({ name }) => name);
 
