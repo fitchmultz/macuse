@@ -349,9 +349,10 @@ private struct BrowserWindowTarget {
     }.map(\.id)
   }
 
-  func checkIdentity() throws {
+  func checkIdentity(_ op: BrowserOperation) throws {
+    try op.check()
     guard (try? processBirthToken(pid: window.pid)) == window.birth, let id = window.id,
-      let live = try Discovery().windows(window.app).first(where: { $0.id == id }),
+      let live = try Discovery().windows(window.app, check: { try op.check() }).first(where: { $0.id == id }),
       sameWindow(live, window), live.frame == window.frame,
       live.document == window.document, live.title == window.title,
       live.cg?.name == window.cg?.name
@@ -522,8 +523,7 @@ private struct BrowserWindowCatalog {
       do {
         let scriptWindow = try catalog.resolve(target)
         let metadata = try catalog.metadata(scriptWindow)
-        try op.check()
-        try target.checkIdentity()
+        try target.checkIdentity(op)
         result[id] = metadata
       } catch let error as RPCError {
         result[id] = [
@@ -553,10 +553,11 @@ private struct BrowserWindowCatalog {
     guard try connection.permission() == .granted else {
       throw RPCError(.permissionDenied, automationHint)
     }
-    let target = BrowserWindowTarget(window: w, siblings: try Discovery().windows(w.app))
+    let siblings = try Discovery().windows(w.app, check: { try op.check() })
+    let target = BrowserWindowTarget(window: w, siblings: siblings)
     let catalog = try BrowserWindowCatalog(connection, family: family)
     let pinned = try catalog.resolve(target)
-    try catalog.navigate(pinned, to: url, newTab: newTab, validate: target.checkIdentity)
+    try catalog.navigate(pinned, to: url, newTab: newTab) { try target.checkIdentity(op) }
   }
   dispatch.sent = sent
   try result.get()
