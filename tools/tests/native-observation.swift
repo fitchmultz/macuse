@@ -728,11 +728,11 @@ import Carbon.HIToolbox
     // Hold the worker without touching a browser or invoking a permission prompt.
     for mutating in [false, true] {
       let release = DispatchSemaphore(value: 0)
-      let (started, signal) = AsyncStream<Void>.makeStream()
+      let (started, signal) = AsyncStream<BrowserOperation>.makeStream()
       let task = Task {
         await browserWork(prompt: !mutating) { operation in
           try operation.check(mutating: mutating)
-          signal.yield(())
+          signal.yield(operation)
           signal.finish()
           guard release.wait(timeout: .now() + 3) == .success else {
             preconditionFailure("Browser cancellation did not release the caller")
@@ -740,7 +740,7 @@ import Carbon.HIToolbox
           try operation.check()
         }
       }
-      for await _ in started {
+      for await operation in started {
         task.cancel()
         if mutating { release.signal() }
         let (result, sent) = await task.value
@@ -752,6 +752,10 @@ import Carbon.HIToolbox
           guard case .failure(is CancellationError) = result else {
             preconditionFailure("Expected the pending browser read to cancel")
           }
+          do {
+            try operation.check()
+            preconditionFailure("Cancelled browser scan continued")
+          } catch is CancellationError {}
         }
       }
     }

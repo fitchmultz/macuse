@@ -67,7 +67,10 @@ final class BrowserOperation: @unchecked Sendable {
 
   func check(mutating: Bool = false) throws {
     try lock.withLock {
-      guard !finished, DispatchTime.now() < deadline else {
+      // The caller has already settled. Don't convert this into per-window
+      // metadata and keep scanning after cancellation or the watchdog.
+      guard !finished else { throw CancellationError() }
+      guard DispatchTime.now() < deadline else {
         throw browserTimeout(dispatched: sent)
       }
       sent = sent || mutating
@@ -333,12 +336,14 @@ func correlatedBrowserWindow(_ target: BrowserWindowSignature, _ candidates: [Br
 private struct BrowserWindowTarget {
   let window: NativeWindow, siblings: [NativeWindow]
 
-  func orderedIDs() -> [CGWindowID] {
-    let standardIDs = Set(siblings.compactMap { sibling in
-      sibling.role == kAXWindowRole && sibling.parentEl == nil
+  func orderedIDs(_ op: BrowserOperation) throws -> [CGWindowID] {
+    let standardIDs = try Set(siblings.compactMap { sibling in
+      try op.check()
+      return sibling.role == kAXWindowRole && sibling.parentEl == nil
         && ax(sibling.el, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole
         ? sibling.id : nil
     })
+    try op.check()
     return CGEntry.inventory(onlyOnScreen: true).filter {
       $0.pid == window.pid && $0.layer == 0 && $0.onScreen && standardIDs.contains($0.id)
     }.map(\.id)
@@ -384,7 +389,7 @@ private struct BrowserWindowCatalog {
       }
       return window
     }
-    let order = target.orderedIDs()
+    let order = try target.orderedIDs(connection.op)
     guard let index = order.firstIndex(of: id) else {
       throw RPCError(.targetChanged, "Chromium scripting requires an on-screen standard window.")
     }
@@ -398,7 +403,8 @@ private struct BrowserWindowCatalog {
     }
     let pinned = specifier(cWindow, formUniqueID, sessionID, in: .null())
     let live = try Self.signature(pinned, connection: connection, family: family)
-    guard live.matchesContent(signature), live.index == signature.index, target.orderedIDs() == order
+    guard live.matchesContent(signature), live.index == signature.index,
+      try target.orderedIDs(connection.op) == order
     else {
       throw RPCError(.targetChanged, "Browser window order or content changed. Observe again.")
     }
@@ -510,11 +516,13 @@ private struct BrowserWindowCatalog {
     let catalog = try BrowserWindowCatalog(connection, family: family)
     var result = [CGWindowID: Object]()
     for window in windows {
+      try op.check()
       guard let id = window.id, window.role == kAXWindowRole else { continue }
       let target = BrowserWindowTarget(window: window, siblings: siblings)
       do {
         let scriptWindow = try catalog.resolve(target)
         let metadata = try catalog.metadata(scriptWindow)
+        try op.check()
         try target.checkIdentity()
         result[id] = metadata
       } catch let error as RPCError {
