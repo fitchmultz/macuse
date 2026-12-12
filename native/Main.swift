@@ -4,7 +4,7 @@ import Darwin
 @MainActor func observe(
   _ p: Object, _ store: SnapshotStore, geometry: ObserveGeometry? = nil, pinned: NativeWindow? = nil,
   requestDeadline: DispatchTime? = nil
-) async throws -> Object {
+) async throws -> PendingObservation {
   let requestDeadline = try requestDeadline ?? requestWorkDeadline(optionalTimeoutMs(p))
   if p["scope"] as? String == "clipboard" {
     guard let note = p["safetyNote"] as? String,
@@ -17,7 +17,7 @@ import Darwin
         .invalidArgument,
         "Clipboard scope requires clipboard options and no window or image parameters.")
     }
-    return try readClipboard(request, from: .general)
+    return try PendingObservation(fields: readClipboard(request, from: .general), snapshot: nil)
   }
   let textRange = try TextRangeRequest(p)
   let baseline = try diffBaseline(p, store)
@@ -29,9 +29,7 @@ import Darwin
       .invalidArgument, "includeBrowserMetadata requires window scope without displayId.")
   }
   if let surfaceScope = SurfaceScope(rawValue: scope) {
-    var result = try surfaceSnapshot(surfaceScope, p, store)
-    result["axText"] = result.removeValue(forKey: "text")
-    return result
+    return try scanSurface(surfaceScope, p).observation.withAXText()
   }
   guard ["window", "menubar", "display"].contains(scope) else {
     throw RPCError(.invalidArgument, "Unknown observe scope \(scope).")
@@ -44,7 +42,7 @@ import Darwin
   let cropRef = geometry?.cropRef
   var crop = geometry?.cropRect
   var marks: [ScreenshotMark]?
-  var result: Object = [:]
+  var result = PendingObservation(fields: [:], snapshot: nil)
   if let w {
     let textSlice: (data: Object, text: String, section: String)?
     if let textRange {
@@ -67,29 +65,29 @@ import Darwin
       let depth = try p.int("maxDepth", 24)
       guard depth >= 0 else { throw RPCError(.invalidArgument, "maxDepth must be nonnegative.") }
       let siblings = (try? Discovery().windows(w.app)) ?? []
-      let scripting = await scriptedBrowserMetadata(
+      let scripting = try await scriptedBrowserMetadata(
         for: [w], siblings: siblings, requestDeadline: requestDeadline)
       browser = browserMetadata(w, maxDepth: depth, scripting: w.id.flatMap { scripting[$0] } ?? [:])
     } else {
       browser = nil
     }
-    result["window"] = w.json
     if try p.flag("includeAx", true) {
       result = try await snapshot(
-        p, w, store, collectMarks: annotate ? { marks = $0 } : nil, baseline: baseline)
-      result["axText"] = result.removeValue(forKey: "text")
+        p, w, store, collectMarks: annotate ? { marks = $0 } : nil, baseline: baseline).withAXText()
+    } else {
+      result.fields["window"] = w.json
     }
     if let textSlice {
-      result["textSlice"] = textSlice.data
-      if let existing = result["axText"] as? String, !existing.isEmpty {
-        result["axText"] = existing + "\n" + textSlice.section
+      result.fields["textSlice"] = textSlice.data
+      if let existing = result.fields["axText"] as? String, !existing.isEmpty {
+        result.fields["axText"] = existing + "\n" + textSlice.section
       } else {
-        result["axText"] = textSlice.text
+        result.fields["axText"] = textSlice.text
       }
     }
-    if let browser, var window = result["window"] as? Object {
+    if let browser, var window = result.fields["window"] as? Object {
       window["browser"] = browser
-      result["window"] = window
+      result.fields["window"] = window
     }
   }
   if try display || crop != nil || annotate || p.flag("screenshot") || p.flag("ocr") {
@@ -97,8 +95,8 @@ import Darwin
     if cropRef != nil, let w, axFrame(w.el) != w.frame {
       throw RPCError(.targetChanged, "Window frame changed while capturing cropRef. Observe again.")
     }
-    result["screenshot"] = image
-    result["ocr"] = image["ocr"]
+    result.fields["screenshot"] = image
+    result.fields["ocr"] = image["ocr"]
   }
   return result
 }
@@ -398,7 +396,7 @@ private let actionChanges =
         let geometry = try ObserveGeometry(observeParams)
         var observation = try await observe(
           observeParams, store, geometry: geometry, pinned: pinned,
-          requestDeadline: requestDeadline)
+          requestDeadline: requestDeadline).retain(in: store)
         result.merge(observation) { a, _ in a }
         if var image = observation["screenshot"] as? Object {
           image.removeValue(forKey: "base64")
@@ -428,7 +426,7 @@ private let actionChanges =
   let includeBrowserTabs = try p.flag("includeBrowserTabs")
   if promptAutomation {
     access.merge(
-      await browserAutomationPermissionReport(apps, prompt: true, requestDeadline: requestDeadline)
+      try await browserAutomationPermissionReport(apps, prompt: true, requestDeadline: requestDeadline)
     ) {
       _, status in status
     }
@@ -449,7 +447,7 @@ private let actionChanges =
         let shown = siblings.filter { minimized || !$0.minimized }
         windows += shown
         if includeBrowserTabs, BrowserFamily(app: app) != nil {
-          browser[app.processIdentifier] = await scriptedBrowserMetadata(
+          browser[app.processIdentifier] = try await scriptedBrowserMetadata(
             for: shown, siblings: siblings, requestDeadline: requestDeadline)
         }
       } catch let e as RPCError {
@@ -490,13 +488,15 @@ private let actionChanges =
     ) { _, status in status }
     return access
   case "list": return try await list(params)
-  case "observe": return try await observe(params, store, geometry: ObserveGeometry(params))
+  case "observe":
+    return try await observe(params, store, geometry: ObserveGeometry(params)).retain(in: store)
   case "snapshot":
     let baseline = try diffBaseline(params, store)
     if let raw = params["scope"] as? String, let surface = SurfaceScope(rawValue: raw) {
-      return try surfaceSnapshot(surface, params, store)
+      return try scanSurface(surface, params).observation.retain(in: store)
     }
     return try await snapshot(params, Discovery().resolveWindow(params), store, baseline: baseline)
+      .retain(in: store)
   case "screenshot":
     let w =
       try params["scope"] as? String == "display" || params["displayId"] != nil
@@ -604,6 +604,7 @@ private func emit(_ response: Object, _ fd: Int32) {
     }
     let requests = lines(input)
     let store = SnapshotStore()
+    let queue = RPCQueue()
     Task { @MainActor in
       for await line in requests {
         var id = ""
@@ -611,12 +612,22 @@ private func emit(_ response: Object, _ fd: Int32) {
           guard let request = (try? JSONSerialization.jsonObject(with: line)) as? Object else {
             throw RPCError(.invalidArgument, "Expected RPC object.")
           }
+          if let cancel = request["cancel"] as? String {
+            queue.cancel(cancel)
+            continue
+          }
           id = try request.string("id")
+          let method = try request.string("method")
           guard let params = request["params"] as? Object else {
             throw RPCError(.invalidArgument, "Expected params object.")
           }
-          let result = try await dispatch(request.string("method"), params, store)
-          emit(["id": id, "ok": true, "result": result], output)
+          queue.enqueue(id: id, method: method) { [id] in
+            do {
+              try Task.checkCancellation()
+              let result = try await dispatch(method, params, store)
+              emit(["id": id, "ok": true, "result": result], output)
+            } catch { emit(["id": id, "ok": false, "error": errorFor(error).json], output) }
+          }
         } catch { emit(["id": id, "ok": false, "error": errorFor(error).json], output) }
       }
     }

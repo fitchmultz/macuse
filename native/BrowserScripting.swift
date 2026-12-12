@@ -61,12 +61,16 @@ final class BrowserOperation: @unchecked Sendable {
   let deadline: DispatchTime
   private let lock = NSLock()
   private var finished = false, sent = false
+  private var resumeCancelled: (@Sendable () -> Void)?
 
   init(_ deadline: DispatchTime) { self.deadline = deadline }
 
   func check(mutating: Bool = false) throws {
     try lock.withLock {
-      guard !finished, DispatchTime.now() < deadline else {
+      // The caller has already settled. Don't convert this into per-window
+      // metadata and keep scanning after cancellation or the watchdog.
+      guard !finished else { throw CancellationError() }
+      guard DispatchTime.now() < deadline else {
         throw browserTimeout(dispatched: sent)
       }
       sent = sent || mutating
@@ -78,8 +82,26 @@ final class BrowserOperation: @unchecked Sendable {
     lock.withLock {
       guard !finished else { return nil }
       finished = true
+      resumeCancelled = nil
       return sent
     }
+  }
+
+  func onCancel(_ resume: @escaping @Sendable () -> Void) {
+    lock.withLock { resumeCancelled = resume }
+    if Task.isCancelled { cancel() }
+  }
+
+  func cancel() {
+    // Once navigation has been dispatched, only a reply or its deadline
+    // can classify the outcome. Reads can detach from a blocking AppleEvent.
+    let resume = lock.withLock { () -> (@Sendable () -> Void)? in
+      guard !sent, let resumeCancelled else { return nil }
+      finished = true
+      self.resumeCancelled = nil
+      return resumeCancelled
+    }
+    resume?()
   }
 }
 
@@ -114,20 +136,25 @@ func browserWork<T>(
   }
   let deadline = DispatchTime.now() + .milliseconds(budgetMs)
   let operation = BrowserOperation(deadline)
-  return await withCheckedContinuation { continuation in
-    let queue = prompt ? automationPromptQueue : browserQueue
-    queue.async {
-      let result = Result {
-        try operation.check()
-        return try work(operation)
+  return await withTaskCancellationHandler {
+    await withCheckedContinuation { continuation in
+      operation.onCancel { continuation.resume(returning: (.failure(CancellationError()), false)) }
+      let queue = prompt ? automationPromptQueue : browserQueue
+      queue.async {
+        let result = Result {
+          try operation.check()
+          return try work(operation)
+        }
+        if let sent = operation.finish() { continuation.resume(returning: (result, sent)) }
       }
-      if let sent = operation.finish() { continuation.resume(returning: (result, sent)) }
-    }
-    DispatchQueue.global().asyncAfter(deadline: deadline) {
-      if let sent = operation.finish() {
-        continuation.resume(returning: (.failure(browserTimeout(dispatched: sent)), sent))
+      DispatchQueue.global().asyncAfter(deadline: deadline) {
+        if let sent = operation.finish() {
+          continuation.resume(returning: (.failure(browserTimeout(dispatched: sent)), sent))
+        }
       }
     }
+  } onCancel: {
+    operation.cancel()
   }
 }
 
@@ -309,20 +336,23 @@ func correlatedBrowserWindow(_ target: BrowserWindowSignature, _ candidates: [Br
 private struct BrowserWindowTarget {
   let window: NativeWindow, siblings: [NativeWindow]
 
-  func orderedIDs() -> [CGWindowID] {
-    let standardIDs = Set(siblings.compactMap { sibling in
-      sibling.role == kAXWindowRole && sibling.parentEl == nil
+  func orderedIDs(_ op: BrowserOperation) throws -> [CGWindowID] {
+    let standardIDs = try Set(siblings.compactMap { sibling in
+      try op.check()
+      return sibling.role == kAXWindowRole && sibling.parentEl == nil
         && ax(sibling.el, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole
         ? sibling.id : nil
     })
+    try op.check()
     return CGEntry.inventory(onlyOnScreen: true).filter {
       $0.pid == window.pid && $0.layer == 0 && $0.onScreen && standardIDs.contains($0.id)
     }.map(\.id)
   }
 
-  func checkIdentity() throws {
+  func checkIdentity(_ op: BrowserOperation) throws {
+    try op.check()
     guard (try? processBirthToken(pid: window.pid)) == window.birth, let id = window.id,
-      let live = try Discovery().windows(window.app).first(where: { $0.id == id }),
+      let live = try Discovery().windows(window.app, check: { try op.check() }).first(where: { $0.id == id }),
       sameWindow(live, window), live.frame == window.frame,
       live.document == window.document, live.title == window.title,
       live.cg?.name == window.cg?.name
@@ -360,7 +390,7 @@ private struct BrowserWindowCatalog {
       }
       return window
     }
-    let order = target.orderedIDs()
+    let order = try target.orderedIDs(connection.op)
     guard let index = order.firstIndex(of: id) else {
       throw RPCError(.targetChanged, "Chromium scripting requires an on-screen standard window.")
     }
@@ -374,7 +404,8 @@ private struct BrowserWindowCatalog {
     }
     let pinned = specifier(cWindow, formUniqueID, sessionID, in: .null())
     let live = try Self.signature(pinned, connection: connection, family: family)
-    guard live.matchesContent(signature), live.index == signature.index, target.orderedIDs() == order
+    guard live.matchesContent(signature), live.index == signature.index,
+      try target.orderedIDs(connection.op) == order
     else {
       throw RPCError(.targetChanged, "Browser window order or content changed. Observe again.")
     }
@@ -447,7 +478,7 @@ private struct BrowserWindowCatalog {
 
 @MainActor func browserAutomationPermissionReport(
   _ apps: [NativeApp], prompt: Bool, requestDeadline: DispatchTime? = nil
-) async -> Object {
+) async throws -> Object {
   let (result, _) = await browserWork(prompt: prompt, requestDeadline: requestDeadline) { op in
     let entries = try apps.compactMap { app -> Object? in
       try op.check()
@@ -463,6 +494,7 @@ private struct BrowserWindowCatalog {
     try op.check()
     return entries
   }
+  try Task.checkCancellation()
   switch result {
   case .success(let entries): return ["automation": entries]
   case .failure(let error): return ["automationError": errorFor(error).json]
@@ -471,7 +503,7 @@ private struct BrowserWindowCatalog {
 
 @MainActor func scriptedBrowserMetadata(
   for windows: [NativeWindow], siblings: [NativeWindow], requestDeadline: DispatchTime? = nil
-) async -> [CGWindowID: Object] {
+) async throws -> [CGWindowID: Object] {
   guard let first = windows.first else { return [:] }
   let (result, _) = await browserWork(requestDeadline: requestDeadline) { op -> [CGWindowID: Object] in
     guard let family = BrowserFamily(app: first.app) else { return [:] }
@@ -485,12 +517,13 @@ private struct BrowserWindowCatalog {
     let catalog = try BrowserWindowCatalog(connection, family: family)
     var result = [CGWindowID: Object]()
     for window in windows {
+      try op.check()
       guard let id = window.id, window.role == kAXWindowRole else { continue }
       let target = BrowserWindowTarget(window: window, siblings: siblings)
       do {
         let scriptWindow = try catalog.resolve(target)
         let metadata = try catalog.metadata(scriptWindow)
-        try target.checkIdentity()
+        try target.checkIdentity(op)
         result[id] = metadata
       } catch let error as RPCError {
         result[id] = [
@@ -500,6 +533,7 @@ private struct BrowserWindowCatalog {
     }
     return result
   }
+  try Task.checkCancellation()
   if case .failure(let error) = result {
     let info: Object = ["automationError": errorFor(error).json]
     return Dictionary(uniqueKeysWithValues: Set(windows.compactMap(\.id)).map { ($0, info) })
@@ -519,10 +553,11 @@ private struct BrowserWindowCatalog {
     guard try connection.permission() == .granted else {
       throw RPCError(.permissionDenied, automationHint)
     }
-    let target = BrowserWindowTarget(window: w, siblings: try Discovery().windows(w.app))
+    let siblings = try Discovery().windows(w.app, check: { try op.check() })
+    let target = BrowserWindowTarget(window: w, siblings: siblings)
     let catalog = try BrowserWindowCatalog(connection, family: family)
     let pinned = try catalog.resolve(target)
-    try catalog.navigate(pinned, to: url, newTab: newTab, validate: target.checkIdentity)
+    try catalog.navigate(pinned, to: url, newTab: newTab) { try target.checkIdentity(op) }
   }
   dispatch.sent = sent
   try result.get()

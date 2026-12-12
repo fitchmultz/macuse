@@ -95,7 +95,12 @@ const registerOwnedTools = (pi: ExtensionAPI, runtime: MacuseRuntime): void => {
       exposure: spec.exposure ?? "direct",
       annotations: spec.annotations,
       constrainedSampling: { type: "json_schema", strict: "prefer" },
-      executionMode: "sequential",
+      // Let the session schedule inspections during a wait, including across
+      // codemode scripts. Keep desktop mutations exclusive in Pi.
+      executionMode:
+        spec.name === "macuse_wait" || spec.name === "macuse_list" || spec.name === "macuse_observe"
+          ? "parallel"
+          : "sequential",
       ...renderersForTool(spec.name),
       promptSnippet: promptSnippets.get(spec.name) ?? spec.description,
       promptGuidelines: [MACOS_GUIDANCE],

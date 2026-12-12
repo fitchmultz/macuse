@@ -3,6 +3,35 @@ import CoreGraphics
 import Foundation
 
 typealias Object = [String: Any]
+
+/// Read cancellation frames even while a request is suspended. A wait yields
+/// the main actor to inspections; mutations still join all earlier work.
+@MainActor final class RPCQueue {
+  private var pending = [String: Task<Void, Never>]()
+  private var tail: Task<Void, Never>?
+  private var wait: Task<Void, Never>?
+
+  func cancel(_ id: String) {
+    pending[id]?.cancel()
+  }
+
+  func enqueue(id: String, method: String, run: @escaping @MainActor () async -> Void) {
+    let barrier = method == "list" || method == "observe" ? nil : wait
+    let request = Task { @MainActor [tail] in
+      await tail?.value
+      await barrier?.value
+      await run()
+      pending[id] = nil
+    }
+    pending[id] = request
+    if method == "wait" {
+      wait = request
+    } else {
+      tail = request
+    }
+  }
+}
+
 let macuseSyntheticEventTag: Int64 = 0x4D41_4355_5345_0001
 
 func isMacuseSyntheticEvent(_ event: CGEvent?) -> Bool {

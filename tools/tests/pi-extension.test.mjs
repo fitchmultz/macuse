@@ -197,7 +197,8 @@ nodeTest("Pi registers five direct tools and three deferred recording tools", ma
       assert.equal(tool.parameters.type, "object");
       assert.equal(tool.parameters.anyOf, undefined);
       assert.equal(tool.parameters.oneOf, undefined);
-      assert.equal(tool.executionMode, "sequential");
+      const inspection = ["macuse_list", "macuse_observe", "macuse_wait"].includes(spec.name);
+      assert.equal(tool.executionMode, inspection ? "parallel" : "sequential", spec.name);
       assert.deepEqual(tool.constrainedSampling, { type: "json_schema", strict: "prefer" });
       assert.equal(tool.exposure, spec.exposure ?? "direct", spec.name);
       assert.ok(

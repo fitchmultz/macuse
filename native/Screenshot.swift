@@ -5,11 +5,31 @@ import ScreenCaptureKit
 // on minimized, off-Space, or Stage Manager windows. A structured task group waits for cancelled
 // children, so race an unstructured completion against a 10s deadline (well below the 30s RPC
 // timeout so the persistent helper and its retained AX snapshots survive a stuck capture).
-private final class CaptureCompletion: @unchecked Sendable {
+final class CaptureCompletion: @unchecked Sendable {
   private let lock = NSLock()
   private var continuation: CheckedContinuation<ScreenshotRaster, Error>?
-  init(_ continuation: CheckedContinuation<ScreenshotRaster, Error>) {
-    self.continuation = continuation
+
+  static func capture(_ start: (CaptureCompletion) -> Void) async throws -> ScreenshotRaster {
+    let completion = CaptureCompletion()
+    let timeout = DispatchWorkItem {
+      completion.finish(
+        .failure(RPCError(.captureUnavailable, "Screen capture exceeded 10 seconds.")))
+    }
+    defer { timeout.cancel() }
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        completion.lock.withLock { completion.continuation = continuation }
+        // Cancellation can race registration or even precede it.
+        guard !Task.isCancelled else {
+          completion.finish(.failure(CancellationError()))
+          return
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)
+        start(completion)
+      }
+    } onCancel: {
+      completion.finish(.failure(CancellationError()))
+    }
   }
   func finish(_ result: Result<ScreenshotRaster, Error>) {
     lock.lock()
@@ -37,13 +57,7 @@ func screenshot(
   guard maxSize > 0 else { throw RPCError(.invalidArgument, "maxImageDimension must be positive.") }
   let display: CGDirectDisplayID =
     try p["displayId"] == nil ? CGMainDisplayID() : p.integer("displayId")
-  let raster = try await withCheckedThrowingContinuation { continuation in
-    let completion = CaptureCompletion(continuation)
-    let timeout = DispatchWorkItem {
-      completion.finish(
-        .failure(RPCError(.captureUnavailable, "Screen capture exceeded 10 seconds.")))
-    }
-    DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)
+  let raster = try await CaptureCompletion.capture { completion in
     SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) {
       content, error in
       guard completion.pending else { return }
@@ -91,7 +105,6 @@ func screenshot(
         config.ignoreShadowsSingleWindow = true
         guard completion.pending else { return }
         SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { img, err in
-          defer { timeout.cancel() }
           guard let img else {
             completion.finish(
               .failure(
@@ -102,11 +115,11 @@ func screenshot(
             .success(ScreenshotRaster(image: img, logicalRect: CGRect(origin: .zero, size: size))))
         }
       } catch {
-        timeout.cancel()
         completion.finish(.failure(error))
       }
     }
   }
+  try Task.checkCancellation()
   if marks != nil, let window, axFrame(window.el) != window.frame {
     throw RPCError(.captureUnavailable, "Window frame changed while capturing AX marks.")
   }

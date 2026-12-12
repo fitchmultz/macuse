@@ -700,6 +700,7 @@ import Carbon.HIToolbox
     } else {
       preconditionFailure("Expected pre-dispatch actionFailed error for expired request deadline.")
     }
+    try await checkBrowserCancellation()
     do {
       _ = try correlatedBrowserWindow(chromiumWithNative, [axOnlyCandidate])
       preconditionFailure("When kCGWindowName is present, correlation must require exact native title equality.")
@@ -721,6 +722,53 @@ import Carbon.HIToolbox
       precondition(error.code == .ambiguousTarget)
     }
     print("Passed offline browser scan and window correlation")
+  }
+
+  private static func checkBrowserCancellation() async throws {
+    // Hold the worker without touching a browser or invoking a permission prompt.
+    for mutating in [false, true] {
+      let release = DispatchSemaphore(value: 0)
+      let (started, signal) = AsyncStream<BrowserOperation>.makeStream()
+      let task = Task {
+        await browserWork(prompt: !mutating) { operation in
+          try operation.check(mutating: mutating)
+          signal.yield(operation)
+          signal.finish()
+          guard release.wait(timeout: .now() + 3) == .success else {
+            preconditionFailure("Browser cancellation did not release the caller")
+          }
+          try operation.check()
+        }
+      }
+      for await operation in started {
+        if mutating {
+          task.cancel()
+          release.signal()
+        } else {
+          var position = CGPoint.zero
+          var reads = [String]()
+          do {
+            _ = try axFrame(check: { try operation.check() }) { key in
+              reads.append(key)
+              task.cancel()
+              return AXValueCreate(.cgPoint, &position)
+            }
+            preconditionFailure("Cancelled browser scan continued")
+          } catch is CancellationError {}
+          precondition(reads == [kAXPositionAttribute])
+        }
+        let (result, sent) = await task.value
+        precondition(sent == mutating)
+        if mutating {
+          try result.get()
+        } else {
+          release.signal()
+          guard case .failure(is CancellationError) = result else {
+            preconditionFailure("Expected the pending browser read to cancel")
+          }
+        }
+      }
+    }
   }
 
   private static func checkRemoteViewDiagnostics() {
@@ -1293,7 +1341,7 @@ import Carbon.HIToolbox
         snapshot: SurfaceSnapshot(scope: scope, elements: [:]),
         records: [], text: scope.rawValue, truncation: TruncationTracker(), visitedCount: 3,
         unavailable: [unavailableEntry])
-      let retained = surfaceObs.retain(in: store)
+      let retained = try surfaceObs.observation.retain(in: store)
       precondition(retained["truncated"] as? Bool == true)
       precondition(retained["truncatedReasons"] as? [String] == ["ax_error"])
       precondition((retained["unavailable"] as? [Object])?.count == 1)
@@ -1307,7 +1355,7 @@ import Carbon.HIToolbox
       snapshot: SurfaceSnapshot(scope: .menus, elements: [:]),
       records: [], text: "Menus", truncation: timedOutTracker, visitedCount: 5,
       unavailable: [unavailableEntry])
-    let retainedPartial = partialMenus.retain(in: store)
+    let retainedPartial = try partialMenus.observation.retain(in: store)
     precondition(retainedPartial["truncated"] as? Bool == true)
     precondition(retainedPartial["truncatedReasons"] as? [String] == ["timeout", "ax_error"])
     precondition((retainedPartial["unavailable"] as? [Object])?.count == 1)

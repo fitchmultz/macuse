@@ -45,9 +45,13 @@ func axElement(_ element: AXUIElement, _ key: String) -> AXUIElement? {
   return (v as! AXUIElement)
 }
 func axFrame(_ element: AXUIElement) -> CGRect? {
-  guard let p = ax(element, kAXPositionAttribute), CFGetTypeID(p) == AXValueGetTypeID(),
-    let s = ax(element, kAXSizeAttribute), CFGetTypeID(s) == AXValueGetTypeID()
-  else { return nil }
+  axFrame(check: {}) { ax(element, $0) }
+}
+func axFrame(check: () throws -> Void, read: (String) -> CFTypeRef?) rethrows -> CGRect? {
+  try check()
+  guard let p = read(kAXPositionAttribute), CFGetTypeID(p) == AXValueGetTypeID() else { return nil }
+  try check()
+  guard let s = read(kAXSizeAttribute), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
   var pos = CGPoint.zero
   var size = CGSize.zero
   guard AXValueGetValue(p as! AXValue, .cgPoint, &pos),
@@ -159,11 +163,15 @@ func sameWindow(_ live: NativeWindow, _ pinned: NativeWindow) -> Bool {
 struct SurfaceOwner {
   let pid: pid_t, birth: String, bundleId: String?, appName: String?, root: AXUIElement
 }
-func extrasItems(under root: AXUIElement) throws -> [AXUIElement] {
+func extrasItems(under root: AXUIElement, check: () throws -> Void = Task.checkCancellation)
+  throws -> [AXUIElement]
+{
   var items = [AXUIElement]()
   var seen: Set<AXUIElement> = [root]
   func collect(_ parent: AXUIElement) throws {
+    try check()
     for child in try childrenAX(parent) where seen.insert(child).inserted {
+      try check()
       switch try readAX(child, kAXRoleAttribute) as? String {
       case kAXMenuBarItemRole: items.append(child)
       case kAXGroupRole: try collect(child)
@@ -244,7 +252,15 @@ struct Discovery {
     }
     return matches[0]
   }
-  func windows(_ app: NativeApp) throws -> [NativeWindow] {
+  func windows(_ app: NativeApp, check: () throws -> Void = Task.checkCancellation) throws
+    -> [NativeWindow]
+  {
+    // Browser workers run on a dispatch queue, so they supply their own
+    // cancellation/deadline check before each potentially blocking AX read.
+    func checked<T>(_ read: @autoclosure () -> T) throws -> T {
+      try check()
+      return read()
+    }
     // Align fallback surface scan bounds with Tree.walk's documented defaults (maxDepth: 24, maxElements: 600).
     let maxBfsDepth = 24
     let maxBfsNodes = 600
@@ -252,6 +268,7 @@ struct Discovery {
     let a = appAX(pid)
     let birth = try processBirthToken(pid: pid)
     func readAppList(_ key: String) throws -> [AXUIElement] {
+      try check()
       var raw: CFTypeRef?
       let rc = AXUIElementCopyAttributeValue(a, key as CFString, &raw)
       if rc == .attributeUnsupported || rc == .noValue { return [] }
@@ -264,7 +281,8 @@ struct Discovery {
       }
       return items
     }
-    func readOptionalList(_ el: AXUIElement, _ key: String) -> [AXUIElement] {
+    func readOptionalList(_ el: AXUIElement, _ key: String) throws -> [AXUIElement] {
+      try check()
       let (rc, raw) = axResult(el, key)
       if rc == .attributeUnsupported || rc == .noValue { return [] }
       guard rc == .success, let items = raw as? [AXUIElement] else { return [] }
@@ -280,7 +298,8 @@ struct Discovery {
       var parentEl: AXUIElement?
     }
     var candidates = [Candidate]()
-    func addCandidate(_ el: AXUIElement, role: String? = nil, parentEl: AXUIElement? = nil) {
+    func addCandidate(_ el: AXUIElement, role: String? = nil, parentEl: AXUIElement? = nil) throws {
+      try check()
       let safeParent = parentEl.flatMap { CFEqual($0, el) ? nil : $0 }
       if let idx = candidates.firstIndex(where: { CFEqual($0.el, el) }) {
         if candidates[idx].parentEl == nil, let safeParent {
@@ -293,43 +312,47 @@ struct Discovery {
           el: el, role: role ?? (ax(el, kAXRoleAttribute) as? String), parentEl: safeParent))
     }
 
-    for el in try readAppList(kAXWindowsAttribute) { addCandidate(el) }
+    for el in try readAppList(kAXWindowsAttribute) { try addCandidate(el) }
     for el in try readAppList(kAXChildrenAttribute) {
-      if let role = ax(el, kAXRoleAttribute) as? String, surfaceRoles.contains(role) {
-        addCandidate(el, role: role)
+      if let role = try checked(ax(el, kAXRoleAttribute)) as? String, surfaceRoles.contains(role) {
+        try addCandidate(el, role: role)
       }
     }
 
     let topWindows = candidates.filter { $0.role == kAXWindowRole }.map(\.el)
     for win in topWindows {
-      for sheet in readOptionalList(win, "AXSheets") {
-        addCandidate(sheet, parentEl: win)
+      for sheet in try readOptionalList(win, "AXSheets") {
+        try addCandidate(sheet, parentEl: win)
       }
-      for child in readOptionalList(win, kAXChildrenAttribute) {
-        if let role = ax(child, kAXRoleAttribute) as? String, childSurfaceRoles.contains(role) {
-          addCandidate(child, role: role, parentEl: win)
+      for child in try readOptionalList(win, kAXChildrenAttribute) {
+        if let role = try checked(ax(child, kAXRoleAttribute)) as? String,
+          childSurfaceRoles.contains(role)
+        {
+          try addCandidate(child, role: role, parentEl: win)
         }
       }
     }
 
     var statusItems = [AXUIElement]()
-    if let extrasRoot = axElement(a, kAXExtrasMenuBarAttribute),
-      let items = try? extrasItems(under: extrasRoot)
+    if let extrasRoot = try checked(axElement(a, kAXExtrasMenuBarAttribute)),
+      let items = try? extrasItems(under: extrasRoot, check: check)
     {
       statusItems = items
       for item in items {
-        for child in readOptionalList(item, kAXChildrenAttribute) {
-          if let role = ax(child, kAXRoleAttribute) as? String, extrasChildRoles.contains(role) {
-            addCandidate(child, role: role)
+        for child in try readOptionalList(item, kAXChildrenAttribute) {
+          if let role = try checked(ax(child, kAXRoleAttribute)) as? String,
+            extrasChildRoles.contains(role)
+          {
+            try addCandidate(child, role: role)
           }
         }
       }
     }
 
     let entries = cg.filter { $0.pid == pid }
-    let knownIds = Set(
-      candidates.compactMap { axWindowId(for: $0.el) }
-        + statusItems.compactMap { axWindowId(for: $0) })
+    let knownIds = try Set(
+      candidates.compactMap { try checked(axWindowId(for: $0.el)) }
+        + statusItems.compactMap { try checked(axWindowId(for: $0)) })
     var unmatchedCG = Set(
       entries.filter { $0.onScreen && $0.frame.width > 0 && $0.frame.height > 0 }.map(\.id)
     ).subtracting(knownIds)
@@ -348,11 +371,11 @@ struct Discovery {
       while head < queue.count && !unmatchedCG.isEmpty {
         let (node, depth, ownerWindow) = queue[head]
         head += 1
-        let nodeRole = ax(node, kAXRoleAttribute) as? String
+        let nodeRole = try checked(ax(node, kAXRoleAttribute)) as? String
         if depth > 0 {
           if let nodeRole, surfaceRoles.contains(nodeRole) {
-            addCandidate(node, role: nodeRole, parentEl: ownerWindow)
-            if let wid = axWindowId(for: node) {
+            try addCandidate(node, role: nodeRole, parentEl: ownerWindow)
+            if let wid = try checked(axWindowId(for: node)) {
               unmatchedCG.remove(wid)
               if unmatchedCG.isEmpty { break }
             }
@@ -361,9 +384,9 @@ struct Discovery {
         }
         if depth >= maxBfsDepth { continue }
         let nextOwner = nodeRole == kAXWindowRole ? node : ownerWindow
-        var nextChildren = readOptionalList(node, kAXChildrenAttribute)
+        var nextChildren = try readOptionalList(node, kAXChildrenAttribute)
         if nodeRole == kAXWindowRole {
-          nextChildren += readOptionalList(node, "AXSheets")
+          nextChildren += try readOptionalList(node, "AXSheets")
         }
         for child in nextChildren {
           if visited.count >= maxBfsNodes { break }
@@ -378,20 +401,22 @@ struct Discovery {
     for idx in candidates.indices
     where candidates[idx].parentEl == nil && childSurfaceRoles.contains(candidates[idx].role ?? "")
     {
-      var cursor = axElement(candidates[idx].el, kAXParentAttribute)
+      var cursor = try checked(axElement(candidates[idx].el, kAXParentAttribute))
       var seenParents = Set<AXUIElement>()
       while let node = cursor, seenParents.insert(node).inserted {
         if let match = knownWindows.first(where: { CFEqual($0, node) }) {
           candidates[idx].parentEl = match
           break
         }
-        cursor = axElement(node, kAXParentAttribute)
+        cursor = try checked(axElement(node, kAXParentAttribute))
       }
     }
 
-    let ids = candidates.map { axWindowId(for: $0.el) }
+    let ids = try candidates.map { try checked(axWindowId(for: $0.el)) }
     let fallback = ids.allSatisfy { $0 == nil }
-    let frames = candidates.map { axFrame($0.el) }
+    let frames = try candidates.map { candidate in
+      try axFrame(check: check) { ax(candidate.el, $0) }
+    }
     var resolvedIds = [CGWindowID?](repeating: nil, count: candidates.count)
     for index in candidates.indices {
       var id = ids[index]
@@ -408,9 +433,10 @@ struct Discovery {
         candidates[i].role == kAXWindowRole ? resolvedIds[i] : nil
       })
 
-    let focused = axElement(a, kAXFocusedWindowAttribute)
+    let focused = try checked(axElement(a, kAXFocusedWindowAttribute))
     var results = [NativeWindow]()
     for (index, cand) in candidates.enumerated() {
+      try check()
       let id = resolvedIds[index]
       let parentWindowId: CGWindowID? = cand.parentEl.flatMap { parent in
         if let pIdx = candidates.firstIndex(where: { CFEqual($0.el, parent) }) {
@@ -427,11 +453,11 @@ struct Discovery {
         NativeWindow(
           app: app, birth: birth, el: cand.el, id: id, cg: entries.first { $0.id == id },
           role: cand.role,
-          title: ax(cand.el, kAXTitleAttribute) as? String,
-          document: ax(cand.el, kAXDocumentAttribute) as? String, frame: frames[index],
-          minimized: ax(cand.el, kAXMinimizedAttribute) as? Bool ?? false,
+          title: try checked(ax(cand.el, kAXTitleAttribute)) as? String,
+          document: try checked(ax(cand.el, kAXDocumentAttribute)) as? String, frame: frames[index],
+          minimized: try checked(ax(cand.el, kAXMinimizedAttribute)) as? Bool ?? false,
           focused: focused.map { CFEqual($0, cand.el) } ?? false,
-          main: ax(cand.el, kAXMainAttribute) as? Bool ?? false,
+          main: try checked(ax(cand.el, kAXMainAttribute)) as? Bool ?? false,
           parentWindowId: parentWindowId, parentEl: cand.parentEl))
     }
     return results
