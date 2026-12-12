@@ -604,6 +604,7 @@ private func emit(_ response: Object, _ fd: Int32) {
     }
     let requests = lines(input)
     let store = SnapshotStore()
+    let queue = RPCQueue()
     Task { @MainActor in
       for await line in requests {
         var id = ""
@@ -611,12 +612,22 @@ private func emit(_ response: Object, _ fd: Int32) {
           guard let request = (try? JSONSerialization.jsonObject(with: line)) as? Object else {
             throw RPCError(.invalidArgument, "Expected RPC object.")
           }
+          if let cancel = request["cancel"] as? String {
+            queue.cancel(cancel)
+            continue
+          }
           id = try request.string("id")
+          let method = try request.string("method")
           guard let params = request["params"] as? Object else {
             throw RPCError(.invalidArgument, "Expected params object.")
           }
-          let result = try await dispatch(request.string("method"), params, store)
-          emit(["id": id, "ok": true, "result": result], output)
+          queue.enqueue(id: id, method: method) { [id] in
+            do {
+              try Task.checkCancellation()
+              let result = try await dispatch(method, params, store)
+              emit(["id": id, "ok": true, "result": result], output)
+            } catch { emit(["id": id, "ok": false, "error": errorFor(error).json], output) }
+          }
         } catch { emit(["id": id, "ok": false, "error": errorFor(error).json], output) }
       }
     }

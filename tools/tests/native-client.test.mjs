@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import nodeTest from "node:test";
 import { registerHooks } from "node:module";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { sessions } from "./native-stream-fixture.mjs";
+import { MacuseSession } from "../../lib/macuse-session.mjs";
+import { gates, methods, sessions } from "./native-stream-fixture.mjs";
 const helper = new URL("./native-stream-fixture.mjs", import.meta.url).href;
 const hooks = registerHooks({
   resolve(specifier, context, next) {
@@ -14,6 +15,114 @@ const hooks = registerHooks({
 });
 const { NativeClient, NativeRpcError } = await import("../../lib/native-client.mjs");
 hooks.deregister();
+
+/** @param {import("node:test").TestContext} t @param {string} method */
+function hold(t, method) {
+  /** @type {PromiseWithResolvers<void>} */
+  const gate = Promise.withResolvers();
+  gates.set(method, gate.promise);
+  t.after(() => {
+    gates.delete(method);
+    gate.resolve();
+  });
+  return gate.resolve;
+}
+
+const waitInput = {
+  app: "fixture",
+  condition: { kind: "window_title", text: "ready", matchMode: "exact" },
+};
+
+nodeTest(
+  "a window wait lets list and observe finish on the same helper, but fences actions",
+  async (t) => {
+    const release = hold(t, "wait");
+    const session = new MacuseSession({ nativeClient: new NativeClient() });
+    t.after(() => session.stop());
+    const start = methods.length;
+    const opened = sessions.opened;
+    const wait = session.callTool("macuse_wait", waitInput);
+    const list = session.callTool("macuse_list", { includeApps: false });
+    const observe = session.callTool("macuse_observe", { windowId: 7 });
+    const action = session.callTool("macuse_act", {
+      allowMutating: true,
+      safetyNote: "Press only the synthetic fixture button.",
+      action: { type: "press", ref: "e2" },
+    });
+    const after = session.callTool("macuse_list");
+    await nextTurn();
+    assert.deepEqual(methods.slice(start), ["wait", "list", "observe"]);
+    assert.equal(sessions.opened, opened + 1);
+    assert.equal((await list).details.macuse.includeApps, false);
+    assert.equal((await observe).details.macuse.windowId, 7);
+    assert.equal(session.status().native.activeRequests, 1);
+    release();
+    assert.equal((await wait).details.macuse.app, waitInput.app);
+    await nextTurn();
+    assert.deepEqual(methods.slice(start), ["wait", "list", "observe", "act"]);
+    await session.stop();
+    assert.equal((await action).details.macuse.outcome, "unknown");
+    assert.equal((await after).details.macuse.outcome, "not_dispatched");
+  },
+);
+
+nodeTest("cancelling an inspection drains its late reply without cancelling a wait", async (t) => {
+  const releaseWait = hold(t, "wait");
+  const releaseList = hold(t, "list");
+  const client = new NativeClient();
+  t.after(() => client.stop());
+  const start = methods.length;
+  const controller = new AbortController();
+  const wait = client.call("wait", waitInput);
+  const list = assert.rejects(client.call("list", {}, { signal: controller.signal }), {
+    code: "unknown_outcome",
+  });
+  await nextTurn();
+  assert.equal(client.status().activeRequests, 2);
+  controller.abort();
+  await list;
+  releaseList();
+  assert.deepEqual(await client.call("observe", { windowId: 7 }), { windowId: 7 });
+  assert.deepEqual(methods.slice(start), ["wait", "list", "cancel", "observe"]);
+  releaseWait();
+  assert.deepEqual(await wait, waitInput);
+});
+
+nodeTest("cancelling a wait keeps the helper that owns the inspection snapshot", async (t) => {
+  const release = hold(t, "wait");
+  const client = new NativeClient();
+  t.after(() => client.stop());
+  const start = methods.length;
+  const opened = sessions.opened;
+  const controller = new AbortController();
+  const wait = assert.rejects(client.call("wait", waitInput, { signal: controller.signal }), {
+    code: "unknown_outcome",
+  });
+  await client.call("observe", { windowId: 7 });
+  controller.abort();
+  await wait;
+  release();
+  assert.deepEqual(await client.reset(), { restarted: false, cleared: 1 });
+  assert.deepEqual(methods.slice(start), ["wait", "observe", "cancel", "reset_snapshots"]);
+  assert.equal(sessions.opened, opened + 1);
+});
+
+nodeTest("reset aborts both active calls and clears queued work", async (t) => {
+  hold(t, "wait");
+  hold(t, "observe");
+  const session = new MacuseSession({ nativeClient: new NativeClient() });
+  t.after(() => session.stop());
+  const wait = session.callTool("macuse_wait", waitInput);
+  const observe = session.callTool("macuse_observe", { windowId: 7 });
+  const list = session.callTool("macuse_list");
+  await nextTurn();
+  assert.equal(session.status().native.activeRequests, 2);
+  assert.equal((await session.reset()).isError, false);
+  assert.equal((await wait).details.macuse.outcome, "unknown");
+  assert.equal((await observe).details.macuse.outcome, "unknown");
+  assert.equal((await list).details.macuse.outcome, "not_dispatched");
+  assert.equal(session.status().native.activeRequests, 0);
+});
 nodeTest("a helper disconnect after reading record_stop leaves the outcome unknown", async (t) => {
   const c = new NativeClient();
   t.after(() => c.stop());

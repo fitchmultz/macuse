@@ -3,6 +3,35 @@ import Foundation
 @main struct ObserverWakeTests {
   @MainActor static func main() async throws {
     let clock = ContinuousClock()
+    let queue = RPCQueue()
+    let blocked = AXWake()
+    defer { blocked.invalidate() }
+    var order = [String]()
+    await withCheckedContinuation { started in
+      queue.enqueue(id: "1", method: "wait") {
+        order.append("wait")
+        started.resume()
+        do {
+          try await blocked.wait(after: blocked.revision, until: clock.now + .seconds(3))
+          preconditionFailure("An inspection could not interrupt a suspended wait")
+        } catch is CancellationError {
+          order.append("cancelled")
+        } catch { preconditionFailure("Unexpected wait error") }
+      }
+    }
+    queue.enqueue(id: "2", method: "list") { order.append("list") }
+    queue.enqueue(id: "3", method: "observe") {
+      order.append("observe")
+      queue.cancel("1")
+    }
+    await withCheckedContinuation { done in
+      queue.enqueue(id: "4", method: "act") {
+        order.append("act")
+        done.resume()
+      }
+    }
+    precondition(order == ["wait", "list", "observe", "cancelled", "act"])
+
     let wake = AXWake()
     defer { wake.invalidate() }
 

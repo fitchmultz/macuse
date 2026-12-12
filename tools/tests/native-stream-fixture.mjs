@@ -3,6 +3,10 @@ import { createInterface } from "node:readline";
 import { isObject } from "../../lib/guards.mjs";
 /** @type {{ opened: number, closed: number, bundleGate?: Promise<void> }} */
 export const sessions = { opened: 0, closed: 0 };
+/** @type {Map<string, Promise<void>>} */
+export const gates = new Map();
+/** @type {string[]} */
+export const methods = [];
 export const ensureHelperBundle = async () => {
   await sessions.bundleGate;
   return {
@@ -22,6 +26,14 @@ export async function launchHelperSession() {
     if (!isObject(req)) {
       throw new Error("Expected a request");
     }
+    if (typeof req.cancel === "string") {
+      methods.push("cancel");
+      return;
+    }
+    if (typeof req.method !== "string") {
+      throw new Error("Expected a method");
+    }
+    methods.push(req.method);
     if (req.method === "act") {
       return;
     }
@@ -49,8 +61,18 @@ export async function launchHelperSession() {
           }
         : { id: req.id, ok: true, result };
     const frame = JSON.stringify(reply);
-    input.write(frame.slice(0, 5));
-    input.write(frame.slice(5) + "\n");
+    const write = () => {
+      if (!input.writableEnded) {
+        input.write(frame.slice(0, 5));
+        input.write(frame.slice(5) + "\n");
+      }
+    };
+    const gate = gates.get(req.method);
+    if (gate === undefined) {
+      write();
+    } else {
+      void gate.then(write, () => input.end());
+    }
   });
   return {
     input,
