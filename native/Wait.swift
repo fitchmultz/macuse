@@ -689,6 +689,8 @@ func resolveWaitSnapshots(
             }
             try probe.attach(
               await observe(observeTarget, store, pinned: window), element: element, store: store)
+          } catch is CancellationError {
+            throw CancellationError()
           } catch { probe.observation["error"] = errorFor(error).json }
         }
       }

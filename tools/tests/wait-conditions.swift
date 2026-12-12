@@ -14,8 +14,29 @@ import AppKit
     try checkMultiPredicateSurfaceEvaluation()
     try checkSurfaceMixedRefAndReflessProbe()
     try checkWaitProbeDeadlineSettlement()
+    try await checkCaptureCancellation()
     try await checkMultiPredicateTreeAndDeadlines()
     print("Passed window_title, window_url, anyOf validation, and single-pass multi-predicate waits")
+  }
+
+  private static func checkCaptureCancellation() async throws {
+    let (started, signal) = AsyncStream<CaptureCompletion>.makeStream()
+    let capture = Task {
+      try await CaptureCompletion.capture { completion in
+        signal.yield(completion)
+        signal.finish()
+      }
+    }
+    for await completion in started {
+      precondition(completion.pending)
+      capture.cancel()
+      do {
+        _ = try await capture.value
+        preconditionFailure("Cancelled capture returned an image")
+      } catch is CancellationError {}
+      precondition(!completion.pending)
+      completion.finish(.failure(RPCError(.captureUnavailable, "Late callback")))
+    }
   }
 
   private static func expectInvalidArg(_ block: () throws -> Void, _ label: String) {

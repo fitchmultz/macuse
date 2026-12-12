@@ -32,6 +32,7 @@ nodeTest(
       repoPath("../../native/ClipboardWorkspace.swift"),
       repoPath("../../native/Input.swift"),
       repoPath("../../native/ScreenshotRaster.swift"),
+      repoPath("../../native/Screenshot.swift"),
       repoPath("../../native/Shortcut.swift"),
       repoPath("../../native/Wait.swift"),
       repoPath("./wait-conditions.swift"),

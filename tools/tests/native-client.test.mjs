@@ -42,6 +42,7 @@ nodeTest(
     const start = methods.length;
     const opened = sessions.opened;
     const wait = session.callTool("macuse_wait", waitInput);
+    const queuedWait = session.callTool("macuse_wait", { ...waitInput, app: "second" });
     const list = session.callTool("macuse_list", { includeApps: false });
     const observe = session.callTool("macuse_observe", { windowId: 7 });
     const action = session.callTool("macuse_act", {
@@ -58,8 +59,9 @@ nodeTest(
     assert.equal(session.status().native.activeRequests, 1);
     release();
     assert.equal((await wait).details.macuse.app, waitInput.app);
+    assert.equal((await queuedWait).details.macuse.app, "second");
     await nextTurn();
-    assert.deepEqual(methods.slice(start), ["wait", "list", "observe", "act"]);
+    assert.deepEqual(methods.slice(start), ["wait", "list", "observe", "wait", "act"]);
     await session.stop();
     assert.equal((await action).details.macuse.outcome, "unknown");
     assert.equal((await after).details.macuse.outcome, "not_dispatched");
