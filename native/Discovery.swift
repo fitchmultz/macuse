@@ -45,12 +45,13 @@ func axElement(_ element: AXUIElement, _ key: String) -> AXUIElement? {
   return (v as! AXUIElement)
 }
 func axFrame(_ element: AXUIElement) -> CGRect? {
-  axFrame { ax(element, $0) }
+  axFrame(check: {}) { ax(element, $0) }
 }
-func axFrame(read: (String) throws -> CFTypeRef?) rethrows -> CGRect? {
-  guard let p = try read(kAXPositionAttribute), CFGetTypeID(p) == AXValueGetTypeID(),
-    let s = try read(kAXSizeAttribute), CFGetTypeID(s) == AXValueGetTypeID()
-  else { return nil }
+func axFrame(check: () throws -> Void, read: (String) -> CFTypeRef?) rethrows -> CGRect? {
+  try check()
+  guard let p = read(kAXPositionAttribute), CFGetTypeID(p) == AXValueGetTypeID() else { return nil }
+  try check()
+  guard let s = read(kAXSizeAttribute), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
   var pos = CGPoint.zero
   var size = CGSize.zero
   guard AXValueGetValue(p as! AXValue, .cgPoint, &pos),
@@ -414,7 +415,7 @@ struct Discovery {
     let ids = try candidates.map { try checked(axWindowId(for: $0.el)) }
     let fallback = ids.allSatisfy { $0 == nil }
     let frames = try candidates.map { candidate in
-      try axFrame { key in try checked(ax(candidate.el, key)) }
+      try axFrame(check: check) { ax(candidate.el, $0) }
     }
     var resolvedIds = [CGWindowID?](repeating: nil, count: candidates.count)
     for index in candidates.indices {

@@ -741,8 +741,22 @@ import Carbon.HIToolbox
         }
       }
       for await operation in started {
-        task.cancel()
-        if mutating { release.signal() }
+        if mutating {
+          task.cancel()
+          release.signal()
+        } else {
+          var position = CGPoint.zero
+          var reads = [String]()
+          do {
+            _ = try axFrame(check: { try operation.check() }) { key in
+              reads.append(key)
+              task.cancel()
+              return AXValueCreate(.cgPoint, &position)
+            }
+            preconditionFailure("Cancelled browser scan continued")
+          } catch is CancellationError {}
+          precondition(reads == [kAXPositionAttribute])
+        }
         let (result, sent) = await task.value
         precondition(sent == mutating)
         if mutating {
@@ -752,15 +766,6 @@ import Carbon.HIToolbox
           guard case .failure(is CancellationError) = result else {
             preconditionFailure("Expected the pending browser read to cancel")
           }
-          var position = CGPoint.zero
-          do {
-            _ = try axFrame { key in
-              if key == kAXPositionAttribute { return AXValueCreate(.cgPoint, &position) }
-              try operation.check()
-              preconditionFailure("Cancelled scan read the window size")
-            }
-            preconditionFailure("Cancelled browser scan continued")
-          } catch is CancellationError {}
         }
       }
     }
