@@ -5,6 +5,7 @@ import type {
   ToolRenderResultOptions,
   ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
+import type { ToolSpec } from "../lib/tools.mjs";
 import {
   addPreviewText,
   arrayField,
@@ -520,9 +521,6 @@ const resultText = (
     return collapsed;
   }
   const blocks = extractTextBlocks(result.content);
-  if (!name.startsWith("macuse_")) {
-    return blocks;
-  }
   // Native results end with JSON evidence; macuse_act can append a replay warning.
   for (const index of [blocks.length - 1, blocks.length - 2]) {
     const block = blocks[index];
@@ -560,7 +558,7 @@ const touchesClipboard = (args: Evidence | undefined): boolean =>
   recordField(args, "action")?.type === "clipboard_write" ||
   arrayField(args, "actions").some((step) => isRecord(step) && step.type === "clipboard_write");
 
-export const renderersForTool = (name: string): ToolRenderers => ({
+export const renderersForTool = (name: ToolSpec["name"]): ToolRenderers => ({
   renderCall(args: unknown, theme: Theme, context: RenderContext): Component {
     const component = resetContainer(context.lastComponent);
     const input = isRecord(args) ? args : undefined;
