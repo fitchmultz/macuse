@@ -752,8 +752,13 @@ import Carbon.HIToolbox
           guard case .failure(is CancellationError) = result else {
             preconditionFailure("Expected the pending browser read to cancel")
           }
+          var position = CGPoint.zero
           do {
-            try operation.check()
+            _ = try axFrame { key in
+              if key == kAXPositionAttribute { return AXValueCreate(.cgPoint, &position) }
+              try operation.check()
+              preconditionFailure("Cancelled scan read the window size")
+            }
             preconditionFailure("Cancelled browser scan continued")
           } catch is CancellationError {}
         }
