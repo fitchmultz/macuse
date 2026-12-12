@@ -700,6 +700,7 @@ import Carbon.HIToolbox
     } else {
       preconditionFailure("Expected pre-dispatch actionFailed error for expired request deadline.")
     }
+    try await checkBrowserCancellation()
     do {
       _ = try correlatedBrowserWindow(chromiumWithNative, [axOnlyCandidate])
       preconditionFailure("When kCGWindowName is present, correlation must require exact native title equality.")
@@ -721,6 +722,39 @@ import Carbon.HIToolbox
       precondition(error.code == .ambiguousTarget)
     }
     print("Passed offline browser scan and window correlation")
+  }
+
+  private static func checkBrowserCancellation() async throws {
+    // Hold the worker without touching a browser or invoking a permission prompt.
+    for mutating in [false, true] {
+      let release = DispatchSemaphore(value: 0)
+      let (started, signal) = AsyncStream<Void>.makeStream()
+      let task = Task {
+        await browserWork(prompt: !mutating) { operation in
+          try operation.check(mutating: mutating)
+          signal.yield(())
+          signal.finish()
+          guard release.wait(timeout: .now() + 3) == .success else {
+            preconditionFailure("Browser cancellation did not release the caller")
+          }
+          try operation.check()
+        }
+      }
+      for await _ in started {
+        task.cancel()
+        if mutating { release.signal() }
+        let (result, sent) = await task.value
+        precondition(sent == mutating)
+        if mutating {
+          try result.get()
+        } else {
+          release.signal()
+          guard case .failure(is CancellationError) = result else {
+            preconditionFailure("Expected the pending browser read to cancel")
+          }
+        }
+      }
+    }
   }
 
   private static func checkRemoteViewDiagnostics() {

@@ -61,6 +61,7 @@ final class BrowserOperation: @unchecked Sendable {
   let deadline: DispatchTime
   private let lock = NSLock()
   private var finished = false, sent = false
+  private var resumeCancelled: (@Sendable () -> Void)?
 
   init(_ deadline: DispatchTime) { self.deadline = deadline }
 
@@ -78,8 +79,26 @@ final class BrowserOperation: @unchecked Sendable {
     lock.withLock {
       guard !finished else { return nil }
       finished = true
+      resumeCancelled = nil
       return sent
     }
+  }
+
+  func onCancel(_ resume: @escaping @Sendable () -> Void) {
+    lock.withLock { resumeCancelled = resume }
+    if Task.isCancelled { cancel() }
+  }
+
+  func cancel() {
+    // Once navigation has been dispatched, only a reply or its deadline
+    // can classify the outcome. Reads can detach from a blocking AppleEvent.
+    let resume = lock.withLock { () -> (@Sendable () -> Void)? in
+      guard !sent, let resumeCancelled else { return nil }
+      finished = true
+      self.resumeCancelled = nil
+      return resumeCancelled
+    }
+    resume?()
   }
 }
 
@@ -114,20 +133,25 @@ func browserWork<T>(
   }
   let deadline = DispatchTime.now() + .milliseconds(budgetMs)
   let operation = BrowserOperation(deadline)
-  return await withCheckedContinuation { continuation in
-    let queue = prompt ? automationPromptQueue : browserQueue
-    queue.async {
-      let result = Result {
-        try operation.check()
-        return try work(operation)
+  return await withTaskCancellationHandler {
+    await withCheckedContinuation { continuation in
+      operation.onCancel { continuation.resume(returning: (.failure(CancellationError()), false)) }
+      let queue = prompt ? automationPromptQueue : browserQueue
+      queue.async {
+        let result = Result {
+          try operation.check()
+          return try work(operation)
+        }
+        if let sent = operation.finish() { continuation.resume(returning: (result, sent)) }
       }
-      if let sent = operation.finish() { continuation.resume(returning: (result, sent)) }
-    }
-    DispatchQueue.global().asyncAfter(deadline: deadline) {
-      if let sent = operation.finish() {
-        continuation.resume(returning: (.failure(browserTimeout(dispatched: sent)), sent))
+      DispatchQueue.global().asyncAfter(deadline: deadline) {
+        if let sent = operation.finish() {
+          continuation.resume(returning: (.failure(browserTimeout(dispatched: sent)), sent))
+        }
       }
     }
+  } onCancel: {
+    operation.cancel()
   }
 }
 
@@ -447,7 +471,7 @@ private struct BrowserWindowCatalog {
 
 @MainActor func browserAutomationPermissionReport(
   _ apps: [NativeApp], prompt: Bool, requestDeadline: DispatchTime? = nil
-) async -> Object {
+) async throws -> Object {
   let (result, _) = await browserWork(prompt: prompt, requestDeadline: requestDeadline) { op in
     let entries = try apps.compactMap { app -> Object? in
       try op.check()
@@ -463,6 +487,7 @@ private struct BrowserWindowCatalog {
     try op.check()
     return entries
   }
+  try Task.checkCancellation()
   switch result {
   case .success(let entries): return ["automation": entries]
   case .failure(let error): return ["automationError": errorFor(error).json]
@@ -471,7 +496,7 @@ private struct BrowserWindowCatalog {
 
 @MainActor func scriptedBrowserMetadata(
   for windows: [NativeWindow], siblings: [NativeWindow], requestDeadline: DispatchTime? = nil
-) async -> [CGWindowID: Object] {
+) async throws -> [CGWindowID: Object] {
   guard let first = windows.first else { return [:] }
   let (result, _) = await browserWork(requestDeadline: requestDeadline) { op -> [CGWindowID: Object] in
     guard let family = BrowserFamily(app: first.app) else { return [:] }
@@ -500,6 +525,7 @@ private struct BrowserWindowCatalog {
     }
     return result
   }
+  try Task.checkCancellation()
   if case .failure(let error) = result {
     let info: Object = ["automationError": errorFor(error).json]
     return Dictionary(uniqueKeysWithValues: Set(windows.compactMap(\.id)).map { ($0, info) })

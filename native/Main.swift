@@ -65,7 +65,7 @@ import Darwin
       let depth = try p.int("maxDepth", 24)
       guard depth >= 0 else { throw RPCError(.invalidArgument, "maxDepth must be nonnegative.") }
       let siblings = (try? Discovery().windows(w.app)) ?? []
-      let scripting = await scriptedBrowserMetadata(
+      let scripting = try await scriptedBrowserMetadata(
         for: [w], siblings: siblings, requestDeadline: requestDeadline)
       browser = browserMetadata(w, maxDepth: depth, scripting: w.id.flatMap { scripting[$0] } ?? [:])
     } else {
@@ -426,7 +426,7 @@ private let actionChanges =
   let includeBrowserTabs = try p.flag("includeBrowserTabs")
   if promptAutomation {
     access.merge(
-      await browserAutomationPermissionReport(apps, prompt: true, requestDeadline: requestDeadline)
+      try await browserAutomationPermissionReport(apps, prompt: true, requestDeadline: requestDeadline)
     ) {
       _, status in status
     }
@@ -447,7 +447,7 @@ private let actionChanges =
         let shown = siblings.filter { minimized || !$0.minimized }
         windows += shown
         if includeBrowserTabs, BrowserFamily(app: app) != nil {
-          browser[app.processIdentifier] = await scriptedBrowserMetadata(
+          browser[app.processIdentifier] = try await scriptedBrowserMetadata(
             for: shown, siblings: siblings, requestDeadline: requestDeadline)
         }
       } catch let e as RPCError {
