@@ -3,7 +3,6 @@ import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
-import { createJiti } from "jiti";
 import { crc32, deflateSync } from "node:zlib";
 import {
   ToolExecutionComponent,
@@ -12,6 +11,7 @@ import {
   resizeImage,
 } from "@earendil-works/pi-coding-agent";
 import { TuiMainScreen } from "@earendil-works/pi-tui";
+import { renderersForTool } from "../../extensions/macuse-renderers.ts";
 import {
   canRestoreMacuseImages,
   restoreMacuseImages,
@@ -19,8 +19,6 @@ import {
 } from "../../lib/pi-images.mjs";
 import { tools as specs } from "../../lib/tools.mjs";
 import { NativeClient } from "../../lib/native-client.mjs";
-
-const jiti = createJiti(import.meta.url);
 
 /**
  * @param {unknown} value
@@ -60,32 +58,20 @@ const pick = (value, ...path) => {
 /** @typedef {import("@earendil-works/pi-coding-agent").MessageEndEvent["message"]} AgentMessage */
 /** @typedef {Extract<AgentMessage, { role: "toolResult" }>} ToolResultMessage */
 /**
- * The jiti-loaded extension default export, validated at load time.
+ * The extension fixture supplies only the Pi API methods Macuse uses.
  *
  * @param {unknown} value
  * @returns {value is (pi: Record<string, unknown>) => void}
  */
 const isExtensionFactory = (value) => typeof value === "function";
+// Use Node directly: Pi's Jiti fallback would mask broken native imports.
 /** @type {unknown} */
-const extensionModule = await jiti.import("../../extensions/macuse.ts");
+const extensionModule = await import("../../extensions/macuse.ts");
 if (!isRecord(extensionModule) || !isExtensionFactory(extensionModule.default)) {
   assert.fail("macuse extension default export missing");
 }
 const extension = extensionModule.default;
 /** @typedef {import("@earendil-works/pi-coding-agent").ToolRenderers} ToolRenderers */
-/** @typedef {{ renderersForTool: (name: string) => ToolRenderers }} RenderersModule */
-/**
- * @param {unknown} value
- * @returns {value is RenderersModule}
- */
-const isRenderersModule = (value) =>
-  isRecord(value) && typeof value.renderersForTool === "function";
-/** @type {unknown} */
-const renderersModule = await jiti.import("../../extensions/macuse-renderers.ts");
-if (!isRenderersModule(renderersModule)) {
-  assert.fail("macuse renderers module missing");
-}
-const { renderersForTool } = renderersModule;
 /** macuse registers its Pi surface only on macOS; the macOS CI job runs these. */
 const mac = { skip: process.platform !== "darwin" };
 /** @typedef {Record<string, unknown> & { properties?: Record<string, Record<string, unknown>> }} SchemaMock */
@@ -524,7 +510,7 @@ function createTestTerminal() {
 
 /**
  * Render lines through Pi's real ToolExecutionComponent and strip Pi's own styling ANSI codes.
- * @param {string} toolName
+ * @param {import("../../lib/tools.mjs").ToolSpec["name"]} toolName
  * @param {unknown} args
  * @param {{ content: Array<{ type: string, text?: string }>, details?: unknown, isError: boolean } | undefined} result
  * @param {{ renderers?: ToolRenderers, expanded?: boolean, isPartial?: boolean, showImages?: boolean, width?: number }} [options]
@@ -576,7 +562,7 @@ nodeTest(
   () => {
     const directory = "/private/tmp/macuse-recordings/fixture";
     for (const action of ["start", "status", "stop"]) {
-      const toolName = `macuse_record_${action}`;
+      const toolName = /** @type {const} */ (`macuse_record_${action}`);
       const active = action !== "stop";
       const args = action === "start" ? { allowRecording: true, safetyNote: "private note" } : {};
       const macuse = {
@@ -1344,7 +1330,7 @@ nodeTest(
   },
 );
 
-for (const toolName of ["macuse_observe", "macuse_act", "macuse_reset"]) {
+for (const toolName of /** @type {const} */ (["macuse_observe", "macuse_act", "macuse_reset"])) {
   nodeTest(
     `${toolName} cards sanitize terminal controls and expand truncated output with malformed or missing details`,
     () => {

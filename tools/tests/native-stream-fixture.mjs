@@ -1,6 +1,41 @@
+import { registerHooks } from "node:module";
 import { PassThrough } from "node:stream";
 import { createInterface } from "node:readline";
 import { isObject } from "../../lib/guards.mjs";
+
+// Pi reloads can give each NativeClient a distinct module URL. Intercept the
+// helper import itself so all generations use the same in-memory transport.
+export const mockHelperBundle = () =>
+  registerHooks({
+    resolve(specifier, context, next) {
+      return specifier === "./helper-bundle.mjs" &&
+        context.parentURL !== undefined &&
+        new URL(context.parentURL).pathname.endsWith("/native-client.mjs")
+        ? { url: import.meta.url, shortCircuit: true }
+        : next(specifier, context);
+    },
+  });
+
+export const screenshotData =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/R1sAAAAASUVORK5CYII=";
+
+/** @param {string} method @param {unknown} params */
+function resultFor(method, params) {
+  if (method === "ping") {
+    return { pid: 123 };
+  }
+  if (method === "reset_snapshots") {
+    return { cleared: 1 };
+  }
+  if (method === "observe" && isObject(params) && params.screenshot === true) {
+    return {
+      snapshotId: "fixture-snapshot",
+      screenshot: { base64: screenshotData, mimeType: "image/png", width: 1, height: 1 },
+    };
+  }
+  return params;
+}
+
 /** @type {{ opened: number, closed: number, bundleGate?: Promise<void> }} */
 export const sessions = { opened: 0, closed: 0 };
 /** @type {Map<string, Promise<void>>} */
@@ -41,13 +76,6 @@ export async function launchHelperSession() {
       input.end();
       return;
     }
-    let result = req.params;
-    if (req.method === "ping") {
-      result = { pid: 123 };
-    }
-    if (req.method === "reset_snapshots") {
-      result = { cleared: 1 };
-    }
     const reply =
       req.method === "refuse"
         ? {
@@ -59,7 +87,7 @@ export async function launchHelperSession() {
               details: { snapshotId: "expired" },
             },
           }
-        : { id: req.id, ok: true, result };
+        : { id: req.id, ok: true, result: resultFor(req.method, req.params) };
     const frame = JSON.stringify(reply);
     const write = () => {
       if (!input.writableEnded) {

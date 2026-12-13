@@ -6,8 +6,8 @@ import { dirname, join } from "node:path";
 import { findPackageJSON } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Type } from "typebox";
-import { NativeClient } from "../../lib/native-client.mjs";
 import { primaryTools, recordingTools } from "../../lib/tools.mjs";
+import { methods, mockHelperBundle, screenshotData, sessions } from "./native-stream-fixture.mjs";
 
 const originalFetch = globalThis.fetch;
 nodeTest.before(() => {
@@ -164,7 +164,15 @@ async function fixture(t, options = {}, manager) {
     model,
     ...sessionOptions,
   });
-  t.after(() => session.dispose());
+  const hooks = mockHelperBundle();
+  t.after(async () => {
+    try {
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    } finally {
+      session.dispose();
+      hooks.deregister();
+    }
+  });
   /** @type {unknown[]} */
   const errors = [];
   await session.bindExtensions({ onError: (/** @type {unknown} */ error) => errors.push(error) });
@@ -427,12 +435,7 @@ nodeTest(
 );
 
 nodeTest("Pi codemode displays macuse images and receives structured errors", mac, async (t) => {
-  const data =
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/R1sAAAAASUVORK5CYII=";
-  const native = t.mock.method(NativeClient.prototype, "call", async () => ({
-    snapshotId: "fixture-snapshot",
-    screenshot: { base64: data, mimeType: "image/png", width: 1, height: 1 },
-  }));
+  const start = methods.length;
   const f = await scriptedFixture(
     t,
     [
@@ -449,6 +452,7 @@ nodeTest("Pi codemode displays macuse images and receives structured errors", ma
     ],
     [createCodemodeExtension({ mode: "only", models: false })],
   );
+  t.after(() => assert.equal(sessions.closed, sessions.opened, "helper transport left open"));
   const oldTmp = process.env.TMPDIR;
   process.env.TMPDIR = f.dir;
   try {
@@ -470,7 +474,7 @@ nodeTest("Pi codemode displays macuse images and receives structured errors", ma
     result.content.find((part) => part.type === "image"),
     {
       type: "image",
-      data,
+      data: screenshotData,
       mimeType: "image/png",
     },
   );
@@ -479,7 +483,7 @@ nodeTest("Pi codemode displays macuse images and receives structured errors", ma
     f.requests[1]?.results ?? "",
     /true[\s,]+false[\s,]+"?not_dispatched"?[\s,]+"?macuse_observe requires windowId/u,
   );
-  assert.equal(native.mock.callCount(), 1);
+  assert.deepEqual(methods.slice(start), ["observe"]);
   assert.deepEqual(f.errors, []);
 });
 

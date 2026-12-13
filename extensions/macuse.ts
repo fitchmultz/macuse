@@ -14,8 +14,8 @@ import {
   restoreMacuseImages,
 } from "../lib/pi-images.mjs";
 import type { MacuseResult, MacuseSession } from "../lib/macuse-session.mjs";
-import { renderersForTool } from "./macuse-renderers";
-import { isRecord, sanitizeInlineText, sanitizeMultilineText } from "./macuse-render-utils";
+import { renderersForTool } from "./macuse-renderers.ts";
+import { isRecord, sanitizeInlineText, sanitizeMultilineText } from "./macuse-render-utils.ts";
 
 type AgentMessage = MessageEndEvent["message"];
 

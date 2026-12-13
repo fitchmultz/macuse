@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Speed up cold Pi startup on hosts that load TypeScript natively (MAC-241).
 - Keep listing and observing windows responsive during a wait. Actions still run in order (MAC-240).
 - Require Apple Silicon for the native helper and ship only runtime files in the npm package (PEA-243).
 

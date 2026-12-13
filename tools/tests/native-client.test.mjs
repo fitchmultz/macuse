@@ -1,18 +1,9 @@
 import assert from "node:assert/strict";
 import nodeTest from "node:test";
-import { registerHooks } from "node:module";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
-import { gates, methods, sessions } from "./native-stream-fixture.mjs";
-const helper = new URL("./native-stream-fixture.mjs", import.meta.url).href;
-const hooks = registerHooks({
-  resolve(specifier, context, next) {
-    return specifier === "./helper-bundle.mjs" &&
-      context.parentURL?.endsWith("/native-client.mjs") === true
-      ? { url: helper, shortCircuit: true }
-      : next(specifier, context);
-  },
-});
+import { gates, methods, mockHelperBundle, sessions } from "./native-stream-fixture.mjs";
+const hooks = mockHelperBundle();
 const { NativeClient, NativeRpcError } = await import("../../lib/native-client.mjs");
 hooks.deregister();
 
