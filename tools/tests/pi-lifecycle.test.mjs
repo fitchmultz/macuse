@@ -7,7 +7,7 @@ import { findPackageJSON } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Type } from "typebox";
 import { primaryTools, recordingTools } from "../../lib/tools.mjs";
-import { methods, mockHelperBundle, screenshotData } from "./native-stream-fixture.mjs";
+import { methods, mockHelperBundle, screenshotData, sessions } from "./native-stream-fixture.mjs";
 
 const originalFetch = globalThis.fetch;
 nodeTest.before(() => {
@@ -139,8 +139,6 @@ async function fixture(t, options = {}, manager) {
   });
   await resourceLoader.reload();
   assert.deepEqual(resourceLoader.getExtensions().errors, []);
-  const hooks = mockHelperBundle();
-  t.after(() => hooks.deregister());
   const modelRuntime = await ModelRuntime.create({
     authPath: join(dir, "auth.json"),
     modelsPath: null,
@@ -166,7 +164,15 @@ async function fixture(t, options = {}, manager) {
     model,
     ...sessionOptions,
   });
-  t.after(() => session.dispose());
+  const hooks = mockHelperBundle();
+  t.after(async () => {
+    try {
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    } finally {
+      session.dispose();
+      hooks.deregister();
+    }
+  });
   /** @type {unknown[]} */
   const errors = [];
   await session.bindExtensions({ onError: (/** @type {unknown} */ error) => errors.push(error) });
@@ -446,6 +452,7 @@ nodeTest("Pi codemode displays macuse images and receives structured errors", ma
     ],
     [createCodemodeExtension({ mode: "only", models: false })],
   );
+  t.after(() => assert.equal(sessions.closed, sessions.opened, "helper transport left open"));
   const oldTmp = process.env.TMPDIR;
   process.env.TMPDIR = f.dir;
   try {
