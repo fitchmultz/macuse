@@ -23,7 +23,7 @@ import {
   stringField,
   styleOutputBlocks,
   type RenderContext,
-} from "./macuse-render-utils";
+} from "./macuse-render-utils.ts";
 
 type Evidence = Record<string, unknown>;
 const previewLines = 6;
