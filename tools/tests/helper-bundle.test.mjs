@@ -6,12 +6,23 @@ import { join } from "node:path";
 import nodeTest from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { helperInputs } from "../../lib/helper-build.mjs";
+import { releaseManifest } from "../../lib/helper-release.mjs";
 import { parseValidationArgs } from "../validate-macuse.mjs";
 
 const execute = promisify(execFile);
 const appName = "MacuseHelper.app";
 const executable = join("Contents", "MacOS", "MacuseHelper");
 const bundleId = "com.fitchmultz.macuse.helper";
+
+nodeTest("the pinned helper release matches the native sources and build recipe", async () => {
+  const { digest } = await helperInputs();
+  assert.equal(
+    (await releaseManifest()).tag,
+    `helper-${digest}`,
+    "Build and notarize the changed helper before shipping: docs/reference/releasing.md",
+  );
+});
 
 /** @param {string} root */
 async function cachedHashes(root) {

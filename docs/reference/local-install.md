@@ -2,15 +2,19 @@
 
 ## Requirements
 
-- Apple Silicon Mac on macOS 14.0+ with Xcode Command Line Tools (`xcode-select --install` for `/usr/bin/xcrun swiftc`).
+- Apple Silicon Mac on macOS 14.0+.
 - Node.js `24.22.3+` (24.x) or `26.13.1+`, and Pi `1.9.0+` from official Pi or `fitchmultz/pi` for the Pi package.
 - Permissions for `Macuse Helper` (`com.fitchmultz.macuse.helper`): Accessibility for listing, AX observation, actions, and workflow recording; Screen Recording for `screenshot`, `ocr`, and `scope: "display"`; and per-browser Automation for pinned browser navigation and scripted tab URLs.
 
-## Helper build, signing, and stable path
+## Helper installation and updates
 
-On the first native call, `lib/helper-bundle.mjs` compiles `native/*.swift` into `~/Library/Application Support/macuse/bundles/<sha256>/MacuseHelper.app` and atomically installs it at `~/Library/Application Support/macuse/MacuseHelper.app` with `LSUIElement: true` and `.prohibited` activation policy. Override the base directory with `MACUSE_HELPER_DIR` on an APFS or xattr-capable volume.
+The first native call (including `macuse-doctor`) downloads the helper ZIP from public GitHub Releases and checks its SHA-256 hash against the value pinned in the package. The app is signed with Developer ID and has Apple's notarization ticket stapled to it. You don't need Xcode or a signing certificate.
 
-Signing order checks `MACUSE_HELPER_SIGN_IDENTITY`, then the first keychain `Developer ID Application` certificate with `--options runtime`, then the first `Apple Development` certificate with `--options runtime`, and falls back to ad-hoc signing (`-`). Launching the stable path through LaunchServices shares TCC permissions across Pi, Antigravity, the CLI, and MCP clients. Use a persistent signing certificate to avoid re-prompts across rebuilds.
+Pi, Antigravity, the CLI, and MCP clients share `~/Library/Application Support/macuse/MacuseHelper.app` and its macOS permissions. Set `MACUSE_HELPER_DIR` to override the base directory. A package update that changes the pinned helper release triggers a download on next use. If download or verification fails, the call fails and the existing installation stays intact. `macuse` won't run an older release or compile a fallback.
+
+### Building from source (developers only)
+
+To test changes to `native/*.swift`, install Xcode Command Line Tools (`xcode-select --install`) for Swift and explicitly set `MACUSE_HELPER_SIGN_IDENTITY` to a local signing identity or `-` for ad-hoc signing. Use a separate `MACUSE_HELPER_DIR` to keep development builds away from the release app. Unset `MACUSE_HELPER_SIGN_IDENTITY` to return to signed releases.
 
 ## Granting macOS permissions
 
@@ -61,8 +65,9 @@ session.setActiveToolsByName(selected);
 
 | Symptom / Error                                        | Fix                                                                                                                                  |
 | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `unable to find utility "swiftc"`                      | Run `xcode-select --install`.                                                                                                        |
+| Helper download failed                                 | Check access to GitHub Releases and retry `node tools/macuse-doctor.mjs`.                                                            |
+| `unable to find utility "swiftc"`                      | Unset `MACUSE_HELPER_SIGN_IDENTITY` for releases. For source builds, run `xcode-select --install`.                                   |
 | `permission_denied` (Accessibility / Screen Recording) | Enable Macuse Helper in System Settings (`macuse-doctor --prompt`), then run `macuse_reset({ restart: true })` for Screen Recording. |
-| Permission re-prompts after rebuilds                   | Keep `MACUSE_HELPER_DIR` fixed and sign with `Apple Development`, `Developer ID Application`, or `MACUSE_HELPER_SIGN_IDENTITY`.      |
+| Permission re-prompts after rebuilds                   | Keep `MACUSE_HELPER_DIR` fixed and use a persistent signing identity instead of ad-hoc signing for source builds.                    |
 | `capture_unavailable`                                  | Unminimize the window or move it onto an active display; scaled thumbnails are rejected.                                             |
-| Read-only diagnostics                                  | `node tools/macuse-doctor.mjs [--out .scratch/doctor] [--json]`.                                                                     |
+| Diagnostics without permission prompts                 | `node tools/macuse-doctor.mjs [--out .scratch/doctor] [--json]`.                                                                     |

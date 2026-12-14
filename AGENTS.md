@@ -9,7 +9,7 @@ Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/s
 ## Canonical paths
 
 - Native Swift helper: `native/*.swift` (`Main.swift`, `Protocol.swift`, `Discovery.swift`, `Accessibility.swift`, `Input.swift`, `Screenshot.swift`, `ScreenshotRaster.swift`, `Observer.swift`, `Wait.swift`, `ClipboardWorkspace.swift`, `Shortcut.swift`, `Recorder.swift`, `RecorderArtifacts.swift`, `BrowserMetadata.swift`, `BrowserScripting.swift`)
-- Helper build, signing, and transport: `lib/helper-bundle.mjs`, `lib/helper-install.swift`, `lib/native-client.mjs`
+- Helper installation, source builds, and transport: `lib/helper-bundle.mjs`, `lib/helper-release.mjs`, `lib/helper-build.mjs`, `lib/helper-install.swift`, `lib/native-client.mjs`
 - Schemas, session, and validation: `lib/tools.mjs`, `lib/macuse-session.mjs`, `lib/session-validation.mjs`, `lib/image-save.mjs`, `lib/pi-images.mjs`
 - Pi extension and TUI renderers: `extensions/macuse.ts`, `extensions/macuse-renderers.ts`, `extensions/macuse-render-utils.ts`
 - CLI, MCP, and diagnostics: `tools/macuse.mjs`, `tools/macuse-mcp.mjs`, `tools/macuse-config.mjs`, `tools/macuse-doctor.mjs`, `tools/validate-macuse.mjs`
@@ -25,5 +25,6 @@ Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/s
 
 ## Verification
 
+- For native changes, [sign, notarize and pin the matching helper release](docs/reference/releasing.md). Never commit signing keys or credentials.
 - Acceptance gate: `npm run check:compat` runs lint, typechecks, unit and offline Swift tests, formatting, policy checks, the Pi host check, and `npm pack --dry-run`.
 - Live native fixture: `npm run validate:live-fixture` skips screenshots and OCR unless `-- --with-capture` is passed.

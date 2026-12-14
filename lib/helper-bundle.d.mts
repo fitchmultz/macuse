@@ -7,7 +7,7 @@ export interface HelperSession {
   setReferenced: (active: boolean) => void;
   close: () => Promise<void>;
 }
-/** Build or reuse the cached helper and return its stable installed bundle path. */
+/** Install or reuse the verified helper at its stable bundle path. */
 export function ensureHelperBundle(): Promise<{
   appPath: string;
   bundleId: string;

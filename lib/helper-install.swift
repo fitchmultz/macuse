@@ -22,7 +22,7 @@ func run(_ path: String, _ arguments: [String]) throws {
     }
 }
 
-func install(cached: String, app: URL, hash: String) throws {
+func install(cached: String, app: URL, hash: String, replace: Bool) throws {
     let base = app.deletingLastPathComponent()
     let lockPath = base.appendingPathComponent(".helper-install.lock").path
     // Keep the lock file in place so every process locks the same inode.
@@ -35,7 +35,9 @@ func install(cached: String, app: URL, hash: String) throws {
     let exists = lstat(app.path, &info) == 0
     guard exists || errno == ENOENT else { throw fileError(app.path) }
     let files = FileManager.default
-    if exists && (info.st_mode & S_IFMT) == S_IFDIR {
+    // A release install has already failed signature verification or version
+    // matching. A leftover stamp on a damaged app must not prevent repair.
+    if !replace && exists && (info.st_mode & S_IFMT) == S_IFDIR {
         var stamp = [UInt8](repeating: 0, count: hash.utf8.count)
         let count = getxattr(app.path, hashAttribute, &stamp, stamp.count, 0, XATTR_NOFOLLOW)
         if count == stamp.count && stamp.elementsEqual(hash.utf8)
@@ -62,12 +64,13 @@ func install(cached: String, app: URL, hash: String) throws {
 }
 
 let args = CommandLine.arguments
-if args.count != 4 {
-    fputs("Usage: helper-install <cached-app> <installed-app> <build-hash>\n", stderr)
+if !(args.count == 4 || (args.count == 5 && args[4] == "--replace"))
+    || URL(fileURLWithPath: args[2]).lastPathComponent != "MacuseHelper.app" {
+    fputs("Usage: helper-install <cached-app> <installed-app> <build-hash> [--replace]\n", stderr)
     exit(2)
 }
 do {
-    try install(cached: args[1], app: URL(fileURLWithPath: args[2]), hash: args[3])
+    try install(cached: args[1], app: URL(fileURLWithPath: args[2]), hash: args[3], replace: args.count == 5)
 } catch {
     fputs("Could not install Macuse Helper: \(error.localizedDescription)\n", stderr)
     exit(1)

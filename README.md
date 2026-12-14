@@ -2,11 +2,13 @@
 
 `macuse` lets coding agents inspect and control native macOS apps, menu bars, notifications, the Dock, and displays without moving the cursor. It dispatches actions in the background whenever macOS Accessibility allows so it does not steal focus from the window you are working in. For ordinary web page DOM work, use a browser/CDP tool instead; use `macuse` for native apps, system UI, and browser chrome or dialogs.
 
-On first call, `macuse` compiles and signs a local Swift helper (`MacuseHelper.app`, `com.fitchmultz.macuse.helper`) that drives macOS Accessibility, window-targeted Quartz events, ScreenCaptureKit, and Apple Vision OCR. Launching one stable app bundle through LaunchServices shares a single permission grant across Pi, Google Antigravity (`agy`), the CLI, and MCP clients.
+`MacuseHelper.app` drives macOS Accessibility, window-targeted Quartz events, ScreenCaptureKit, and Apple Vision OCR. Pi, Google Antigravity (`agy`), the CLI, and MCP clients launch the same app and share its macOS permissions.
 
 ## Install
 
-Requires an Apple Silicon Mac on macOS 14.0+ with Xcode Command Line Tools (`xcode-select --install`) and Node.js `24.22.3+` (24.x) or `26.13.1+`.
+Requires an Apple Silicon Mac on macOS 14.0+ and Node.js `24.22.3+` (24.x) or `26.13.1+`. No Xcode or local signing is required.
+
+On first use, `macuse` downloads the signed, notarized helper from GitHub Releases and verifies the ZIP against the SHA-256 hash pinned in the package. It reuses the installed helper until a package update specifies a different helper release.
 
 ### Pi
 
@@ -80,7 +82,7 @@ git clone https://github.com/fitchmultz/macuse.git
 npm ci --prefix ./macuse --ignore-scripts
 cd macuse
 
-# Verify build, signing, and macOS permissions
+# Check helper installation, signing, and macOS permissions
 node tools/macuse-doctor.mjs
 
 # Inspect tool schemas or call a tool once

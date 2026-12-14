@@ -1,0 +1,223 @@
+import assert from "node:assert/strict";
+import { hash } from "node:crypto";
+import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import nodeTest from "node:test";
+import { pathToFileURL } from "node:url";
+import { callbackify } from "node:util";
+import { HELPER_BUNDLE_ID, verify } from "../../lib/helper-release.mjs";
+
+const archive = Buffer.from("offline release bytes");
+const release = {
+  tag: `helper-${"a".repeat(64)}`,
+  sha256: hash("sha256", archive),
+  cdhash: "b".repeat(40),
+};
+const appName = "MacuseHelper.app";
+const executable = join("Contents", "MacOS", "MacuseHelper");
+const installer = join("Contents", "Helpers", "helper-install");
+
+// Redirect only the fixture module's subprocess import. No network or installed app is touched.
+const platform = {
+  /** @param {string} file @param {string[]} args @returns {Promise<void>} */
+  async run(file, args) {
+    assert.fail(`Unexpected command ${file} ${args.join(" ")}`);
+  },
+};
+export const execFile = callbackify(
+  async (/** @type {string} */ file, /** @type {string[]} */ args) => platform.run(file, args),
+);
+
+/** @param {string} dir */
+async function loadRelease(dir) {
+  for (const file of ["helper-release.mjs", "guards.mjs"]) {
+    await copyFile(new URL(`../../lib/${file}`, import.meta.url), join(dir, file));
+  }
+  const url = pathToFileURL(join(dir, "helper-release.mjs")).href;
+  let redirected = false;
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (
+        context.parentURL?.endsWith("/helper-release.mjs") === true &&
+        specifier === "node:child_process"
+      ) {
+        redirected = true;
+        return { url: import.meta.url, shortCircuit: true };
+      }
+      return next(specifier, context);
+    },
+  });
+  try {
+    /** @returns {Promise<typeof import("../../lib/helper-release.mjs")>} */
+    const load = () => import(url);
+    const fixtureModule = await load();
+    assert.equal(redirected, true, "Refusing to run with real subprocesses");
+    return fixtureModule;
+  } finally {
+    hooks.deregister();
+  }
+}
+
+/** @param {string} app @param {string} revision */
+async function writeApp(app, revision) {
+  for (const path of [executable, installer]) {
+    await mkdir(join(app, dirname(path)), { recursive: true });
+    await writeFile(join(app, path), revision, { mode: 0o755 });
+  }
+}
+
+/** @param {string[]} args @param {boolean} nested */
+function checkRequirements(args, nested) {
+  assert.ok(args.includes("--verify") && args.includes("--strict"));
+  const requirement = args.find((arg) => arg.startsWith("-R="));
+  assert.ok(requirement !== undefined);
+  assert.ok(requirement.includes("anchor apple generic"));
+  assert.ok(requirement.includes("certificate 1[field.1.2.840.113635.100.6.2.6] exists"));
+  assert.ok(requirement.includes("certificate leaf[field.1.2.840.113635.100.6.1.13] exists"));
+  assert.ok(requirement.includes('certificate leaf[subject.OU] = "GM4Q87JJ47"'));
+  if (nested) {
+    assert.ok(requirement.includes(`identifier "${HELPER_BUNDLE_ID}.install"`));
+  } else {
+    assert.ok(args.includes("--deep"));
+    assert.ok(requirement.includes(`identifier "${HELPER_BUNDLE_ID}"`));
+    assert.ok(requirement.includes(`cdhash H"${release.cdhash}"`));
+  }
+}
+
+/** @param {import("node:test").TestContext} t @param {{corrupt?:boolean, revision?:string, invalidInstaller?:boolean, loseRace?:boolean}} [options] */
+async function fixture(t, options = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "macuse-release-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const home = join(dir, "helper home");
+  const app = join(home, appName);
+  const manifest = join(dir, "helper-release.json");
+  const { installReleasedHelper } = await loadRelease(dir);
+  await writeFile(manifest, JSON.stringify(release));
+  /** @type {string[]} */
+  const events = [];
+  t.mock.method(
+    platform,
+    "run",
+    async (/** @type {string} */ file, /** @type {string[]} */ args) => {
+      const target = args.at(-1);
+      assert.ok(target !== undefined);
+      if (file === "/usr/bin/curl") {
+        events.push("download");
+        assert.equal(args[0], "-q");
+        assert.ok(args.includes("--fail") && args.includes("--location"));
+        assert.equal(args[args.indexOf("--proto") + 1], "=https");
+        assert.equal(
+          target,
+          `https://github.com/fitchmultz/macuse/releases/download/${release.tag}/MacuseHelper-arm64.zip`,
+        );
+        const zip = args[args.indexOf("--output") + 1];
+        assert.ok(zip !== undefined);
+        await writeFile(zip, options.corrupt === true ? "damaged" : archive);
+      } else if (file === "/usr/bin/ditto") {
+        events.push("extract");
+        assert.deepEqual(args, ["-x", "-k", join(target, "MacuseHelper-arm64.zip"), target]);
+        await writeApp(join(target, appName), options.revision ?? release.cdhash);
+      } else if (file === "/usr/bin/codesign") {
+        const nested = target.endsWith(installer);
+        const installed = target === app || target === join(app, installer);
+        events.push(`${installed ? "installed" : "staged"} ${nested ? "installer" : "app"}`);
+        checkRequirements(args, nested);
+        if (nested && options.invalidInstaller === true) {
+          throw new Error("Installer signature rejected");
+        }
+        if (!nested && (await readFile(join(target, executable), "utf8")) !== release.cdhash) {
+          throw new Error("CDHash mismatch");
+        }
+      } else {
+        events.push("install");
+        const [staged] = args;
+        assert.ok(staged !== undefined);
+        assert.equal(file, join(staged, installer));
+        assert.deepEqual(args, [staged, app, release.sha256, "--replace"]);
+        if (options.loseRace !== true) {
+          await cp(staged, app, { recursive: true });
+        }
+      }
+    },
+  );
+  return { app, home, manifest, events, install: () => installReleasedHelper(home) };
+}
+
+nodeTest(
+  "verify the download before running the installer, then reuse the verified app offline",
+  async (t) => {
+    const { app, home, events, install } = await fixture(t);
+    const result = { appPath: app, bundleId: HELPER_BUNDLE_ID, signingMode: "release" };
+    assert.deepEqual(await install(), result);
+    assert.deepEqual(events, [
+      "download",
+      "extract",
+      "staged app",
+      "staged installer",
+      "install",
+      "installed app",
+      "installed installer",
+    ]);
+    assert.deepEqual(await readdir(home), [appName]);
+    events.length = 0;
+    assert.deepEqual(await install(), result);
+    assert.deepEqual(events, ["installed app", "installed installer"]);
+  },
+);
+
+nodeTest(
+  "replace a mismatched installed app and verify the winner at the stable path",
+  async (t) => {
+    const { app, events, install } = await fixture(t);
+    await writeApp(app, "previous");
+    await install();
+    assert.equal(await readFile(join(app, executable), "utf8"), release.cdhash);
+    assert.deepEqual(events.slice(0, 2), ["installed app", "download"]);
+    assert.deepEqual(events.slice(-3), ["install", "installed app", "installed installer"]);
+  },
+);
+
+nodeTest("reject damaged bytes before extraction and preserve the previous app", async (t) => {
+  const { app, home, events, install } = await fixture(t, { corrupt: true });
+  await writeApp(app, "previous");
+  await assert.rejects(install(), /SHA-256/u);
+  assert.deepEqual(events, ["installed app", "download"]);
+  assert.equal(await readFile(join(app, executable), "utf8"), "previous");
+  assert.deepEqual(await readdir(home), [appName]);
+});
+
+nodeTest("reject a different app even when the archive hash matches", async (t) => {
+  const { home, events, install } = await fixture(t, { revision: "other" });
+  await assert.rejects(install(), /CDHash mismatch/u);
+  assert.deepEqual(events, ["download", "extract", "staged app"]);
+  assert.deepEqual(await readdir(home), []);
+});
+
+nodeTest("do not execute an installer that fails its own signature check", async (t) => {
+  const { app, home, events, install } = await fixture(t, { invalidInstaller: true });
+  await writeApp(app, "previous");
+  await assert.rejects(install(), /Installer signature rejected/u);
+  assert.equal(events.at(-1), "staged installer");
+  assert.equal(await readFile(join(app, executable), "utf8"), "previous");
+  assert.deepEqual(await readdir(home), [appName]);
+});
+
+nodeTest("never return a stale winner even if the installer succeeded", async (t) => {
+  const { app, home, events, install } = await fixture(t, { loseRace: true });
+  await writeApp(app, "previous");
+  await assert.rejects(install(), /CDHash mismatch/u);
+  assert.deepEqual(events.slice(-2), ["install", "installed app"]);
+  assert.deepEqual(await readdir(home), [appName]);
+});
+
+nodeTest("reject malformed pins before invoking platform tools", async (t) => {
+  const { manifest, events, install } = await fixture(t);
+  for (const invalid of [{ tag: "helper-../main" }, { sha256: "" }, { cdhash: '" or always' }]) {
+    await writeFile(manifest, JSON.stringify({ ...release, ...invalid }));
+    await assert.rejects(install(), /Invalid Macuse Helper release manifest/u);
+  }
+  await assert.rejects(verify("unused", '" or always'), /Invalid Macuse Helper CDHash/u);
+  assert.deepEqual(events, []);
+});
