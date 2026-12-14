@@ -26,6 +26,7 @@ let treeChanges = [
   private var invalidated = false
   private(set) var revision: UInt64 = 0
   private(set) var lastAXChange: ContinuousClock.Instant?
+  var hasInstalledWatches: Bool { !installed.isEmpty }
 
   func signal(axChange: Bool = true) {
     guard !invalidated else { return }

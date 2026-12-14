@@ -595,6 +595,7 @@ private func emit(_ response: Object, _ fd: Int32) {
     if let i = args.firstIndex(of: "--socket"), args.indices.contains(i + 1) {
       input = connect(args[i + 1])
       output = input
+      emit(["hello": true, "pid": getpid()], output)
     } else if args.contains("--stdio") {
       input = STDIN_FILENO
       output = STDOUT_FILENO

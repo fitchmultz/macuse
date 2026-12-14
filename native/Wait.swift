@@ -619,6 +619,13 @@ func resolveWaitSnapshots(
     scope: scope, pinnedSnapshot: pinnedSnapshot, branches: resolvedBranches)
 }
 
+let axObserverFallbackPollMs = 1_000
+
+func waitFallbackPollMs(intervalMs: Int, explicitInterval: Bool, hasAXWatches: Bool) -> Int {
+  guard !explicitInterval && hasAXWatches else { return intervalMs }
+  return max(intervalMs, axObserverFallbackPollMs)
+}
+
 @MainActor func waitFor(_ p: Object, _ store: SnapshotStore) async throws -> Object {
   guard let condition = p["condition"] as? Object else {
     throw RPCError(.invalidArgument, "Expected condition object.")
@@ -648,6 +655,7 @@ func resolveWaitSnapshots(
   let clock = ContinuousClock()
   let start = clock.now
   let timeout = try p.int("timeoutMs", 10_000)
+  let explicitInterval = p["intervalMs"] != nil
   let interval = max(50, try p.int("intervalMs", 150))
   guard timeout >= 0 else { throw RPCError(.invalidArgument, "Negative timeout.") }
   let deadline = start.advanced(by: .milliseconds(timeout))
@@ -726,9 +734,12 @@ func resolveWaitSnapshots(
       wake.stopWatchingWorkspace()
     }
     if added { continue }  // Re-read state that may have changed during registration.
+    let fallbackPollMs = waitFallbackPollMs(
+      intervalMs: interval, explicitInterval: explicitInterval,
+      hasAXWatches: wake.hasInstalledWatches)
     try await wake.wait(
       after: revision, notBefore: nextEventProbe,
-      until: min(deadline, probeNow + .milliseconds(interval)))
+      until: min(deadline, probeNow + .milliseconds(fallbackPollMs)))
     nextEventProbe = wake.revision != revision ? clock.now + .milliseconds(interval) : nil
   }
 }

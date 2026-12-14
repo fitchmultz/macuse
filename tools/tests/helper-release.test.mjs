@@ -245,3 +245,27 @@ nodeTest("reject malformed pins before invoking platform tools", async (t) => {
   await assert.rejects(verify("unused", '" or always'), /Invalid Macuse Helper CDHash/u);
   assert.deepEqual(events, []);
 });
+
+nodeTest(
+  "caches verified codesign results by bundle stat fingerprint and invalidates on change",
+  async (t) => {
+    const { app, events, install } = await fixture(t);
+    const codeResources = join(app, "Contents", "_CodeSignature", "CodeResources");
+    await writeApp(app, release.cdhash);
+    await mkdir(dirname(codeResources), { recursive: true });
+    await writeFile(codeResources, "<plist>v1</plist>");
+
+    await install();
+    assert.deepEqual(events, ["installed app", "installed installer"]);
+
+    // Second call with unchanged binary, installer, and CodeResources skips codesign completely.
+    events.length = 0;
+    await install();
+    assert.deepEqual(events, []);
+
+    // Modifying CodeResources invalidates the verification cache.
+    await writeFile(codeResources, "<plist>v2-modified</plist>");
+    await install();
+    assert.deepEqual(events, ["installed app", "installed installer"]);
+  },
+);

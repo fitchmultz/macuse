@@ -17,7 +17,7 @@ export function restoreMacuseImages(
   retained: Map<string, AgentMessage>,
   model: ModelLike | null | undefined,
 ): unknown;
-export function macuseImageIndex(): {
+export function macuseImageIndex(options?: { maxRetained?: number }): {
   reset: () => void;
   messageEnd: (
     message: AgentMessage,

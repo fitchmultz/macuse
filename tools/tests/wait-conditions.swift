@@ -16,7 +16,23 @@ import AppKit
     try checkWaitProbeDeadlineSettlement()
     try await checkCaptureCancellation()
     try await checkMultiPredicateTreeAndDeadlines()
+    checkFallbackPollBackoff()
     print("Passed window_title, window_url, anyOf validation, and single-pass multi-predicate waits")
+  }
+
+  private static func checkFallbackPollBackoff() {
+    precondition(
+      waitFallbackPollMs(intervalMs: 150, explicitInterval: false, hasAXWatches: true) == 1_000,
+      "AXObserver active without explicit intervalMs must back off fallback poll to 1000ms")
+    precondition(
+      waitFallbackPollMs(intervalMs: 150, explicitInterval: false, hasAXWatches: false) == 150,
+      "Fallback poll stays fast when AXObserver has no installed watches")
+    precondition(
+      waitFallbackPollMs(intervalMs: 150, explicitInterval: true, hasAXWatches: true) == 150,
+      "Explicit caller intervalMs must be preserved even when AXObserver is active")
+    precondition(
+      waitFallbackPollMs(intervalMs: 2_500, explicitInterval: false, hasAXWatches: true) == 2_500,
+      "Fallback poll never shortens an interval above 1000ms")
   }
 
   private static func checkCaptureCancellation() async throws {
