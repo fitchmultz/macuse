@@ -1602,6 +1602,95 @@ nodeTest(
 );
 
 nodeTest(
+  "Responses restores exact grouped and interleaved layouts without moving captions",
+  async () => {
+    const note = formatDimensionNote(resized) ?? "";
+    const message = structuredClone(entry.message);
+    message.content = [
+      text("Before"),
+      image(resizedData),
+      text(note),
+      text("After"),
+      text("After"),
+      image(smallBytes),
+      image(resizedData),
+      text(note),
+      text("Footer"),
+    ];
+    message.details = {
+      macuse: {
+        originalContent: [
+          text("Before"),
+          image(originalBytes),
+          text("After"),
+          text("After"),
+          image(smallBytes),
+          image(originalBytes),
+          text("Footer"),
+        ],
+      },
+    };
+    await retainMacuseOriginals(message);
+    // A resume starts from the compact record, not the original tool result.
+    const saved = structuredClone(message);
+    await retainMacuseOriginals(saved);
+    const retained = new Map([["call_one", saved]]);
+    const model = { id: "gpt-6.3-astra", api: "openai-responses", input: ["text", "image"] };
+    /** @param {string} value */
+    const caption = (value) => ({ type: "input_text", text: value });
+    /** @param {string} bytes */
+    const picture = (bytes) => ({
+      type: "input_image",
+      detail: "auto",
+      image_url: `data:image/png;base64,${bytes}`,
+    });
+    const preview = picture(resizedData);
+    const full = picture(originalBytes);
+    const small = picture(smallBytes);
+    const before = caption("Before");
+    const between = caption(`${note}\nAfter\nAfter`);
+    const end = caption(`${note}\nFooter`);
+    const ordered = [before, preview, between, small, preview, end];
+    const grouped = [
+      caption(`Before\n${note}\nAfter\nAfter\n${note}\nFooter`),
+      preview,
+      small,
+      preview,
+    ];
+    /** @param {unknown[]} blocks */
+    const restore = (blocks) =>
+      restoreMacuseImages(
+        { input: [{ type: "function_call_output", call_id: "call_one", output: blocks }] },
+        retained,
+        model,
+      );
+    assert.deepEqual(pick(restore(ordered), "input", 0, "output"), [
+      before,
+      full,
+      caption("After\nAfter"),
+      small,
+      full,
+      caption("Footer"),
+    ]);
+    assert.deepEqual(pick(restore(grouped), "input", 0, "output"), [
+      caption("Before\nAfter\nAfter\nFooter"),
+      full,
+      small,
+      full,
+    ]);
+    for (const edited of [
+      [before, preview, small, between, preview, end],
+      [before, preview, between, preview, small, end],
+      [before, preview, between, small, preview, end, end],
+      [before, preview, between, small, preview, caption("Footer")],
+      [before, preview, between, small, preview, { ...end, extra: true }],
+    ]) {
+      assert.equal(restore(edited), undefined);
+    }
+  },
+);
+
+nodeTest(
   "image hook does no non-target history work and reconciles only target appends across lifecycle and edits",
   mac,
   async () => {
@@ -1748,6 +1837,16 @@ nodeTest(
     assert.equal(projections, 1);
     assert.equal(reads, 0, "unchanged requests are independent of journal size");
     assert.equal(await request([]), undefined, "a filtered output cannot return via the cache");
+    const moved = {
+      ...entry.message,
+      content: [
+        text("Observed"),
+        text(formatDimensionNote(resized) ?? ""),
+        image(resizedData),
+        image(smallBytes),
+      ],
+    };
+    assert.equal(await request([moved]), undefined, "a moved note changes the snapshot");
     const edited = { ...entry.message, content: [text("redacted"), ...normalized.slice(1)] };
     assert.equal(
       await request([edited]),
