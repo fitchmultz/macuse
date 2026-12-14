@@ -8,6 +8,8 @@ import { firstText, markdownTable, runCommand, VERSION, writeJsonFile } from "./
 
 /** @typedef {{ name: string, status: "pass" | "fail" | "skip", summary: string }} Check */
 
+const sourceIdentity = process.env.MACUSE_HELPER_SIGN_IDENTITY?.trim() ?? "";
+
 /** @param {unknown} error */
 const errorMessage = (error) => (error instanceof Error ? error.message : String(error));
 
@@ -50,7 +52,7 @@ function bundleChecks({ bundlePath, signingMode }) {
   if (bundlePath === undefined) {
     return [
       check(
-        "MacuseHelper.app build",
+        "MacuseHelper.app installation",
         false,
         "The helper bundle was not available. See the ping error.",
       ),
@@ -61,11 +63,14 @@ function bundleChecks({ bundlePath, signingMode }) {
     "--strict",
     bundlePath,
   ]);
-  const identity = signingMode === "adhoc" ? "ad-hoc" : (signingMode ?? "unknown identity");
   if (signing.status === "pass") {
-    signing.summary = `Valid signature (${identity}).`;
+    const identity = sourceIdentity === "-" ? "ad-hoc" : "configured identity";
+    signing.summary =
+      signingMode === "release"
+        ? "Valid Developer ID release signature."
+        : `Valid signature (${identity}).`;
   }
-  return [check("MacuseHelper.app build", true, bundlePath), signing];
+  return [check("MacuseHelper.app installation", true, bundlePath), signing];
 }
 
 /** @param {Record<string, unknown>} reply @returns {Check[]} */
@@ -179,16 +184,18 @@ async function nativeChecks(prompt) {
   if (!isMac) {
     return checks;
   }
-  const compiler = commandCheck("Swift compiler (xcrun swiftc)", "/usr/bin/xcrun", [
-    "--find",
-    "swiftc",
-  ]);
   checks.push(
     check("Apple silicon", process.arch === "arm64", `Node architecture: ${process.arch}.`),
-    compiler,
   );
-  if (compiler.status === "fail") {
-    return checks;
+  if (sourceIdentity !== "") {
+    const compiler = commandCheck("Swift compiler (xcrun swiftc)", "/usr/bin/xcrun", [
+      "--find",
+      "swiftc",
+    ]);
+    checks.push(compiler);
+    if (compiler.status === "fail") {
+      return checks;
+    }
   }
   const native = new NativeClient();
   try {
@@ -238,7 +245,7 @@ async function main() {
   });
   if (values.help === true) {
     process.stdout.write(
-      `macuse doctor ${VERSION}\n\nUsage: macuse-doctor [--out <dir>] [--json] [--prompt]\n\nChecks the native MacuseHelper.app without changing app state or privacy settings.\n--prompt requests macOS Accessibility, Screen Recording, and Automation permissions for running supported browsers.\n`,
+      `macuse doctor ${VERSION}\n\nUsage: macuse-doctor [--out <dir>] [--json] [--prompt]\n\nInstalls or updates MacuseHelper.app if needed, then checks signing and permissions without prompting.\n--prompt requests macOS Accessibility, Screen Recording, and Automation permissions for running supported browsers.\n`,
     );
     return;
   }

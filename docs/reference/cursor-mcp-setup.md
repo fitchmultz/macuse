@@ -46,6 +46,8 @@ Flags include `--out <path>` to create or merge `mcpServers.<name>` into an exis
 }
 ```
 
-Optional `env` overrides include `MACUSE_HELPER_DIR` for the helper cache and installed bundle directory, and `MACUSE_HELPER_SIGN_IDENTITY` for the code-signing identity. Ensure `command` points to Node `24.22.3+` (24.x) or `26.13.1+`, keep the checkout at its configured path, and restart the MCP server after updating code, dependencies, or `native/*.swift`.
+The server downloads and verifies the signed helper on first use. Set `MACUSE_HELPER_DIR` in `env` to change its installation directory. Leave `MACUSE_HELPER_SIGN_IDENTITY` unset unless you are [building from source](local-install.md#building-from-source-developers-only).
+
+Ensure `command` points to Node `24.22.3+` (24.x) or `26.13.1+`, keep the checkout at its configured path, and restart the MCP server after updating code, dependencies, or `native/*.swift`.
 
 See the [agent usage skill](../../skills/macuse/SKILL.md) for action ordering and authorization rules.

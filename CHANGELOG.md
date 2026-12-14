@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Download and verify a signed, notarized Macuse Helper on first use and when a package update changes the helper release. Xcode Command Line Tools and local signing are now only needed for source builds (MAC-243).
 - Request Accessibility, Screen Recording, and per-browser Automation on first relevant use across Pi, Antigravity, CLI, and MCP clients. Installation and read-only permission checks stay quiet (MAC-242).
 - Keep `tool_search` off when Fitch Pi reloads or restores a session that had it disabled (PIF-362).
 - Restore full-resolution screenshots when Pi sends captions beside images, preserving the order in signed Responses history.
