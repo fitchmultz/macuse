@@ -86,7 +86,7 @@ nodeTest("macuse-mcp defers MacuseSession import until CallToolRequestSchema", a
 });
 
 nodeTest(
-  "pi-images restores ordered and grouped wire payloads via SHA-256 digest and bounds retained map size",
+  "pi-images restores ordered and grouped wire payloads via zero-concat matching and preserves all retained entries for prompt-cache stability",
   () => {
     const imgA = Buffer.from("resized-png-payload-a").toString("base64");
     const origA = Buffer.from("original-full-res-payload-a").toString("base64");
@@ -134,7 +134,7 @@ nodeTest(
       { type: "input_text", text: "Footer" },
     ]);
 
-    // Grouped layout (all text before image) must also match via SHA-256 digest.
+    // Grouped layout (all text before image) must also match via direct prefix/suffix comparison.
     const groupedPayload = {
       input: [
         {
@@ -153,8 +153,8 @@ nodeTest(
       { type: "input_image", detail: "auto", image_url: `data:image/png;base64,${origA}` },
     ]);
 
-    // Tampered image_url or extra keys must fail closed (return undefined).
-    const tampered = {
+    // Tampered image_url, mismatched prefix/length, or extra keys must fail closed.
+    const tamperedExtraKey = {
       input: [
         {
           type: "function_call_output",
@@ -172,31 +172,50 @@ nodeTest(
         },
       ],
     };
-    assert.equal(restoreMacuseImages(tampered, retained, model), undefined);
+    assert.equal(restoreMacuseImages(tamperedExtraKey, retained, model), undefined);
 
-    // Bounded retained map evicts oldest entries beyond maxRetained.
-    const index = macuseImageIndex({ maxRetained: 2 });
+    const tamperedPrefix = {
+      input: [
+        {
+          type: "function_call_output",
+          call_id: "call_1",
+          output: [
+            { type: "input_text", text: "Caption" },
+            { type: "input_image", detail: "auto", image_url: `data:image/jpeg;base64,${imgA}` },
+            { type: "input_text", text: `${noteA}\nFooter` },
+          ],
+        },
+      ],
+    };
+    assert.equal(restoreMacuseImages(tamperedPrefix, retained, model), undefined);
+
+    // Retained index keeps >64 live session messages without evicting the prompt-cache prefix.
+    const index = macuseImageIndex();
     const sm = SessionManager.inMemory();
-    /** @param {string} id @returns {Parameters<typeof sm.appendMessage>[0]} */
-    const makeMsg = (id) => ({
-      role: "toolResult",
-      toolName: "macuse_observe",
-      toolCallId: id,
-      timestamp: 1,
-      isError: false,
-      content: [{ type: "image", mimeType: "image/png", data: imgA }],
-      details: {},
-    });
-    const m1 = makeMsg("call_old");
-    const m2 = makeMsg("call_mid");
-    const m3 = makeMsg("call_new");
-    sm.appendMessage(m1);
-    sm.appendMessage(m2);
-    sm.appendMessage(m3);
-    const selected = index.select(sm, [m1, m2, m3]);
+    /** @type {Array<Parameters<typeof sm.appendMessage>[0]>} */
+    const messages = [];
+    for (let i = 0; i < 70; i++) {
+      /** @type {Parameters<typeof sm.appendMessage>[0]} */
+      const msg = {
+        role: "toolResult",
+        toolName: "macuse_observe",
+        toolCallId: `call_${String(i)}`,
+        timestamp: i + 1,
+        isError: false,
+        content: [{ type: "image", mimeType: "image/png", data: imgA }],
+        details: {},
+      };
+      sm.appendMessage(msg);
+      messages.push(msg);
+    }
+    const selected = index.select(sm, messages);
     assert.ok(selected instanceof Map);
-    assert.equal(selected.has("call_old"), false, "oldest entry must be evicted past maxRetained");
-    assert.equal(selected.has("call_mid"), true);
-    assert.equal(selected.has("call_new"), true);
+    assert.equal(selected.size, 70);
+    assert.equal(
+      selected.has("call_0"),
+      true,
+      "earliest retained entry must stay for prefix cache",
+    );
+    assert.equal(selected.has("call_69"), true);
   },
 );
