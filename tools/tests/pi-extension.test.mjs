@@ -1718,6 +1718,39 @@ nodeTest(
   },
 );
 
+nodeTest("only a verified resize note is removed when a caption has the same text", async () => {
+  const note = formatDimensionNote(resized) ?? "";
+  const preview = image(resizedData);
+  const caption = text(note);
+  const message = structuredClone(entry.message);
+  message.details = { macuse: { originalContent: [image(originalBytes), caption] } };
+  for (const content of [
+    [preview, text("edited"), caption],
+    [preview, caption],
+    [caption, preview, caption],
+  ]) {
+    const changed = { ...structuredClone(message), content };
+    await retainMacuseOriginals(changed);
+    assert.equal(pick(changed, "details", "macuse", "originalImages"), undefined);
+  }
+  message.content = [preview, text(note), caption];
+  await retainMacuseOriginals(message);
+  const payload = {
+    input: [
+      {
+        type: "function_call_output",
+        call_id: "call_one",
+        output: [output[1], { type: "input_text", text: `${note}\n${note}` }],
+      },
+    ],
+  };
+  const retained = new Map([["call_one", message]]);
+  const model = { id: "gpt-6.3-astra", api: "openai-responses", input: ["text", "image"] };
+  const restored = restoreMacuseImages(payload, retained, model);
+  assert.deepEqual(pick(restored, "input", 0, "output", 1), { type: "input_text", text: note });
+  assert.equal(restoreMacuseImages(restored, retained, model), undefined);
+});
+
 nodeTest(
   "image hook does no non-target history work and reconciles only target appends across lifecycle and edits",
   mac,
