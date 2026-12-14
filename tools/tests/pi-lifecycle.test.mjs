@@ -535,6 +535,26 @@ nodeTest(
 );
 
 nodeTest(
+  "macuse preserves inactive tool_search on working-session restore only",
+  mac,
+  async (t) => {
+    const f = await fixture(t, {
+      extensionFactories: [createToolSearchExtension()],
+      sessionStartEvent: {
+        type: "session_start",
+        reason: "startup",
+        restoredFromWorkingSession: true,
+      },
+    });
+    assert.ok(f.session.getToolDefinition("tool_search"));
+    assert.ok(!f.session.getActiveToolNames().includes("tool_search"));
+    await f.session.reload();
+    assert.ok(f.session.getActiveToolNames().includes("tool_search"));
+    assert.deepEqual(f.errors, []);
+  },
+);
+
+nodeTest(
   "tool_search delivers recorder guidance in the next model call when no macuse tool started active",
   mac,
   async (t) => {
