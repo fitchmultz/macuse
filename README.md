@@ -46,7 +46,7 @@ To check permissions without prompting, run `node tools/macuse-doctor.mjs --json
 
 ## How background control works
 
-Every window observation returns a `windowId` and `snapshotId` pinned to the target's PID, process birth token, `AXUIElement`, document, and frame. Stale or drifted snapshots fail before dispatch.
+Every window observation returns a `windowId` and `snapshotId` pinned to the target's PID, process birth token, `AXUIElement`, document, and frame. Stale or drifted snapshots fail before dispatch. After 5 minutes of inactivity with no active recording, the client stops `MacuseHelper.app` (clearing in-memory `SnapshotStore` refs) and relaunches it automatically on the next tool call—call `macuse_observe` again to obtain fresh refs (set `MACUSE_IDLE_TIMEOUT_MS` to customize, or `0` to disable).
 
 Actions step up only when needed:
 
