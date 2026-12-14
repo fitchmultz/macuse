@@ -70,6 +70,7 @@ function png(width, height) {
 const content = [
   { type: "text", text: "Controlled synthetic image" },
   { type: "image", mimeType: "image/png", data: png(4000, 3000) },
+  { type: "text", text: "Observation footer" },
 ];
 
 const details = {
@@ -544,6 +545,37 @@ try {
     assert.equal(outputImage.image_url, `data:image/png;base64,${originalImage.data}`);
     assert.equal(outputImage.detail, "auto");
     assert.equal(JSON.stringify(output).includes("displayed at"), false);
+    const signature = fauxAssistantMessage({
+      type: "thinking",
+      thinking: "",
+      thinkingSignature: JSON.stringify({
+        type: "reasoning",
+        id: "rs_fixture",
+        summary: [],
+        encrypted_content: "signed",
+      }),
+    });
+    // A signed history comes from this adapter. Foreign calls get new item IDs.
+    const identity = { api, provider, model: current.id };
+    const history = messages.map((message) =>
+      message.role === "assistant" ? { ...message, ...identity } : message,
+    );
+    const signed = { ...signature, ...identity };
+    const grouped = await send(adapter, current, auth, [...history, signed]);
+    assert.deepEqual(itemBlocks(callOutputItem(grouped)), [
+      { type: "input_text", text: "Controlled synthetic image\nObservation footer" },
+      outputImage,
+    ]);
+    const ordered = {
+      ...signed,
+      openaiResponsesReplay: {
+        contentLength: 1,
+        timingItems: [],
+        interleavedToolOutputs: [call.id],
+      },
+    };
+    const replay = await send(adapter, current, auth, [...history, ordered]);
+    assert.deepEqual(itemBlocks(callOutputItem(replay)), itemBlocks(output));
     const redactedItem = callOutputItem(payload, "call_redacted");
     const redactedImage = itemBlocks(redactedItem).find((part) => part.type === "input_image");
     if (redactedImage === undefined) {

@@ -94,12 +94,15 @@ const mac = { skip: process.platform !== "darwin" };
  *     emit: (channel: string, data: unknown) => void,
  *   },
  *   getActiveTools: () => string[],
- *   getAllTools: () => { name: string, reachesTools?: unknown }[],
+ *   getAllTools: () => { name: string, reachesTools?: unknown, deactivated?: true }[],
+ *   setActiveTools: (names: string[]) => void,
  * }} PiApiMock
  */
 
 /** @param {ReturnType<PiApiMock["getAllTools"]>} [availableTools] */
 export function extensionFixture(availableTools = []) {
+  /** @type {string[]} */
+  let active = [];
   /** @type {Map<string, RegisteredToolMock>} */
   const tools = new Map();
   /** @type {Map<string, ExtensionHandlerMock>} The last handler registered for each event. */
@@ -140,12 +143,37 @@ export function extensionFixture(availableTools = []) {
       handlers.set(name, handler);
     },
     events,
-    getActiveTools: () => [],
+    getActiveTools: () => active,
     getAllTools: () => availableTools,
+    setActiveTools(names) {
+      active = names;
+    },
   };
   extension(pi);
-  return { tools, handlers, commands, events };
+  return { tools, handlers, commands, events, getActiveTools: pi.getActiveTools };
 }
+
+nodeTest(
+  "macuse respects a deactivated gateway before a branch records the removal",
+  mac,
+  async () => {
+    const search = { name: "tool_search", reachesTools: true };
+    const f = extensionFixture([{ name: "macuse_record_start" }, { ...search, deactivated: true }]);
+    const ctx = { sessionManager: { getBranch: () => [] } };
+    const start = f.handlers.get("session_start");
+    const tree = f.handlers.get("session_tree");
+    assert.ok(start && tree);
+    await start(
+      { type: "session_start", reason: "startup", restoredFromWorkingSession: true },
+      ctx,
+    );
+    assert.deepEqual(f.getActiveTools(), []);
+    await start({ type: "session_start", reason: "reload" }, ctx);
+    assert.deepEqual(f.getActiveTools(), []);
+    await tree({ type: "session_tree" }, ctx);
+    assert.deepEqual(f.getActiveTools(), []);
+  },
+);
 
 nodeTest("macuse defers images when restoring branch tool state", mac, async (t) => {
   const f = extensionFixture([
@@ -1602,6 +1630,128 @@ nodeTest(
 );
 
 nodeTest(
+  "Responses restores exact grouped and interleaved layouts without moving captions",
+  async () => {
+    const note = formatDimensionNote(resized) ?? "";
+    const message = structuredClone(entry.message);
+    message.content = [
+      text("Before"),
+      image(resizedData),
+      text(note),
+      text("After"),
+      text("After"),
+      image(smallBytes),
+      image(resizedData),
+      text(note),
+      text("Footer"),
+    ];
+    message.details = {
+      macuse: {
+        originalContent: [
+          text("Before"),
+          image(originalBytes),
+          text("After"),
+          text("After"),
+          image(smallBytes),
+          image(originalBytes),
+          text("Footer"),
+        ],
+      },
+    };
+    await retainMacuseOriginals(message);
+    // A resume starts from the compact record, not the original tool result.
+    const saved = structuredClone(message);
+    await retainMacuseOriginals(saved);
+    const retained = new Map([["call_one", saved]]);
+    const model = { id: "gpt-6.3-astra", api: "openai-responses", input: ["text", "image"] };
+    /** @param {string} value */
+    const caption = (value) => ({ type: "input_text", text: value });
+    /** @param {string} bytes */
+    const picture = (bytes) => ({
+      type: "input_image",
+      detail: "auto",
+      image_url: `data:image/png;base64,${bytes}`,
+    });
+    const preview = picture(resizedData);
+    const full = picture(originalBytes);
+    const small = picture(smallBytes);
+    const before = caption("Before");
+    const between = caption(`${note}\nAfter\nAfter`);
+    const end = caption(`${note}\nFooter`);
+    const ordered = [before, preview, between, small, preview, end];
+    const grouped = [
+      caption(`Before\n${note}\nAfter\nAfter\n${note}\nFooter`),
+      preview,
+      small,
+      preview,
+    ];
+    /** @param {unknown[]} blocks */
+    const restore = (blocks) =>
+      restoreMacuseImages(
+        { input: [{ type: "function_call_output", call_id: "call_one", output: blocks }] },
+        retained,
+        model,
+      );
+    assert.deepEqual(pick(restore(ordered), "input", 0, "output"), [
+      before,
+      full,
+      caption("After\nAfter"),
+      small,
+      full,
+      caption("Footer"),
+    ]);
+    assert.deepEqual(pick(restore(grouped), "input", 0, "output"), [
+      caption("Before\nAfter\nAfter\nFooter"),
+      full,
+      small,
+      full,
+    ]);
+    for (const edited of [
+      [before, preview, small, between, preview, end],
+      [before, preview, between, preview, small, end],
+      [before, preview, between, small, preview, end, end],
+      [before, preview, between, small, preview, caption("Footer")],
+      [before, preview, between, small, preview, { ...end, extra: true }],
+    ]) {
+      assert.equal(restore(edited), undefined);
+    }
+  },
+);
+
+nodeTest("only a verified resize note is removed when a caption has the same text", async () => {
+  const note = formatDimensionNote(resized) ?? "";
+  const preview = image(resizedData);
+  const caption = text(note);
+  const message = structuredClone(entry.message);
+  message.details = { macuse: { originalContent: [image(originalBytes), caption] } };
+  for (const content of [
+    [preview, text("edited"), caption],
+    [preview, caption],
+    [caption, preview, caption],
+  ]) {
+    const changed = { ...structuredClone(message), content };
+    await retainMacuseOriginals(changed);
+    assert.equal(pick(changed, "details", "macuse", "originalImages"), undefined);
+  }
+  message.content = [preview, text(note), caption];
+  await retainMacuseOriginals(message);
+  const payload = {
+    input: [
+      {
+        type: "function_call_output",
+        call_id: "call_one",
+        output: [output[1], { type: "input_text", text: `${note}\n${note}` }],
+      },
+    ],
+  };
+  const retained = new Map([["call_one", message]]);
+  const model = { id: "gpt-6.3-astra", api: "openai-responses", input: ["text", "image"] };
+  const restored = restoreMacuseImages(payload, retained, model);
+  assert.deepEqual(pick(restored, "input", 0, "output", 1), { type: "input_text", text: note });
+  assert.equal(restoreMacuseImages(restored, retained, model), undefined);
+});
+
+nodeTest(
   "image hook does no non-target history work and reconciles only target appends across lifecycle and edits",
   mac,
   async () => {
@@ -1748,6 +1898,16 @@ nodeTest(
     assert.equal(projections, 1);
     assert.equal(reads, 0, "unchanged requests are independent of journal size");
     assert.equal(await request([]), undefined, "a filtered output cannot return via the cache");
+    const moved = {
+      ...entry.message,
+      content: [
+        text("Observed"),
+        text(formatDimensionNote(resized) ?? ""),
+        image(resizedData),
+        image(smallBytes),
+      ],
+    };
+    assert.equal(await request([moved]), undefined, "a moved note changes the snapshot");
     const edited = { ...entry.message, content: [text("redacted"), ...normalized.slice(1)] };
     assert.equal(
       await request([edited]),

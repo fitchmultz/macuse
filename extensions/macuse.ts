@@ -163,9 +163,15 @@ const toolSearchRemovedOnBranch = (manager: DeferredBranchManager): boolean => {
 };
 
 const activateToolSearch = (pi: ExtensionAPI, ctx: ExtensionContext): void => {
+  if (deferredToolsReachable(pi)) {
+    return;
+  }
+  const search = pi.getAllTools().find((tool) => tool.name === "tool_search");
+  // Fitch Pi reports explicit removals even before the next branch entry.
   if (
-    !deferredToolsReachable(pi) &&
-    pi.getAllTools().some((tool) => tool.name === "tool_search" && isToolGateway(tool)) &&
+    search !== undefined &&
+    isToolGateway(search) &&
+    !("deactivated" in search && search.deactivated === true) &&
     !toolSearchRemovedOnBranch(ctx.sessionManager)
   ) {
     pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);
