@@ -535,7 +535,7 @@ nodeTest(
 );
 
 nodeTest(
-  "macuse preserves inactive tool_search on working-session restore only",
+  "macuse recovers an eligible tool_search even when a working session predates discovery",
   mac,
   async (t) => {
     const f = await fixture(t, {
@@ -547,7 +547,7 @@ nodeTest(
       },
     });
     assert.ok(f.session.getToolDefinition("tool_search"));
-    assert.ok(!f.session.getActiveToolNames().includes("tool_search"));
+    assert.ok(f.session.getActiveToolNames().includes("tool_search"));
     await f.session.reload();
     assert.ok(f.session.getActiveToolNames().includes("tool_search"));
     assert.deepEqual(f.errors, []);

@@ -94,12 +94,15 @@ const mac = { skip: process.platform !== "darwin" };
  *     emit: (channel: string, data: unknown) => void,
  *   },
  *   getActiveTools: () => string[],
- *   getAllTools: () => { name: string, reachesTools?: unknown }[],
+ *   getAllTools: () => { name: string, reachesTools?: unknown, deactivated?: true }[],
+ *   setActiveTools: (names: string[]) => void,
  * }} PiApiMock
  */
 
 /** @param {ReturnType<PiApiMock["getAllTools"]>} [availableTools] */
 export function extensionFixture(availableTools = []) {
+  /** @type {string[]} */
+  let active = [];
   /** @type {Map<string, RegisteredToolMock>} */
   const tools = new Map();
   /** @type {Map<string, ExtensionHandlerMock>} The last handler registered for each event. */
@@ -140,12 +143,37 @@ export function extensionFixture(availableTools = []) {
       handlers.set(name, handler);
     },
     events,
-    getActiveTools: () => [],
+    getActiveTools: () => active,
     getAllTools: () => availableTools,
+    setActiveTools(names) {
+      active = names;
+    },
   };
   extension(pi);
-  return { tools, handlers, commands, events };
+  return { tools, handlers, commands, events, getActiveTools: pi.getActiveTools };
 }
+
+nodeTest(
+  "macuse respects a deactivated gateway before a branch records the removal",
+  mac,
+  async () => {
+    const search = { name: "tool_search", reachesTools: true };
+    const f = extensionFixture([{ name: "macuse_record_start" }, { ...search, deactivated: true }]);
+    const ctx = { sessionManager: { getBranch: () => [] } };
+    const start = f.handlers.get("session_start");
+    const tree = f.handlers.get("session_tree");
+    assert.ok(start && tree);
+    await start(
+      { type: "session_start", reason: "startup", restoredFromWorkingSession: true },
+      ctx,
+    );
+    assert.deepEqual(f.getActiveTools(), []);
+    await start({ type: "session_start", reason: "reload" }, ctx);
+    assert.deepEqual(f.getActiveTools(), []);
+    await tree({ type: "session_tree" }, ctx);
+    assert.deepEqual(f.getActiveTools(), []);
+  },
+);
 
 nodeTest("macuse defers images when restoring branch tool state", mac, async (t) => {
   const f = extensionFixture([

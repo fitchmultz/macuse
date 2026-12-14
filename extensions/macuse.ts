@@ -163,9 +163,15 @@ const toolSearchRemovedOnBranch = (manager: DeferredBranchManager): boolean => {
 };
 
 const activateToolSearch = (pi: ExtensionAPI, ctx: ExtensionContext): void => {
+  if (deferredToolsReachable(pi)) {
+    return;
+  }
+  const search = pi.getAllTools().find((tool) => tool.name === "tool_search");
+  // Fitch Pi reports explicit removals even before the next branch entry.
   if (
-    !deferredToolsReachable(pi) &&
-    pi.getAllTools().some((tool) => tool.name === "tool_search" && isToolGateway(tool)) &&
+    search !== undefined &&
+    isToolGateway(search) &&
+    !("deactivated" in search && search.deactivated === true) &&
     !toolSearchRemovedOnBranch(ctx.sessionManager)
   ) {
     pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);
@@ -235,17 +241,12 @@ const attachSessionLifecycle = (
     images.resetImages();
     return runtime.stop();
   };
-  const changedBranch = async (ctx: ExtensionContext): Promise<void> => {
+  const changedBranch = async (_event: unknown, ctx: ExtensionContext): Promise<void> => {
     await reset();
     activateToolSearch(pi, ctx);
   };
-  // A working session can restore a deactivation before it appears in the branch.
-  pi.on("session_start", (event, ctx) =>
-    "restoredFromWorkingSession" in event && event.restoredFromWorkingSession === true
-      ? reset()
-      : changedBranch(ctx),
-  );
-  pi.on("session_tree", (_event, ctx) => changedBranch(ctx));
+  pi.on("session_start", changedBranch);
+  pi.on("session_tree", changedBranch);
   pi.on("session_shutdown", reset);
 };
 

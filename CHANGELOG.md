@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Keep `tool_search` off when Fitch Pi restores a working session that had it disabled (PIF-362).
+- Keep `tool_search` off when Fitch Pi reloads or restores a session that had it disabled (PIF-362).
 - Restore full-resolution screenshots when Pi sends captions beside images, preserving the order in signed Responses history.
 - Speed up cold Pi startup on hosts that load TypeScript natively (MAC-241).
 - Keep listing and observing windows responsive during a wait. Actions still run in order (MAC-240).
