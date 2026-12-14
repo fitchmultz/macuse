@@ -47,9 +47,6 @@ final class CaptureCompletion: @unchecked Sendable {
 func screenshot(
   _ p: Object, _ window: NativeWindow?, crop: CGRect? = nil, marks: [ScreenshotMark]? = nil
 ) async throws -> Object {
-  guard CGPreflightScreenCaptureAccess() else {
-    throw RPCError(.permissionDenied, "Screen Recording access is required for Macuse Helper.")
-  }
   if window?.minimized == true {
     throw RPCError(.captureUnavailable, "Cannot capture a minimized window.")
   }
@@ -57,6 +54,11 @@ func screenshot(
   guard maxSize > 0 else { throw RPCError(.invalidArgument, "maxImageDimension must be positive.") }
   let display: CGDirectDisplayID =
     try p["displayId"] == nil ? CGMainDisplayID() : p.integer("displayId")
+  guard PermissionPrompt.onUse.screenCapture() else {
+    throw RPCError(
+      .permissionDenied,
+      "Enable Macuse Helper in System Settings > Privacy & Security > Screen & System Audio Recording, then call macuse_reset({ restart: true }).")
+  }
   let raster = try await CaptureCompletion.capture { completion in
     SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) {
       content, error in

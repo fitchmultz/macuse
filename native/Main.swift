@@ -416,15 +416,14 @@ private let actionChanges =
 
 @MainActor func list(_ p: Object) async throws -> Object {
   let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(p))
-  var access = try permissions(
-    promptAccessibility: p.flag("promptAccessibility"),
-    promptScreenCapture: p.flag("promptScreenCapture"))
   let discovery = Discovery()
   let kind = p["kind"] as? String
   let apps = try p["app"] != nil || p["pid"] != nil ? [discovery.resolveApp(p)] : discovery.apps
-  let promptAutomation = try p.flag("promptAutomation")
+  let includeWindows = try p.flag("includeWindows", kind == nil || kind == "windows")
   let includeBrowserTabs = try p.flag("includeBrowserTabs")
-  if promptAutomation {
+  let prompts = try PermissionRequests(p, onUse: includeWindows ? .onUse : .check)
+  var access = prompts.report
+  if prompts.automation == .explicit {
     access.merge(
       try await browserAutomationPermissionReport(apps, prompt: true, requestDeadline: requestDeadline)
     ) {
@@ -435,8 +434,8 @@ private let actionChanges =
   if try p.flag("includeApps", kind == nil || kind == "apps") {
     result["apps"] = apps.map(discovery.appInfo)
   }
-  if try p.flag("includeWindows", kind == nil || kind == "windows") {
-    try requireAX()
+  if includeWindows {
+    try requireAX(.check)
     let minimized = try p.flag("includeMinimized", true)
     var windows = [NativeWindow]()
     var unavailable = [Object]()
@@ -448,7 +447,8 @@ private let actionChanges =
         windows += shown
         if includeBrowserTabs, BrowserFamily(app: app) != nil {
           browser[app.processIdentifier] = try await scriptedBrowserMetadata(
-            for: shown, siblings: siblings, requestDeadline: requestDeadline)
+            for: shown, siblings: siblings, promptOnFirstUse: prompts.automation == .firstUse,
+            requestDeadline: requestDeadline)
         }
       } catch let e as RPCError {
         if p["app"] != nil || p["pid"] != nil { throw e }
@@ -478,12 +478,11 @@ private let actionChanges =
   case "ping": return ["pong": true, "pid": getpid(), "version": "1.0"]
   case "permissions":
     let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(params))
-    var access = try permissions(
-      promptAccessibility: params.flag("promptAccessibility"),
-      promptScreenCapture: params.flag("promptScreenCapture"))
+    let prompts = try PermissionRequests(params)
+    var access = prompts.report
     access.merge(
       try await browserAutomationPermissionReport(
-        Discovery().apps, prompt: params.flag("promptAutomation"),
+        Discovery().apps, prompt: prompts.automation == .explicit,
         requestDeadline: requestDeadline)
     ) { _, status in status }
     return access

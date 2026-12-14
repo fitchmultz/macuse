@@ -636,18 +636,33 @@ nodeTest(
   },
 );
 
-nodeTest("browser list flags are optional booleans sent to native discovery", async () => {
+nodeTest("list preserves omitted, explicit and suppressed permission requests", async () => {
   const { session, calls } = fixture({});
   const list = toolByName.get("macuse_list");
-  for (const key of ["includeBrowserTabs", "promptAutomation"]) {
-    assert.deepEqual(list?.inputSchema.properties[key], { type: "boolean", default: false });
+  for (const key of [
+    "includeBrowserTabs",
+    "promptAccessibility",
+    "promptScreenCapture",
+    "promptAutomation",
+  ]) {
+    const implicit = key === "promptAccessibility" || key === "promptAutomation";
+    assert.deepEqual(
+      list?.inputSchema.properties[key],
+      implicit ? { type: "boolean" } : { type: "boolean", default: false },
+    );
     const result = await session.callTool("macuse_list", { [key]: "true" });
     assert.equal(result.isError, true);
   }
   assert.equal(calls.length, 0);
-  const params = { includeBrowserTabs: true, promptAutomation: true, pid: 42 };
-  assert.equal((await session.callTool("macuse_list", params)).isError, false);
-  assert.deepEqual(calls[0]?.params, params);
+  for (const params of [
+    {},
+    { includeBrowserTabs: true, promptAutomation: true, pid: 42 },
+    { includeBrowserTabs: true, promptAccessibility: false, promptAutomation: false },
+    { includeWindows: false, promptScreenCapture: true },
+  ]) {
+    assert.equal((await session.callTool("macuse_list", params)).isError, false);
+    assert.deepEqual(calls.at(-1)?.params, params);
+  }
 });
 
 nodeTest(

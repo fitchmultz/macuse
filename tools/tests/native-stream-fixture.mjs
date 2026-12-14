@@ -36,7 +36,7 @@ function resultFor(method, params) {
   return params;
 }
 
-/** @type {{ opened: number, closed: number, bundleGate?: Promise<void> }} */
+/** @type {{ opened: number, closed: number, bundleGate?: Promise<void>, promptOnFirstUse?: boolean }} */
 export const sessions = { opened: 0, closed: 0 };
 /** @type {Map<string, Promise<void>>} */
 export const gates = new Map();
@@ -50,12 +50,13 @@ export const ensureHelperBundle = async () => {
     signingMode: "fixture",
   };
 };
-/** @returns {Promise<import('../../lib/helper-bundle.mjs').HelperSession>} */
-export async function launchHelperSession() {
+/** @param {string} _appPath @param {{promptOnFirstUse: boolean}} options @returns {Promise<import('../../lib/helper-bundle.mjs').HelperSession>} */
+export async function launchHelperSession(_appPath, options) {
   const input = new PassThrough(),
     output = new PassThrough();
   const requests = createInterface({ input: output });
   sessions.opened++;
+  sessions.promptOnFirstUse = options.promptOnFirstUse;
   requests.on("line", (line) => {
     const req = /** @type {unknown} */ (JSON.parse(line));
     if (!isObject(req)) {
