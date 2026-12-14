@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import nodeTest from "node:test";
-import { setImmediate as nextTurn } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
 import { gates, methods, mockHelperBundle, sessions } from "./native-stream-fixture.mjs";
 const hooks = mockHelperBundle();
@@ -248,5 +248,70 @@ nodeTest(
     await first;
     await stopped;
     assert.equal(sessions.opened, before.opened);
+  },
+);
+
+nodeTest(
+  "records helper PID from hello frame and auto-closes idle helper unless recording is active",
+  async (t) => {
+    sessions.helloPid = 4242;
+    delete sessions.recordedPid;
+    const c = new NativeClient({ idleTimeoutMs: 60 });
+    t.after(async () => {
+      delete sessions.helloPid;
+      delete sessions.recordedPid;
+      await c.stop();
+    });
+    const before = { ...sessions };
+    await c.call("echo", { ok: true });
+    assert.equal(c.status().pid, 4242);
+    assert.equal(sessions.recordedPid, 4242);
+    assert.equal(c.status().running, true);
+
+    // Wait past idleTimeoutMs: helper closes cleanly without blocking exit, then respawns on next call.
+    await delay(120);
+    assert.equal(c.status().running, false);
+    assert.equal(sessions.closed - before.closed, 1);
+
+    // Active recording pauses idle auto-shutdown until recording stops.
+    await c.call("record_start", { active: true });
+    assert.equal(sessions.opened - before.opened, 2);
+    await delay(120);
+    assert.equal(c.status().running, true, "active recording must keep helper alive");
+    assert.equal(sessions.closed - before.closed, 1);
+
+    await c.call("record_status", { active: false });
+    await delay(120);
+    assert.equal(c.status().running, false, "idle auto-shutdown resumes after recording ends");
+    assert.equal(sessions.closed - before.closed, 2);
+  },
+);
+
+nodeTest(
+  "resumes idle auto-shutdown after native recording reaches maxDurationSec without caller polling",
+  async (t) => {
+    let statusChecks = 0;
+    sessions.recordStatusReply = () => {
+      statusChecks += 1;
+      return { active: false, stopReason: "duration_limit", elapsedMs: 50, maxDurationSec: 0.05 };
+    };
+    const c = new NativeClient({ idleTimeoutMs: 60 });
+    t.after(async () => {
+      delete sessions.recordStatusReply;
+      await c.stop();
+    });
+    const before = { ...sessions };
+    await c.call("record_start", { active: true, elapsedMs: 0, maxDurationSec: 0.05 });
+    assert.equal(c.status().running, true);
+
+    // Wait past maxDurationSec (50ms + 25ms margin) + idleTimeoutMs (60ms) with zero caller RPCs.
+    await delay(220);
+    assert.ok(statusChecks >= 1, "client must probe record_status when maxDurationSec elapses");
+    assert.equal(
+      c.status().running,
+      false,
+      "helper must auto-close once native recording has expired",
+    );
+    assert.equal(sessions.closed - before.closed, 1);
   },
 );

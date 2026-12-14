@@ -4,9 +4,12 @@ export interface HelperSession {
   input: Readable;
   output: Writable;
   transport: "socket" | "stdio";
+  pid?: number;
+  setPid?: (pid: number) => void;
   setReferenced: (active: boolean) => void;
   close: () => Promise<void>;
 }
+export function terminateHelperPid(pid: number | undefined): Promise<void>;
 /** Install or reuse the verified helper at its stable bundle path. */
 export function ensureHelperBundle(signal?: AbortSignal): Promise<{
   appPath: string;

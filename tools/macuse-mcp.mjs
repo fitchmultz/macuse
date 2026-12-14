@@ -6,7 +6,6 @@ import {
   STDIO_DEFAULT_MAX_BUFFER_SIZE,
 } from "@modelcontextprotocol/sdk/shared/stdio.js";
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { failureResult, MacuseSession } from "../lib/macuse-session.mjs";
 import { tools } from "../lib/tools.mjs";
 import { VERSION } from "./macuse-utils.mjs";
 
@@ -156,7 +155,19 @@ function boundedReply(result, id) {
   return evidenceOnly(structuredContent, id, notice);
 }
 
-const session = new MacuseSession({ cwd: process.env.MACUSE_CWD ?? process.cwd() });
+/** @type {Promise<{ session: import("../lib/macuse-session.mjs").MacuseSession, failureResult: typeof import("../lib/macuse-session.mjs").failureResult }> | undefined} */
+let sessionPromise;
+
+function getSession() {
+  sessionPromise ??= import("../lib/macuse-session.mjs").then(
+    ({ MacuseSession, failureResult }) => ({
+      session: new MacuseSession({ cwd: process.env.MACUSE_CWD ?? process.cwd() }),
+      failureResult,
+    }),
+  );
+  return sessionPromise;
+}
+
 // The low-level Server publishes the shared JSON Schemas, including action unions.
 // oxlint-disable-next-line typescript/no-deprecated -- QX-002: SDK reserves Server for low-level operations.
 const server = new Server({ name: "macuse", version: VERSION }, { capabilities: { tools: {} } });
@@ -165,6 +176,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 }));
 server.setRequestHandler(CallToolRequestSchema, async (request, { signal, requestId }) => {
   const { name, arguments: args } = request.params;
+  const { session, failureResult } = await getSession();
   const result = await session
     .callTool(name, args, { signal })
     .catch((/** @type {unknown} */ error) =>
@@ -187,7 +199,10 @@ async function stop() {
     await server.close();
   } finally {
     try {
-      await session.stop();
+      if (sessionPromise !== undefined) {
+        const loaded = await sessionPromise.catch(() => undefined);
+        await loaded?.session.stop();
+      }
     } finally {
       process.stdin.off("end", shutdown);
       process.stdin.off("close", shutdown);

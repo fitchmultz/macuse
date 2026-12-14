@@ -245,3 +245,27 @@ nodeTest("reject malformed pins before invoking platform tools", async (t) => {
   await assert.rejects(verify("unused", '" or always'), /Invalid Macuse Helper CDHash/u);
   assert.deepEqual(events, []);
 });
+
+nodeTest(
+  "runs strict codesign verification on every helper start including when bundle metadata changes",
+  async (t) => {
+    const { app, events, install } = await fixture(t);
+    const infoPlist = join(app, "Contents", "Info.plist");
+    await writeApp(app, release.cdhash);
+    await writeFile(infoPlist, "<plist>v1</plist>");
+
+    await install();
+    assert.deepEqual(events, ["installed app", "installed installer"]);
+
+    // Repeated helper starts still verify the full signed bundle.
+    events.length = 0;
+    await install();
+    assert.deepEqual(events, ["installed app", "installed installer"]);
+
+    // Modifying sealed files like Info.plist is never bypassed by a partial stat cache.
+    events.length = 0;
+    await writeFile(infoPlist, "<plist>tampered</plist>");
+    await install();
+    assert.deepEqual(events, ["installed app", "installed installer"]);
+  },
+);

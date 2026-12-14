@@ -60,7 +60,7 @@ func screenshot(
       "Enable Macuse Helper in System Settings > Privacy & Security > Screen & System Audio Recording, then call macuse_reset({ restart: true }).")
   }
   let raster = try await CaptureCompletion.capture { completion in
-    SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) {
+    SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) {
       content, error in
       guard completion.pending else { return }
       do {

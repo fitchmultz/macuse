@@ -33,10 +33,13 @@ function resultFor(method, params) {
       screenshot: { base64: screenshotData, mimeType: "image/png", width: 1, height: 1 },
     };
   }
+  if (method === "record_status" && sessions.recordStatusReply !== undefined) {
+    return sessions.recordStatusReply();
+  }
   return params;
 }
 
-/** @type {{ opened: number, closed: number, bundleGate?: Promise<void>, promptOnFirstUse?: boolean }} */
+/** @type {{ opened: number, closed: number, bundleGate?: Promise<void>, promptOnFirstUse?: boolean, helloPid?: number, recordedPid?: number, recordStatusReply?: () => Record<string, unknown> }} */
 export const sessions = { opened: 0, closed: 0 };
 /** @type {Map<string, Promise<void>>} */
 export const gates = new Map();
@@ -57,6 +60,9 @@ export async function launchHelperSession(_appPath, options) {
   const requests = createInterface({ input: output });
   sessions.opened++;
   sessions.promptOnFirstUse = options.promptOnFirstUse;
+  if (sessions.helloPid !== undefined) {
+    input.write(JSON.stringify({ hello: true, pid: sessions.helloPid }) + "\n");
+  }
   requests.on("line", (line) => {
     const req = /** @type {unknown} */ (JSON.parse(line));
     if (!isObject(req)) {
@@ -107,6 +113,9 @@ export async function launchHelperSession(_appPath, options) {
     input,
     output,
     transport: "stdio",
+    setPid(pid) {
+      sessions.recordedPid = pid;
+    },
     setReferenced() {
       /* PassThrough has no process handle. */
     },
