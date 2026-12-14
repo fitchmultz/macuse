@@ -21,14 +21,14 @@ const installer = join("Contents", "Helpers", "helper-install");
 
 // Redirect only the fixture module's subprocess import. No network or installed app is touched.
 const platform = {
-  /** @param {string} file @param {string[]} args @returns {Promise<void>} */
-  async run(file, args) {
+  /** @param {string} file @param {string[]} args @param {{signal?:AbortSignal}} [_options] @returns {Promise<void>} */
+  async run(file, args, _options) {
     assert.fail(`Unexpected command ${file} ${args.join(" ")}`);
   },
 };
-export const execFile = callbackify(
-  async (/** @type {string} */ file, /** @type {string[]} */ args) => platform.run(file, args),
-);
+/** @type {typeof platform.run} */
+const run = (file, args, config) => platform.run(file, args, config);
+export const execFile = callbackify(run);
 
 /** @param {string} dir */
 async function loadRelease(dir) {
@@ -86,7 +86,7 @@ function checkRequirements(args, nested) {
   }
 }
 
-/** @param {import("node:test").TestContext} t @param {{corrupt?:boolean, revision?:string, invalidInstaller?:boolean, loseRace?:boolean}} [options] */
+/** @param {import("node:test").TestContext} t @param {{corrupt?:boolean, revision?:string, invalidInstaller?:boolean, loseRace?:boolean, cancel?:AbortController}} [options] */
 async function fixture(t, options = {}) {
   const dir = await mkdtemp(join(tmpdir(), "macuse-release-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -97,15 +97,21 @@ async function fixture(t, options = {}) {
   await writeFile(manifest, JSON.stringify(release));
   /** @type {string[]} */
   const events = [];
+  const payload = options.corrupt === true ? "damaged" : archive;
   t.mock.method(
     platform,
     "run",
-    async (/** @type {string} */ file, /** @type {string[]} */ args) => {
+    async (
+      /** @type {string} */ file,
+      /** @type {string[]} */ args,
+      /** @type {{signal?:AbortSignal}} */ config,
+    ) => {
       const target = args.at(-1);
       assert.ok(target !== undefined);
       if (file === "/usr/bin/curl") {
         events.push("download");
         assert.equal(args[0], "-q");
+        assert.ok(Number(args[args.indexOf("--max-time") + 1]) > 0);
         assert.ok(args.includes("--fail") && args.includes("--location"));
         assert.equal(args[args.indexOf("--proto") + 1], "=https");
         assert.equal(
@@ -114,7 +120,12 @@ async function fixture(t, options = {}) {
         );
         const zip = args[args.indexOf("--output") + 1];
         assert.ok(zip !== undefined);
-        await writeFile(zip, options.corrupt === true ? "damaged" : archive);
+        await writeFile(zip, payload);
+        if (options.cancel !== undefined) {
+          assert.equal(config.signal, options.cancel.signal);
+          options.cancel.abort();
+          config.signal.throwIfAborted();
+        }
       } else if (file === "/usr/bin/ditto") {
         events.push("extract");
         assert.deepEqual(args, ["-x", "-k", join(target, "MacuseHelper-arm64.zip"), target]);
@@ -142,8 +153,21 @@ async function fixture(t, options = {}) {
       }
     },
   );
-  return { app, home, manifest, events, install: () => installReleasedHelper(home) };
+  return {
+    app,
+    home,
+    manifest,
+    events,
+    install: () => installReleasedHelper(home, options.cancel?.signal),
+  };
 }
+
+nodeTest("cancelling a download removes the partial archive before returning", async (t) => {
+  const { home, events, install } = await fixture(t, { cancel: new AbortController() });
+  await assert.rejects(install(), { name: "AbortError" });
+  assert.deepEqual(events, ["download"]);
+  assert.deepEqual(await readdir(home), []);
+});
 
 nodeTest(
   "verify the download before running the installer, then reuse the verified app offline",

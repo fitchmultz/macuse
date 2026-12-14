@@ -8,7 +8,7 @@ export interface HelperSession {
   close: () => Promise<void>;
 }
 /** Install or reuse the verified helper at its stable bundle path. */
-export function ensureHelperBundle(): Promise<{
+export function ensureHelperBundle(signal?: AbortSignal): Promise<{
   appPath: string;
   bundleId: string;
   signingMode: string;
