@@ -286,3 +286,32 @@ nodeTest(
     assert.equal(sessions.closed - before.closed, 2);
   },
 );
+
+nodeTest(
+  "resumes idle auto-shutdown after native recording reaches maxDurationSec without caller polling",
+  async (t) => {
+    let statusChecks = 0;
+    sessions.recordStatusReply = () => {
+      statusChecks += 1;
+      return { active: false, stopReason: "duration_limit", elapsedMs: 50, maxDurationSec: 0.05 };
+    };
+    const c = new NativeClient({ idleTimeoutMs: 60 });
+    t.after(async () => {
+      delete sessions.recordStatusReply;
+      await c.stop();
+    });
+    const before = { ...sessions };
+    await c.call("record_start", { active: true, elapsedMs: 0, maxDurationSec: 0.05 });
+    assert.equal(c.status().running, true);
+
+    // Wait past maxDurationSec (50ms + 25ms margin) + idleTimeoutMs (60ms) with zero caller RPCs.
+    await delay(220);
+    assert.ok(statusChecks >= 1, "client must probe record_status when maxDurationSec elapses");
+    assert.equal(
+      c.status().running,
+      false,
+      "helper must auto-close once native recording has expired",
+    );
+    assert.equal(sessions.closed - before.closed, 1);
+  },
+);

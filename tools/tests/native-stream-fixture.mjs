@@ -33,10 +33,13 @@ function resultFor(method, params) {
       screenshot: { base64: screenshotData, mimeType: "image/png", width: 1, height: 1 },
     };
   }
+  if (method === "record_status" && sessions.recordStatusReply !== undefined) {
+    return sessions.recordStatusReply();
+  }
   return params;
 }
 
-/** @type {{ opened: number, closed: number, bundleGate?: Promise<void>, promptOnFirstUse?: boolean, helloPid?: number, recordedPid?: number }} */
+/** @type {{ opened: number, closed: number, bundleGate?: Promise<void>, promptOnFirstUse?: boolean, helloPid?: number, recordedPid?: number, recordStatusReply?: () => Record<string, unknown> }} */
 export const sessions = { opened: 0, closed: 0 };
 /** @type {Map<string, Promise<void>>} */
 export const gates = new Map();

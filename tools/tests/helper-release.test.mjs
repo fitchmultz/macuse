@@ -247,24 +247,24 @@ nodeTest("reject malformed pins before invoking platform tools", async (t) => {
 });
 
 nodeTest(
-  "caches verified codesign results by bundle stat fingerprint and invalidates on change",
+  "runs strict codesign verification on every helper start including when bundle metadata changes",
   async (t) => {
     const { app, events, install } = await fixture(t);
-    const codeResources = join(app, "Contents", "_CodeSignature", "CodeResources");
+    const infoPlist = join(app, "Contents", "Info.plist");
     await writeApp(app, release.cdhash);
-    await mkdir(dirname(codeResources), { recursive: true });
-    await writeFile(codeResources, "<plist>v1</plist>");
+    await writeFile(infoPlist, "<plist>v1</plist>");
 
     await install();
     assert.deepEqual(events, ["installed app", "installed installer"]);
 
-    // Second call with unchanged binary, installer, and CodeResources skips codesign completely.
+    // Repeated helper starts still verify the full signed bundle.
     events.length = 0;
     await install();
-    assert.deepEqual(events, []);
+    assert.deepEqual(events, ["installed app", "installed installer"]);
 
-    // Modifying CodeResources invalidates the verification cache.
-    await writeFile(codeResources, "<plist>v2-modified</plist>");
+    // Modifying sealed files like Info.plist is never bypassed by a partial stat cache.
+    events.length = 0;
+    await writeFile(infoPlist, "<plist>tampered</plist>");
     await install();
     assert.deepEqual(events, ["installed app", "installed installer"]);
   },
