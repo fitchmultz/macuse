@@ -3,6 +3,7 @@ import Carbon.HIToolbox
 
 @main enum NativeObservationTest {
   static func main() async throws {
+    try await checkPermissionPrompts()
     checkDisplayRects()
     checkAXLines()
     try checkElementProcessPins()
@@ -19,6 +20,58 @@ import Carbon.HIToolbox
     print(
       "Passed primary, above, below and side-by-side display coordinates, AX state, shortcuts and Dock URLs"
     )
+  }
+
+  private static func checkPermissionPrompts() async throws {
+    let diagnostic = try PermissionRequests([:])
+    precondition(diagnostic.accessibility == .check && diagnostic.screenCapture == .check
+      && diagnostic.automation == .check)
+    let windows = try PermissionRequests([:], onUse: .firstUse)
+    precondition(windows.accessibility == .firstUse && windows.screenCapture == .check)
+    let suppressed = try PermissionRequests(
+      ["promptAccessibility": false, "promptAutomation": false], onUse: .firstUse)
+    precondition(suppressed.accessibility == .check && suppressed.automation == .check)
+    let explicit = try PermissionRequests(["promptScreenCapture": true], onUse: .firstUse)
+    precondition(explicit.screenCapture == .explicit && explicit.accessibility == .check
+      && explicit.automation == .check)
+    let bundle = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: bundle) }
+    var count = 0
+    func access(_ prompt: PermissionPrompt, trusted: Bool = false) -> Bool {
+      prompt.accessibility(trusted: { trusted }, bundle: bundle) {
+        count += 1
+        return false  // AX prompts asynchronously; approval must be checked again.
+      }
+    }
+    precondition(!access(.check) && access(.firstUse, trusted: true) && count == 0)
+    precondition(!access(.firstUse) && !access(.firstUse) && count == 1)
+    precondition(!access(.explicit) && !access(.firstUse) && count == 2)
+    precondition(access(.firstUse, trusted: true) && count == 2)
+    try FileManager.default.removeItem(at: bundle)
+    try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: false)
+    precondition(!access(.firstUse) && !access(.firstUse) && count == 3)
+    precondition(!PermissionPrompt.check.screenCapture(granted: { false }) { fatalError() })
+    precondition(PermissionPrompt.firstUse.screenCapture(granted: { true }) { fatalError() })
+    precondition(PermissionPrompt.firstUse.screenCapture(granted: { false }) { true })
+
+    for initial: AutomationPermission in [.granted, .denied, .unavailable, .notDetermined] {
+      for interactive in [false, true] {
+        let (checks, log) = AsyncStream<Bool>.makeStream()
+        let answer = try await browserPermission(promptOnFirstUse: interactive, requestDeadline: nil) {
+          _, prompt in
+          log.yield(prompt)
+          return prompt ? .granted : initial
+        }
+        log.finish()
+        var calls = [Bool]()
+        for await prompt in checks { calls.append(prompt) }
+        let shouldAsk = interactive && initial == .notDetermined
+        precondition(calls == (shouldAsk ? [false, true] : [false]))
+        precondition(answer == (shouldAsk ? .granted : initial))
+      }
+    }
+    print("Passed offline first-use permission checks")
   }
 
   private static func printObserveOptionKeys() throws {

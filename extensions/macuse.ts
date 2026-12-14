@@ -129,8 +129,15 @@ const deferredToolNames = new Set<string>(
   tools.filter((spec) => spec.exposure === "deferred").map((spec) => spec.name),
 );
 
-const isToolGateway = (tool: { name: string; reachesTools?: unknown }): boolean =>
-  (tool.name === "tool_search" || tool.name === "codemode") && tool.reachesTools !== undefined;
+// Fitch Pi reports explicit removals before the next branch entry; upstream omits the field.
+const isToolGateway = (tool: {
+  name: string;
+  reachesTools?: unknown;
+  deactivated?: unknown;
+}): boolean =>
+  (tool.name === "tool_search" || tool.name === "codemode") &&
+  tool.reachesTools !== undefined &&
+  tool.deactivated !== true;
 
 const deferredToolsReachable = (pi: ExtensionAPI): boolean => {
   const active = pi.getActiveTools();
@@ -167,11 +174,9 @@ const activateToolSearch = (pi: ExtensionAPI, ctx: ExtensionContext): void => {
     return;
   }
   const search = pi.getAllTools().find((tool) => tool.name === "tool_search");
-  // Fitch Pi reports explicit removals even before the next branch entry.
   if (
     search !== undefined &&
     isToolGateway(search) &&
-    !("deactivated" in search && search.deactivated === true) &&
     !toolSearchRemovedOnBranch(ctx.sessionManager)
   ) {
     pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);

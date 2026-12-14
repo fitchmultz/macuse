@@ -41,7 +41,7 @@ enum BrowserFamily {
   var url: FourCharCode { code(self == .safari ? "pURL" : "URL ") }
 }
 
-private enum AutomationPermission: String {
+enum AutomationPermission: String {
   case granted, denied, notDetermined = "not_determined", unavailable
 
   init(status: OSStatus) {
@@ -55,7 +55,7 @@ private enum AutomationPermission: String {
 }
 
 private let automationHint =
-  "With permission, request Automation using macuse_list({promptAutomation: true}) or macuse-doctor --prompt. If previously denied, enable the browser under System Settings > Privacy & Security > Automation > Macuse Helper."
+  "Enable the browser in System Settings > Privacy & Security > Automation > Macuse Helper. To request consent explicitly, call macuse_list with the browser's pid, includeWindows: false and promptAutomation: true."
 
 final class BrowserOperation: @unchecked Sendable {
   let deadline: DispatchTime
@@ -501,19 +501,53 @@ private struct BrowserWindowCatalog {
   }
 }
 
+// Only a pending consent decision gets the longer prompt budget. Never retry
+// AppleEvents or hold the scripting queue while macOS waits for the user.
+func browserPermission(
+  promptOnFirstUse: Bool, requestDeadline: DispatchTime?,
+  check: @escaping @Sendable (BrowserOperation, Bool) throws -> AutomationPermission
+) async throws -> AutomationPermission {
+  let (preflight, _) = await browserWork(requestDeadline: requestDeadline) { try check($0, false) }
+  let status = try preflight.get()
+  guard status == .notDetermined, promptOnFirstUse else { return status }
+  try Task.checkCancellation()
+  let (answer, _) = await browserWork(prompt: true, requestDeadline: requestDeadline) {
+    try check($0, true)
+  }
+  return try answer.get()
+}
+
+private func browserPermission(
+  _ w: NativeWindow, promptOnFirstUse: Bool, requestDeadline: DispatchTime?
+) async throws -> AutomationPermission {
+  try await browserPermission(promptOnFirstUse: promptOnFirstUse, requestDeadline: requestDeadline) {
+    try BrowserConnection(pid: w.pid, birth: w.birth, op: $0).permission(prompt: $1)
+  }
+}
+
 @MainActor func scriptedBrowserMetadata(
-  for windows: [NativeWindow], siblings: [NativeWindow], requestDeadline: DispatchTime? = nil
+  for windows: [NativeWindow], siblings: [NativeWindow],
+  promptOnFirstUse: Bool = PermissionPrompt.onUse == .firstUse, requestDeadline: DispatchTime? = nil
 ) async throws -> [CGWindowID: Object] {
-  guard let first = windows.first else { return [:] }
+  guard let first = windows.first(where: { $0.id != nil && $0.role == kAXWindowRole }),
+    let family = BrowserFamily(app: first.app)
+  else { return [:] }
+  func allWindows(_ info: Object) -> [CGWindowID: Object] {
+    Dictionary(uniqueKeysWithValues: Set(windows.compactMap(\.id)).map { ($0, info) })
+  }
+  let permission: AutomationPermission
+  do {
+    permission = try await browserPermission(
+      first, promptOnFirstUse: promptOnFirstUse, requestDeadline: requestDeadline)
+  } catch {
+    try Task.checkCancellation()
+    return allWindows(["automationError": errorFor(error).json])
+  }
+  guard permission == .granted else {
+    return allWindows(["automationPermission": permission.rawValue, "automationHint": automationHint])
+  }
   let (result, _) = await browserWork(requestDeadline: requestDeadline) { op -> [CGWindowID: Object] in
-    guard let family = BrowserFamily(app: first.app) else { return [:] }
     let connection = BrowserConnection(pid: first.pid, birth: first.birth, op: op)
-    let permission = try connection.permission()
-    if permission != .granted {
-      return Dictionary(uniqueKeysWithValues: Set(windows.compactMap(\.id)).map {
-        ($0, ["automationPermission": permission.rawValue, "automationHint": automationHint])
-      })
-    }
     let catalog = try BrowserWindowCatalog(connection, family: family)
     var result = [CGWindowID: Object]()
     for window in windows {
@@ -535,8 +569,7 @@ private struct BrowserWindowCatalog {
   }
   try Task.checkCancellation()
   if case .failure(let error) = result {
-    let info: Object = ["automationError": errorFor(error).json]
-    return Dictionary(uniqueKeysWithValues: Set(windows.compactMap(\.id)).map { ($0, info) })
+    return allWindows(["automationError": errorFor(error).json])
   }
   return (try? result.get()) ?? [:]
 }
@@ -545,14 +578,16 @@ private struct BrowserWindowCatalog {
   _ w: NativeWindow, url: URL, newTab: Bool, dispatch: ActionDispatch,
   requestDeadline: DispatchTime? = nil
 ) async throws -> Object {
+  guard let family = BrowserFamily(app: w.app), w.role == kAXWindowRole, w.parentEl == nil else {
+    throw RPCError(.unsupportedAction, "Pinned navigation requires a scriptable Safari or Chromium browser window.")
+  }
+  guard try await browserPermission(
+    w, promptOnFirstUse: PermissionPrompt.onUse == .firstUse, requestDeadline: requestDeadline
+  ) == .granted else {
+    throw RPCError(.permissionDenied, automationHint)
+  }
   let (result, sent) = await browserWork(requestDeadline: requestDeadline) { op in
-    guard let family = BrowserFamily(app: w.app), w.role == kAXWindowRole, w.parentEl == nil else {
-      throw RPCError(.unsupportedAction, "Pinned navigation requires a scriptable Safari or Chromium browser window.")
-    }
     let connection = BrowserConnection(pid: w.pid, birth: w.birth, op: op)
-    guard try connection.permission() == .granted else {
-      throw RPCError(.permissionDenied, automationHint)
-    }
     let siblings = try Discovery().windows(w.app, check: { try op.check() })
     let target = BrowserWindowTarget(window: w, siblings: siblings)
     let catalog = try BrowserWindowCatalog(connection, family: family)

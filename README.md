@@ -38,7 +38,9 @@ Opening a `macuse` checkout directly in Antigravity also discovers `skills/macus
 
 ### Permissions
 
-`Macuse Helper` needs Accessibility in System Settings under Privacy & Security for window discovery, inspection, actions, and workflow recording. It also needs Screen Recording when taking screenshots, running OCR, or capturing displays. Scripted browser tab URLs and pinned browser navigation use per-browser Automation consent. Trigger native prompts through `macuse_list` (`promptAccessibility`, `promptScreenCapture`, `promptAutomation`) or from a checkout with `node tools/macuse-doctor.mjs --prompt`. See [local installation and permissions](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md) for code signing and troubleshooting.
+Installation doesn’t open any dialogs. On first use, `Macuse Helper` asks macOS for Accessibility when inspecting or controlling windows and desktop UI, Screen Recording when capturing pixels (including OCR), and Automation for each browser whose tabs you request or whose window you navigate. Only you can approve access.
+
+To check permissions without prompting, run `node tools/macuse-doctor.mjs --json` or call `macuse_list({ includeWindows: false })`. See [local installation and permissions](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md) for explicit requests, unattended runs, and how to recover after a denial.
 
 ## How background control works
 
@@ -79,7 +81,7 @@ npm ci --prefix ./macuse --ignore-scripts
 cd macuse
 
 # Verify build, signing, and macOS permissions
-node tools/macuse-doctor.mjs --prompt
+node tools/macuse-doctor.mjs
 
 # Inspect tool schemas or call a tool once
 node tools/macuse.mjs tools --pretty

@@ -25,6 +25,34 @@ const waitInput = {
 };
 
 nodeTest(
+  "tool sessions opt into first-use prompts; diagnostics and unattended runs do not",
+  async (t) => {
+    const env = { ...process.env };
+    delete env.CI;
+    delete env.NODE_TEST_CONTEXT;
+    delete env.MACUSE_NO_PERMISSION_PROMPT;
+    t.mock.property(process, "env", env);
+    const diagnostic = new NativeClient();
+    t.after(() => diagnostic.stop());
+    await diagnostic.call("permissions");
+    assert.equal(sessions.promptOnFirstUse, false);
+    for (const key of [undefined, "CI", "NODE_TEST_CONTEXT", "MACUSE_NO_PERMISSION_PROMPT"]) {
+      if (key !== undefined) {
+        env[key] = "1";
+      }
+      const session = new MacuseSession();
+      t.after(() => session.stop());
+      const result = await session.callTool("macuse_list");
+      assert.equal(result.isError, false);
+      assert.equal(sessions.promptOnFirstUse, key === undefined);
+      if (key !== undefined) {
+        delete env[key];
+      }
+    }
+  },
+);
+
+nodeTest(
   "a window wait lets list and observe finish on the same helper, but fences actions",
   async (t) => {
     const release = hold(t, "wait");

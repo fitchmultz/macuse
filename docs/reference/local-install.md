@@ -14,10 +14,25 @@ Signing order checks `MACUSE_HELPER_SIGN_IDENTITY`, then the first keychain `Dev
 
 ## Granting macOS permissions
 
-1. **Accessibility.** Call `macuse_list({ promptAccessibility: true })` or `node tools/macuse-doctor.mjs --prompt`, then enable Macuse Helper in System Settings under Privacy & Security > Accessibility.
-2. **Screen Recording.** Call `macuse_list({ promptScreenCapture: true })` or `macuse-doctor --prompt`, enable Macuse Helper under Screen & System Audio Recording, then call `macuse_reset({ restart: true })` if a helper was already running.
-3. **Browser Automation.** With the target browser running, call `macuse_list({ promptAutomation: true, app: "com.apple.Safari", includeWindows: false })` and approve under Automation > Macuse Helper. Without it, tab reads fall back to AX and pinned navigation refuses.
-4. **Verify.** Call `macuse_list({ includeApps: false, includeWindows: false })` and inspect `permissions`. Never edit TCC databases.
+There are no install-time prompts. Pi, Antigravity, the CLI and MCP clients request missing permissions as needed on the logged-in Mac. Approve **Macuse Helper** in System Settings > Privacy & Security.
+
+1. **Accessibility** is requested on the first window listing, UI inspection, targeted interaction, or authorized workflow recording that needs it. The macOS prompt is asynchronous, so the first call can return `permission_denied`. After approving, check with `macuse_list({ includeWindows: false })` before continuing. Dismissing the request keeps subsequent calls quiet for that helper build.
+2. **Screen Recording** is requested when capturing a window or display, including OCR. Enable Macuse Helper under Screen & System Audio Recording, then call `macuse_reset({ restart: true })` if the running helper still lacks access.
+3. **Automation** is requested separately for each supported browser when reading scripted tabs or metadata or navigating a pinned browser window. Limit `includeBrowserTabs` to one browser with `app` or `pid`. If denied, enable the browser under Automation > Macuse Helper. Tab reads can still fall back to Accessibility; pinned navigation refuses.
+
+If a post-action observation fails, inspect the target again rather than replaying the action. Never edit TCC databases.
+
+### Checking or requesting access explicitly
+
+`node tools/macuse-doctor.mjs --json` checks permissions without prompting. Listing apps or displays with `includeWindows: false` also stays quiet. For unattended work, set `MACUSE_NO_PERMISSION_PROMPT=1` before starting the client. Automatic requests are off in CI, Node tests, and direct helper launches without LaunchServices.
+
+On `macuse_list`, set `promptAccessibility: false` or `promptAutomation: false` to suppress that request. Setting a prompt flag to `true` requests only the selected permissions, even if automatic requests are off:
+
+- `macuse_list({ includeWindows: false, promptAccessibility: true })`
+- `macuse_list({ includeWindows: false, promptScreenCapture: true })`
+- `macuse_list({ includeWindows: false, app: "com.apple.Safari", promptAutomation: true })`
+
+To request all three, including Automation for **all running supported browsers**, run `node tools/macuse-doctor.mjs --prompt`. macOS may require changing a previous denial in System Settings.
 
 ## Install and reload
 
@@ -50,4 +65,4 @@ session.setActiveToolsByName(selected);
 | `permission_denied` (Accessibility / Screen Recording) | Enable Macuse Helper in System Settings (`macuse-doctor --prompt`), then run `macuse_reset({ restart: true })` for Screen Recording. |
 | Permission re-prompts after rebuilds                   | Keep `MACUSE_HELPER_DIR` fixed and sign with `Apple Development`, `Developer ID Application`, or `MACUSE_HELPER_SIGN_IDENTITY`.      |
 | `capture_unavailable`                                  | Unminimize the window or move it onto an active display; scaled thumbnails are rejected.                                             |
-| Read-only diagnostics                                  | `node tools/macuse-doctor.mjs [--out .scratch/doctor] [--json] [--prompt]`.                                                          |
+| Read-only diagnostics                                  | `node tools/macuse-doctor.mjs [--out .scratch/doctor] [--json]`.                                                                     |

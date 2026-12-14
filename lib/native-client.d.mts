@@ -17,7 +17,7 @@ export class NativeRpcError extends Error {
 }
 export class NativeClient {
   readonly stdio: boolean;
-  constructor(options?: { stdio?: boolean });
+  constructor(options?: { stdio?: boolean; promptOnFirstUse?: boolean });
   call(
     method: string,
     params?: Record<string, unknown>,

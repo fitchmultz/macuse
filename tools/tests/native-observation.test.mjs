@@ -41,6 +41,7 @@ nodeTest(
       binary,
     ]);
     const { stdout } = await exec(binary);
+    assert.match(stdout, /Passed offline first-use permission checks/u);
     assert.match(
       stdout,
       /Passed primary, above, below and side-by-side display coordinates, AX state, shortcuts and Dock URLs/u,

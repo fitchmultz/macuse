@@ -15,5 +15,5 @@ export function ensureHelperBundle(): Promise<{
 }>;
 export function launchHelperSession(
   appPath: string,
-  options?: { stdio?: boolean; signal?: AbortSignal },
+  options?: { stdio?: boolean; signal?: AbortSignal; promptOnFirstUse?: boolean },
 ): Promise<HelperSession>;

@@ -73,18 +73,68 @@ func appAX(_ pid: pid_t) -> AXUIElement {
   AXUIElementSetMessagingTimeout(app, 2)
   return app
 }
-func requireAX() throws {
-  guard AXIsProcessTrusted() else {
-    throw RPCError(.permissionDenied, "Accessibility access is required for Macuse Helper.")
+enum PermissionPrompt {
+  case check, firstUse, explicit
+
+  static var onUse: Self {
+    guard CommandLine.arguments.contains("--prompt-on-first-use"),
+      let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+      session[kCGSessionOnConsoleKey as String] as? Bool == true,
+      session[kCGSessionLoginDoneKey as String] as? Bool == true
+    else { return .check }
+    return .firstUse
+  }
+
+  // Unlike Screen Recording and Automation, AX can warn again after dismissal.
+  // The installer swaps this directory on rebuild, so even an ad-hoc identity
+  // gets a fresh first use. XATTR_CREATE claims it atomically across CLI calls.
+  func accessibility(
+    trusted: () -> Bool = AXIsProcessTrusted,
+    bundle: URL = Bundle.main.bundleURL,
+    request: () -> Bool = {
+      AXIsProcessTrustedWithOptions(
+        [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+    }
+  ) -> Bool {
+    if trusted() { return true }
+    if self == .check { return false }
+    let first = setxattr(
+      bundle.path, "com.fitchmultz.macuse.accessibility-requested", nil, 0, 0,
+      XATTR_CREATE | XATTR_NOFOLLOW) == 0
+    return (first || self == .explicit) && request()
+  }
+
+  func screenCapture(
+    granted: () -> Bool = CGPreflightScreenCaptureAccess,
+    request: () -> Bool = CGRequestScreenCaptureAccess
+  ) -> Bool {
+    granted() || (self != .check && request())
   }
 }
-func permissions(promptAccessibility: Bool, promptScreenCapture: Bool = false) -> Object {
-  let accessibility = AXIsProcessTrustedWithOptions(
-    [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: promptAccessibility]
-      as CFDictionary)
-  let screenCapture =
-    promptScreenCapture ? CGRequestScreenCaptureAccess() : CGPreflightScreenCaptureAccess()
-  return ["accessibility": accessibility, "screenCapture": screenCapture]
+
+struct PermissionRequests {
+  let accessibility, screenCapture, automation: PermissionPrompt
+
+  init(_ p: Object, onUse: PermissionPrompt = .check) throws {
+    let ax = try p.flag("promptAccessibility")
+    let screen = try p.flag("promptScreenCapture")
+    let browser = try p.flag("promptAutomation")
+    // An explicit request must not also prompt for unrelated default list fields.
+    let implicit: PermissionPrompt = ax || screen || browser ? .check : onUse
+    accessibility = ax ? .explicit : p["promptAccessibility"] == nil ? implicit : .check
+    screenCapture = screen ? .explicit : .check
+    automation = browser ? .explicit : p["promptAutomation"] == nil ? implicit : .check
+  }
+
+  var report: Object {
+    ["accessibility": accessibility.accessibility(), "screenCapture": screenCapture.screenCapture()]
+  }
+}
+
+func requireAX(_ prompt: PermissionPrompt = .onUse) throws {
+  guard prompt.accessibility() else {
+    throw RPCError(.permissionDenied, "Enable Macuse Helper in System Settings > Privacy & Security > Accessibility.")
+  }
 }
 
 struct CGEntry {
