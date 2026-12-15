@@ -19,7 +19,7 @@ With Finder open, ask Pi:
 
 On first use, macuse downloads and verifies the signed, notarized helper from GitHub Releases. No Xcode or local signing is needed. Approve Accessibility for inspection and control, Screen Recording for screenshots and text recognition, and Automation for each browser whose tabs you want to inspect or navigate.
 
-Run `/macuse-status` in Pi to check the helper. For a permission check without prompts, run `node tools/macuse-doctor.mjs --json` from the root of a [local checkout](docs/reference/local-install.md#install-and-reload).
+Run `/macuse-status` in Pi to check the helper. For a permission check without prompts, run `node tools/macuse-doctor.mjs --json` from the root of a [local checkout](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#install-and-reload).
 
 ## What you can do
 
@@ -36,6 +36,6 @@ Screenshots, clipboard contents and recordings can contain private data. Keep th
 
 ## More docs
 
-- [Local installation, permissions and CLI examples](docs/reference/local-install.md) · [Antigravity, Cursor, Claude Desktop and other MCP clients](docs/reference/cursor-mcp-setup.md)
-- [Documentation index](docs/README.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
-- **For AI agents:** see [AGENTS.md](AGENTS.md) for the architecture map, invariants, and verification commands. Use the [macuse skill](skills/macuse/SKILL.md) for operating apps.
+- [Local installation, permissions and CLI examples](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md) · [Antigravity, Cursor, Claude Desktop and other MCP clients](https://github.com/fitchmultz/macuse/blob/main/docs/reference/cursor-mcp-setup.md)
+- [Documentation index](https://github.com/fitchmultz/macuse/blob/main/docs/README.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
+- **For AI agents:** see [AGENTS.md](https://github.com/fitchmultz/macuse/blob/main/AGENTS.md) for the architecture map, invariants, and verification commands. Use the [macuse skill](skills/macuse/SKILL.md) for operating apps.
