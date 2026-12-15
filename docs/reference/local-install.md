@@ -61,6 +61,45 @@ await session.bindExtensions(bindings);
 session.setActiveToolsByName(selected);
 ```
 
+## CLI and session lifetime
+
+From a checkout with dependencies installed:
+
+```bash
+# Check helper installation, signing, and macOS permissions
+node tools/macuse-doctor.mjs
+
+# Inspect tool schemas or call a tool once
+node tools/macuse.mjs tools --pretty
+node tools/macuse.mjs call macuse_list '{"includeDisplays":true}'
+node tools/macuse.mjs call macuse_observe --file observe-args.json
+
+# Print or merge MCP client config (antigravity, cursor, claude-desktop, or generic)
+node tools/macuse-config.mjs antigravity --pretty
+node tools/macuse-config.mjs cursor --pretty
+```
+
+To keep snapshots or an active recording across multiple CLI calls, run `node tools/macuse.mjs session` and send one `{"tool":"...","input":{...}}` JSON line per request. See [MCP and Antigravity setup](cursor-mcp-setup.md) for client configuration.
+
+Every window observation returns a `windowId` and `snapshotId` pinned to the target's PID, process birth token, `AXUIElement`, document, and frame. Stale or drifted snapshots fail before dispatch. After 5 minutes of inactivity with no active recording, the client stops `MacuseHelper.app` (clearing in-memory `SnapshotStore` refs) and relaunches it automatically on the next tool call—call `macuse_observe` again to obtain fresh refs (set `MACUSE_IDLE_TIMEOUT_MS` to customize, or `0` to disable).
+
+## Tools
+
+Pi activates the five core tools by default and loads the three workflow-recording tools on demand through `tool_search` or `codemode`. Antigravity, the CLI, and MCP clients expose all eight tools directly:
+
+| Tool                   | Purpose                                                                                                     |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `macuse_list`          | List running apps, windows including sheets and popovers, browser tabs, displays, and permission state.     |
+| `macuse_observe`       | Inspect a pinned window, menu bar, Dock, notifications, extras, menus, display, or clipboard.               |
+| `macuse_act`           | Run one action or an ordered batch with `allowMutating: true`, `safetyNote`, and optional post-observe.     |
+| `macuse_wait`          | Wait for a window, title/URL, sheet/popover, element, or `anyOf` condition without polling loops.           |
+| `macuse_reset`         | Clear held snapshots, or stop recording and restart `MacuseHelper.app` with `restart: true`.                |
+| `macuse_record_start`  | Record an authorized user demonstration with `allowRecording: true` and `safetyNote` via Accessibility.     |
+| `macuse_record_status` | Inspect active or recent recording state in the current helper session.                                     |
+| `macuse_record_stop`   | Stop recording and write semantic steps to private local files with a 30-minute cap and password redaction. |
+
+Every `macuse_act` call requires `allowMutating: true` and a `safetyNote` stating the target, intended change, and stop boundary. Dispatched or `unknown_outcome` mutations are reported as such and must be re-observed rather than blindly replayed; `macuse_reset` clears snapshots without undoing app state. Observations, screenshots, clipboard reads, and workflow recordings can contain private screen data, so keep files local unless sharing is authorized.
+
 ## Troubleshooting
 
 | Symptom / Error                                        | Fix                                                                                                                                  |
