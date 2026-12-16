@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { parse as parseYaml } from "yaml";
-import { compatGates } from "./compat-gates.mjs";
+import { staticGates, nativeGates, runtimeGates } from "./compat-gates.mjs";
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 function isRecord(value) {
@@ -228,28 +228,70 @@ function checkFormatter() {
   same("Oxfmt sortPackageJson", config.sortPackageJson, true);
 }
 
-/** @type {[string, string, string[]]} */
-const piHostGate = ["pi-host", "node", ["tools/validate-pi-host.mjs"]];
-/** @type {[string, string, string[]]} */
-const lockFreshnessGate = ["lock-freshness", "node", ["tools/check-lock-freshness.mjs"]];
-/** @type {Array<[string, string, string[]]>} */
-const requiredGates = [
-  ["lint", "npm", ["run", "lint"]],
-  ["compiler:source", "npm", ["exec", "--", "tsc", "--noEmit"]],
-  [
-    "compiler:declarations",
-    "npm",
-    ["exec", "--", "tsc", "--noEmit", "-p", "tsconfig.declarations.json"],
-  ],
-  ["test", "npm", ["test"]],
-  ["format", "npm", ["run", "format:check"]],
-  ...(process.env.PI_COMPAT_HOST === undefined ? [lockFreshnessGate] : []),
-  ["policy", "node", ["tools/check-engineering-policy.mjs"]],
-  ["extension", "node", ["tools/validate-macuse.mjs", "extension", "--mcp-only"]],
-  // Mirrors compat-gates.mjs: the host probe drives the macuse Pi tool, which registers only on macOS.
-  ...(process.platform === "darwin" ? [piHostGate] : []),
-  ["package", "npm", ["run", "pack:check"]],
-];
+/** @type {[string,string,string[]]} */
+const typecheck = ["typecheck", "npm", ["run", "typecheck"]];
+
+/** @param {string} name @param {string[]} files @returns {[string,string,string[]]} */
+function tests(name, files) {
+  return [name, "node", ["--test", ...files.map((file) => `tools/tests/${file}.test.mjs`)]];
+}
+
+function checkGates() {
+  const mac = process.platform === "darwin";
+  same(
+    "Static gates",
+    staticGates.map((gate) => [gate.name, gate.command, gate.args]),
+    [
+      ["lint", "npm", ["run", "lint"]],
+      typecheck,
+      tests("portable", [
+        "engineering-policy",
+        "helper-release",
+        "macuse-config",
+        "macuse-session",
+        "oxlint-suppressions-plugin",
+        "perf-resource",
+        ...(!mac ? ["pi-lifecycle"] : []),
+        "repo-contracts",
+      ]),
+      ["format", "npm", ["run", "format:check"]],
+      ...(process.env.PI_COMPAT_HOST === undefined
+        ? [["lock-freshness", "node", ["tools/check-lock-freshness.mjs"]]]
+        : []),
+      ["policy", "node", ["tools/check-engineering-policy.mjs"]],
+      ["mcp", "node", ["tools/validate-macuse.mjs", "extension", "--mcp-only"]],
+      ["package", "npm", ["run", "pack:check"]],
+    ],
+  );
+  same(
+    "Native gates",
+    nativeGates.map((gate) => [gate.name, gate.command, gate.args]),
+    [
+      tests("native", [
+        "clipboard-workspace",
+        "helper-bundle",
+        "native-observation",
+        "observer-wake",
+        "recorder",
+        "screenshot-raster",
+      ]),
+    ],
+  );
+  same(
+    "Runtime gates",
+    runtimeGates.map((gate) => [gate.name, gate.command, gate.args]),
+    [
+      typecheck,
+      tests("runtime", ["native-client", "pi-extension", ...(mac ? ["pi-lifecycle"] : [])]),
+      ...(mac
+        ? [
+            ["pi-host", "node", ["tools/validate-pi-host.mjs"]],
+            ["pi-cli", "node", [".github/scripts/validate-pi-cli.mjs"]],
+          ]
+        : []),
+    ],
+  );
+}
 
 function checkScripts() {
   const pkg = jsonObject("package.json");
@@ -261,6 +303,10 @@ function checkScripts() {
     "format:check": "oxfmt --check .",
     check: "node tools/check-compat.mjs",
     "check:compat": "node tools/check-compat.mjs",
+    "check:static": "node tools/check-compat.mjs static",
+    "check:native": "node tools/check-compat.mjs native",
+    "check:runtime": "node tools/check-compat.mjs runtime",
+    typecheck: "tsc --noEmit && tsc --noEmit -p tsconfig.declarations.json",
     test: "node --test tools/tests/*.test.mjs",
     "pack:check": "npm pack --dry-run",
     ci: "npm run check:compat && node tools/validate-macuse.mjs quick",
@@ -268,14 +314,10 @@ function checkScripts() {
   for (const [name, command] of Object.entries(required)) {
     same(`package script ${name}`, pkg.scripts[name], command);
   }
-  same(
-    "Compatibility gates",
-    compatGates.map((gate) => [gate.name, gate.command, gate.args]),
-    requiredGates,
-  );
+  checkGates();
 }
 
-function contractsJob() {
+function checkCi() {
   const workflow = /** @type {unknown} */ (
     parseYaml(readFileSync(".github/workflows/ci.yml", "utf8"))
   );
@@ -287,11 +329,15 @@ function contractsJob() {
     push: { branches: ["main"] },
     workflow_dispatch: null,
   });
-  return workflow.jobs.contracts;
+  checkCiJob(workflow.jobs.contracts, "static");
+  checkCiJob(workflow.jobs["native-hosts"], "native");
 }
 
-/** @param {Record<string, unknown>} job */
-function checkCiJob(job) {
+/** @param {unknown} job @param {string} phase */
+function checkCiJob(job, phase) {
+  if (!isRecord(job)) {
+    throw new Error(`Missing CI job for ${phase}`);
+  }
   if (
     job.if !== undefined ||
     job.needs !== undefined ||
@@ -300,18 +346,18 @@ function checkCiJob(job) {
   ) {
     throw new Error("CI contracts job may not skip or ignore failure");
   }
+
+  checkCiSteps(job.steps, phase);
 }
 
-function checkCi() {
-  const job = contractsJob();
-  checkCiJob(job);
-  const steps = job.steps;
+/** @param {unknown} steps @param {string} phase */
+function checkCiSteps(steps, phase) {
   if (!Array.isArray(steps)) {
     throw new Error("CI contracts steps are missing");
   }
-  const matches = steps.filter((step) => isRecord(step) && step.run === "npm run check:compat");
+  const matches = steps.filter((step) => isRecord(step) && step.run === `npm run check:${phase}`);
   if (matches.length !== 1) {
-    throw new Error("CI must run compatibility acceptance exactly once");
+    throw new Error(`CI must run ${phase} acceptance exactly once`);
   }
   const step = /** @type {unknown} */ (matches[0]);
   if (

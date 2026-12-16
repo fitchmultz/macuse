@@ -6,8 +6,8 @@ import AppKit
   PendingObservation(fields: [:], snapshot: nil)
 }
 
-@main enum WaitConditionsTest {
-  static func main() async throws {
+enum WaitConditionsTest {
+  @MainActor static func run() async throws {
     try checkWindowTitleAndURLPredicates()
     try checkBrowserActiveURL()
     try checkAnyOfParsingAndValidation()

@@ -1,10 +1,21 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { compatGates } from "./compat-gates.mjs";
+import { compatGates, staticGates, nativeGates, runtimeGates } from "./compat-gates.mjs";
+
+const phase = process.argv[2] ?? "compat";
+if (phase !== "compat" && phase !== "static" && phase !== "native" && phase !== "runtime") {
+  throw new Error(`Unknown acceptance phase: ${phase}`);
+}
+const gates = {
+  compat: compatGates,
+  static: staticGates,
+  native: nativeGates,
+  runtime: runtimeGates,
+};
 
 /** @type {string[]} */
 const failures = [];
-for (const gate of compatGates) {
+for (const gate of gates[phase]) {
   console.log(`\n=== ${gate.name} ===`);
   const result = spawnSync(gate.command, gate.args, { stdio: "inherit" });
   if (result.error !== undefined || result.status !== 0) {

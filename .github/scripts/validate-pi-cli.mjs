@@ -97,14 +97,20 @@ if (process.argv.includes("--help") || process.argv.includes("-h")) {
   );
   process.exit(0);
 }
-const discovered = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url);
-if (discovered === undefined) {
-  throw new Error(
-    "Cannot locate the installed @earendil-works/pi-coding-agent package; pass PI_PACKAGE_DIR explicitly.",
-  );
+function piPackageDir() {
+  const explicit = process.argv[2] ?? process.env.PI_PACKAGE_DIR;
+  if (explicit !== undefined) {
+    return resolve(explicit);
+  }
+  const discovered = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url);
+  if (discovered === undefined) {
+    throw new Error(
+      "Cannot locate the installed @earendil-works/pi-coding-agent package; pass PI_PACKAGE_DIR explicitly.",
+    );
+  }
+  return dirname(discovered);
 }
-const packageArg = process.argv[2];
-const root = packageArg !== undefined ? resolve(packageArg) : dirname(discovered);
+const root = piPackageDir();
 /** @type {unknown} */
 const manifestJson = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 if (!isRecord(manifestJson)) {

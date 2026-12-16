@@ -155,11 +155,12 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
         ].join("\n"),
       },
       {
-        name: "exact recorded QX site in lib method inside if branch passes",
+        name: "QX-901 permits the recorded assignment in the class method branch",
         cwd: manifestDir,
         filename: "lib/example.mjs",
         code: [
           "export class Example {",
+          "  /** @param {{ field: number }} value @param {boolean} flag @returns {void} */",
           "  apply(value, flag) {",
           "    if (flag) {",
           "      // oxlint-disable-next-line no-param-reassign -- QX-901: Class method branch.",
@@ -170,10 +171,11 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
         ].join("\n"),
       },
       {
-        name: "directive directly above top-level function declaration is owned by module",
+        name: "QX-902 permits the module-owned directive above a top-level function",
         cwd: manifestDir,
         filename: "lib/before.mjs",
         code: [
+          "/** @param {number} a @param {number} b @param {number} c @param {number} d @param {number} e @returns {number} */",
           "// oxlint-disable-next-line max-params -- QX-902: Legacy signature.",
           "function manyParams(a, b, c, d, e) {",
           "  return a + b + c + d + e;",
@@ -252,16 +254,21 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
         errors: [{ message: /Unrecorded or malformed lint directive/ }],
       },
       {
+        name: "QX-90 is too short for an exception ID",
+        filename: "tools/bad.mjs",
+        code: "// oxlint-disable-next-line no-var -- QX-90: Too short.\nexport const v = 1;\n",
+        errors: [{ message: /Unrecorded or malformed lint directive/ }],
+      },
+      {
         name: "invalid QX ids and prose justification",
         filename: "tools/bad.mjs",
         code: [
-          "// oxlint-disable-next-line no-var -- QX-90: Too short.",
           "// oxlint-disable-next-line no-var -- QX-9000: Too long.",
           "// oxlint-disable-next-line no-var -- qx-900: Lowercase.",
           "// oxlint-disable-next-line no-var -- Not a QX id.",
           "export const x = 1;",
         ].join("\n"),
-        errors: Array.from({ length: 4 }, () => ({
+        errors: Array.from({ length: 3 }, () => ({
           message: /Unrecorded or malformed lint directive/,
         })),
       },
@@ -315,7 +322,7 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
         errors: [{ message: /Unsupported lint suppression directive/ }],
       },
       {
-        name: "eslint-disable directive",
+        name: "eslint-disable no-var is unsupported",
         filename: "tools/bad.mjs",
         code: "// eslint-disable no-var\nexport const x = 1;\n",
         errors: [{ message: /Unsupported lint suppression directive/ }],
@@ -327,34 +334,49 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
         errors: [{ message: /Unsupported lint suppression directive/ }],
       },
       {
-        name: "space-separated multi-rule directive",
+        name: "no-var no-debugger cannot share a suppression",
         filename: "tools/bad.mjs",
         code: "// oxlint-disable-next-line no-var no-debugger -- QX-900: Fake.\nexport const x = 1;\n",
         errors: [{ message: /Unsupported lint suppression directive/ }],
       },
       {
-        name: "single-line block comment directive",
+        name: "a block comment cannot authorize oxlint-disable-next-line",
         filename: "tools/bad.mjs",
         code: "/* oxlint-disable-next-line no-var -- QX-900: Fake. */\nexport const x = 1;\n",
         errors: [{ message: /Unsupported lint suppression directive/ }],
       },
       {
-        name: "checked JS @ts-ignore variants including suffix prefixes",
+        name: "checked JS rejects @ts-ignore_suffix",
+        filename: "tools/bad.mjs",
+        code: "// @ts-ignore_suffix\nexport const v = 1;\n",
+        errors: [{ message: /TypeScript suppression comments/ }],
+      },
+      {
+        name: "checked JS rejects @ts-nocheck_suffix",
+        filename: "tools/bad.mjs",
+        code: "// @ts-nocheck_suffix\nexport const v = 1;\n",
+        errors: [{ message: /TypeScript suppression comments/ }],
+      },
+      {
+        name: "checked JS rejects @ts-expect-error_suffix",
+        filename: "tools/bad.mjs",
+        code: "// @ts-expect-error_suffix\nexport const v = 1;\n",
+        errors: [{ message: /TypeScript suppression comments/ }],
+      },
+      {
+        name: "checked JS rejects suppression comments across comment styles",
         filename: "tools/bad.mjs",
         code: [
           "// @ts-ignore",
-          "// @ts-ignore_suffix",
           "// @ts-ignorefoo",
           "// @ts-nocheck",
-          "// @ts-nocheck_suffix",
           "/// @ts-nocheck",
           "// @ts-expect-error reason",
-          "// @ts-expect-error_suffix",
           "/* @ts-ignorefoo */",
           "/*\n * @ts-ignore\n */",
           "export const x = 1;",
         ].join("\n"),
-        errors: Array.from({ length: 10 }, () => ({
+        errors: Array.from({ length: 7 }, () => ({
           message: /TypeScript suppression comments/,
         })),
       },
@@ -463,7 +485,7 @@ nodeTest("RuleTester throws on self-targeted, blanket, and malformed problem dir
       /Blanket or self-targeted/,
     ],
     [
-      "// oxlint-disable no-var repo-policy/no-disables\nexport const x = 1;\n",
+      "// oxlint-disable no-var repo-policy/no-disables\nexport const v = 1;\n",
       /Blanket or self-targeted/,
     ],
     ["/* oxlint-disable-line no-var\n */\nexport const x = 1;\n", /should not span multiple lines/],
@@ -472,8 +494,8 @@ nodeTest("RuleTester throws on self-targeted, blanket, and malformed problem dir
     assert.throws(
       () =>
         ruleTester.run("no-disables", noDisables, {
-          valid: [{ code }],
-          invalid: [],
+          valid: [],
+          invalid: [{ code, errors: [{ message: pattern }] }],
         }),
       pattern,
     );
@@ -568,37 +590,6 @@ nodeTest(
     );
     assert.equal(validQx.status, 0, validQx.output);
 
-    const validLibQx = runOxlintOnFile(
-      workspace,
-      "lib/example.mjs",
-      [
-        "export class Example {",
-        "  /** @param {{ field: number }} value @param {boolean} flag @returns {void} */",
-        "  apply(value, flag) {",
-        "    if (flag) {",
-        "      // oxlint-disable-next-line no-param-reassign -- QX-901: Class method branch.",
-        "      value.field = 1;",
-        "    }",
-        "  }",
-        "}",
-      ].join("\n"),
-    );
-    assert.equal(validLibQx.status, 0, validLibQx.output);
-
-    const validBeforeQx = runOxlintOnFile(
-      workspace,
-      "lib/before.mjs",
-      [
-        "/** @param {number} a @param {number} b @param {number} c @param {number} d @param {number} e @returns {number} */",
-        "// oxlint-disable-next-line max-params -- QX-902: Legacy signature.",
-        "function manyParams(a, b, c, d, e) {",
-        "  return a + b + c + d + e;",
-        "}",
-        "export { manyParams };",
-      ].join("\n"),
-    );
-    assert.equal(validBeforeQx.status, 0, validBeforeQx.output);
-
     const missingQx = runOxlintOnFile(
       workspace,
       "tools/example.mjs",
@@ -631,57 +622,13 @@ nodeTest(
         "// oxlint-disable no-var\nexport const v = 1;\n",
         /repo-policy\(no-disables\)/,
       ],
-      [
-        "tools/reject.mjs",
-        "// oxlint-disable-next-line no-var\nexport const v = 1;\n",
-        /repo-policy\(no-disables\)/,
-      ],
-      [
-        "tools/reject.mjs",
-        "// eslint-disable no-var\nexport const v = 1;\n",
-        /repo-policy\(no-disables\)/,
-      ],
+
       [
         "tools/reject.mjs",
         "// oxlint-disable-next-line repo-policy/no-disables\nexport const v = 1;\n",
         /Blanket or self-targeted lint directive/,
       ],
-      [
-        "tools/reject.mjs",
-        "// oxlint-disable no-var repo-policy/no-disables\nexport const v = 1;\n",
-        /Blanket or self-targeted lint directive/,
-      ],
-      [
-        "tools/reject.mjs",
-        "// oxlint-disable-next-line no-var no-debugger -- QX-900: Fake.\nexport const v = 1;\n",
-        /repo-policy\(no-disables\)/,
-      ],
-      [
-        "tools/reject.mjs",
-        "/* oxlint-disable-next-line no-var -- QX-900: Fake. */\nexport const v = 1;\n",
-        /repo-policy\(no-disables\)/,
-      ],
-      [
-        "tools/reject.mjs",
-        "// oxlint-disable-next-line no-var -- QX-90: Too short.\nexport const v = 1;\n",
-        /repo-policy\(no-disables\)/,
-      ],
       ["tools/reject.mjs", "// @ts-ignore\nexport const v = 1;\n", /repo-policy\(no-disables\)/],
-      [
-        "tools/reject.mjs",
-        "// @ts-ignore_suffix\nexport const v = 1;\n",
-        /repo-policy\(no-disables\)/,
-      ],
-      [
-        "tools/reject.mjs",
-        "// @ts-nocheck_suffix\nexport const v = 1;\n",
-        /repo-policy\(no-disables\)/,
-      ],
-      [
-        "tools/reject.mjs",
-        "// @ts-expect-error_suffix\nexport const v = 1;\n",
-        /repo-policy\(no-disables\)/,
-      ],
       [
         "tools/tests/nested.test.mjs",
         'import nodeTest from "node:test";\nnodeTest("outer", () => { nodeTest("inner", () => {}); });\n',
