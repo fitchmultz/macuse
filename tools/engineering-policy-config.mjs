@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { parse as parseYaml } from "yaml";
 import { staticGates, nativeGates, runtimeGates } from "./compat-gates.mjs";
@@ -238,22 +238,25 @@ function tests(name, files) {
 
 function checkGates() {
   const mac = process.platform === "darwin";
+  const offline = readdirSync("tools/tests")
+    .filter((file) => file.endsWith(".test.mjs") && file !== "recorder-live.test.mjs")
+    .map((file) => `tools/tests/${file}`);
+  const scheduled = [...staticGates, ...nativeGates, ...runtimeGates]
+    .filter((gate) => gate.command === "node" && gate.args[0] === "--test")
+    .flatMap((gate) => gate.args.slice(1));
+  // Compare sorted lists, not sets: repeated files must fail just like omissions.
+  same("Offline test coverage", scheduled.sort(), offline.sort());
   same(
     "Static gates",
-    staticGates.map((gate) => [gate.name, gate.command, gate.args]),
+    staticGates.map(({ name, command, args }) => [
+      name,
+      command,
+      name === "portable" ? args.slice(0, 1) : args,
+    ]),
     [
       ["lint", "npm", ["run", "lint"]],
       typecheck,
-      tests("portable", [
-        "engineering-policy",
-        "helper-release",
-        "macuse-config",
-        "macuse-session",
-        "oxlint-suppressions-plugin",
-        "perf-resource",
-        ...(!mac ? ["pi-lifecycle"] : []),
-        "repo-contracts",
-      ]),
+      ["portable", "node", ["--test"]],
       ["format", "npm", ["run", "format:check"]],
       ...(process.env.PI_COMPAT_HOST === undefined
         ? [["lock-freshness", "node", ["tools/check-lock-freshness.mjs"]]]

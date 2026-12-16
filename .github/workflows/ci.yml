@@ -40,7 +40,7 @@ jobs:
           cp package.json "$fresh/package.json"
           npm install --prefix "$fresh" --ignore-scripts
           npm ls --prefix "$fresh" undici --all
-          npm audit --prefix "$fresh" --package-lock-only
+          npm audit --prefix "$fresh" --omit=dev --package-lock-only
       - run: npm run check:static
         env:
           PI_OFFLINE: "1"

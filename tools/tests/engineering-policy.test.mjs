@@ -200,13 +200,15 @@ nodeTest(
     const workspace = createPolicyWorkspace();
     t.after(() => rmSync(workspace, { recursive: true, force: true }));
 
-    await t.test("clean workspace copy passes", () => {
-      const result = runPolicy(workspace);
-      assert.equal(result.status, 0, result.stderr);
-      assert.match(
-        result.stdout,
-        /Engineering policy, project coverage, and directive inventory verified\./,
-      );
+    await t.test("new portable tests join acceptance without editing policy", () => {
+      withTempFile(workspace, "tools/tests/new-portable.test.mjs", "export {};\n", () => {
+        const result = runPolicy(workspace);
+        assert.equal(result.status, 0, result.stderr);
+        assert.match(
+          result.stdout,
+          /Engineering policy, project coverage, and directive inventory verified\./,
+        );
+      });
     });
 
     await t.test("rejects downgraded lint category and disabled typeAware", () => {
