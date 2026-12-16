@@ -14,6 +14,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
+import { checkPolicyConfig } from "../engineering-policy-config.mjs";
+import { checkCoverage, projectFiles } from "../engineering-policy-coverage.mjs";
 import { checkManifestInventory } from "../engineering-policy-directives.mjs";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
@@ -73,9 +75,16 @@ function runPolicy(workspace) {
 
 /** @param {string} workspace @param {RegExp} pattern */
 function assertPolicyFails(workspace, pattern) {
-  const result = runPolicy(workspace);
-  assert.notEqual(result.status, 0, `Expected policy failure matching ${pattern.source}`);
-  assert.match(result.stderr, pattern);
+  const previous = process.cwd();
+  try {
+    process.chdir(workspace);
+    assert.throws(() => {
+      checkPolicyConfig();
+      checkCoverage(projectFiles());
+    }, pattern);
+  } finally {
+    process.chdir(previous);
+  }
 }
 
 /**
@@ -191,13 +200,15 @@ nodeTest(
     const workspace = createPolicyWorkspace();
     t.after(() => rmSync(workspace, { recursive: true, force: true }));
 
-    await t.test("clean workspace copy passes", () => {
-      const result = runPolicy(workspace);
-      assert.equal(result.status, 0, result.stderr);
-      assert.match(
-        result.stdout,
-        /Engineering policy, project coverage, and directive inventory verified\./,
-      );
+    await t.test("new portable tests join acceptance without editing policy", () => {
+      withTempFile(workspace, "tools/tests/new-portable.test.mjs", "export {};\n", () => {
+        const result = runPolicy(workspace);
+        assert.equal(result.status, 0, result.stderr);
+        assert.match(
+          result.stdout,
+          /Engineering policy, project coverage, and directive inventory verified\./,
+        );
+      });
     });
 
     await t.test("rejects downgraded lint category and disabled typeAware", () => {
@@ -420,13 +431,16 @@ nodeTest(
         "  # workflow_dispatch removed",
         () => assertPolicyFails(workspace, /CI triggers: policy mismatch/),
       );
-      withTextEdit(
-        workspace,
-        ".github/workflows/ci.yml",
-        "- run: npm run check:compat",
-        "- run: npm run check:compat\n        continue-on-error: true",
-        () => assertPolicyFails(workspace, /CI acceptance step may not skip or ignore failure/),
-      );
+      for (const phase of ["static", "native"]) {
+        const step = `- run: npm run check:${phase}`;
+        withTextEdit(
+          workspace,
+          ".github/workflows/ci.yml",
+          step,
+          `${step}\n        continue-on-error: true`,
+          () => assertPolicyFails(workspace, /CI acceptance step may not skip or ignore failure/),
+        );
+      }
     });
   },
 );
@@ -452,7 +466,7 @@ nodeTest(
       }));
       writeFileSync(
         join(workspace, "tools/compat-gates.mjs"),
-        `export const compatGates = ${JSON.stringify(entries)};\n`,
+        `export const compatGates = ${JSON.stringify(entries)}, staticGates = [], nativeGates = [], runtimeGates = [];\n`,
       );
     };
 

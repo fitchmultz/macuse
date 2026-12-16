@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import { helperInputs } from "../../lib/helper-build.mjs";
 import { releaseManifest } from "../../lib/helper-release.mjs";
 import { parseValidationArgs } from "../validate-macuse.mjs";
+import { checkStdio } from "./helper-stdio.mjs";
 
 const execute = promisify(execFile);
 const appName = "MacuseHelper.app";
@@ -147,7 +148,7 @@ nodeTest(
 );
 
 nodeTest(
-  "compiled MacuseHelper binary links no cursor-warp or event-tap APIs",
+  "optimized MacuseHelper satisfies symbol and stdio contracts",
   { skip: process.platform !== "darwin" },
   async (t) => {
     const root = await mkdtemp(join(tmpdir(), "macuse-helper-symbols-"));
@@ -171,26 +172,29 @@ nodeTest(
         "bundleId" in built &&
         built.bundleId === bundleId,
     );
-    const { stdout: undefinedSymbols } = await execute("/usr/bin/nm", [
-      "-u",
-      join(built.appPath, executable),
-    ]);
-    const forbidden = [
-      "CGWarpMouseCursorPosition",
-      "CGDisplayMoveCursorToPoint",
-      "CGAssociateMouseAndMouseCursorPosition",
-      "CGEventTapCreate",
-      "CGEventTapCreateForPid",
-      "CGEventTapCreateForPSN",
-      "CGEventTapEnable",
-    ];
-    for (const symbol of forbidden) {
-      assert.doesNotMatch(
-        undefinedSymbols,
-        new RegExp(`_${symbol}\\b`, "u"),
-        `MacuseHelper must not link forbidden API ${symbol}`,
-      );
-    }
+    const binary = join(built.appPath, executable);
+    await t.test("validates observeOptions and targetless settleMs before dispatch", () =>
+      checkStdio(binary),
+    );
+    await t.test("links no cursor-warp or event-tap APIs", async () => {
+      const { stdout: undefinedSymbols } = await execute("/usr/bin/nm", ["-u", binary]);
+      const forbidden = [
+        "CGWarpMouseCursorPosition",
+        "CGDisplayMoveCursorToPoint",
+        "CGAssociateMouseAndMouseCursorPosition",
+        "CGEventTapCreate",
+        "CGEventTapCreateForPid",
+        "CGEventTapCreateForPSN",
+        "CGEventTapEnable",
+      ];
+      for (const symbol of forbidden) {
+        assert.doesNotMatch(
+          undefinedSymbols,
+          new RegExp(`_${symbol}\\b`, "u"),
+          `MacuseHelper must not link forbidden API ${symbol}`,
+        );
+      }
+    });
   },
 );
 

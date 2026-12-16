@@ -1,8 +1,8 @@
 import AppKit
 import Foundation
 
-@main enum SetValueTest {
-  static func main() async throws {
+enum SetValueTest {
+  @MainActor static func run() async throws {
     try checkVerifyModeParsing()
     checkExactAndWebAreaNormalization()
     checkNormalizedMode()

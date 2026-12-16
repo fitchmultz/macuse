@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import nodeTest from "node:test";
-import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
 import { gates, methods, mockHelperBundle, sessions } from "./native-stream-fixture.mjs";
 const hooks = mockHelperBundle();
@@ -256,6 +256,7 @@ nodeTest(
   async (t) => {
     sessions.helloPid = 4242;
     delete sessions.recordedPid;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const c = new NativeClient({ idleTimeoutMs: 60 });
     t.after(async () => {
       delete sessions.helloPid;
@@ -269,19 +270,22 @@ nodeTest(
     assert.equal(c.status().running, true);
 
     // Wait past idleTimeoutMs: helper closes cleanly without blocking exit, then respawns on next call.
-    await delay(120);
+    t.mock.timers.tick(60);
+    await nextTurn();
     assert.equal(c.status().running, false);
     assert.equal(sessions.closed - before.closed, 1);
 
     // Active recording pauses idle auto-shutdown until recording stops.
     await c.call("record_start", { active: true });
     assert.equal(sessions.opened - before.opened, 2);
-    await delay(120);
+    t.mock.timers.tick(60);
+    await nextTurn();
     assert.equal(c.status().running, true, "active recording must keep helper alive");
     assert.equal(sessions.closed - before.closed, 1);
 
     await c.call("record_status", { active: false });
-    await delay(120);
+    t.mock.timers.tick(60);
+    await nextTurn();
     assert.equal(c.status().running, false, "idle auto-shutdown resumes after recording ends");
     assert.equal(sessions.closed - before.closed, 2);
   },
@@ -295,6 +299,7 @@ nodeTest(
       statusChecks += 1;
       return { active: false, stopReason: "duration_limit", elapsedMs: 50, maxDurationSec: 0.05 };
     };
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const c = new NativeClient({ idleTimeoutMs: 60 });
     t.after(async () => {
       delete sessions.recordStatusReply;
@@ -304,8 +309,11 @@ nodeTest(
     await c.call("record_start", { active: true, elapsedMs: 0, maxDurationSec: 0.05 });
     assert.equal(c.status().running, true);
 
-    // Wait past maxDurationSec (50ms + 25ms margin) + idleTimeoutMs (60ms) with zero caller RPCs.
-    await delay(220);
+    // Deliver the expiry probe, then let its stream response arm the idle timer.
+    t.mock.timers.tick(75);
+    await nextTurn();
+    t.mock.timers.tick(60);
+    await nextTurn();
     assert.ok(statusChecks >= 1, "client must probe record_status when maxDurationSec elapses");
     assert.equal(
       c.status().running,

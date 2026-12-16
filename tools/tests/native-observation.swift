@@ -3,6 +3,8 @@ import Carbon.HIToolbox
 
 @main enum NativeObservationTest {
   static func main() async throws {
+    try await SetValueTest.run()
+    try await WaitConditionsTest.run()
     try await checkPermissionPrompts()
     checkDisplayRects()
     checkAXLines()
