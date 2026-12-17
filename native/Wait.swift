@@ -408,12 +408,10 @@ struct WindowWaitState {
   deadline: ContinuousClock.Instant?,
   now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
   resolveWindow: ((Object, String?, String?) throws -> NativeWindow)? = nil,
-  pinnedWindow: @escaping (CGWindowID) -> CGEntry? = CGEntry.pinned,
   scanTree: (([IndexedWaitPredicate], NativeWindow, Int, ContinuousClock.Instant?) async throws -> MultiWaitResult)? = nil,
   captureChange: ((NativeWindow, (id: String, snapshot: WindowSnapshot)?, ContinuousClock.Instant?) async throws -> PendingObservation)? = nil
 ) async throws -> WaitProbe {
   let discovery = Discovery()
-  var pinnedWindowExists = false
   func resolve(_ p: Object, childRole: String? = nil, title: String? = nil) async throws
     -> NativeWindow?
   {
@@ -423,20 +421,7 @@ struct WindowWaitState {
         return try discovery.resolveWindow(p, childRole: childRole, title: title)
       }
     } catch let error as RPCError where error.code == .targetNotFound {
-      if childRole == nil, p["windowId"] != nil,
-        branches.contains(where: { $0.childRole == nil && $0.predicate.kind == "window_absent" })
-      {
-        // AX may stop exposing a window when its app hides or the user switches Spaces.
-        if (error.details as? Object)?["visibility"] != nil {
-          pinnedWindowExists = true
-        } else {
-          let id: CGWindowID = try p.integer("windowId")
-          guard let exists = await AXWorker.run({ pinnedWindow(id)?.layer == 0 }) else {
-            throw CancellationError()
-          }
-          pinnedWindowExists = exists
-        }
-      }
+      // An ordered-out window can keep its CGWindowID after it disappears from AX.
       return nil
     }
   }
@@ -486,7 +471,7 @@ struct WindowWaitState {
         cheapWinner = WindowBranchWin(branch: branch, window: base, match: nil, urlResult: nil)
       }
     case "window_absent":
-      if base == nil && !pinnedWindowExists {
+      if base == nil {
         cheapWinner = WindowBranchWin(branch: branch, window: nil, match: nil, urlResult: nil)
       }
     case "title_contains", "document_contains":
@@ -800,8 +785,7 @@ func waitFallbackPollMs(
 }
 
 @MainActor func waitFor(
-  _ p: Object, _ store: SnapshotStore, barrier: RPCQueue.Barrier = RPCQueue.Barrier(),
-  stagingDir: String? = nil
+  _ p: Object, _ store: SnapshotStore, barrier: RPCQueue.Barrier = RPCQueue.Barrier()
 ) async throws -> Object {
   guard let condition = p["condition"] as? Object else {
     throw RPCError(.invalidArgument, "Expected condition object.")
@@ -868,7 +852,7 @@ func waitFallbackPollMs(
               let surface: SurfaceObservation
               if let scan { surface = scan }
               else { surface = try await scanSurfaceAsync(scope, observeParams) }
-              let fresh = try await surface.observationWithCapture(observeParams, stagingDir: stagingDir)
+              let fresh = try await surface.observationWithCapture(observeParams)
               try probe.attach(fresh, element: element, store: store)
             } catch is CancellationError {
               throw CancellationError()
@@ -876,7 +860,7 @@ func waitFallbackPollMs(
           case .change(let window, var pending):
             if try target.flag("screenshot") || target.flag("ocr") {
               do {
-                pending.attachScreenshot(try await screenshot(target, window, stagingDir: stagingDir))
+                pending.attachScreenshot(try await screenshot(target, window))
               } catch is CancellationError {
                 throw CancellationError()
               } catch { pending.fields["error"] = errorFor(error).json }
@@ -895,7 +879,7 @@ func waitFallbackPollMs(
                 pending = try await snapshot(
                   observeTarget, window, waitPrefix: probe.waitPrefix).withAXText()
               } else {
-                pending = try await observe(observeTarget, store, pinned: window, stagingDir: stagingDir)
+                pending = try await observe(observeTarget, store, pinned: window)
               }
               try probe.attach(pending, element: element, store: store)
             } catch is CancellationError {

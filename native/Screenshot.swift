@@ -146,18 +146,17 @@ enum Screenshot {
 /// Screen-space AX frames use a top-left origin. Translate to the display with
 /// the largest visible intersection, including displays at negative origins.
 func screenshotRegion(
-  _ p: Object, frame: CGRect, showsCursor: Bool = false, stagingDir: String? = nil
+  _ p: Object, frame: CGRect, showsCursor: Bool = false
 ) async throws -> Object {
   guard frame.isMeasurable else {
     throw RPCError(.captureUnavailable, "Surface has no measurable frame.")
   }
-  return try await screenshot(
-    p, nil, showsCursor: showsCursor, screenRegion: frame, stagingDir: stagingDir)
+  return try await screenshot(p, nil, showsCursor: showsCursor, screenRegion: frame)
 }
 
 func screenshot(
   _ p: Object, _ window: NativeWindow?, crop: CGRect? = nil, marks: [ScreenshotMark]? = nil,
-  showsCursor: Bool = false, screenRegion: CGRect? = nil, stagingDir: String? = nil
+  showsCursor: Bool = false, screenRegion: CGRect? = nil
 ) async throws -> Object {
   if window?.minimized == true {
     throw RPCError(.captureUnavailable, "Cannot capture a minimized window.")
@@ -247,5 +246,5 @@ func screenshot(
     throw RPCError(.captureUnavailable, "Window frame changed while capturing AX marks.")
   }
   return try await raster.result(
-    p, crop: raster.requestedCrop, maxDimension: maxSize, marks: marks, stagingDir: stagingDir)
+    p, crop: raster.requestedCrop, maxDimension: maxSize, marks: marks)
 }

@@ -12,8 +12,8 @@ import ImageIO
       space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
   }
 
-  static func decode(_ result: Object, staged: Data? = nil) -> CGImage {
-    let data = staged ?? Data(base64Encoded: result["base64"] as! String)!
+  static func decode(_ result: Object) -> CGImage {
+    let data = Data(base64Encoded: result["base64"] as! String)!
     precondition(result["bytes"] as! Int == data.count)
     precondition(
       result["sha256"] as! String
@@ -79,59 +79,6 @@ import ImageIO
         precondition(error.code == .captureUnavailable)
       }
     }
-  }
-
-  static func testStaging() async throws {
-    let files = FileManager.default
-    let dir = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try files.createDirectory(at: dir, withIntermediateDirectories: false)
-    defer { try? files.removeItem(at: dir) }
-
-    // Generate opaque, poorly compressible pixels so both encoders exceed the threshold.
-    let context = canvas(256, 256)
-    let buffer = context.data!.assumingMemoryBound(to: UInt32.self)
-    var seed: UInt32 = 1
-    for i in 0..<(256 * 256) {
-      seed = 1_664_525 &* seed &+ 1_013_904_223
-      buffer[i] = seed | 0xff00_0000
-    }
-    let raster = ScreenshotRaster(
-      image: context.makeImage()!, logicalRect: CGRect(x: 0, y: 0, width: 128, height: 128))
-    let tiny = try await raster.result(
-      ["format": "png"], crop: CGRect(x: 0, y: 0, width: 8, height: 8),
-      maxDimension: 1920, marks: nil, stagingDir: dir.path)
-    precondition((tiny["bytes"] as! Int) < 32 * 1024 && tiny["imageTransferFile"] == nil)
-    precondition(decode(tiny).width == 16)
-    let contents = try files.contentsOfDirectory(atPath: dir.path)
-    precondition(contents.isEmpty)
-
-    let missing = dir.appendingPathComponent("removed")
-    for format in ["jpeg", "png"] {
-      let options: Object = ["format": format]
-      let staged = try await raster.result(
-        options, crop: nil, maxDimension: 1920, marks: nil, stagingDir: dir.path)
-      precondition(staged["bytes"] as! Int >= 32 * 1024 && staged["base64"] == nil)
-      precondition(
-        staged["format"] as? String == format && staged["mimeType"] as? String == "image/" + format)
-      precondition(
-        staged["logicalWidth"] as? CGFloat == 128 && staged["logicalHeight"] as? CGFloat == 128)
-      let filename = staged["imageTransferFile"] as! String
-      let uuid = String(filename.prefix(36))
-      precondition(UUID(uuidString: uuid) != nil && filename == uuid + "." + format)
-      let file = dir.appendingPathComponent(filename)
-      let attributes = try files.attributesOfItem(atPath: file.path)
-      precondition(attributes[.posixPermissions] as! Int == 0o600)
-      let bytes = try Data(contentsOf: file)
-      precondition(decode(staged, staged: bytes).width == 256)
-      for directory in [nil, missing.path] {
-        let inline = try await raster.result(
-          options, crop: nil, maxDimension: 1920, marks: nil, stagingDir: directory)
-        precondition(inline["imageTransferFile"] == nil)
-        precondition(inline["base64"] as! String == bytes.base64EncodedString())
-        precondition(inline["sha256"] as! String == staged["sha256"] as! String)
-      }
-    }
-    precondition(!files.fileExists(atPath: missing.path))
   }
 
   static func testMarksAndOCR() async throws {
@@ -207,7 +154,6 @@ import ImageIO
 
   static func main() async throws {
     try await testSampling()
-    try await testStaging()
     try await testMarksAndOCR()
     print(
       "Passed crop sampling, PNG/JPEG encoding, mark placement, and Vision OCR on generated images."

@@ -9,11 +9,6 @@ import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv
 import { MacuseSession } from "../../lib/macuse-session.mjs";
 import { NativeRpcError } from "../../lib/native-client.mjs";
 import { isObject } from "../../lib/guards.mjs";
-import {
-  attachTransferredImageBytes,
-  saveImageBytes,
-  takeTransferredImageBytes,
-} from "../../lib/image-save.mjs";
 import { toolByName } from "../../lib/tools.mjs";
 import { screenshotData } from "./native-stream-fixture.mjs";
 
@@ -942,7 +937,7 @@ nodeTest(
     const steps = [{ type: "press", status: "ok", dispatched: true }];
     const observationError = {
       code: "capture_unavailable",
-      message: "Screenshot transfer failed.",
+      message: "Window is no longer visible.",
     };
     const { session, calls } = fixture({
       completedCount: 1,
@@ -1035,36 +1030,6 @@ nodeTest("partial and transport failures preserve evidence without replay", asyn
     message: "Screen Recording is not granted.",
   });
 });
-nodeTest("staged images export directly without decoding the inline base64", async (t) => {
-  const cwd = await mkdtemp(join(tmpdir(), "macuse-raw-"));
-  t.after(() => rm(cwd, { recursive: true, force: true }));
-  const bytes = Buffer.from(screenshotData, "base64");
-  const screenshot = { mimeType: "image/png", width: 1, height: 1, base64: "" };
-  attachTransferredImageBytes(screenshot, bytes);
-  // A fallback decode would reject the noncanonical spelling.
-  screenshot.base64 += "\n";
-  const { session } = fixture({ screenshot }, cwd);
-  const saveImagePath = "raw.png";
-  const result = await session.callTool("macuse_observe", { windowId: 7, saveImagePath });
-  const structured = assertStructured(result);
-  assert.equal(result.isError, false);
-  assert.equal(structured.savedImage?.sha256, hash("sha256", bytes));
-  assert.deepEqual(await readFile(join(cwd, saveImagePath)), bytes);
-  assert.equal(takeTransferredImageBytes(screenshot), undefined);
-  assert.ok(
-    result.content.some((item) => item.type === "image" && item.data === screenshot.base64),
-  );
-  await assert.rejects(saveImageBytes(bytes, "image/jpeg", saveImagePath, { cwd }), /header/u);
-  await assert.rejects(
-    saveImageBytes(bytes, "image/png", saveImagePath, { cwd, width: 2 }),
-    /dimensions/u,
-  );
-  await assert.rejects(
-    saveImageBytes(bytes, "image/png", saveImagePath, { cwd, overwrite: false }),
-    { code: "EEXIST" },
-  );
-});
-
 nodeTest(
   "saveImagePath replaces by default and preserves existing files with overwrite: false",
   async (t) => {

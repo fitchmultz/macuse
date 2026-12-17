@@ -1820,9 +1820,7 @@ struct SurfaceObservation {
     return bounds.isMeasurable ? bounds : nil
   }
 
-  func observationWithCapture(_ p: Object, stagingDir: String? = nil) async throws
-    -> PendingObservation
-  {
+  func observationWithCapture(_ p: Object) async throws -> PendingObservation {
     var result = try p.flag("includeAx", true) ? observation.withAXText()
       : PendingObservation(fields: ["scope": snapshot.scope.rawValue], snapshot: nil)
     if try p.flag("screenshot") || p.flag("ocr") || p["saveImagePath"] != nil {
@@ -1833,7 +1831,7 @@ struct SurfaceObservation {
         }
         return frame
       }
-      result.attachScreenshot(try await screenshotRegion(p, frame: frame, stagingDir: stagingDir))
+      result.attachScreenshot(try await screenshotRegion(p, frame: frame))
     }
     return result
   }

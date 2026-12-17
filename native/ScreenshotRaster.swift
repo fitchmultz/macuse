@@ -1,7 +1,6 @@
 import CoreGraphics
 import CoreText
 import CryptoKit
-import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -140,8 +139,7 @@ struct ScreenshotRaster {
   }
 
   func result(
-    _ p: Object, crop: CGRect?, maxDimension: Int, marks: [ScreenshotMark]?,
-    stagingDir: String? = nil
+    _ p: Object, crop: CGRect?, maxDimension: Int, marks: [ScreenshotMark]?
   ) async throws -> Object {
     let format = (p["screenshotFormat"] ?? p["format"]) as? String ?? "jpeg"
     guard ["jpeg", "png"].contains(format) else {
@@ -189,32 +187,9 @@ struct ScreenshotRaster {
       result["marksDrawn"] = marked.drawn
       result["marksOmitted"] = marks.count - marked.drawn
     }
-    let transfer = try await Self.process { bytes.transfer(format: format, stagingDir: stagingDir) }
-    result[transfer.key] = transfer.value
+    result["base64"] = try await Self.process { bytes.base64EncodedString() }
     result["ocr"] = try await recognized
     return result
-  }
-}
-
-private extension Data {
-  func transfer(format: String, stagingDir: String?) -> (key: String, value: String) {
-    if let stagingDir, count >= 32 * 1024 {
-      let filename = UUID().uuidString.lowercased() + "." + format
-      let path = (stagingDir as NSString).appendingPathComponent(filename)
-      let fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
-      if fd >= 0 {
-        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        do {
-          try file.write(contentsOf: self)
-          try file.close()
-          return ("imageTransferFile", filename)
-        } catch {
-          try? file.close()
-          unlink(path)
-        }
-      }
-    }
-    return ("base64", base64EncodedString())
   }
 }
 
