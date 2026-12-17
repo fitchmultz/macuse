@@ -289,6 +289,9 @@ struct RPCError: Error {
     self.details = details
     self.axError = axError
   }
+  var isTransientAXReadFailure: Bool {
+    code == .actionFailed && axError == .cannotComplete
+  }
   var json: Object {
     var object: Object = ["code": code.rawValue, "message": message]
     object["details"] = details
