@@ -36,10 +36,11 @@ struct AXBatch {
   static let geometry = [kAXPositionAttribute, kAXSizeAttribute]
   static let menuKeys = [kAXMenuItemCmdCharAttribute, kAXMenuItemCmdModifiersAttribute,
     kAXMenuItemCmdVirtualKeyAttribute, kAXMenuItemCmdGlyphAttribute]
-  static let labels = [kAXTitleAttribute, kAXDescriptionAttribute, "AXAttributedDescription",
-    kAXIdentifierAttribute, kAXEnabledAttribute]
+  static let textLabels = [kAXTitleAttribute, kAXDescriptionAttribute, "AXAttributedDescription",
+    kAXIdentifierAttribute]
+  static let labels = textLabels + [kAXEnabledAttribute]
   let el: AXUIElement
-  private var values: [String: (AXError, CFTypeRef?)] = [:]
+  private var values: [String: (code: AXError, slotFailure: Bool, value: CFTypeRef?)] = [:]
 
   init(_ el: AXUIElement, _ keys: [String]) {
     self.el = el
@@ -51,37 +52,37 @@ struct AXBatch {
     if missing.isEmpty || Task.isCancelled { return }
     var raw: CFArray?
     let rc = AXUIElementCopyMultipleAttributeValues(el, missing as CFArray, [], &raw)
-    guard rc == .success, let items = raw as? [CFTypeRef], items.count == missing.count else {
-      for key in missing { values[key] = (rc == .success ? .failure : rc, nil) }
-      return
-    }
-    merge(missing, items)
+    merge(missing, raw as? [CFTypeRef], status: rc)
   }
 
-  mutating func merge(_ keys: [String], _ items: [CFTypeRef]) {
+  mutating func merge(_ keys: [String], _ items: [CFTypeRef]?, status: AXError = .success) {
+    guard status == .success, let items, items.count == keys.count else {
+      for key in keys { values[key] = (status == .success ? .failure : status, false, nil) }
+      return
+    }
     for (key, item) in zip(keys, items) {
       if CFGetTypeID(item) == CFNullGetTypeID() {
-        values[key] = (.noValue, nil)
+        values[key] = (.noValue, false, nil)
       } else if CFGetTypeID(item) == AXValueGetTypeID(), AXValueGetType(item as! AXValue) == .axError {
         var error = AXError.failure
-        // AppKit text areas can advertise AXDescription but return kAXErrorFailure
-        // for that optional label. Only normalize that slot in a successful batch.
-        if AXValueGetValue(item as! AXValue, .axError, &error),
-          key == kAXDescriptionAttribute, error == .failure
-        {
-          error = .noValue
-        }
-        values[key] = (error, nil)
+        let decoded = AXValueGetValue(item as! AXValue, .axError, &error)
+        values[key] = (error, decoded && error == .failure, nil)
       } else {
-        values[key] = (.success, item)
+        values[key] = (.success, false, item)
       }
     }
   }
 
-  subscript(_ key: String) -> CFTypeRef? { values[key]?.1 }
+  subscript(_ key: String) -> CFTypeRef? { values[key]?.value }
+
+  func checkSelectorMetadata(_ key: String) throws {
+    // AppKit can advertise optional attributes with no usable value. Only ignore
+    // a per-slot failure here; keep the original subrole error for canReadValue.
+    if values[key]?.slotFailure != true { _ = try checked(key) }
+  }
 
   func checked(_ key: String) throws -> CFTypeRef? {
-    let (rc, value) = values[key] ?? (.noValue, nil)
+    guard let (rc, _, value) = values[key] else { return nil }
     if rc == .noValue || rc == .attributeUnsupported { return nil }
     guard rc == .success else {
       throw RPCError(rc == .apiDisabled ? .permissionDenied : .actionFailed,
@@ -91,7 +92,7 @@ struct AXBatch {
   }
 
   func optional(_ key: String) throws -> CFTypeRef? {
-    let (rc, value) = values[key] ?? (.noValue, nil)
+    guard let (rc, _, value) = values[key] else { return nil }
     if rc == .apiDisabled {
       throw RPCError(.permissionDenied, "Reading \(key) returned AX error \(rc.rawValue).", axError: rc)
     }
@@ -102,7 +103,7 @@ struct AXBatch {
   var subrole: String? { self[kAXSubroleAttribute] as? String }
   var secure: Bool { isSecureAXRole(role, subrole) }
   var canReadValue: Bool {
-    guard role != nil, !secure, let error = values[kAXSubroleAttribute]?.0 else { return false }
+    guard role != nil, !secure, let error = values[kAXSubroleAttribute]?.code else { return false }
     return error == .success || error == .attributeUnsupported || error == .noValue
   }
   var scalar: Any? {

@@ -1339,12 +1339,14 @@ import Carbon.HIToolbox
     // AppKit text areas can advertise AXDescription but report kAXErrorFailure
     // for that slot. Use the actual AX batch representation, without querying a UI.
     let textOnly = try selector(["text": "agent-rich-text"])
+    func axError(_ error: AXError) -> AXValue {
+      var code = error
+      return AXValueCreate(.axError, &code)!
+    }
     func textArea(_ error: AXError, id: String, rich: String = "") throws -> Bool {
       var attrs = AXBatch(AXUIElementCreateApplication(pid), [])
-      var code = error
-      let failure = AXValueCreate(.axError, &code)!
       attrs.merge(AXBatch.identity + AXBatch.labels + [kAXValueAttribute], [
-        kAXTextAreaRole as CFString, kCFNull!, kCFNull!, failure, NSAttributedString(string: rich),
+        kAXTextAreaRole as CFString, kCFNull!, kCFNull!, axError(error), NSAttributedString(string: rich),
         id as CFString, kCFBooleanTrue!, "Beta" as CFString,
       ])
       return try textOnly.matches(&attrs)
@@ -1359,6 +1361,34 @@ import Carbon.HIToolbox
     expectRPCError(.permissionDenied, "inaccessible label") {
       _ = try textArea(.apiDisabled, id: "agent-notes")
     }
+
+    // Calculator buttons can have no usable subrole or attributed description.
+    // A failed subrole must not authorize reading or matching the value.
+    let eight = try selector(["role": kAXButtonRole, "text": "8"])
+    var button = AXBatch(AXUIElementCreateApplication(pid), [])
+    button.merge(AXBatch.identity + AXBatch.labels, [
+      kAXButtonRole as CFString, axError(.failure), "8" as CFString, kCFNull!,
+      axError(.failure), kCFNull!, kCFBooleanTrue!,
+    ])
+    let hit = try eight.matches(&button)
+    precondition(hit && !button.canReadValue)
+    expectRPCError(.actionFailed, "preserve raw subrole error") {
+      _ = try button.checked(kAXSubroleAttribute)
+    }
+    button.merge([kAXTitleAttribute, kAXValueAttribute, kAXEnabledAttribute], [
+      "Other" as CFString, "8" as CFString, axError(.cannotComplete),
+    ])
+    let miss = try eight.matches(&button)
+    precondition(!miss)
+    button.merge([kAXTitleAttribute], ["8" as CFString])
+    expectRPCError(.actionFailed, "matching button readiness") { _ = try eight.matches(&button) }
+    button.merge(AXBatch.textLabels, nil, status: .failure)
+    expectRPCError(.actionFailed, "whole metadata batch failed") { _ = try eight.matches(&button) }
+    button.merge([kAXRoleAttribute, kAXChildrenAttribute], [axError(.failure), axError(.failure)])
+    expectRPCError(.actionFailed, "missing role") { _ = try eight.matches(&button) }
+    var truncation = TruncationTracker()
+    _ = button.children(truncation: &truncation)
+    precondition(truncation.reasons == [.axError])
 
     var births = [pid_t: String?]()
     func element(_ pid: pid_t, enabled: Bool) -> StoredElement {

@@ -31,16 +31,22 @@ struct LiveActionRef {
   func matches(_ attrs: inout AXBatch) throws -> Bool {
     guard let role = try attrs.checked(kAXRoleAttribute) as? String, predicate.accepts(role: role)
     else { return false }
-    _ = try attrs.checked(kAXSubroleAttribute)
-    var keys = predicate.text == nil ? [kAXEnabledAttribute] : AXBatch.labels
-    if predicate.text != nil && attrs.canReadValue { keys.append(kAXValueAttribute) }
-    attrs.read(keys)
-    // Missing labels are fine; unreadable labels could hide a second match.
-    for key in keys { _ = try attrs.checked(key) }
-    return predicate.matches(
-      title: attrs[kAXTitleAttribute] as? String, desc: attrs.description,
-      id: attrs[kAXIdentifierAttribute] as? String, value: attrs.scalar,
-      enabled: attrs[kAXEnabledAttribute] as? Bool)
+    try attrs.checkSelectorMetadata(kAXSubroleAttribute)
+    if predicate.text != nil {
+      let readValue = attrs.canReadValue
+      var keys = AXBatch.textLabels
+      if readValue { keys.append(kAXValueAttribute) }
+      attrs.read(keys)
+      for key in keys { try attrs.checkSelectorMetadata(key) }
+      guard predicate.matches(
+        title: attrs[kAXTitleAttribute] as? String, desc: attrs.description,
+        id: attrs[kAXIdentifierAttribute] as? String, value: readValue ? attrs.scalar : nil,
+        enabled: nil)
+      else { return false }
+    }
+    attrs.read([kAXEnabledAttribute])
+    _ = try attrs.checked(kAXEnabledAttribute)
+    return true
   }
 
   func uniqueMatch(in tree: Tree) throws -> StoredElement? {
