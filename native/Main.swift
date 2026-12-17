@@ -264,11 +264,12 @@ private let actionChanges =
   var dispatched = false
   var focus = BatchFocus()
   func report(completed: Int) -> Object {
-    [
+    let change = focus.change
+    return [
       "steps": steps, "completedCount": completed, "totalCount": actions.count,
       "dispatched": dispatched,
       "focusBefore": nullable(focus.first?.json), "focusAfter": nullable(focus.last?.json),
-      "focusChanged": nullable(focus.changed),
+      "focusChanged": nullable(change?.any), "userFocusChanged": nullable(change?.user),
     ]
   }
   for ((kind, action), liveRef) in zip(typedActions, liveRefs) {
@@ -355,21 +356,23 @@ private let actionChanges =
         }
       }
       let after = focusState(pid)
+      let change = focus.record(before, after)
       let sent = dispatch.sent || details["dispatched"] as? Bool == true
       dispatched = dispatched || sent
       steps.append(
         details.merging([
           "dispatched": sent,
           "type": kind, "status": "ok", "focusBefore": nullable(before?.json), "focusAfter": after.json,
-          "focusChanged": nullable(focus.record(before, after)),
+          "focusChanged": nullable(change?.any), "userFocusChanged": nullable(change?.user),
         ]) { a, _ in a })
     } catch {
       let e = errorFor(error)
       let after = focusState(pid)
+      let change = focus.record(before, after)
       var failure: Object = [
         "type": kind, "status": failedStep(e), "error": e.json, "focusBefore": nullable(before?.json),
         "focusAfter": after.json,
-        "focusChanged": nullable(focus.record(before, after)),
+        "focusChanged": nullable(change?.any), "userFocusChanged": nullable(change?.user),
       ]
       let sent = dispatch.sent || (e.details as? Object)?["dispatched"] as? Bool == true
       failure["dispatched"] = sent

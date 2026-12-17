@@ -331,11 +331,21 @@ const textSliceSummary = (meta: Evidence): string => {
   return `[slice ${loc}..${loc + len}${chars === undefined ? "" : ` / ${chars} chars`}]`;
 };
 
+const focusBadge = (meta: Evidence, theme: Theme): string => {
+  if (meta.focusChanged !== true) {
+    return "";
+  }
+  return theme.fg(
+    "warning",
+    meta.userFocusChanged === false ? "[background focus changed]" : "[focus changed]",
+  );
+};
+
 const headerBadges = (meta: Evidence, theme: Theme): string[] => {
   const settle = stringField(recordField(meta, "settle"), "reason");
   const truncated = booleanField(meta, "matched") === undefined ? truncationTag(meta) : "";
   return [
-    meta.focusChanged === true ? theme.fg("warning", "[focus changed]") : "",
+    focusBadge(meta, theme),
     truncated === "" ? "" : theme.fg("warning", truncated),
     settle === "deadline" || settle === "timer_only"
       ? theme.fg("muted", `[settle: ${settle}]`)
@@ -375,7 +385,7 @@ const stepLine = (step: Evidence, theme: Theme, expanded: boolean): string => {
   return [
     theme.fg("toolTitle", action),
     theme.fg(color, clipInline(status, 24)),
-    step.focusChanged === true ? theme.fg("warning", "[focus changed]") : "",
+    focusBadge(step, theme),
     error === undefined ? "" : theme.fg("error", clipInline(error, expanded ? 200 : 72)),
   ]
     .filter(Boolean)

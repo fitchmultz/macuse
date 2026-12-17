@@ -67,9 +67,10 @@ const completedStep = {
   type: "press",
   status: "ok",
   dispatched: true,
-  focusBefore: { frontmostPid: 42 },
-  focusAfter: { frontmostPid: 42 },
-  focusChanged: false,
+  focusBefore: { frontmostPid: 42, targetFocusedWindowId: 7 },
+  focusAfter: { frontmostPid: 42, targetFocusedWindowId: null },
+  focusChanged: true,
+  userFocusChanged: false,
 };
 
 function offlineMcpTransport() {
@@ -84,6 +85,7 @@ function offlineMcpTransport() {
         const observationAfter = { axText: "x".repeat(${STDIO_DEFAULT_MAX_BUFFER_SIZE}) };
         return {
           steps: [${JSON.stringify(completedStep)}], completedCount: 1, totalCount: 1, dispatched: true,
+          focusChanged: true, userFocusChanged: false,
           ...observationAfter, observationAfter,
           screenshot: { base64: "A".repeat(${STDIO_DEFAULT_MAX_BUFFER_SIZE}), mimeType: "image/png" },
         };
@@ -217,6 +219,8 @@ async function checkOversizeAction(client) {
       savedImage: null,
     },
   );
+  assert.equal(result.structuredContent.focusChanged, true);
+  assert.equal(result.structuredContent.userFocusChanged, false);
   assert.match(String(result.structuredContent.mcpNotice), /screenshot.*omitted/iu);
   assert.equal(result.structuredContent.axText, undefined);
   assert.ok(isUnknownArray(result.content));

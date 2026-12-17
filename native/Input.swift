@@ -4,6 +4,17 @@ import Carbon.HIToolbox
 import IOKit.hidsystem
 import OSAKit
 
+struct FocusChange: Equatable {
+  var any = false
+  var user: Bool? = false
+
+  mutating func include(_ other: FocusChange) {
+    any = any || other.any
+    // A confirmed move wins over an incomplete sample, which wins over no change.
+    if user != true && other.user != false { user = other.user }
+  }
+}
+
 struct FocusState {
   let pid: pid_t?, app: String?, window: CGWindowID?, recipient: AXUIElement?
   let target: pid_t?, targetWindow: CGWindowID?
@@ -15,29 +26,32 @@ struct FocusState {
     ]
   }
 
-  func changed(to next: FocusState) -> Bool {
-    if pid != next.pid || window != next.window { return true }
-    if target == next.target && targetWindow != next.targetWindow { return true }
-    // A missing AX sample isn't evidence of a different keyboard recipient.
-    guard let recipient, let other = next.recipient else { return false }
-    return !CFEqual(recipient, other)
+  func change(to next: FocusState) -> FocusChange {
+    if pid != next.pid || window != next.window { return FocusChange(any: true, user: true) }
+    let local = target == next.target && targetWindow != next.targetWindow
+    // Missing keyboard evidence cannot confirm a background-only change.
+    guard let recipient, let other = next.recipient else { return FocusChange(any: local, user: nil) }
+    let moved = !CFEqual(recipient, other)
+    return FocusChange(any: local || moved, user: moved)
   }
 }
 
 struct BatchFocus {
   private(set) var first: FocusState?, last: FocusState?
-  private var sawChange = false
+  private var observed = FocusChange()
 
-  var changed: Bool? {
+  var change: FocusChange? {
     guard let first, let last else { return nil }
-    return sawChange || first.changed(to: last)
+    var result = observed
+    result.include(first.change(to: last))
+    return result
   }
 
-  mutating func record(_ before: FocusState?, _ after: FocusState) -> Bool? {
-    let step = before.map { $0.changed(to: after) }
-    if last == nil { first = before }
-    // Keep changes between samples as well as changes the app subsequently reversed.
-    sawChange = sawChange || step == true || last?.changed(to: before ?? after) == true
+  mutating func record(_ before: FocusState?, _ after: FocusState) -> FocusChange? {
+    let step = before.map { $0.change(to: after) }
+    if let last { observed.include(last.change(to: before ?? after)) }
+    else { first = before }
+    if let step { observed.include(step) }
     last = after
     return step
   }

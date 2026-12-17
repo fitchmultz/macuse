@@ -57,6 +57,8 @@ function requiredEvidence({
   error,
   dispatched,
   outcome,
+  focusChanged,
+  userFocusChanged,
   steps,
   completedCount,
   totalCount,
@@ -68,6 +70,8 @@ function requiredEvidence({
     error,
     dispatched,
     outcome,
+    ...(focusChanged === undefined ? {} : { focusChanged }),
+    ...(userFocusChanged === undefined ? {} : { userFocusChanged }),
     steps,
     completedCount,
     totalCount,
@@ -83,6 +87,7 @@ const stepDispatchKeys = new Set([
   "focusBefore",
   "focusAfter",
   "focusChanged",
+  "userFocusChanged",
   "verified",
 ]);
 
