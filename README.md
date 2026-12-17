@@ -33,7 +33,7 @@ Run `/macuse-status` in Pi to check the helper. For a permission check without p
 
 Macuse tries to work in the background first. Where supported, it can edit a text selection or press a button without moving your cursor or redirecting your typing. By default it can bring the target forward when necessary. Set `allowFocus: false` to disable automatic focus changes and foreground input. An explicit `focus_element` action still requests keyboard focus.
 
-Apps can still move focus themselves, for example when [opening a modal sheet](<https://developer.apple.com/documentation/appkit/nswindow/beginsheet(_:completionhandler:)>). Check `userFocusChanged` for a change to the frontmost app, window, or keyboard recipient. `focusChanged` also includes changes local to the background app.
+Apps can still move focus themselves, for example when [opening a modal sheet](<https://developer.apple.com/documentation/appkit/nswindow/beginsheet(_:completionhandler:)>). Check `userFocusChanged` for a change to the frontmost app, window, or keyboard recipient. `focusChanged` also includes changes local to the background app. For an app that responds asynchronously, use `settleMs` or `observeAfter` to sample focus again before the call returns.
 
 Screenshots, clipboard contents and recordings can contain private data. Keep them local unless you intend to share them.
 
