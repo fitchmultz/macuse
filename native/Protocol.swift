@@ -1,33 +1,182 @@
 import ApplicationServices
 import CoreGraphics
+import Darwin
 import Foundation
 
 typealias Object = [String: Any]
 
-/// Read cancellation frames even while a request is suspended. A wait yields
-/// the main actor to inspections; mutations still join all earlier work.
-@MainActor final class RPCQueue {
+/// Each connection owns its cancellation namespace and local session ordering.
+/// Shared daemon serialization applies only while reads, active wait probes,
+/// or mutations are actually executing—never while a wait is sleeping.
+final class RPCQueue: @unchecked Sendable {
+  private final class Lease: @unchecked Sendable {
+    private let lock = NSLock()
+    private var released = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    lazy var task: Task<Void, Never> = Task { [self] in
+      await withCheckedContinuation { cont in
+        let resumeNow = lock.withLock { () -> Bool in
+          if released { return true }
+          continuation = cont
+          return false
+        }
+        if resumeNow { cont.resume() }
+      }
+    }
+
+    func finish() {
+      let cont = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+        released = true
+        let active = continuation
+        continuation = nil
+        return active
+      }
+      cont?.resume()
+    }
+  }
+
+  final class Barrier: @unchecked Sendable {
+    fileprivate let lock = NSLock()
+    fileprivate var readers = [UUID: Task<Void, Never>]()
+    fileprivate var writer: Task<Void, Never>?
+
+    @MainActor func withSharedRead<T>(_ body: @MainActor () async throws -> T) async rethrows -> T {
+      let token = UUID()
+      let lease = Lease()
+      let leaseTask = lease.task
+      let prevWriter = lock.withLock { () -> Task<Void, Never>? in
+        let current = self.writer
+        self.readers[token] = leaseTask
+        return current
+      }
+      defer {
+        lock.withLock { self.readers[token] = nil }
+        lease.finish()
+      }
+      await prevWriter?.value
+      return try await body()
+    }
+
+    @MainActor func withExclusiveWrite(_ body: @MainActor () async -> Void) async {
+      let lease = Lease()
+      let leaseTask = lease.task
+      let (prevWriter, prevReaders) = lock.withLock { () -> (Task<Void, Never>?, [Task<Void, Never>]) in
+        let currentWriter = self.writer
+        let currentReaders = Array(self.readers.values)
+        self.writer = leaseTask
+        self.readers.removeAll()
+        return (currentWriter, currentReaders)
+      }
+      defer {
+        lock.withLock {
+          if self.writer == leaseTask { self.writer = nil }
+        }
+        lease.finish()
+      }
+      await prevWriter?.value
+      for reader in prevReaders { await reader.value }
+      await body()
+    }
+  }
+
+  let barrier: Barrier
   private var pending = [String: Task<Void, Never>]()
-  private var tail: Task<Void, Never>?
-  private var wait: Task<Void, Never>?
+  private var sessionWaits = [UUID: Task<Void, Never>]()
+  private var sessionWriter: Task<Void, Never>?
+
+  init(barrier: Barrier = Barrier()) { self.barrier = barrier }
 
   func cancel(_ id: String) {
-    pending[id]?.cancel()
+    let task = barrier.lock.withLock { pending[id] }
+    task?.cancel()
+  }
+
+  func cancelAll() -> [Task<Void, Never>] {
+    let tasks = barrier.lock.withLock { Array(pending.values) }
+    for task in tasks { task.cancel() }
+    return tasks
   }
 
   func enqueue(id: String, method: String, run: @escaping @MainActor () async -> Void) {
-    let barrier = method == "list" || method == "observe" ? nil : wait
-    let request = Task { @MainActor [tail] in
-      await tail?.value
-      await barrier?.value
-      await run()
-      pending[id] = nil
+    let isWait = method == "wait"
+    let read = ["ping", "list", "observe", "snapshot", "screenshot", "record_status"]
+      .contains(method)
+    barrier.lock.withLock {
+      let token = UUID()
+      let localWriter = sessionWriter
+      let localWaits = (read || isWait) ? [] : Array(sessionWaits.values)
+      let request = Task { @MainActor in
+        defer {
+          barrier.lock.withLock {
+            pending[id] = nil
+            if isWait { sessionWaits[token] = nil }
+          }
+        }
+        await localWriter?.value
+        if isWait {
+          await run()
+        } else if read {
+          await barrier.withSharedRead { await run() }
+        } else {
+          for wait in localWaits { await wait.value }
+          await barrier.withExclusiveWrite { await run() }
+        }
+      }
+      pending[id] = request
+      if isWait {
+        sessionWaits[token] = request
+      } else if !read {
+        sessionWriter = request
+        sessionWaits.removeAll()
+      }
     }
-    pending[id] = request
-    if method == "wait" {
-      wait = request
-    } else {
-      tail = request
+  }
+}
+
+/// Serialization and descriptor backpressure stay on this connection's writer,
+/// independent of the main actor, request barrier and frame reader.
+final class ResponseWriter: @unchecked Sendable {
+  private let queue = DispatchQueue(label: "macuse.rpc.write", qos: .userInitiated)
+  private let fd: Int32
+  private var closed = false
+
+  init(_ fd: Int32) { self.fd = fd }
+
+  func send(_ response: Object, completion: (() -> Void)? = nil) {
+    queue.async { [self] in
+      defer { completion?() }
+      guard !closed else { return }
+      guard var data = try? JSONSerialization.data(
+        withJSONObject: response, options: [.withoutEscapingSlashes])
+      else { return fail() }
+      data.append(10)
+      data.withUnsafeBytes { raw in
+        var offset = 0
+        while offset < raw.count {
+          let n = Darwin.write(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset)
+          if n > 0 { offset += n; continue }
+          if n < 0 && errno == EINTR { continue }
+          if n < 0 && errno == EAGAIN {
+            var event = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            if poll(&event, 1, -1) > 0 || errno == EINTR { continue }
+          }
+          return fail()
+        }
+      }
+    }
+  }
+
+  private func fail() {
+    closed = true
+    Darwin.shutdown(fd, SHUT_RDWR)
+  }
+
+  func close() {
+    // Wake a backpressured writer before queuing the final descriptor close.
+    Darwin.shutdown(fd, SHUT_RDWR)
+    queue.async { [self] in
+      closed = true
+      Darwin.close(fd)
     }
   }
 }
@@ -51,6 +200,7 @@ enum ErrorCode: String {
   case targetChanged = "target_changed"
   case focusRequired = "focus_required"
   case captureUnavailable = "capture_unavailable"
+  case clipboardUnavailable = "clipboard_unavailable"
   case unsupportedAction = "unsupported_action"
   case invalidArgument = "invalid_argument"
   case actionFailed = "action_failed"
@@ -128,6 +278,23 @@ extension Dictionary where Key == String, Value == Any {
   }
   func int(_ key: String, _ fallback: Int) throws -> Int {
     try self[key] == nil ? fallback : integer(key)
+  }
+  func validateInteger(_ key: String, in range: ClosedRange<Int>) throws {
+    if self[key] != nil, try !range.contains(integer(key)) {
+      throw RPCError(.invalidArgument, "\(key) must be \(range.lowerBound)...\(range.upperBound).")
+    }
+  }
+
+  func validateWalkLimits() throws {
+    try validateInteger("maxDepth", in: 1...120)
+    try validateInteger("maxElements", in: 1...10_000)
+  }
+
+  func validateImageLimits() throws {
+    try validateInteger("maxImageDimension", in: 256...8192)
+    if self["screenshotQuality"] != nil, try !(0.1...1).contains(number("screenshotQuality")) {
+      throw RPCError(.invalidArgument, "screenshotQuality must be 0.1...1.")
+    }
   }
   func flag(_ key: String, _ fallback: Bool = false) throws -> Bool {
     guard let raw = self[key] else { return fallback }

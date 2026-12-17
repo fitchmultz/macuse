@@ -59,8 +59,6 @@ export async function validateSheetSurface(session, pinned, fixture) {
   await checked(session, "macuse_act", {
     windowId: sheet.windowId,
     snapshotId: obs.snapshotId,
-    allowMutating: true,
-    safetyNote: "Fill and confirm only the disposable fixture sheet; stop after confirming.",
     actions: [
       { type: "set_value", ref: inputRef, value: "Sheet OK" },
       { type: "press", ref: confirmRef },
@@ -99,8 +97,6 @@ export async function validatePopoverSurface(session, pinned, fixture) {
   await checked(session, "macuse_act", {
     windowId: popover.windowId,
     snapshotId: obs.snapshotId,
-    allowMutating: true,
-    safetyNote: "Press only the disposable fixture popover button once.",
     action: { type: "press", ref: actionRef },
   });
   await waitForObservation(session, {
@@ -130,8 +126,6 @@ export async function validateOpenMenuSurface(session, pinned, fixture) {
   await checked(session, "macuse_act", {
     snapshotId: snap.snapshotId,
     pid: fixture.pid,
-    allowMutating: true,
-    safetyNote: "Press only the disposable fixture popup menu item once.",
     action: { type: "press", ref: item.ref },
   });
   await waitForObservation(session, {

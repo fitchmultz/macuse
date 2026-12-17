@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { isDeepStrictEqual } from "node:util";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
@@ -19,7 +20,17 @@ const MCP_REPLY_BYTES = STDIO_DEFAULT_MAX_BUFFER_SIZE - 256 * 1024;
 
 /** @param {CallToolResult} result @param {RequestId} id */
 function fitsReply(result, id) {
-  return Buffer.byteLength(serializeMessage({ jsonrpc: "2.0", id, result })) <= MCP_REPLY_BYTES;
+  // Base64 is ASCII with no JSON escapes. Count it without serializing the pixels.
+  let imageBytes = 0;
+  const content = result.content.map((part) => {
+    if (part.type !== "image") {
+      return part;
+    }
+    imageBytes += part.data.length;
+    return { ...part, data: "" };
+  });
+  const frame = serializeMessage({ jsonrpc: "2.0", id, result: { ...result, content } });
+  return Buffer.byteLength(frame) + imageBytes <= MCP_REPLY_BYTES;
 }
 
 /**
@@ -122,9 +133,14 @@ function boundedReply(result, id) {
   const images = content.filter((part) => part.type === "image");
   // A base64 block bigger than the budget cannot fit even without its JSON framing.
   if (!images.some((part) => part.data.length >= MCP_REPLY_BYTES)) {
-    const full = { ...reply, _meta: details };
-    if (fitsReply(full, id)) {
-      return full;
+    const extras = Object.entries(details.macuse).filter(
+      ([key, value]) => !isDeepStrictEqual(value, structuredContent[key]),
+    );
+    if (extras.length > 0) {
+      const full = { ...reply, _meta: { macuse: Object.fromEntries(extras) } };
+      if (fitsReply(full, id)) {
+        return full;
+      }
     }
     if (fitsReply(reply, id)) {
       return reply;

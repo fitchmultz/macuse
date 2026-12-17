@@ -67,8 +67,7 @@ async function discover(session, fixture) {
     session.callTool("macuse_act", {
       ...target,
       snapshotId: snapshot.snapshotId,
-      allowMutating: true,
-      safetyNote: "Target only fixture Window B; perform one test action and stop.",
+      allowFocus: false,
       action,
     });
   return { target, windowA: { pid: fixture.pid, windowId: windowA.windowId }, observe, ref, act };
@@ -157,7 +156,7 @@ function changedValue(observation, identifier, { beforeRef, before, after }) {
  * @param {() => Promise<void>} change
  */
 async function waitForFieldChange(target, identifier, value, change) {
-  // Each helper serializes requests. Let a second helper change the fixture while the first waits.
+  // Mutations fence reads within one session; observe the change from a second session.
   const watcher = new MacuseSession();
   try {
     await checked(watcher, "macuse_wait", {
@@ -218,8 +217,6 @@ async function observationDiffs(session, pinned, fixture) {
     const result = await checked(session, "macuse_act", {
       ...pinned.target,
       snapshotId,
-      allowMutating: true,
-      safetyNote: "Only set or restore the text in Window B's disposable fixture field.",
       action: { type: "set_value", ref, value },
       observeAfter: true,
       settleMs: 80,
@@ -316,17 +313,14 @@ async function menuCommands(session, pinned, fixture) {
     pdf && typeof pdf.ref === "string" && pdf.cmdChar === "P",
     "Expected fixture PDF menu command and shortcut",
   );
-  const safety = {
-    allowMutating: true,
-    safetyNote: "Select only the disposable fixture command; stop after one attempt.",
-  };
+
   for (const action of [
     { type: "press", ref: pdf.ref },
     { type: "action", name: "AXPress", ref: pdf.ref },
   ]) {
     assertRefused(
       await session.callTool("macuse_act", {
-        ...safety,
+        allowFocus: false,
         ...pinned.target,
         snapshotId: snapshot.snapshotId,
         action,
@@ -342,7 +336,7 @@ async function menuCommands(session, pinned, fixture) {
   })) {
     assertRefused(
       await session.callTool("macuse_act", {
-        ...safety,
+        allowFocus: false,
         ...pinned.windowA,
         action: { type: "select_menu", path: ["Fixture", title] },
       }),
@@ -351,7 +345,7 @@ async function menuCommands(session, pinned, fixture) {
   }
   assert.equal((await fixture.readState()).menuInvocations, 0);
   const result = await checked(session, "macuse_act", {
-    ...safety,
+    allowFocus: false,
     ...pinned.windowA,
     action: { type: "select_menu", path: ["Fixture", "Export", "PDF..."] },
   });
@@ -413,9 +407,6 @@ async function extrasIdentity(session) {
       assert.notEqual(first.pid, second.pid);
       const args = {
         snapshotId: snap.snapshotId,
-        allowMutating: true,
-        safetyNote:
-          "Press only the observed disposable fixture status item; stop after one attempt.",
       };
       await first.stop();
       assertExited(first.pid);
@@ -507,7 +498,7 @@ export async function liveFixture({ withCapture = false } = {}) {
     const openMenu = await validateOpenMenuSurface(session, pinned, fixture);
     const systemSurfaces = await validateReadOnlySystemSurfaces(session);
     await session.stop();
-    assertExited(ping.pid);
+    assert.equal(nativeClient.status().running, false);
     return {
       windows: 2,
       backgroundActions: 4,
@@ -522,7 +513,7 @@ export async function liveFixture({ withCapture = false } = {}) {
       systemSurfaces,
       wait: true,
       captureAndOcr,
-      helperExited: true,
+      helperDisconnected: true,
     };
   } finally {
     try {

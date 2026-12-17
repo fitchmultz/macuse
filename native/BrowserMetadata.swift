@@ -28,18 +28,20 @@ private func absoluteAXURL(_ raw: CFTypeRef?) -> String? {
   return url.absoluteString
 }
 
-private func tabMetadata(_ tab: AXUIElement, role: String?) -> Object {
-  let title = (ax(tab, kAXTitleAttribute) as? String).flatMap { $0.isEmpty ? nil : $0 }
-    ?? ax(tab, kAXDescriptionAttribute) as? String
-  var selected = ax(tab, kAXSelectedAttribute) as? Bool
-  if selected == nil, role == kAXRadioButtonRole, let value = ax(tab, kAXValueAttribute) as? NSNumber,
-    value == 0 || value == 1
-  {
+private func tabMetadata(_ tab: AXUIElement, identity: AXBatch?) -> Object {
+  var attrs = identity ?? AXBatch(tab, AXBatch.identity)
+  var keys = [kAXTitleAttribute, kAXDescriptionAttribute, kAXSelectedAttribute, kAXURLAttribute]
+  if attrs.role == kAXRadioButtonRole && attrs.canReadValue { keys.append(kAXValueAttribute) }
+  attrs.read(keys)
+  let title = (attrs[kAXTitleAttribute] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    ?? attrs[kAXDescriptionAttribute] as? String
+  var selected = attrs[kAXSelectedAttribute] as? Bool
+  if selected == nil, let value = attrs.scalar as? NSNumber, value == 0 || value == 1 {
     selected = value == 1
   }
   return [
     "title": nullable(title), "selected": nullable(selected),
-    "url": nullable(absoluteAXURL(ax(tab, kAXURLAttribute))),
+    "url": nullable(absoluteAXURL(attrs[kAXURLAttribute])),
   ]
 }
 
@@ -50,7 +52,8 @@ struct BrowserScan {
   // AXTabs can list the same element as AXChildren. Count it once, but still walk its children.
   var visited = Set<AXUIElement>(), walked = Set<AXUIElement>()
   var declaredTabs: [AXUIElement]?, seenDeclaredTabs = Set<AXUIElement>()
-  var roleTabs: [(AXUIElement, String)] = []
+  var roleTabs: [AXUIElement] = []
+  private var tabIdentities = [AXUIElement: AXBatch]()
   var webAreaUrls: [String] = []
   var truncation = TruncationTracker(), missingWebAreaURL = false
   var truncated: Bool { truncation.isTruncated }
@@ -88,6 +91,7 @@ struct BrowserScan {
   }
 
   mutating func walk(_ el: AXUIElement, depth: Int = 0) {
+    if Task.isCancelled { return }
     if let deadline, now() >= deadline {
       truncation.record(.timeout)
       return
@@ -95,12 +99,13 @@ struct BrowserScan {
     guard !walked.contains(el), admit(el, depth: depth) else { return }
     walked.insert(el)
     AXUIElementSetMessagingTimeout(el, 2)
-    guard let role = ax(el, kAXRoleAttribute) as? String else {
+    var attrs = AXBatch(el, AXBatch.identity + [kAXURLAttribute])
+    guard let role = attrs.role else {
       truncation.record(.axError)
       return
     }
     if role == "AXWebArea" {
-      if let url = absoluteAXURL(ax(el, kAXURLAttribute)) {
+      if let url = absoluteAXURL(attrs[kAXURLAttribute]) {
         if !webAreaUrls.contains(url) { webAreaUrls.append(url) }
       } else {
         missingWebAreaURL = true
@@ -113,7 +118,18 @@ struct BrowserScan {
     {
       return
     }
-    if let tabs = ax(el, kAXTabsAttribute) as? [AXUIElement] {
+    if role == "AXTab" || role == "AXTabButton" || attrs.subrole == "AXTabButton" {
+      roleTabs.append(el)
+      tabIdentities[el] = attrs
+    } else if seenDeclaredTabs.contains(el) {
+      tabIdentities[el] = attrs
+    }
+    if let deadline, now() >= deadline {
+      truncation.record(.timeout)
+      return
+    }
+    attrs.read([kAXTabsAttribute, kAXChildrenAttribute])
+    if let tabs = attrs[kAXTabsAttribute] as? [AXUIElement] {
       if declaredTabs == nil { declaredTabs = [] }
       for tab in tabs where !seenDeclaredTabs.contains(tab) {
         guard admit(tab, depth: depth + 1) else { break }
@@ -121,26 +137,9 @@ struct BrowserScan {
         declaredTabs?.append(tab)
       }
     }
-    if role == "AXTab" || role == "AXTabButton"
-      || ax(el, kAXSubroleAttribute) as? String == "AXTabButton"
-    {
-      roleTabs.append((el, role))
-    }
-    var rawChildren: CFTypeRef?
-    switch AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &rawChildren) {
-    case .success:
-      if let children = rawChildren as? [AXUIElement] {
-        for child in children {
-          if timedOut { break }
-          walk(child, depth: depth + 1)
-        }
-      } else {
-        truncation.record(.axError)
-      }
-    case .attributeUnsupported, .noValue:
-      break
-    default:
-      truncation.record(.axError)
+    for child in attrs.children(truncation: &truncation) {
+      if timedOut || Task.isCancelled { break }
+      walk(child, depth: depth + 1)
     }
   }
 
@@ -157,10 +156,16 @@ struct BrowserScan {
 
   func result(document: String?) -> Object {
     let resolved = resolveURL(document: document)
-    let tabs = declaredTabs?.map { tab in
+    var tabs = [Object]()
+    var truncated = self.truncated
+    for tab in declaredTabs ?? roleTabs {
+      if Task.isCancelled || (deadline.map { now() >= $0 } ?? false) {
+        truncated = true
+        break
+      }
       AXUIElementSetMessagingTimeout(tab, 2)
-      return tabMetadata(tab, role: ax(tab, kAXRoleAttribute) as? String)
-    } ?? roleTabs.map { tabMetadata($0.0, role: $0.1) }
+      tabs.append(tabMetadata(tab, identity: tabIdentities[tab]))
+    }
     return [
       "url": nullable(resolved.url), "urlSource": nullable(resolved.source),
       "webAreaUrls": webAreaUrls,
@@ -172,6 +177,12 @@ struct BrowserScan {
 func browserMetadata(
   _ window: NativeWindow, maxDepth: Int = 24, scripting: Object = [:]
 ) -> Object {
+  if scripting["source"] as? String == "applescript", scripting["tabs"] != nil {
+    var out = scripting
+    if out["webAreaUrls"] == nil { out["webAreaUrls"] = [String]() }
+    if out["truncated"] == nil { out["truncated"] = false }
+    return out
+  }
   var scan = BrowserScan(maxDepth: maxDepth)
   scan.walk(window.el)
   return scan.result(document: window.document).merging(scripting) { _, scripted in scripted }

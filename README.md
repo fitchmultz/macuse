@@ -1,8 +1,8 @@
 # macuse
 
-Ask a coding agent to inspect a Mac app, read a notification or operate a window behind the one you're using. macuse works without moving your cursor. It prefers background actions, but some apps can bring themselves to the front.
+Ask a coding agent to inspect a Mac app, read a notification, capture a display with OCR, or operate macOS windows and apps. macuse tries background Accessibility and window-targeted Quartz events first without moving your cursor, and automatically focuses or uses session input when a target requires it (or stays strictly in the background with `allowFocus: false`).
 
-Pi, Google Antigravity, the command line and MCP clients all use the same signed Mac app, so you only grant permissions once per capability.
+Pi, Google Antigravity, the command line and MCP clients all connect to the same signed Mac helper daemon, so you only grant permissions once per capability and repeat calls stay fast.
 
 ## Install and start
 
@@ -23,14 +23,14 @@ Run `/macuse-status` in Pi to check the helper. For a permission check without p
 
 ## What you can do
 
-- Inspect windows, sheets, menu bars, the Dock, notifications and displays. Capture a covered window or read text from a screenshot without bringing the window forward.
-- Click controls, edit fields, run a series of actions or wait for a window to appear. For ordinary web pages, use a browser tool; macuse is best for native apps and browser dialogs.
-- Record a demonstration with explicit permission. Recordings save steps locally, redact passwords and stop after at most 30 minutes.
-- Use `/macuse-reset` to discard old observations or `/macuse-stop` to stop the helper. The next request starts it again. Neither command undoes app changes.
+- Inspect windows, sheets, popovers, menu bars, the Dock, notifications, displays and the clipboard (text, HTML, RTF, inline or saved PNG, file URLs, available types, or custom UTIs). Capture covered windows or surfaces and run Vision OCR with clickable coordinates without bringing windows forward.
+- Click, hover, drag (including multi-step and cross-window drags), scroll, type Unicode, press global shortcuts or media keys, manage windows and apps, control browser tabs, run AppleScript/JXA or Shortcuts, and wait for UI conditions. For ordinary web page DOM work, prefer a browser/CDP tool; macuse excels at native apps, browser chrome, and desktop-wide control.
+- Record Accessibility workflows locally with password auto-redaction (up to 24 hours; default 30 minutes).
+- Use `/macuse-reset` to discard old observations or `/macuse-stop` to disconnect from the helper. Neither command undoes app changes.
 
 ## Focus and privacy
 
-Typing and pasting need permission to change focus. A menu command can run without a focus change when the intended window already has focus. If another window would receive the command or the target is ambiguous, macuse refuses the action unless the agent has permission to focus the target first.
+By default, macuse tries background Accessibility and window-targeted pointer events first and only raises or focuses a target when needed (`allowFocus` defaults to `true`; pass `allowFocus: false` to enforce strict background-only execution). Every action reports `focusChanged` honestly.
 
 Screenshots, clipboard contents and recordings can contain private data. Keep them local unless you intend to share them.
 

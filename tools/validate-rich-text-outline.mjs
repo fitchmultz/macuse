@@ -63,8 +63,6 @@ async function validateRichText(session, pinned, fixture) {
     checked(session, "macuse_act", {
       ...pinned.target,
       snapshotId: snap.snapshotId,
-      allowMutating: true,
-      safetyNote: "Update selection and text only in Window B's disposable rich text view.",
       action,
     });
   const selected = await act({ type: "set_selected_range", ref: rich.ref, location: 6, length: 2 });
@@ -90,8 +88,6 @@ async function validateOutline(session, pinned, fixture) {
     checked(session, "macuse_act", {
       ...pinned.target,
       snapshotId,
-      allowMutating: true,
-      safetyNote: "Toggle disclosure and row selection only in Window B's disposable outline.",
       action,
     });
   const expanded = await act(initial.snapshotId, {

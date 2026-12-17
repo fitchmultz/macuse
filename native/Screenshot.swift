@@ -8,6 +8,7 @@ import ScreenCaptureKit
 final class CaptureCompletion: @unchecked Sendable {
   private let lock = NSLock()
   private var continuation: CheckedContinuation<ScreenshotRaster, Error>?
+  fileprivate weak var flight: Screenshot.Flight?  // Protected by Screenshot.lock.
 
   static func capture(_ start: (CaptureCompletion) -> Void) async throws -> ScreenshotRaster {
     let completion = CaptureCompletion()
@@ -36,7 +37,10 @@ final class CaptureCompletion: @unchecked Sendable {
     let c = continuation
     continuation = nil
     lock.unlock()
-    c?.resume(with: result)
+    guard let c else { return }
+    // Unsubscribe before resuming, including on timeout and task cancellation.
+    Screenshot.unsubscribe(self)
+    c.resume(with: result)
   }
   var pending: Bool {
     lock.lock()
@@ -44,14 +48,116 @@ final class CaptureCompletion: @unchecked Sendable {
     return continuation != nil
   }
 }
+enum Screenshot {
+  typealias Callback = (SCShareableContent?, Error?) -> Void
+  fileprivate final class Flight { var callbacks = [ObjectIdentifier: Callback]() }
+  private static let lock = NSLock()
+  private static var cached: (content: SCShareableContent, expires: ContinuousClock.Instant)?
+  private static var pending: Flight?
+
+  static func invalidateCache(detachPending: Bool = true) {
+    lock.withLock {
+      cached = nil
+      if detachPending { pending = nil }
+    }
+  }
+
+  fileprivate static func unsubscribe(_ waiter: CaptureCompletion) {
+    lock.withLock {
+      guard let flight = waiter.flight else { return }
+      waiter.flight = nil
+      flight.callbacks[ObjectIdentifier(waiter)] = nil
+      if flight === pending, flight.callbacks.isEmpty { pending = nil }
+    }
+  }
+
+  static func content(
+    for waiter: CaptureCompletion,
+    enumerate: (@escaping Callback) -> Void = {
+      SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true, completionHandler: $0)
+    },
+    _ callback: @escaping Callback
+  ) {
+    lock.lock()
+    guard waiter.pending else { lock.unlock(); return }
+    if let cached, ContinuousClock.now < cached.expires {
+      lock.unlock()
+      callback(cached.content, nil)
+      return
+    }
+    let flight = pending ?? Flight()
+    flight.callbacks[ObjectIdentifier(waiter)] = callback
+    waiter.flight = flight
+    if pending != nil { lock.unlock(); return }
+    pending = flight
+    lock.unlock()
+    enumerate { content, error in
+      let callbacks = lock.withLock {
+        // An invalidated in-flight read must not overwrite a newer generation.
+        if pending === flight {
+          pending = nil
+          if let content, error == nil { cached = (content, .now + .milliseconds(400)) }
+        }
+        defer { flight.callbacks.removeAll() }
+        return flight.callbacks.values
+      }
+      for callback in callbacks { callback(content, error) }
+    }
+  }
+
+  fileprivate static func capture(
+    filter: SCContentFilter, bounds: CGRect, crop: CGRect?, maxSize: Int, showsCursor: Bool,
+    completion: CaptureCompletion
+  ) {
+    func run(source: CGRect?) {
+      guard completion.pending else { return }
+      let size = (source ?? bounds).size
+      let nativeScale = CGFloat(filter.pointPixelScale)
+      let scale = source == nil && crop != nil
+        ? nativeScale : min(nativeScale, CGFloat(maxSize) / max(size.width, size.height))
+      let config = SCStreamConfiguration()
+      if let source { config.sourceRect = source }
+      config.width = max(1, Int((size.width * scale).rounded()))
+      config.height = max(1, Int((size.height * scale).rounded()))
+      config.showsCursor = showsCursor
+      config.ignoreShadowsSingleWindow = true
+      SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { image, error in
+        if source != nil && (error != nil || image?.width != config.width || image?.height != config.height) {
+          run(source: nil)
+        } else if let image {
+          completion.finish(.success(ScreenshotRaster(
+            image: image, logicalRect: source ?? bounds, requestedCrop: crop)))
+        } else {
+          completion.finish(.failure(RPCError(
+            .captureUnavailable, error?.localizedDescription ?? "No image returned.")))
+        }
+      }
+    }
+    run(source: crop.flatMap { $0.isMeasurable && bounds.contains($0) ? $0 : nil })
+  }
+}
+
+/// Screen-space AX frames use a top-left origin. Translate to the display with
+/// the largest visible intersection, including displays at negative origins.
+func screenshotRegion(_ p: Object, frame: CGRect, showsCursor: Bool = false) async throws -> Object {
+  guard frame.isMeasurable else {
+    throw RPCError(.captureUnavailable, "Surface has no measurable frame.")
+  }
+  return try await screenshot(p, nil, showsCursor: showsCursor, screenRegion: frame)
+}
+
 func screenshot(
-  _ p: Object, _ window: NativeWindow?, crop: CGRect? = nil, marks: [ScreenshotMark]? = nil
+  _ p: Object, _ window: NativeWindow?, crop: CGRect? = nil, marks: [ScreenshotMark]? = nil,
+  showsCursor: Bool = false, screenRegion: CGRect? = nil
 ) async throws -> Object {
   if window?.minimized == true {
     throw RPCError(.captureUnavailable, "Cannot capture a minimized window.")
   }
   let maxSize = try p.int("maxImageDimension", 1920)
-  guard maxSize > 0 else { throw RPCError(.invalidArgument, "maxImageDimension must be positive.") }
+  guard (1...8192).contains(maxSize) else {
+    throw RPCError(.invalidArgument, "maxImageDimension must be 1...8192.")
+  }
+  let cursor = try p.flag("showsCursor", showsCursor)
   let display: CGDirectDisplayID =
     try p["displayId"] == nil ? CGMainDisplayID() : p.integer("displayId")
   guard PermissionPrompt.onUse.screenCapture() else {
@@ -59,18 +165,19 @@ func screenshot(
       .permissionDenied,
       "Enable Macuse Helper in System Settings > Privacy & Security > Screen & System Audio Recording, then call macuse_reset({ restart: true }).")
   }
-  let raster = try await CaptureCompletion.capture { completion in
-    SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) {
-      content, error in
-      guard completion.pending else { return }
-      do {
+  let raster: ScreenshotRaster
+  do {
+    raster = try await CaptureCompletion.capture { completion in
+      Screenshot.content(for: completion) { content, error in
+        guard completion.pending else { return }
         guard let content else {
-          throw RPCError(
-            .captureUnavailable,
-            error?.localizedDescription ?? "Cannot enumerate shareable content.")
+          completion.finish(.failure(RPCError(.captureUnavailable,
+            error?.localizedDescription ?? "Cannot enumerate shareable content.")))
+          return
         }
         let filter: SCContentFilter
         let size: CGSize
+        var localCrop = crop
         if let w = window {
           guard
             let sc = content.windows.first(where: {
@@ -78,52 +185,57 @@ func screenshot(
             }), sc.isOnScreen,
             content.displays.contains(where: { sc.frame.intersects($0.frame) }),
             let frame = w.frame, !frame.isEmpty,
-            abs(frame.width - sc.frame.width) <= 1, abs(frame.height - sc.frame.height) <= 1
+            abs(frame.width - sc.frame.width) <= max(24, 0.15 * frame.width),
+            abs(frame.height - sc.frame.height) <= max(24, 0.15 * frame.height)
           else {
-            throw RPCError(
-              .captureUnavailable,
-              "Window is off-display, missing, or represented by a scaled thumbnail.")
+            completion.finish(.failure(RPCError(.captureUnavailable,
+              "Window is off-display, missing, or represented by a scaled thumbnail.")))
+            return
           }
           filter = SCContentFilter(desktopIndependentWindow: sc)
           size = frame.size
         } else {
-          guard let d = content.displays.first(where: { $0.displayID == display }) else {
-            throw RPCError(.targetNotFound, "Display not found.")
+          let selected: SCDisplay?
+          if let screenRegion {
+            func area(_ d: SCDisplay) -> CGFloat {
+              let intersection = d.frame.intersection(screenRegion)
+              return intersection.isNull ? 0 : intersection.width * intersection.height
+            }
+            selected = content.displays.max { area($0) < area($1) }
+          } else {
+            selected = content.displays.first { $0.displayID == display }
+          }
+          guard let d = selected else {
+            completion.finish(.failure(RPCError(.targetNotFound, "Display not found.")))
+            return
+          }
+          if let screenRegion {
+            let visible = screenRegion.intersection(d.frame)
+            guard visible.isMeasurable else {
+              completion.finish(.failure(RPCError(.captureUnavailable, "Surface is off-display.")))
+              return
+            }
+            localCrop = visible.offsetBy(dx: -d.frame.minX, dy: -d.frame.minY)
           }
           filter = SCContentFilter(display: d, excludingWindows: [])
           size = d.frame.size
         }
-        guard size.width > 0, size.height > 0 else {
-          throw RPCError(.captureUnavailable, "Empty capture frame.")
+        let bounds = CGRect(origin: .zero, size: size)
+        guard bounds.isMeasurable else {
+          completion.finish(.failure(RPCError(.captureUnavailable, "Empty capture frame.")))
+          return
         }
-        let nativeScale = CGFloat(filter.pointPixelScale)
-        let scale =
-          crop == nil
-          ? min(nativeScale, CGFloat(maxSize) / max(size.width, size.height)) : nativeScale
-        let config = SCStreamConfiguration()
-        config.width = max(1, Int((size.width * scale).rounded()))
-        config.height = max(1, Int((size.height * scale).rounded()))
-        config.showsCursor = false
-        config.ignoreShadowsSingleWindow = true
-        guard completion.pending else { return }
-        SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { img, err in
-          guard let img else {
-            completion.finish(
-              .failure(
-                RPCError(.captureUnavailable, err?.localizedDescription ?? "No image returned.")))
-            return
-          }
-          completion.finish(
-            .success(ScreenshotRaster(image: img, logicalRect: CGRect(origin: .zero, size: size))))
-        }
-      } catch {
-        completion.finish(.failure(error))
+        Screenshot.capture(filter: filter, bounds: bounds, crop: localCrop, maxSize: maxSize,
+          showsCursor: cursor, completion: completion)
       }
     }
+  } catch {
+    if !(error is CancellationError) { Screenshot.invalidateCache(detachPending: false) }
+    throw error
   }
   try Task.checkCancellation()
   if marks != nil, let window, axFrame(window.el) != window.frame {
     throw RPCError(.captureUnavailable, "Window frame changed while capturing AX marks.")
   }
-  return try raster.result(p, crop: crop, maxDimension: maxSize, marks: marks)
+  return try raster.result(p, crop: raster.requestedCrop, maxDimension: maxSize, marks: marks)
 }

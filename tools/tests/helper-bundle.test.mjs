@@ -67,7 +67,26 @@ nodeTest(
         ],
         { env: { ...process.env, MACUSE_HELPER_DIR: root, MACUSE_HELPER_SIGN_IDENTITY: "-" } },
       );
-      assert.deepEqual(JSON.parse(stdout), { appPath, bundleId, signingMode: "configured" });
+      const parsed = /** @type {unknown} */ (JSON.parse(stdout));
+      assert.ok(
+        typeof parsed === "object" &&
+          parsed !== null &&
+          "appPath" in parsed &&
+          "bundleId" in parsed &&
+          "signingMode" in parsed &&
+          "buildTag" in parsed &&
+          parsed.appPath === appPath &&
+          parsed.bundleId === bundleId &&
+          parsed.signingMode === "configured" &&
+          typeof parsed.buildTag === "string" &&
+          /^[a-f0-9]{64}$/u.test(parsed.buildTag),
+      );
+      const { stdout: stamp } = await execute("/usr/bin/xattr", [
+        "-p",
+        "com.fitchmultz.macuse.build-hash",
+        appPath,
+      ]);
+      assert.equal(parsed.buildTag, stamp.trim(), "Source build tag must match the daemon hello");
       const installed = await lstat(appPath);
       assert.ok(installed.isDirectory(), "The launch path must be a real app directory");
       return installed.ino;

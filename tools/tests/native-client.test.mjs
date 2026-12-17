@@ -1,11 +1,100 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { registerHooks } from "node:module";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
 import nodeTest from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { isObject } from "../../lib/guards.mjs";
+import {
+  connectDaemon,
+  daemonSocketPath,
+  terminateHelperPid as terminatePid,
+} from "../../lib/helper-bundle.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
-import { gates, methods, mockHelperBundle, sessions } from "./native-stream-fixture.mjs";
+import {
+  ensureHelperBundle as fixtureBundle,
+  gates,
+  methods,
+  mockHelperBundle,
+  sessions,
+  launchHelperSession as launchFixture,
+} from "./native-stream-fixture.mjs";
 const hooks = mockHelperBundle();
 const { NativeClient, NativeRpcError } = await import("../../lib/native-client.mjs");
 hooks.deregister();
+
+// Reuse the split-frame transport, with socket ownership and a fake daemon PID.
+export { connectDaemon, daemonSocketPath };
+export const ensureHelperBundle = nodeTest.mock.fn(fixtureBundle);
+export const launchHelperSession = nodeTest.mock.fn(
+  async (/** @type {Parameters<typeof launchFixture>} */ ...args) => {
+    const prevHello = sessions.helloPid;
+    if (prevHello === undefined) {
+      sessions.helloPid = 123;
+    }
+    try {
+      return {
+        ...(await launchFixture(...args)),
+        transport: "socket",
+        sharedDaemon: true,
+      };
+    } finally {
+      if (prevHello === undefined) {
+        delete sessions.helloPid;
+      }
+    }
+  },
+);
+export const terminateHelperPid = nodeTest.mock.fn(async (/** @type {number} */ pid) => {
+  methods.push(`terminate:${pid}`);
+});
+
+/** @param {ConstructorParameters<typeof NativeClient>[0]} [options] */
+async function sharedClient(options) {
+  const url = new URL("../../lib/native-client.mjs?shared", import.meta.url).href;
+  const redirect = registerHooks({
+    resolve(specifier, context, next) {
+      return context.parentURL === url && specifier === "./helper-bundle.mjs"
+        ? { url: import.meta.url, shortCircuit: true }
+        : next(specifier, context);
+    },
+  });
+  try {
+    /** @returns {Promise<typeof import("../../lib/native-client.mjs")>} */
+    const load = () => import(url);
+    const module = await load();
+    return new module.NativeClient(options);
+  } finally {
+    redirect.deregister();
+  }
+}
+
+/** @param {import("node:test").TestContext} t */
+async function listeningDaemon(t) {
+  const dir = await mkdtemp(join(tmpdir(), "mu-rpc-"));
+  const bundle = { ...(await fixtureBundle()), appPath: join(dir, "MacuseHelper.app") };
+  ensureHelperBundle.mock.mockImplementation(async () => bundle);
+  const server = createServer((socket) => {
+    socket.write(JSON.stringify({ hello: true, pid: 4242 }) + "\n");
+    createInterface({ input: socket }).on("line", (line) => {
+      const request = /** @type {unknown} */ (JSON.parse(line));
+      assert.ok(isObject(request) && typeof request.method === "string");
+      methods.push(request.method);
+      socket.write(JSON.stringify({ id: request.id, ok: true, result: request.params }) + "\n");
+    });
+  });
+  t.after(async () => {
+    ensureHelperBundle.mock.restore();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  server.listen(daemonSocketPath(bundle.appPath));
+  await once(server, "listening");
+}
 
 /** @param {import("node:test").TestContext} t @param {string} method */
 function hold(t, method) {
@@ -56,34 +145,269 @@ nodeTest(
   "a window wait lets list and observe finish on the same helper, but fences actions",
   async (t) => {
     const release = hold(t, "wait");
-    const session = new MacuseSession({ nativeClient: new NativeClient() });
+    const session = new MacuseSession();
     t.after(() => session.stop());
     const start = methods.length;
     const opened = sessions.opened;
     const wait = session.callTool("macuse_wait", waitInput);
-    const queuedWait = session.callTool("macuse_wait", { ...waitInput, app: "second" });
+    const secondWait = session.callTool("macuse_wait", { ...waitInput, app: "second" });
     const list = session.callTool("macuse_list", { includeApps: false });
     const observe = session.callTool("macuse_observe", { windowId: 7 });
     const action = session.callTool("macuse_act", {
-      allowMutating: true,
-      safetyNote: "Press only the synthetic fixture button.",
       action: { type: "press", ref: "e2" },
     });
     const after = session.callTool("macuse_list");
     await nextTurn();
-    assert.deepEqual(methods.slice(start), ["wait", "list", "observe"]);
+    assert.deepEqual(methods.slice(start), ["wait", "wait", "list", "observe"]);
     assert.equal(sessions.opened, opened + 1);
     assert.equal((await list).details.macuse.includeApps, false);
     assert.equal((await observe).details.macuse.windowId, 7);
-    assert.equal(session.status().native.activeRequests, 1);
+    assert.equal(session.status().native.activeRequests, 2);
     release();
     assert.equal((await wait).details.macuse.app, waitInput.app);
-    assert.equal((await queuedWait).details.macuse.app, "second");
+    assert.equal((await secondWait).details.macuse.app, "second");
     await nextTurn();
-    assert.deepEqual(methods.slice(start), ["wait", "list", "observe", "wait", "act"]);
+    assert.deepEqual(methods.slice(start), ["wait", "wait", "list", "observe", "act"]);
     await session.stop();
     assert.equal((await action).details.macuse.outcome, "unknown");
     assert.equal((await after).details.macuse.outcome, "not_dispatched");
+  },
+);
+
+nodeTest("parallel cold reads share startup even when the first caller aborts", async (t) => {
+  const client = new NativeClient();
+  const opened = sessions.opened;
+  const start = methods.length;
+  /** @type {PromiseWithResolvers<void>} */
+  const gate = Promise.withResolvers();
+  sessions.bundleGate = gate.promise;
+  t.after(() => {
+    gate.resolve();
+    delete sessions.bundleGate;
+    return client.stop();
+  });
+  const controller = new AbortController();
+  const cancelled = assert.rejects(client.call("list", {}, { signal: controller.signal }), {
+    details: { outcome: "not_dispatched" },
+  });
+  const list = client.call("list", { includeWindows: false });
+  const observe = client.call("observe", { windowId: 7 });
+  assert.equal(client.status().activeRequests, 3);
+  controller.abort();
+  await cancelled;
+  gate.resolve();
+  assert.deepEqual(await list, { includeWindows: false });
+  assert.deepEqual(await observe, { windowId: 7 });
+  assert.equal(sessions.opened, opened + 1);
+  assert.deepEqual(methods.slice(start), ["list", "observe"]);
+});
+
+nodeTest("non-abort helper startup errors keep their original code and message", async (t) => {
+  const client = new NativeClient();
+  const failure = Object.assign(new Error("Fixture unavailable"), { code: "ENOENT" });
+  sessions.bundleGate = Promise.reject(failure);
+  t.after(() => {
+    delete sessions.bundleGate;
+    return client.stop();
+  });
+  await assert.rejects(client.call("act"), (error) => error === failure);
+});
+
+nodeTest("aborting before the write leaves concurrent reads on the same helper", async (t) => {
+  const client = new NativeClient();
+  t.after(() => client.stop());
+  await client.call("list");
+  const opened = sessions.opened;
+  const controller = new AbortController();
+  const cancelled = assert.rejects(client.call("list", {}, { signal: controller.signal }), {
+    details: { outcome: "not_dispatched" },
+  });
+  const other = client.call("observe", { windowId: 7 });
+  controller.abort();
+  await cancelled;
+  assert.deepEqual(await other, { windowId: 7 });
+  assert.equal(sessions.opened, opened);
+});
+
+nodeTest("a stream write failure cannot rule out a partially dispatched mutation", async (t) => {
+  const client = await sharedClient();
+  sessions.helloPid = 4242;
+  t.after(() => {
+    delete sessions.helloPid;
+    return client.stop();
+  });
+  await client.call("list");
+  const socket = await launchHelperSession.mock.calls.at(-1)?.result;
+  assert.ok(socket);
+  t.mock.method(socket.output, "write", () => {
+    throw new Error("Fixture stream write failed");
+  });
+  await assert.rejects(client.call("act"), {
+    code: "unknown_outcome",
+    message: /Fixture stream write failed/u,
+    details: { dispatched: true, outcome: "unknown" },
+  });
+});
+
+nodeTest("stop disconnects a shared socket; only restart requests daemon shutdown", async (t) => {
+  const client = await sharedClient();
+  sessions.helloPid = 4242;
+  t.after(() => {
+    delete sessions.helloPid;
+    return client.stop();
+  });
+  const start = methods.length;
+  const closed = sessions.closed;
+  await client.call("list");
+  assert.equal(client.status().sharedDaemon, true);
+  assert.equal(client.status().transport, "socket");
+  await client.stop();
+  assert.equal(sessions.closed, closed + 1);
+  assert.deepEqual(methods.slice(start), ["list"]);
+  await client.call("list");
+  assert.deepEqual(await client.reset({ restart: true }), { restarted: true });
+  assert.deepEqual(methods.slice(start), ["list", "list", "shutdown", "terminate:4242", "ping"]);
+  assert.equal(sessions.closed, closed + 2);
+  assert.equal(client.status().running, true);
+});
+
+nodeTest(
+  "fresh restart waits for the listening daemon to exit before opening a replacement",
+  async (t) => {
+    await listeningDaemon(t);
+    const client = await sharedClient();
+    t.after(() => client.stop());
+    const start = methods.length;
+    const launches = launchHelperSession.mock.callCount();
+    /** @type {PromiseWithResolvers<number>} */
+    const terminating = Promise.withResolvers();
+    const exited = Promise.withResolvers();
+    terminateHelperPid.mock.mockImplementationOnce(async (pid) => {
+      terminating.resolve(pid);
+      await exited.promise;
+    });
+    const restart = client.reset({ restart: true });
+    const pid = await Promise.race([terminating.promise, restart]);
+    exited.resolve(undefined);
+    assert.equal(pid, 4242);
+    assert.deepEqual(methods.slice(start), ["shutdown"]);
+    assert.equal(launchHelperSession.mock.callCount(), launches);
+    assert.deepEqual(await restart, { restarted: true });
+    assert.deepEqual(methods.slice(start), ["shutdown", "ping"]);
+    assert.equal(client.status().pid, 123);
+  },
+);
+
+nodeTest(
+  "restart fails without relaunching if the original daemon cannot be terminated",
+  async (t) => {
+    await listeningDaemon(t);
+    const client = await sharedClient();
+    t.after(() => client.stop());
+    const launches = launchHelperSession.mock.callCount();
+    t.mock.timers.enable({ apis: ["Date"] });
+    const kill = t.mock.method(process, "kill", () => {
+      t.mock.timers.tick(3_000);
+      return true;
+    });
+    terminateHelperPid.mock.mockImplementationOnce(terminatePid);
+    await assert.rejects(client.reset({ restart: true }), /4242.*still running/u);
+    assert.deepEqual(kill.mock.calls.map(({ arguments: [, signal] }) => signal).filter(Boolean), [
+      "SIGTERM",
+      "SIGKILL",
+    ]);
+    assert.equal(launchHelperSession.mock.callCount(), launches);
+  },
+);
+
+nodeTest(
+  "permission prompts are scoped to each client's requests on the same daemon",
+  async (t) => {
+    await listeningDaemon(t);
+    const open = async (/** @type {string} */ appPath) => {
+      const socket = await connectDaemon(daemonSocketPath(appPath), new AbortController().signal);
+      assert.ok(socket);
+      return { ...socket, transport: "socket", sharedDaemon: true };
+    };
+    launchHelperSession.mock.mockImplementation(open);
+    t.after(() => launchHelperSession.mock.restore());
+    const interactive = await sharedClient({ promptOnFirstUse: true });
+    const unattended = await sharedClient({ promptOnFirstUse: false });
+    t.after(() => interactive.stop());
+    t.after(() => unattended.stop());
+    for (const method of ["list", "observe", "act", "wait", "record_start"]) {
+      assert.deepEqual(await interactive.call(method), { promptOnFirstUse: true });
+      assert.deepEqual(await unattended.call(method), { promptOnFirstUse: false });
+    }
+    assert.deepEqual(await interactive.call("permissions"), {});
+  },
+);
+
+nodeTest(
+  "shared daemon rejects missing hello identity and stale replacement before dispatch",
+  async (t) => {
+    const bundle = { ...(await fixtureBundle()), buildTag: "expected-tag" };
+    ensureHelperBundle.mock.mockImplementation(async () => bundle);
+    t.after(() => {
+      ensureHelperBundle.mock.restore();
+      launchHelperSession.mock.restore();
+    });
+
+    // Missing hello frame (socket closes without sending hello) fails before dispatch.
+    launchHelperSession.mock.mockImplementationOnce(async () => {
+      const session = await launchFixture(bundle.appPath, { promptOnFirstUse: false });
+      session.input.push(null);
+      return { ...session, transport: "socket", sharedDaemon: true };
+    });
+    const missingClient = await sharedClient();
+    t.after(() => missingClient.stop());
+    const beforeMissing = methods.length;
+    await assert.rejects(missingClient.call("list"), /did not identify itself before dispatch/u);
+    assert.deepEqual(methods.slice(beforeMissing), []);
+
+    // Stale initial daemon is shut down, and a still-stale replacement fails before dispatch.
+    const makeStale = async (/** @type {number} */ pid, /** @type {string} */ tag) => {
+      const session = await launchFixture(bundle.appPath, { promptOnFirstUse: false });
+      session.input.push(
+        `${JSON.stringify({ hello: true, pid, buildTag: tag, appPath: bundle.appPath })}\n`,
+      );
+      return { ...session, transport: "socket", sharedDaemon: true };
+    };
+    let staleAttempts = 0;
+    launchHelperSession.mock.mockImplementation(() => {
+      staleAttempts += 1;
+      return staleAttempts === 1 ? makeStale(4242, "old-tag") : makeStale(4243, "still-old-tag");
+    });
+    const staleClient = await sharedClient();
+    t.after(() => staleClient.stop());
+    const beforeStale = methods.length;
+    await assert.rejects(
+      staleClient.call("list"),
+      /Replacement Macuse Helper did not match the expected bundle identity/u,
+    );
+    assert.deepEqual(methods.slice(beforeStale), ["shutdown", "terminate:4242"]);
+
+    // Aborting via stop() while hello probe is still pending closes the uncached socket.
+    let closedPending = 0;
+    launchHelperSession.mock.mockImplementationOnce(async () => {
+      const session = await launchFixture(bundle.appPath, { promptOnFirstUse: false });
+      const origClose = session.close;
+      return {
+        ...session,
+        transport: "socket",
+        sharedDaemon: true,
+        close: async () => {
+          closedPending += 1;
+          await origClose();
+        },
+      };
+    });
+    const abortClient = await sharedClient();
+    const pendingCall = abortClient.call("list");
+    await Promise.resolve();
+    await abortClient.stop();
+    await assert.rejects(pendingCall);
+    assert.equal(closedPending, 1);
   },
 );
 
@@ -135,12 +459,14 @@ nodeTest("reset aborts both active calls and clears queued work", async (t) => {
   t.after(() => session.stop());
   const wait = session.callTool("macuse_wait", waitInput);
   const observe = session.callTool("macuse_observe", { windowId: 7 });
+  const action = session.callTool("macuse_act", { action: { type: "sleep", ms: 1 } });
   const list = session.callTool("macuse_list");
   await nextTurn();
   assert.equal(session.status().native.activeRequests, 2);
   assert.equal((await session.reset()).isError, false);
   assert.equal((await wait).details.macuse.outcome, "unknown");
   assert.equal((await observe).details.macuse.outcome, "unknown");
+  assert.equal((await action).details.macuse.outcome, "not_dispatched");
   assert.equal((await list).details.macuse.outcome, "not_dispatched");
   assert.equal(session.status().native.activeRequests, 0);
 });
@@ -191,11 +517,12 @@ nodeTest(
     await nextTurn();
     assert.equal(c.status().activeRequests, 1);
     const controller = new AbortController();
-    const cancelled = assert.rejects(c.call("echo", {}, { signal: controller.signal }), {
+    const cancelled = assert.rejects(c.call("list", {}, { signal: controller.signal }), {
       details: { outcome: "not_dispatched" },
     });
     controller.abort();
     await cancelled;
+    assert.equal(c.status().activeRequests, 1, "queued abort must settle before the action");
     await timeout;
     assert.equal(c.status().running, false);
     assert.equal(c.status().activeRequests, 0);

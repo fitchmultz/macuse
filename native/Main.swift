@@ -7,16 +7,17 @@ import Darwin
 ) async throws -> PendingObservation {
   let requestDeadline = try requestDeadline ?? requestWorkDeadline(optionalTimeoutMs(p))
   if p["scope"] as? String == "clipboard" {
-    guard let note = p["safetyNote"] as? String,
-      !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    else { throw RPCError(.permissionDenied, "Clipboard reads require a concrete safetyNote.") }
-    guard Set(p.keys).isSubset(of: ["scope", "clipboard", "safetyNote", "timeoutMs"]),
-      let request = p["clipboard"] as? Object
+    let allowed = ["scope", "clipboard", "safetyNote", "timeoutMs", "cwd", "overwrite", "saveImagePath",
+      "includeAx", "screenshot", "ocr", "promptOnFirstUse"]
+    guard Set(p.keys).isSubset(of: allowed), try !p.flag("includeAx"),
+      try !p.flag("screenshot"), try !p.flag("ocr"), var request = p["clipboard"] as? Object
     else {
       throw RPCError(
         .invalidArgument,
         "Clipboard scope requires clipboard options and no window or image parameters.")
     }
+    if let cwd = p["cwd"] { request["cwd"] = cwd }
+    if let overwrite = p["overwrite"] { request["overwrite"] = overwrite }
     return try PendingObservation(fields: readClipboard(request, from: .general), snapshot: nil)
   }
   let textRange = try TextRangeRequest(p)
@@ -29,7 +30,7 @@ import Darwin
       .invalidArgument, "includeBrowserMetadata requires window scope without displayId.")
   }
   if let surfaceScope = SurfaceScope(rawValue: scope) {
-    return try scanSurface(surfaceScope, p).observation.withAXText()
+    return try await scanSurface(surfaceScope, p).observationWithCapture(p)
   }
   guard ["window", "menubar", "display"].contains(scope) else {
     throw RPCError(.invalidArgument, "Unknown observe scope \(scope).")
@@ -63,10 +64,7 @@ import Darwin
     let browser: Object?
     if includeBrowserMetadata {
       let depth = try p.int("maxDepth", 24)
-      guard depth >= 0 else { throw RPCError(.invalidArgument, "maxDepth must be nonnegative.") }
-      let siblings = (try? Discovery().windows(w.app)) ?? []
-      let scripting = try await scriptedBrowserMetadata(
-        for: [w], siblings: siblings, requestDeadline: requestDeadline)
+      let scripting = try await scriptedBrowserMetadata(for: [w], requestDeadline: requestDeadline)
       browser = browserMetadata(w, maxDepth: depth, scripting: w.id.flatMap { scripting[$0] } ?? [:])
     } else {
       browser = nil
@@ -95,8 +93,7 @@ import Darwin
     if cropRef != nil, let w, axFrame(w.el) != w.frame {
       throw RPCError(.targetChanged, "Window frame changed while capturing cropRef. Observe again.")
     }
-    result.fields["screenshot"] = image
-    result.fields["ocr"] = image["ocr"]
+    result.attachScreenshot(image)
   }
   return result
 }
@@ -117,18 +114,14 @@ private let actionChanges =
   ]
 
 @MainActor private func act(_ p: Object, _ store: SnapshotStore) async throws -> Object {
-  guard try p.flag("allowMutating"), let note = p["safetyNote"] as? String,
-    !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-  else {
-    throw RPCError(
-      .permissionDenied, "Mutations require allowMutating: true and a concrete safetyNote.")
-  }
+  let allowFocus = try p.flag("allowFocus", true)
   let settleMs = try p.int("settleMs", 0)
-  guard (0...5000).contains(settleMs) else {
-    throw RPCError(.invalidArgument, "settleMs must be 0...5000.")
+  guard (0...30_000).contains(settleMs) else {
+    throw RPCError(.invalidArgument, "settleMs must be 0...30000.")
   }
   let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(p))
   let observePlan = try ActObservePlan(p)
+  try observePlan.options.validateWalkLimits()
   let captureAfter = observePlan.captureAfter
   let wake = settleMs > 0 ? AXWake() : nil
   defer { wake?.invalidate() }
@@ -159,13 +152,29 @@ private let actionChanges =
   } else {
     throw RPCError(.invalidArgument, "Expected actions.")
   }
-  guard !actions.isEmpty else { throw RPCError(.invalidArgument, "Empty actions.") }
-  let typedActions = try actions.map { action in (try action.string("type"), action) }
+  guard (1...200).contains(actions.count) else {
+    throw RPCError(.invalidArgument, "Expected 1...200 actions.")
+  }
+  let typedActions = try actions.map { action -> (String, Object) in
+    let kind = try action.string("type")
+    if kind == "sleep" { try action.validateInteger("ms", in: 0...60_000) }
+    var args = action
+    args["allowFocus"] = allowFocus
+    args["snapshotId"] = p["snapshotId"]
+    for key in ["cwd", "displayId"] where p[key] != nil { args[key] = p[key] }
+    if ["app_activate", "app_hide", "app_unhide", "app_quit"].contains(kind),
+      args["app"] == nil, args["pid"] == nil
+    {
+      args["app"] = p["app"]
+      args["pid"] = p["pid"]
+    }
+    return (kind, args)
+  }
   let hasLaunchApp = typedActions.contains(where: { $0.0 == GlobalAction.launchApp.rawValue })
   let launchBeforeWindow = GlobalAction.launchesBeforeWindowAction(typedActions)
   let needsLiveWindow =
     observePlan.captureAfter || settleMs > 0
-    || typedActions.contains(where: { GlobalAction.match($0.0, $0.1) == nil })
+    || typedActions.contains(where: { GlobalAction.needsWindow($0.0, $0.1, target: p) })
   var steps = [Object]()
   var target = p
   var pinned: NativeWindow?
@@ -191,13 +200,11 @@ private let actionChanges =
         pinned = live
       }
     case .surface(let snapshot):
-      guard preflightTarget["windowId"] == nil, target["displayId"] == nil,
-        p["saveImagePath"] == nil,
-        !observePlan.screenshotAfter, !observePlan.ocrAfter
+      guard preflightTarget["windowId"] == nil, target["displayId"] == nil
       else {
         throw RPCError(
           .invalidArgument,
-          "Surface actions cannot target a window, display, or capture a screenshot.")
+          "Surface actions cannot target a window or display.")
       }
       if (snapshot.scope == .dock || snapshot.scope == .notifications)
         && (p["pid"] != nil || p["app"] != nil)
@@ -219,16 +226,17 @@ private let actionChanges =
   try observePlan.preflightLiveWindow(
     topParams: p, actions: typedActions, preflightTarget: preflightTarget, target: &target,
     pinned: &pinned, surface: surface, priorWindow: priorWindow, store: store)
+  let displayTarget = observePlan.targetsDisplay(preflightTarget)
   let hasTarget =
     target["windowId"] != nil || target["pid"] != nil || target["app"] != nil
-    || surface != nil
+    || surface != nil || displayTarget
   if (captureAfter || wake != nil), !hasTarget,
-    typedActions.allSatisfy({ GlobalAction.match($0.0, $0.1) != nil }),
+    typedActions.allSatisfy({ !GlobalAction.needsWindow($0.0, $0.1, target: target) }),
     !hasLaunchApp
   {
     throw RPCError(
       .invalidArgument,
-      "Targetless global actions have no post-action window to observe or settle. Pass windowId, pid, app, or snapshotId.")
+      "Targetless global actions have no post-action target to observe or settle. Pass windowId, pid, app, displayId, or snapshotId.")
   }
   var dispatched = false
   func report(completed: Int) -> Object {
@@ -245,7 +253,9 @@ private let actionChanges =
     ]
   }
   for (kind, action) in typedActions {
+    try Task.checkCancellation()
     let dispatch = ActionDispatch()
+    defer { if kind != "sleep" { Screenshot.invalidateCache() } }
     var pid: pid_t?
     var before: Object?
     do {
@@ -253,40 +263,32 @@ private let actionChanges =
       if let surface {
         if kind == "sleep" {
           before = focusState(nil)
-          try await delay(ms: min(5000, max(0, try action.integer("ms"))))
+          try await delay(ms: action.integer("ms"))
           details = [:]
         } else {
-          let allowed: Set<String> =
-            surface.scope == .notifications
-            ? [
-              "press", "action", "set_value", "set_selected_text", "focus_element",
-              "scroll_to_visible",
-            ]
-            : ["press", "action"]
-          guard allowed.contains(kind) else {
-            throw RPCError(
-              .invalidArgument,
-              surface.scope == .notifications
-                ? "Notifications support only press, action, set_value, set_selected_text, focus_element, scroll_to_visible, or sleep."
-                : "Surface scope \(surface.scope.rawValue) supports only press, action, or sleep.")
-          }
-          let ref = try action.string("ref")
+          let ref = try action.string(kind == "drag" ? "fromRef" : "ref")
           pid = surface.elements[ref]?.owner.pid
           before = focusState(pid)
           let filter: pid_t? = try p["pid"] == nil ? nil : p.integer("pid")
-          let item = try surface.resolve(ref, pidFilter: filter)
-          if let app = p["app"] {
-            _ = try Discovery().resolveApp(["app": app, "pid": item.owner.pid])
+          func resolve(_ ref: String) throws -> SurfaceItem {
+            let item = try surface.resolve(ref, pidFilter: filter, enabledRequired: kind != "hover")
+            if let app = p["app"] {
+              _ = try Discovery().resolveApp(["app": app, "pid": item.owner.pid])
+            }
+            if captureAfter { surfaceOwners[item.owner.pid] = item.owner.birth }
+            if wake != nil {
+              arm(item.owner.pid, item.owner.watchElements(element: item.stored.el))
+            }
+            return item
           }
-          if captureAfter { surfaceOwners[item.owner.pid] = item.owner.birth }
-          if wake != nil {
-            arm(item.owner.pid, item.owner.watchElements(element: item.stored.el))
-          }
-          details = try await dispatchSurfaceAction(kind, action, item, dispatch)
+          let item = try resolve(ref)
+          let toItem = try kind == "drag" && action["toRef"] != nil
+            ? resolve(action.string("toRef")) : nil
+          details = try await dispatchSurfaceAction(kind, action, item, dispatch, toItem: toItem)
         }
       } else {
         var w: NativeWindow?
-        if GlobalAction.match(kind, action) == nil {
+        if GlobalAction.needsWindow(kind, action, target: target) {
           if kind == GlobalAction.openURL.rawValue {
             let explicit: CGWindowID = try action.integer("windowId")
             if target["windowId"] != nil, try target.integer("windowId", as: CGWindowID.self) != explicit {
@@ -306,11 +308,8 @@ private let actionChanges =
           if wake != nil { arm(live.pid, [live.el, appAX(live.pid)]) }
         }
         before = focusState(pid)
-        var args = action
-        args["allowFocus"] = p["allowFocus"]
-        args["snapshotId"] = p["snapshotId"]
         details = try await dispatchAction(
-          kind, args, w, store, dispatch, requestDeadline: requestDeadline
+          kind, action, w, store, dispatch, requestDeadline: requestDeadline
         ) { el in
           if let w, wake != nil { arm(w.pid, [el]) }
         }
@@ -363,7 +362,7 @@ private let actionChanges =
   let runCapture = captureAfter && !windowClosed
   if wake != nil || runCapture {
     do {
-      if pinned == nil, let lastLaunch { target["pid"] = lastLaunch.pid }
+      if !displayTarget, pinned == nil, let lastLaunch { target["pid"] = lastLaunch.pid }
       if let wake {
         if let surface {
           if surfaceOwners.isEmpty {
@@ -371,7 +370,7 @@ private let actionChanges =
           }
         } else if let pinned {
           arm(pinned.pid, windowClosed ? [appAX(pinned.pid)] : [pinned.el, appAX(pinned.pid)])
-        } else if lastLaunch == nil && !windowClosed {
+        } else if !displayTarget && lastLaunch == nil && !windowClosed {
           // A sleep-only or global-action batch has no pinned window yet; pin and watch the requested target.
           let live = try Discovery().resolveWindow(target)
           pinned = live
@@ -382,7 +381,7 @@ private let actionChanges =
         result["settle"] = try await wake.settle(milliseconds: settleMs)
       }
       if runCapture {
-        if pinned == nil, let lastLaunch {
+        if !displayTarget, pinned == nil, let lastLaunch {
           guard let birth = lastLaunch.birth, (try? processBirthToken(pid: lastLaunch.pid)) == birth
           else {
             throw RPCError(.targetChanged, "Launched process identity changed before observation.")
@@ -394,15 +393,19 @@ private let actionChanges =
         let observeParams = observePlan.buildObserveParams(
           topParams: p, target: target, surface: surface, priorWindow: priorWindow)
         let geometry = try ObserveGeometry(observeParams)
-        var observation = try await observe(
+        let observation = try await observe(
           observeParams, store, geometry: geometry, pinned: pinned,
           requestDeadline: requestDeadline).retain(in: store)
         result.merge(observation) { a, _ in a }
+        var metadata = observation.filter {
+          ["snapshotId", "scope", "truncated", "truncatedReasons", "visitedCount"].contains($0.key)
+        }
         if var image = observation["screenshot"] as? Object {
           image.removeValue(forKey: "base64")
-          observation["screenshot"] = image
+          image.removeValue(forKey: "data")
+          metadata["screenshot"] = image
         }
-        result["observationAfter"] = observation
+        result["observationAfter"] = metadata
       }
     } catch {
       let e = errorFor(error)
@@ -414,6 +417,13 @@ private let actionChanges =
   return result
 }
 
+// Run the blocking AX fan-out on the generic executor, preserving task cancellation.
+private func windowInventory(_ discovery: Discovery, _ apps: [NativeApp]) async
+  -> [Result<[NativeWindow], Error>]
+{
+  discovery.windows(for: apps)
+}
+
 @MainActor func list(_ p: Object) async throws -> Object {
   let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(p))
   let discovery = Discovery()
@@ -421,7 +431,7 @@ private let actionChanges =
   let apps = try p["app"] != nil || p["pid"] != nil ? [discovery.resolveApp(p)] : discovery.apps
   let includeWindows = try p.flag("includeWindows", kind == nil || kind == "windows")
   let includeBrowserTabs = try p.flag("includeBrowserTabs")
-  let prompts = try PermissionRequests(p, onUse: includeWindows ? .onUse : .check)
+  let prompts = try PermissionRequests(p, onUse: includeWindows ? .onUse : nil)
   var access = prompts.report
   if prompts.automation == .explicit {
     access.merge(
@@ -440,14 +450,16 @@ private let actionChanges =
     var windows = [NativeWindow]()
     var unavailable = [Object]()
     var browser = [pid_t: [CGWindowID: Object]]()
-    for app in apps {
+    let inventories = await windowInventory(discovery, apps)
+    for (app, inventory) in zip(apps, inventories) {
+      try Task.checkCancellation()
       do {
-        let siblings = try discovery.windows(app)
+        let siblings = try inventory.get()
         let shown = siblings.filter { minimized || !$0.minimized }
         windows += shown
         if includeBrowserTabs, BrowserFamily(app: app) != nil {
           browser[app.processIdentifier] = try await scriptedBrowserMetadata(
-            for: shown, siblings: siblings, promptOnFirstUse: prompts.automation == .firstUse,
+            for: shown, promptOnFirstUse: prompts.automation == .firstUse,
             requestDeadline: requestDeadline)
         }
       } catch let e as RPCError {
@@ -471,14 +483,21 @@ private let actionChanges =
   return result
 }
 
-@MainActor private func dispatch(_ method: String, _ params: Object, _ store: SnapshotStore)
+@MainActor private func dispatch(_ method: String, _ params: Object, _ session: RPCSession)
   async throws -> Object
 {
+  let store = session.store
+  // Reject invalid options before any AX lookup, capture or action dispatch.
+  if ["observe", "snapshot", "screenshot", "act", "wait"].contains(method) {
+    try params.validateImageLimits()
+  }
+  if method == "observe" || method == "snapshot" { try params.validateWalkLimits() }
   switch method {
-  case "ping": return ["pong": true, "pid": getpid(), "version": "1.0"]
+  case "ping": return session.info.merging(["pong": true, "version": "1.0"]) { a, _ in a }
+  case "shutdown": return ["shutdown": true]
   case "permissions":
     let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(params))
-    let prompts = try PermissionRequests(params)
+    let prompts = try PermissionRequests(params, onUse: nil)
     var access = prompts.report
     access.merge(
       try await browserAutomationPermissionReport(
@@ -502,29 +521,134 @@ private let actionChanges =
       ? nil : Discovery().resolveWindow(params)
     return try await screenshot(params, w)
   case "act": return try await WorkflowRecorder.shared.withHelperAction { try await act(params, store) }
-  case "wait": return try await waitFor(params, store)
+  case "wait":
+    try params.validateInteger("timeoutMs", in: 1...600_000)
+    try params.validateInteger("intervalMs", in: 50...5000)
+    return try await waitFor(params, store, barrier: session.barrier)
   case "record_start":
-    guard (try? params.flag("allowRecording")) == true,
-      let note = params["safetyNote"] as? String,
-      !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    else {
-      throw RPCError(
-        .permissionDenied, "Recording requires allowRecording: true and a non-empty safetyNote.")
-    }
     let duration = try params.int("maxDurationSec", 1800)
-    guard (1...1800).contains(duration) else {
-      throw RPCError(.invalidArgument, "maxDurationSec must be an integer from 1 to 1800.")
+    guard (1...86_400).contains(duration) else {
+      throw RPCError(.invalidArgument, "maxDurationSec must be an integer from 1 to 86400.")
     }
     try requireAX()
-    return try WorkflowRecorder.shared.start(maxDurationSec: duration)
-  case "record_status": return WorkflowRecorder.shared.status()
-  case "record_stop": return WorkflowRecorder.shared.stop(reason: "requested")
+    return try WorkflowRecorder.shared.start(maxDurationSec: duration, owner: session.recording)
+  case "record_status": return WorkflowRecorder.shared.status(owner: session.recording)
+  case "record_stop":
+    return await WorkflowRecorder.shared.stopAsync(reason: "requested", owner: session.recording)
   case "reset_snapshots":
     return ["reset": true, "cleared": store.clear()]
   default: throw RPCError(.invalidArgument, "Unknown RPC method \(method).")
   }
 }
-private func connect(_ path: String) -> Int32 {
+
+private func helperBuildTag() -> String {
+  let bundle = Bundle.main
+  if let tag = ProcessInfo.processInfo.environment["MACUSE_BUILD_TAG"]
+    ?? bundle.object(forInfoDictionaryKey: "MacuseBuildTag") as? String
+  { return tag }
+  let attribute = "com.fitchmultz.macuse.build-hash"
+  let length = getxattr(bundle.bundlePath, attribute, nil, 0, 0, XATTR_NOFOLLOW)
+  if length > 0 {
+    var bytes = [UInt8](repeating: 0, count: length)
+    if getxattr(bundle.bundlePath, attribute, &bytes, length, 0, XATTR_NOFOLLOW) == length {
+      return String(decoding: bytes, as: UTF8.self)
+    }
+  }
+  return bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "development"
+}
+
+private func disconnectAndExit() -> Never {
+  PendingPasteRestore.shared.restoreOnDisconnect()
+  WorkflowRecorder.shared.disconnect()
+  Shortcut.terminateAndExit()
+}
+
+/// A single serial input source owns the frame buffer. Only the new chunk is
+/// searched for delimiters, even when a request spans many reads.
+private final class RPCSession: @unchecked Sendable {
+  let store = SnapshotStore()
+  let info: Object
+  let recording = WorkflowRecorder.Session()
+  var barrier: RPCQueue.Barrier { requests.barrier }
+  private let requests: RPCQueue
+  private let writer: ResponseWriter
+  private let daemon: Daemon?
+  private var frame = Data()
+  private var bytes = [UInt8](repeating: 0, count: 64 * 1024)
+
+  init(input: Int32, output: Int32, info: Object, daemon: Daemon? = nil) {
+    self.info = info
+    self.daemon = daemon
+    requests = RPCQueue(barrier: daemon?.barrier ?? RPCQueue.Barrier())
+    writer = ResponseWriter(output)
+    if input == output {
+      writer.send(info.merging(["hello": true]) { a, _ in a })
+    }
+    let queue = DispatchQueue(label: "macuse.rpc.read", qos: .userInitiated)
+    let source = DispatchSource.makeReadSource(fileDescriptor: input, queue: queue)
+    source.setEventHandler { [self] in
+      let n = Darwin.read(input, &bytes, bytes.count)
+      if n < 0 && (errno == EINTR || errno == EAGAIN) { return }
+      guard n > 0 else { source.cancel(); return }
+      var start = 0
+      for i in 0..<n where bytes[i] == 10 {
+        frame.append(contentsOf: bytes[start..<i])
+        receive(frame)
+        frame.removeAll(keepingCapacity: true)
+        start = i + 1
+      }
+      frame.append(contentsOf: bytes[start..<n])
+    }
+    source.setCancelHandler { [self] in
+      guard let daemon else { disconnectAndExit() }
+      let tasks = requests.cancelAll()
+      writer.close()
+      Task { @MainActor in
+        for task in tasks { await task.value }
+        _ = store.clear()
+        daemon.disconnected(recording)
+      }
+    }
+    source.resume()
+  }
+
+  private func receive(_ line: Data) {
+    var id = ""
+    do {
+      guard let request = (try? JSONSerialization.jsonObject(with: line)) as? Object else {
+        throw RPCError(.invalidArgument, "Expected RPC object.")
+      }
+      if let cancel = request["cancel"] as? String {
+        requests.cancel(cancel)
+        return
+      }
+      id = try request.string("id")
+      let method = try request.string("method")
+      guard let params = request["params"] as? Object else {
+        throw RPCError(.invalidArgument, "Expected params object.")
+      }
+      requests.enqueue(id: id, method: method) { [self, id] in
+        do {
+          try Task.checkCancellation()
+          let result = try await PermissionPrompt.$request.withValue(PermissionPrompt.override(params)) {
+            try await dispatch(method, params, self)
+          }
+          let response: Object = ["id": id, "ok": true, "result": result]
+          if method == "shutdown" {
+            await withCheckedContinuation { done in
+              writer.send(response) { done.resume() }
+            }
+            daemon?.stop()
+            disconnectAndExit()
+          }
+          writer.send(response)
+        } catch { writer.send(["id": id, "ok": false, "error": errorFor(error).json]) }
+      }
+    } catch { writer.send(["id": id, "ok": false, "error": errorFor(error).json]) }
+  }
+}
+
+private func unixSocket(_ path: String, listening: Bool) -> Int32 {
   let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
   guard fd >= 0 else { exit(1) }
   var address = sockaddr_un()
@@ -533,104 +657,130 @@ private func connect(_ path: String) -> Int32 {
   guard bytes.count <= MemoryLayout.size(ofValue: address.sun_path) else { exit(1) }
   withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
   let length = socklen_t(MemoryLayout<sockaddr_un>.size)
-  let rc = withUnsafePointer(to: &address) {
-    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, length) }
+  address.sun_len = UInt8(length)
+  withUnsafePointer(to: &address) { pointer in
+    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { addr in
+      guard listening else {
+        guard Darwin.connect(fd, addr, length) == 0 else { exit(1) }
+        return
+      }
+      // Serialize simultaneous launches through bind/listen, including stale
+      // socket recovery. Never replace a regular file or a live endpoint.
+      let parent = URL(fileURLWithPath: path).deletingLastPathComponent()
+      let directory = open(parent.path, O_RDONLY | O_DIRECTORY)
+      guard directory >= 0, flock(directory, LOCK_EX) == 0 else { exit(1) }
+      defer { close(directory) }
+      var entry = stat()
+      if lstat(path, &entry) == 0 {
+        guard entry.st_mode & S_IFMT == S_IFSOCK else { exit(1) }
+        let probe = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard probe >= 0 else { exit(1) }
+        defer { close(probe) }
+        guard Darwin.connect(probe, addr, length) < 0, errno == ECONNREFUSED,
+          unlink(path) == 0 else { exit(1) }
+      }
+      let mask = umask(0o177)
+      let bound = Darwin.bind(fd, addr, length)
+      umask(mask)
+      guard bound == 0, chmod(path, 0o600) == 0, listen(fd, SOMAXCONN) == 0,
+        fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { exit(1) }
+    }
   }
-  guard rc == 0 else { exit(1) }
   return fd
 }
-private func disconnectAndExit() -> Never {
-  // EOF and SIGTERM must still interrupt the helper when the main thread is busy.
-  PendingPasteRestore.shared.restoreOnDisconnect()
-  WorkflowRecorder.shared.stop(reason: "disconnect")
-  Shortcut.terminateAndExit()
+
+private final class Daemon: @unchecked Sendable {
+  let barrier = RPCQueue.Barrier()
+  private let queue = DispatchQueue(label: "macuse.daemon")
+  private let path: String
+  private let fd: Int32
+  private let listener: DispatchSourceRead
+  private let idleMs = Int(ProcessInfo.processInfo.environment["MACUSE_DAEMON_IDLE_MS"] ?? "") ?? 300_000
+  private var idle: DispatchWorkItem?
+  private var clients = 0
+
+  init(path: String, info: Object) {
+    self.path = path
+    fd = unixSocket(path, listening: true)
+    listener = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+    listener.setEventHandler { [self] in
+      let peer = accept(fd, nil, nil)
+      guard peer >= 0 else { return }
+      var uid: uid_t = 0, gid: gid_t = 0
+      guard getpeereid(peer, &uid, &gid) == 0, uid == getuid() else {
+        close(peer)
+        return
+      }
+      idle?.cancel()
+      idle = nil
+      clients += 1
+      _ = RPCSession(input: peer, output: peer, info: info, daemon: self)
+    }
+    scheduleIdleExit()
+    listener.resume()
+  }
+
+  func disconnected(_ recording: WorkflowRecorder.Session) {
+    queue.async { [self] in
+      WorkflowRecorder.shared.disconnect(recording)
+      clients -= 1
+      if clients == 0 { scheduleIdleExit() }
+    }
+  }
+
+  private func scheduleIdleExit() {
+    guard idleMs > 0, !WorkflowRecorder.shared.isRecording else { return }
+    let work = DispatchWorkItem { [self] in
+      guard clients == 0, !WorkflowRecorder.shared.isRecording else { return }
+      closeListener()
+      disconnectAndExit()
+    }
+    idle = work
+    queue.asyncAfter(deadline: .now() + .milliseconds(idleMs), execute: work)
+  }
+
+  private func closeListener() {
+    guard !listener.isCancelled else { return }
+    listener.cancel()
+    close(fd)
+    unlink(path)
+  }
+
+  func stop() { queue.sync { closeListener() } }
 }
 
-private func lines(_ fd: Int32) -> AsyncStream<Data> {
-  AsyncStream { continuation in
-    DispatchQueue.global().async {
-      var buffer = Data()
-      var bytes = [UInt8](repeating: 0, count: 8192)
-      while true {
-        let n = Darwin.read(fd, &bytes, bytes.count)
-        if n < 0 && errno == EINTR { continue }
-        guard n > 0 else { disconnectAndExit() }
-        buffer.append(contentsOf: bytes[..<n])
-        while let newline = buffer.firstIndex(of: 10) {
-          continuation.yield(Data(buffer[..<newline]))
-          buffer.removeSubrange(...newline)
-        }
-      }
-    }
-  }
-}
-private func emit(_ response: Object, _ fd: Int32) {
-  guard
-    var data = try? JSONSerialization.data(
-      withJSONObject: response, options: [.withoutEscapingSlashes])
-  else { exit(1) }
-  data.append(10)
-  data.withUnsafeBytes { raw in
-    var offset = 0
-    while offset < raw.count {
-      let n = Darwin.write(fd, raw.baseAddress?.advanced(by: offset), raw.count - offset)
-      if n < 0 && errno == EINTR { continue }
-      guard n > 0 else { disconnectAndExit() }
-      offset += n
-    }
-  }
-}
 @main enum MacuseHelper {
   @MainActor static func main() {
     signal(SIGPIPE, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
-    let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
-    termination.setEventHandler { disconnectAndExit() }
-    termination.resume()
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
     let args = CommandLine.arguments
-    let input: Int32
-    let output: Int32
-    if let i = args.firstIndex(of: "--socket"), args.indices.contains(i + 1) {
-      input = connect(args[i + 1])
-      output = input
-      emit(["hello": true, "pid": getpid()], output)
+    let daemonMode = args.contains("--daemon-socket")
+    let info: Object = [
+      "pid": getpid(), "buildTag": helperBuildTag(), "daemon": daemonMode,
+      "transport": args.contains("--stdio") ? "stdio" : "socket",
+      "appPath": Bundle.main.bundlePath,
+    ]
+    let daemon: Daemon?
+    if let i = args.firstIndex(of: "--daemon-socket"), args.indices.contains(i + 1) {
+      daemon = Daemon(path: args[i + 1], info: info)
+    } else if let i = args.firstIndex(of: "--socket"), args.indices.contains(i + 1) {
+      daemon = nil
+      let socket = unixSocket(args[i + 1], listening: false)
+      _ = RPCSession(input: socket, output: socket, info: info)
     } else if args.contains("--stdio") {
-      input = STDIN_FILENO
-      output = STDOUT_FILENO
+      daemon = nil
+      _ = RPCSession(input: STDIN_FILENO, output: STDOUT_FILENO, info: info)
     } else {
       exit(1)
     }
-    let requests = lines(input)
-    let store = SnapshotStore()
-    let queue = RPCQueue()
-    Task { @MainActor in
-      for await line in requests {
-        var id = ""
-        do {
-          guard let request = (try? JSONSerialization.jsonObject(with: line)) as? Object else {
-            throw RPCError(.invalidArgument, "Expected RPC object.")
-          }
-          if let cancel = request["cancel"] as? String {
-            queue.cancel(cancel)
-            continue
-          }
-          id = try request.string("id")
-          let method = try request.string("method")
-          guard let params = request["params"] as? Object else {
-            throw RPCError(.invalidArgument, "Expected params object.")
-          }
-          queue.enqueue(id: id, method: method) { [id] in
-            do {
-              try Task.checkCancellation()
-              let result = try await dispatch(method, params, store)
-              emit(["id": id, "ok": true, "result": result], output)
-            } catch { emit(["id": id, "ok": false, "error": errorFor(error).json], output) }
-          }
-        } catch { emit(["id": id, "ok": false, "error": errorFor(error).json], output) }
-      }
+    let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+    termination.setEventHandler {
+      daemon?.stop()
+      disconnectAndExit()
     }
+    termination.resume()
     withExtendedLifetime(termination) { app.run() }
   }
 }

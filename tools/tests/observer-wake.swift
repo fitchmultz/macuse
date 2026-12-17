@@ -3,7 +3,9 @@ import Foundation
 @main struct ObserverWakeTests {
   @MainActor static func main() async throws {
     let clock = ContinuousClock()
-    let queue = RPCQueue()
+    let barrier = RPCQueue.Barrier()
+    let queue = RPCQueue(barrier: barrier)
+    let other = RPCQueue(barrier: barrier)
     let blocked = AXWake()
     defer { blocked.invalidate() }
     var order = [String]()
@@ -19,18 +21,26 @@ import Foundation
         } catch { preconditionFailure("Unexpected wait error") }
       }
     }
-    queue.enqueue(id: "2", method: "list") { order.append("list") }
-    queue.enqueue(id: "3", method: "observe") {
-      order.append("observe")
-      queue.cancel("1")
-    }
+    // A second wait must run concurrently, even with the same ID on another connection.
+    // Same-session mutations wait for local waits before entering the shared barrier,
+    // while same-session reads follow that mutation.
     await withCheckedContinuation { done in
-      queue.enqueue(id: "4", method: "act") {
+      other.enqueue(id: "1", method: "wait") {
+        order.append("other")
+        queue.cancel("1")
+        precondition(!Task.isCancelled)
+      }
+      queue.enqueue(id: "2", method: "act") {
+        precondition(order == ["wait", "other", "cancelled"])
+        await Task.yield()
         order.append("act")
+      }
+      queue.enqueue(id: "3", method: "ping") {
+        order.append("ping")
         done.resume()
       }
     }
-    precondition(order == ["wait", "list", "observe", "cancelled", "act"])
+    precondition(order == ["wait", "other", "cancelled", "act", "ping"])
 
     let wake = AXWake()
     defer { wake.invalidate() }

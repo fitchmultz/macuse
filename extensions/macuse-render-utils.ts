@@ -76,6 +76,7 @@ export const clipLiteralInline = (value: string, maxWidth = 24): string =>
 class VisualPreview implements Component {
   readonly #text: string;
   readonly #maxVisualLines: number;
+  readonly #omitted: number;
   readonly #keep: "start" | "end";
   readonly #formatHint: (hidden: number) => string;
   #cachedWidth: number | undefined;
@@ -84,28 +85,54 @@ class VisualPreview implements Component {
   constructor(options: {
     text: string;
     maxVisualLines: number;
+    omitted: number;
     keep: "start" | "end";
     formatHint: (hidden: number) => string;
   }) {
     this.#text = options.text;
     this.#maxVisualLines = options.maxVisualLines;
+    this.#omitted = options.omitted;
     this.#keep = options.keep;
     this.#formatHint = options.formatHint;
   }
 
   render(width: number): string[] {
     if (this.#cachedLines === undefined || this.#cachedWidth !== width) {
-      const preview = truncateToVisualLines(this.#text, this.#maxVisualLines, width, 0, this.#keep);
-      if (preview.skippedCount > 0) {
-        const hint = truncateToWidth(this.#formatHint(preview.skippedCount), width, "...");
-        this.#cachedLines =
-          this.#keep === "start" ? [...preview.visualLines, hint] : [hint, ...preview.visualLines];
-      } else {
-        this.#cachedLines = [...preview.visualLines];
-      }
+      this.#cachedLines = this.#layout(width);
       this.#cachedWidth = width;
     }
     return this.#cachedLines;
+  }
+
+  #layout(width: number): string[] {
+    const lines = this.#text.split("\n");
+    const rows: string[] = [];
+    const tail = this.#keep === "end";
+    let clipped = false;
+    while (lines.length > 0 && rows.length < this.#maxVisualLines) {
+      const line = (tail ? lines.pop() : lines.shift()) ?? "";
+      const remaining = this.#maxVisualLines - rows.length;
+      const preview = truncateToVisualLines(
+        line === "" ? " " : line,
+        remaining,
+        width,
+        0,
+        this.#keep,
+      );
+      clipped = preview.skippedCount > 0;
+      if (tail) {
+        rows.unshift(...preview.visualLines);
+      } else {
+        rows.push(...preview.visualLines);
+      }
+    }
+    // Count only entirely hidden logical lines. A clipped line still needs an expand hint.
+    const hidden = this.#omitted + lines.length;
+    if (!clipped && hidden === 0) {
+      return rows;
+    }
+    const hint = truncateToWidth(this.#formatHint(hidden), width, "...");
+    return tail ? [hint, ...rows] : [...rows, hint];
   }
 
   invalidate(): void {
@@ -153,15 +180,19 @@ export const extractMacuseMeta = (details: unknown): Record<string, unknown> | u
   return details.macuse;
 };
 
-export const styleOutputBlocks = (blocks: string[], theme: Theme, isError: boolean): string => {
+export const styleOutputBlocks = (
+  blocks: string[],
+  theme: Theme,
+  isError: boolean,
+  preview: { expanded: boolean; maxVisualLines: number },
+): { text: string; omitted: number } => {
   const color = isError ? "error" : "toolOutput";
-  return blocks
-    .map((block) => sanitizeMultilineText(block))
+  const lines = blocks
     .filter((block) => block.trim() !== "")
-    .join("\n")
-    .split("\n")
-    .map((line) => theme.fg(color, line))
-    .join("\n");
+    .flatMap((block) => block.split(/\r\n?|\n/u));
+  const visible = preview.expanded ? lines : lines.slice(0, preview.maxVisualLines);
+  const text = visible.map((line) => theme.fg(color, sanitizeMultilineText(line))).join("\n");
+  return { text, omitted: lines.length - visible.length };
 };
 
 export const addPreviewText = (
@@ -170,6 +201,7 @@ export const addPreviewText = (
   options: {
     expanded: boolean;
     maxVisualLines: number;
+    omitted: number;
     keep?: "start" | "end";
     theme: Theme;
     context: RenderContext;
@@ -183,9 +215,13 @@ export const addPreviewText = (
     new VisualPreview({
       text: styled,
       maxVisualLines: options.maxVisualLines,
+      omitted: options.omitted,
       keep: options.keep ?? "start",
-      formatHint: (hidden) =>
-        `${options.theme.fg("muted", `… (${hidden} more lines,`)} ${options.context.keyHint("app.tools.expand", "to expand")}${options.theme.fg("muted", ")")}`,
+      formatHint: (hidden) => {
+        const count = hidden === 0 ? "" : `${hidden} more ${hidden === 1 ? "line" : "lines"}, `;
+        const key = options.context.keyHint("app.tools.expand", "to expand");
+        return `${options.theme.fg("muted", `… (${count}`)}${key}${options.theme.fg("muted", ")")}`;
+      },
     }),
   );
 };

@@ -9,6 +9,7 @@ export interface NativeStatus {
   signingMode?: string;
   pid?: number;
   transport?: "stdio" | "socket";
+  sharedDaemon?: boolean;
 }
 export class NativeRpcError extends Error {
   readonly code: string;

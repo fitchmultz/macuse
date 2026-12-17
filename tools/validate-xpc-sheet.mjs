@@ -228,9 +228,7 @@ async function validateSheet(session, sheet, probe, focus) {
     const result = await session.callTool("macuse_act", {
       ...target,
       snapshotId,
-      allowMutating: true,
       allowFocus: false,
-      safetyNote: "Only test or dismiss the disposable sandboxed panel; do not change focus.",
       action,
     });
     assertDesktopFocus(result.details.macuse, focus);

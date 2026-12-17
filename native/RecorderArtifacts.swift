@@ -17,14 +17,14 @@ func recordedKey(
   }
   switch focus {
   case .secure: return ["kind": "redacted_input", "reason": "secure_field"]
-  case .unchecked: return ["kind": "input_unavailable", "reason": "focus_unverified"]
-  case .normal: return read()
+  case .unchecked, .normal: return read()
   }
 }
 
 struct RecorderSteps {
   private var steps = [Object]()
   private var pending: Object?
+  private var pendingText = ""
   private var buttons = [String: Object]()
   private var menuClicks = [Object]()
   var count: Int { steps.count + menuClicks.count + (pending == nil ? 0 : 1) }
@@ -34,8 +34,12 @@ struct RecorderSteps {
   }
 
   private mutating func flushPending() {
-    if let pending { steps.append(pending) }
+    if var pending {
+      if pending["kind"] as? String == "type" { pending["text"] = pendingText }
+      steps.append(pending)
+    }
     pending = nil
+    pendingText = ""
   }
 
   private mutating func flushMenuClicks() {
@@ -86,7 +90,7 @@ struct RecorderSteps {
         current["direction"] as? String == event["direction"] as? String
       {
         current["timestamp"] = time
-        if let text = event["text"] as? String { current["text"] = (current["text"] as? String ?? "") + text }
+        if let text = event["text"] as? String { pendingText.append(contentsOf: text) }
         if let amount = event["amount"] as? Double {
           current["amount"] = (current["amount"] as? Double ?? 0) + amount
         }
@@ -94,6 +98,7 @@ struct RecorderSteps {
       } else {
         flushPending()
         var step = event
+        pendingText = step.removeValue(forKey: "text") as? String ?? ""
         step.removeValue(forKey: "keyCode")
         step.removeValue(forKey: "characters")
         step.removeValue(forKey: "charactersIgnoringModifiers")
@@ -134,6 +139,8 @@ final class RecorderArtifacts {
   let maxDurationSec: Int
   let directory: URL
   private let events: FileHandle, workflow: FileHandle, session: FileHandle
+  private var eventBuffer = Data()
+  private var lastFlush: Double = 0
   private var steps = RecorderSteps()
   private var eventCount = 0, redactedCount = 0
 
@@ -189,12 +196,21 @@ final class RecorderArtifacts {
 
   func append(_ fields: Object, app: RecorderApp, at time: Double) throws {
     let event = fields.merging(app.json) { old, _ in old }.merging(["timestamp": time]) { old, _ in old }
-    var line = try Self.encode(event)
-    line.append(10)
-    try events.write(contentsOf: line)
+    eventBuffer.append(try Self.encode(event))
+    eventBuffer.append(10)
+    if eventBuffer.count >= 64 * 1024 || time - lastFlush >= 1 {
+      try flushEvents()
+      lastFlush = time
+    }
     eventCount += 1
     if event["kind"] as? String == "redacted_input" { redactedCount += 1 }
     steps.accept(event, at: time)
+  }
+
+  private func flushEvents() throws {
+    guard !eventBuffer.isEmpty else { return }
+    try events.write(contentsOf: eventBuffer)
+    eventBuffer.removeAll(keepingCapacity: true)
   }
 
   func finish(at date: Date, uptime: Double, reason: String) throws -> Object {
@@ -203,6 +219,7 @@ final class RecorderArtifacts {
       try? workflow.close()
       try? session.close()
     }
+    try flushEvents()
     let recorded = steps.finish()
     var result = summary(active: false, stoppedAt: date, reason: reason, uptime: uptime)
     try workflow.write(contentsOf: Self.encode([

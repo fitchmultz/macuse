@@ -15,8 +15,10 @@ struct ScreenshotRaster {
   let image: CGImage
   /// Extent of these pixels in the original target's top-left logical coordinates.
   let logicalRect: CGRect
+  var requestedCrop: CGRect? = nil
 
   private func cropped(to crop: CGRect, maxDimension: Int) throws -> Self {
+    if crop == logicalRect && max(image.width, image.height) <= maxDimension { return self }
     let clipped = logicalRect.intersection(crop)
     guard !clipped.isEmpty else {
       throw RPCError(.captureUnavailable, "Screenshot crop does not intersect the target.")
@@ -119,6 +121,11 @@ struct ScreenshotRaster {
     guard (0...1).contains(quality) else {
       throw RPCError(.invalidArgument, "screenshotQuality must be 0...1.")
     }
+    // Vision reads the original pixels even when the encoder receives a marked copy.
+    var recognized: Result<[Object], Error>?
+    let ocr = DispatchWorkItem { recognized = Result { try delivered.recognize() } }
+    let wantsOCR = try p.flag("ocr")
+    if wantsOCR { DispatchQueue.global(qos: .userInitiated).async(execute: ocr) }
     let marked = try marks.map { try delivered.annotated(with: $0) }
     let output = marked?.image ?? delivered.image
     let data = NSMutableData()
@@ -145,7 +152,10 @@ struct ScreenshotRaster {
       result["marksDrawn"] = marked.drawn
       result["marksOmitted"] = marks.count - marked.drawn
     }
-    if try p.flag("ocr") { result["ocr"] = try delivered.recognize() }
+    if wantsOCR {
+      ocr.wait()
+      result["ocr"] = try recognized?.get()
+    }
     return result
   }
 }

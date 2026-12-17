@@ -84,7 +84,7 @@ import ImageIO
     let raster = ScreenshotRaster(
       image: context.makeImage()!, logicalRect: CGRect(x: 0, y: 0, width: 380, height: 240))
     let crop = CGRect(x: 100, y: 100, width: 210, height: 100)
-    let options: Object = ["format": "png", "ocr": true]
+    let options: Object = ["screenshotFormat": "png", "ocr": true]
     let clean = try raster.result(options, crop: crop, maxDimension: 315, marks: nil)
     let anchor = CGRect(x: 110, y: 120, width: 36, height: 20)
     let marks = [
@@ -104,6 +104,7 @@ import ImageIO
     let firstOnly = try raster.result(
       ["format": "png"], crop: crop, maxDimension: 315, marks: [marks[0]])
     precondition(firstOnly["sha256"] as! String == marked["sha256"] as! String)
+    precondition(firstOnly["ocr"] == nil && marked["mimeType"] as? String == "image/png")
     for result in [clean, marked] {
       let ocr = result["ocr"] as! [Object]
       precondition(ocr.count == 1 && ocr[0]["text"] as? String == "Window Sample")

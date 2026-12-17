@@ -50,6 +50,8 @@ export type SessionNativeClient = {
     bundlePath?: string;
     signingMode?: string;
     pid?: number;
+    transport?: "stdio" | "socket";
+    sharedDaemon?: boolean;
     activeRequests: number;
   };
 };

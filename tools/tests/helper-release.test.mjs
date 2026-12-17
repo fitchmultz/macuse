@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
-import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -133,13 +143,22 @@ async function fixture(t, options = {}) {
       } else if (file === "/usr/bin/codesign") {
         const nested = target.endsWith(installer);
         const installed = target === app || target === join(app, installer);
-        events.push(`${installed ? "installed" : "staged"} ${nested ? "installer" : "app"}`);
+        const location = installed ? "installed" : "staged";
+        events.push(`${location} ${nested ? "installer" : "app"}`);
         checkRequirements(args, nested);
         if (nested && options.invalidInstaller === true) {
           throw new Error("Installer signature rejected");
         }
-        if (!nested && (await readFile(join(target, executable), "utf8")) !== release.cdhash) {
-          throw new Error("CDHash mismatch");
+        if (!nested) {
+          await Promise.resolve();
+          assert.equal(
+            events.at(-1),
+            `${location} installer`,
+            "Both signature checks must start before either finishes",
+          );
+          if ((await readFile(join(target, executable), "utf8")) !== release.cdhash) {
+            throw new Error("CDHash mismatch");
+          }
         }
       } else {
         events.push("install");
@@ -173,7 +192,12 @@ nodeTest(
   "verify the download before running the installer, then reuse the verified app offline",
   async (t) => {
     const { app, home, events, install } = await fixture(t);
-    const result = { appPath: app, bundleId: HELPER_BUNDLE_ID, signingMode: "release" };
+    const result = {
+      appPath: app,
+      bundleId: HELPER_BUNDLE_ID,
+      signingMode: "release",
+      buildTag: release.sha256,
+    };
     assert.deepEqual(await install(), result);
     assert.deepEqual(events, [
       "download",
@@ -187,7 +211,7 @@ nodeTest(
     assert.deepEqual(await readdir(home), [appName]);
     events.length = 0;
     assert.deepEqual(await install(), result);
-    assert.deepEqual(events, ["installed app", "installed installer"]);
+    assert.deepEqual(events, []);
   },
 );
 
@@ -198,7 +222,7 @@ nodeTest(
     await writeApp(app, "previous");
     await install();
     assert.equal(await readFile(join(app, executable), "utf8"), release.cdhash);
-    assert.deepEqual(events.slice(0, 2), ["installed app", "download"]);
+    assert.deepEqual(events.slice(0, 3), ["installed app", "installed installer", "download"]);
     assert.deepEqual(events.slice(-3), ["install", "installed app", "installed installer"]);
   },
 );
@@ -207,7 +231,7 @@ nodeTest("reject damaged bytes before extraction and preserve the previous app",
   const { app, home, events, install } = await fixture(t, { corrupt: true });
   await writeApp(app, "previous");
   await assert.rejects(install(), /SHA-256/u);
-  assert.deepEqual(events, ["installed app", "download"]);
+  assert.deepEqual(events, ["installed app", "installed installer", "download"]);
   assert.equal(await readFile(join(app, executable), "utf8"), "previous");
   assert.deepEqual(await readdir(home), [appName]);
 });
@@ -215,7 +239,7 @@ nodeTest("reject damaged bytes before extraction and preserve the previous app",
 nodeTest("reject a different app even when the archive hash matches", async (t) => {
   const { home, events, install } = await fixture(t, { revision: "other" });
   await assert.rejects(install(), /CDHash mismatch/u);
-  assert.deepEqual(events, ["download", "extract", "staged app"]);
+  assert.deepEqual(events, ["download", "extract", "staged app", "staged installer"]);
   assert.deepEqual(await readdir(home), []);
 });
 
@@ -232,7 +256,7 @@ nodeTest("never return a stale winner even if the installer succeeded", async (t
   const { app, home, events, install } = await fixture(t, { loseRace: true });
   await writeApp(app, "previous");
   await assert.rejects(install(), /CDHash mismatch/u);
-  assert.deepEqual(events.slice(-2), ["install", "installed app"]);
+  assert.deepEqual(events.slice(-3), ["install", "installed app", "installed installer"]);
   assert.deepEqual(await readdir(home), [appName]);
 });
 
@@ -246,26 +270,23 @@ nodeTest("reject malformed pins before invoking platform tools", async (t) => {
   assert.deepEqual(events, []);
 });
 
-nodeTest(
-  "runs strict codesign verification on every helper start including when bundle metadata changes",
-  async (t) => {
-    const { app, events, install } = await fixture(t);
-    const infoPlist = join(app, "Contents", "Info.plist");
-    await writeApp(app, release.cdhash);
-    await writeFile(infoPlist, "<plist>v1</plist>");
-
+nodeTest("parallel codesign checks are cached until a sealed file changes", async (t) => {
+  const { app, events, install } = await fixture(t);
+  const plist = join(app, "Contents", "Info.plist");
+  await writeApp(app, release.cdhash);
+  await writeFile(plist, "<plist>v1</plist>");
+  for (const change of [
+    () => writeFile(plist, "<plist>different size</plist>"),
+    () => utimes(join(app, executable), 1000, 1000),
+    () => writeFile(join(app, installer), "new installer content"),
+  ]) {
     await install();
     assert.deepEqual(events, ["installed app", "installed installer"]);
-
-    // Repeated helper starts still verify the full signed bundle.
     events.length = 0;
     await install();
-    assert.deepEqual(events, ["installed app", "installed installer"]);
-
-    // Modifying sealed files like Info.plist is never bypassed by a partial stat cache.
-    events.length = 0;
-    await writeFile(infoPlist, "<plist>tampered</plist>");
-    await install();
-    assert.deepEqual(events, ["installed app", "installed installer"]);
-  },
-);
+    assert.deepEqual(events, []);
+    await change();
+  }
+  await install();
+  assert.deepEqual(events, ["installed app", "installed installer"]);
+});

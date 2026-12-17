@@ -330,8 +330,7 @@ private final class RecordingCapture: @unchecked Sendable {
 
   func status() -> Object { artifactLock.withLock { artifacts.summary(active: true) } }
 
-  func stop(reason: String) -> Object {
-    let date = Date(), uptime = min(deadline, ProcessInfo.processInfo.systemUptime)
+  func stopAccepting() {
     timer.cancel()
     lock.withLock {
       accepting = false
@@ -343,7 +342,13 @@ private final class RecordingCapture: @unchecked Sendable {
     }
     if Thread.isMainThread { MainActor.assumeIsolated { detach() } }
     else { DispatchQueue.main.async { [self] in detach() } }
+  }
+
+  func drainAndFinish(reason: String) -> Object {
+    let date = Date(), uptime = min(deadline, ProcessInfo.processInfo.systemUptime)
     let drained = pending.wait(timeout: .now() + .milliseconds(900)) == .success
+    // append uses this same lock and checks finalized before touching the artifacts.
+    // If the drain times out, even an in-flight AX lookup cannot write after close.
     return artifactLock.withLock {
       lock.withLock { finalized = true }
       do {
@@ -363,50 +368,90 @@ private final class RecordingCapture: @unchecked Sendable {
 
 final class WorkflowRecorder: @unchecked Sendable {
   static let shared = WorkflowRecorder()
+  // Each RPC connection retains only its own last result. Access is serialized by lock,
+  // including completion from the duration timer after the start RPC has returned.
+  final class Session: @unchecked Sendable {
+    fileprivate var completed: Object = ["active": false]
+  }
+
   private let lock = NSLock()
-  private var current: RecordingCapture?, completed: Object = ["active": false]
+  private let finalization = DispatchQueue(label: "macuse.recorder.finalize")
+  private var current: (capture: RecordingCapture, owner: Session)?
   private var helperActionDepth = 0
 
+  var isRecording: Bool { lock.withLock { current != nil } }
   var isHelperActionActive: Bool { lock.withLock { helperActionDepth > 0 } }
+
+  @MainActor private func drainMainRunLoop() {
+    _ = CFRunLoopRunInMode(.defaultMode, 0, false)
+  }
 
   @MainActor func withHelperAction<T>(_ body: () async throws -> T) async rethrows -> T {
     lock.withLock { helperActionDepth += 1 }
     defer {
       // Drain already-queued main-runloop workspace/AX notifications before re-enabling ingestion.
-      _ = CFRunLoopRunInMode(.defaultMode, 0, false)
+      drainMainRunLoop()
       lock.withLock { helperActionDepth = max(0, helperActionDepth - 1) }
     }
     return try await body()
   }
 
-  @MainActor func start(maxDurationSec: Int) throws -> Object {
+  @MainActor func start(maxDurationSec: Int, owner: Session) throws -> Object {
     try lock.withLock {
       guard current == nil else { throw RPCError(.alreadyRecording, "A recording is already active.") }
       let capture = RecordingCapture(try RecorderArtifacts(maxDurationSec: maxDurationSec))
       let id = capture.artifacts.id
-      do { try capture.attach { [self] in stop(reason: "duration_limit", sessionId: id) } }
+      do {
+        try capture.attach { [self] in
+          finalization.sync { _ = finish(reason: "duration_limit", owner: owner, sessionId: id) }
+        }
+      }
       catch {
         try? FileManager.default.removeItem(at: capture.artifacts.directory)
         throw error
       }
-      current = capture
+      current = (capture, owner)
       capture.armTimer()
       return capture.status()
     }
   }
 
-  func status() -> Object {
+  func status(owner: Session) -> Object {
     lock.withLock {
-      current?.status() ?? completed.filter { $0.key != "stepsPreview" && $0.key != "previewTruncated" }
+      if let current {
+        return current.owner === owner ? current.capture.status() : ["active": false]
+      }
+      return owner.completed.filter { $0.key != "stepsPreview" && $0.key != "previewTruncated" }
     }
   }
 
-  @discardableResult func stop(reason: String, sessionId: String? = nil) -> Object {
-    lock.withLock {
-      guard let current, sessionId == nil || current.artifacts.id == sessionId else { return completed }
-      completed = current.stop(reason: reason)
+  // Close submission and detach the capture together, then drain off the main actor.
+  private func finish(reason: String, owner: Session?, sessionId: String? = nil) -> Object {
+    let detached = lock.withLock { () -> (capture: RecordingCapture, owner: Session)? in
+      guard let current, owner == nil || current.owner === owner,
+        sessionId == nil || current.capture.artifacts.id == sessionId else { return nil }
+      current.capture.stopAccepting()
       self.current = nil
-      return completed
+      current.owner.completed = ["sessionId": current.capture.artifacts.id, "active": false, "state": "stopping"]
+      return current
     }
+    guard let detached else {
+      return lock.withLock { current == nil ? owner?.completed ?? ["active": false] : ["active": false] }
+    }
+    let result = detached.capture.drainAndFinish(reason: reason)
+    lock.withLock { detached.owner.completed = result }
+    return result
+  }
+
+  func stopAsync(reason: String, owner: Session) async -> Object {
+    await withCheckedContinuation { continuation in
+      finalization.async { [self] in
+        continuation.resume(returning: finish(reason: reason, owner: owner))
+      }
+    }
+  }
+
+  func disconnect(_ owner: Session? = nil) {
+    finalization.sync { _ = finish(reason: "disconnect", owner: owner) }
   }
 }

@@ -43,9 +43,9 @@ import Foundation
       try artifacts.append(field, app: app, at: time + offset)
     }
     let uncertain = recordedKey(secureInput: false, focus: .unchecked) {
-      preconditionFailure("unverified focus must not read characters")
+      ["kind": "type", "text": "fixture"]
     }
-    precondition(uncertain["kind"] as? String == "input_unavailable")
+    precondition(uncertain["kind"] as? String == "type" && uncertain["text"] as? String == "fixture")
     let first = ["x": 100.0, "y": 110.0], last = ["x": 108.0, "y": 110.0]
     try append("pointer_down", 2.6, ["button": "left", "location": first])
     try append("pointer_dragged", 2.7)

@@ -61,16 +61,22 @@ struct PendingPasteRestore {
   }
 }
 
-func localPath(_ path: String) throws -> URL {
+func localPath(_ path: String, cwd: String? = nil) throws -> URL {
   let expanded = (path as NSString).expandingTildeInPath
-  guard expanded.hasPrefix("/"), !expanded.utf8.contains(0) else {
-    throw RPCError(.invalidArgument, "Expected an absolute local path or ~/path.")
+  guard !expanded.isEmpty, !expanded.utf8.contains(0) else {
+    throw RPCError(.invalidArgument, "Expected a nonempty local path.")
   }
-  return URL(fileURLWithPath: expanded)
+  if expanded.hasPrefix("/") { return URL(fileURLWithPath: expanded) }
+  let base = ((cwd ?? FileManager.default.currentDirectoryPath) as NSString).expandingTildeInPath
+  guard !base.isEmpty, !base.utf8.contains(0) else {
+    throw RPCError(.invalidArgument, "Expected a local working directory.")
+  }
+  return URL(fileURLWithPath: expanded, relativeTo: URL(fileURLWithPath: base, isDirectory: true))
+    .absoluteURL
 }
 
-func existingPath(_ path: String) throws -> URL {
-  let url = try localPath(path)
+func existingPath(_ path: String, cwd: String? = nil) throws -> URL {
+  let url = try localPath(path, cwd: cwd)
   guard FileManager.default.fileExists(atPath: url.path) else {
     throw RPCError(.targetNotFound, "Input path does not exist.")
   }
@@ -78,15 +84,19 @@ func existingPath(_ path: String) throws -> URL {
 }
 
 // A private sibling directory lets Shortcuts create its own output file (or none).
-// Publication is exclusive, even if another writer creates the destination meanwhile.
+// Publishing from the same volume keeps both replacement and exclusive creation atomic.
 struct StagedArtifact {
   let destination: URL, directory: URL, file: URL
+  let overwrite: Bool
 
-  init(_ path: String) throws {
-    destination = try localPath(path)
-    var info = stat()
-    guard lstat(destination.path, &info) != 0, errno == ENOENT else {
-      throw RPCError(.invalidArgument, "Output path already exists or is inaccessible.")
+  init(_ path: String, cwd: String? = nil, overwrite: Bool = true) throws {
+    destination = try localPath(path, cwd: cwd)
+    self.overwrite = overwrite
+    if !overwrite {
+      var info = stat()
+      guard lstat(destination.path, &info) != 0, errno == ENOENT else {
+        throw RPCError(.invalidArgument, "Output path already exists or is inaccessible.")
+      }
     }
     directory = destination.deletingLastPathComponent()
       .appendingPathComponent(".macuse-\(UUID().uuidString)", isDirectory: true)
@@ -108,8 +118,10 @@ struct StagedArtifact {
       throw RPCError(.verificationFailed, "Exported bytes differ from the clipboard data.")
     }
     let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-    guard renamex_np(file.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
-      throw RPCError(.actionFailed, "Cannot publish output without overwriting.")
+    let rc = overwrite ? rename(file.path, destination.path)
+      : renamex_np(file.path, destination.path, UInt32(RENAME_EXCL))
+    guard rc == 0 else {
+      throw RPCError(.actionFailed, "Cannot publish output: \(String(cString: strerror(errno))).")
     }
     return ["path": destination.path, "bytes": bytes.count, "sha256": hash]
   }
@@ -135,8 +147,8 @@ private func accessBehavior(_ board: NSPasteboard) -> String {
   }
 }
 
-private func fileReference(_ value: String) throws -> URL {
-  if value.hasPrefix("/") || value.hasPrefix("~") { return try localPath(value) }
+private func fileReference(_ value: String, cwd: String? = nil) throws -> URL {
+  if URL(string: value)?.scheme == nil { return try localPath(value, cwd: cwd) }
   guard let url = URL(string: value, encodingInvalidCharacters: false), url.isFileURL,
     url.host == nil || url.host == "" || url.host?.lowercased() == "localhost",
     url.path.hasPrefix("/"), !url.path.utf8.contains(0)
@@ -144,7 +156,7 @@ private func fileReference(_ value: String) throws -> URL {
   return url
 }
 
-private func clipboardItem(_ fields: Object) throws -> NSPasteboardItem {
+private func clipboardItem(_ fields: Object, cwd: String?) throws -> NSPasteboardItem {
   guard !fields.isEmpty else { throw RPCError(.invalidArgument, "Empty clipboard item.") }
   let item = NSPasteboardItem()
   for key in fields.keys {
@@ -154,9 +166,9 @@ private func clipboardItem(_ fields: Object) throws -> NSPasteboardItem {
     case "text", "html":
       prepared = item.setString(value, forType: key == "text" ? .string : .html)
     case "fileURL":
-      prepared = try item.setString(fileReference(value).absoluteString, forType: .fileURL)
+      prepared = try item.setString(fileReference(value, cwd: cwd).absoluteString, forType: .fileURL)
     case "rtfPath", "pngPath":
-      let data = try Data(contentsOf: existingPath(value))
+      let data = try Data(contentsOf: existingPath(value, cwd: cwd))
       if key == "pngPath" {
         _ = try pngDimensions(data)
       } else if NSAttributedString(rtf: data, documentAttributes: nil) == nil {
@@ -174,7 +186,7 @@ func writeClipboard(_ p: Object, to board: NSPasteboard) throws -> Object {
   guard let entries = p["items"] as? [Object], !entries.isEmpty else {
     throw RPCError(.invalidArgument, "Expected at least one clipboard item.")
   }
-  let items = try entries.map(clipboardItem)
+  let items = try entries.map { try clipboardItem($0, cwd: p["cwd"] as? String) }
   board.clearContents()
   guard board.writeObjects(items) else {
     throw RPCError(
@@ -188,17 +200,18 @@ private let clipboardTypes: [String: NSPasteboard.PasteboardType] = [
 ]
 
 func readClipboard(_ request: Object, from board: NSPasteboard) throws -> Object {
-  let format = try request.string("format")
-  guard let type = clipboardTypes[format] else {
+  let uti = try request["uti"].map { _ in try request.string("uti") }
+  let format = try request["format"].map { _ in try request.string("format") } ?? "uti"
+  let requestedType = uti.map { NSPasteboard.PasteboardType($0) } ?? clipboardTypes[format]
+  guard uti != "", requestedType != nil || format == "types" || format == "base64" else {
     throw RPCError(.invalidArgument, "Unknown clipboard format.")
   }
   let index = try request.int("itemIndex", 0)
   guard index >= 0 else { throw RPCError(.invalidArgument, "Negative clipboard itemIndex.") }
-  let binary = type == .rtf || type == .png
-  guard binary == (request["outputPath"] != nil) else {
-    throw RPCError(.invalidArgument, "Only PNG and RTF require an outputPath.")
+  let path = try request["outputPath"].map { _ in try request.string("outputPath") }
+  if path != nil && uti == nil && format != "rtf" && format != "png" {
+    throw RPCError(.invalidArgument, "Only PNG, RTF and custom UTIs support outputPath.")
   }
-  let path = try binary ? request.string("outputPath") : nil
   let behavior = accessBehavior(board)
   let metadata = ["accessBehavior": behavior]
   guard behavior != "always_deny" else {
@@ -213,20 +226,45 @@ func readClipboard(_ request: Object, from board: NSPasteboard) throws -> Object
   var result: Object = [
     "scope": "clipboard", "format": format, "changeCount": count, "accessBehavior": behavior,
   ]
+  result["uti"] = uti
   var bytes: Data?
   do {
     guard let items = board.pasteboardItems else {
       throw RPCError(.actionFailed, "Cannot retrieve clipboard items.", metadata)
     }
     result["itemCount"] = items.count
+    if format == "types" {
+      let selected = request["itemIndex"] == nil ? items : (items.indices.contains(index) ? [items[index]] : [])
+      guard request["itemIndex"] == nil || !selected.isEmpty else {
+        throw RPCError(.targetNotFound, "Requested clipboard item is absent.", metadata)
+      }
+      result["clipboardData"] = selected.map { $0.types.map(\.rawValue) }
+      try checkChange()
+      return result
+    }
+    let type: NSPasteboard.PasteboardType
+    if let requestedType {
+      type = requestedType
+    } else {
+      guard items.indices.contains(index) else {
+        throw RPCError(.targetNotFound, "Requested clipboard item is absent.", metadata)
+      }
+      guard let first = items[index].types.first else {
+        throw RPCError(
+          ErrorCode(rawValue: "clipboard_unavailable") ?? .actionFailed,
+          "Clipboard item has no available types.", metadata)
+      }
+      type = first
+      result["uti"] = first.rawValue
+    }
     let selected =
-      type == .fileURL && request["itemIndex"] == nil
+      format == "fileURLs" && request["itemIndex"] == nil
       ? items.filter { $0.types.contains(type) }
       : (items.indices.contains(index) ? [items[index]] : [])
     guard let first = selected.first, first.types.contains(type) else {
       throw RPCError(.targetNotFound, "Requested clipboard representation is absent.", metadata)
     }
-    if binary {
+    if format == "base64" || uti != nil || type == .rtf || type == .png {
       guard let data = first.data(forType: type) else {
         throw RPCError(.actionFailed, "Cannot retrieve clipboard bytes.", metadata)
       }
@@ -252,12 +290,30 @@ func readClipboard(_ request: Object, from board: NSPasteboard) throws -> Object
     throw error
   }
   try checkChange()
-  if let bytes, let path {
-    let dimensions = try type == .png ? pngDimensions(bytes) : [:]
-    let stage = try StagedArtifact(path)
+  guard let bytes else { return result }
+  let dimensions = try format == "png" ? pngDimensions(bytes) : [:]
+  if let path {
+    let stage = try StagedArtifact(
+      path, cwd: request["cwd"] as? String, overwrite: request.flag("overwrite", true))
     defer { stage.clean() }
     try bytes.write(to: stage.file, options: .withoutOverwriting)
     result["artifact"] = try stage.publish(expected: bytes).merging(dimensions) { a, _ in a }
+  } else if format == "png" {
+    var image = dimensions
+    image["base64"] = bytes.base64EncodedString()
+    image["mimeType"] = "image/png"
+    image["bytes"] = bytes.count
+    image["sha256"] = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    image["logicalWidth"] = image["width"]
+    image["logicalHeight"] = image["height"]
+    image["pixelScale"] = 1
+    result["screenshot"] = image
+  } else if format != "base64", format != "rtf", let text = String(data: bytes, encoding: .utf8) {
+    result["clipboardData"] = text
+    result["encoding"] = "utf8"
+  } else {
+    result["clipboardData"] = bytes.base64EncodedString()
+    result["encoding"] = "base64"
   }
   return result
 }

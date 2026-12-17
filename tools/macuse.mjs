@@ -1,14 +1,15 @@
 #!/usr/bin/env node
+import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { constants } from "node:os";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
-import { isObject } from "../lib/guards.mjs";
-import { MacuseSession } from "../lib/macuse-session.mjs";
 import { tools } from "../lib/tools.mjs";
-import { VERSION } from "./macuse-utils.mjs";
 
-function printUsage() {
+/** @typedef {import("../lib/macuse-session.mjs").MacuseSession} MacuseSession */
+
+async function printUsage() {
+  const { VERSION } = await import("./macuse-utils.mjs");
   process.stdout.write(
     `macuse ${VERSION}\n\nUsage:\n  macuse tools [--pretty]\n  macuse call <tool> [json] [--file path]\n  macuse session\n  macuse --help\n\nUse inline JSON or --file for the argument object. Omit both for {}.\nSession input: one {"tool":"macuse_list","input":{}} per line, with one JSON result per request. Snapshots persist within the session.\n`,
   );
@@ -16,22 +17,15 @@ function printUsage() {
 
 /** @param {unknown} value @param {boolean} [pretty] */
 function print(value, pretty = false) {
-  process.stdout.write(`${JSON.stringify(value, null, pretty ? 2 : 0)}\n`);
-}
-
-/** @param {string} line */
-function parseRequest(line) {
-  const request = /** @type {unknown} */ (JSON.parse(line));
-  if (!isObject(request) || typeof request.tool !== "string" || !isObject(request.input)) {
-    throw new Error('Expected a JSON object with a "tool" name and an "input" object.');
-  }
-  return { tool: request.tool, input: request.input };
+  return process.stdout.write(`${JSON.stringify(value, null, pretty ? 2 : 0)}\n`);
 }
 
 /** @param {MacuseSession} session @param {string} name @param {unknown} input @param {AbortSignal} signal */
 async function call(session, name, input, signal) {
   const result = await session.callTool(name, input, { signal });
-  print(result);
+  if (!print(result)) {
+    await once(process.stdout, "drain", { signal });
+  }
   if (result.isError) {
     process.exitCode ??= 1;
   }
@@ -39,16 +33,21 @@ async function call(session, name, input, signal) {
 
 /** @param {MacuseSession} session @param {AbortSignal} signal */
 async function runSessionLines(session, signal) {
+  const { isObject } = await import("../lib/guards.mjs");
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity, signal });
   try {
     for await (const line of lines) {
       if (signal.aborted) {
         break;
       }
-      if (line.trim() !== "") {
-        const { tool, input } = parseRequest(line);
-        await call(session, tool, input, signal);
+      if (line.trim() === "") {
+        continue;
       }
+      const request = /** @type {unknown} */ (JSON.parse(line));
+      if (!isObject(request) || typeof request.tool !== "string" || !isObject(request.input)) {
+        throw new Error('Expected a JSON object with a "tool" name and an "input" object.');
+      }
+      await call(session, request.tool, request.input, signal);
     }
   } finally {
     lines.close();
@@ -57,6 +56,7 @@ async function runSessionLines(session, signal) {
 
 /** @param {(session: MacuseSession, signal: AbortSignal) => Promise<void>} run */
 async function withSession(run) {
+  const { MacuseSession } = await import("../lib/macuse-session.mjs");
   const session = new MacuseSession();
   const controller = new AbortController();
   /** @param {NodeJS.Signals} signal */
@@ -109,7 +109,7 @@ async function main() {
   });
   const [command, ...args] = positionals;
   if (values.help === true || command === undefined) {
-    printUsage();
+    await printUsage();
     return;
   }
   if (values.file !== undefined && command !== "call") {
