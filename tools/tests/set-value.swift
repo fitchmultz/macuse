@@ -7,6 +7,7 @@ enum SetValueTest {
     try checkLiteralReplacement()
     try checkAutomaticSelectionText()
     try checkSelectionWrite()
+    checkKeyboardRecipient()
     checkExactAndWebAreaNormalization()
     checkNormalizedMode()
     checkChangedMode()
@@ -110,13 +111,25 @@ enum SetValueTest {
     let entire = TextSelection(value: value, range: NSRange(location: 0, length: 4))
     let empty = TextSelection(value: "", range: NSRange(location: 0, length: 0))
     let part = TextSelection(value: value, range: NSRange(location: 1, length: 2))
-    precondition(empty.coversNativeField(role: kAXTextFieldRole, inWebArea: false))
-    precondition(entire.coversNativeField(role: kAXTextFieldRole, inWebArea: false))
-    precondition(!entire.coversNativeField(role: kAXTextAreaRole, inWebArea: false))
-    precondition(!entire.coversNativeField(role: kAXTextFieldRole, inWebArea: true))
-    precondition(!part.coversNativeField(role: kAXTextFieldRole, inWebArea: false))
+    func method(
+      _ selection: TextSelection, role: String = kAXTextFieldRole, web: Bool = false,
+      writable: Bool = true, focused: Bool = false
+    ) -> String? {
+      selection.inputAttribute(
+        role: role, inWebArea: web, writableValue: writable, allowFieldSelection: focused)
+    }
+    precondition(method(empty) == kAXValueAttribute)
+    precondition(method(entire) == kAXValueAttribute)
+    precondition(method(entire, role: kAXTextAreaRole) == kAXSelectedTextAttribute)
+    precondition(method(entire, web: true) == kAXSelectedTextAttribute)
+    precondition(method(entire, writable: false) == nil)
+    precondition(method(entire, writable: false, focused: true) == kAXSelectedTextAttribute)
+    precondition(method(part) == nil)
+    precondition(method(part, focused: true) == kAXSelectedTextAttribute)
+    precondition(method(part, role: kAXTextAreaRole) == kAXSelectedTextAttribute)
     let caret = TextSelection(value: value, range: empty.range)
-    precondition(!caret.coversNativeField(role: kAXTextFieldRole, inWebArea: false))
+    precondition(method(caret) == nil)
+    precondition(method(caret, focused: true) == kAXSelectedTextAttribute)
 
     let same = CFRange(location: 1, length: 2)
     try part.checkUnchanged(value: value, range: same)
@@ -131,6 +144,25 @@ enum SetValueTest {
         precondition(error.code == .targetChanged)
       }
     }
+  }
+
+  private static func checkKeyboardRecipient() {
+    let enter: (String, Object) = ("key", ["key": "return"])
+    let delay: (String, Object) = ("sleep", ["ms": 20])
+    let media: (String, Object) = ("key", ["key": "volume_up"])
+    for (kind, params) in [enter, ("type", ["text": "x"]), ("paste", ["text": "y"])] {
+      precondition(ActionDispatch(following: [(kind, params)]).needsKeyboardRecipient)
+      let delayed = ActionDispatch(following: [delay, delay, (kind, params)])
+      precondition(delayed.needsKeyboardRecipient)
+      var targeted = params
+      targeted["ref"] = "e2"
+      precondition(!ActionDispatch(following: [(kind, targeted)]).needsKeyboardRecipient)
+    }
+    precondition(!ActionDispatch().needsKeyboardRecipient)
+    precondition(!ActionDispatch(following: [delay]).needsKeyboardRecipient)
+    precondition(!ActionDispatch(following: [media]).needsKeyboardRecipient)
+    precondition(ActionDispatch(following: [media, enter]).needsKeyboardRecipient)
+    precondition(!ActionDispatch(following: [("click", ["ref": "e2"]), enter]).needsKeyboardRecipient)
   }
 
   private static func checkExactAndWebAreaNormalization() {

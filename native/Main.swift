@@ -274,7 +274,7 @@ private let actionChanges =
   }
   for ((kind, action), liveRef) in zip(typedActions, liveRefs) {
     try Task.checkCancellation()
-    let dispatch = ActionDispatch()
+    let dispatch = ActionDispatch(following: typedActions.dropFirst(steps.count + 1))
     defer { if kind != "sleep" { Screenshot.invalidateCache(afterAction: true) } }
     var pid: pid_t?
     var before: FocusState?
