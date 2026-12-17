@@ -9,7 +9,7 @@ Native macOS desktop automation through `MacuseHelper.app` for Pi, Google Antigr
 
 ## Choose the right tool
 
-- **Ordinary web page DOM work.** Prefer your agent client's background browser or CDP tool, such as `agent_browser --auto-connect --background` in Pi. Use `macuse` for native macOS UI, browser chrome and dialogs, tab management, desktop-wide input, or authenticated workflows when CDP is unavailable.
+- **Web pages and background tabs.** Prefer your client's background browser or CDP tool for web content, such as `agent_browser --auto-connect --background` in Pi. To add a tab to a connected Chrome browser without interrupting typing, use `agent_browser --cdp <port> --background tab new`. Chrome can bring itself forward when you press New Tab, even with `allowFocus: false`. Use `macuse` for native browser chrome, dialogs, tab controls and authenticated workflows when CDP is unavailable.
 - **Native macOS control.** Use `macuse_list`, `macuse_observe`, `macuse_act`, `macuse_wait`, and `macuse_reset`. No ceremony flags (`allowMutating`, `safetyNote`, `allowRecording`) are required.
 - **Workflow recording.** Use `macuse_record_start`, `macuse_record_status`, and `macuse_record_stop`. MCP and the CLI expose these directly; Pi loads them on demand through `tool_search` or `codemode`.
 
