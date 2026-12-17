@@ -47,6 +47,12 @@ function checkSheetFocus(live, steps) {
     assert.equal(result.dispatched, true);
     assert.ok(isObject(result.focusBefore) && isObject(result.focusAfter));
     assert.equal(typeof result.focusChanged, "boolean");
+    if (
+      result.focusBefore.frontmostPid !== result.focusAfter.frontmostPid ||
+      result.focusBefore.frontmostWindowId !== result.focusAfter.frontmostWindowId
+    ) {
+      assert.equal(result.userFocusChanged, true);
+    }
     if (result.focusChanged === false) {
       assert.deepEqual(result.focusAfter, result.focusBefore);
     }
@@ -56,8 +62,10 @@ function checkSheetFocus(live, steps) {
     }
   }
   assert.deepEqual(live.focusBefore, steps[0]?.focusBefore);
-  assert.deepEqual(live.focusAfter, steps[2]?.focusAfter);
-  return steps.flatMap((step) => [step.focusBefore, step.focusAfter]).filter(isObject);
+  // The sheet may finish closing between the last step and the post-action observation.
+  return [...steps.flatMap((step) => [step.focusBefore, step.focusAfter]), live.focusAfter].filter(
+    isObject,
+  );
 }
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */

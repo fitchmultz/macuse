@@ -394,8 +394,7 @@ private let actionChanges =
       return result
     }
   }
-  var result = report(completed: steps.count)
-  result["isError"] = false
+  var result: Object = ["isError": false]
   let windowClosed = steps.contains(where: { $0["closed"] as? Bool == true })
   if windowClosed && captureAfter {
     result["observationSkipped"] = "window_closed"
@@ -454,8 +453,10 @@ private let actionChanges =
       result["error"] = e.json
       result["summary"] = e.message
     }
+    // The app may take focus after dispatch, even if the follow-up observation failed.
+    _ = focus.record(nil, focusState(focus.last?.target))
   }
-  return result
+  return report(completed: steps.count).merging(result) { a, _ in a }
 }
 
 // Run the blocking AX fan-out on the generic executor, preserving task cancellation.
