@@ -12,6 +12,7 @@ enum WaitConditionsTest {
     try checkBrowserActiveURL()
     try checkAnyOfParsingAndValidation()
     try await checkUIChanged()
+    try await checkWindowReadiness()
     try await checkWindowAbsent()
     try checkMultiPredicateSurfaceEvaluation()
     try checkSurfaceMixedRefAndReflessProbe()
@@ -785,6 +786,73 @@ enum WaitConditionsTest {
       precondition(any.matchesChange(updated, from: baseline), "Missed \(key) change")
       precondition(!role.matchesChange(updated, from: baseline))
       precondition(!ref.matchesChange(updated, from: baseline))
+    }
+  }
+
+  @MainActor private static func checkWindowReadiness() async throws {
+    let pid = getpid()
+    let window = NativeWindow(
+      app: NativeApp(pid: pid), birth: try processBirthToken(pid: pid),
+      el: AXUIElementCreateApplication(Int32.max), id: 7, cg: nil, role: kAXWindowRole,
+      title: "Ready", document: nil, frame: nil, minimized: false, focused: false, main: true,
+      parentWindowId: nil, parentEl: nil)
+    let busy = RPCError(.actionFailed, "Reading AXWindows failed", axError: .cannotComplete)
+    let start = ContinuousClock.now
+    let end = start + .seconds(2)
+    let parsed = try ParsedWaitCondition(["kind": "window_present"])
+    let branches = parsed.branches.map { ResolvedWaitBranch(parsed: $0, expected: nil) }
+    var state = WindowWaitState()
+    var target: Object = ["pid": pid]
+    var pending = try await windowWaitProbe(
+      target: &target, branches: branches, state: &state, deadline: end, now: { start },
+      resolveWindow: { _, _, _ in throw busy })
+    precondition(!pending.settle(deadline: end, waitEnd: end, now: start, isAnyOf: false))
+    precondition(pending.pid == pid && pending.watchLifecycle)
+    precondition(pending.watches.contains { $0.notification == kAXWindowCreatedNotification })
+    precondition(pending.observation["truncatedReasons"] as? [String] == ["ax_error"])
+    precondition(state.identity == nil && target["windowId"] == nil)
+    let ready = try await windowWaitProbe(
+      target: &target, branches: branches, state: &state, deadline: end, now: { start },
+      resolveWindow: { _, _, _ in window })
+    precondition(ready.matched && state.identity?.id == window.id)
+
+    // An unreadable inventory proves neither absence nor presence, even for a child window.
+    for absent: Object in [
+      ["kind": "window_absent"], ["kind": "window_absent", "role": "AXSheet"],
+    ] {
+      let either = try ParsedWaitCondition([
+        "kind": "anyOf", "conditions": [absent, ["kind": "window_present"]],
+      ])
+      var calls = 0
+      var unreadable = try await windowWaitProbe(
+        target: &target,
+        branches: either.branches.map { ResolvedWaitBranch(parsed: $0, expected: nil) },
+        state: &state, deadline: end, now: { start },
+        resolveWindow: { _, _, _ in
+          calls += 1
+          if calls == 1 { throw busy }
+          return window
+        }, pinnedWindow: { _ in preconditionFailure("Unreadable AX inventory is not absence") })
+      precondition(calls == 1 && !unreadable.matched && unreadable.matchedIndex == nil)
+      precondition(unreadable.settle(deadline: end, waitEnd: end, now: end, isAnyOf: true))
+    }
+
+    // A zero-timeout probe has no retry budget. Other errors propagate even with time left.
+    for (error, deadline): (RPCError, ContinuousClock.Instant?) in [
+      (busy, nil),
+      (RPCError(.permissionDenied, "AX disabled", axError: .apiDisabled), end),
+      (RPCError(.actionFailed, "Other AX error", axError: .failure), end),
+      (RPCError(.actionFailed, busy.message), end),
+      (RPCError(.unknownOutcome, "Already dispatched", axError: .cannotComplete), end),
+    ] {
+      do {
+        _ = try await windowWaitProbe(
+          target: &target, branches: branches, state: &state, deadline: deadline, now: { start },
+          resolveWindow: { _, _, _ in throw error })
+        preconditionFailure("Unexpectedly retried \(error.message)")
+      } catch let actual as RPCError {
+        precondition(actual.code == error.code && actual.axError == error.axError)
+      }
     }
   }
 

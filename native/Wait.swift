@@ -453,6 +453,7 @@ struct WindowWaitState {
   var cachedBrowserURL: BrowserURLResult?
   var treeBranches = [ResolvedWaitBranch]()
   var lastRefBlocking: WaitMatch?
+  var inventoryUnreadable = false
 
   for branch in branches {
     if let deadline, now() >= deadline {
@@ -460,15 +461,15 @@ struct WindowWaitState {
       break
     }
     let kind = branch.predicate.kind
-    if let childRole = branch.childRole {
-      let childWin = try await resolve(target, childRole: childRole, title: branch.predicate.title)
-      childWindows[branch.index] = childWin
-      let ok = kind == "window_present" ? childWin != nil : childWin == nil
-      if ok {
-        cheapWinner = WindowBranchWin(branch: branch, window: childWin, match: nil, urlResult: nil)
-      }
-    } else {
-      if !resolvedBase {
+    do {
+      if let childRole = branch.childRole {
+        let childWin = try await resolve(target, childRole: childRole, title: branch.predicate.title)
+        childWindows[branch.index] = childWin
+        let ok = kind == "window_present" ? childWin != nil : childWin == nil
+        if ok {
+          cheapWinner = WindowBranchWin(branch: branch, window: childWin, match: nil, urlResult: nil)
+        }
+      } else if !resolvedBase {
         resolvedBase = true
         if let w = try await resolve(target) {
           if let identity = state.identity, !sameWindow(w, identity) {
@@ -481,6 +482,14 @@ struct WindowWaitState {
           probe.observation["window"] = w.json
         }
       }
+    } catch let error as RPCError where error.isTransientAXReadFailure {
+      guard let deadline else { throw error }
+      // Unreadable isn't absent. Let the normal watches and fallback poll re-probe.
+      inventoryUnreadable = true
+      probe.timedOut = now() >= deadline
+      break
+    }
+    if branch.childRole == nil {
       let base = baseWindow
       switch kind {
     case "window_present":
@@ -597,7 +606,7 @@ struct WindowWaitState {
 
   var treeResult: MultiWaitResult?
   var treeWin: WindowBranchWin?
-  if !probe.timedOut, let w = baseWindow {
+  if !inventoryUnreadable, !probe.timedOut, let w = baseWindow {
     let activeTreeBranches = treeBranches.filter { $0.index < (cheapWinner?.branch.index ?? Int.max) }
     if !activeTreeBranches.isEmpty {
       let indexed = activeTreeBranches.map {
@@ -670,6 +679,7 @@ struct WindowWaitState {
   }
 
   var truncation = TruncationTracker()
+  if inventoryUnreadable { truncation.record(.axError) }
   if let treeResult {
     probe.observation["visitedCount"] = treeResult.visitedCount
     for reason in treeResult.truncatedReasons { truncation.record(reason) }
@@ -693,7 +703,7 @@ struct WindowWaitState {
   }
   if probe.timedOut { return probe }
 
-  if !resolvedBase && branches.contains(where: { $0.childRole != nil }) {
+  if !inventoryUnreadable && !resolvedBase && branches.contains(where: { $0.childRole != nil }) {
     baseWindow = try? await resolve(target)
   }
   let anyChildWindow = childWindows.values.compactMap { $0 }.first
@@ -716,7 +726,7 @@ struct WindowWaitState {
       }
     }
   }
-  probe.watchLifecycle = probe.pid == nil || branches.contains {
+  probe.watchLifecycle = inventoryUnreadable || probe.pid == nil || branches.contains {
     ["window_present", "window_absent", "ui_changed"].contains($0.predicate.kind)
   }
   return probe
