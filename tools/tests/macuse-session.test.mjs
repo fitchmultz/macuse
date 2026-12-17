@@ -295,6 +295,35 @@ nodeTest("OCR, AX and screenshot data occur only once per output channel", async
   assert.equal(payload.split(screenshotData).length - 1, 1);
 });
 
+nodeTest("output schemas distinguish window IDs and element refs across observations", async () => {
+  const target = { windowId: 7 };
+  const window = { ...target, title: null, browser: {} };
+  const element = { role: "AXButton", enabled: null, title: null, identifier: null, frame: {} };
+  const observation = { window, elements: [{ ...element, ref: "e2" }], snapshotId: "s" };
+  const act = { ...target, action: press, observeAfter: true };
+  const wait = { ...target, condition: { kind: "element_present", role: "AXButton" } };
+  const match = { matched: true, observation: { ...observation, element } };
+  const miss = { matched: false, observation: { window: null, element: null } };
+  const badWindow = { windowId: "7" };
+  const badElement = { ref: 1 };
+  const badTree = { elements: [badElement] };
+  for (const [name, input, reply, malformed] of /** @type {const} */ ([
+    ["macuse_list", {}, { windows: [{ windowId: null }] }, { windows: [badWindow] }],
+    ["macuse_observe", target, observation, badTree],
+    ["macuse_act", act, observation, { window: badWindow }],
+    ["macuse_wait", wait, match, { observation: badTree }],
+    ["macuse_wait", wait, miss, { observation: { element: badElement } }],
+  ])) {
+    const spec = toolByName.get(name);
+    assert.ok(spec);
+    const validate = validator.getValidator(spec.outputSchema);
+    const { session } = fixture(reply);
+    const result = assertStructured(await session.callTool(name, input));
+    assert.equal(result.isError, false);
+    assert.equal(validate({ ...result, ...malformed }).valid, false, name);
+  }
+});
+
 nodeTest(
   "recording accepts omitted legacy flags and refuses invalid input before dispatch",
   async () => {
@@ -1570,9 +1599,14 @@ nodeTest("observe forwards textRange slices and preserves textSlice evidence", a
   assert.equal(result.isError, false, JSON.stringify(result.content));
   assert.deepEqual(calls, [{ method: "observe", params }]);
   assert.deepEqual(result.details.macuse.textSlice, textSlice);
-  assert.ok(
-    result.content.some((block) => block.type === "text" && block.text.includes("🦊 Beta")),
-  );
+  assert.deepEqual(assertStructured(result).textSlice, textSlice);
+  assert.equal(JSON.stringify(result.content).split(textSlice.text).length - 1, 1);
+  const footer = result.content.at(-1);
+  assert.equal(footer?.type, "text");
+  const { text: _text, ...metadata } = textSlice;
+  const data = /** @type {unknown} */ (JSON.parse(footer.text));
+  assert.ok(isObject(data));
+  assert.deepEqual(data.textSlice, metadata);
 });
 
 nodeTest("observe rejects invalid textRange targets and bounds before dispatch", async () => {
