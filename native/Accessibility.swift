@@ -1224,6 +1224,11 @@ struct Tree {
     marks = [ScreenshotMark]()
   var focusedRef: String?, truncation = TruncationTracker(), emptyWebArea = false,
     sawPopulatedWebArea = false, sawBrowserChrome = false, lazyWebPending = false
+  private var refreshEmptyWebArea: ((AXUIElement) -> AXBatch)?
+  private var rendererReady: Bool {
+    guard refreshEmptyWebArea != nil else { return sawPopulatedWebArea }
+    return (sawPopulatedWebArea || emptyWebArea) && !lazyWebPending
+  }
   var truncated: Bool { truncation.isTruncated }
   var truncatedReasons: [TruncationReason] { truncation.reasons }
   var visitedCount: Int { seen.count }
@@ -1309,7 +1314,7 @@ struct Tree {
       truncation.record(.axError)
       return
     }
-    let children = base.children(truncation: &truncation)
+    var children = base.children(truncation: &truncation)
     let inWeb = web || role == "AXWebArea"
     if role == "AXTabGroup" || role == "AXTab" || role == "AXTabButton"
       || (!inWeb && role == kAXToolbarRole)
@@ -1317,6 +1322,16 @@ struct Tree {
       sawBrowserChrome = true
     }
     if role == "AXWebArea" {
+      if children.isEmpty, let refreshEmptyWebArea {
+        // Chromium initially publishes an empty placeholder. Read children again
+        // alongside AXLoaded: the renderer may have appeared since the first read.
+        let refreshed = refreshEmptyWebArea(el)
+        guard !expired() else { return }
+        children = refreshed.children(truncation: &truncation)
+        if children.isEmpty && refreshed[kAXLoadedAttribute] as? Bool != true {
+          lazyWebPending = true
+        }
+      }
       if children.isEmpty {
         emptyWebArea = true
       } else {
@@ -1574,7 +1589,7 @@ func wakeLazyWebAccessibility(pid: pid_t) -> Bool {
 
 extension Tree {
   func shouldRetryLazyWebAX(lazyHost: Bool) -> Bool {
-    lazyHost && !sawPopulatedWebArea
+    lazyHost && !rendererReady
       && !truncatedReasons.contains(.timeout)
       && (!hasWaitPredicates || hasUndecidedWaitPredicate)
   }
@@ -1592,32 +1607,37 @@ extension Tree {
     root: AXUIElement, window: NativeWindow, web: Bool, manual: Bool,
     lazyWebWakeUntil: inout ContinuousClock.Instant?,
     isLazyHost: (NativeApp) -> Bool = supportsLazyWebAccessibility,
+    readEmptyWebArea: @escaping (AXUIElement) -> AXBatch = {
+      AXBatch($0, [kAXLoadedAttribute, kAXChildrenAttribute])
+    },
     wakeLazyAX: (pid_t) async -> Bool = { pid in
       await AXWorker.run { wakeLazyWebAccessibility(pid: pid) } ?? false
     }
   ) async throws -> Self {
     let lazyHost = !menu && window.role == kAXWindowRole && window.parentEl == nil
       && isLazyHost(window.app)
+    var base = self
+    if lazyHost && liveRef != nil { base.refreshEmptyWebArea = readEmptyWebArea }
     var justWoke = false
     try Task.checkCancellation()
     if manual { justWoke = await wakeLazyAX(window.pid) }
-    var tree = try await scanned(root: root, web: web)
+    var tree = try await base.scanned(root: root, web: web)
     if !manual && tree.shouldRetryLazyWebAX(lazyHost: lazyHost),
       liveRef == nil || lazyWebWakeUntil == nil
     {
       justWoke = await wakeLazyAX(window.pid)
       if justWoke {
-        tree = try await scanned(root: root, web: web)
+        tree = try await base.scanned(root: root, web: web)
       }
     }
     let strongRendererEvidence = lazyHost && (tree.emptyWebArea || window.document != nil)
     let windowExpectsWebArea = strongRendererEvidence || (lazyHost && tree.sawBrowserChrome)
-    if tree.sawPopulatedWebArea {
+    if tree.rendererReady {
       lazyWebWakeUntil = nil
     } else if justWoke && windowExpectsWebArea {
       lazyWebWakeUntil = self.now().advanced(by: .milliseconds(2500))
     }
-    if let wakeUntil = lazyWebWakeUntil, !tree.sawPopulatedWebArea, windowExpectsWebArea,
+    if let wakeUntil = lazyWebWakeUntil, !tree.rendererReady, windowExpectsWebArea,
       self.now() < wakeUntil, tree.shouldRetryLazyWebAX(lazyHost: lazyHost)
     {
       if tree.hasWaitPredicates {
@@ -1654,9 +1674,8 @@ extension Tree {
       } else if let wakeUntil = lazyWebWakeUntil, self.now() >= wakeUntil {
         lazyWebWakeUntil = nil
       }
-      // Missing renderer content can still invalidate an absence claim. It
-      // doesn't invalidate a unique live chrome control once wake grace ends.
-      if !tree.waitPredicates.isEmpty && !tree.sawPopulatedWebArea && strongRendererEvidence {
+      // Expiry alone proves neither absence nor a unique live match.
+      if tree.hasWaitPredicates && !tree.rendererReady && strongRendererEvidence {
         tree.lazyWebPending = true
       }
     }

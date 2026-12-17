@@ -1482,19 +1482,53 @@ import Carbon.HIToolbox
       projection: AXProjection([:]), focused: nil, menu: false, renderLines: false, markWindow: nil,
       hostPid: pid, liveRef: ref, now: { now })
     chrome.cachedPrefix[el] = button
-    chrome.emptyWebArea = true
-    func lookup(_ wake: ContinuousClock.Instant?) async throws -> StoredElement? {
+    func lookup(
+      _ wake: ContinuousClock.Instant?, refreshed: AXBatch? = nil, lazyHost: Bool = true
+    ) async throws -> StoredElement? {
       var until = wake
       let scan = try await chrome.collect(
         root: el, window: window, web: false, manual: false, lazyWebWakeUntil: &until,
-        isLazyHost: { _ in true }, wakeLazyAX: { _ in wake != nil })
-      precondition(!scan.truncated && scan.liveMatches.count == 1)
+        isLazyHost: { _ in lazyHost }, readEmptyWebArea: { _ in
+          guard let refreshed else { preconditionFailure("Unexpected web area read") }
+          return refreshed
+        }, wakeLazyAX: { _ in wake != nil })
+      precondition(!scan.truncated && !scan.liveMatches.isEmpty)
       return try ref.uniqueMatch(in: scan)
     }
-    let waking = try await lookup(now + .seconds(1))
-    let ready = try await lookup(now - .seconds(1))
-    chrome.emptyWebArea = false
-    let blank = try await lookup(nil)
+    let missing = try await lookup(nil)
+    let expired = try await lookup(now - .seconds(1))
+    precondition(missing == nil && expired == nil,
+      "A missing document renderer cannot establish uniqueness, even after wake grace")
+    let native = try await lookup(nil, lazyHost: false)
+    precondition(native != nil)
+
+    let area = AXUIElementCreateApplication(Int32.max)
+    let pageButton = AXUIElementCreateApplication(Int32.max - 1)
+    var web = AXBatch(area, [])
+    web.merge(AXBatch.identity + AXBatch.labels + [kAXValueAttribute, kAXChildrenAttribute], [
+      "AXWebArea" as CFString, kCFNull!, kCFNull!, kCFNull!, kCFNull!, kCFNull!,
+      kCFBooleanTrue!, kCFNull!, [] as CFArray,
+    ])
+    chrome.cachedPrefix[el]?.merge([kAXChildrenAttribute], [[area] as CFArray])
+    chrome.cachedPrefix[area] = web
+    let unknown = try await lookup(nil, refreshed: web)
+    web.merge([kAXLoadedAttribute], [kCFBooleanFalse!])
+    let loading = try await lookup(now - .seconds(1), refreshed: web)
+    chrome.sawPopulatedWebArea = true  // A populated sibling cannot clear a pending area.
+    let mixed = try await lookup(nil, refreshed: web)
+    chrome.sawPopulatedWebArea = false
+    precondition(unknown == nil && loading == nil && mixed == nil)
+    web.merge([kAXLoadedAttribute], [kCFBooleanTrue!])
+    let blank = try await lookup(now + .seconds(1), refreshed: web)
+    precondition(blank != nil, "Loaded empty content must not delay a unique chrome control")
+
+    // A page button appeared between reading the empty area and checking AXLoaded.
+    web.merge([kAXChildrenAttribute], [[pageButton] as CFArray])
+    chrome.cachedPrefix[pageButton] = button
+    do {
+      _ = try await lookup(nil, refreshed: web)
+      preconditionFailure("A newly published duplicate must prevent dispatch")
+    } catch let error as RPCError { precondition(error.code == .ambiguousTarget) }
 
     func recheck(_ key: String, _ value: CFTypeRef) throws -> ErrorCode? {
       var attrs = button
@@ -1514,8 +1548,6 @@ import Carbon.HIToolbox
     let permission = try recheck(kAXRoleAttribute, AXValueCreate(.axError, &denied)!)
     try ref.recheck(&button)
     precondition(permission == .permissionDenied)
-    precondition(waking == nil && ready != nil && blank != nil,
-      "Live chrome lookup: waking=\(waking != nil), ready=\(ready != nil), blank=\(blank != nil)")
     precondition([recycled, relabeled, disabled].allSatisfy { $0 == .targetNotFound },
       "Expected a fresh lookup for stale, relabeled and disabled controls: \([recycled, relabeled, disabled])")
   }
