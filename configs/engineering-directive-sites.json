@@ -14,21 +14,5 @@
     "owner": "module",
     "conditions": [],
     "operation": "server.onclose = () => {"
-  },
-  {
-    "path": "tools/tests/pi-lifecycle.test.mjs",
-    "rule": "no-unsafe-type-assertion",
-    "id": "QX-007",
-    "owner": "\"macuse-only loading activates five tools and defers the three recording tools\"",
-    "conditions": [],
-    "operation": "/** @type {import(\"@earendil-works/pi-coding-agent\").ExtensionCommandContext} */ ({"
-  },
-  {
-    "path": "tools/tests/pi-lifecycle.test.mjs",
-    "rule": "no-unsafe-type-assertion",
-    "id": "QX-007",
-    "owner": "\"native tree and reload boundaries stop the owned session without starting native services\"",
-    "conditions": [],
-    "operation": "/** @type {import(\"@earendil-works/pi-coding-agent\").ExtensionCommandContext} */ ({"
   }
 ]

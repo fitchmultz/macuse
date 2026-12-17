@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { isDeepStrictEqual } from "node:util";
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { Server } from "@modelcontextprotocol/sdk/server";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   serializeMessage,

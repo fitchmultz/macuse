@@ -17,6 +17,9 @@ export function projectFiles() {
 
 /** @param {string[]} files */
 function checkNestedConfig(files) {
+  if (existsSync("oxlint-suppressions.json")) {
+    throw new Error("Bulk Oxlint suppressions bypass the recorded directive inventory");
+  }
   const approved = new Set([
     ".gitignore",
     ".oxlintrc.json",
@@ -25,7 +28,7 @@ function checkNestedConfig(files) {
     "tsconfig.declarations.json",
   ]);
   const config =
-    /(?:^|\/)(?:\.gitignore|\.prettierignore|\.eslintignore|\.oxlint(?:rc(?:\..*)?|ignore)|\.oxfmt(?:rc(?:\..*)?|ignore)|tsconfig(?:\.[^/]*)?\.json)$/;
+    /(?:^|\/)(?:\.gitignore|\.prettierignore|\.eslintignore|\.oxlint(?:rc(?:\..*)?|ignore)|\.oxfmt(?:rc(?:\..*)?|ignore)|ox(?:lint|fmt)\.config\.[cm]?[jt]s|tsconfig(?:\.[^/]*)?\.json)$/;
   const extra = files.filter((path) => config.test(path) && !approved.has(path));
   if (extra.length > 0) {
     throw new Error(`Unreviewed nested configuration: ${extra.join(", ")}`);
@@ -81,6 +84,8 @@ function compilerProject(project) {
 function checkCompilerOptions(options, declarations) {
   const mandatory = [
     "strict",
+    "noUnusedLocals",
+    "noUnusedParameters",
     "noImplicitReturns",
     "noFallthroughCasesInSwitch",
     "noImplicitOverride",
@@ -100,6 +105,7 @@ function checkCompilerOptions(options, declarations) {
     "strictNullChecks",
     "strictFunctionTypes",
     "strictBindCallApply",
+    "strictBuiltinIteratorReturn",
     "strictPropertyInitialization",
     "noImplicitThis",
     "alwaysStrict",

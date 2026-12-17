@@ -351,6 +351,9 @@ nodeTest(
     });
 
     await t.test("rejects unreviewed nested config and omitted maintained files", () => {
+      withTempFile(workspace, "oxlint-suppressions.json", "{}\n", () =>
+        assertPolicyFails(workspace, /Bulk Oxlint suppressions/),
+      );
       withTempFile(workspace, "lib/.oxlintrc.json", "{}\n", () =>
         assertPolicyFails(workspace, /Unreviewed nested configuration: lib\/\.oxlintrc\.json/),
       );

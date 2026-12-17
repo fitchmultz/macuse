@@ -11,15 +11,6 @@ import plugin from "../oxlint-suppressions-plugin.mjs";
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const oxlintBin = join(repoRoot, "node_modules", ".bin", "oxlint");
 
-/** @param {string} name @returns {Parameters<RuleTester["run"]>[1]} */
-function requireRule(name) {
-  const rule = plugin.rules[name];
-  if (rule === undefined) {
-    assert.fail(`Missing rule ${name} in oxlint-suppressions-plugin`);
-  }
-  return rule;
-}
-
 /** @param {string} dir */
 function writeManifestFixture(dir) {
   mkdirSync(join(dir, "configs"), { recursive: true });
@@ -96,7 +87,7 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
   t.after(() => rmSync(manifestDir, { recursive: true, force: true }));
   writeManifestFixture(manifestDir);
 
-  const noDisables = requireRule("no-disables");
+  const noDisables = plugin.rules["no-disables"];
   const ruleTester = new RuleTester({
     languageOptions: { sourceType: "module" },
   });
@@ -457,7 +448,7 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
 });
 
 nodeTest("RuleTester throws on self-targeted, blanket, and malformed problem directives", () => {
-  const noDisables = requireRule("no-disables");
+  const noDisables = plugin.rules["no-disables"];
   const ruleTester = new RuleTester({
     languageOptions: { sourceType: "module" },
   });
@@ -503,7 +494,7 @@ nodeTest("RuleTester throws on self-targeted, blanket, and malformed problem dir
 });
 
 nodeTest("RuleTester verifies no-nested-node-test", () => {
-  const noNested = requireRule("no-nested-node-test");
+  const noNested = plugin.rules["no-nested-node-test"];
   const ruleTester = new RuleTester({
     languageOptions: { sourceType: "module" },
   });
@@ -521,6 +512,12 @@ nodeTest("RuleTester verifies no-nested-node-test", () => {
       },
     ],
     invalid: [
+      {
+        name: "registration hidden inside a helper",
+        filename: "tools/tests/example.test.mjs",
+        code: 'export function register() { nodeTest("child", () => 1); }\n',
+        errors: [{ message: /Nested nodeTest registrations are forbidden/ }],
+      },
       {
         name: "nested nodeTest inside running test",
         filename: "tools/tests/example.test.mjs",
@@ -629,6 +626,13 @@ nodeTest(
         /Blanket or self-targeted lint directive/,
       ],
       ["tools/reject.mjs", "// @ts-ignore\nexport const v = 1;\n", /repo-policy\(no-disables\)/],
+      ["tools/reject.mjs", "/// @TS-NOCHECK\nexport const v = 1;\n", /repo-policy\(no-disables\)/],
+      ["tools/reject.ts", "// @Ts-NoCheck\nexport const v = 1;\n", /repo-policy\(no-disables\)/],
+      [
+        "tools/reject.mjs",
+        "// oxlint-disable no-var repo-policy/no-disables\n// @TS-NOCHECK\nexport const v = 1;\n",
+        /Blanket or self-targeted lint directive/,
+      ],
       [
         "tools/tests/nested.test.mjs",
         'import nodeTest from "node:test";\nnodeTest("outer", () => { nodeTest("inner", () => {}); });\n',

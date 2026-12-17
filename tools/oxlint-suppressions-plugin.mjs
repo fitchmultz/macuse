@@ -2,9 +2,8 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join, relative } from "node:path";
 
 /**
- * @typedef {Parameters<import("oxlint/plugins-dev").RuleTester["run"]>[1]} OxlintRule
- * @typedef {Parameters<NonNullable<OxlintRule["create"]>>[0]} OxlintContext
- * @typedef {OxlintContext["sourceCode"]} OxlintSourceCode
+ * @typedef {import("@oxlint/plugins").Context} OxlintContext
+ * @typedef {import("@oxlint/plugins").SourceCode} OxlintSourceCode
  * @typedef {ReturnType<OxlintSourceCode["getDisableDirectives"]>["directives"][number]} OxlintDirective
  * @typedef {OxlintSourceCode["ast"]} OxlintProgram
  * @typedef {NonNullable<ReturnType<OxlintSourceCode["getNodeByRangeIndex"]>>} OxlintNode
@@ -15,7 +14,8 @@ const POLICY_NAMESPACE = "repo-policy";
 const NO_DISABLES_RULE = `${POLICY_NAMESPACE}/no-disables`;
 const SELF_TARGETS = new Set([NO_DISABLES_RULE, POLICY_NAMESPACE, `${POLICY_NAMESPACE}/*`, "*"]);
 const JS_FILE = /\.(?:[cm]?js|jsx)$/i;
-const TS_ESCAPE_COMMENT = /(?:^|\r?\n)[\s/*]*@ts-(?:ignore|nocheck|expect-error)/;
+const TS_NOCHECK = /^[\s/*]*@ts-nocheck/imu;
+const TS_LINE_DIRECTIVE = /^[\s/*]*@ts-(?:ignore|expect-error)/mu;
 const QX_JUSTIFICATION = /^(QX-\d{3}):\s+\S/u;
 const TWO_DASH_SEPARATOR = /^\s*oxlint-disable-next-line\s+\S+\s+--\s+/u;
 
@@ -29,7 +29,7 @@ function isAstNode(value) {
   return isRecord(value) && typeof value.type === "string";
 }
 
-/** @param {OxlintNode} node @returns {node is Extract<OxlintNode, { type: "CallExpression" }>} */
+/** @param {OxlintNode} node @returns {node is Extract<OxlintNode, { type: "CallExpression" }> & { callee: { type: "Identifier", name: "nodeTest" } }} */
 function isRegistration(node) {
   return (
     node.type === "CallExpression" &&
@@ -162,16 +162,14 @@ function buildDirectiveSite(context, directive, rule, id) {
 }
 
 /** @param {OxlintContext} context @returns {void} */
-function checkJsTsComments(context) {
-  if (!JS_FILE.test(context.filename)) {
-    return;
-  }
+function checkCompilerComments(context) {
+  const checkedJS = JS_FILE.test(context.filename);
   for (const comment of context.sourceCode.getAllComments()) {
-    if (TS_ESCAPE_COMMENT.test(comment.value)) {
+    if (TS_NOCHECK.test(comment.value) || (checkedJS && TS_LINE_DIRECTIVE.test(comment.value))) {
       context.report({
         node: comment,
         message:
-          "TypeScript suppression comments (@ts-ignore, @ts-nocheck, @ts-expect-error) are forbidden in checked JS files.",
+          "TypeScript suppression comments cannot turn off file checking or suppress errors in checked JS.",
       });
     }
   }
@@ -262,7 +260,7 @@ function checkDirective(context, directive, state) {
  * @returns {void}
  */
 function enforceSuppressions(context, programNode) {
-  checkJsTsComments(context);
+  checkCompilerComments(context);
   const { directives, problems } = context.sourceCode.getDisableDirectives();
   for (const problem of problems) {
     throw new Error(`${problem.message} (${context.filename})`);
@@ -292,7 +290,7 @@ function enforceSuppressions(context, programNode) {
   }
 }
 
-/** @type {{ meta: { name: string }, rules: Record<string, OxlintRule> }} */
+/** @satisfies {import("@oxlint/plugins").Plugin} */
 const plugin = {
   meta: { name: POLICY_NAMESPACE },
   rules: {
@@ -307,23 +305,21 @@ const plugin = {
     },
     "no-nested-node-test": {
       create(context) {
-        let depth = 0;
         return {
           CallExpression(node) {
-            if (isRegistration(node)) {
-              if (depth > 0) {
-                context.report({
-                  node,
-                  message:
-                    "Nested nodeTest registrations are forbidden; use context subtests (t.test()) inside a running test.",
-                });
-              }
-              depth += 1;
+            if (!isRegistration(node)) {
+              return;
             }
-          },
-          "CallExpression:exit"(node) {
-            if (isRegistration(node)) {
-              depth -= 1;
+            const scope = context.sourceCode.getScope(node).variableScope.type;
+            if (
+              (scope !== "module" && scope !== "global") ||
+              context.sourceCode.getAncestors(node).filter(isAstNode).some(isRegistration)
+            ) {
+              context.report({
+                node,
+                message:
+                  "Nested nodeTest registrations are forbidden; use context subtests (t.test()) inside a running test.",
+              });
             }
           },
         };
