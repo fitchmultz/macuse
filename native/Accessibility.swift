@@ -566,9 +566,7 @@ struct WindowSnapshot {
     selector: LiveActionRef? = nil
   ) throws {
     var live = AXBatch(e.el, AXBatch.identity + [kAXEnabledAttribute])
-    if let selector, try !selector.matches(&live) {
-      throw RPCError(.targetChanged, "Element no longer matches the live ref.")
-    }
+    try selector?.recheck(&live)
     let enabled = live[kAXEnabledAttribute] as? Bool
     guard e.hasLiveProcess(hostPid: w.pid), live.role == e.role,
       enabled == e.enabled || (e.enabled == false && enabled == true),
@@ -1604,7 +1602,9 @@ extension Tree {
     try Task.checkCancellation()
     if manual { justWoke = await wakeLazyAX(window.pid) }
     var tree = try await scanned(root: root, web: web)
-    if !manual && tree.shouldRetryLazyWebAX(lazyHost: lazyHost) {
+    if !manual && tree.shouldRetryLazyWebAX(lazyHost: lazyHost),
+      liveRef == nil || lazyWebWakeUntil == nil
+    {
       justWoke = await wakeLazyAX(window.pid)
       if justWoke {
         tree = try await scanned(root: root, web: web)
@@ -1654,7 +1654,9 @@ extension Tree {
       } else if let wakeUntil = lazyWebWakeUntil, self.now() >= wakeUntil {
         lazyWebWakeUntil = nil
       }
-      if tree.hasWaitPredicates && !tree.sawPopulatedWebArea && strongRendererEvidence {
+      // Missing renderer content can still invalidate an absence claim. It
+      // doesn't invalidate a unique live chrome control once wake grace ends.
+      if !tree.waitPredicates.isEmpty && !tree.sawPopulatedWebArea && strongRendererEvidence {
         tree.lazyWebPending = true
       }
     }

@@ -50,6 +50,17 @@ struct LiveActionRef {
     return true
   }
 
+  func recheck(_ attrs: inout AXBatch) throws {
+    // Only the candidate is replaceable. Let the existing lookup loop repeat
+    // the entire uniqueness scan; window and snapshot checks remain terminal.
+    do {
+      if try matches(&attrs), !enabledRequired || attrs[kAXEnabledAttribute] as? Bool != false {
+        return
+      }
+    } catch let error as RPCError where error.axError == .invalidUIElement {}
+    throw RPCError(.targetNotFound, "Matching element changed or became unavailable.")
+  }
+
   func uniqueMatch(in tree: Tree) throws -> StoredElement? {
     guard tree.liveMatches.count < 2 else {
       throw RPCError(.ambiguousTarget, "Multiple elements match the live ref. Narrow role or text, or use a snapshot ref.")
@@ -72,6 +83,7 @@ struct LiveActionRef {
     var params = target
     var parent = pinned
     var child: NativeWindow?
+    var matchedDocument: String?
     var lazyWebWakeUntil: ContinuousClock.Instant?
     var lastError = RPCError(.targetNotFound, "Window not ready.")
     let projection = try AXProjection([:], defaultFilteredDepth: true)
@@ -80,7 +92,9 @@ struct LiveActionRef {
       let revision = wake.revision
       do {
         let base = try await AXWorker.run { [params] in try Discovery().resolveWindow(params) }
-        if let parent, !sameWindow(base, parent) {
+        if let parent, !sameWindow(base, parent)
+          || (matchedDocument != nil && base.document != matchedDocument)
+        {
           throw RPCError(.targetChanged, "Target window changed while resolving the live ref.")
         }
         try prior?.validate(base)
@@ -93,7 +107,8 @@ struct LiveActionRef {
             try Discovery().resolveWindow(params, childRole: childRole)
           }
           guard window.parentEl == base.el, window.birth == base.birth,
-            child.map({ sameWindow($0, window) }) ?? true
+            child.map({ sameWindow($0, window) && ($0.document == nil || $0.document == window.document) })
+              ?? true
           else { throw RPCError(.targetChanged, "Attached \(childRole) changed.") }
           child = window
         } else {
@@ -105,6 +120,7 @@ struct LiveActionRef {
         ).collect(root: window.el, window: window, web: false, manual: false,
           lazyWebWakeUntil: &lazyWebWakeUntil)
         if let match = try uniqueMatch(in: tree) {
+          matchedDocument = base.document
           // Reads may suspend for AX IPC. Check the current window and the actual
           // element again: virtualized rows can reuse a handle with a new label.
           let live = try await AXWorker.run { [params] in

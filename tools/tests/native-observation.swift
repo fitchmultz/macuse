@@ -21,6 +21,7 @@ import Carbon.HIToolbox
     try checkTextMatchingAndFilters()
     try checkWaitPredicates()
     try await checkLiveActionRefs()
+    try await checkLiveLookupTransitions()
     try printObserveOptionKeys()
     try await checkWalkBudgetsAndTruncation()
     try await checkTimedOutDiff()
@@ -1438,6 +1439,62 @@ import Carbon.HIToolbox
       try await cancelled.value
       preconditionFailure("cancelled lookup allowed dispatch")
     } catch is CancellationError {}
+  }
+
+  @MainActor private static func checkLiveLookupTransitions() async throws {
+    let pid = getpid()
+    let el = AXUIElementCreateApplication(pid)
+    let window = NativeWindow(
+      app: NativeApp(pid: pid), birth: try processBirthToken(pid: pid), el: el, id: 7, cg: nil,
+      role: kAXWindowRole, title: "Browser", document: "about:blank", frame: nil,
+      minimized: false, focused: false, main: true, parentWindowId: nil, parentEl: nil)
+    let ref = try LiveActionRef(["type": "press", "ref": ["text": "Reload"]])!
+    var button = AXBatch(el, [])
+    button.merge(AXBatch.identity + AXBatch.labels + [kAXValueAttribute, kAXChildrenAttribute], [
+      kAXButtonRole as CFString, kCFNull!, "Reload" as CFString, kCFNull!, kCFNull!,
+      kCFNull!, kCFBooleanTrue!, kCFNull!, kCFNull!,
+    ])
+    let now = ContinuousClock.now
+    var chrome = try Tree(
+      projection: AXProjection([:]), focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: pid, liveRef: ref, now: { now })
+    chrome.cachedPrefix[el] = button
+    chrome.emptyWebArea = true
+    func lookup(_ wake: ContinuousClock.Instant?) async throws -> StoredElement? {
+      var until = wake
+      let scan = try await chrome.collect(
+        root: el, window: window, web: false, manual: false, lazyWebWakeUntil: &until,
+        isLazyHost: { _ in true }, wakeLazyAX: { _ in wake != nil })
+      precondition(!scan.truncated && scan.liveMatches.count == 1)
+      return try ref.uniqueMatch(in: scan)
+    }
+    let waking = try await lookup(now + .seconds(1))
+    let ready = try await lookup(now - .seconds(1))
+    chrome.emptyWebArea = false
+    let blank = try await lookup(nil)
+
+    func recheck(_ key: String, _ value: CFTypeRef) throws -> ErrorCode? {
+      var attrs = button
+      attrs.merge([key], [value])
+      do { try ref.recheck(&attrs); return nil }
+      catch let error as RPCError { return error.code }
+    }
+    var invalid = AXError.invalidUIElement
+    let recycled = try recheck(kAXRoleAttribute, AXValueCreate(.axError, &invalid)!)
+    let relabeled = try recheck(kAXTitleAttribute, "Stop" as CFString)
+    let disabled = try recheck(kAXEnabledAttribute, kCFBooleanFalse)
+    var hoverButton = button
+    hoverButton.merge([kAXEnabledAttribute], [kCFBooleanFalse!])
+    let hover = try LiveActionRef(["type": "hover", "ref": ["text": "Reload"]])!
+    try hover.recheck(&hoverButton)
+    var denied = AXError.apiDisabled
+    let permission = try recheck(kAXRoleAttribute, AXValueCreate(.axError, &denied)!)
+    try ref.recheck(&button)
+    precondition(permission == .permissionDenied)
+    precondition(waking == nil && ready != nil && blank != nil,
+      "Live chrome lookup: waking=\(waking != nil), ready=\(ready != nil), blank=\(blank != nil)")
+    precondition([recycled, relabeled, disabled].allSatisfy { $0 == .targetNotFound },
+      "Expected a fresh lookup for stale, relabeled and disabled controls: \([recycled, relabeled, disabled])")
   }
 
   @MainActor private static func checkWalkBudgetsAndTruncation() async throws {
