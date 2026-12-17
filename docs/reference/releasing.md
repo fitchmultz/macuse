@@ -38,6 +38,8 @@ EOF
 
 Check the public download and then reuse the same installation offline. This should report a valid Developer ID release signature without compiling Swift. A new user may still need to [grant macOS access](local-install.md#granting-macos-permissions).
 
+Keep this temporary smoke test capture-free: screenshots or OCR from a new app path can trigger a separate macOS private window picker alert.
+
 ```sh
 unset MACUSE_HELPER_SIGN_IDENTITY
 MACUSE_HELPER_DIR="$stage/smoke" node tools/macuse-doctor.mjs --json
