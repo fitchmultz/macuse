@@ -1,6 +1,6 @@
 {
   "compilerOptions": {
-    "target": "ES2022",
+    "target": "ES2024",
     "lib": ["ES2024"],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
@@ -19,17 +19,15 @@
     "skipLibCheck": true,
     "noEmit": true,
     "types": ["node"],
-    "paths": {
-      "@modelcontextprotocol/sdk/client/index.js": [
-        "./node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.d.ts"
-      ]
-    }
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true
   },
   "include": [
     "extensions/**/*.ts",
     "lib/**/*.mjs",
     "tools/**/*.mjs",
-    "tools/*.mjs",
     ".github/scripts/**/*.ts",
     ".github/scripts/**/*.mjs"
   ],

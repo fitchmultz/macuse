@@ -9,7 +9,7 @@ import {
   formatDimensionNote,
   resizeImage as resize,
 } from "@earendil-works/pi-coding-agent";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { Client } from "@modelcontextprotocol/sdk/client";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { terminateHelperPid } from "../../lib/helper-bundle.mjs";
 import { macuseImageIndex, restoreMacuseImages } from "../../lib/pi-images.mjs";

@@ -180,6 +180,24 @@ async function fixture(t, options = {}, manager) {
   return { session, sessionManager, resourceLoader, errors, dir };
 }
 
+/** @param {Fixture} f @param {import("@earendil-works/pi-coding-agent").ResolvedCommand} command */
+async function runCommand(f, command) {
+  /** @type {{ text: string, level: string }[]} */
+  const notices = [];
+  const context = f.session.extensionRunner.createCommandContext();
+  await command.handler("", {
+    ...context,
+    hasUI: true,
+    ui: {
+      ...context.ui,
+      notify: (text, level) => {
+        notices.push({ text, level: level ?? "info" });
+      },
+    },
+  });
+  return notices;
+}
+
 /**
  * @param {Fixture} f
  */
@@ -316,28 +334,16 @@ nodeTest(
       `macos section is ${macos.length} characters`,
     );
     assert.match(macos, /allowFocus: false/);
-    let status = "";
     const statusCommand = f.session.extensionRunner.getCommand("macuse-status");
     if (statusCommand === undefined) {
       assert.fail("macuse-status command missing");
     }
-    // The handler only reads hasUI and ui.notify (extensions/macuse.ts), so the
-    // simulated host context supplies exactly those.
-    await statusCommand.handler(
-      "",
-      // The handler only reads hasUI and ui.notify (verified in extensions/macuse.ts);
-      // the full host context type cannot be constructed offline.
-      // oxlint-disable-next-line no-unsafe-type-assertion -- QX-007: Partial host context exercises the status handler.
-      /** @type {import("@earendil-works/pi-coding-agent").ExtensionCommandContext} */ ({
-        hasUI: true,
-        ui: {
-          notify: (text) => {
-            status = text;
-          },
-        },
-      }),
+    const [status] = await runCommand(f, statusCommand);
+    assert.match(
+      status?.text ?? "",
+      /macuse is stopped/,
+      "Startup must not start the Macuse Helper",
     );
-    assert.match(status, /macuse is stopped/, "Startup must not start the Macuse Helper");
     assert.deepEqual(f.errors, []);
   },
 );
@@ -830,25 +836,7 @@ nodeTest(
       if (statusCommand === undefined) {
         assert.fail("macuse-status command missing");
       }
-      const read = async () => {
-        let text = "";
-        // The handler only reads hasUI and ui.notify (extensions/macuse.ts).
-        await statusCommand.handler(
-          "",
-          // The handler only reads hasUI and ui.notify (verified in extensions/macuse.ts);
-          // the full host context type cannot be constructed offline.
-          // oxlint-disable-next-line no-unsafe-type-assertion -- QX-007: Partial host context exercises the status handler.
-          /** @type {import("@earendil-works/pi-coding-agent").ExtensionCommandContext} */ ({
-            hasUI: true,
-            ui: {
-              notify: (value) => {
-                text = value;
-              },
-            },
-          }),
-        );
-        return text;
-      };
+      const read = async () => (await runCommand(f, statusCommand))[0]?.text ?? "";
       assert.equal(
         await read(),
         '{"native":{"running":false,"activeRequests":0}}',
@@ -924,27 +912,11 @@ nodeTest(
     if (resetCommand === undefined || statusCommand === undefined) {
       assert.fail("macuse commands missing");
     }
-    /** @param {{ handler: (args: string, ctx: import("@earendil-works/pi-coding-agent").ExtensionCommandContext) => Promise<void> }} command */
-    const runCommand = async (command) => {
-      /** @type {{ text: string, level: string }[]} */
-      const notices = [];
-      const baseCtx = f.session.extensionRunner.createCommandContext();
-      await command.handler("", {
-        ...baseCtx,
-        hasUI: true,
-        ui: {
-          ...baseCtx.ui,
-          notify: (text, level) => {
-            notices.push({ text, level: level ?? "info" });
-          },
-        },
-      });
-      return notices;
-    };
-    assert.deepEqual(await runCommand(resetCommand), [
+
+    assert.deepEqual(await runCommand(f, resetCommand), [
       { text: "macuse is stopped; no snapshots to clear.", level: "info" },
     ]);
-    assert.match((await runCommand(statusCommand))[0]?.text ?? "", /macuse is stopped/);
+    assert.match((await runCommand(f, statusCommand))[0]?.text ?? "", /macuse is stopped/);
     const macuseTool = f.session.getToolDefinition("macuse_observe");
     if (macuseTool === undefined) {
       assert.fail("macuse_observe tool missing");
@@ -957,10 +929,10 @@ nodeTest(
       f.session.extensionRunner.createToolContext("reset-fixture", noSignal),
     );
     assert.equal(
-      (await runCommand(statusCommand))[0]?.text,
+      (await runCommand(f, statusCommand))[0]?.text,
       '{"native":{"running":false,"activeRequests":0}}',
     );
-    const resetNotices = await runCommand(resetCommand);
+    const resetNotices = await runCommand(f, resetCommand);
     assert.equal(resetNotices.length, 1);
     const [firstNotice] = resetNotices;
     if (firstNotice === undefined) {
@@ -969,7 +941,7 @@ nodeTest(
     assert.equal(firstNotice.level, "info");
     assert.match(firstNotice.text, /Cleared held snapshots/);
     assert.equal(
-      (await runCommand(statusCommand))[0]?.text,
+      (await runCommand(f, statusCommand))[0]?.text,
       '{"native":{"running":false,"activeRequests":0}}',
       "reset without restart must not launch MacuseHelper.app when idle",
     );
