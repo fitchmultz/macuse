@@ -678,8 +678,18 @@ enum WaitConditionsTest {
     precondition(records.count == 1 && records[0]["visibility"] as? String == "off_space")
     let probe = try await windowWaitProbe(
       target: &target, branches: branches, state: &state, deadline: nil,
-      resolveWindow: { _, _, _ in throw RPCError(.targetNotFound, "Not exposed by AX", records[0]) })
+      resolveWindow: { _, _, _ in throw RPCError(.targetNotFound, "Not exposed by AX", records[0]) },
+      pinnedWindow: { $0 == id ? orderedOut : nil })
     precondition(probe.matched && probe.observation["window"] is NSNull)
+    // Conversely, a visibly on-screen pinned window must NOT satisfy window_absent even if AX misses it.
+    let stillVisible = CGEntry(
+      id: id, pid: pid, frame: frame, layer: 0, zOrder: 0, onScreen: true, name: "Open",
+      storeType: 2)
+    let openProbe = try await windowWaitProbe(
+      target: &target, branches: branches, state: &state, deadline: nil,
+      resolveWindow: { _, _, _ in throw RPCError(.targetNotFound, "Missing from AX") },
+      pinnedWindow: { $0 == id ? stillVisible : nil })
+    precondition(!openProbe.matched)
   }
 
   private static func checkMultiPredicateSurfaceEvaluation() throws {

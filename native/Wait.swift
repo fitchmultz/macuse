@@ -408,10 +408,12 @@ struct WindowWaitState {
   deadline: ContinuousClock.Instant?,
   now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
   resolveWindow: ((Object, String?, String?) throws -> NativeWindow)? = nil,
+  pinnedWindow: @escaping (CGWindowID) -> CGEntry? = CGEntry.pinned,
   scanTree: (([IndexedWaitPredicate], NativeWindow, Int, ContinuousClock.Instant?) async throws -> MultiWaitResult)? = nil,
   captureChange: ((NativeWindow, (id: String, snapshot: WindowSnapshot)?, ContinuousClock.Instant?) async throws -> PendingObservation)? = nil
 ) async throws -> WaitProbe {
   let discovery = Discovery()
+  var visiblePinnedWindow = false
   func resolve(_ p: Object, childRole: String? = nil, title: String? = nil) async throws
     -> NativeWindow?
   {
@@ -421,7 +423,22 @@ struct WindowWaitState {
         return try discovery.resolveWindow(p, childRole: childRole, title: title)
       }
     } catch let error as RPCError where error.code == .targetNotFound {
-      // An ordered-out window can keep its CGWindowID after it disappears from AX.
+      // An ordered-out window (onScreen == false) can keep its CGWindowID after closing,
+      // but a visibly on-screen layer-zero pinned window must not falsely satisfy window_absent.
+      if childRole == nil, p["windowId"] != nil,
+        branches.contains(where: { $0.childRole == nil && $0.predicate.kind == "window_absent" })
+      {
+        let id: CGWindowID = try p.integer("windowId")
+        guard
+          let visible = await AXWorker.run({
+            guard let entry = pinnedWindow(id) else { return false }
+            return entry.layer == 0 && entry.onScreen && entry.alpha > 0
+          })
+        else {
+          throw CancellationError()
+        }
+        visiblePinnedWindow = visible
+      }
       return nil
     }
   }
@@ -471,7 +488,7 @@ struct WindowWaitState {
         cheapWinner = WindowBranchWin(branch: branch, window: base, match: nil, urlResult: nil)
       }
     case "window_absent":
-      if base == nil {
+      if base == nil && !visiblePinnedWindow {
         cheapWinner = WindowBranchWin(branch: branch, window: nil, match: nil, urlResult: nil)
       }
     case "title_contains", "document_contains":
