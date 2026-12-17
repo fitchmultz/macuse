@@ -11,7 +11,7 @@ import { STDIO_DEFAULT_MAX_BUFFER_SIZE } from "@modelcontextprotocol/sdk/shared/
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { NativeClient, NativeRpcError } from "../lib/native-client.mjs";
 import { tools } from "../lib/tools.mjs";
-import { assertExited, liveFixture } from "./validate-live-fixture.mjs";
+import { liveFixture } from "./validate-live-fixture.mjs";
 import { VERSION } from "./macuse-utils.mjs";
 
 /** @param {string} name */
@@ -46,13 +46,13 @@ async function quick() {
       (error) => error instanceof NativeRpcError && error.code === "invalid_argument",
     );
     await client.stop();
-    assertExited(ping.pid);
+    assert.equal(client.status().running, false);
     return {
       permissions: access,
       apps: listing.apps.length,
       windows: listing.windows.length,
       displays: listing.displays.length,
-      helperExited: true,
+      helperDisconnected: true,
     };
   } finally {
     await client.stop();
@@ -139,7 +139,6 @@ async function checkMcpClipboard(client) {
         arguments: {
           scope: "clipboard",
           clipboard: { format: "text", itemIndex },
-          safetyNote: "Read one fixture clipboard item; no system clipboard access.",
         },
       },
       undefined,
@@ -193,8 +192,6 @@ async function checkOversizeAction(client) {
       arguments: {
         windowId: 8,
         action: { type: "press", ref: "e1" },
-        allowMutating: true,
-        safetyNote: "Press one fixture button only; the native result is mocked.",
         observeAfter: true,
         screenshotAfter: true,
       },
@@ -237,7 +234,7 @@ async function offlineMcp() {
     for (const name of ["macuse_act", "macuse_unknown"]) {
       const r = await client.callTool({ name, arguments: {} });
       assert.equal(r.isError, true);
-      assert.ok(isObject(r._meta?.macuse) && r._meta.macuse.dispatched === false);
+      assert.equal(r._meta, undefined);
       assert.ok(isObject(r.structuredContent));
       assert.equal(r.structuredContent.isError, true);
       assert.equal(r.structuredContent.dispatched, false);
@@ -248,10 +245,7 @@ async function offlineMcp() {
       arguments: { scope: "display", includeBrowserMetadata: true },
     });
     assert.equal(browserOnDisplay.isError, true);
-    assert.ok(
-      isObject(browserOnDisplay._meta?.macuse) &&
-        browserOnDisplay._meta.macuse.dispatched === false,
-    );
+    assert.equal(browserOnDisplay._meta, undefined);
     assert.ok(isObject(browserOnDisplay.structuredContent));
     assert.equal(browserOnDisplay.structuredContent.dispatched, false);
     const capture = await client.callTool(
@@ -329,11 +323,10 @@ async function liveMcp() {
       name: "macuse_list",
       arguments: { includeWindows: false, includeDisplays: true },
     });
+    assert.equal(result.isError, false);
+    assert.equal(result._meta, undefined);
     assert.ok(
-      result.isError === false &&
-        isObject(result._meta) &&
-        isObject(result._meta.macuse) &&
-        isUnknownArray(result._meta.macuse.displays),
+      isObject(result.structuredContent) && isUnknownArray(result.structuredContent.displays),
     );
     child.stdin.end();
     assert.deepEqual(await closed, [0, null]);

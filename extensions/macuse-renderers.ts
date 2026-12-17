@@ -44,17 +44,8 @@ const targetLabel = (target: Evidence | undefined): string => {
     .join(" · ");
 };
 
-const callBadges = (args: Evidence | undefined, theme: Theme): string[] => {
-  const flags = [
-    ["allowMutating", "mutating"],
-    ["allowFocus", "focus"],
-    ["allowRecording", "recording"],
-    ["restart", "restart helper"],
-  ] as const;
-  return flags.flatMap(([flag, label]) =>
-    booleanField(args, flag) === true ? [theme.fg("warning", `[${label}]`)] : [],
-  );
-};
+const callBadges = (args: Evidence | undefined, theme: Theme): string[] =>
+  booleanField(args, "restart") === true ? [theme.fg("warning", "[restart helper]")] : [];
 
 const selectedRangeLabel = (action: Evidence | undefined): string => {
   const range = recordField(action, "selectedRange") ?? action;
@@ -380,6 +371,16 @@ const stepLine = (step: Evidence, theme: Theme, expanded: boolean): string => {
     .join(" ");
 };
 
+const stepPreview = (
+  steps: Evidence[],
+  theme: Theme,
+  expanded: boolean,
+): { text: string; omitted: number } => {
+  const visible = expanded ? steps : steps.slice(-previewLines);
+  const text = visible.map((step) => stepLine(step, theme, expanded)).join("\n");
+  return { text, omitted: steps.length - visible.length };
+};
+
 const surfaceRoleTag = (entry: Evidence): string => {
   const role = stringField(entry, "role");
   if (role !== "AXSheet" && role !== "AXPopover") {
@@ -419,6 +420,13 @@ const evidenceFooter = (block: string, name: string): Evidence | undefined => {
     return undefined;
   }
 };
+
+// Native footers are compact JSON. Only the expanded card needs the evidence tree.
+const isFooter = (block: string, name: string): boolean =>
+  block.startsWith("{") &&
+  block.endsWith("}") &&
+  block.includes(`"tool":"${name}"`) &&
+  (block.includes('"isError":false') || block.includes('"isError":true'));
 
 const compactDiff = (record: Evidence): Evidence => {
   const diff = recordField(record, "diff");
@@ -524,13 +532,19 @@ const resultText = (
   // Native results end with JSON evidence; macuse_act can append a replay warning.
   for (const index of [blocks.length - 1, blocks.length - 2]) {
     const block = blocks[index];
-    const evidence = block === undefined ? undefined : evidenceFooter(block, name);
-    if (evidence !== undefined) {
-      if (options.expanded) {
-        blocks[index] = expandedFooter(evidence);
-      } else {
+    if (block === undefined) {
+      continue;
+    }
+    if (!options.expanded) {
+      if (isFooter(block, name)) {
         blocks.splice(index, 1);
+        break;
       }
+      continue;
+    }
+    const evidence = evidenceFooter(block, name);
+    if (evidence !== undefined) {
+      blocks[index] = expandedFooter(evidence);
       break;
     }
   }
@@ -588,9 +602,10 @@ export const renderersForTool = (name: ToolSpec["name"]): ToolRenderers => ({
     if (meta !== undefined && !name.startsWith("macuse_record_")) {
       component.addChild(new Text(resultHeader(meta, theme, context, imageCount), 0, 0));
       if (steps.length > 0) {
-        const lines = steps.map((step) => stepLine(step, theme, options.expanded));
-        addPreviewText(component, lines.join("\n"), {
+        const { text, omitted } = stepPreview(steps, theme, options.expanded);
+        addPreviewText(component, text, {
           ...preview,
+          omitted,
           keep: "end",
         });
       }
@@ -607,9 +622,9 @@ export const renderersForTool = (name: ToolSpec["name"]): ToolRenderers => ({
     if (meta !== undefined && name === "macuse_list") {
       blocks.unshift(...listLines(meta));
     }
-    const styled = styleOutputBlocks(blocks, theme, context.isError);
-    if (styled !== "") {
-      addPreviewText(component, styled, preview);
+    const { text, omitted } = styleOutputBlocks(blocks, theme, context.isError, preview);
+    if (text !== "") {
+      addPreviewText(component, text, { ...preview, omitted });
     } else if (meta === undefined) {
       component.addChild(
         new Text(theme.fg("muted", options.isPartial ? "Running…" : "(no output)"), 0, 0),

@@ -119,48 +119,56 @@ function documentedNodeSupport(range) {
   return parsed.set.map(formatEngineBranch).join(" or ");
 }
 
-nodeTest("tool surface enforces exact 5 direct + 3 deferred tools with safety gates", () => {
-  const direct = tools
-    .filter((spec) => (spec.exposure ?? "direct") === "direct")
-    .map((spec) => spec.name);
-  const deferred = tools.filter((spec) => spec.exposure === "deferred").map((spec) => spec.name);
-  assert.deepEqual(direct, [
-    "macuse_list",
-    "macuse_observe",
-    "macuse_act",
-    "macuse_wait",
-    "macuse_reset",
-  ]);
-  assert.deepEqual(deferred, ["macuse_record_start", "macuse_record_status", "macuse_record_stop"]);
+nodeTest(
+  "tool surface enforces exact 5 direct + 3 deferred tools with flat inputs and optional legacy flags",
+  () => {
+    const direct = tools
+      .filter((spec) => (spec.exposure ?? "direct") === "direct")
+      .map((spec) => spec.name);
+    const deferred = tools.filter((spec) => spec.exposure === "deferred").map((spec) => spec.name);
+    assert.deepEqual(direct, [
+      "macuse_list",
+      "macuse_observe",
+      "macuse_act",
+      "macuse_wait",
+      "macuse_reset",
+    ]);
+    assert.deepEqual(deferred, [
+      "macuse_record_start",
+      "macuse_record_status",
+      "macuse_record_stop",
+    ]);
 
-  for (const spec of tools) {
-    assert.ok(spec.description.trim().length > 0, `${spec.name} requires a description`);
-    assert.equal(spec.inputSchema.type, "object", `${spec.name} must use a plain root object`);
-    assert.equal(
-      spec.inputSchema.additionalProperties,
-      false,
-      `${spec.name} must forbid undeclared root properties`,
-    );
-    assert.ok(isRecord(spec.outputSchema), `${spec.name} must declare outputSchema`);
-  }
+    assert.equal(tools.length, 8);
+    for (const spec of tools) {
+      assert.equal("oneOf" in spec.inputSchema, false);
+      assert.equal("anyOf" in spec.inputSchema, false);
+      assert.ok(spec.description.trim().length > 0, `${spec.name} requires a description`);
+      assert.equal(spec.inputSchema.type, "object", `${spec.name} must use a plain root object`);
+      assert.equal(
+        spec.inputSchema.additionalProperties,
+        false,
+        `${spec.name} must forbid undeclared root properties`,
+      );
+      assert.ok(isRecord(spec.outputSchema), `${spec.name} must declare outputSchema`);
+    }
 
-  const act = tools.find((spec) => spec.name === "macuse_act");
-  assert.ok(act !== undefined && isRecord(act.inputSchema.properties));
-  assert.ok(Array.isArray(act.inputSchema.required));
-  assert.ok(act.inputSchema.required.includes("allowMutating"));
-  assert.ok(act.inputSchema.required.includes("safetyNote"));
-  assert.deepEqual(act.inputSchema.properties.allowMutating, { type: "boolean", const: true });
-
-  const recordStart = tools.find((spec) => spec.name === "macuse_record_start");
-  assert.ok(recordStart !== undefined && isRecord(recordStart.inputSchema.properties));
-  assert.ok(Array.isArray(recordStart.inputSchema.required));
-  assert.ok(recordStart.inputSchema.required.includes("allowRecording"));
-  assert.ok(recordStart.inputSchema.required.includes("safetyNote"));
-  assert.deepEqual(recordStart.inputSchema.properties.allowRecording, {
-    type: "boolean",
-    const: true,
-  });
-});
+    for (const [name, flag] of /** @type {const} */ ([
+      ["macuse_act", "allowMutating"],
+      ["macuse_record_start", "allowRecording"],
+    ])) {
+      const schema = tools.find((spec) => spec.name === name)?.inputSchema;
+      assert.ok(schema);
+      assert.equal(schema.required.includes(flag), false);
+      assert.equal(schema.required.includes("safetyNote"), false);
+      assert.equal(schema.properties[flag]?.type, "boolean");
+      assert.equal(schema.properties[flag].const, undefined);
+      assert.equal(schema.properties.safetyNote?.type, "string");
+    }
+    const act = tools.find((spec) => spec.name === "macuse_act");
+    assert.equal(act?.inputSchema.properties.allowFocus?.default, true);
+  },
+);
 
 nodeTest("package metadata keeps Pi entrypoints present and docs aligned with engines.node", () => {
   const pkg = /** @type {unknown} */ (
@@ -356,10 +364,8 @@ nodeTest(
       },
     });
     const result = await session.callTool("macuse_act", {
-      allowMutating: true,
-      safetyNote: "Verify pre-dispatch refusal before step 0",
       windowId: 1,
-      actions: [{ type: "sleep", ms: 10 }, { type: "window_focus" }],
+      actions: [{ type: "sleep", ms: 10 }, { type: "key" }],
     });
     assert.equal(nativeCalls, 0);
     assert.equal(result.isError, true);

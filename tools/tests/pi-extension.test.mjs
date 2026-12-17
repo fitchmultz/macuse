@@ -303,16 +303,18 @@ nodeTest("macuse runs add a macos section with the native tool guidance", mac, (
   }
   assert.ok(macos.length < 2000, `macos section is ${macos.length} characters`);
   for (const instruction of [
-    "browser tools for ordinary web pages",
-    "fresh snapshotId",
-    "allowMutating:true",
-    "allowFocus:true",
-    "allowRecording:true",
-    "Never replay",
+    "browser/CDP tools for ordinary web page DOM work",
+    "allowFocus: false",
+    "background AX",
+    "Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
+    "macuse_record_start",
   ]) {
     assert.ok(macos.includes(instruction), instruction);
   }
-  assert.doesNotMatch(macos, /macuse_tools|macuse_enable|discover_tools/);
+  assert.doesNotMatch(
+    macos,
+    /macuse_tools|macuse_enable|discover_tools|allowMutating|safetyNote|allowRecording/,
+  );
   assert.ok([...f.tools.values()].every((tool) => tool.discovery !== true));
   // One text: the section is the macuse tool's own guideline.
   assert.deepEqual(
@@ -564,6 +566,30 @@ function renderCard(toolName, args, result, options = {}) {
   return component.render(options.width ?? 76).join("\n");
 }
 
+nodeTest("collapsed cards count hidden logical lines regardless of wrapping", () => {
+  const lines = [
+    "wrapped ".repeat(100),
+    ...Array.from({ length: 400 }, (_, index) => `item ${index}`),
+  ];
+  const result = { content: [{ type: "text", text: lines.join("\n") }], isError: false };
+  const card = renderCard("macuse_observe", { windowId: 7 }, result, { width: 60 });
+  assert.match(card, /400 more lines,/u);
+  assert.doesNotMatch(card, /item 0/u);
+  assert.match(renderCard("macuse_observe", {}, result, { expanded: true }), /item 399/u);
+});
+
+nodeTest("action and recorder cards omit legacy permission warnings", () => {
+  const action = { type: "window_focus" };
+  const card = renderCard("macuse_act", { action }, undefined);
+  assert.equal(
+    renderCard("macuse_act", { action, allowMutating: true, allowFocus: true }, undefined),
+    card,
+  );
+  assert.doesNotMatch(card, /\[mutating\]|\[focus\]|allowMutating|allowFocus|safetyNote/iu);
+  const recorder = renderCard("macuse_record_start", {}, undefined);
+  assert.doesNotMatch(recorder, /\[recording\]|allowRecording|safetyNote|missing approval/iu);
+});
+
 nodeTest(
   "action cards distinguish a refusal, a lost outcome, and a failed observation after sleep",
   () => {
@@ -617,7 +643,7 @@ nodeTest(
       assert.ok(card.includes(directory));
       assert.match(card, /steps\.json · events\.jsonl · session\.json/u);
       if (action === "start") {
-        assert.match(card, /\[recording\]/u);
+        assert.doesNotMatch(card, /\[recording\]/u);
         assert.doesNotMatch(card, /private note/u);
       }
       if (action === "stop") {

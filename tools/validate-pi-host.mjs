@@ -103,6 +103,11 @@ const originalImage = image;
 
 /** @param {ToolDefinition[]} registeredTools */
 function checkRegisteredTools(registeredTools) {
+  for (const tool of registeredTools) {
+    const spec = [...primaryTools, ...recordingTools].find(({ name }) => name === tool.name);
+    assert.ok(spec, tool.name);
+    assert.deepEqual(tool.parameters, spec.inputSchema, tool.name);
+  }
   assert.deepEqual(
     registeredTools
       .filter((t) => t.exposure === "direct")

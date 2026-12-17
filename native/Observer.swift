@@ -53,8 +53,9 @@ let treeChanges = [
   }
 
   @discardableResult func setWatches(_ watches: [AXWatch]) -> Bool {
+    guard !invalidated, !Task.isCancelled || watches.isEmpty else { return false }
     let desired = Set(watches)
-    guard !invalidated else { return false }
+    if !desired.isEmpty && desired == requested && Set(observers.keys) == Set(desired.map(\.pid)) { return false }
     for watch in installed.subtracting(desired) {
       if let observer = observers[watch.pid], kill(watch.pid, 0) == 0 || errno == EPERM {
         AXObserverRemoveNotification(observer, watch.element, watch.notification as CFString)
@@ -121,6 +122,7 @@ let treeChanges = [
     after seen: UInt64, notBefore: ContinuousClock.Instant? = nil,
     until deadline: ContinuousClock.Instant
   ) async throws {
+    try Task.checkCancellation()
     var armed: ContinuousClock.Instant?
     defer {
       timer?.cancel()

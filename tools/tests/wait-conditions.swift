@@ -15,6 +15,7 @@ enum WaitConditionsTest {
     try checkSurfaceMixedRefAndReflessProbe()
     try checkWaitProbeDeadlineSettlement()
     try await checkCaptureCancellation()
+    try await checkShareableContentCancellation()
     try await checkMultiPredicateTreeAndDeadlines()
     checkFallbackPollBackoff()
     print("Passed window_title, window_url, anyOf validation, and single-pass multi-predicate waits")
@@ -53,6 +54,47 @@ enum WaitConditionsTest {
       precondition(!completion.pending)
       completion.finish(.failure(RPCError(.captureUnavailable, "Late callback")))
     }
+  }
+
+  private static func checkShareableContentCancellation() async throws {
+    let (registrations, signal) = AsyncStream<Bool>.makeStream()
+    var next = registrations.makeAsyncIterator()
+    func subscribe() -> Task<ScreenshotRaster, Error> {
+      Task {
+        try await CaptureCompletion.capture { completion in
+          var started = false
+          Screenshot.content(for: completion, enumerate: { _ in started = true }) { _, _ in
+            preconditionFailure("Stalled enumeration unexpectedly completed")
+          }
+          signal.yield(started)
+        }
+      }
+    }
+    // A shared read survives a single cancellation, but a stalled read with no
+    // subscribers must not trap the next request.
+    let first = subscribe()
+    let started = await next.next()
+    precondition(started == true)
+    let second = subscribe()
+    let joined = await next.next()
+    precondition(joined == false)
+    first.cancel()
+    let third = subscribe()
+    let stillJoined = await next.next()
+    precondition(stillJoined == false)
+    second.cancel()
+    third.cancel()
+    let replacement = subscribe()
+    let restarted = await next.next()
+    precondition(restarted == true)
+    replacement.cancel()
+    for task in [first, second, third, replacement] {
+      do {
+        _ = try await task.value
+        preconditionFailure("Expected capture cancellation")
+      } catch is CancellationError {}
+    }
+    signal.finish()
   }
 
   private static func expectInvalidArg(_ block: () throws -> Void, _ label: String) {
@@ -696,7 +738,7 @@ enum WaitConditionsTest {
     let pending = PendingObservation(
       fields: ["elements": [["ref": "e1"]]], snapshot: try store.get(snapIdB))
     let other = try store.get(snapIdA)
-    for _ in 0..<16 { _ = store.retain(other) }
+    for _ in 0..<64 { _ = store.retain(other) }
     precondition((try? store.get(snapIdB)) == nil)
     var probe = WaitProbe(observation: [:])
     try probe.attach(pending, element: elB, store: store)
@@ -957,7 +999,7 @@ enum WaitConditionsTest {
       // The synthetic root has no AX connection. Inspect as if its empty web tree was read in full.
       collected.truncation = TruncationTracker()
       let result = collected.multiWaitResult()
-      precondition(emptyWebWakes == (lazyHost ? 1 : 0))
+      precondition(emptyWebWakes == (lazyHost || manual ? 1 : 0))
       precondition(result.lazyWebPending == lazyHost && (wakeUntil != nil) == lazyHost)
       precondition((result.winner(in: absentSpinner) == nil) == lazyHost)
     }

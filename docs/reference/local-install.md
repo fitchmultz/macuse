@@ -20,11 +20,11 @@ To test changes to `native/*.swift`, install Xcode Command Line Tools (`xcode-se
 
 There are no install-time prompts. Pi, Antigravity, the CLI and MCP clients request missing permissions as needed on the logged-in Mac. Approve **Macuse Helper** in System Settings > Privacy & Security.
 
-1. **Accessibility** is requested on the first window listing, UI inspection, targeted interaction, or authorized workflow recording that needs it. The macOS prompt is asynchronous, so the first call can return `permission_denied`. After approving, check with `macuse_list({ includeWindows: false })` before continuing. Dismissing the request keeps subsequent calls quiet for that helper build.
-2. **Screen Recording** is requested when capturing a window or display, including OCR. Enable Macuse Helper under Screen & System Audio Recording, then call `macuse_reset({ restart: true })` if the running helper still lacks access.
+1. **Accessibility** is requested on the first window listing, UI inspection, targeted interaction, or workflow recording that needs it. The macOS prompt is asynchronous, so the first call can return `permission_denied`. After approving, check with `macuse_list({ includeWindows: false })` before continuing. Dismissing the request keeps subsequent calls quiet for that helper build.
+2. **Screen Recording** is requested when capturing a window, surface, or display, including OCR. Enable Macuse Helper under Screen & System Audio Recording, then call `macuse_reset({ restart: true })` if the running helper still lacks access.
 3. **Automation** is requested separately for each supported browser when reading scripted tabs or metadata or navigating a pinned browser window. Limit `includeBrowserTabs` to one browser with `app` or `pid`. If denied, enable the browser under Automation > Macuse Helper. Tab reads can still fall back to Accessibility; pinned navigation refuses.
 
-If a post-action observation fails, inspect the target again rather than replaying the action. Never edit TCC databases.
+If a post-action observation fails, inspect the target again before deciding the next step. Never edit TCC databases.
 
 ### Checking or requesting access explicitly
 
@@ -81,24 +81,24 @@ node tools/macuse-config.mjs cursor --pretty
 
 To keep snapshots or an active recording across multiple CLI calls, run `node tools/macuse.mjs session` and send one `{"tool":"...","input":{...}}` JSON line per request. See [MCP and Antigravity setup](cursor-mcp-setup.md) for client configuration.
 
-Every window observation returns a `windowId` and `snapshotId` pinned to the target's PID, process birth token, `AXUIElement`, document, and frame. Stale or drifted snapshots fail before dispatch. After 5 minutes of inactivity with no active recording, the client stops `MacuseHelper.app` (clearing in-memory `SnapshotStore` refs) and relaunches it automatically on the next tool call—call `macuse_observe` again to obtain fresh refs (set `MACUSE_IDLE_TIMEOUT_MS` to customize, or `0` to disable).
+Every window observation returns a `windowId` and `snapshotId` pinned to the target's PID, process birth token, `AXUIElement`, document, and frame. Stale or drifted snapshots fail before dispatch. By default, clients connect to a shared `MacuseHelper.app` Unix-socket daemon (set `MACUSE_ISOLATED_HELPER=1` for an isolated per-client process). After 5 minutes of client inactivity with no active recording, the client closes its socket cleanly and reconnects automatically on the next tool call (set `MACUSE_IDLE_TIMEOUT_MS` to customize, or `0` to disable). Call `macuse_reset({ restart: true })` to explicitly shut down and relaunch the helper.
 
 ## Tools
 
 Pi activates the five core tools by default and loads the three workflow-recording tools on demand through `tool_search` or `codemode`. Antigravity, the CLI, and MCP clients expose all eight tools directly:
 
-| Tool                   | Purpose                                                                                                     |
-| ---------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `macuse_list`          | List running apps, windows including sheets and popovers, browser tabs, displays, and permission state.     |
-| `macuse_observe`       | Inspect a pinned window, menu bar, Dock, notifications, extras, menus, display, or clipboard.               |
-| `macuse_act`           | Run one action or an ordered batch with `allowMutating: true`, `safetyNote`, and optional post-observe.     |
-| `macuse_wait`          | Wait for a window, title/URL, sheet/popover, element, or `anyOf` condition without polling loops.           |
-| `macuse_reset`         | Clear held snapshots, or stop recording and restart `MacuseHelper.app` with `restart: true`.                |
-| `macuse_record_start`  | Record an authorized user demonstration with `allowRecording: true` and `safetyNote` via Accessibility.     |
-| `macuse_record_status` | Inspect active or recent recording state in the current helper session.                                     |
-| `macuse_record_stop`   | Stop recording and write semantic steps to private local files with a 30-minute cap and password redaction. |
+| Tool                   | Purpose                                                                                                                                    |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `macuse_list`          | List running apps, windows including sheets and popovers, browser tabs, displays, and permission state.                                    |
+| `macuse_observe`       | Inspect a pinned window, menu bar, Dock, notifications, extras, menus, display, or clipboard (AX, screenshots, OCR, diffs, and UTIs).      |
+| `macuse_act`           | Run one action or an ordered batch (up to 200 actions), background-first with automatic focus/session fallback unless `allowFocus: false`. |
+| `macuse_wait`          | Wait for a window, title/URL, sheet/popover, element, or `anyOf` condition without polling loops (up to 10 minutes).                       |
+| `macuse_reset`         | Clear held snapshots, or stop recording and restart `MacuseHelper.app` with `restart: true`.                                               |
+| `macuse_record_start`  | Record a user demonstration via Accessibility (no video; optional `maxDurationSec` up to 86400, default 1800).                             |
+| `macuse_record_status` | Inspect active or recent recording state in the current helper session.                                                                    |
+| `macuse_record_stop`   | Stop recording and write semantic steps to private local files with password redaction.                                                    |
 
-Every `macuse_act` call requires `allowMutating: true` and a `safetyNote` stating the target, intended change, and stop boundary. Dispatched or `unknown_outcome` mutations are reported as such and must be re-observed rather than blindly replayed; `macuse_reset` clears snapshots without undoing app state. Observations, screenshots, clipboard reads, and workflow recordings can contain private screen data, so keep files local unless sharing is authorized.
+No ceremony flags (`allowMutating`, `safetyNote`, `allowRecording`) are required; they remain accepted as optional fields for legacy callers. Dispatched or `unknown_outcome` results report `dispatched` and `outcome` evidence so callers can inspect fresh state before continuing; `macuse_reset` clears snapshots without undoing app state. Observations, screenshots, clipboard reads, and workflow recordings can contain private screen data, so keep files local unless sharing is authorized.
 
 ## Troubleshooting
 

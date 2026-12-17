@@ -48,9 +48,28 @@ private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throw
       try check(result["clipboardData"] as? String == expected, "Incorrect \(format)")
       try check(result["accessBehavior"] is String, "Missing access behavior")
     }
+    let types = try readClipboard(["format": "types"], from: board)["clipboardData"] as? [[String]]
+    let item = board.pasteboardItems!.first!
+    try check(types == [item.types.map(\.rawValue)], "Unexpected representation list")
+    let first = item.types.first!
+    let automatic = try readClipboard(["format": "base64"], from: board)
+    try check(automatic["uti"] as? String == first.rawValue, "Wrong default UTI")
+    try check(
+      automatic["clipboardData"] as? String == item.data(forType: first)?.base64EncodedString(),
+      "Default representation changed bytes")
+    let explicit = try readClipboard(
+      ["format": "base64", "uti": NSPasteboard.PasteboardType.html.rawValue], from: board)
+    try check(explicit["encoding"] as? String == "base64", "Explicit UTI ignored format")
+    try check(
+      explicit["clipboardData"] as? String == item.data(forType: .html)?.base64EncodedString(),
+      "Explicit representation changed bytes")
+    let inline = try readClipboard(["format": "png"], from: board)["screenshot"] as? Object
+    try check(inline?["base64"] as? String == png.base64EncodedString(), "Inline PNG changed bytes")
+    try check(inline?["mimeType"] as? String == "image/png", "Missing inline PNG MIME type")
+    try check(inline?["width"] as? Int == 2 && inline?["height"] as? Int == 1, "Wrong inline dimensions")
     for (format, expected) in [("rtf", rtf), ("png", png)] {
       let output = dir.appendingPathComponent("export.\(format)")
-      let request: Object = ["format": format, "outputPath": output.path]
+      var request: Object = ["format": format, "cwd": dir.path, "outputPath": output.lastPathComponent]
       let result = try readClipboard(request, from: board)
       let receipt = result["artifact"] as? Object
       try check(result["clipboardData"] == nil, "Export returned inline bytes")
@@ -66,8 +85,12 @@ private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throw
       }
       let sentinel = Data("already here".utf8)
       try sentinel.write(to: output)
+      request["overwrite"] = false
       try expectFailure(.invalidArgument) { _ = try readClipboard(request, from: board) }
       try check(try Data(contentsOf: output) == sentinel, "Export overwrote existing file")
+      request["overwrite"] = nil
+      _ = try readClipboard(request, from: board)
+      try check(try Data(contentsOf: output) == expected, "Default export didn't replace the file")
     }
     let before = board.changeCount
     try expectFailure(.invalidArgument) {

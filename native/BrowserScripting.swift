@@ -7,24 +7,44 @@ private func code(_ text: String) -> FourCharCode {
   text.utf8.reduce(0) { ($0 << 8) | FourCharCode($1) }
 }
 
+/// Store misses too: most applications have no browser scripting dictionary.
+final class BundleLookup<Value> {
+  private struct Identity: Hashable {
+    let id: String?, url: URL?
+  }
+  private var entries = [Identity: Value]()
+  private let lock = NSLock()
+
+  func value(for app: NativeApp, detect: (String?, URL?) -> Value) -> Value {
+    let key = Identity(id: app.bundleIdentifier, url: app.bundleURL)
+    return lock.withLock {
+      if let cached = entries[key] { return cached }
+      let result = detect(key.id, key.url)
+      entries.updateValue(result, forKey: key)
+      return result
+    }
+  }
+}
+
 enum BrowserFamily {
   case chromium, safari
 
+  private static let cache = BundleLookup<BrowserFamily?>()
+
   init?(app: NativeApp) {
-    if app.bundleIdentifier == "com.apple.Safari" {
-      self = .safari
-      return
-    }
+    guard let family = Self.cache.value(for: app, detect: Self.detect) else { return nil }
+    self = family
+  }
+
+  private static func detect(id: String?, url: URL?) -> Self? {
+    if id == "com.apple.Safari" || id == "com.apple.SafariTechnologyPreview" { return .safari }
     let chromiumIDs: Set<String> = [
       "com.brave.Browser", "com.brave.Browser.nightly", "com.google.Chrome",
       "com.google.Chrome.canary", "com.microsoft.edgemac", "com.vivaldi.Vivaldi",
       "company.thebrowser.Browser", "com.operasoftware.Opera",
     ]
-    if let id = app.bundleIdentifier, chromiumIDs.contains(id) {
-      self = .chromium
-      return
-    }
-    guard let url = app.bundleURL, let bundle = Bundle(url: url),
+    if let id, chromiumIDs.contains(id) { return .chromium }
+    guard let url, let bundle = Bundle(url: url),
       let definitions = bundle.urls(forResourcesWithExtension: "sdef", subdirectory: nil),
       definitions.contains(where: {
         guard let xml = try? XMLDocument(contentsOf: $0, options: [.nodeLoadExternalEntitiesNever])
@@ -33,7 +53,7 @@ enum BrowserFamily {
           .map { !$0.isEmpty } == true
       })
     else { return nil }
-    self = .chromium
+    return .chromium
   }
 
   var tabClass: FourCharCode { code(self == .safari ? "bTab" : "CrTb") }
@@ -124,7 +144,7 @@ func browserWorkBudgetMs(
   guard requestDeadline.uptimeNanoseconds > now.uptimeNanoseconds else { return nil }
   let remainingMs = Int((requestDeadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000)
   guard remainingMs >= 1 else { return nil }
-  return min(baseMs, remainingMs)
+  return prompt ? min(baseMs, remainingMs) : remainingMs
 }
 
 func browserWork<T>(
@@ -205,6 +225,34 @@ private extension NSAppleEventDescriptor {
   }
 }
 
+private final class GrantedAutomationCache: @unchecked Sendable {
+  static let shared = GrantedAutomationCache()
+  private let lock = NSLock()
+  private var granted: [String: DispatchTime] = [:]
+  private let ttlNs: UInt64 = 15_000_000_000
+
+  func isGranted(pid: pid_t, birth: String) -> Bool {
+    let key = "\(pid):\(birth)"
+    let now = DispatchTime.now()
+    return lock.withLock {
+      guard let expiry = granted[key] else { return false }
+      if now < expiry { return true }
+      granted.removeValue(forKey: key)
+      return false
+    }
+  }
+
+  func markGranted(pid: pid_t, birth: String) {
+    let key = "\(pid):\(birth)"
+    let expiry = DispatchTime.now() + .nanoseconds(Int(ttlNs))
+    lock.withLock { granted[key] = expiry }
+  }
+
+  func invalidate(pid: pid_t, birth: String) {
+    lock.withLock { granted.removeValue(forKey: "\(pid):\(birth)") }
+  }
+}
+
 private struct BrowserConnection {
   let pid: pid_t, birth: String, op: BrowserOperation
   var address: Descriptor { Descriptor(processIdentifier: pid) }
@@ -218,18 +266,27 @@ private struct BrowserConnection {
 
   func permission(prompt: Bool = false) throws -> AutomationPermission {
     try checkTarget()
-    return AutomationPermission(
+    if !prompt && GrantedAutomationCache.shared.isGranted(pid: pid, birth: birth) {
+      return .granted
+    }
+    let status = AutomationPermission(
       status: AEDeterminePermissionToAutomateTarget(
         address.aeDesc, typeWildCard, typeWildCard, prompt))
+    if status == .granted {
+      GrantedAutomationCache.shared.markGranted(pid: pid, birth: birth)
+    } else {
+      GrantedAutomationCache.shared.invalidate(pid: pid, birth: birth)
+    }
+    return status
   }
 
   @discardableResult func send(
     _ eventID: AEEventID, direct: Descriptor? = nil, arguments: [AEKeyword: Descriptor] = [:],
-    mutating: Bool = false
+    mutating: Bool = false, eventClass: AEEventClass = kAECoreSuite
   ) throws -> Descriptor {
     try checkTarget()
     let event = Descriptor(
-      eventClass: kAECoreSuite, eventID: eventID, targetDescriptor: address,
+      eventClass: eventClass, eventID: eventID, targetDescriptor: address,
       returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
     if let direct { event.setParam(direct, forKeyword: AEKeyword(keyDirectObject)) }
     for (key, value) in arguments { event.setParam(value, forKeyword: key) }
@@ -259,6 +316,25 @@ private struct BrowserConnection {
 
   func get(_ object: Descriptor) throws -> Descriptor {
     try send(kAEGetData, direct: object)
+  }
+
+  func column(_ key: FourCharCode, of objects: Descriptor, count: Int? = nil) throws -> [Descriptor] {
+    let result = try get(property(key, of: objects))
+    let values = result.items
+    guard result.descriptorType == typeAEList, values.count == result.numberOfItems,
+      count == nil || values.count == count,
+      values.allSatisfy({ $0.descriptorType != typeAERecord && $0.descriptorType != typeObjectSpecifier
+        && ($0.descriptorType != typeAEList || key == pBounds) })
+    else { throw RPCError(.actionFailed, "Browser returned inconsistent property lists.") }
+    return values
+  }
+
+  func withScalarFallback<T>(_ bulk: () throws -> T, scalar: () throws -> T) throws -> T {
+    do { return try bulk() }
+    catch let error as RPCError where error.code == .actionFailed {
+      try op.check()
+      return try scalar()
+    }
   }
 }
 
@@ -327,57 +403,72 @@ func correlatedBrowserWindow(_ target: BrowserWindowSignature, _ candidates: [Br
   guard matching.count < 2 else {
     throw RPCError(.ambiguousTarget, "More than one browser scripting window matches the pinned window.")
   }
-  guard let match = matching.first, candidates[match].index == target.index else {
+  guard let match = matching.first else {
     throw RPCError(.targetChanged, "Could not correlate the pinned window with browser scripting. Observe again.")
   }
   return match
 }
 
 private struct BrowserWindowTarget {
-  let window: NativeWindow, siblings: [NativeWindow]
-
-  func orderedIDs(_ op: BrowserOperation) throws -> [CGWindowID] {
-    let standardIDs = try Set(siblings.compactMap { sibling in
-      try op.check()
-      return sibling.role == kAXWindowRole && sibling.parentEl == nil
-        && ax(sibling.el, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole
-        ? sibling.id : nil
-    })
-    try op.check()
-    return CGEntry.inventory(onlyOnScreen: true).filter {
-      $0.pid == window.pid && $0.layer == 0 && $0.onScreen && standardIDs.contains($0.id)
-    }.map(\.id)
-  }
+  let window: NativeWindow
 
   func checkIdentity(_ op: BrowserOperation) throws {
     try op.check()
+    let live = AXBatch(window.el, AXBatch.geometry + [kAXDocumentAttribute, kAXTitleAttribute])
+    try op.check()
     guard (try? processBirthToken(pid: window.pid)) == window.birth, let id = window.id,
-      let live = try Discovery().windows(window.app, check: { try op.check() }).first(where: { $0.id == id }),
-      sameWindow(live, window), live.frame == window.frame,
-      live.document == window.document, live.title == window.title,
-      live.cg?.name == window.cg?.name
+      let cg = CGEntry.pinned(id), cg.pid == window.pid,
+      axWindowId(for: window.el) == id,
+      live.frame == window.frame, live[kAXDocumentAttribute] as? String == window.document,
+      live[kAXTitleAttribute] as? String == window.title, cg.name == window.cg?.name
     else { throw RPCError(.targetChanged, "Browser window identity or content changed. Observe again.") }
   }
 }
 
 private struct BrowserWindowCatalog {
   let connection: BrowserConnection, family: BrowserFamily
-  let windows: [Descriptor]
-  let signatures: [BrowserWindowSignature]
+  private struct Entry {
+    let id: Descriptor
+    let signature: BrowserWindowSignature
+    let mode: String?
+  }
+  private let entries: [Entry]
 
   init(_ connection: BrowserConnection, family: BrowserFamily) throws {
     self.connection = connection
     self.family = family
-    if family == .chromium {
-      windows = try connection.get(every(cWindow, in: .null())).items
-      signatures = try windows.map { try Self.signature($0, connection: connection, family: family) }
-    } else {
-      windows = []
-      signatures = []
+    guard family == .chromium else { entries = []; return }
+    let all = every(cWindow, in: .null())
+    entries = try connection.withScalarFallback {
+      let ids = try connection.column(pID, of: all)
+      let names = try connection.column(pName, of: all, count: ids.count)
+      let bounds = try connection.column(pBounds, of: all, count: ids.count)
+      let modes = try connection.column(code("mode"), of: all, count: ids.count)
+      let active = property(family.currentTab, of: all)
+      let urls = try connection.column(family.url, of: active, count: ids.count)
+      let titles = try connection.column(pName, of: active, count: ids.count)
+      return try ids.indices.map { i in
+        guard ids[i].browserString?.isEmpty == false, let name = names[i].browserString,
+          let rect = bounds[i].qdBounds,
+          let mode = modes[i].browserString, let url = urls[i].browserString,
+          let title = titles[i].browserString
+        else { throw RPCError(.actionFailed, "Unexpected browser window property type.") }
+        return Entry(id: ids[i], signature: BrowserWindowSignature(
+          index: 0, bounds: rect, url: url, title: name,
+          activeTabTitle: title), mode: mode)
+      }
+    } scalar: {
+      try connection.get(all).items.map { window in
+        try Entry(id: connection.get(property(pID, of: window)),
+          signature: Self.signature(window, connection: connection, family: family),
+          mode: try? connection.get(property(code("mode"), of: window)).browserString)
+      }
     }
   }
 
-  func resolve(_ target: BrowserWindowTarget) throws -> Descriptor {
+  func resolve(_ target: BrowserWindowTarget, forMutation: Bool = false) throws
+    -> (window: Descriptor, mode: String?)
+  {
     let w = target.window
     guard w.role == kAXWindowRole, w.parentEl == nil, let id = w.id else {
       throw RPCError(.targetChanged, "Browser scripting requires a window with a verified window ID.")
@@ -388,28 +479,28 @@ private struct BrowserWindowCatalog {
       guard UInt32(bitPattern: liveID) == id else {
         throw RPCError(.targetChanged, "Safari scripting window ID did not match the pinned window.")
       }
-      return window
+      return (window, nil)
     }
-    let order = try target.orderedIDs(connection.op)
-    guard let index = order.firstIndex(of: id) else {
+    guard w.subrole == kAXStandardWindowSubrole, w.cg?.onScreen == true else {
       throw RPCError(.targetChanged, "Chromium scripting requires an on-screen standard window.")
     }
+    // AppleScript includes windows on other Spaces, so only unique content can pin a window.
     let signature = BrowserWindowSignature(
-      index: index + 1, bounds: w.frame, url: w.document, title: w.title,
+      index: 0, bounds: w.frame, url: w.document, title: w.title,
       nativeTitle: w.cg?.name.flatMap { $0.isEmpty ? nil : $0 })
-    let window = windows[try correlatedBrowserWindow(signature, signatures)]
-    let sessionID = try connection.get(property(pID, of: window))
+    let entry = entries[try correlatedBrowserWindow(signature, entries.map(\.signature))]
+    let sessionID = entry.id
     guard sessionID.browserString?.isEmpty == false else {
       throw RPCError(.targetChanged, "Chromium window did not supply a scripting ID.")
     }
     let pinned = specifier(cWindow, formUniqueID, sessionID, in: .null())
-    let live = try Self.signature(pinned, connection: connection, family: family)
-    guard live.matchesContent(signature), live.index == signature.index,
-      try target.orderedIDs(connection.op) == order
-    else {
-      throw RPCError(.targetChanged, "Browser window order or content changed. Observe again.")
+    if forMutation {
+      let live = try Self.signature(pinned, connection: connection, family: family)
+      guard live.matchesContent(signature) else {
+        throw RPCError(.targetChanged, "Browser window content changed. Observe again.")
+      }
     }
-    return pinned
+    return (pinned, entry.mode)
   }
 
   private static func signature(
@@ -429,16 +520,36 @@ private struct BrowserWindowCatalog {
     let active = property(family.currentTab, of: window)
     let index = family == .safari ? property(pIndex, of: active) : property(code("acTI"), of: window)
     let selected = try connection.get(index).int32Value
-    let tabs = try connection.get(every(family.tabClass, in: window)).items
-    guard tabs.isEmpty || (1...tabs.count).contains(Int(selected)) else {
-      throw RPCError(.targetChanged, "The browser tab selection changed during discovery.")
-    }
-    let result = try tabs.enumerated().map { i, tab in
-      try [
-        "title": nullable(connection.get(property(pName, of: tab)).browserString),
-        "url": nullable(connection.get(property(family.url, of: tab)).browserString),
+    let all = every(family.tabClass, in: window)
+    func row(_ i: Int, _ title: String?, _ url: String?, _ id: String?) -> Object {
+      var item: Object = [
+        "title": nullable(title), "url": nullable(url),
         "selected": i + 1 == Int(selected), "index": i + 1,
-      ] as Object
+      ]
+      item["tabId"] = id
+      return item
+    }
+    let result: [Object] = try connection.withScalarFallback {
+      let names = try connection.column(pName, of: all)
+      let urls = try connection.column(family.url, of: all, count: names.count)
+      // Safari.sdef declares pURL and pidx on bTab, but no stable ID.
+      let ids = family == .chromium ? try connection.column(pID, of: all, count: names.count) : nil
+      return try names.indices.map { i in
+        let id = ids?[i].browserString
+        guard let title = names[i].browserString, let url = urls[i].browserString,
+          ids == nil || id?.isEmpty == false
+        else { throw RPCError(.actionFailed, "Unexpected browser tab property type.") }
+        return row(i, title, url, id)
+      }
+    } scalar: {
+      try connection.get(all).items.enumerated().map { i, tab in
+        let id = family == .chromium ? try? connection.get(property(pID, of: tab)).browserString : nil
+        return try row(i, connection.get(property(pName, of: tab)).browserString,
+          connection.get(property(family.url, of: tab)).browserString, id)
+      }
+    }
+    guard result.isEmpty || (1...result.count).contains(Int(selected)) else {
+      throw RPCError(.targetChanged, "The browser tab selection changed during discovery.")
     }
     guard try connection.get(index).int32Value == selected else {
       throw RPCError(.targetChanged, "The browser tab selection changed during discovery.")
@@ -448,6 +559,81 @@ private struct BrowserWindowCatalog {
       "url": nullable(result.first { $0["selected"] as? Bool == true }?["url"]),
       "urlSource": "applescript", "tabs": result,
     ]
+  }
+
+  func control(
+    _ action: TabAction, window: Descriptor, tabIndex: Int?, tabId: String?,
+    validate: () throws -> Void
+  ) throws {
+    let tab: Descriptor
+    let index: Int?
+    if let tabId {
+      guard family == .chromium else {
+        throw RPCError(.unsupportedAction, "Safari tabs are addressed by tabIndex.")
+      }
+      // AX validation can block. Resolve the live position only after that round trip;
+      // Chromium accepts an index, not a stable specifier, for active tab selection.
+      if action == .select { try validate() }
+      let all = every(family.tabClass, in: window)
+      let ids = try connection.withScalarFallback {
+        try connection.column(pID, of: all)
+      } scalar: {
+        try connection.get(all).items.map { try connection.get(property(pID, of: $0)) }
+      }
+      guard let offset = ids.firstIndex(where: { $0.browserString == tabId }) else {
+        throw RPCError(.targetNotFound, "Tab ID not found in this window.")
+      }
+      index = offset + 1
+      tab = specifier(family.tabClass, formUniqueID, ids[offset], in: window)
+    } else if let tabIndex, let position = Int32(exactly: tabIndex), position > 0 {
+      index = tabIndex
+      let requested = specifier(family.tabClass, formAbsolutePosition, Descriptor(int32: position), in: window)
+      // Resolve once before dispatch. Chromium returns a stable tab specifier.
+      tab = try connection.get(requested)
+      guard tab.descriptorType == typeObjectSpecifier else {
+        throw RPCError(.targetNotFound, "Tab not found in this window.")
+      }
+    } else if tabIndex == nil && action == .reload {
+      index = nil
+      tab = property(family.currentTab, of: window)
+    } else {
+      throw RPCError(.invalidArgument, "Supply a positive tabIndex or a tabId.")
+    }
+
+    switch action {
+    case .select:
+      let key = family == .safari ? family.currentTab : code("acTI")
+      guard let index else { throw RPCError(.invalidArgument, "Missing tab selector.") }
+      let data = family == .safari ? tab : Descriptor(int32: Int32(index))
+      if tabId == nil { try validate() }
+      try connection.send(kAESetData, direct: property(key, of: window),
+        arguments: [AEKeyword(keyAEData): data], mutating: true)
+      if let tabId {
+        let active = property(family.currentTab, of: window)
+        guard try connection.get(property(pID, of: active)).browserString == tabId else {
+          throw RPCError(.verificationFailed, "The browser selected a different tab. Observe again.")
+        }
+      }
+    case .close:
+      try validate()
+      try connection.send(kAEClose, direct: tab, mutating: true)
+    case .reload:
+      if family == .chromium {
+        try validate()
+        try connection.send(code("Rlod"), direct: tab, mutating: true, eventClass: code("CrSu"))
+      } else {
+        // Safari has no reload command. Reassign the tab's existing URL.
+        let key = property(family.url, of: tab)
+        let current = try connection.get(key)
+        guard let raw = current.browserString, let url = URL(string: raw),
+          ["http", "https"].contains(url.scheme?.lowercased()) else {
+          throw RPCError(.unsupportedAction, "Safari reload requires a web page URL.")
+        }
+        try validate()
+        try connection.send(kAESetData, direct: key, arguments: [AEKeyword(keyAEData): current],
+          mutating: true)
+      }
+    }
   }
 
   func navigate(_ window: Descriptor, to url: URL, newTab: Bool, validate: () throws -> Void) throws {
@@ -526,7 +712,7 @@ private func browserPermission(
 }
 
 @MainActor func scriptedBrowserMetadata(
-  for windows: [NativeWindow], siblings: [NativeWindow],
+  for windows: [NativeWindow], siblings _: [NativeWindow] = [],
   promptOnFirstUse: Bool = PermissionPrompt.onUse == .firstUse, requestDeadline: DispatchTime? = nil
 ) async throws -> [CGWindowID: Object] {
   guard let first = windows.first(where: { $0.id != nil && $0.role == kAXWindowRole }),
@@ -553,10 +739,11 @@ private func browserPermission(
     for window in windows {
       try op.check()
       guard let id = window.id, window.role == kAXWindowRole else { continue }
-      let target = BrowserWindowTarget(window: window, siblings: siblings)
+      let target = BrowserWindowTarget(window: window)
       do {
         let scriptWindow = try catalog.resolve(target)
-        let metadata = try catalog.metadata(scriptWindow)
+        var metadata = try catalog.metadata(scriptWindow.window)
+        metadata["mode"] = scriptWindow.mode
         try target.checkIdentity(op)
         result[id] = metadata
       } catch let error as RPCError {
@@ -574,12 +761,14 @@ private func browserPermission(
   return (try? result.get()) ?? [:]
 }
 
-@MainActor func navigateBrowserWindow(
-  _ w: NativeWindow, url: URL, newTab: Bool, dispatch: ActionDispatch,
-  requestDeadline: DispatchTime? = nil
-) async throws -> Object {
+private enum TabAction { case select, close, reload }
+
+@MainActor private func mutateBrowserWindow(
+  _ w: NativeWindow, dispatch: ActionDispatch, requestDeadline: DispatchTime?,
+  perform: @escaping @Sendable (BrowserWindowCatalog, Descriptor, () throws -> Void) throws -> Void
+) async throws {
   guard let family = BrowserFamily(app: w.app), w.role == kAXWindowRole, w.parentEl == nil else {
-    throw RPCError(.unsupportedAction, "Pinned navigation requires a scriptable Safari or Chromium browser window.")
+    throw RPCError(.unsupportedAction, "This action requires a scriptable Safari or Chromium browser window.")
   }
   guard try await browserPermission(
     w, promptOnFirstUse: PermissionPrompt.onUse == .firstUse, requestDeadline: requestDeadline
@@ -588,13 +777,61 @@ private func browserPermission(
   }
   let (result, sent) = await browserWork(requestDeadline: requestDeadline) { op in
     let connection = BrowserConnection(pid: w.pid, birth: w.birth, op: op)
-    let siblings = try Discovery().windows(w.app, check: { try op.check() })
-    let target = BrowserWindowTarget(window: w, siblings: siblings)
+    let target = BrowserWindowTarget(window: w)
     let catalog = try BrowserWindowCatalog(connection, family: family)
-    let pinned = try catalog.resolve(target)
-    try catalog.navigate(pinned, to: url, newTab: newTab) { try target.checkIdentity(op) }
+    let pinned = try catalog.resolve(target, forMutation: true)
+    try perform(catalog, pinned.window) { try target.checkIdentity(op) }
   }
   dispatch.sent = sent
   try result.get()
+}
+
+@MainActor func navigateBrowserWindow(
+  _ w: NativeWindow, url: URL, newTab: Bool, dispatch: ActionDispatch,
+  requestDeadline: DispatchTime? = nil
+) async throws -> Object {
+  try await mutateBrowserWindow(w, dispatch: dispatch, requestDeadline: requestDeadline) {
+    try $0.navigate($1, to: url, newTab: newTab, validate: $2)
+  }
   return ["windowId": nullable(w.id), "url": url.absoluteString, "newTab": newTab, "verified": false]
+}
+
+@MainActor private func controlTab(
+  _ action: TabAction, _ w: NativeWindow, tabIndex: Int?, tabId: String?,
+  dispatch: ActionDispatch, requestDeadline: DispatchTime?
+) async throws -> Object {
+  guard tabId == nil || tabIndex == nil, tabId?.isEmpty != true,
+    tabId != nil || (tabIndex.map { $0 > 0 } ?? (action == .reload))
+  else { throw RPCError(.invalidArgument, "Expected one tabIndex or tabId.") }
+  try await mutateBrowserWindow(w, dispatch: dispatch, requestDeadline: requestDeadline) {
+    try $0.control(action, window: $1, tabIndex: tabIndex, tabId: tabId, validate: $2)
+  }
+  var result: Object = ["windowId": nullable(w.id), "verified": action == .select && tabId != nil]
+  result["tabIndex"] = tabIndex
+  result["tabId"] = tabId
+  return result
+}
+
+@MainActor func switchTab(
+  _ w: NativeWindow, tabIndex: Int? = nil, tabId: String? = nil, dispatch: ActionDispatch,
+  requestDeadline: DispatchTime? = nil
+) async throws -> Object {
+  try await controlTab(.select, w, tabIndex: tabIndex, tabId: tabId,
+    dispatch: dispatch, requestDeadline: requestDeadline)
+}
+
+@MainActor func closeTab(
+  _ w: NativeWindow, tabIndex: Int? = nil, tabId: String? = nil, dispatch: ActionDispatch,
+  requestDeadline: DispatchTime? = nil
+) async throws -> Object {
+  try await controlTab(.close, w, tabIndex: tabIndex, tabId: tabId,
+    dispatch: dispatch, requestDeadline: requestDeadline)
+}
+
+@MainActor func reloadTab(
+  _ w: NativeWindow, tabIndex: Int? = nil, tabId: String? = nil, dispatch: ActionDispatch,
+  requestDeadline: DispatchTime? = nil
+) async throws -> Object {
+  try await controlTab(.reload, w, tabIndex: tabIndex, tabId: tabId,
+    dispatch: dispatch, requestDeadline: requestDeadline)
 }

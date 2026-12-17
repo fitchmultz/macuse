@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import nodeTest from "node:test";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { hash } from "node:crypto";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
@@ -8,6 +10,7 @@ import { MacuseSession } from "../../lib/macuse-session.mjs";
 import { NativeRpcError } from "../../lib/native-client.mjs";
 import { isObject } from "../../lib/guards.mjs";
 import { toolByName } from "../../lib/tools.mjs";
+import { screenshotData } from "./native-stream-fixture.mjs";
 
 const validator = new AjvJsonSchemaValidator();
 /** @param {Awaited<ReturnType<MacuseSession["callTool"]>>} result */
@@ -42,32 +45,201 @@ function fixture(reply, cwd) {
     },
     status: () => ({ running: false, activeRequests: 0 }),
   };
-  return { session: new MacuseSession({ nativeClient, cwd }), calls };
+  return { session: new MacuseSession({ nativeClient, cwd }), calls, nativeClient };
 }
-const approval = { allowMutating: true, safetyNote: "  Press only the fixture button once.  " };
+const actionDefaults = { allowFocus: true, cwd: process.cwd() };
 const press = { type: "press", ref: "e2" };
 
-nodeTest("recording start rejects unapproved or invalid input before native dispatch", async () => {
-  const { session, calls } = fixture({});
-  const approved = { allowRecording: true, safetyNote: "Record only the fixture workflow." };
-  for (const input of [
-    {},
-    { ...approved, allowRecording: false },
-    { ...approved, allowRecording: 1 },
-    { ...approved, safetyNote: " \n\t" },
-    { allowRecording: true },
-    ...[0, 1801, 1.5, "1"].map((maxDurationSec) => ({
-      allowRecording: true,
-      safetyNote: approved.safetyNote,
-      maxDurationSec,
-    })),
-  ]) {
-    const result = await session.callTool("macuse_record_start", input);
-    assert.equal(result.isError, true);
-    assert.equal(result.details.macuse.dispatched, false);
-  }
-  assert.deepEqual(calls, []);
+nodeTest("reads overlap, then an exclusive action fences all later reads", async () => {
+  const { session, nativeClient } = fixture({});
+  const list = Promise.withResolvers();
+  const observe = Promise.withResolvers();
+  const act = Promise.withResolvers();
+  /** @type {string[]} */
+  const started = [];
+  nativeClient.call = (method) => {
+    started.push(method);
+    if (method === "act") {
+      return act.promise;
+    }
+    return method === "observe" ? observe.promise : list.promise;
+  };
+  const first = session.callTool("macuse_list");
+  const second = session.callTool("macuse_observe", { windowId: 7 });
+  const mutation = session.callTool("macuse_act", { action: press });
+  const last = session.callTool("macuse_list");
+  await nextTurn();
+  assert.deepEqual(started, ["list", "observe"]);
+  observe.resolve({});
+  await second;
+  assert.deepEqual(started, ["list", "observe"]);
+  list.resolve({});
+  await first;
+  assert.deepEqual(started, ["list", "observe", "act"]);
+  act.resolve({});
+  await mutation;
+  assert.equal((await last).isError, false);
+  assert.deepEqual(started, ["list", "observe", "act", "list"]);
 });
+
+nodeTest("a queued read aborts before the active mutation finishes", async () => {
+  const gate = Promise.withResolvers();
+  const { session, calls } = fixture(gate.promise);
+  const mutation = session.callTool("macuse_act", { action: press });
+  const controller = new AbortController();
+  const read = session.callTool("macuse_list", {}, { signal: controller.signal });
+  controller.abort();
+  const result = await Promise.race([read, nextTurn()]);
+  assert.equal(result?.structuredContent.outcome, "not_dispatched");
+  assert.equal(result.structuredContent.dispatched, false);
+  gate.resolve({});
+  assert.equal((await mutation).isError, false);
+  assert.deepEqual(
+    calls.map(({ method }) => method),
+    ["act"],
+  );
+});
+
+nodeTest("new global and window actions dispatch without legacy options", async () => {
+  const { session, calls } = fixture({});
+  const global = [
+    { type: "app_quit", app: "Fixture" },
+    { type: "run_applescript", script: "return 1" },
+    { type: "run_jxa", script: "1 + 1" },
+    { type: "key", key: "a" },
+  ];
+  const pinned = [
+    { type: "hover", x: 1, y: 2 },
+    { type: "switch_tab", tabIndex: 2 },
+    { type: "window_fullscreen", fullscreen: true },
+  ];
+  await session.callTool("macuse_act", { actions: global });
+  await session.callTool("macuse_act", { windowId: 7, actions: pinned, allowFocus: false });
+  assert.deepEqual(calls, [
+    { method: "act", params: { ...actionDefaults, actions: global } },
+    {
+      method: "act",
+      params: { ...actionDefaults, windowId: 7, actions: pinned, allowFocus: false },
+    },
+  ]);
+});
+
+nodeTest(
+  "native file, shortcut and clipboard requests use the per-call working directory",
+  async () => {
+    const { session, calls } = fixture({}, "/unused");
+    const cwd = join(process.cwd(), "fixture");
+    const options = { cwd: "fixture" };
+    await session.callTool(
+      "macuse_act",
+      {
+        actions: [
+          { type: "open_file", path: "file" },
+          { type: "clipboard_write", items: [{ fileURL: "item" }] },
+          { type: "run_shortcut", shortcut: "Fixture", inputPaths: ["in"], outputPath: "out" },
+        ],
+      },
+      options,
+    );
+    assert.deepEqual(calls[0]?.params, {
+      cwd,
+      allowFocus: true,
+      actions: [
+        { type: "open_file", path: join(cwd, "file") },
+        { type: "clipboard_write", items: [{ fileURL: join(cwd, "item") }] },
+        {
+          type: "run_shortcut",
+          shortcut: "Fixture",
+          inputPaths: [join(cwd, "in")],
+          outputPath: join(cwd, "out"),
+        },
+      ],
+    });
+    await session.callTool(
+      "macuse_observe",
+      {
+        scope: "clipboard",
+        clipboard: { format: "png", outputPath: "export.png" },
+        overwrite: false,
+      },
+      options,
+    );
+    assert.deepEqual(calls[1]?.params, {
+      cwd,
+      scope: "clipboard",
+      clipboard: { format: "png", outputPath: join(cwd, "export.png") },
+      overwrite: false,
+    });
+  },
+);
+
+nodeTest("clipboard types, base64 and inline PNG need no note or output file", async () => {
+  for (const [format, clipboardData] of /** @type {const} */ ([
+    ["types", ["public.png"]],
+    ["base64", screenshotData],
+  ])) {
+    const { session, calls } = fixture({ clipboardData });
+    const result = await session.callTool("macuse_observe", {
+      scope: "clipboard",
+      clipboard: { format },
+    });
+    assert.deepEqual(calls[0]?.params.clipboard, { format });
+    assert.deepEqual(result.structuredContent.clipboardData, clipboardData);
+  }
+  const { session } = fixture({ screenshot: { mimeType: "image/png", base64: screenshotData } });
+  const result = await session.callTool("macuse_observe", {
+    scope: "clipboard",
+    clipboard: { format: "png" },
+  });
+  assert.deepEqual(
+    result.content.find((part) => part.type === "image"),
+    { type: "image", data: screenshotData, mimeType: "image/png" },
+  );
+});
+
+nodeTest("OCR, AX and screenshot data occur only once per output channel", async () => {
+  const ocr = [{ text: "unique-ocr" }];
+  const elements = [{ ref: "e1", title: "unique-element" }];
+  const screenshot = { mimeType: "image/png", base64: screenshotData, ocr };
+  const observationAfter = { ocr, elements, screenshot, axText: "unique-ax" };
+  const { session } = fixture({ ...observationAfter, observationAfter });
+  const result = await session.callTool("macuse_act", {
+    action: press,
+    windowId: 7,
+    observeAfter: true,
+    ocrAfter: true,
+  });
+  for (const evidence of [result.structuredContent, result.details.macuse]) {
+    assert.deepEqual(evidence.elements, elements);
+    assert.deepEqual(evidence.ocr, ocr);
+    assert.deepEqual(evidence.observationAfter, { screenshot: { mimeType: "image/png" } });
+    assert.deepEqual(evidence.screenshot, { mimeType: "image/png" });
+  }
+  const payload = JSON.stringify(result);
+  assert.equal(payload.split("unique-ocr").length - 1, 3);
+  assert.equal(payload.split("unique-element").length - 1, 2);
+  assert.equal(payload.split("unique-ax").length - 1, 2);
+  assert.equal(payload.split(screenshotData).length - 1, 1);
+});
+
+nodeTest(
+  "recording accepts omitted legacy flags and refuses invalid input before dispatch",
+  async () => {
+    const { session, calls } = fixture({});
+    for (const input of [
+      { allowRecording: 1 },
+      { safetyNote: false },
+      ...[0, 86401, 1.5, "1"].map((maxDurationSec) => ({ maxDurationSec })),
+    ]) {
+      const result = await session.callTool("macuse_record_start", input);
+      assert.equal(result.isError, true);
+      assert.equal(result.details.macuse.dispatched, false);
+    }
+    assert.deepEqual(calls, []);
+    assert.equal((await session.callTool("macuse_record_start")).isError, false);
+    assert.deepEqual(calls, [{ method: "record_start", params: {} }]);
+  },
+);
 
 nodeTest("recording tools route to the helper and preserve bounded preview metadata", async () => {
   const started = fixture({ active: true, sessionId: "recording", maxDurationSec: 1800 });
@@ -116,8 +288,8 @@ nodeTest(
     for (const [tool, input] of /** @type {const} */ ([
       ["macuse_list", {}],
       ["macuse_observe", { windowId: 7 }],
-      ["macuse_act", { ...approval, action: press }],
-      ["macuse_act", { ...approval, allowFocus: true, actions: batch }],
+      ["macuse_act", { allowMutating: true, safetyNote: "  Press once.  ", action: press }],
+      ["macuse_act", { actions: batch }],
       ["macuse_wait", { condition: { kind: "window_present" } }],
       ["macuse_reset", { restart: true }],
     ])) {
@@ -131,8 +303,9 @@ nodeTest(
       ["list", "observe", "act", "act", "wait", "reset"],
     );
     assert.deepEqual(calls[2]?.params, {
+      ...actionDefaults,
       allowMutating: true,
-      safetyNote: approval.safetyNote.trim(),
+      safetyNote: "Press once.",
       actions: [press],
     });
     assert.deepEqual(calls[3]?.params.actions, batch);
@@ -141,21 +314,18 @@ nodeTest(
   },
 );
 nodeTest(
-  "invalid envelopes, missing approvals and a malformed later step refuse the entire batch before dispatch",
+  "invalid envelopes, mistyped legacy options and a malformed later step refuse the entire batch before dispatch",
   async () => {
     const { session, calls } = fixture({});
     for (const input of [
       null,
       [],
-      { action: press },
-      { allowMutating: true, action: press },
-      { ...approval, allowMutating: false, action: press },
-      { ...approval, safetyNote: " ", action: press },
-      { ...approval, actions: [press, { type: "window_focus" }] },
-      { ...approval, actions: [press, { type: "unknown" }] },
-      { ...approval, action: press, screenshotAfter: true, maxImageDimension: 0 },
-      { ...approval, action: press, actions: [press] },
-      approval,
+      { allowMutating: 1, action: press },
+      { safetyNote: false, action: press },
+      { actions: [press, { type: "unknown" }] },
+      { action: press, screenshotAfter: true, maxImageDimension: 0 },
+      { action: press, actions: [press] },
+      {},
     ]) {
       const result = await session.callTool("macuse_act", input);
       assert.equal(result.isError, true);
@@ -174,14 +344,13 @@ nodeTest(
 nodeTest("act forwards the quiet window and retains the helper's settle evidence", async () => {
   const settle = { reason: "deadline", elapsedMs: 10000 };
   const { session, calls } = fixture({ settle });
-  for (const settleMs of [-1, 5001, 1.5, "50", null, true]) {
-    const invalid = await session.callTool("macuse_act", { ...approval, action: press, settleMs });
+  for (const settleMs of [-1, 30_001, 1.5, "50", null, true]) {
+    const invalid = await session.callTool("macuse_act", { action: press, settleMs });
     assert.equal(invalid.details.macuse.outcome, "not_dispatched");
   }
   assert.equal(calls.length, 0);
-  for (const settleMs of [0, 5000]) {
+  for (const settleMs of [0, 30_000]) {
     const result = await session.callTool("macuse_act", {
-      ...approval,
       action: press,
       settleMs,
       observeAfter: true,
@@ -192,7 +361,6 @@ nodeTest("act forwards the quiet window and retains the helper's settle evidence
   }
   // settleMs > 0 also works without observeAfter, screenshotAfter, or ocrAfter.
   const settleOnly = await session.callTool("macuse_act", {
-    ...approval,
     windowId: 7,
     action: press,
     settleMs: 150,
@@ -225,34 +393,29 @@ nodeTest("observe requires a target unless using the default display", async () 
 const clipboardRead = {
   scope: "clipboard",
   clipboard: { format: "text" },
-  safetyNote: "Read only the requested fixture representation.",
 };
 
 nodeTest(
-  "clipboard reads require a note, a single representation and no window or image fields",
+  "clipboard reads require a representation and reject window or capture parameters",
   async () => {
     const { session, calls } = fixture({});
     for (const invalid of [
-      { safetyNote: "" },
-      { safetyNote: " " },
-      { safetyNote: undefined },
+      { safetyNote: 1 },
+      { clipboard: {} },
       { clipboard: undefined },
       { windowId: 3 },
       { pid: 4 },
       { app: "Fixture" },
       { displayId: 2 },
-      { screenshot: false },
-      { ocr: false },
+      { screenshot: true },
+      { ocr: true },
       { rootRef: "e1" },
       { diffFromSnapshotId: "s" },
       { includeBrowserMetadata: false },
       { annotate: false },
       { cropRef: "e1" },
       { cropRect: { x: 0, y: 0, width: 1, height: 1 } },
-      { saveImagePath: "im.png" },
       { scope: "display" },
-      { clipboard: { format: "png" } },
-      { clipboard: { format: "rtf" } },
       { clipboard: { format: "text", outputPath: "/tmp/unused" } },
       { clipboard: { format: "html", itemIndex: -1 } },
     ]) {
@@ -279,7 +442,7 @@ nodeTest(
       });
       const params = { ...clipboardRead, clipboard: { format, itemIndex: 0 } };
       const result = await session.callTool("macuse_observe", params);
-      assert.deepEqual(calls, [{ method: "observe", params }]);
+      assert.deepEqual(calls, [{ method: "observe", params: { ...params, cwd: process.cwd() } }]);
       assert.equal(result.isError, false);
       assert.ok(
         result.content.some(
@@ -311,21 +474,19 @@ nodeTest(
       },
     ];
     const { session, calls } = fixture({});
-    assert.equal((await session.callTool("macuse_act", { ...approval, actions })).isError, false);
+    assert.equal((await session.callTool("macuse_act", { actions })).isError, false);
     assert.deepEqual(calls[0]?.params, {
-      allowMutating: true,
-      safetyNote: approval.safetyNote.trim(),
+      ...actionDefaults,
       actions,
     });
     const mixed = [press, ...actions, press];
     const target = { windowId: 3, snapshotId: "pinned", observeAfter: true };
     assert.equal(
-      (await session.callTool("macuse_act", { ...approval, ...target, actions: mixed })).isError,
+      (await session.callTool("macuse_act", { ...target, actions: mixed })).isError,
       false,
     );
     assert.deepEqual(calls[1]?.params, {
-      allowMutating: true,
-      safetyNote: approval.safetyNote.trim(),
+      ...actionDefaults,
       ...target,
       actions: mixed,
     });
@@ -356,7 +517,7 @@ nodeTest(
       { action: { type: "open_file" } },
       { action: { type: "open_url" } },
     ]) {
-      const result = await session.callTool("macuse_act", { ...approval, ...invalid });
+      const result = await session.callTool("macuse_act", { ...invalid });
       assert.equal(result.details.macuse.outcome, "not_dispatched");
       assert.doesNotMatch(JSON.stringify(result.content), /private/u);
     }
@@ -364,7 +525,6 @@ nodeTest(
     assert.equal(
       (
         await session.callTool("macuse_act", {
-          ...approval,
           action: { type: "sleep", ms: 10 },
           settleMs: 0,
         })
@@ -379,7 +539,6 @@ nodeTest(
       assert.equal(
         (
           await session.callTool("macuse_act", {
-            ...approval,
             actions: batch,
             observeAfter: true,
           })
@@ -389,7 +548,6 @@ nodeTest(
       assert.equal(
         (
           await session.callTool("macuse_act", {
-            ...approval,
             actions: batch,
             settleMs: 100,
           })
@@ -405,10 +563,7 @@ nodeTest(
       { windowId: 7, action, screenshotAfter: true },
       { snapshotId: "snap-1", action, ocrAfter: true },
     ]) {
-      assert.equal(
-        (await session.callTool("macuse_act", { ...approval, ...targeted })).isError,
-        false,
-      );
+      assert.equal((await session.callTool("macuse_act", { ...targeted })).isError, false);
     }
   },
 );
@@ -463,7 +618,7 @@ nodeTest("observe rejects invalid image geometry before dispatch", async () => {
 nodeTest("act and wait do not accept observe image geometry", async () => {
   const { session, calls } = fixture({});
   for (const geometry of [{ cropRect }, { cropRef: "e2" }, { annotate: true }]) {
-    const acted = await session.callTool("macuse_act", { ...approval, action: press, ...geometry });
+    const acted = await session.callTool("macuse_act", { action: press, ...geometry });
     const waited = await session.callTool("macuse_wait", {
       condition: { kind: "window_present" },
       ...geometry,
@@ -538,8 +693,7 @@ nodeTest("the session forwards select_menu without rewriting path titles", async
   const action = { type: "select_menu", path: ["File", "Export", "PDF..."] };
   const result = await session.callTool("macuse_act", {
     windowId: 7,
-    allowMutating: true,
-    safetyNote: "Fixture window 7: select File › Export › PDF... once.",
+
     action,
   });
   assert.equal(result.isError, false, JSON.stringify(result.content));
@@ -548,8 +702,7 @@ nodeTest("the session forwards select_menu without rewriting path titles", async
       method: "act",
       params: {
         windowId: 7,
-        allowMutating: true,
-        safetyNote: "Fixture window 7: select File › Export › PDF... once.",
+        ...actionDefaults,
         actions: [action],
       },
     },
@@ -560,7 +713,6 @@ nodeTest("an invalid select_menu path refuses the whole batch before dispatch", 
   const { session, calls } = fixture({});
   for (const path of [["File"], ["File", ""], ["File", 7], "File › Export"]) {
     const result = await session.callTool("macuse_act", {
-      ...approval,
       windowId: 7,
       actions: [press, { type: "select_menu", path }],
     });
@@ -597,15 +749,13 @@ nodeTest(
 );
 
 nodeTest(
-  "extras observations refuse a window, display, or image request before dispatch",
+  "extras observations refuse a window, display, or geometry request before dispatch",
   async () => {
     const { session, calls } = fixture({});
     for (const [field, value] of /** @type {const} */ ([
       ["windowId", 7],
       ["displayId", 1],
-      ["screenshot", true],
-      ["ocr", true],
-      ["saveImagePath", "extras.png"],
+
       ["cropRect", cropRect],
       ["annotate", true],
     ])) {
@@ -624,13 +774,13 @@ nodeTest(
   async () => {
     const { session, calls } = fixture({ steps: [{ status: "ok" }] });
     const actions = [press, { type: "action", ref: "e2", name: "AXPress" }];
-    const params = { snapshotId: "extras-snapshot", ...approval, actions };
+    const params = { snapshotId: "extras-snapshot", actions };
     const result = await session.callTool("macuse_act", params);
     assert.equal(result.isError, false, JSON.stringify(result.content));
     assert.deepEqual(calls, [
       {
         method: "act",
-        params: { ...params, safetyNote: params.safetyNote.trim() },
+        params: { ...actionDefaults, ...params },
       },
     ]);
   },
@@ -680,7 +830,7 @@ nodeTest(
       { action: { type: "open_url", url, windowId: 7 }, windowId: 8 },
       { action: { type: "window_close", confirmSheet: "true" } },
     ]) {
-      const result = await session.callTool("macuse_act", { ...approval, ...params });
+      const result = await session.callTool("macuse_act", { ...params });
       assert.equal(result.details.macuse.outcome, "not_dispatched");
     }
     assert.equal(calls.length, 0);
@@ -694,12 +844,11 @@ nodeTest(
       { action: { type: "window_close" }, windowId: 7 },
       { action: { type: "window_close", confirmSheet: true }, windowId: 7 },
     ]) {
-      const result = await session.callTool("macuse_act", { ...approval, ...target, action });
+      const result = await session.callTool("macuse_act", { ...target, action });
       assert.equal(result.isError, false);
       assert.deepEqual(calls.at(-1)?.params, {
-        ...approval,
+        ...actionDefaults,
         ...target,
-        safetyNote: approval.safetyNote.trim(),
         actions: [action],
       });
     }
@@ -718,7 +867,6 @@ nodeTest(
       observationSkipped: "window_closed",
     });
     const result = await session.callTool("macuse_act", {
-      ...approval,
       windowId: 7,
       action: { type: "window_close" },
       saveImagePath: "after-close.png",
@@ -775,7 +923,6 @@ nodeTest("partial and transport failures preserve evidence without replay", asyn
   const steps = [{ status: "ok" }, { status: "failed", dispatched: true, outcome: "unknown" }];
   const batch = fixture({ steps, completedCount: 1 });
   const result = await batch.session.callTool("macuse_act", {
-    ...approval,
     actions: [press, press],
   });
   assert.equal(result.isError, true);
@@ -794,7 +941,7 @@ nodeTest("partial and transport failures preserve evidence without replay", asyn
       outcome: "unknown",
     }),
   );
-  const error = await lost.session.callTool("macuse_act", { ...approval, action: press });
+  const error = await lost.session.callTool("macuse_act", { action: press });
   const lostReply = assertStructured(error);
   assert.deepEqual(lostReply.error, {
     code: "unknown_outcome",
@@ -807,12 +954,10 @@ nodeTest("partial and transport failures preserve evidence without replay", asyn
   assert.equal(lostReply.totalCount, 1);
   assert.equal(error.details.macuse.dispatched, true);
   assert.equal(error.details.macuse.outcome, "unknown");
-  assert.ok(
-    error.content.some((p) => p.type === "text" && p.text.includes("Never automatically replay")),
-  );
+  assert.match(JSON.stringify(error.content), /unknown_outcome/u);
   assert.equal(lost.calls.length, 1);
   const stale = fixture(new NativeRpcError("stale_snapshot", "Unknown snapshotId."));
-  const preDispatch = await stale.session.callTool("macuse_act", { ...approval, action: press });
+  const preDispatch = await stale.session.callTool("macuse_act", { action: press });
   assert.equal(preDispatch.isError, true);
   assert.deepEqual(preDispatch.details.macuse.error, {
     code: "stale_snapshot",
@@ -820,12 +965,6 @@ nodeTest("partial and transport failures preserve evidence without replay", asyn
   });
   assert.equal(preDispatch.details.macuse.dispatched, false);
   assert.equal(preDispatch.details.macuse.outcome, "not_dispatched");
-  assert.equal(
-    preDispatch.content.some(
-      (p) => p.type === "text" && p.text.includes("Never automatically replay"),
-    ),
-    false,
-  );
   const waitObsError = fixture({
     matched: true,
     elapsedMs: 12,
@@ -845,96 +984,105 @@ nodeTest("partial and transport failures preserve evidence without replay", asyn
     message: "Screen Recording is not granted.",
   });
 });
-nodeTest("saveImagePath exports a private verified image and refuses overwrite", async (t) => {
-  const cwd = await mkdtemp(join(tmpdir(), "macuse-export-"));
-  t.after(() => rm(cwd, { recursive: true, force: true }));
-  const data =
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/R1sAAAAASUVORK5CYII=";
-  const metadata = {
-    mimeType: "image/png",
-    width: 1,
-    height: 1,
-    cropRect: { x: 4, y: 2, width: 1, height: 1 },
-    marksDrawn: 0,
-    marksOmitted: 1,
-  };
-  const { session, calls } = fixture({ screenshot: { base64: data, ...metadata } }, cwd);
-  const observe = () =>
-    session.callTool("macuse_observe", {
+nodeTest(
+  "saveImagePath replaces by default and preserves existing files with overwrite: false",
+  async (t) => {
+    const cwd = await mkdtemp(join(tmpdir(), "macuse-export-"));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    const data = screenshotData;
+    const metadata = {
+      mimeType: "image/png",
+      width: 1,
+      height: 1,
+      cropRect: { x: 4, y: 2, width: 1, height: 1 },
+      marksDrawn: 0,
+      marksOmitted: 1,
+    };
+    const { session, calls } = fixture({ screenshot: { base64: data, ...metadata } }, cwd);
+    const observe = (options = {}) =>
+      session.callTool("macuse_observe", {
+        windowId: 7,
+        cropRect: { x: 4, y: 2, width: 3, height: 1 },
+        annotate: true,
+        saveImagePath: "image.png",
+        ...options,
+      });
+    const result = await observe();
+    assert.equal(result.isError, false);
+    assert.ok(result.content.some((p) => p.type === "image" && p.data === data));
+    assert.deepEqual(result.details.macuse.screenshot, metadata);
+    const path = join(cwd, "image.png");
+    const structured = assertStructured(result);
+    assert.deepEqual(structured.screenshot, metadata);
+    assert.equal(structured.image, undefined);
+    assert.equal(structured.savedImage?.path, path);
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    assert.deepEqual(await readFile(path), Buffer.from(data, "base64"));
+    assert.equal(calls[0]?.params.saveImagePath, undefined);
+    assert.equal(calls[0]?.params.screenshot, true);
+    const acted = await session.callTool("macuse_act", {
       windowId: 7,
-      cropRect: { x: 4, y: 2, width: 3, height: 1 },
-      annotate: true,
-      saveImagePath: "image.png",
+      action: press,
+      saveImagePath: "after.png",
     });
-  const result = await observe();
-  assert.equal(result.isError, false);
-  assert.ok(result.content.some((p) => p.type === "image" && p.data === data));
-  assert.deepEqual(result.details.macuse.screenshot, metadata);
-  const path = join(cwd, "image.png");
-  const structured = assertStructured(result);
-  assert.deepEqual(structured.screenshot, metadata);
-  assert.equal(structured.image, undefined);
-  assert.equal(structured.savedImage?.path, path);
-  assert.equal((await stat(path)).mode & 0o777, 0o600);
-  assert.deepEqual(await readFile(path), Buffer.from(data, "base64"));
-  assert.equal(calls[0]?.params.saveImagePath, undefined);
-  assert.equal(calls[0]?.params.screenshot, true);
-  const acted = await session.callTool("macuse_act", {
-    ...approval,
-    windowId: 7,
-    action: press,
-    saveImagePath: "after.png",
-  });
-  assert.equal(acted.isError, false);
-  assert.equal(calls[1]?.params.screenshotAfter, true);
-  assert.deepEqual(await readFile(join(cwd, "after.png")), Buffer.from(data, "base64"));
-  const refused = assertStructured(await observe());
-  assert.equal(refused.isError, true);
-  assert.match(refused.error?.message ?? "", /Screenshot export failed/u);
-  assert.equal(refused.savedImage, null);
-  assert.deepEqual(refused.screenshot, metadata);
-  assert.deepEqual(await readFile(path), Buffer.from(data, "base64"));
-  const waitFixture = fixture(
-    { matched: true, screenshot: { base64: data, mimeType: "image/png", width: 1, height: 1 } },
-    cwd,
-  );
-  const waited = await waitFixture.session.callTool("macuse_wait", {
-    snapshotId: "win-snap-1",
-    condition: { kind: "window_present" },
-    screenshotFormat: "png",
-    screenshotQuality: 0.9,
-    maxImageDimension: 1024,
-    saveImagePath: "waited.png",
-  });
-  assert.equal(waited.isError, false, JSON.stringify(waited.content));
-  const [firstWaitCall] = waitFixture.calls;
-  assert.ok(firstWaitCall !== undefined);
-  assert.equal(firstWaitCall.params.screenshot, true);
-  assert.equal(firstWaitCall.params.snapshotId, "win-snap-1");
-  assert.equal(firstWaitCall.params.screenshotFormat, "png");
-  assert.equal(firstWaitCall.params.screenshotQuality, 0.9);
-  assert.equal(firstWaitCall.params.maxImageDimension, 1024);
-  assert.equal(firstWaitCall.params.saveImagePath, "waited.png");
-  assert.deepEqual(await readFile(join(cwd, "waited.png")), Buffer.from(data, "base64"));
-  const waitedOverrideFalse = await waitFixture.session.callTool("macuse_wait", {
-    windowId: 7,
-    condition: { kind: "window_present" },
-    screenshot: false,
-    screenshotFormat: "png",
-    saveImagePath: "waited-override.png",
-  });
-  assert.equal(waitedOverrideFalse.isError, false, JSON.stringify(waitedOverrideFalse.content));
-  assert.equal(waitFixture.calls[1]?.params.screenshot, true);
-  assert.deepEqual(await readFile(join(cwd, "waited-override.png")), Buffer.from(data, "base64"));
-  const waitedBare = await waitFixture.session.callTool("macuse_wait", {
-    windowId: 7,
-    condition: { kind: "window_present" },
-    saveImagePath: "waited-bare.png",
-  });
-  assert.equal(waitedBare.isError, false, JSON.stringify(waitedBare.content));
-  assert.equal(waitFixture.calls[2]?.params.screenshot, true);
-  assert.deepEqual(await readFile(join(cwd, "waited-bare.png")), Buffer.from(data, "base64"));
-});
+    assert.equal(acted.isError, false);
+    assert.equal(calls[1]?.params.screenshotAfter, true);
+    assert.deepEqual(await readFile(join(cwd, "after.png")), Buffer.from(data, "base64"));
+    assert.equal(structured.savedImage.sha256, hash("sha256", Buffer.from(data, "base64")));
+    await writeFile(path, "previous");
+    const refused = assertStructured(await observe({ overwrite: false }));
+    assert.equal(refused.isError, true);
+    assert.match(refused.error?.message ?? "", /Screenshot export failed/u);
+    assert.equal(refused.savedImage, null);
+    assert.deepEqual(refused.screenshot, metadata);
+    assert.equal(await readFile(path, "utf8"), "previous");
+    assert.equal((await observe()).isError, false);
+    assert.deepEqual(await readFile(path), Buffer.from(data, "base64"));
+    const exclusive = await observe({ saveImagePath: "new.png", overwrite: false });
+    assert.equal(exclusive.isError, false);
+    assert.equal((await stat(join(cwd, "new.png"))).mode & 0o777, 0o600);
+    const waitFixture = fixture(
+      { matched: true, screenshot: { base64: data, mimeType: "image/png", width: 1, height: 1 } },
+      cwd,
+    );
+    const waited = await waitFixture.session.callTool("macuse_wait", {
+      snapshotId: "win-snap-1",
+      condition: { kind: "window_present" },
+      screenshotFormat: "png",
+      screenshotQuality: 0.9,
+      maxImageDimension: 1024,
+      saveImagePath: "waited.png",
+    });
+    assert.equal(waited.isError, false, JSON.stringify(waited.content));
+    const [firstWaitCall] = waitFixture.calls;
+    assert.ok(firstWaitCall !== undefined);
+    assert.equal(firstWaitCall.params.screenshot, true);
+    assert.equal(firstWaitCall.params.snapshotId, "win-snap-1");
+    assert.equal(firstWaitCall.params.screenshotFormat, "png");
+    assert.equal(firstWaitCall.params.screenshotQuality, 0.9);
+    assert.equal(firstWaitCall.params.maxImageDimension, 1024);
+    assert.equal(firstWaitCall.params.saveImagePath, "waited.png");
+    assert.deepEqual(await readFile(join(cwd, "waited.png")), Buffer.from(data, "base64"));
+    const waitedOverrideFalse = await waitFixture.session.callTool("macuse_wait", {
+      windowId: 7,
+      condition: { kind: "window_present" },
+      screenshot: false,
+      screenshotFormat: "png",
+      saveImagePath: "waited-override.png",
+    });
+    assert.equal(waitedOverrideFalse.isError, false, JSON.stringify(waitedOverrideFalse.content));
+    assert.equal(waitFixture.calls[1]?.params.screenshot, true);
+    assert.deepEqual(await readFile(join(cwd, "waited-override.png")), Buffer.from(data, "base64"));
+    const waitedBare = await waitFixture.session.callTool("macuse_wait", {
+      windowId: 7,
+      condition: { kind: "window_present" },
+      saveImagePath: "waited-bare.png",
+    });
+    assert.equal(waitedBare.isError, false, JSON.stringify(waitedBare.content));
+    assert.equal(waitFixture.calls[2]?.params.screenshot, true);
+    assert.deepEqual(await readFile(join(cwd, "waited-bare.png")), Buffer.from(data, "base64"));
+  },
+);
 nodeTest(
   "wait rejects window_absent capture/export and invalid screenshot options upfront",
   async () => {
@@ -947,7 +1095,7 @@ nodeTest(
       { windowId: 7, condition: { kind: "window_present" }, screenshotQuality: 0 },
       { windowId: 7, condition: { kind: "window_present" }, screenshotQuality: 1.1 },
       { windowId: 7, condition: { kind: "window_present" }, maxImageDimension: 128 },
-      { windowId: 7, condition: { kind: "window_present" }, maxImageDimension: 5000 },
+      { windowId: 7, condition: { kind: "window_present" }, maxImageDimension: 8193 },
     ]) {
       const result = await session.callTool("macuse_wait", invalid);
       assert.equal(result.isError, true, JSON.stringify(invalid));
@@ -1030,7 +1178,6 @@ nodeTest("drag and scroll forward modifiers and accept post-action image quality
   ];
   const { session, calls } = fixture({});
   const result = await session.callTool("macuse_act", {
-    ...approval,
     windowId: 7,
     actions,
     screenshotAfter: true,
@@ -1116,31 +1263,23 @@ nodeTest("wait forwards child-window selectors and surface element conditions", 
   );
 });
 
-nodeTest(
-  "surface waits refuse window conditions, capture and invalid targets before dispatch",
-  async () => {
-    const { session, calls } = fixture({});
-    const condition = { kind: "element_present" };
-    for (const scope of ["extras", "menus", "dock", "notifications"]) {
-      for (const invalid of [
-        ...["window_present", "window_absent", "title_contains", "document_contains"].map(
-          (kind) => ({
-            condition: { kind, text: "Fixture" },
-          }),
-        ),
-        { windowId: 7 },
-        { screenshot: true },
-        { ocr: true },
-        { saveImagePath: "surface.png" },
-        ...(scope === "dock" || scope === "notifications" ? [{ pid: 42 }, { app: "Fixture" }] : []),
-      ]) {
-        const result = await session.callTool("macuse_wait", { scope, condition, ...invalid });
-        assert.equal(result.details.macuse.outcome, "not_dispatched", JSON.stringify(invalid));
-      }
+nodeTest("surface waits refuse window conditions and invalid targets before dispatch", async () => {
+  const { session, calls } = fixture({});
+  const condition = { kind: "element_present" };
+  for (const scope of ["extras", "menus", "dock", "notifications"]) {
+    for (const invalid of [
+      ...["window_present", "window_absent", "title_contains", "document_contains"].map((kind) => ({
+        condition: { kind, text: "Fixture" },
+      })),
+      { windowId: 7 },
+      ...(scope === "dock" || scope === "notifications" ? [{ pid: 42 }, { app: "Fixture" }] : []),
+    ]) {
+      const result = await session.callTool("macuse_wait", { scope, condition, ...invalid });
+      assert.equal(result.details.macuse.outcome, "not_dispatched", JSON.stringify(invalid));
     }
-    assert.deepEqual(calls, []);
-  },
-);
+  }
+  assert.deepEqual(calls, []);
+});
 
 nodeTest("the session forwards dock, notifications, and menus surface observations", async () => {
   const { session, calls } = fixture({
@@ -1167,16 +1306,13 @@ nodeTest("the session forwards dock, notifications, and menus surface observatio
 });
 
 nodeTest(
-  "all four non-window AX scopes refuse window, display, capture, geometry, diff, and browser options",
+  "all four non-window AX scopes refuse window, display, geometry, diff, and browser options",
   async () => {
     const { session, calls } = fixture({});
     for (const scope of ["extras", "dock", "notifications", "menus"]) {
       for (const invalid of [
         { windowId: 7 },
         { displayId: 1 },
-        { screenshot: true },
-        { ocr: true },
-        { saveImagePath: "surface.png" },
         { cropRect },
         { cropRef: "e1", snapshotId: "s" },
         { annotate: true },
@@ -1215,6 +1351,7 @@ nodeTest("the session forwards surface actions with snapshotId without windowId"
   const surfaceActions = [
     [press, { type: "sleep", ms: 25 }],
     [
+      { type: "key", ref: "e3", key: "return" },
       { type: "set_value", ref: "e3", value: "Reply text" },
       { type: "set_selected_text", ref: "e3", text: "!" },
       { type: "focus_element", ref: "e3" },
@@ -1225,7 +1362,6 @@ nodeTest("the session forwards surface actions with snapshotId without windowId"
   for (const actions of surfaceActions) {
     const result = await session.callTool("macuse_act", {
       snapshotId: "surface-snapshot",
-      ...approval,
       actions,
     });
     assert.equal(result.isError, false, JSON.stringify(result.content));
@@ -1234,6 +1370,23 @@ nodeTest("the session forwards surface actions with snapshotId without windowId"
   assert.deepEqual(calls[0]?.params.actions, surfaceActions[0]);
   assert.deepEqual(calls[1]?.params.actions, surfaceActions[1]);
 });
+
+nodeTest(
+  "screen-coordinate actions forward the display for screenshot and OCR follow-ups",
+  async () => {
+    const { session, calls } = fixture({});
+    const action = { type: "click", x: 42, y: 12 };
+    for (const followUp of [{ screenshotAfter: true }, { ocrAfter: true }]) {
+      const target = { displayId: 3, ...followUp };
+      const result = await session.callTool("macuse_act", { action, ...target });
+      assert.equal(result.isError, false, JSON.stringify(result.content));
+      assert.deepEqual(calls.at(-1), {
+        method: "act",
+        params: { ...actionDefaults, actions: [action], scope: "display", ...target },
+      });
+    }
+  },
+);
 
 nodeTest(
   "observe exposes textRange and act exposes rich text and table/outline actions on plain root schemas",
@@ -1352,7 +1505,6 @@ nodeTest(
     const result = await session.callTool("macuse_act", {
       windowId: 7,
       snapshotId: "snap-1",
-      ...approval,
       actions,
     });
     assert.equal(result.isError, false, JSON.stringify(result.content));
@@ -1362,8 +1514,7 @@ nodeTest(
         params: {
           windowId: 7,
           snapshotId: "snap-1",
-          allowMutating: true,
-          safetyNote: approval.safetyNote.trim(),
+          ...actionDefaults,
           actions,
         },
       },
@@ -1392,7 +1543,6 @@ nodeTest(
       const result = await session.callTool("macuse_act", {
         windowId: 7,
         snapshotId: "snap-1",
-        ...approval,
         action: badAction,
       });
       assert.equal(result.isError, true, JSON.stringify(badAction));
@@ -1446,7 +1596,6 @@ nodeTest(
       const result = await session.callTool("macuse_act", {
         windowId: 7,
         snapshotId: "snap-1",
-        ...approval,
         action,
       });
       assert.equal(result.isError, false, JSON.stringify(result.content));
@@ -1460,7 +1609,6 @@ nodeTest(
       const result = await session.callTool("macuse_act", {
         windowId: 7,
         snapshotId: "snap-1",
-        ...approval,
         action: { type: "set_value", ref: "e4", value: "hello", verify: badVerify },
       });
       assert.equal(result.isError, true, JSON.stringify(badVerify));
@@ -1495,7 +1643,6 @@ nodeTest(
     const failed = await failure.session.callTool("macuse_act", {
       windowId: 7,
       snapshotId: "snap-1",
-      ...approval,
       action: { type: "set_value", ref: "e4", value: "100" },
     });
     assert.equal(failed.isError, true);
@@ -1555,7 +1702,7 @@ nodeTest(
   "act observeOptions applies optimized defaults and defaults snapshotId for ref options",
   async () => {
     const { session, calls } = fixture({ steps: [{ status: "ok" }] });
-    const base = { windowId: 7, snapshotId: "snap-1", ...approval, action: press };
+    const base = { windowId: 7, snapshotId: "snap-1", action: press };
 
     const axCases = [
       { compact: false },
@@ -1594,7 +1741,6 @@ nodeTest(
       { ...base, observeOptions: { cropRect }, screenshotAfter: false },
       {
         windowId: 7,
-        ...approval,
         action: { type: "key", key: "return" },
         observeOptions: { cropRef: "e2", snapshotId: "snap-1" },
       },
@@ -1629,7 +1775,7 @@ nodeTest(
   "act rejects forbidden, contradictory, and cross-field invalid observeOptions before dispatch",
   async () => {
     const { session, calls } = fixture({});
-    const base = { windowId: 7, ...approval, action: press };
+    const base = { windowId: 7, action: press };
     for (const invalid of [
       // Retargeting / forbidden keys inside observeOptions
       { ...base, observeOptions: { scope: "display" } },
@@ -1704,7 +1850,6 @@ nodeTest(
     const { session, calls } = fixture({ steps: [{ type: "sleep", status: "ok" }], settle });
     const result = await session.callTool("macuse_act", {
       snapshotId: "dock-snapshot",
-      ...approval,
       action: { type: "sleep", ms: 1 },
       settleMs: 100,
     });
@@ -1712,8 +1857,7 @@ nodeTest(
     assert.equal(calls.length, 1);
     assert.deepEqual(calls[0]?.params, {
       snapshotId: "dock-snapshot",
-      allowMutating: true,
-      safetyNote: approval.safetyNote.trim(),
+      ...actionDefaults,
       actions: [{ type: "sleep", ms: 1 }],
       settleMs: 100,
     });
@@ -1730,7 +1874,6 @@ nodeTest(
     const result = await mismatched.session.callTool("macuse_act", {
       windowId: 7,
       snapshotId: "snap-a",
-      ...approval,
       action: { type: "sleep", ms: 1 },
       observeOptions: { diffFromSnapshotId: "snap-b" },
     });
@@ -1883,7 +2026,7 @@ nodeTest(
     assert.ok(isObject(maxDepth));
     assert.equal(maxDepth.type, "integer");
     assert.equal(maxDepth.minimum, 1);
-    assert.equal(maxDepth.maximum, 60);
+    assert.equal(maxDepth.maximum, 120);
     assert.equal("default" in maxDepth, false);
 
     const { session, calls } = fixture({

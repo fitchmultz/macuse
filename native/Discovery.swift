@@ -76,7 +76,15 @@ func appAX(_ pid: pid_t) -> AXUIElement {
 enum PermissionPrompt {
   case check, firstUse, explicit
 
+  // Concurrent RPCs can come from interactive and non-interactive clients of the same daemon.
+  @TaskLocal static var request: PermissionPrompt?
+
+  static func override(_ p: Object) -> Self? {
+    (p["promptOnFirstUse"] as? Bool).map { $0 ? .firstUse : .check }
+  }
+
   static var onUse: Self {
+    if let request { return request }
     guard CommandLine.arguments.contains("--prompt-on-first-use"),
       let session = CGSessionCopyCurrentDictionary() as? [String: Any],
       session[kCGSessionOnConsoleKey as String] as? Bool == true,
@@ -115,12 +123,13 @@ enum PermissionPrompt {
 struct PermissionRequests {
   let accessibility, screenCapture, automation: PermissionPrompt
 
-  init(_ p: Object, onUse: PermissionPrompt = .check) throws {
+  init(_ p: Object, onUse: PermissionPrompt? = .onUse) throws {
     let ax = try p.flag("promptAccessibility")
     let screen = try p.flag("promptScreenCapture")
     let browser = try p.flag("promptAutomation")
     // An explicit request must not also prompt for unrelated default list fields.
-    let implicit: PermissionPrompt = ax || screen || browser ? .check : onUse
+    let implicit: PermissionPrompt = ax || screen || browser ? .check
+      : onUse.map { PermissionPrompt.override(p) ?? $0 } ?? .check
     accessibility = ax ? .explicit : p["promptAccessibility"] == nil ? implicit : .check
     screenCapture = screen ? .explicit : .check
     automation = browser ? .explicit : p["promptAutomation"] == nil ? implicit : .check
@@ -138,7 +147,7 @@ func requireAX(_ prompt: PermissionPrompt = .onUse) throws {
 }
 
 struct CGEntry {
-  let id: CGWindowID, pid: pid_t, frame: CGRect, layer: Int, zOrder: Int, onScreen: Bool
+  let id: CGWindowID, pid: pid_t, frame: CGRect, layer: Int, zOrder: Int?, onScreen: Bool
   let name: String?
   static func inventory(onlyOnScreen: Bool = false) -> [Self] {
     let info =
@@ -146,17 +155,30 @@ struct CGEntry {
         [onlyOnScreen ? .optionOnScreenOnly : .optionAll, .excludeDesktopElements], kCGNullWindowID)
       as? [Object] ?? []
     return info.enumerated().compactMap { z, item in
-      guard let pid = item[kCGWindowOwnerPID as String] as? pid_t,
-        let id = item[kCGWindowNumber as String] as? CGWindowID,
-        let raw = item[kCGWindowBounds as String] as? [String: CGFloat],
-        let frame = CGRect(dictionaryRepresentation: raw as CFDictionary),
-        let layer = item[kCGWindowLayer as String] as? Int
-      else { return nil }
-      return Self(
-        id: id, pid: pid, frame: frame, layer: layer, zOrder: z,
-        onScreen: item[kCGWindowIsOnscreen as String] as? Bool ?? false,
-        name: item[kCGWindowName as String] as? String)
+      if onlyOnScreen, item[kCGWindowAlpha as String] as? Double == 0 { return nil }
+      return parse(item, z: z)
     }
+  }
+
+  static func pinned(_ id: CGWindowID) -> Self? {
+    guard let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [Object],
+      let item = info.first(where: { $0[kCGWindowNumber as String] as? CGWindowID == id })
+    else { return nil }
+    // An including-window query has no global z-order.
+    return parse(item, z: nil)
+  }
+
+  private static func parse(_ item: Object, z: Int?) -> Self? {
+    guard let pid = item[kCGWindowOwnerPID as String] as? pid_t,
+      let id = item[kCGWindowNumber as String] as? CGWindowID,
+      let raw = item[kCGWindowBounds as String] as? [String: CGFloat],
+      let frame = CGRect(dictionaryRepresentation: raw as CFDictionary),
+      let layer = item[kCGWindowLayer as String] as? Int
+    else { return nil }
+    return Self(
+      id: id, pid: pid, frame: frame, layer: layer, zOrder: z,
+      onScreen: item[kCGWindowIsOnscreen as String] as? Bool ?? false,
+      name: item[kCGWindowName as String] as? String)
   }
 }
 struct NativeApp {
@@ -183,6 +205,7 @@ struct NativeWindow {
   let role: String?, title: String?, document: String?, frame: CGRect?
   let minimized: Bool, focused: Bool, main: Bool
   let parentWindowId: CGWindowID?, parentEl: AXUIElement?
+  var subrole: String? = nil
   var pid: pid_t { app.processIdentifier }
   var candidate: Object {
     [
@@ -196,7 +219,7 @@ struct NativeWindow {
       "processBirthToken": birth, "appName": nullable(app.localizedName),
       "bundleId": nullable(app.bundleIdentifier),
       "role": nullable(role),
-      "subrole": nullable(ax(el, kAXSubroleAttribute) as? String),
+      "subrole": nullable(subrole),
       "frame": nullable(frame?.json), "isOnScreen": nullable(cg?.onScreen),
       "zOrder": nullable(cg?.zOrder), "layer": nullable(cg?.layer),
       "isFrontmostApp": pid == NSWorkspace.shared.frontmostApplication?.processIdentifier,
@@ -249,11 +272,33 @@ func shouldIgnoreUnfilteredSurfaceFailure(
     && isKnownAXInaccessibleSystemDaemon(bundleIdentifier: bundleIdentifier)
 }
 
-struct Discovery {
-  let apps = NSWorkspace.shared.runningApplications.filter {
-    !$0.isTerminated && [.regular, .accessory].contains($0.activationPolicy)
-  }.map(NativeApp.init)
-  let cg = CGEntry.inventory()
+/// Per-request inventory. AX work never runs while the inventory lock is held.
+final class Discovery {
+  private let lock = NSLock()
+  private var inventory: [CGEntry]?
+  private var applications: [NativeApp]?
+
+  var cg: [CGEntry] {
+    lock.withLock {
+      if let inventory { return inventory }
+      let entries = CGEntry.inventory()
+      inventory = entries
+      return entries
+    }
+  }
+
+  var apps: [NativeApp] {
+    let entries = cg
+    return lock.withLock {
+      if let applications { return applications }
+      let visible = Set(entries.lazy.filter { $0.onScreen && $0.frame.isMeasurable }.map(\.pid))
+      let apps = NSWorkspace.shared.runningApplications.filter {
+        !$0.isTerminated && ($0.activationPolicy != .prohibited || visible.contains($0.processIdentifier))
+      }.map(NativeApp.init)
+      applications = apps
+      return apps
+    }
+  }
   func appCandidate(_ app: NativeApp) -> Object {
     [
       "pid": app.processIdentifier, "name": nullable(app.localizedName),
@@ -270,13 +315,15 @@ struct Discovery {
     ]) { a, _ in a }
   }
   func resolveApp(_ p: Object) throws -> NativeApp {
-    var matches = apps
+    var matches: [NativeApp]
     if p["pid"] != nil {
       let pid: pid_t = try p.integer("pid")
       guard pid > 0, kill(pid, 0) == 0 || errno == EPERM else {
         throw RPCError(.targetNotFound, "PID does not exist.")
       }
       matches = [NativeApp(pid: pid)]
+    } else {
+      matches = apps
     }
     if p["app"] != nil {
       let app = try p.string("app")
@@ -302,11 +349,29 @@ struct Discovery {
     }
     return matches[0]
   }
-  func windows(_ app: NativeApp, check: () throws -> Void = Task.checkCancellation) throws
+  func windows(for targets: [NativeApp]) -> [Result<[NativeWindow], Error>] {
+    guard targets.count > 1 else { return targets.map { app in Result { try windows(app) } } }
+    let cgPids = Set(cg.map(\.pid))
+    // A worker can finish in any order. Keep failures alongside their original PID.
+    let resultLock = NSLock()
+    var results = Array<Result<[NativeWindow], Error>>(repeating: .success([]), count: targets.count)
+    DispatchQueue.concurrentPerform(iterations: targets.count) { i in
+      let app = targets[i]
+      if app.running?.activationPolicy != .regular && !cgPids.contains(app.processIdentifier) {
+        return
+      }
+      let result = Result { try windows(app) }
+      resultLock.withLock { results[i] = result }
+    }
+    return results
+  }
+
+  func windows(
+    _ app: NativeApp, pinned: CGEntry? = nil, check: () throws -> Void = Task.checkCancellation
+  ) throws
     -> [NativeWindow]
   {
-    // Browser workers run on a dispatch queue, so they supply their own
-    // cancellation/deadline check before each potentially blocking AX read.
+    // Dispatch workers can supply a cancellation/deadline check for each blocking read.
     func checked<T>(_ read: @autoclosure () -> T) throws -> T {
       try check()
       return read()
@@ -345,46 +410,78 @@ struct Discovery {
     struct Candidate {
       let el: AXUIElement
       let role: String?
+      let id: CGWindowID?
       var parentEl: AXUIElement?
     }
     var candidates = [Candidate]()
+    var indices = [AXUIElement: Int]()
+    var windowIdsByElement = [AXUIElement: CGWindowID?]()
+    func lookup(_ el: AXUIElement) throws -> CGWindowID? {
+      if let cached = windowIdsByElement[el] { return cached }
+      let id = try checked(axWindowId(for: el))
+      windowIdsByElement.updateValue(id, forKey: el)
+      return id
+    }
     func addCandidate(_ el: AXUIElement, role: String? = nil, parentEl: AXUIElement? = nil) throws {
       try check()
       let safeParent = parentEl.flatMap { CFEqual($0, el) ? nil : $0 }
-      if let idx = candidates.firstIndex(where: { CFEqual($0.el, el) }) {
+      if let idx = indices[el] {
         if candidates[idx].parentEl == nil, let safeParent {
           candidates[idx].parentEl = safeParent
         }
         return
       }
+      indices[el] = candidates.count
       candidates.append(
         Candidate(
-          el: el, role: role ?? (ax(el, kAXRoleAttribute) as? String), parentEl: safeParent))
+          el: el, role: role ?? (ax(el, kAXRoleAttribute) as? String),
+          id: try lookup(el), parentEl: safeParent))
     }
 
-    for el in try readAppList(kAXWindowsAttribute) { try addCandidate(el) }
-    for el in try readAppList(kAXChildrenAttribute) {
+    let appWindows = try readAppList(kAXWindowsAttribute)
+    if let pinned {
+      for el in appWindows where try lookup(el) == pinned.id {
+        try addCandidate(el)
+        if let i = indices[el], candidates[i].role == kAXWindowRole {
+          let focused = try checked(axElement(a, kAXFocusedWindowAttribute))
+          return [try makeWindow(candidates[i], pinned.id, pinned, nil, focused)]
+        }
+      }
+    }
+    for el in appWindows { try addCandidate(el) }
+    for el in try readAppList(kAXChildrenAttribute) where indices[el] == nil {
       if let role = try checked(ax(el, kAXRoleAttribute)) as? String, surfaceRoles.contains(role) {
         try addCandidate(el, role: role)
       }
     }
+
+    let entries = cg.filter { $0.pid == pid }
+    let allCGIds = Set(entries.filter { $0.frame.width > 0 && $0.frame.height > 0 }.map(\.id))
 
     let topWindows = candidates.filter { $0.role == kAXWindowRole }.map(\.el)
     for win in topWindows {
       for sheet in try readOptionalList(win, "AXSheets") {
         try addCandidate(sheet, parentEl: win)
       }
-      for child in try readOptionalList(win, kAXChildrenAttribute) {
-        if let role = try checked(ax(child, kAXRoleAttribute)) as? String,
-          childSurfaceRoles.contains(role)
-        {
-          try addCandidate(child, role: role, parentEl: win)
+    }
+
+    var knownIds = Set(candidates.compactMap(\.id))
+    let hasPotentialExtraSurfaces = !allCGIds.subtracting(knownIds).isEmpty
+    if hasPotentialExtraSurfaces {
+      for win in topWindows {
+        for child in try readOptionalList(win, kAXChildrenAttribute) {
+          if let role = try checked(ax(child, kAXRoleAttribute)) as? String,
+            childSurfaceRoles.contains(role)
+          {
+            try addCandidate(child, role: role, parentEl: win)
+          }
         }
       }
     }
 
     var statusItems = [AXUIElement]()
-    if let extrasRoot = try checked(axElement(a, kAXExtrasMenuBarAttribute)),
+    if hasPotentialExtraSurfaces,
+      let extrasRoot = try checked(axElement(a, kAXExtrasMenuBarAttribute)),
       let items = try? extrasItems(under: extrasRoot, check: check)
     {
       statusItems = items
@@ -399,15 +496,16 @@ struct Discovery {
       }
     }
 
-    let entries = cg.filter { $0.pid == pid }
-    let knownIds = try Set(
-      candidates.compactMap { try checked(axWindowId(for: $0.el)) }
-        + statusItems.compactMap { try checked(axWindowId(for: $0)) })
+    knownIds = Set(candidates.compactMap(\.id))
+    for item in statusItems where indices[item] == nil {
+      if let id = try lookup(item) { knownIds.insert(id) }
+    }
     var unmatchedCG = Set(
       entries.filter { $0.onScreen && $0.frame.width > 0 && $0.frame.height > 0 }.map(\.id)
     ).subtracting(knownIds)
 
-    if !unmatchedCG.isEmpty && maxBfsDepth > 0 && maxBfsNodes > 0 {
+    if let pinned { unmatchedCG.formIntersection([pinned.id]) }
+    if !unmatchedCG.isEmpty {
       let skipRoles: Set<String> = ["AXWebArea", kAXMenuBarRole, kAXTableRole, kAXOutlineRole]
       var visited = Set<AXUIElement>()
       var queue: [(el: AXUIElement, depth: Int, ownerWindow: AXUIElement?)] = []
@@ -421,11 +519,12 @@ struct Discovery {
       while head < queue.count && !unmatchedCG.isEmpty {
         let (node, depth, ownerWindow) = queue[head]
         head += 1
-        let nodeRole = try checked(ax(node, kAXRoleAttribute)) as? String
+        let nodeRole = try indices[node].flatMap { candidates[$0].role }
+          ?? checked(ax(node, kAXRoleAttribute)) as? String
         if depth > 0 {
           if let nodeRole, surfaceRoles.contains(nodeRole) {
             try addCandidate(node, role: nodeRole, parentEl: ownerWindow)
-            if let wid = try checked(axWindowId(for: node)) {
+            if let idx = indices[node], let wid = candidates[idx].id {
               unmatchedCG.remove(wid)
               if unmatchedCG.isEmpty { break }
             }
@@ -462,10 +561,31 @@ struct Discovery {
       }
     }
 
-    let ids = try candidates.map { try checked(axWindowId(for: $0.el)) }
+    let ids = candidates.map(\.id)
     let fallback = ids.allSatisfy { $0 == nil }
-    let frames = try candidates.map { candidate in
-      try axFrame(check: check) { ax(candidate.el, $0) }
+    func makeWindow(
+      _ cand: Candidate, _ id: CGWindowID?, _ entry: CGEntry?, _ parentWindowId: CGWindowID?,
+      _ focused: AXUIElement?, frame: CGRect? = nil
+    ) throws -> NativeWindow {
+      try check()
+      var keys = [kAXSubroleAttribute, kAXTitleAttribute, kAXDocumentAttribute,
+        kAXMinimizedAttribute, kAXMainAttribute]
+      if frame == nil { keys += [kAXPositionAttribute, kAXSizeAttribute] }
+      let values = AXBatch(cand.el, keys)
+      return NativeWindow(
+        app: app, birth: birth, el: cand.el, id: id, cg: entry, role: cand.role,
+        title: values[kAXTitleAttribute] as? String,
+        document: values[kAXDocumentAttribute] as? String, frame: frame ?? values.frame,
+        minimized: values[kAXMinimizedAttribute] as? Bool ?? false,
+        focused: focused.map { CFEqual($0, cand.el) } ?? false,
+        main: values[kAXMainAttribute] as? Bool ?? false,
+        parentWindowId: parentWindowId, parentEl: cand.parentEl,
+        subrole: values[kAXSubroleAttribute] as? String)
+    }
+    let frames = try candidates.map { candidate -> CGRect? in
+      guard fallback else { return nil }
+      try check()
+      return AXBatch(candidate.el, [kAXPositionAttribute, kAXSizeAttribute]).frame
     }
     var resolvedIds = [CGWindowID?](repeating: nil, count: candidates.count)
     for index in candidates.indices {
@@ -488,27 +608,16 @@ struct Discovery {
     for (index, cand) in candidates.enumerated() {
       try check()
       let id = resolvedIds[index]
-      let parentWindowId: CGWindowID? = cand.parentEl.flatMap { parent in
-        if let pIdx = candidates.firstIndex(where: { CFEqual($0.el, parent) }) {
-          return resolvedIds[pIdx]
-        }
-        return axWindowId(for: parent)
-      }
+      if let pinned, id != pinned.id { continue }
+      let parentWindowId = cand.parentEl.flatMap { indices[$0] }.flatMap { resolvedIds[$0] }
       if let role = cand.role, childSurfaceRoles.contains(role) {
         guard let id else { continue }
         if let parentWindowId, id == parentWindowId { continue }
         if windowIds.contains(id) { continue }
       }
       results.append(
-        NativeWindow(
-          app: app, birth: birth, el: cand.el, id: id, cg: entries.first { $0.id == id },
-          role: cand.role,
-          title: try checked(ax(cand.el, kAXTitleAttribute)) as? String,
-          document: try checked(ax(cand.el, kAXDocumentAttribute)) as? String, frame: frames[index],
-          minimized: try checked(ax(cand.el, kAXMinimizedAttribute)) as? Bool ?? false,
-          focused: focused.map { CFEqual($0, cand.el) } ?? false,
-          main: try checked(ax(cand.el, kAXMainAttribute)) as? Bool ?? false,
-          parentWindowId: parentWindowId, parentEl: cand.parentEl))
+        try makeWindow(cand, id, entries.first { $0.id == id }, parentWindowId, focused,
+          frame: frames[index]))
     }
     return results
   }
@@ -582,8 +691,9 @@ struct Discovery {
   {
     try requireAX()
     let id: CGWindowID? = try p["windowId"] == nil ? nil : p.integer("windowId")
-    var targets = apps
-    if let id, let owner = cg.first(where: { $0.id == id })?.pid {
+    let targets: [NativeApp]
+    let pinned = id.flatMap { CGEntry.pinned($0) }
+    if let owner = pinned?.pid ?? id.flatMap({ wid in cg.first { $0.id == wid }?.pid }) {
       if p["pid"] != nil, try p.integer("pid", as: pid_t.self) != owner {
         throw RPCError(.targetChanged, "Window belongs to another PID.")
       }
@@ -596,7 +706,8 @@ struct Discovery {
       }
     } else if p["pid"] != nil || p["app"] != nil {
       targets = [try resolveApp(p)]
-    } else if let id {
+    } else if id != nil {
+      targets = apps
       if childRole == nil, !cg.isEmpty {
         throw RPCError(.targetNotFound, "No matching window. Use list to inspect windows.")
       }
@@ -605,9 +716,12 @@ struct Discovery {
     }
     var matches = [NativeWindow]()
     var unavailable = [Object]()
-    for app in targets {
+    let inventories = targets.count == 1
+      ? [Result { try windows(targets[0], pinned: childRole == nil ? pinned : nil) }]
+      : windows(for: targets)
+    for (app, inventory) in zip(targets, inventories) {
       let found: [NativeWindow]
-      do { found = try windows(app) } catch let e as RPCError {
+      do { found = try inventory.get() } catch let e as RPCError {
         if targets.count == 1 { throw e }
         if !isSilentSystemDaemon(app, axError: e.axError) {
           unavailable.append(["pid": app.processIdentifier, "error": e.json])

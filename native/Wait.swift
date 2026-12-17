@@ -55,6 +55,7 @@ struct WaitProbe {
   var matchedIndex: Int?
   var timedOut = false
   var postMatch: WaitPostMatch?
+  var waitPrefix: [AXUIElement: AXBatch]?
   var watches: [AXWatch] = []
   var watchLifecycle = false
   var pid: pid_t?
@@ -236,7 +237,7 @@ func surfaceWaitProbe(
     if let visitedCount = winner.match.visitedCount {
       probe.observation["visitedCount"] = visitedCount
     }
-    if try scanParams.flag("includeAx", true) {
+    if try scanParams.flag("includeAx", true) || scanParams.flag("screenshot") || scanParams.flag("ocr") {
       var observeParams = scanParams
       var reuseScan = scan
       if let ownerPid = winner.refOwnerPid, (scope == .extras || scope == .menus),
@@ -307,6 +308,13 @@ func surfaceWaitProbe(
     probe.watchLifecycle = true
   }
   return probe
+}
+
+private func canReuseWindowScan(_ target: Object) throws -> Bool {
+  guard try target.flag("includeAx", true) else { return false }
+  return ["includeBrowserMetadata", "enableManualAX", "rootRef", "diffFromSnapshotId",
+    "textRange", "cropRef", "cropRect", "annotate", "screenshot", "ocr", "saveImagePath"]
+    .allSatisfy { target[$0] == nil || (target[$0] as? Bool) == false }
 }
 
 private struct WindowBranchWin {
@@ -453,7 +461,7 @@ private struct WindowBranchWin {
       } else {
         multi = try await waitMatchAny(
           indexed, in: w, indexCap: cap, deadline: deadline, now: now,
-          lazyWebWakeUntil: &lazyWebWakeUntil)
+          lazyWebWakeUntil: &lazyWebWakeUntil, retainPrefix: canReuseWindowScan(target))
       }
       treeResult = multi
       if deadline != nil && multi.truncatedReasons.contains(.timeout) {
@@ -498,6 +506,7 @@ private struct WindowBranchWin {
     if let window = win.window,
       try target.flag("includeAx", true) || target.flag("screenshot") || target.flag("ocr")
     {
+      if win.branch.childRole == nil { probe.waitPrefix = treeResult?.prefix }
       probe.postMatch = .window(
         window: window, target: target, childRole: win.branch.childRole, element: win.match?.el)
     }
@@ -667,6 +676,7 @@ func waitFallbackPollMs(intervalMs: Int, explicitInterval: Bool, hasAXWatches: B
   var nextEventProbe: ContinuousClock.Instant?
 
   while true {
+    try Task.checkCancellation()
     let revision = wake.revision
     var probe: WaitProbe
     if let surface {
@@ -685,8 +695,11 @@ func waitFallbackPollMs(intervalMs: Int, explicitInterval: Bool, hasAXWatches: B
         switch postMatch {
         case .surface(let scope, let observeParams, let scan, let element):
           do {
-            let fresh = try (scan ?? scanSurface(scope, observeParams)).observation.withAXText()
+            let fresh = try await (scan ?? scanSurface(scope, observeParams))
+              .observationWithCapture(observeParams)
             try probe.attach(fresh, element: element, store: store)
+          } catch is CancellationError {
+            throw CancellationError()
           } catch { probe.observation["error"] = errorFor(error).json }
         case .window(let window, let baseTarget, let childRole, let element):
           do {
@@ -696,8 +709,14 @@ func waitFallbackPollMs(intervalMs: Int, explicitInterval: Bool, hasAXWatches: B
               observeTarget["windowId"] = window.id
               observeTarget["pid"] = window.pid
             }
-            try probe.attach(
-              await observe(observeTarget, store, pinned: window), element: element, store: store)
+            let pending: PendingObservation
+            if try canReuseWindowScan(observeTarget) {
+              pending = try await snapshot(
+                observeTarget, window, store, waitPrefix: probe.waitPrefix).withAXText()
+            } else {
+              pending = try await observe(observeTarget, store, pinned: window)
+            }
+            try probe.attach(pending, element: element, store: store)
           } catch is CancellationError {
             throw CancellationError()
           } catch { probe.observation["error"] = errorFor(error).json }

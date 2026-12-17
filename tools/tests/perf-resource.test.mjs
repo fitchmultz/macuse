@@ -1,15 +1,84 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import { registerHooks } from "node:module";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import {
+  SessionManager,
+  formatDimensionNote,
+  resizeImage as resize,
+} from "@earendil-works/pi-coding-agent";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { terminateHelperPid } from "../../lib/helper-bundle.mjs";
 import { macuseImageIndex, restoreMacuseImages } from "../../lib/pi-images.mjs";
 
 const model = { id: "gpt-5", api: "openai-responses", input: ["text", "image"] };
+
+export { convertToPng, formatDimensionNote } from "@earendil-works/pi-coding-agent";
+export const resizeImage = nodeTest.mock.fn(resize);
+
+async function countedImageIndex() {
+  const url = new URL("../../lib/pi-images.mjs?count-resizes", import.meta.url).href;
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      return context.parentURL === url && specifier === "@earendil-works/pi-coding-agent"
+        ? { url: import.meta.url, shortCircuit: true }
+        : next(specifier, context);
+    },
+  });
+  try {
+    /** @returns {Promise<typeof import("../../lib/pi-images.mjs")>} */
+    const load = () => import(url);
+    const images = await load();
+    return images.macuseImageIndex();
+  } finally {
+    hooks.deregister();
+  }
+}
+
+nodeTest("message_end and context verify the same resized screenshot only once", async () => {
+  const index = await countedImageIndex();
+  const sm = SessionManager.inMemory();
+  const data =
+    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAC0lEQVR4nGNgQAcAABIAAXfx+gAAAAAASUVORK5CYII=";
+  const profile = { maxWidth: 1, maxHeight: 1 };
+  const resized = await resize(Buffer.from(data, "base64"), "image/png", profile);
+  assert.ok(resized?.wasResized === true);
+  const original = { type: "image", mimeType: "image/png", data };
+  /** @type {Parameters<typeof sm.appendMessage>[0]} */
+  const message = {
+    role: "toolResult",
+    toolName: "macuse_observe",
+    toolCallId: "image",
+    timestamp: 1,
+    isError: false,
+    content: [
+      { type: "image", mimeType: resized.mimeType, data: resized.data },
+      { type: "text", text: formatDimensionNote(resized) ?? "" },
+    ],
+    details: { macuse: { originalContent: [original] } },
+  };
+  await index.messageEnd(message, profile);
+  assert.equal(resizeImage.mock.callCount(), 1);
+  sm.appendMessage(message);
+  const selected = await index.select(sm, [message], profile);
+  assert.equal(selected.get("image"), message);
+  assert.deepEqual(message.details, {
+    macuse: {
+      originalImages: [{ index: 0, ...original }],
+      originalText: "",
+      originalResizeOptions: profile,
+    },
+  });
+  assert.equal(resizeImage.mock.callCount(), 1);
+  index.reset();
+  const resumed = SessionManager.inMemory();
+  resumed.appendMessage(structuredClone(message));
+  await index.select(resumed, [message], profile);
+  assert.equal(resizeImage.mock.callCount(), 2, "rehydrated bytes must be verified again");
+});
 
 /** @param {number} pid */
 function isAlive(pid) {
@@ -217,5 +286,13 @@ nodeTest(
       "earliest retained entry must stay for prefix cache",
     );
     assert.equal(selected.has("call_69"), true);
+    const payload = {
+      get input() {
+        return assert.fail(
+          "Unchanged screenshots have no originals to restore; skip the provider input",
+        );
+      },
+    };
+    assert.equal(restoreMacuseImages(payload, selected, model), undefined);
   },
 );

@@ -18,4 +18,5 @@ export function saveImage(
   cwd: string,
   saveImagePath: string,
   image: ScreenshotImage,
+  overwrite?: boolean,
 ): Promise<SavedImage>;

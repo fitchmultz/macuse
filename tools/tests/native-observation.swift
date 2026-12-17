@@ -6,6 +6,8 @@ import Carbon.HIToolbox
     try await SetValueTest.run()
     try await WaitConditionsTest.run()
     try await checkPermissionPrompts()
+    try await checkInputRouting()
+    try await checkShortcutCancellation()
     checkDisplayRects()
     checkAXLines()
     try checkElementProcessPins()
@@ -25,11 +27,20 @@ import Carbon.HIToolbox
   }
 
   private static func checkPermissionPrompts() async throws {
-    let diagnostic = try PermissionRequests([:])
+    let diagnostic = try PermissionRequests(["promptOnFirstUse": true], onUse: nil)
     precondition(diagnostic.accessibility == .check && diagnostic.screenCapture == .check
       && diagnostic.automation == .check)
     let windows = try PermissionRequests([:], onUse: .firstUse)
     precondition(windows.accessibility == .firstUse && windows.screenCapture == .check)
+    for enabled in [false, true] {
+      let params: Object = ["promptOnFirstUse": enabled]
+      let expected: PermissionPrompt = enabled ? .firstUse : .check
+      let prompts = try PermissionRequests(params, onUse: enabled ? .check : .firstUse)
+      precondition(prompts.accessibility == expected && prompts.automation == expected)
+      PermissionPrompt.$request.withValue(PermissionPrompt.override(params)) {
+        precondition(PermissionPrompt.onUse == expected)
+      }
+    }
     let suppressed = try PermissionRequests(
       ["promptAccessibility": false, "promptAutomation": false], onUse: .firstUse)
     precondition(suppressed.accessibility == .check && suppressed.automation == .check)
@@ -74,6 +85,55 @@ import Carbon.HIToolbox
       }
     }
     print("Passed offline first-use permission checks")
+  }
+
+  @MainActor private static func checkInputRouting() async throws {
+    precondition(systemKeyCode(["key": "volume_up"]) != nil)
+    precondition(systemKeyCode(["key": "volume_up", "keyCode": 0]) == nil)
+    for kind in ["window_focus", "app_activate", "launch_app", "open_url", "open_file"] {
+      let dispatch = ActionDispatch()
+      do {
+        _ = try await dispatchAction(
+          kind, ["allowFocus": false, "activate": true], nil, SnapshotStore(), dispatch
+        ) { _ in }
+        preconditionFailure("Unexpected activation: \(kind)")
+      } catch let error as RPCError {
+        precondition(error.code == .focusRequired && !dispatch.sent)
+      }
+    }
+    for option in ["screenshotAfter", "ocrAfter"] {
+      let p: Object = ["displayId": 42, option: true]
+      let plan = try ActObservePlan(p)
+      let obs = plan.buildObserveParams(topParams: p, target: p, surface: nil, priorWindow: nil)
+      precondition(obs["scope"] as? String == "display" && obs["displayId"] as? Int == 42)
+      precondition(obs["includeAx"] as? Bool == false)
+      let pinned = plan.buildObserveParams(
+        topParams: p, target: ["displayId": 42, "windowId": 1], surface: nil, priorWindow: nil)
+      precondition(pinned["scope"] as? String == "window" && pinned["displayId"] == nil)
+    }
+  }
+
+  private static func checkShortcutCancellation() async throws {
+    let ready = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: ready) }
+    let child = Process()
+    child.executableURL = URL(fileURLWithPath: "/bin/sh")
+    child.arguments = ["-c", #"trap '' TERM; : > "$1"; exec /bin/sleep 5"#, "test", ready.path]
+    let task = Task { try await Shortcut.execute(child, stage: nil) }
+    let deadline = ContinuousClock.now + .seconds(2)
+    while !FileManager.default.fileExists(atPath: ready.path) {
+      precondition(ContinuousClock.now < deadline, "Child failed to start")
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    task.cancel()
+    do {
+      _ = try await task.value
+      preconditionFailure("Cancelled child reported success")
+    } catch let error as RPCError {
+      precondition(error.code == .unknownOutcome)
+      precondition(!child.isRunning && child.terminationStatus == SIGKILL)
+      precondition(kill(child.processIdentifier, 0) == -1 && errno == ESRCH)
+    }
   }
 
   private static func printObserveOptionKeys() throws {
@@ -660,6 +720,10 @@ import Carbon.HIToolbox
     precondition(!scan.admit(AXUIElementCreateApplication(4001), depth: 1))
     precondition(scan.truncated && scan.result(document: nil)["url"] is NSNull)
     precondition(scan.result(document: "https://example.com/")["urlSource"] as? String == "AXDocument")
+    var expiredTabs = BrowserScan(maxDepth: 1, maxElements: 1, deadline: .now)
+    expiredTabs.roleTabs = [AXUIElementCreateApplication(getpid())]
+    let partial = expiredTabs.result(document: nil)
+    precondition(partial["truncated"] as? Bool == true && (partial["tabs"] as? [Object])?.isEmpty == true)
 
     let frame = CGRect(x: -1210, y: 88, width: 1024, height: 768)
     let target = BrowserWindowSignature(index: 2, bounds: frame, url: "https://example.com/", title: "Example")
@@ -672,9 +736,11 @@ import Carbon.HIToolbox
       index: 2, bounds: frame.offsetBy(dx: 1, dy: -1), url: target.url, title: target.title)
     let match = try correlatedBrowserWindow(target, [otherTab, rounded])
     precondition(match == 1)
+    let differentIndex = try correlatedBrowserWindow(target, [firstOnScreen, moved, otherTab, renamed])
+    precondition(differentIndex == 0)
     do {
-      _ = try correlatedBrowserWindow(target, [firstOnScreen, moved, otherTab, renamed])
-      preconditionFailure("A changed index, bounds, URL or title must refuse correlation.")
+      _ = try correlatedBrowserWindow(target, [moved, otherTab, renamed])
+      preconditionFailure("Changed bounds, URL or title must refuse correlation.")
     } catch let error as RPCError {
       precondition(error.code == .targetChanged)
     }
@@ -723,8 +789,8 @@ import Carbon.HIToolbox
       title: "Google Chrome - Example", nativeTitle: nil)
     let rtlMatch = try correlatedBrowserWindow(chromiumRtlAX, [otherTab, nativeCandidate])
     precondition(rtlMatch == 1)
-    // Browser scripting work budget caps at 4s (30s for consent prompt) and honors remaining
-    // request-wide timeoutMs budget across multi-step batches.
+    // Browser scripting defaults to 4s without a deadline. With one, use the remaining
+    // request-wide budget across multi-step batches. Consent prompts cap at 30s.
     let t0 = DispatchTime(uptimeNanoseconds: 10_000_000_000)
     precondition(browserWorkBudgetMs(prompt: false, requestDeadline: nil, now: t0) == 4_000)
     precondition(browserWorkBudgetMs(prompt: true, requestDeadline: nil, now: t0) == 30_000)
@@ -743,7 +809,7 @@ import Carbon.HIToolbox
         == 300)
     precondition(
       browserWorkBudgetMs(
-        prompt: false, requestDeadline: requestWorkDeadline(10_000, now: t0), now: t0) == 4_000)
+        prompt: false, requestDeadline: requestWorkDeadline(10_000, now: t0), now: t0) == 9_500)
     let (expiredResult, expiredSent) = await browserWork(
       requestDeadline: DispatchTime.now() - .milliseconds(10)
     ) { _ in
