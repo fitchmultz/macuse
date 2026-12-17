@@ -27,12 +27,19 @@ struct FocusState {
   }
 
   func change(to next: FocusState) -> FocusChange {
-    if pid != next.pid || window != next.window { return FocusChange(any: true, user: true) }
+    // A missing ID changes the legacy snapshot but doesn't prove the user moved.
+    let appDiff = pid != next.pid, windowDiff = window != next.window
+    if (appDiff && pid != nil && next.pid != nil)
+      || (windowDiff && window != nil && next.window != nil)
+    {
+      return FocusChange(any: true, user: true)
+    }
     let local = target == next.target && targetWindow != next.targetWindow
-    // Missing keyboard evidence cannot confirm a background-only change.
-    guard let recipient, let other = next.recipient else { return FocusChange(any: local, user: nil) }
-    let moved = !CFEqual(recipient, other)
-    return FocusChange(any: local || moved, user: moved)
+    let any = appDiff || windowDiff || local
+    guard let recipient, let other = next.recipient else { return FocusChange(any: any, user: nil) }
+    if !CFEqual(recipient, other) { return FocusChange(any: true, user: true) }
+    let complete = !appDiff && !windowDiff && pid != nil && window != nil
+    return FocusChange(any: any, user: complete ? false : nil)
   }
 }
 

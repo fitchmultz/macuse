@@ -141,7 +141,7 @@ import Carbon.HIToolbox
     precondition(JSONSerialization.isValidJSONObject(other) && other.count == 4)
 
     func state(
-      _ recipient: AXUIElement?, window: CGWindowID = 7, background: CGWindowID? = nil
+      _ recipient: AXUIElement?, window: CGWindowID? = 7, background: CGWindowID? = nil
     ) -> FocusState {
       focusState(background == nil ? pid : pid + 1, frontmost: front) { _, frontmost in
         frontmost ? (window, recipient) : (background, nil)
@@ -154,6 +154,20 @@ import Carbon.HIToolbox
     precondition(a.change(to: state(nil)) == FocusChange(any: false, user: nil))
     precondition(a.change(to: b) == user)
     precondition(a.change(to: state(field, window: 8)) == user)
+    let noWindow = state(field, window: nil)
+    let noApp = focusState(nil, frontmost: nil)
+    let missing = FocusChange(any: true, user: nil)
+    for sample in [noWindow, noApp] {
+      var recovery = BatchFocus()
+      precondition(recovery.record(a, sample) == missing)
+      precondition(recovery.record(sample, a) == missing && recovery.change == missing)
+      precondition(sample.change(to: sample) == FocusChange(any: false, user: nil))
+    }
+    precondition(noWindow.change(to: noApp) == missing)
+    precondition(noWindow.change(to: state(otherField, window: nil)) == user)
+    let otherApp = FocusState(
+      pid: pid + 1, app: nil, window: nil, recipient: nil, target: nil, targetWindow: nil)
+    precondition(noWindow.change(to: otherApp) == user)
     let background = state(field, background: 12)
     precondition(background.change(to: state(otherField, background: 12)) == user)
     precondition(background.change(to: state(field, background: 13)) == local)

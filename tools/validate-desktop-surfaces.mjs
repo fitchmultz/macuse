@@ -47,11 +47,15 @@ function checkSheetFocus(live, steps) {
     assert.equal(result.dispatched, true);
     assert.ok(isObject(result.focusBefore) && isObject(result.focusAfter));
     assert.equal(typeof result.focusChanged, "boolean");
-    if (
-      result.focusBefore.frontmostPid !== result.focusAfter.frontmostPid ||
-      result.focusBefore.frontmostWindowId !== result.focusAfter.frontmostWindowId
-    ) {
-      assert.equal(result.userFocusChanged, true);
+    for (const key of ["frontmostPid", "frontmostWindowId"]) {
+      const before = result.focusBefore[key];
+      const after = result.focusAfter[key];
+      if (![before, after].every(Number.isInteger)) {
+        // A different keyboard recipient or another sample can still prove a move.
+        assert.ok(result.userFocusChanged === null || result.userFocusChanged === true);
+      } else if (before !== after) {
+        assert.equal(result.userFocusChanged, true);
+      }
     }
     if (result.focusChanged === false) {
       assert.deepEqual(result.focusAfter, result.focusBefore);
