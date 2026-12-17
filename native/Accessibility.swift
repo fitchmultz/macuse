@@ -36,10 +36,11 @@ struct AXBatch {
   static let geometry = [kAXPositionAttribute, kAXSizeAttribute]
   static let menuKeys = [kAXMenuItemCmdCharAttribute, kAXMenuItemCmdModifiersAttribute,
     kAXMenuItemCmdVirtualKeyAttribute, kAXMenuItemCmdGlyphAttribute]
-  static let labels = [kAXTitleAttribute, kAXDescriptionAttribute, "AXAttributedDescription",
-    kAXIdentifierAttribute, kAXEnabledAttribute]
+  static let textLabels = [kAXTitleAttribute, kAXDescriptionAttribute, "AXAttributedDescription",
+    kAXIdentifierAttribute]
+  static let labels = textLabels + [kAXEnabledAttribute]
   let el: AXUIElement
-  private var values: [String: (AXError, CFTypeRef?)] = [:]
+  private var values: [String: (code: AXError, slotFailure: Bool, value: CFTypeRef?)] = [:]
 
   init(_ el: AXUIElement, _ keys: [String]) {
     self.el = el
@@ -51,27 +52,37 @@ struct AXBatch {
     if missing.isEmpty || Task.isCancelled { return }
     var raw: CFArray?
     let rc = AXUIElementCopyMultipleAttributeValues(el, missing as CFArray, [], &raw)
-    guard rc == .success, let items = raw as? [CFTypeRef], items.count == missing.count else {
-      for key in missing { values[key] = (rc == .success ? .failure : rc, nil) }
+    merge(missing, raw as? [CFTypeRef], status: rc)
+  }
+
+  mutating func merge(_ keys: [String], _ items: [CFTypeRef]?, status: AXError = .success) {
+    guard status == .success, let items, items.count == keys.count else {
+      for key in keys { values[key] = (status == .success ? .failure : status, false, nil) }
       return
     }
-    for (key, item) in zip(missing, items) {
+    for (key, item) in zip(keys, items) {
       if CFGetTypeID(item) == CFNullGetTypeID() {
-        values[key] = (.noValue, nil)
+        values[key] = (.noValue, false, nil)
       } else if CFGetTypeID(item) == AXValueGetTypeID(), AXValueGetType(item as! AXValue) == .axError {
         var error = AXError.failure
-        _ = AXValueGetValue(item as! AXValue, .axError, &error)
-        values[key] = (error, nil)
+        let decoded = AXValueGetValue(item as! AXValue, .axError, &error)
+        values[key] = (error, decoded && error == .failure, nil)
       } else {
-        values[key] = (.success, item)
+        values[key] = (.success, false, item)
       }
     }
   }
 
-  subscript(_ key: String) -> CFTypeRef? { values[key]?.1 }
+  subscript(_ key: String) -> CFTypeRef? { values[key]?.value }
+
+  func checkSelectorMetadata(_ key: String) throws {
+    // AppKit can advertise optional attributes with no usable value. Only ignore
+    // a per-slot failure here; keep the original subrole error for canReadValue.
+    if values[key]?.slotFailure != true { _ = try checked(key) }
+  }
 
   func checked(_ key: String) throws -> CFTypeRef? {
-    let (rc, value) = values[key] ?? (.noValue, nil)
+    guard let (rc, _, value) = values[key] else { return nil }
     if rc == .noValue || rc == .attributeUnsupported { return nil }
     guard rc == .success else {
       throw RPCError(rc == .apiDisabled ? .permissionDenied : .actionFailed,
@@ -81,7 +92,7 @@ struct AXBatch {
   }
 
   func optional(_ key: String) throws -> CFTypeRef? {
-    let (rc, value) = values[key] ?? (.noValue, nil)
+    guard let (rc, _, value) = values[key] else { return nil }
     if rc == .apiDisabled {
       throw RPCError(.permissionDenied, "Reading \(key) returned AX error \(rc.rawValue).", axError: rc)
     }
@@ -92,7 +103,7 @@ struct AXBatch {
   var subrole: String? { self[kAXSubroleAttribute] as? String }
   var secure: Bool { isSecureAXRole(role, subrole) }
   var canReadValue: Bool {
-    guard role != nil, !secure, let error = values[kAXSubroleAttribute]?.0 else { return false }
+    guard role != nil, !secure, let error = values[kAXSubroleAttribute]?.code else { return false }
     return error == .success || error == .attributeUnsupported || error == .noValue
   }
   var scalar: Any? {
@@ -518,6 +529,9 @@ struct WindowSnapshot {
     return e
   }
   fileprivate func validateMembership(_ el: AXUIElement, _ w: NativeWindow) throws {
+    try Self.validateMembership(el, w, menuBar: menuBar)
+  }
+  private static func validateMembership(_ el: AXUIElement, _ w: NativeWindow, menuBar: AXUIElement?) throws {
     let belongs: Bool
     if let menuBar {
       guard let live = axElement(appAX(w.pid), kAXMenuBarAttribute), CFEqual(live, menuBar) else {
@@ -544,7 +558,15 @@ struct WindowSnapshot {
   {
     try validate(w)
     let e = try element(ref)
-    let live = AXBatch(e.el, AXBatch.identity + [kAXEnabledAttribute])
+    try Self.validateElement(e, w, menuBar: menuBar, enabledRequired: enabledRequired)
+    return e
+  }
+  static func validateElement(
+    _ e: StoredElement, _ w: NativeWindow, menuBar: AXUIElement? = nil, enabledRequired: Bool,
+    selector: LiveActionRef? = nil
+  ) throws {
+    var live = AXBatch(e.el, AXBatch.identity + [kAXEnabledAttribute])
+    try selector?.recheck(&live)
     let enabled = live[kAXEnabledAttribute] as? Bool
     guard e.hasLiveProcess(hostPid: w.pid), live.role == e.role,
       enabled == e.enabled || (e.enabled == false && enabled == true),
@@ -552,11 +574,10 @@ struct WindowSnapshot {
     else {
       throw RPCError(.targetChanged, "Element process, role, security or enabled state changed.")
     }
-    try validateMembership(e.el, w)
+    try validateMembership(e.el, w, menuBar: menuBar)
     if enabledRequired && enabled == false {
       throw RPCError(.unsupportedAction, "Element is disabled.")
     }
-    return e
   }
   func validateCropRefPreDispatch(_ ref: String, _ w: NativeWindow) throws {
     guard menuBar == nil else {
@@ -1186,6 +1207,8 @@ struct Tree {
   let hostPid: pid_t
   private var remoteBirths = [pid_t: String?]()
   let waitPredicates: [IndexedWaitPredicate]
+  let liveRef: LiveActionRef?
+  var liveMatches = [StoredElement]()
   var waitIndexCap: Int
   var waitMatches = [Int: WaitMatch]()
   var waitEliminated = Set<Int>()
@@ -1201,12 +1224,18 @@ struct Tree {
     marks = [ScreenshotMark]()
   var focusedRef: String?, truncation = TruncationTracker(), emptyWebArea = false,
     sawPopulatedWebArea = false, sawBrowserChrome = false, lazyWebPending = false
+  private var refreshEmptyWebArea: ((AXUIElement) -> AXBatch)?
+  private var rendererReady: Bool {
+    guard refreshEmptyWebArea != nil else { return sawPopulatedWebArea }
+    return (sawPopulatedWebArea || emptyWebArea) && !lazyWebPending
+  }
   var truncated: Bool { truncation.isTruncated }
   var truncatedReasons: [TruncationReason] { truncation.reasons }
   var visitedCount: Int { seen.count }
-  var hasWaitPredicates: Bool { !waitPredicates.isEmpty }
+  var hasWaitPredicates: Bool { liveRef != nil || !waitPredicates.isEmpty }
   var hasUndecidedWaitPredicate: Bool {
-    waitPredicates.contains { entry in
+    if liveRef != nil { return liveMatches.count < 2 }
+    return waitPredicates.contains { entry in
       entry.index < waitIndexCap
         && waitMatches[entry.index] == nil
         && !waitEliminated.contains(entry.index)
@@ -1219,7 +1248,7 @@ struct Tree {
   init(
     projection: AXProjection, focused: AXUIElement?, menu: Bool, renderLines: Bool,
     markWindow: (root: AXUIElement, origin: CGPoint)?, hostPid: pid_t,
-    predicate: WaitPredicate? = nil,
+    predicate: WaitPredicate? = nil, liveRef: LiveActionRef? = nil,
     waitPredicates: [IndexedWaitPredicate]? = nil,
     waitIndexCap: Int = Int.max,
     refOffset: Int = 0, maxRecords: Int? = nil, visitLimit: Int? = nil,
@@ -1235,11 +1264,12 @@ struct Tree {
     let predicates =
       waitPredicates ?? predicate.map { [IndexedWaitPredicate(index: 0, predicate: $0)] } ?? []
     self.waitPredicates = predicates
+    self.liveRef = liveRef
     self.waitIndexCap = waitIndexCap
     self.refOffset = refOffset
     self.maxRecords = maxRecords ?? projection.maxElements
     self.visitLimit =
-      visitLimit ?? projection.effectiveVisitLimit(hasPredicate: !predicates.isEmpty)
+      visitLimit ?? projection.effectiveVisitLimit(hasPredicate: liveRef != nil || !predicates.isEmpty)
     self.deadline = deadline
     self.now = now
   }
@@ -1284,7 +1314,7 @@ struct Tree {
       truncation.record(.axError)
       return
     }
-    let children = base.children(truncation: &truncation)
+    var children = base.children(truncation: &truncation)
     let inWeb = web || role == "AXWebArea"
     if role == "AXTabGroup" || role == "AXTab" || role == "AXTabButton"
       || (!inWeb && role == kAXToolbarRole)
@@ -1292,6 +1322,16 @@ struct Tree {
       sawBrowserChrome = true
     }
     if role == "AXWebArea" {
+      if children.isEmpty, let refreshEmptyWebArea {
+        // Chromium initially publishes an empty placeholder. Read children again
+        // alongside AXLoaded: the renderer may have appeared since the first read.
+        let refreshed = refreshEmptyWebArea(el)
+        guard !expired() else { return }
+        children = refreshed.children(truncation: &truncation)
+        if children.isEmpty && refreshed[kAXLoadedAttribute] as? Bool != true {
+          lazyWebPending = true
+        }
+      }
       if children.isEmpty {
         emptyWebArea = true
       } else {
@@ -1299,7 +1339,7 @@ struct Tree {
       }
     }
     let isTableOrOutline = role == kAXTableRole || role == kAXOutlineRole
-    let tableSelectable = isTableOrOutline && isSettable(el, kAXSelectedRowsAttribute)
+    let tableSelectable = liveRef == nil && isTableOrOutline && isSettable(el, kAXSelectedRowsAttribute)
     let childSelectableRows = isTableOrOutline ? tableSelectable : selectableRows
     let visible = project(
       el, role: role, inWeb: inWeb, childCount: children.count, indent: indent,
@@ -1322,6 +1362,17 @@ struct Tree {
     indent: Int, selectableRows: Bool, base: AXBatch? = nil, tableSelectable: Bool = false
   ) -> Bool {
     var attrs = base ?? AXBatch(el, AXBatch.identity)
+    if let liveRef {
+      // Lookup needs neither presentation attributes nor a retained snapshot.
+      do {
+        if try liveRef.matches(&attrs) {
+          liveMatches.append(StoredElement(
+            el: el, role: role, enabled: attrs[kAXEnabledAttribute] as? Bool, secure: attrs.secure,
+            inWebArea: inWeb, hostPid: hostPid, remoteBirths: &remoteBirths))
+        }
+      } catch { truncation.record(.axError) }
+      return false
+    }
     defer { waitPrefix?[el] = attrs }
     let candidates = waitPredicates.filter { entry in
       entry.index < waitIndexCap && waitMatches[entry.index] == nil
@@ -1538,7 +1589,7 @@ func wakeLazyWebAccessibility(pid: pid_t) -> Bool {
 
 extension Tree {
   func shouldRetryLazyWebAX(lazyHost: Bool) -> Bool {
-    lazyHost && !sawPopulatedWebArea
+    lazyHost && !rendererReady
       && !truncatedReasons.contains(.timeout)
       && (!hasWaitPredicates || hasUndecidedWaitPredicate)
   }
@@ -1556,30 +1607,37 @@ extension Tree {
     root: AXUIElement, window: NativeWindow, web: Bool, manual: Bool,
     lazyWebWakeUntil: inout ContinuousClock.Instant?,
     isLazyHost: (NativeApp) -> Bool = supportsLazyWebAccessibility,
+    readEmptyWebArea: @escaping (AXUIElement) -> AXBatch = {
+      AXBatch($0, [kAXLoadedAttribute, kAXChildrenAttribute])
+    },
     wakeLazyAX: (pid_t) async -> Bool = { pid in
       await AXWorker.run { wakeLazyWebAccessibility(pid: pid) } ?? false
     }
   ) async throws -> Self {
     let lazyHost = !menu && window.role == kAXWindowRole && window.parentEl == nil
       && isLazyHost(window.app)
+    var base = self
+    if lazyHost && liveRef != nil { base.refreshEmptyWebArea = readEmptyWebArea }
     var justWoke = false
     try Task.checkCancellation()
     if manual { justWoke = await wakeLazyAX(window.pid) }
-    var tree = try await scanned(root: root, web: web)
-    if !manual && tree.shouldRetryLazyWebAX(lazyHost: lazyHost) {
+    var tree = try await base.scanned(root: root, web: web)
+    if !manual && tree.shouldRetryLazyWebAX(lazyHost: lazyHost),
+      liveRef == nil || lazyWebWakeUntil == nil
+    {
       justWoke = await wakeLazyAX(window.pid)
       if justWoke {
-        tree = try await scanned(root: root, web: web)
+        tree = try await base.scanned(root: root, web: web)
       }
     }
     let strongRendererEvidence = lazyHost && (tree.emptyWebArea || window.document != nil)
     let windowExpectsWebArea = strongRendererEvidence || (lazyHost && tree.sawBrowserChrome)
-    if tree.sawPopulatedWebArea {
+    if tree.rendererReady {
       lazyWebWakeUntil = nil
     } else if justWoke && windowExpectsWebArea {
       lazyWebWakeUntil = self.now().advanced(by: .milliseconds(2500))
     }
-    if let wakeUntil = lazyWebWakeUntil, !tree.sawPopulatedWebArea, windowExpectsWebArea,
+    if let wakeUntil = lazyWebWakeUntil, !tree.rendererReady, windowExpectsWebArea,
       self.now() < wakeUntil, tree.shouldRetryLazyWebAX(lazyHost: lazyHost)
     {
       if tree.hasWaitPredicates {
@@ -1616,7 +1674,8 @@ extension Tree {
       } else if let wakeUntil = lazyWebWakeUntil, self.now() >= wakeUntil {
         lazyWebWakeUntil = nil
       }
-      if tree.hasWaitPredicates && !tree.sawPopulatedWebArea && strongRendererEvidence {
+      // Expiry alone proves neither absence nor a unique live match.
+      if tree.hasWaitPredicates && !tree.rendererReady && strongRendererEvidence {
         tree.lazyWebPending = true
       }
     }

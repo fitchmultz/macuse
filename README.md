@@ -23,6 +23,7 @@ Run `/macuse-status` in Pi to check the helper. For a permission check without p
 
 ## What you can do
 
+- Edit a phrase in place with `replace_text`, without calculating offsets or rewriting a document. Address controls by role or label, even when an earlier step opens the sheet or popover that contains them. See the [live control example](skills/macuse/SKILL.md#core-loop).
 - Inspect windows, sheets, popovers, menu bars, the Dock, notifications, displays and the clipboard (text, HTML, RTF, inline or saved PNG, file URLs, available types, or custom UTIs). Capture covered windows or surfaces and run Vision OCR with clickable coordinates without bringing windows forward.
 - Click, hover, drag (including multi-step and cross-window drags), scroll, type Unicode, press global shortcuts or media keys, manage windows and apps, control browser tabs, run AppleScript/JXA or Shortcuts, and wait for UI conditions. For ordinary web page DOM work, prefer a browser/CDP tool; macuse excels at native apps, browser chrome, and desktop-wide control.
 - Record Accessibility workflows locally with password auto-redaction (up to 24 hours; default 30 minutes).
@@ -30,7 +31,9 @@ Run `/macuse-status` in Pi to check the helper. For a permission check without p
 
 ## Focus and privacy
 
-By default, macuse tries background Accessibility and window-targeted pointer events first and only raises or focuses a target when needed (`allowFocus` defaults to `true`; pass `allowFocus: false` to enforce strict background-only execution). Every action reports `focusChanged` honestly.
+Macuse tries to work in the background first. Where supported, it can edit a text selection or press a button without moving your cursor or redirecting your typing. By default it can bring the target forward when necessary. Set `allowFocus: false` to disable automatic focus changes and foreground input. An explicit `focus_element` action still requests keyboard focus.
+
+Apps can still move focus themselves, for example when [opening a modal sheet](<https://developer.apple.com/documentation/appkit/nswindow/beginsheet(_:completionhandler:)>). Check `userFocusChanged` for a change to the frontmost app, window, or keyboard recipient. `focusChanged` also includes changes local to the background app. For an app that responds asynchronously, use `settleMs` or `observeAfter` to sample focus again before the call returns.
 
 Screenshots, clipboard contents and recordings can contain private data. Keep them local unless you intend to share them.
 

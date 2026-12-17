@@ -12,6 +12,8 @@ enum WaitConditionsTest {
     try checkBrowserActiveURL()
     try checkAnyOfParsingAndValidation()
     try await checkUIChanged()
+    try await checkWindowReadiness()
+    try await checkWindowTitleSelection()
     try await checkWindowAbsent()
     try checkMultiPredicateSurfaceEvaluation()
     try checkSurfaceMixedRefAndReflessProbe()
@@ -28,30 +30,49 @@ enum WaitConditionsTest {
   private static func checkFallbackPollBackoff() throws {
     let parsed = try ParsedWaitCondition([
       "kind": "anyOf",
-      "conditions": [["kind": "window_present"], ["kind": "element_enabled", "role": "AXButton"]],
+      "conditions": [
+        ["kind": "element_present", "role": "AXButton", "text": "Press", "matchMode": "exact"],
+        ["kind": "element_enabled", "role": "AXButton"],
+      ],
     ])
     let branches = parsed.branches.map { ResolvedWaitBranch(parsed: $0, expected: nil) }
     let normal = [branches[0]]
-    precondition(
-      waitFallbackPollMs(
-        intervalMs: 150, explicitInterval: false, hasAXWatches: true, branches: normal) == 1_000,
-      "AXObserver active without explicit intervalMs must back off fallback poll to 1000ms")
-    precondition(
-      waitFallbackPollMs(
-        intervalMs: 150, explicitInterval: false, hasAXWatches: false, branches: branches) == 150,
-      "Fallback poll stays fast when AXObserver has no installed watches")
-    precondition(
-      waitFallbackPollMs(
-        intervalMs: 150, explicitInterval: true, hasAXWatches: true, branches: branches) == 150,
-      "Explicit caller intervalMs must be preserved even when AXObserver is active")
-    precondition(
-      waitFallbackPollMs(
-        intervalMs: 2_500, explicitInterval: false, hasAXWatches: true, branches: normal) == 2_500,
-      "Fallback poll never shortens an interval above 1000ms")
-    precondition(
-      waitFallbackPollMs(
-        intervalMs: 150, explicitInterval: false, hasAXWatches: true, branches: branches) == 300,
-      "Enabled changes have no reliable AX wake notification")
+    let start = ContinuousClock.now
+    let interval = Duration.milliseconds(150)
+    func poll(
+      idle: Duration = .seconds(1), remaining: Duration = .seconds(10),
+      explicit: Duration? = nil, watched: Bool = true, enabled: Bool = false
+    ) -> Duration {
+      let now = start + idle
+      let next = nextWaitPoll(
+        after: now, idleSince: start, deadline: now + remaining, interval: explicit ?? interval,
+        explicitInterval: explicit != nil, hasAXWatches: watched, branches: enabled ? branches : normal)
+      precondition(next > now && next <= now + remaining)
+      return now.duration(to: next)
+    }
+
+    // A button can change title silently even with other observer notifications installed.
+    let deadline = start + .milliseconds(700)
+    let retry = start + poll(idle: .zero, remaining: start.duration(to: deadline))
+    var probe = WaitProbe(matched: retry >= start + .milliseconds(41))
+    guard probe.settle(deadline: deadline, waitEnd: deadline, now: retry, isAnyOf: false),
+      probe.matched
+    else { throw RPCError(.actionFailed, "Missed a silent button title change before timeout") }
+
+    precondition(poll(idle: .zero) == interval)
+    precondition(poll(idle: interval) == interval)
+    precondition(poll() == .seconds(1))
+    precondition(poll(remaining: .seconds(1) + interval) == .seconds(1))
+    precondition(poll(remaining: .milliseconds(1_001)) == interval)
+    precondition(poll(remaining: .seconds(1)) == interval)
+    precondition(poll(remaining: .milliseconds(700)) == interval)
+    precondition(poll(remaining: .milliseconds(40)) == .milliseconds(40))
+    precondition(poll(watched: false) == interval)
+    precondition(poll(explicit: .milliseconds(2_500)) == .milliseconds(2_500))
+    precondition(poll(remaining: .milliseconds(700), explicit: .seconds(1)) == .milliseconds(700))
+    precondition(poll(explicit: interval, enabled: true) == interval)
+    precondition(poll(enabled: true) == .milliseconds(300))
+    precondition(poll(remaining: .milliseconds(300), enabled: true) == interval)
   }
 
   private static func checkCaptureCancellation() async throws {
@@ -786,6 +807,139 @@ enum WaitConditionsTest {
       precondition(!role.matchesChange(updated, from: baseline))
       precondition(!ref.matchesChange(updated, from: baseline))
     }
+  }
+
+  @MainActor private static func checkWindowReadiness() async throws {
+    let pid = getpid()
+    let window = NativeWindow(
+      app: NativeApp(pid: pid), birth: try processBirthToken(pid: pid),
+      el: AXUIElementCreateApplication(Int32.max), id: 7, cg: nil, role: kAXWindowRole,
+      title: "Ready", document: nil, frame: nil, minimized: false, focused: false, main: true,
+      parentWindowId: nil, parentEl: nil)
+    let busy = RPCError(.actionFailed, "Reading AXWindows failed", axError: .cannotComplete)
+    let start = ContinuousClock.now
+    let end = start + .seconds(2)
+    let parsed = try ParsedWaitCondition(["kind": "window_present"])
+    let branches = parsed.branches.map { ResolvedWaitBranch(parsed: $0, expected: nil) }
+    var state = WindowWaitState()
+    var target: Object = ["pid": pid]
+    var pending = try await windowWaitProbe(
+      target: &target, branches: branches, state: &state, deadline: end, now: { start },
+      resolveWindow: { _, _, _ in throw busy })
+    precondition(!pending.settle(deadline: end, waitEnd: end, now: start, isAnyOf: false))
+    precondition(pending.pid == pid && pending.watchLifecycle)
+    precondition(pending.watches.contains { $0.notification == kAXWindowCreatedNotification })
+    precondition(pending.observation["truncatedReasons"] as? [String] == ["ax_error"])
+    precondition(state.identity == nil && target["windowId"] == nil)
+    let ready = try await windowWaitProbe(
+      target: &target, branches: branches, state: &state, deadline: end, now: { start },
+      resolveWindow: { _, _, _ in window })
+    precondition(ready.matched && state.identity?.id == window.id)
+
+    // An unreadable inventory proves neither absence nor presence, even for a child window.
+    for absent: Object in [
+      ["kind": "window_absent"], ["kind": "window_absent", "role": "AXSheet"],
+    ] {
+      let either = try ParsedWaitCondition([
+        "kind": "anyOf", "conditions": [absent, ["kind": "window_present"]],
+      ])
+      var calls = 0
+      var unreadable = try await windowWaitProbe(
+        target: &target,
+        branches: either.branches.map { ResolvedWaitBranch(parsed: $0, expected: nil) },
+        state: &state, deadline: end, now: { start },
+        resolveWindow: { _, _, _ in
+          calls += 1
+          if calls == 1 { throw busy }
+          return window
+        }, pinnedWindow: { _ in preconditionFailure("Unreadable AX inventory is not absence") })
+      precondition(calls == 1 && !unreadable.matched && unreadable.matchedIndex == nil)
+      precondition(unreadable.settle(deadline: end, waitEnd: end, now: end, isAnyOf: true))
+    }
+
+    // A zero-timeout probe has no retry budget. Other errors propagate even with time left.
+    for (error, deadline): (RPCError, ContinuousClock.Instant?) in [
+      (busy, nil),
+      (RPCError(.permissionDenied, "AX disabled", axError: .apiDisabled), end),
+      (RPCError(.actionFailed, "Other AX error", axError: .failure), end),
+      (RPCError(.actionFailed, busy.message), end),
+      (RPCError(.unknownOutcome, "Already dispatched", axError: .cannotComplete), end),
+    ] {
+      do {
+        _ = try await windowWaitProbe(
+          target: &target, branches: branches, state: &state, deadline: deadline, now: { start },
+          resolveWindow: { _, _, _ in throw error })
+        preconditionFailure("Unexpectedly retried \(error.message)")
+      } catch let actual as RPCError {
+        precondition(actual.code == error.code && actual.axError == error.axError)
+      }
+    }
+  }
+
+  @MainActor private static func checkWindowTitleSelection() async throws {
+    let pid = getpid()
+    let app = NativeApp(pid: pid)
+    let birth = try processBirthToken(pid: pid)
+    let discovery = Discovery(inventory: [], displays: [])
+    func window(_ id: CGWindowID, _ title: String) -> NativeWindow {
+      NativeWindow(
+        app: app, birth: birth, el: AXUIElementCreateApplication(Int32.max), id: id, cg: nil,
+        role: kAXWindowRole, title: title, document: nil, frame: nil, minimized: false,
+        focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    }
+    let other = window(1, "Report draft")
+    let wanted = window(2, "Report")
+    let exact: Object = ["kind": "window_title", "text": "Report", "matchMode": "exact"]
+    var target: Object = ["pid": pid]
+    var state = WindowWaitState()
+    func probe(_ candidates: [NativeWindow], _ condition: Object) async throws -> WaitProbe {
+      let branches = try ParsedWaitCondition(condition).branches.map {
+        ResolvedWaitBranch(parsed: $0, expected: nil)
+      }
+      return try await windowWaitProbe(
+        target: &target, branches: branches, state: &state, deadline: nil,
+        resolveWindow: { params, role, matches in
+          try discovery.selectWindow(
+            [.success(candidates)], for: [app], id: params["windowId"] as? CGWindowID,
+            pinned: nil, childRole: role, matchingTitle: matches)
+        })
+    }
+
+    let pending = try await probe([other], exact)
+    precondition(
+      !pending.matched && target["windowId"] == nil && state.identity == nil,
+      "Pinned the sole nonmatching document before the right one opened")
+    precondition(pending.watches.contains { $0.notification == kAXTitleChangedNotification })
+    let match = try await probe([other, wanted], exact)
+    precondition(match.matched && state.identity?.id == 2 && target["windowId"] as? CGWindowID == 2)
+    let renamed = try await probe([window(1, "Report"), window(2, "Changed")], exact)
+    precondition(!renamed.matched && state.identity?.id == 2)
+
+    target = ["pid": pid, "windowId": CGWindowID(1)]
+    state = WindowWaitState()
+    let pinned = try await probe([other, wanted], exact)
+    precondition(!pinned.matched && state.identity?.id == 1)
+
+    target = ["pid": pid]
+    state = WindowWaitState()
+    do {
+      _ = try await probe([other, wanted, window(3, "Report")], exact)
+      preconditionFailure("Duplicate titles must remain ambiguous")
+    } catch let error as RPCError {
+      precondition(error.code == .ambiguousTarget && (error.details as? [Object])?.count == 2)
+    }
+    do {
+      _ = try await probe([other, wanted], [
+        "kind": "anyOf", "conditions": [exact, ["kind": "window_present"]],
+      ])
+      preconditionFailure("A title branch cannot select the target of a composite wait")
+    } catch let error as RPCError { precondition(error.code == .ambiguousTarget) }
+
+    target = ["app": "Fixture"]
+    let prefix = try await probe([other, wanted], [
+      "kind": "window_title", "text": "Report d", "matchMode": "prefix",
+    ])
+    precondition(prefix.matched && state.identity?.id == 1)
   }
 
   @MainActor private static func checkWindowAbsent() async throws {

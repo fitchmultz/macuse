@@ -214,7 +214,7 @@ function beforeAgentStart(f, prompt) {
 /** The guidance for the macuse tool, exactly as the model reads it. */
 const guidance = [
   "Use macuse for native macOS UI, desktop control, and browser chrome; prefer browser/CDP tools for ordinary web page DOM work. Discover targets with macuse_list and inspect with macuse_observe (AX trees, diffs, screenshots, OCR, surfaces, or clipboard).",
-  "Run actions with macuse_act (background AX and window-targeted Quartz are tried first, raising/focusing or using session input when needed unless allowFocus: false). Supports element actions, click/hover/drag/scroll, display-local and screen-global coordinates, typing/keys/media keys/paste, window and app lifecycle, browser tabs, AppleScript/JXA, clipboard, files, URLs, and Shortcuts. Wait for state changes with macuse_wait or observeAfter/settleMs. Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
+  "macuse_act controls apps, windows, input, browser tabs, files, URLs, clipboard, AppleScript/JXA and Shortcuts. It tries background AX and window events first; allowFocus: false disables focus and session fallback. Use live refs like { role: 'AXButton', text: 'Save' } in a batch or pair string refs with their top-level snapshotId. Use replace_text for a unique edit. Combine steps in codemode: observeAfter returns elements on the result; macuse_wait returns them under observation. Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
   "Workflow recording tools (macuse_record_start, macuse_record_status, macuse_record_stop) are discoverable via tool_search or codemode and capture Accessibility interaction steps locally (no video; password fields auto-redacted).",
 ].join("\n\n");
 const macosSection = `<macos>\n${guidance}\n</macos>`;
@@ -413,7 +413,10 @@ nodeTest(
   async (t) => {
     const f = await scriptedFixture(
       t,
-      [fauxToolCall("codemode", { code: 'return await api("macuse_observe")' }), undefined],
+      [
+        fauxToolCall("codemode", { code: 'return await api("macuse_observe", "macuse_act")' }),
+        undefined,
+      ],
       [createCodemodeExtension({ mode: "only", models: false })],
     );
     f.session.setActiveToolsByName([...f.session.getActiveToolNames(), "codemode"]);
@@ -430,6 +433,10 @@ nodeTest(
     assert.match(codemodeSection, /macuse_observe/u);
     assert.equal(guidanceCount(first.prompt), guidanceCount(codemodeSection));
     assert.match(afterLookup.results, /macuse_observe\(args:/u);
+    assert.match(afterLookup.results, /macuse_act\(args:/u);
+    assert.match(afterLookup.results, /replace_text/u);
+    assert.match(afterLookup.results, /AXPopover/u);
+    assert.doesNotMatch(afterLookup.results, /\b(?:ref|actions)\??: (?:Array<)?unknown\b/u);
     assert.deepEqual(f.errors, []);
   },
 );
@@ -883,7 +890,7 @@ nodeTest(
       [
         fauxToolCall("macuse_act", {
           windowId: 7,
-
+          snapshotId: "s",
           action: { type: "press", ref: "e1" },
         }),
         undefined,

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Find a control by role or label as each action runs, including controls in sheets and popovers opened by earlier steps. Use `replace_text` to change a unique phrase in place without computing offsets.
+- Let automatic clicks and text input use Accessibility on inactive controls where supported. `userFocusChanged` reports whether the foreground app, window or keyboard target changed, separately from background window changes.
+- Wait for a launching app to respond and find the requested window by title even when another document is open.
 - List visible windows even when an app’s Accessibility inventory fails. The error stays in `unavailable`. For a window marked `axAccessible: false`, pass its exact `windowId`, `includeAx: false`, and `screenshot: true` or `ocr: true` to inspect it without AX refs. Titled off-Space candidates still require `includeOffSpace: true` (MAC-244).
 - Capture fresh pixels on every screenshot, even when reusing window metadata. Restore full-size screenshots on later turns in file-backed Pi sessions.
 - Skip unnecessary Accessibility reads for nonmatching elements in queries and absence checks. `ui_changed` now detects focus entering or leaving controls included in the observation.

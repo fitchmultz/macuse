@@ -4,21 +4,94 @@ import Carbon.HIToolbox
 import IOKit.hidsystem
 import OSAKit
 
-private func focusedWindow(_ pid: pid_t) -> CGWindowID? {
-  axElement(appAX(pid), kAXFocusedWindowAttribute).flatMap { axWindowId(for: $0) }
+struct FocusChange: Equatable {
+  var any = false
+  var user: Bool? = false
+
+  mutating func include(_ other: FocusChange) {
+    any = any || other.any
+    // A confirmed move wins over an incomplete sample, which wins over no change.
+    if user != true && other.user != false { user = other.user }
+  }
 }
+
+struct FocusState {
+  let pid: pid_t?, app: String?, window: CGWindowID?, recipient: AXUIElement?
+  let target: pid_t?, targetWindow: CGWindowID?
+
+  var json: Object {
+    [
+      "frontmostPid": nullable(pid), "frontmostApp": nullable(app),
+      "frontmostWindowId": nullable(window), "targetFocusedWindowId": nullable(targetWindow),
+    ]
+  }
+
+  func change(to next: FocusState) -> FocusChange {
+    // A missing ID changes the legacy snapshot but doesn't prove the user moved.
+    let appDiff = pid != next.pid, windowDiff = window != next.window
+    if (appDiff && pid != nil && next.pid != nil)
+      || (windowDiff && window != nil && next.window != nil)
+    {
+      return FocusChange(any: true, user: true)
+    }
+    let local = target == next.target && targetWindow != next.targetWindow
+    let any = appDiff || windowDiff || local
+    guard let recipient, let other = next.recipient else { return FocusChange(any: any, user: nil) }
+    if !CFEqual(recipient, other) { return FocusChange(any: true, user: true) }
+    let complete = !appDiff && !windowDiff && pid != nil && window != nil
+    return FocusChange(any: any, user: complete ? false : nil)
+  }
+}
+
+struct BatchFocus {
+  private(set) var first: FocusState?, last: FocusState?
+  private var observed = FocusChange()
+
+  var change: FocusChange? {
+    guard let first, let last else { return nil }
+    var result = observed
+    result.include(first.change(to: last))
+    return result
+  }
+
+  mutating func record(_ before: FocusState?, _ after: FocusState) -> FocusChange? {
+    let step = before.map { $0.change(to: after) }
+    if let last { observed.include(last.change(to: before ?? after)) }
+    else { first = before }
+    if let step { observed.include(step) }
+    last = after
+    return step
+  }
+}
+
+private func appFocus(_ pid: pid_t, frontmost: Bool) -> (CGWindowID?, AXUIElement?) {
+  let app = appAX(pid)
+  guard frontmost else {
+    return (axElement(app, kAXFocusedWindowAttribute).flatMap { axWindowId(for: $0) }, nil)
+  }
+  let attrs = AXBatch(app, [kAXFocusedWindowAttribute, kAXFocusedUIElementAttribute])
+  func element(_ key: String) -> AXUIElement? {
+    guard let value = attrs[key], CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    return (value as! AXUIElement)
+  }
+  return (
+    element(kAXFocusedWindowAttribute).flatMap { axWindowId(for: $0) },
+    element(kAXFocusedUIElementAttribute)
+  )
+}
+
 func focusState(
   _ target: pid_t?, frontmost app: NSRunningApplication? = NSWorkspace.shared.frontmostApplication,
-  lookup: (pid_t) -> CGWindowID? = focusedWindow
-) -> Object {
-  let frontmostWindow = app.flatMap { lookup($0.processIdentifier) }
-  let targetWindow = target == app?.processIdentifier ? frontmostWindow : target.flatMap(lookup)
-  return [
-    "frontmostPid": nullable(app?.processIdentifier), "frontmostApp": nullable(app?.localizedName),
-    "frontmostWindowId": nullable(frontmostWindow),
-    "targetFocusedWindowId": nullable(targetWindow),
-  ]
+  lookup: (pid_t, Bool) -> (CGWindowID?, AXUIElement?) = appFocus
+) -> FocusState {
+  let pid = app?.processIdentifier
+  let (window, recipient) = pid.map { lookup($0, true) } ?? (nil, nil)
+  let targetWindow = target == pid ? window : target.flatMap { lookup($0, false).0 }
+  return FocusState(
+    pid: pid, app: app?.localizedName, window: window, recipient: recipient,
+    target: target, targetWindow: targetWindow)
 }
+
 private func checkAX(_ rc: AXError, _ label: String) throws {
   guard rc != .success else { return }
   let code: ErrorCode
@@ -30,18 +103,75 @@ private func checkAX(_ rc: AXError, _ label: String) throws {
   }
   throw RPCError(code, "\(label) returned AX error \(rc.rawValue).")
 }
+private enum KeyboardStep {
+  case passthrough, targeted, dependent, other
+
+  init(_ kind: String, _ action: Object) {
+    if kind == "sleep" || (kind == "key" && systemKeyCode(action) != nil) {
+      self = .passthrough
+    } else if kind == "key" || kind == "type" || kind == "paste" {
+      self = action["ref"] == nil ? .dependent : .targeted
+    } else {
+      self = .other
+    }
+  }
+}
+
+/// Only an uninterrupted keyboard sequence inherits a live ref's attached window.
+struct KeyboardRecipient {
+  private var child: NativeWindow?
+
+  mutating func followUp(
+    _ kind: String, _ action: Object, liveChild: NativeWindow?,
+    resolve: (String) throws -> NativeWindow
+  ) throws -> NativeWindow? {
+    switch KeyboardStep(kind, action) {
+    case .passthrough: break
+    case .targeted: child = liveChild
+    case .other: child = nil
+    case .dependent:
+      guard let child, let role = child.role else { return nil }
+      let live = try resolve(role)
+      guard sameWindow(live, child), live.parentEl == child.parentEl,
+        child.document == nil || live.document == child.document
+      else { throw RPCError(.targetChanged, "Attached \(role) changed before keyboard input.") }
+      return live
+    }
+    return nil
+  }
+}
+
 final class ActionDispatch {
   var sent = false
+  var liveDeadline: ContinuousClock.Instant?
+
+  func checkBeforeInput() throws {
+    try Task.checkCancellation()
+    guard !sent, let liveDeadline else { return }
+    guard ContinuousClock.now < liveDeadline else {
+      throw RPCError(.targetNotFound, "Live ref expired before dispatch.")
+    }
+  }
 
   func setAX(_ el: AXUIElement, _ key: String, _ value: CFTypeRef) throws {
     guard isSettable(el, key) else { throw RPCError(.unsupportedAction, "\(key) is not settable.") }
+    try checkBeforeInput()
     sent = true
     try checkAX(AXUIElementSetAttributeValue(el, key as CFString, value), key)
   }
 
   func performAX(_ el: AXUIElement, _ name: String) throws {
+    try checkBeforeInput()
     sent = true
     try checkAX(AXUIElementPerformAction(el, name as CFString), name)
+  }
+
+  let needsKeyboardRecipient: Bool
+
+  init(following actions: ArraySlice<(String, Object)> = []) {
+    // An unreferenced keyboard action uses the focus established by the preceding input.
+    let next = actions.lazy.map { KeyboardStep($0.0, $0.1) }.first { $0 != .passthrough }
+    needsKeyboardRecipient = next == .dependent
   }
 }
 func sameValue(_ a: Any?, _ b: Any?) -> Bool {
@@ -426,6 +556,182 @@ func secureSetValueVerificationError(
     seen = wake.revision
   }
 }
+@MainActor private func setSelectedRange(
+  location: Int, length: Int, pid: pid_t, ref: StoredElement, dispatch: ActionDispatch
+) async throws {
+  let el = ref.el
+  guard location >= 0, length >= 0 else {
+    throw RPCError(.invalidArgument, "Selected range location and length must be non-negative.")
+  }
+  let (end, overflow) = location.addingReportingOverflow(length)
+  guard !overflow else {
+    throw RPCError(.invalidArgument, "Selected range location + length overflows.")
+  }
+  guard isSettable(el, kAXSelectedTextRangeAttribute) else {
+    throw RPCError(.unsupportedAction, "AXSelectedTextRange is not settable.")
+  }
+  if let count = axInt(el, kAXNumberOfCharactersAttribute) {
+    guard location <= count && end <= count else {
+      throw RPCError(
+        .invalidArgument,
+        "Selected range \(location)..<\(end) is out of bounds for characterCount \(count).")
+    }
+  }
+  var range = CFRange(location: location, length: length)
+  guard let rangeVal = AXValueCreate(.cfRange, &range) else {
+    throw RPCError(.invalidArgument, "Invalid selected range.")
+  }
+  let verified = try await writeAndVerifyAX(
+    pid: pid, element: el, waitForReadback: ref.inWebArea,
+    notifications: [kAXSelectedTextChangedNotification],
+    write: { try dispatch.setAX(el, kAXSelectedTextRangeAttribute, rangeVal) },
+    matches: {
+      let actualRange = axRange(el, kAXSelectedTextRangeAttribute)
+      return actualRange?.location == location && actualRange?.length == length
+    })
+  guard verified else {
+    throw RPCError(
+      .actionFailed,
+      "AXSelectedTextRange readback did not match requested range \(location)..<\(end).")
+  }
+}
+
+func uniqueLiteralRange(of oldText: String, in text: String) throws -> NSRange {
+  guard !oldText.isEmpty else { throw RPCError(.invalidArgument, "oldText must not be empty.") }
+  // NSString uses AX's UTF-16 offsets. Comparing first and last also catches overlapping matches.
+  let source = text as NSString
+  let first = source.range(of: oldText, options: .literal)
+  guard first.location != NSNotFound else {
+    throw RPCError(.targetNotFound, "oldText was not found in the field.")
+  }
+  guard first == source.range(of: oldText, options: [.literal, .backwards]) else {
+    throw RPCError(.ambiguousTarget, "oldText matches more than once. Include more surrounding text.")
+  }
+  return first
+}
+
+@MainActor func performReplaceText(
+  _ p: Object, pid: pid_t, ref: StoredElement, dispatch: ActionDispatch
+) async throws -> Object {
+  let oldText = try p.string("oldText")
+  let newText = try p.string("newText")
+  let el = ref.el
+  guard !ref.secure, !isSecure(el) else {
+    throw RPCError(.permissionDenied, "Cannot search a secure field.")
+  }
+  guard let text = try readAX(el, kAXValueAttribute) as? String else {
+    throw RPCError(.unsupportedAction, "The field does not expose a text value.")
+  }
+  let match = try uniqueLiteralRange(of: oldText, in: text)
+  guard isSettable(el, kAXSelectedTextAttribute) else {
+    throw RPCError(.unsupportedAction, "AXSelectedText is not settable.")
+  }
+  try await setSelectedRange(
+    location: match.location, length: match.length, pid: pid, ref: ref, dispatch: dispatch)
+  try await writeTextSelection(
+    newText, selection: TextSelection(value: text, range: match),
+    pid: pid, ref: ref, dispatch: dispatch)
+  return [
+    "verified": true, "replacedRange": ["location": match.location, "length": match.length],
+    "newLength": newText.utf16.count,
+  ]
+}
+
+struct TextSelection {
+  let value: String
+  let range: NSRange
+
+  func inputAttribute(
+    role: String, inWebArea: Bool, writableValue: @autoclosure () -> Bool,
+    allowFieldSelection: @autoclosure () -> Bool
+  ) -> String? {
+    guard role == kAXTextFieldRole, !inWebArea else { return kAXSelectedTextAttribute }
+    // A non-key AppKit field can silently ignore AXSelectedText. Use AXValue only
+    // when replacing the entire field; a partial edit needs a focused field editor.
+    if range.location == 0, range.length == value.utf16.count, writableValue() {
+      return kAXValueAttribute
+    }
+    return allowFieldSelection() ? kAXSelectedTextAttribute : nil
+  }
+
+  func checkUnchanged(value: String?, range: CFRange?) throws {
+    guard sameValue(value, self.value), range?.location == self.range.location,
+      range?.length == self.range.length
+    else { throw RPCError(.targetChanged, "Field value or selection changed before editing.") }
+  }
+}
+
+private func currentTextSelection(_ ref: StoredElement) -> TextSelection? {
+  guard !ref.secure, let value = axScalar(ref.el) as? String,
+    let range = axRange(ref.el, kAXSelectedTextRangeAttribute)
+  else { return nil }
+  let count = value.utf16.count
+  guard range.location <= count, range.length <= count - range.location else { return nil }
+  return TextSelection(value: value, range: NSRange(location: range.location, length: range.length))
+}
+
+@MainActor private func writeTextSelection(
+  _ newText: String, selection: TextSelection, attribute: String = kAXSelectedTextAttribute,
+  pid: pid_t, ref: StoredElement, dispatch: ActionDispatch
+) async throws {
+  let el = ref.el
+  let source = selection.value as NSString
+  let range = selection.range
+  let expected = source.replacingCharacters(in: range, with: newText)
+  let verified = try await writeAndVerifyAX(
+    pid: pid, element: el, waitForReadback: ref.inWebArea,
+    notifications: [kAXValueChangedNotification],
+    write: {
+      func checkField() throws {
+        try selection.checkUnchanged(
+          value: axScalar(el) as? String, range: axRange(el, kAXSelectedTextRangeAttribute))
+      }
+      if ref.role == kAXTextFieldRole && !ref.inWebArea {
+        try checkField()
+      } else {
+        guard !isSecure(el), let current = axRange(el, kAXSelectedTextRangeAttribute),
+          current.location == range.location, current.length == range.length
+        else { throw RPCError(.targetChanged, "Text selection changed before editing.") }
+        if range.length > 0, !sameValue(ax(el, kAXSelectedTextAttribute), source.substring(with: range)) {
+          // A stale AXSelectedText is an unsupported input path, not evidence the user moved.
+          try checkField()
+          throw RPCError(.unsupportedAction, "Cannot verify the selected text.")
+        }
+      }
+      try dispatch.setAX(el, attribute, newText as CFString)
+    },
+    matches: { sameValue(axScalar(el), expected) })
+  guard verified else {
+    throw RPCError(.verificationFailed, "The field did not match the expected replacement.")
+  }
+}
+
+@MainActor private func writeCurrentSelection(
+  _ text: String, automatic: Bool, pid: pid_t, ref: StoredElement, dispatch: ActionDispatch
+) async throws -> String? {
+  guard let selection = currentTextSelection(ref),
+    let attribute = selection.inputAttribute(
+      role: ref.role, inWebArea: ref.inWebArea, writableValue: isSettable(ref.el, kAXValueAttribute),
+      allowFieldSelection: !automatic || ax(ref.el, kAXFocusedAttribute) as? Bool == true)
+  else { return nil }
+  try await writeTextSelection(
+    text, selection: selection, attribute: attribute, pid: pid, ref: ref, dispatch: dispatch)
+  return attribute
+}
+
+@MainActor private func setSelectedText(
+  _ text: String, pid: pid_t, ref: StoredElement, dispatch: ActionDispatch
+) async throws -> Object {
+  if ref.role == kAXTextFieldRole, !ref.inWebArea,
+    let method = try await writeCurrentSelection(
+      text, automatic: false, pid: pid, ref: ref, dispatch: dispatch)
+  {
+    return ["method": method, "verified": true]
+  }
+  try dispatch.setAX(ref.el, kAXSelectedTextAttribute, text as CFString)
+  return ref.secure || isSecure(ref.el) ? ["secure": true] : [:]
+}
+
 private func hasKeyFocus(_ w: NativeWindow, in app: AXUIElement) -> Bool {
   guard let key = axElement(app, kAXFocusedWindowAttribute) else { return false }
   if CFEqual(key, w.el) { return true }
@@ -548,6 +854,7 @@ func remoteViewDescription(role: String?, pid: pid_t) -> String {
   if w.minimized {
     try dispatch.setAX(w.el, kAXMinimizedAttribute, kCFBooleanFalse)
   }
+  try dispatch.checkBeforeInput()
   if running.isHidden {
     dispatch.sent = true
     _ = running.unhide()
@@ -623,8 +930,7 @@ func remoteViewDescription(role: String?, pid: pid_t) -> String {
     try dispatch.performAX(el, "AXScrollToVisible")
     return [:]
   case "set_selected_text":
-    try dispatch.setAX(el, kAXSelectedTextAttribute, p.string("text") as CFString)
-    return ref.secure || isSecure(el) ? ["secure": true] : [:]
+    return try await setSelectedText(p.string("text"), pid: item.owner.pid, ref: ref, dispatch: dispatch)
   case "set_value":
     return try await performSetValue(p, pid: item.owner.pid, ref: ref, dispatch: dispatch)
   default:
@@ -693,7 +999,15 @@ private func keyCode(_ name: String) throws -> CGKeyCode {
   }
   throw RPCError(.invalidArgument, "Unknown key \(name). Use type for Unicode text.")
 }
-private enum InputDelivery: String {
+private func typingKeyCode(_ character: Character) -> CGKeyCode? {
+  switch character {
+  case "\n", "\r", "\r\n": CGKeyCode(kVK_Return)
+  case "\t": CGKeyCode(kVK_Tab)
+  default: nil
+  }
+}
+
+enum InputDelivery: String {
   case auto, background, session
 
   init(_ p: Object) throws {
@@ -702,6 +1016,18 @@ private enum InputDelivery: String {
       throw RPCError(.invalidArgument, "Expected auto, background, or session delivery.")
     }
     self = delivery
+  }
+
+  func selectionText(_ kind: String, _ p: Object) throws -> String? {
+    guard self == .auto, let text = p["text"] as? String, !text.isEmpty else { return nil }
+    switch kind {
+    case "type": return text.contains { typingKeyCode($0) != nil } ? nil : text
+    case "paste":
+      guard (p["format"] as? String ?? "text") == "text", try p.flag("preserveClipboard", true)
+      else { return nil }
+      return text
+    default: return nil
+    }
   }
 
   func session(required: Bool, allowFocus: Bool) throws -> Bool {
@@ -728,6 +1054,7 @@ private func postInput(_ event: CGEvent, to pid: pid_t?) {
     _ down: CGEvent, _ up: CGEvent, _ dispatch: ActionDispatch, duration: Int
   ) async throws {
     try checkFocus()
+    try dispatch.checkBeforeInput()
     dispatch.sent = true
     postInput(down, to: pid)
     // Always release a pressed key, even on cancellation or if focus moves.
@@ -789,32 +1116,50 @@ private func postInput(_ event: CGEvent, to pid: pid_t?) {
   }
 }
 
+private func referenceFocused(_ ref: StoredElement, window: NativeWindow?) -> Bool {
+  func matches(_ pid: pid_t) -> Bool {
+    axElement(appAX(pid), kAXFocusedUIElementAttribute).map { CFEqual($0, ref.el) } == true
+  }
+  return matches(ref.pid) || (window.map { $0.pid != ref.pid && matches($0.pid) } ?? false)
+    || ax(ref.el, kAXFocusedAttribute) as? Bool == true
+}
+
 @MainActor private func focusReference(
   _ ref: StoredElement, window: NativeWindow?, session: Bool, allow: Bool, dispatch: ActionDispatch
 ) async throws {
-  func focused() -> Bool {
-    func matches(_ pid: pid_t) -> Bool {
-      axElement(appAX(pid), kAXFocusedUIElementAttribute).map { CFEqual($0, ref.el) } == true
-    }
-    return matches(ref.pid) || (window.map { $0.pid != ref.pid && matches($0.pid) } ?? false)
-      || ax(ref.el, kAXFocusedAttribute) as? Bool == true
-  }
-  if focused() { return }
+  if referenceFocused(ref, window: window) { return }
   guard allow else { throw RPCError(.focusRequired, "Referenced element needs keyboard focus.") }
   if isSettable(ref.el, kAXFocusedAttribute) {
     do {
       try dispatch.setAX(ref.el, kAXFocusedAttribute, kCFBooleanTrue)
-      if focused() { return }
+      if referenceFocused(ref, window: window) { return }
     } catch let error as RPCError where error.code == .unsupportedAction || error.code == .actionFailed {}
   }
   _ = try await pointer(
     "click", ["delivery": session ? "session" : "background"], dispatch,
     window: window, fromRef: ref, toRef: nil)
   for attempt in 0..<10 {
-    if focused() { return }
+    if referenceFocused(ref, window: window) { return }
     if attempt < 9 { try await delay(ms: 25) }
   }
   throw RPCError(.verificationFailed, "Could not verify element focus after click; no keyboard input posted.")
+}
+
+@MainActor private func insertWithoutFocus(
+  _ text: String, ref: StoredElement, window: NativeWindow?, dispatch: ActionDispatch
+) async throws -> String? {
+  let pid = window?.pid ?? ref.pid
+  if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+    window.map({ hasKeyFocus($0, in: appAX(pid)) }) ?? true,
+    referenceFocused(ref, window: window)
+  { return nil }
+  do {
+    return try await writeCurrentSelection(
+      text, automatic: true, pid: pid, ref: ref, dispatch: dispatch)
+  } catch let error as RPCError where !dispatch.sent && error.code == .unsupportedAction {
+    // Fall back to keyboard delivery only if no selection write was attempted.
+    return nil
+  }
 }
 
 @MainActor private func keyboard(
@@ -822,6 +1167,11 @@ private func postInput(_ event: CGEvent, to pid: pid_t?) {
 ) async throws -> Object {
   let delivery = try InputDelivery(p)
   let allow = try p.flag("allowFocus", true)
+  if let ref, !dispatch.needsKeyboardRecipient, let text = try delivery.selectionText(kind, p),
+    let method = try await insertWithoutFocus(text, ref: ref, window: window, dispatch: dispatch)
+  {
+    return ["verified": true, "delivery": "background", "method": method]
+  }
   let systemKey = kind == "key" && systemKeyCode(p) != nil
   let remote = window.flatMap { remoteHostPID(for: $0, element: ref?.el) }
   let session = try delivery.session(
@@ -853,10 +1203,10 @@ private func postInput(_ event: CGEvent, to pid: pid_t?) {
     try await target.key(p, dispatch)
   default:
     for char in try p.string("text") {
-      switch char {
-      case "\n", "\r", "\r\n": try await target.pair(CGKeyCode(kVK_Return), dispatch)
-      case "\t": try await target.pair(CGKeyCode(kVK_Tab), dispatch)
-      default: try await target.pair(0, dispatch, text: char)
+      if let code = typingKeyCode(char) {
+        try await target.pair(code, dispatch)
+      } else {
+        try await target.pair(0, dispatch, text: char)
       }
     }
   }
@@ -905,6 +1255,7 @@ func pasteboardBackup(_ pb: NSPasteboard) throws -> [NSPasteboardItem] {
     else { throw RPCError(.actionFailed, "Cannot prepare rich pasteboard data.") }
   }
   let restore = PendingPasteRestore.shared
+  try dispatch.checkBeforeInput()
   if preserve {
     try restore.writeTemporaryItem(incoming, to: pb, replacing: original, savedItems: saved)
   } else {
@@ -1007,7 +1358,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
 
 @MainActor private func pointer(
   _ action: String, _ p: Object, _ dispatch: ActionDispatch, window: NativeWindow?,
-  fromRef: StoredElement?, toRef: StoredElement?, toWindow: NativeWindow? = nil
+  fromRef: StoredElement?, toRef: StoredElement?, toWindow: NativeWindow? = nil, menuBar: Bool = false
 ) async throws -> Object {
   let dragging = action == "drag"
   let from = try pointerPoint(
@@ -1028,11 +1379,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     return remoteHostPID(for: window, element: toRef.el, checkFocusedElement: false) != nil
   }
   let allow = try p.flag("allowFocus", true)
-  let session = try delivery.session(
-    required: local == nil || crossWindow || (delivery != .session && remote()), allowFocus: allow)
-  let target = session ? nil : local
   let flags = try modifiers(p)
-  let result: Object = ["verified": false, "delivery": session ? "session" : "background"]
   let button: CGMouseButton
   let down, up, dragged: CGEventType
   switch p["button"] as? String ?? "left" {
@@ -1044,6 +1391,24 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     (button, down, up, dragged) = (.center, .otherMouseDown, .otherMouseUp, .otherMouseDragged)
   default: throw RPCError(.invalidArgument, "Unknown mouse button.")
   }
+  let duration = try p.int("durationMs", dragging ? 150 : 0)
+  let count = try p.int("clickCount", 1)
+  // A targeted mouse-down can make another window key. Choose once, before posting any input.
+  if action == "click", delivery == .auto, button == .left, flags.isEmpty, count == 1, duration == 0,
+    p["x"] == nil, p["y"] == nil, let window, !menuBar, let ref = fromRef, ref.role == kAXButtonRole,
+    // Resolution rejected disabled buttons and permits false → true. Only unknown remains to exclude.
+    ref.enabled != nil,
+    NSWorkspace.shared.frontmostApplication?.processIdentifier != window.pid
+      || !hasKeyFocus(window, in: appAX(window.pid)),
+    actionNames(ref.el).contains(kAXPressAction)
+  {
+    try dispatch.performAX(ref.el, kAXPressAction)
+    return ["verified": false, "delivery": "background", "method": kAXPressAction]
+  }
+  let session = try delivery.session(
+    required: local == nil || crossWindow || (delivery != .session && remote()), allowFocus: allow)
+  let target = session ? nil : local
+  let result: Object = ["verified": false, "delivery": session ? "session" : "background"]
   if let window, !allow,
     dragging || (button == .left && (action == "click" || action == "mouse_down")),
     NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid,
@@ -1071,7 +1436,6 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     if dragging, let destination, !sessionPointVisible(to, in: destination, windows: windows) {
       throw RPCError(.targetChanged, "Drag destination is obscured.")
     }
-    try Task.checkCancellation()
   }
 
   func send(_ event: CGEvent, at point: CGPoint) {
@@ -1091,6 +1455,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
   }
   if action == "hover" {
     try await prepareSessionPointer()
+    try dispatch.checkBeforeInput()
     send(try mouse(.mouseMoved, from, 0), at: from)
     return result
   }
@@ -1107,18 +1472,19 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
       wheel2: horizontal, wheel3: 0)
     else { throw RPCError(.actionFailed, "Cannot construct scroll event.") }
     try await prepareSessionPointer()
+    try dispatch.checkBeforeInput()
     send(try mouse(.mouseMoved, from, 0), at: from)
+    try dispatch.checkBeforeInput()
     send(event, at: from)
     return result
   }
-  let duration = try p.int("durationMs", dragging ? 150 : 0)
-  let count = try p.int("clickCount", 1)
   let steps = try p.int("steps", max(2, duration / 16))
   guard duration >= 0, count > 0, steps > 0 else {
     throw RPCError(.invalidArgument, "Invalid click count, steps or duration.")
   }
   if action == "mouse_down" || action == "mouse_up" {
     try await prepareSessionPointer()
+    if action == "mouse_down" { try dispatch.checkBeforeInput() }
     send(try mouse(action == "mouse_down" ? down : up, from, count), at: from)
     return result
   }
@@ -1127,6 +1493,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     let start = try mouse(down, from, n)
     let end = try mouse(up, to, n)
     var last = from
+    try dispatch.checkBeforeInput()
     send(start, at: from)
     defer {
       end.timestamp = DispatchTime.now().uptimeNanoseconds
@@ -1138,7 +1505,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
         let t = Double(i) / Double(steps)
         if duration > 0 {
           try await Task.sleep(until: began + .milliseconds(Double(duration) * t), clock: .continuous)
-        } else { try Task.checkCancellation() }
+        }
         if session, i == steps, let destination,
           !sessionPointVisible(to, in: destination, windows: CGEntry.inventory(onlyOnScreen: true))
         {
@@ -1148,6 +1515,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
         let event = try mouse(dragged, point, n)
         event.setDoubleValueField(.mouseEventDeltaX, value: point.x - last.x)
         event.setDoubleValueField(.mouseEventDeltaY, value: point.y - last.y)
+        try Task.checkCancellation()
         send(event, at: point)
         last = point
       }
@@ -1254,7 +1622,8 @@ enum GlobalAction: String {
     if match(kind, action) != nil { return false }
     switch kind {
     case "click", "hover", "mouse_down", "mouse_up", "drag", "scroll", "key", "type", "paste":
-      return ["windowId", "pid", "app", "snapshotId"].contains { target[$0] != nil }
+      return action["ref"] is Object
+        || ["windowId", "pid", "app", "snapshotId"].contains { target[$0] != nil }
     default: return true
     }
   }
@@ -1375,6 +1744,7 @@ private func actionURL(_ p: Object) throws -> URL {
 
 @MainActor func dispatchAction(
   _ kind: String, _ p: Object, _ w: NativeWindow?, _ store: SnapshotStore, _ dispatch: ActionDispatch,
+  liveElement: StoredElement? = nil, keyboardChild: NativeWindow? = nil,
   requestDeadline: DispatchTime? = nil, onElement: (AXUIElement) -> Void
 ) async throws -> Object {
   let allow = try p.flag("allowFocus", true)
@@ -1392,9 +1762,15 @@ private func actionURL(_ p: Object) throws -> URL {
   if let global = GlobalAction.match(kind, p) {
     return try await global.dispatch(p, dispatch, requestDeadline: requestDeadline)
   }
-  let prior = try (p["snapshotId"] as? String).map { try store.get($0).requireWindow() }
+  let prior = try liveElement == nil
+    ? (p["snapshotId"] as? String).map { try store.get($0).requireWindow() } : nil
   if let w { try prior?.validate(w) }
   func reference(_ key: String) throws -> StoredElement {
+    if let liveElement {
+      onElement(liveElement.el)
+      try dispatch.checkBeforeInput()
+      return liveElement
+    }
     guard let prior, let w else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }
     let entry = try prior.resolve(p.string(key), w, enabledRequired: kind != "hover")
     onElement(entry.el)
@@ -1433,10 +1809,11 @@ private func actionURL(_ p: Object) throws -> URL {
       }
     }
     return try await pointer(
-      kind, p, dispatch, window: w, fromRef: fromRef, toRef: toRef, toWindow: toWindow)
+      kind, p, dispatch, window: w, fromRef: fromRef, toRef: toRef, toWindow: toWindow,
+      menuBar: prior?.menuBar != nil)
   case "type", "key", "paste":
     let ref = try p["ref"].map { _ in try reference("ref") }
-    return try await keyboard(kind, p, dispatch, window: w, ref: ref)
+    return try await keyboard(kind, p, dispatch, window: keyboardChild ?? w, ref: ref)
   default: break
   }
   guard let w else { throw RPCError(.invalidArgument, "Action needs an exact window target.") }
@@ -1494,52 +1871,19 @@ private func actionURL(_ p: Object) throws -> URL {
     case "focus_element": try dispatch.setAX(el, kAXFocusedAttribute, kCFBooleanTrue)
     case "scroll_to_visible": try dispatch.performAX(el, "AXScrollToVisible")
     case "set_selected_text":
-      try dispatch.setAX(el, kAXSelectedTextAttribute, p.string("text") as CFString)
-      return ref.secure || isSecure(el) ? ["secure": true] : [:]
+      return try await setSelectedText(p.string("text"), pid: w.pid, ref: ref, dispatch: dispatch)
     default:
       return try await performSetValue(p, pid: w.pid, ref: ref, dispatch: dispatch)
     }
+  case "replace_text":
+    return try await performReplaceText(p, pid: w.pid, ref: reference("ref"), dispatch: dispatch)
   case "set_selected_range":
     let ref = try reference("ref")
-    let el = ref.el
     let location: Int = try p.integer("location")
     let length: Int = try p.integer("length")
-    guard location >= 0, length >= 0 else {
-      throw RPCError(.invalidArgument, "Selected range location and length must be non-negative.")
-    }
-    let (end, overflow) = location.addingReportingOverflow(length)
-    guard !overflow else {
-      throw RPCError(.invalidArgument, "Selected range location + length overflows.")
-    }
-    guard isSettable(el, kAXSelectedTextRangeAttribute) else {
-      throw RPCError(.unsupportedAction, "AXSelectedTextRange is not settable.")
-    }
-    if let count = axInt(el, kAXNumberOfCharactersAttribute) {
-      guard location <= count && end <= count else {
-        throw RPCError(
-          .invalidArgument,
-          "Selected range \(location)..<\(end) is out of bounds for characterCount \(count).")
-      }
-    }
-    var range = CFRange(location: location, length: length)
-    guard let rangeVal = AXValueCreate(.cfRange, &range) else {
-      throw RPCError(.invalidArgument, "Invalid selected range.")
-    }
-    var actualRange: CFRange?
-    let verified = try await writeAndVerifyAX(
-      pid: w.pid, element: el, waitForReadback: ref.inWebArea,
-      notifications: [kAXSelectedTextChangedNotification],
-      write: { try dispatch.setAX(el, kAXSelectedTextRangeAttribute, rangeVal) },
-      matches: {
-        actualRange = axRange(el, kAXSelectedTextRangeAttribute)
-        return actualRange?.location == location && actualRange?.length == length
-      })
-    guard verified, let actual = actualRange else {
-      throw RPCError(
-        .actionFailed,
-        "AXSelectedTextRange readback did not match requested range \(location)..<\(end).")
-    }
-    return ["selectedRange": ["location": actual.location, "length": actual.length]]
+    try await setSelectedRange(
+      location: location, length: length, pid: w.pid, ref: ref, dispatch: dispatch)
+    return ["selectedRange": ["location": location, "length": length]]
   case "select_rows":
     let tableRef = try reference("ref")
     guard let prior else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }

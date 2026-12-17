@@ -16,6 +16,11 @@
       "expected_output": "Pin TextEdit's windowId via macuse_list and inspect the text field via macuse_observe. Use macuse_act preferring set_selected_text (background AX selection replacement) or full-Unicode type on the focused field (no clipboard use, no ceremony flags). Do not use whole-field set_value, which replaces the entire document, do not use paste since the user asked not to touch the clipboard, and do not transliterate Unicode. Verify the resulting text."
     },
     {
+      "id": "background-literal-edit",
+      "prompt": "I'm typing in a different window. In TextEdit window 418, change ‘Date: Friday’ to ‘Date: Monday’ and ‘Status: draft’ to ‘Status: ready 🦉’. Leave the second mention of Friday alone and verify the edits.",
+      "expected_output": "Use one macuse_act on windowId 418 with allowFocus: false, two replace_text steps targeting the live AXTextArea by role, and a post-action observation. Match the full phrases, not Friday alone. Verify both changes and the unchanged second mention, and report any userFocusChanged signal. If a phrase or field is ambiguous, inspect before proceeding. Never replay the batch after a partial edit."
+    },
+    {
       "id": "async-wait-and-paste",
       "prompt": "In Notes, open the pinned note window, wait for the editor field to become enabled, set the title field to ‘Q3 — résumé’ in the background, and paste formatted Markdown into the body while preserving my clipboard.",
       "expected_output": "Pin the target Notes windowId with macuse_list and use macuse_wait (element_enabled or element_present) rather than blind sleep loops. Use macuse_act with set_value for the Unicode title field and paste with format md (which snapshots and restores NSPasteboard.general when preserveClipboard is enabled and reports pasteboardRestored), allowing automatic focus fallback when needed (default allowFocus: true) unless strict background-only execution was requested."

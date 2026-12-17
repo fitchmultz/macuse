@@ -50,6 +50,7 @@ function fixture(reply, cwd) {
 }
 const actionDefaults = { allowFocus: true, cwd: process.cwd() };
 const press = { type: "press", ref: "e2" };
+const pressRequest = { snapshotId: "s", action: press };
 
 nodeTest("strict input validation agrees with the MCP validator on the published schemas", () => {
   const setValue = { type: "set_value", ref: "e2", value: null };
@@ -60,12 +61,22 @@ nodeTest("strict input validation agrees with the MCP validator on the published
     [
       "macuse_act",
       [
-        { action: setValue, allowFocus: undefined },
-        { action: { ...setValue, value: undefined } },
-        { actions: [press, { type: "click", x: 0.5, y: 0 }] },
-        { actions: [press, { type: "click", x: "0.5", y: 0 }] },
+        { snapshotId: "s", action: setValue, allowFocus: undefined },
+        { snapshotId: "s", action: { ...setValue, value: undefined } },
+        { snapshotId: "s", actions: [press, { type: "click", x: 0.5, y: 0 }] },
+        { snapshotId: "s", actions: [press, { type: "click", x: "0.5", y: 0 }] },
+        { windowId: 7, actions: [{ type: "press", ref: { text: "Save" } }] },
+        { windowId: 7, actions: [{ type: "press", ref: { text: "Save", matchMode: "regex" } }] },
+        {
+          windowId: 7,
+          action: { type: "replace_text", ref: { role: "AXTextArea" }, oldText: "🦊", newText: "" },
+        },
+        {
+          windowId: 7,
+          action: { type: "replace_text", ref: { role: "AXTextArea" }, oldText: "", newText: "!" },
+        },
         { action: { type: "clipboard_write", items: [{}] } },
-        { action: press, observeOptions: { screenshot: true } },
+        { ...pressRequest, observeOptions: { screenshot: true } },
       ],
     ],
     ["macuse_wait", [{ condition }, { condition, intervalMs: 50.5 }, { condition: {} }]],
@@ -93,13 +104,13 @@ nodeTest(
   async () => {
     const { session, calls } = fixture({});
     for (const [input, expected] of /** @type {const} */ ([
-      [{ action: { ...press, button: "left" } }, "/action/button: unknown field"],
+      [{ snapshotId: "s", action: { ...press, button: "left" } }, "/action/button: unknown field"],
       [
-        { actions: [press, { type: "type", txet: "hello" }] },
+        { snapshotId: "s", actions: [press, { type: "type", txet: "hello" }] },
         "/actions/1/text: missing; /actions/1/txet: unknown field",
       ],
       [
-        { actions: [press, { type: "clik" }] },
+        { snapshotId: "s", actions: [press, { type: "clik" }] },
         "/actions/1/type: expected an action type from the macuse_act schema",
       ],
     ])) {
@@ -108,6 +119,146 @@ nodeTest(
       assert.equal(result.error?.message, `macuse_act: ${expected}`);
     }
     assert.deepEqual(calls, []);
+  },
+);
+
+nodeTest(
+  "act forwards live refs on every single-element action and keeps the request budget",
+  async () => {
+    const { session, calls } = fixture({});
+    const ref = { role: "AXTextArea", text: "Notes", matchMode: "prefix", childRole: "AXSheet" };
+    const edit = { type: "replace_text", ref, oldText: "🦊 Beta", newText: "" };
+    const actions = [
+      { type: "press", ref: { text: "Edit" } },
+      { type: "action", ref, name: "AXShowMenu" },
+      { type: "set_value", ref, value: "🦊 Beta" },
+      edit,
+      { type: "set_selected_text", ref, text: "🦉" },
+      { type: "set_selected_range", ref, location: 0, length: 2 },
+      { type: "set_disclosing", ref: { role: "AXRow" }, disclosing: true },
+      { type: "focus_element", ref },
+      { type: "scroll_to_visible", ref },
+      { type: "click", ref, delivery: "session" },
+      { type: "hover", ref: { text: "Help", matchMode: "contains", childRole: "AXPopover" } },
+      { type: "mouse_down", ref },
+      { type: "mouse_up", ref },
+      { type: "scroll", ref, direction: "down" },
+      { type: "type", ref, text: "🙂" },
+      { type: "key", ref, key: "return" },
+      { type: "paste", ref, text: "Notes" },
+    ];
+    const batch = { windowId: 7, timeoutMs: 3500, actions };
+    const pinned = { ...edit, ref: "e2", newText: "🦉" };
+    const mixed = {
+      snapshotId: "s",
+      actions: [pinned, { type: "press", ref: { text: "Save", matchMode: "exact" } }],
+    };
+    for (const params of [batch, { windowId: 7, action: edit, allowFocus: false }, mixed]) {
+      const result = await session.callTool("macuse_act", params);
+      assert.equal(result.isError, false, JSON.stringify(result.content));
+    }
+    assert.deepEqual(calls[0]?.params, { ...actionDefaults, ...batch });
+    assert.deepEqual(calls[1]?.params, {
+      ...actionDefaults,
+      windowId: 7,
+      actions: [edit],
+      allowFocus: false,
+    });
+    assert.deepEqual(calls[2]?.params, { ...actionDefaults, ...mixed });
+  },
+);
+
+nodeTest(
+  "invalid selectors, missing snapshots and malformed edits fail before any step",
+  async () => {
+    const { session, calls } = fixture({});
+    const edit = { type: "replace_text", ref: { role: "AXTextArea" }, oldText: "🦊", newText: "" };
+    for (const [step, expected] of /** @type {const} */ ([
+      [{ ...press, ref: {} }, /role, text/u],
+      [{ ...press, ref: { childRole: "AXSheet" } }, /role, text/u],
+      [{ ...press, ref: { role: "AXButton", matchMode: "prefix" } }, /matchMode requires .*text/u],
+      [{ ...press, ref: { text: "OK", matchMode: "regex" } }, /matchMode.*exact/u],
+      [{ ...press, ref: { text: "OK", childRole: "AXWindow" } }, /childRole.*AXSheet/u],
+      [{ ...press, ref: { text: "" } }, /ref\/text/u],
+      [{ ...press, ref: { role: "" } }, /ref\/role/u],
+      [{ ...press, ref: { query: "OK" } }, /query/u],
+      [press, /snapshotId.*top level/u],
+      [{ ...edit, oldText: "" }, /oldText/u],
+      [{ ...edit, newText: null }, /newText/u],
+      [{ type: "replace_text", ref: edit.ref, oldText: "🦊" }, /newText/u],
+    ])) {
+      const result = assertStructured(
+        await session.callTool("macuse_act", {
+          windowId: 7,
+          observeOptions: { snapshotId: "not-an-action-snapshot" },
+          actions: [edit, step],
+        }),
+      );
+      assert.equal(result.outcome, "not_dispatched");
+      assert.match(result.error?.message ?? "", expected);
+    }
+    assert.deepEqual(calls, []);
+  },
+);
+
+nodeTest("row selection, drag endpoints and waits stay snapshot-based", () => {
+  const ref = { role: "AXRow" };
+  for (const action of [
+    { type: "select_rows", ref, rowRefs: [] },
+    { type: "select_rows", ref: "e1", rowRefs: [ref] },
+    { type: "drag", fromRef: ref, toRef: "e2" },
+    { type: "drag", fromRef: "e2", toRef: ref },
+  ]) {
+    assert.throws(
+      () => validatedInput("macuse_act", { snapshotId: "s", action }),
+      /expected string/u,
+    );
+  }
+  const condition = { kind: "element_present", ref };
+  assert.throws(
+    () => validatedInput("macuse_wait", { snapshotId: "s", condition }),
+    /expected string/u,
+  );
+});
+
+nodeTest("missing drag snapshots refuse the batch before a live press can dispatch", async () => {
+  const { session, calls } = fixture({});
+  const save = { type: "press", ref: { role: "AXButton", text: "Save" } };
+  for (const [drag, expected] of /** @type {const} */ ([
+    [{ fromRef: "e1", toX: 3, toY: 4 }, /actions\[1\]\.fromRef.*snapshotId/u],
+    [{ fromRef: "e1", toRef: "e2", toSnapshotId: "dest" }, /fromRef.*snapshotId/u],
+    [{ fromX: 1, fromY: 2, toRef: "e2" }, /actions\[1\]\.toRef.*snapshotId.*toSnapshotId/u],
+    [{ fromX: 1, fromY: 2, toWindowId: 8, toRef: "e2", toSnapshotId: "" }, /toRef.*toSnapshotId/u],
+  ])) {
+    const result = assertStructured(
+      await session.callTool("macuse_act", {
+        windowId: 7,
+        actions: [save, { type: "drag", ...drag }],
+      }),
+    );
+    assert.equal(result.outcome, "not_dispatched");
+    assert.equal(result.dispatched, false);
+    assert.match(result.error?.message ?? "", expected);
+  }
+  assert.deepEqual(calls, []);
+});
+
+nodeTest(
+  "drag endpoints can share a window or surface snapshot or use a destination snapshot",
+  async () => {
+    const { session, calls } = fixture({});
+    const drag = { type: "drag", fromRef: "e1", toRef: "e2" };
+    const destination = { toWindowId: 8, toSnapshotId: "dest" };
+    for (const params of [
+      { windowId: 7, snapshotId: "source", actions: [drag] },
+      { snapshotId: "surface", actions: [drag] },
+      { windowId: 7, snapshotId: "source", actions: [{ ...drag, ...destination }] },
+      { windowId: 7, actions: [{ type: "drag", fromX: 1, fromY: 2, toRef: "e2", ...destination }] },
+    ]) {
+      const result = await session.callTool("macuse_act", params);
+      assert.equal(result.isError, false, JSON.stringify(result.content));
+      assert.deepEqual(calls.at(-1)?.params, { ...actionDefaults, ...params });
+    }
   },
 );
 
@@ -139,7 +290,7 @@ nodeTest("reads overlap, then an exclusive action fences all later reads", async
   };
   const first = session.callTool("macuse_list");
   const second = session.callTool("macuse_observe", { windowId: 7 });
-  const mutation = session.callTool("macuse_act", { action: press });
+  const mutation = session.callTool("macuse_act", pressRequest);
   const last = session.callTool("macuse_list");
   await nextTurn();
   assert.deepEqual(started, ["list", "observe"]);
@@ -158,7 +309,7 @@ nodeTest("reads overlap, then an exclusive action fences all later reads", async
 nodeTest("a queued read aborts before the active mutation finishes", async () => {
   const gate = Promise.withResolvers();
   const { session, calls } = fixture(gate.promise);
-  const mutation = session.callTool("macuse_act", { action: press });
+  const mutation = session.callTool("macuse_act", pressRequest);
   const controller = new AbortController();
   const read = session.callTool("macuse_list", {}, { signal: controller.signal });
   controller.abort();
@@ -277,7 +428,7 @@ nodeTest("OCR, AX and screenshot data occur only once per output channel", async
   const observationAfter = { ocr, elements, screenshot, axText: "unique-ax" };
   const { session } = fixture({ ...observationAfter, observationAfter });
   const result = await session.callTool("macuse_act", {
-    action: press,
+    ...pressRequest,
     windowId: 7,
     observeAfter: true,
     ocrAfter: true,
@@ -293,6 +444,35 @@ nodeTest("OCR, AX and screenshot data occur only once per output channel", async
   assert.equal(payload.split("unique-element").length - 1, 2);
   assert.equal(payload.split("unique-ax").length - 1, 2);
   assert.equal(payload.split(screenshotData).length - 1, 1);
+});
+
+nodeTest("output schemas distinguish window IDs and element refs across observations", async () => {
+  const target = { windowId: 7 };
+  const window = { ...target, title: null, browser: {} };
+  const element = { role: "AXButton", enabled: null, title: null, identifier: null, frame: {} };
+  const observation = { window, elements: [{ ...element, ref: "e2" }], snapshotId: "s" };
+  const act = { ...target, ...pressRequest, observeAfter: true };
+  const wait = { ...target, condition: { kind: "element_present", role: "AXButton" } };
+  const match = { matched: true, observation: { ...observation, element } };
+  const miss = { matched: false, observation: { window: null, element: null } };
+  const badWindow = { windowId: "7" };
+  const badElement = { ref: 1 };
+  const badTree = { elements: [badElement] };
+  for (const [name, input, reply, malformed] of /** @type {const} */ ([
+    ["macuse_list", {}, { windows: [{ windowId: null }] }, { windows: [badWindow] }],
+    ["macuse_observe", target, observation, badTree],
+    ["macuse_act", act, observation, { window: badWindow }],
+    ["macuse_wait", wait, match, { observation: { ...match.observation, ...badTree } }],
+    ["macuse_wait", wait, miss, { observation: { ...miss.observation, element: badElement } }],
+  ])) {
+    const spec = toolByName.get(name);
+    assert.ok(spec);
+    const validate = validator.getValidator(spec.outputSchema);
+    const { session } = fixture(reply);
+    const result = assertStructured(await session.callTool(name, input));
+    assert.equal(result.isError, false);
+    assert.equal(validate({ ...result, ...malformed }).valid, false, name);
+  }
 });
 
 nodeTest(
@@ -361,8 +541,8 @@ nodeTest(
     for (const [tool, input] of /** @type {const} */ ([
       ["macuse_list", {}],
       ["macuse_observe", { windowId: 7 }],
-      ["macuse_act", { allowMutating: true, safetyNote: "  Press once.  ", action: press }],
-      ["macuse_act", { actions: batch }],
+      ["macuse_act", { ...pressRequest, allowMutating: true, safetyNote: "  Press once.  " }],
+      ["macuse_act", { snapshotId: "s", actions: batch }],
       ["macuse_wait", { condition: { kind: "window_present" } }],
       ["macuse_reset", { restart: true }],
     ])) {
@@ -377,6 +557,7 @@ nodeTest(
     );
     assert.deepEqual(calls[2]?.params, {
       ...actionDefaults,
+      snapshotId: "s",
       allowMutating: true,
       safetyNote: "Press once.",
       actions: [press],
@@ -393,11 +574,11 @@ nodeTest(
     for (const input of [
       null,
       [],
-      { allowMutating: 1, action: press },
-      { safetyNote: false, action: press },
-      { actions: [press, { type: "unknown" }] },
-      { action: press, screenshotAfter: true, maxImageDimension: 0 },
-      { action: press, actions: [press] },
+      { ...pressRequest, allowMutating: 1 },
+      { ...pressRequest, safetyNote: false },
+      { snapshotId: "s", actions: [press, { type: "unknown" }] },
+      { ...pressRequest, screenshotAfter: true, maxImageDimension: 0 },
+      { ...pressRequest, actions: [press] },
       {},
     ]) {
       const result = await session.callTool("macuse_act", input);
@@ -418,13 +599,13 @@ nodeTest("act forwards the quiet window and retains the helper's settle evidence
   const settle = { reason: "deadline", elapsedMs: 10000 };
   const { session, calls } = fixture({ settle });
   for (const settleMs of [-1, 30_001, 1.5, "50", null, true]) {
-    const invalid = await session.callTool("macuse_act", { action: press, settleMs });
+    const invalid = await session.callTool("macuse_act", { ...pressRequest, settleMs });
     assert.equal(invalid.details.macuse.outcome, "not_dispatched");
   }
   assert.equal(calls.length, 0);
   for (const settleMs of [0, 30_000]) {
     const result = await session.callTool("macuse_act", {
-      action: press,
+      ...pressRequest,
       settleMs,
       observeAfter: true,
     });
@@ -435,7 +616,7 @@ nodeTest("act forwards the quiet window and retains the helper's settle evidence
   // settleMs > 0 also works without observeAfter, screenshotAfter, or ocrAfter.
   const settleOnly = await session.callTool("macuse_act", {
     windowId: 7,
-    action: press,
+    ...pressRequest,
     settleMs: 150,
   });
   assert.equal(settleOnly.isError, false);
@@ -691,7 +872,7 @@ nodeTest("observe rejects invalid image geometry before dispatch", async () => {
 nodeTest("act and wait do not accept observe image geometry", async () => {
   const { session, calls } = fixture({});
   for (const geometry of [{ cropRect }, { cropRef: "e2" }, { annotate: true }]) {
-    const acted = await session.callTool("macuse_act", { action: press, ...geometry });
+    const acted = await session.callTool("macuse_act", { ...pressRequest, ...geometry });
     const waited = await session.callTool("macuse_wait", {
       condition: { kind: "window_present" },
       ...geometry,
@@ -787,6 +968,7 @@ nodeTest("an invalid select_menu path refuses the whole batch before dispatch", 
   for (const path of [["File"], ["File", ""], ["File", 7], "File › Export"]) {
     const result = await session.callTool("macuse_act", {
       windowId: 7,
+      snapshotId: "s",
       actions: [press, { type: "select_menu", path }],
     });
     assert.equal(result.isError, true, JSON.stringify(path));
@@ -1020,7 +1202,7 @@ nodeTest(
     });
     const result = await session.callTool("macuse_act", {
       windowId: 7,
-      action: press,
+      ...pressRequest,
       screenshotAfter: true,
     });
     const structured = assertStructured(result);
@@ -1042,6 +1224,7 @@ nodeTest("partial and transport failures preserve evidence without replay", asyn
   const steps = [{ status: "ok" }, { status: "failed", dispatched: true, outcome: "unknown" }];
   const batch = fixture({ steps, completedCount: 1 });
   const result = await batch.session.callTool("macuse_act", {
+    snapshotId: "s",
     actions: [press, press],
   });
   assert.equal(result.isError, true);
@@ -1060,7 +1243,7 @@ nodeTest("partial and transport failures preserve evidence without replay", asyn
       outcome: "unknown",
     }),
   );
-  const error = await lost.session.callTool("macuse_act", { action: press });
+  const error = await lost.session.callTool("macuse_act", pressRequest);
   const lostReply = assertStructured(error);
   assert.deepEqual(lostReply.error, {
     code: "unknown_outcome",
@@ -1076,7 +1259,7 @@ nodeTest("partial and transport failures preserve evidence without replay", asyn
   assert.match(JSON.stringify(error.content), /unknown_outcome/u);
   assert.equal(lost.calls.length, 1);
   const stale = fixture(new NativeRpcError("stale_snapshot", "Unknown snapshotId."));
-  const preDispatch = await stale.session.callTool("macuse_act", { action: press });
+  const preDispatch = await stale.session.callTool("macuse_act", pressRequest);
   assert.equal(preDispatch.isError, true);
   assert.deepEqual(preDispatch.details.macuse.error, {
     code: "stale_snapshot",
@@ -1141,7 +1324,7 @@ nodeTest(
     assert.equal(calls[0]?.params.screenshot, true);
     const acted = await session.callTool("macuse_act", {
       windowId: 7,
-      action: press,
+      ...pressRequest,
       saveImagePath: "after.png",
     });
     assert.equal(acted.isError, false);
@@ -1570,9 +1753,14 @@ nodeTest("observe forwards textRange slices and preserves textSlice evidence", a
   assert.equal(result.isError, false, JSON.stringify(result.content));
   assert.deepEqual(calls, [{ method: "observe", params }]);
   assert.deepEqual(result.details.macuse.textSlice, textSlice);
-  assert.ok(
-    result.content.some((block) => block.type === "text" && block.text.includes("🦊 Beta")),
-  );
+  assert.deepEqual(assertStructured(result).textSlice, textSlice);
+  assert.equal(JSON.stringify(result.content).split(textSlice.text).length - 1, 1);
+  const footer = result.content.at(-1);
+  assert.equal(footer?.type, "text");
+  const { text: _text, ...metadata } = textSlice;
+  const data = /** @type {unknown} */ (JSON.parse(footer.text));
+  assert.ok(isObject(data));
+  assert.deepEqual(data.textSlice, metadata);
 });
 
 nodeTest("observe rejects invalid textRange targets and bounds before dispatch", async () => {
@@ -1894,7 +2082,7 @@ nodeTest(
   "act rejects forbidden, contradictory, and cross-field invalid observeOptions before dispatch",
   async () => {
     const { session, calls } = fixture({});
-    const base = { windowId: 7, action: press };
+    const base = { windowId: 7, action: { type: "press", ref: { text: "Save" } } };
     for (const invalid of [
       // Retargeting / forbidden keys inside observeOptions
       { ...base, observeOptions: { scope: "display" } },

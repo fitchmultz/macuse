@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -67,13 +67,18 @@ async function buildFixture(dir) {
     <key>com.apple.security.files.user-selected.read-only</key><true/>
     </dict></plist>`,
   );
+  const native = join(root, "native");
+  const sources = (await readdir(native)).filter(
+    (name) => name.endsWith(".swift") && name !== "Main.swift",
+  );
   await exec("/usr/bin/xcrun", [
     "swiftc",
     "-parse-as-library",
     "-target",
     "arm64-apple-macosx14.0",
-    join(root, "native/Protocol.swift"),
-    join(root, "native/Discovery.swift"),
+    ...sources.map((name) => join(native, name)),
+    // The fixture owns @main. Use the offline observation stub for Wait.swift.
+    join(root, "tools/tests/wait-conditions.swift"),
     join(root, "tools/fixtures/xpc-sheet.swift"),
     "-o",
     probe,
@@ -113,7 +118,9 @@ function panelControls(elements) {
   const name = elements.find(
     ({ identifier, role }) => identifier === "name" && role === "AXButton",
   );
-  const cancel = elements.find(({ identifier }) => identifier === "CancelButton");
+  const cancel = elements.find(
+    ({ identifier, role }) => identifier === "CancelButton" && role === "AXButton",
+  );
   assert.ok(
     search && name && cancel,
     `Expected Search, Name column and Cancel controls: ${JSON.stringify(
@@ -144,15 +151,20 @@ async function inspectBridge(probe, { pid, windowId, parentWindowId }, focus) {
   assert.equal(remote.name.pid, remotePid, "Name column button must be owned by the XPC process.");
   assert.equal(remote.search.pid, pid, "Search must report the host PID through the AX bridge.");
   assert.equal(remote.search.windowPid, remotePid, "Search's backing window must be remote.");
+  assert.ok(
+    remote.cancel.pid === remotePid || remote.cancel.windowPid === remotePid,
+    "Cancel must be a remote button or backed by the XPC window.",
+  );
   assert.equal(remote.name.windowBundleId, "com.apple.appkit.xpc.openAndSavePanelService");
-  return { remotePid, stack };
+  return stack;
 }
 
-/** @param {Act} act @param {ReturnType<typeof panelControls>} controls @param {number} remotePid */
-async function assertPointerRefusal(act, controls, remotePid) {
+/** @param {Act} act @param {ReturnType<typeof panelControls>} controls */
+async function assertPointerRefusal(act, controls) {
   for (const action of [
     { type: "click", x: 10, y: 10 },
-    { type: "click", ref: controls.name.ref },
+    { type: "click", ref: controls.search.ref },
+    { type: "click", delivery: "background", ref: controls.name.ref },
     { type: "drag", fromX: 10, fromY: 10, toX: 20, toY: 20 },
     { type: "scroll", ref: controls.search.ref, direction: "down" },
   ]) {
@@ -164,20 +176,23 @@ async function assertPointerRefusal(act, controls, remotePid) {
     );
     const { error, steps } = result.details.macuse;
     assert.ok(isObject(error));
-    assert.equal(error.code, "unsupported_action");
-    assert.ok(String(error.message).includes(`XPC sheet (remote pid ${remotePid})`));
+    assert.equal(error.code, "focus_required");
     const [step] = records(steps);
     assert.equal(step?.status, "refused");
-    assert.notEqual(step.dispatched, true);
+    assert.equal(step.dispatched, false);
   }
   console.log("PASS pointer: coordinate and ref click, drag, and scroll refused before dispatch");
 }
 
 /** @param {Act} act @param {unknown} ref @param {number} windowId */
 async function cancelSheet(act, ref, windowId) {
-  const result = await act({ type: "press", ref });
+  const result = await act({ type: "click", ref });
   assert.equal(result.isError, false, JSON.stringify(result.details.macuse));
   const cancel = result.details.macuse;
+  const [step] = records(cancel.steps);
+  assert.equal(step?.method, "AXPress");
+  assert.equal(step.delivery, "background");
+  assert.equal(step.dispatched, true);
   if (cancel.focusChanged === true) {
     // Closing the background sheet can clear its app-local AXFocusedWindow without taking desktop focus.
     assert.ok(isObject(cancel.focusBefore) && isObject(cancel.focusAfter));
@@ -212,7 +227,7 @@ async function validateSheet(session, sheet, probe, focus) {
     includeAx: false,
   });
   assert.equal(ready.matched, true, JSON.stringify(ready));
-  const { remotePid, stack } = await inspectBridge(probe, sheet, focus);
+  const stack = await inspectBridge(probe, sheet, focus);
   const { snapshotId, elements } = await checked(session, "macuse_observe", target);
   const controls = panelControls(records(elements));
   const nameReady = await checked(session, "macuse_wait", {
@@ -241,7 +256,7 @@ async function validateSheet(session, sheet, probe, focus) {
     }
     return result;
   };
-  await assertPointerRefusal(act, controls, remotePid);
+  await assertPointerRefusal(act, controls);
   const { details, isError } = await act({ type: "type", text: "" });
   assert.equal(isError, true);
   assert.ok(isObject(details.macuse.error));
@@ -319,7 +334,7 @@ try {
       includeAx: false,
     });
     assert.equal(absent.matched, true);
-    console.log("PASS Cancel: AXPress dismissed the sheet");
+    console.log("PASS Cancel: auto click used background AXPress and dismissed the XPC sheet");
   } finally {
     fixture.kill();
     await closed;

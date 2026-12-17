@@ -63,6 +63,7 @@ async function validateRichText(session, pinned, fixture) {
     checked(session, "macuse_act", {
       ...pinned.target,
       snapshotId: snap.snapshotId,
+      allowFocus: false,
       action,
     });
   const selected = await act({ type: "set_selected_range", ref: rich.ref, location: 6, length: 2 });
@@ -70,6 +71,75 @@ async function validateRichText(session, pinned, fixture) {
   await act({ type: "set_selected_text", ref: rich.ref, text: "🦉" });
   const state = await waitState(fixture, (s) => s.windowB.richTextValue.includes("Alpha 🦉 Beta"));
   assert.equal(state.windowA.isKey, true);
+
+  const oldText = "Ω🎉";
+  const newText = "🌱\n\tΔ";
+  const edited = await act({ type: "replace_text", ref: rich.ref, oldText, newText });
+  const step = records(edited.steps)[0];
+  assert.equal(step?.verified, true);
+  assert.equal(step.focusChanged, false);
+  assert.deepEqual(step.replacedRange, {
+    location: state.windowB.richTextValue.indexOf(oldText),
+    length: oldText.length,
+  });
+  assert.equal(step.newLength, newText.length);
+  const after = await waitState(
+    fixture,
+    (s) => s.windowB.richTextValue === "Alpha 🦉 Beta\nLine 2: 🌱\n\tΔ End",
+  );
+  assert.equal(after.windowA.isKey, true);
+
+  // Neither typing over a selection nor pasting at a caret should take the user's key window.
+  for (const [type, text, location, length, expected] of /** @type {const} */ ([
+    ["type", "Z", 6, 2, "Alpha Z Beta\nLine 2: 🌱\n\tΔ End"],
+    ["paste", "⚡️\n\t", 7, 0, "Alpha Z⚡️\n\t Beta\nLine 2: 🌱\n\tΔ End"],
+  ])) {
+    await act({ type: "set_selected_range", ref: rich.ref, location, length });
+    const result = await act({ type, ref: rich.ref, text });
+    const edit = records(result.steps)[0];
+    assert.equal(edit?.method, "AXSelectedText");
+    assert.equal(edit.delivery, "background");
+    assert.equal(edit.verified, true);
+    assert.equal(edit.focusChanged, false);
+    const current = await waitState(fixture, (s) => s.windowB.richTextValue === expected);
+    assert.equal(current.windowA.isKey, true);
+    assert.equal(current.windowA.becameKeyCount, state.windowA.becameKeyCount);
+    assert.equal(current.windowA.userInputValue, state.windowA.userInputValue);
+  }
+}
+
+/** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
+async function validatePlainField(session, pinned, fixture) {
+  const snap = await pinned.observe();
+  const field = records(snap.elements).find((el) => el.identifier === "agent-input");
+  assert.ok(field && typeof field.ref === "string");
+  const before = await fixture.readState();
+  /** @param {Record<string, unknown>} action */
+  const act = (action) =>
+    checked(session, "macuse_act", {
+      ...pinned.target,
+      snapshotId: snap.snapshotId,
+      allowFocus: false,
+      action: { ...action, ref: field.ref },
+    });
+  await act({ type: "set_value", value: "" });
+  let length = 0;
+  for (const [type, text] of /** @type {const} */ ([
+    ["type", "Draft 🦊"],
+    ["paste", "Updated"],
+    ["set_selected_text", before.windowB.agentInputValue],
+  ])) {
+    if (length > 0) {
+      await act({ type: "set_selected_range", location: 0, length });
+    }
+    const edit = records((await act({ type, text })).steps)[0];
+    assert.equal(edit?.method, "AXValue");
+    assert.equal(edit.verified, true);
+    assert.equal(edit.focusChanged, false);
+    const current = await waitState(fixture, (s) => s.windowB.agentInputValue === text);
+    assert.deepEqual(current.windowA, before.windowA);
+    length = text.length;
+  }
 }
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
@@ -129,6 +199,7 @@ async function validateOutline(session, pinned, fixture) {
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
 export async function validateRichTextAndOutline(session, pinned, fixture) {
+  await validatePlainField(session, pinned, fixture);
   await validateRichText(session, pinned, fixture);
   await validateOutline(session, pinned, fixture);
   return { richTextSlice: true, outlineControls: true };

@@ -78,6 +78,7 @@ async function backgroundActions(pinned, fixture) {
   const marker = "Verified Ω🦊";
   const actions = [
     { type: "press", ref: pinned.ref("agent-button") },
+    { type: "click", ref: pinned.ref("agent-button") },
     { type: "set_value", ref: pinned.ref("agent-input"), value: marker },
     { type: "set_selected_text", ref: pinned.ref("agent-notes"), text: marker },
     { type: "scroll", ref: pinned.ref("agent-notes-scroll"), direction: "down", amount: 4 },
@@ -86,14 +87,20 @@ async function backgroundActions(pinned, fixture) {
     const result = await pinned.act(action);
     const meta = result.details.macuse;
     assert.equal(result.isError, false, JSON.stringify(meta));
-    assert.equal(records(meta.steps)[0]?.focusChanged, false, action.type);
-    assert.equal(records(meta.steps)[0]?.dispatched, true, action.type);
+    const step = records(meta.steps)[0];
+    assert.equal(step?.focusChanged, false, action.type);
+    assert.equal(step.dispatched, true, action.type);
+    if (action.type === "click") {
+      assert.equal(step.delivery, "background");
+      assert.equal(step.method, "AXPress");
+      assert.equal(step.verified, false);
+    }
     assert.equal(meta.dispatched, true, action.type);
     assert.equal((await fixture.readState()).windowA.isKey, true);
   }
   const state = await waitState(
     fixture,
-    (s) => s.windowB.pressCount === 1 && s.windowB.scrollOffset > 0,
+    (s) => s.windowB.pressCount === 2 && s.windowB.scrollOffset > 0,
   );
   assert.equal(state.windowA.userInputValue, "");
   const elements = records((await pinned.observe()).elements);
@@ -281,7 +288,8 @@ async function refusals(pinned, fixture) {
     { type: "type", text: "refused" },
     { type: "key", key: "a" },
     { type: "paste", text: "refused" },
-    { type: "click", button: "left", ref: pinned.ref("agent-button") },
+    { type: "click", delivery: "background", ref: pinned.ref("agent-button") },
+    { type: "click", clickCount: 2, ref: pinned.ref("agent-button") },
     { type: "select_menu", path: ["Fixture", "Export", "PDF..."] },
   ]) {
     const result = await pinned.act(action);
@@ -501,9 +509,9 @@ export async function liveFixture({ withCapture = false } = {}) {
     assert.equal(nativeClient.status().running, false);
     return {
       windows: 2,
-      backgroundActions: 4,
+      backgroundActions: 5,
       richTextAndOutline,
-      focusRefusals: 7,
+      focusRefusals: 8,
       observationDiffs: true,
       menuCommand: true,
       extras,

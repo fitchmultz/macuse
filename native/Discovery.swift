@@ -440,6 +440,8 @@ func shouldIgnoreUnfilteredSurfaceFailure(
     && isKnownAXInaccessibleSystemDaemon(bundleIdentifier: bundleIdentifier)
 }
 
+typealias WindowTitleMatch = (String?) -> Bool
+
 /// Per-request inventory. AX work never runs while the inventory lock is held.
 final class Discovery {
   private let lock = NSLock()
@@ -969,8 +971,8 @@ final class Discovery {
       entry.windowJSON(app: app, birth: birth, displays: displays))
   }
 
-  func resolveWindow(_ p: Object, childRole: String? = nil, title: String? = nil) throws
-    -> NativeWindow
+  func resolveWindow(_ p: Object, childRole: String? = nil, matchingTitle: WindowTitleMatch? = nil)
+    throws -> NativeWindow
   {
     try requireAX()
     let id: CGWindowID? = try p["windowId"] == nil ? nil : p.integer("windowId")
@@ -988,11 +990,20 @@ final class Discovery {
     } else {
       throw RPCError(.invalidArgument, "Specify windowId, pid, or app.")
     }
-    var matches = [NativeWindow]()
-    var unavailable = [Object]()
     let inventories = targets.count == 1
       ? [Result { try windows(targets[0], pinned: childRole == nil ? pinned : nil) }]
       : windows(for: targets)
+    return try selectWindow(
+      inventories, for: targets, id: id, pinned: pinned, childRole: childRole,
+      matchingTitle: matchingTitle)
+  }
+
+  func selectWindow(
+    _ inventories: [Result<[NativeWindow], Error>], for targets: [NativeApp],
+    id: CGWindowID?, pinned: CGEntry?, childRole: String?, matchingTitle: WindowTitleMatch?
+  ) throws -> NativeWindow {
+    var matches = [NativeWindow]()
+    var unavailable = [Object]()
     for (app, inventory) in zip(targets, inventories) {
       let found: [NativeWindow]
       do { found = try inventory.get() } catch let e as RPCError {
@@ -1005,9 +1016,10 @@ final class Discovery {
       matches += found.filter { w in
         if let childRole {
           return w.role == childRole && (id == nil || w.parentWindowId == id || w.id == id)
-            && (title.map { w.title?.contains($0) == true } ?? true)
+            && (matchingTitle?(w.title) ?? true)
         }
-        return id.map { w.id == $0 } ?? (!w.minimized && w.role == kAXWindowRole)
+        if let id { return w.id == id }
+        return !w.minimized && w.role == kAXWindowRole && (matchingTitle?(w.title) ?? true)
       }
     }
     if matches.isEmpty && !unavailable.isEmpty {

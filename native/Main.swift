@@ -185,6 +185,7 @@ private let actionChanges =
     }
     return (kind, args)
   }
+  let liveRefs = try typedActions.map { try LiveActionRef($0.1) }
   let hasLaunchApp = typedActions.contains(where: { $0.0 == GlobalAction.launchApp.rawValue })
   let launchBeforeWindow = GlobalAction.launchesBeforeWindowAction(typedActions)
   let needsLiveWindow =
@@ -209,7 +210,7 @@ private let actionChanges =
       if let app = target["app"] {
         _ = try Discovery().resolveApp(["app": app, "pid": prior.pid])
       }
-      if !launchBeforeWindow && needsLiveWindow {
+      if !launchBeforeWindow && needsLiveWindow && liveRefs[0] == nil {
         let live = try Discovery().resolveWindow(target)
         try prior.validate(live)
         pinned = live
@@ -238,6 +239,13 @@ private let actionChanges =
       target["scope"] = snapshot.scope.rawValue
     }
   }
+  if liveRefs.contains(where: { $0 != nil }) {
+    guard surface == nil, priorWindow?.menuBar == nil,
+      preflightTarget["windowId"] != nil || target["pid"] != nil || target["app"] != nil
+    else {
+      throw RPCError(.invalidArgument, "Live refs require a windowId, pid, app or window snapshot.")
+    }
+  }
   try observePlan.preflightLiveWindow(
     topParams: p, actions: typedActions, preflightTarget: preflightTarget, target: &target,
     pinned: &pinned, surface: surface, priorWindow: priorWindow, store: store)
@@ -254,25 +262,23 @@ private let actionChanges =
       "Targetless global actions have no post-action target to observe or settle. Pass windowId, pid, app, displayId, or snapshotId.")
   }
   var dispatched = false
+  var focus = BatchFocus()
   func report(completed: Int) -> Object {
-    let before = steps.first?["focusBefore"] as? Object
-    let after = steps.last?["focusAfter"] as? Object
+    let change = focus.change
     return [
       "steps": steps, "completedCount": completed, "totalCount": actions.count,
       "dispatched": dispatched,
-      "focusBefore": nullable(before), "focusAfter": nullable(after),
-      "focusChanged": nullable(
-        before.flatMap { start in
-          after.map { !NSDictionary(dictionary: start).isEqual(to: $0) }
-        }),
+      "focusBefore": nullable(focus.first?.json), "focusAfter": nullable(focus.last?.json),
+      "focusChanged": nullable(change?.any), "userFocusChanged": nullable(change?.user),
     ]
   }
-  for (kind, action) in typedActions {
+  var keyboardRecipient = KeyboardRecipient()
+  for ((kind, action), liveRef) in zip(typedActions, liveRefs) {
     try Task.checkCancellation()
-    let dispatch = ActionDispatch()
+    let dispatch = ActionDispatch(following: typedActions.dropFirst(steps.count + 1))
     defer { if kind != "sleep" { Screenshot.invalidateCache(afterAction: true) } }
     var pid: pid_t?
-    var before: Object?
+    var before: FocusState?
     do {
       let details: Object
       if let surface {
@@ -303,7 +309,16 @@ private let actionChanges =
         }
       } else {
         var w: NativeWindow?
-        if GlobalAction.needsWindow(kind, action, target: target) {
+        var liveElement: StoredElement?
+        if let liveRef {
+          let deadline = browserScanDeadline(from: requestDeadline) ?? .now + .seconds(10)
+          dispatch.liveDeadline = deadline
+          let found = try await liveRef.resolve(
+            target: target, pinned: pinned, prior: priorWindow, deadline: deadline)
+          pinned = found.parent
+          w = found.window
+          liveElement = found.element
+        } else if GlobalAction.needsWindow(kind, action, target: target) {
           if kind == GlobalAction.openURL.rawValue {
             let explicit: CGWindowID = try action.integer("windowId")
             if target["windowId"] != nil, try target.integer("windowId", as: CGWindowID.self) != explicit {
@@ -317,14 +332,23 @@ private let actionChanges =
           }
           w = live
           pinned = live
-          pid = live.pid
-          target["pid"] = live.pid
-          target["windowId"] = live.id
-          if wake != nil { arm(live.pid, [live.el, appAX(live.pid)]) }
+        }
+        // Keep snapshot validation and subsequent actions pinned to the parent.
+        let keyboardChild = try keyboardRecipient.followUp(
+          kind, action, liveChild: liveRef?.childRole == nil ? nil : w
+        ) { role in
+          try Discovery().resolveWindow(target, childRole: role)
+        }
+        if let w = keyboardChild ?? w, let pinned {
+          pid = w.pid
+          target["pid"] = pinned.pid
+          target["windowId"] = pinned.id
+          if wake != nil { arm(w.pid, [w.el, appAX(w.pid)]) }
         }
         before = focusState(pid)
         details = try await dispatchAction(
-          kind, action, w, store, dispatch, requestDeadline: requestDeadline
+          kind, action, w, store, dispatch, liveElement: liveElement, keyboardChild: keyboardChild,
+          requestDeadline: requestDeadline
         ) { el in
           if let w, wake != nil { arm(w.pid, [el]) }
         }
@@ -340,21 +364,23 @@ private let actionChanges =
         }
       }
       let after = focusState(pid)
+      let change = focus.record(before, after)
       let sent = dispatch.sent || details["dispatched"] as? Bool == true
       dispatched = dispatched || sent
       steps.append(
         details.merging([
           "dispatched": sent,
-          "type": kind, "status": "ok", "focusBefore": nullable(before), "focusAfter": after,
-          "focusChanged": !NSDictionary(dictionary: before ?? [:]).isEqual(to: after),
+          "type": kind, "status": "ok", "focusBefore": nullable(before?.json), "focusAfter": after.json,
+          "focusChanged": nullable(change?.any), "userFocusChanged": nullable(change?.user),
         ]) { a, _ in a })
     } catch {
       let e = errorFor(error)
       let after = focusState(pid)
+      let change = focus.record(before, after)
       var failure: Object = [
-        "type": kind, "status": failedStep(e), "error": e.json, "focusBefore": nullable(before),
-        "focusAfter": after,
-        "focusChanged": nullable(before.map { !NSDictionary(dictionary: $0).isEqual(to: after) }),
+        "type": kind, "status": failedStep(e), "error": e.json, "focusBefore": nullable(before?.json),
+        "focusAfter": after.json,
+        "focusChanged": nullable(change?.any), "userFocusChanged": nullable(change?.user),
       ]
       let sent = dispatch.sent || (e.details as? Object)?["dispatched"] as? Bool == true
       failure["dispatched"] = sent
@@ -368,8 +394,7 @@ private let actionChanges =
       return result
     }
   }
-  var result = report(completed: steps.count)
-  result["isError"] = false
+  var result: Object = ["isError": false]
   let windowClosed = steps.contains(where: { $0["closed"] as? Bool == true })
   if windowClosed && captureAfter {
     result["observationSkipped"] = "window_closed"
@@ -428,8 +453,10 @@ private let actionChanges =
       result["error"] = e.json
       result["summary"] = e.message
     }
+    // The app may take focus after dispatch, even if the follow-up observation failed.
+    _ = focus.record(nil, focusState(focus.last?.target))
   }
-  return result
+  return report(completed: steps.count).merging(result) { a, _ in a }
 }
 
 // Run the blocking AX fan-out on the generic executor, preserving task cancellation.

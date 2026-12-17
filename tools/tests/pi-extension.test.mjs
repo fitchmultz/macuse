@@ -591,6 +591,39 @@ nodeTest("action and recorder cards omit legacy permission warnings", () => {
 });
 
 nodeTest(
+  "action cards distinguish confirmed background focus changes in the batch and steps",
+  () => {
+    const changed = { focusChanged: true };
+    const background = { ...changed, userFocusChanged: false };
+    const step = { type: "window_close", status: "ok" };
+    for (const [focus, label] of /** @type {const} */ ([
+      [background, "[background focus changed]"],
+      [{ ...changed, userFocusChanged: true }, "[focus changed]"],
+      [{ ...changed, userFocusChanged: null }, "[focus changed]"],
+      [changed, "[focus changed]"],
+    ])) {
+      const macuse = {
+        ...focus,
+        steps: [
+          { ...step, ...background },
+          { ...step, ...focus },
+        ],
+      };
+      const card = renderCard(
+        "macuse_act",
+        {},
+        { content: [], details: { macuse }, isError: false },
+      );
+      assert.deepEqual(card.match(/\[(?:background )?focus changed\]/gu), [
+        label,
+        "[background focus changed]",
+        label,
+      ]);
+    }
+  },
+);
+
+nodeTest(
   "action cards distinguish a refusal, a lost outcome, and a failed observation after sleep",
   () => {
     for (const [macuse, label] of /** @type {const} */ ([

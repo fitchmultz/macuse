@@ -20,6 +20,8 @@ import Carbon.HIToolbox
     checkCloseSheetConfirmation()
     try checkTextMatchingAndFilters()
     try checkWaitPredicates()
+    try await checkLiveActionRefs()
+    try await checkLiveLookupTransitions()
     try printObserveOptionKeys()
     try await checkWalkBudgetsAndTruncation()
     try await checkTimedOutDiff()
@@ -120,19 +122,88 @@ import Carbon.HIToolbox
   private static func checkFocusSampling() {
     let front = NSRunningApplication.current
     let pid = front.processIdentifier
+    let field = AXUIElementCreateApplication(pid)
+    let otherField = AXUIElementCreateSystemWide()
     var reads = [pid_t]()
-    func sample(_ owner: pid_t) -> CGWindowID? {
+    func sample(_ owner: pid_t, _ frontmost: Bool) -> (CGWindowID?, AXUIElement?) {
+      precondition(frontmost == (owner == pid))
       reads.append(owner)
-      return CGWindowID(reads.count)
+      return (CGWindowID(reads.count), frontmost ? field : nil)
     }
-    let same = focusState(pid, frontmost: front, lookup: sample)
+    let same = focusState(pid, frontmost: front, lookup: sample).json
     precondition(reads == [pid])
     precondition(same["frontmostWindowId"] as? CGWindowID == 1)
     precondition(same["targetFocusedWindowId"] as? CGWindowID == 1)
-    let other = focusState(pid + 1, frontmost: front, lookup: sample)
+    let other = focusState(pid + 1, frontmost: front, lookup: sample).json
     precondition(reads == [pid, pid, pid + 1])
     precondition(other["frontmostWindowId"] as? CGWindowID == 2)
     precondition(other["targetFocusedWindowId"] as? CGWindowID == 3)
+    precondition(JSONSerialization.isValidJSONObject(other) && other.count == 4)
+
+    func state(
+      _ recipient: AXUIElement?, window: CGWindowID? = 7, background: CGWindowID? = nil
+    ) -> FocusState {
+      focusState(background == nil ? pid : pid + 1, frontmost: front) { _, frontmost in
+        frontmost ? (window, recipient) : (background, nil)
+      }
+    }
+    let a = state(field), b = state(otherField)
+    let unchanged = FocusChange(), user = FocusChange(any: true, user: true)
+    let local = FocusChange(any: true, user: false)
+    precondition(a.change(to: state(AXUIElementCreateApplication(pid))) == unchanged)
+    precondition(a.change(to: state(nil)) == FocusChange(any: false, user: nil))
+    precondition(a.change(to: b) == user)
+    precondition(a.change(to: state(field, window: 8)) == user)
+    let noWindow = state(field, window: nil)
+    let noApp = focusState(nil, frontmost: nil)
+    let missing = FocusChange(any: true, user: nil)
+    for sample in [noWindow, noApp] {
+      var recovery = BatchFocus()
+      precondition(recovery.record(a, sample) == missing)
+      precondition(recovery.record(sample, a) == missing && recovery.change == missing)
+      precondition(sample.change(to: sample) == FocusChange(any: false, user: nil))
+    }
+    precondition(noWindow.change(to: noApp) == missing)
+    precondition(noWindow.change(to: state(otherField, window: nil)) == user)
+    let otherApp = FocusState(
+      pid: pid + 1, app: nil, window: nil, recipient: nil, target: nil, targetWindow: nil)
+    precondition(noWindow.change(to: otherApp) == user)
+    let background = state(field, background: 12)
+    precondition(background.change(to: state(otherField, background: 12)) == user)
+    precondition(background.change(to: state(field, background: 13)) == local)
+    // A background document closes; the frontmost app keeps the same keyboard recipient.
+    let closed = focusState(pid + 1, frontmost: front) { _, frontmost in
+      frontmost ? (7, field) : (nil, nil)
+    }
+    var documents = BatchFocus()
+    precondition(documents.record(background, closed) == local && documents.change == local)
+    precondition(documents.record(closed, background) == local && documents.change == local)
+    let incomplete = state(nil, background: 13)
+    precondition(documents.record(background, incomplete) == FocusChange(any: true, user: nil))
+    precondition(documents.change == FocusChange(any: true, user: nil))
+    // Activation can arrive after the last step, during settling or observation.
+    var delayed = BatchFocus()
+    let immediate = delayed.record(background, background)
+    let activated = FocusState(
+      pid: pid + 1, app: nil, window: 12, recipient: otherField, target: pid + 1, targetWindow: 12)
+    _ = delayed.record(nil, activated)
+    precondition(immediate == unchanged && delayed.change == user)
+    precondition(delayed.first?.pid == pid && delayed.last?.pid == pid + 1)
+    var batch = BatchFocus()
+    precondition(batch.record(a, b) == user)
+    precondition(batch.record(b, a) == user)
+    precondition(batch.record(a, a) == unchanged)
+    _ = batch.record(nil, a)
+    precondition(batch.change == user && batch.first?.window == 7 && batch.last?.window == 7)
+    var mixed = BatchFocus()
+    precondition(mixed.record(a, a) == unchanged)
+    precondition(mixed.record(background, background) == unchanged && mixed.change == unchanged)
+    precondition(mixed.record(b, b) == unchanged && mixed.change == user)
+    var gap = BatchFocus()
+    precondition(gap.record(a, state(nil))?.user == nil)
+    precondition(gap.record(state(nil), b)?.user == nil && gap.change == user)
+    var refused = BatchFocus()
+    precondition(refused.record(nil, a) == nil && refused.change == nil)
   }
 
   private static func checkPermissionPrompts() async throws {
@@ -1263,6 +1334,222 @@ import Carbon.HIToolbox
         "matchMode on \(nonElementKind)")
     }
     print("Passed offline WaitPredicate matchMode and strict validation checks")
+  }
+
+  private static func checkLiveActionRefs() async throws {
+    func selector(_ ref: Object, kind: String = "press") throws -> LiveActionRef {
+      try LiveActionRef(["type": kind, "ref": ref])!
+    }
+    let retained = try LiveActionRef(["type": "press", "ref": "e1"])
+    precondition(retained == nil)
+    precondition(GlobalAction.needsWindow("key", ["ref": ["text": "Search"]], target: [:]))
+    precondition(!GlobalAction.needsWindow("key", ["key": "escape"], target: [:]))
+    for bad: Object in [
+      [:], ["childRole": "AXSheet"], ["role": ""], ["text": ""],
+      ["role": "AXButton", "matchMode": "prefix"], ["text": "Save", "matchMode": "regex"],
+      ["role": "AXButton", "childRole": "AXWindow"], ["text": "Save", "index": 0],
+    ] {
+      expectInvalidArg({ _ = try selector(bad) }, "invalid live selector \(bad)")
+    }
+    expectInvalidArg({ _ = try selector(["role": "AXTable"], kind: "select_rows") }, "row refs")
+    let ref = try selector(["role": "AXButton", "text": "Save", "childRole": "AXSheet"])
+    precondition(ref.childRole == kAXSheetRole && !ref.predicate.accepts(role: "AXStaticText"))
+    precondition(ref.predicate.matches(title: nil, desc: nil, id: "Save", value: nil, enabled: true))
+    precondition(!ref.predicate.matches(title: "Save As", desc: "save", id: nil, value: nil, enabled: true))
+    let prefix = try selector(["text": "Save", "matchMode": "prefix"])
+    precondition(prefix.predicate.matches(title: "Save As", desc: nil, id: nil, value: nil, enabled: true))
+
+    let pid = getpid()
+    // AppKit text areas can advertise AXDescription but report kAXErrorFailure
+    // for that slot. Use the actual AX batch representation, without querying a UI.
+    let textOnly = try selector(["text": "agent-rich-text"])
+    func axError(_ error: AXError) -> AXValue {
+      var code = error
+      return AXValueCreate(.axError, &code)!
+    }
+    func textArea(_ error: AXError, id: String, rich: String = "") throws -> Bool {
+      var attrs = AXBatch(AXUIElementCreateApplication(pid), [])
+      attrs.merge(AXBatch.identity + AXBatch.labels + [kAXValueAttribute], [
+        kAXTextAreaRole as CFString, kCFNull!, kCFNull!, axError(error), NSAttributedString(string: rich),
+        id as CFString, kCFBooleanTrue!, "Beta" as CFString,
+      ])
+      return try textOnly.matches(&attrs)
+    }
+    let identified = try textArea(.failure, id: "agent-rich-text")
+    let unrelated = try textArea(.failure, id: "agent-notes")
+    let duplicate = try textArea(.failure, id: "agent-notes", rich: "agent-rich-text")
+    precondition(identified && !unrelated && duplicate)
+    expectRPCError(.actionFailed, "unreadable label") {
+      _ = try textArea(.cannotComplete, id: "agent-notes")
+    }
+    expectRPCError(.permissionDenied, "inaccessible label") {
+      _ = try textArea(.apiDisabled, id: "agent-notes")
+    }
+    var unreadable = AXBatch(AXUIElementCreateApplication(pid), [])
+    unreadable.merge(AXBatch.identity + AXBatch.textLabels + [kAXValueAttribute], [
+      kAXTextAreaRole as CFString, kCFNull!, kCFNull!, kCFNull!, kCFNull!, kCFNull!, axError(.failure),
+    ])
+    expectRPCError(.actionFailed, "unreadable value could conceal another match") {
+      _ = try textOnly.matches(&unreadable)
+    }
+
+    // Calculator buttons can have no usable subrole or attributed description.
+    // A failed subrole must not authorize reading or matching the value.
+    let eight = try selector(["role": kAXButtonRole, "text": "8"])
+    var button = AXBatch(AXUIElementCreateApplication(pid), [])
+    button.merge(AXBatch.identity + AXBatch.labels, [
+      kAXButtonRole as CFString, axError(.failure), "8" as CFString, kCFNull!,
+      axError(.failure), kCFNull!, kCFBooleanTrue!,
+    ])
+    let hit = try eight.matches(&button)
+    precondition(hit && !button.canReadValue)
+    expectRPCError(.actionFailed, "preserve raw subrole error") {
+      _ = try button.checked(kAXSubroleAttribute)
+    }
+    button.merge([kAXTitleAttribute, kAXValueAttribute, kAXEnabledAttribute], [
+      "Other" as CFString, "8" as CFString, axError(.cannotComplete),
+    ])
+    let miss = try eight.matches(&button)
+    precondition(!miss)
+    button.merge([kAXTitleAttribute], ["8" as CFString])
+    expectRPCError(.actionFailed, "matching button readiness") { _ = try eight.matches(&button) }
+    button.merge(AXBatch.textLabels, nil, status: .failure)
+    expectRPCError(.actionFailed, "whole metadata batch failed") { _ = try eight.matches(&button) }
+    button.merge([kAXRoleAttribute, kAXChildrenAttribute], [axError(.failure), axError(.failure)])
+    expectRPCError(.actionFailed, "missing role") { _ = try eight.matches(&button) }
+    var truncation = TruncationTracker()
+    _ = button.children(truncation: &truncation)
+    precondition(truncation.reasons == [.axError])
+
+    var births = [pid_t: String?]()
+    func element(_ pid: pid_t, enabled: Bool) -> StoredElement {
+      StoredElement(el: AXUIElementCreateApplication(pid), role: kAXButtonRole, enabled: enabled,
+        secure: false, inWebArea: false, hostPid: getpid(), remoteBirths: &births)
+    }
+    var tree = try Tree(
+      projection: AXProjection([:], defaultFilteredDepth: true), focused: nil, menu: false,
+      renderLines: false, markWindow: nil, hostPid: pid, liveRef: ref)
+    precondition(tree.visitLimit == AXWalkDefaults.filteredVisitLimit)
+    tree.liveMatches = [element(pid, enabled: false)]
+    let disabled = try ref.uniqueMatch(in: tree)
+    let hovered = try selector(["role": "AXButton"], kind: "hover").uniqueMatch(in: tree)
+    precondition(disabled == nil && hovered?.enabled == false)
+    tree.liveMatches = [element(pid, enabled: true)]
+    let enabled = try ref.uniqueMatch(in: tree)
+    precondition(enabled?.enabled == true && !tree.stopped)
+    var partial = tree
+    partial.truncation.record(.axError)
+    let incomplete = try ref.uniqueMatch(in: partial)
+    precondition(incomplete == nil)
+    partial.truncation.record(.maxDepth)
+    expectRPCError(.actionFailed, "cannot prove unique") { _ = try ref.uniqueMatch(in: partial) }
+    tree.liveMatches.append(element(getppid(), enabled: true))
+    precondition(tree.stopped)
+    expectRPCError(.ambiguousTarget, "two live matches") { _ = try ref.uniqueMatch(in: tree) }
+
+    let dispatch = ActionDispatch()
+    dispatch.liveDeadline = .now
+    expectRPCError(.targetNotFound, "expired lookup") { try dispatch.checkBeforeInput() }
+    precondition(!dispatch.sent)
+    // A lookup deadline must not split a selection change from its text write.
+    dispatch.sent = true
+    try dispatch.checkBeforeInput()
+    let cancelled = Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      try dispatch.checkBeforeInput()
+    }
+    do {
+      try await cancelled.value
+      preconditionFailure("cancelled lookup allowed dispatch")
+    } catch is CancellationError {}
+  }
+
+  @MainActor private static func checkLiveLookupTransitions() async throws {
+    let pid = getpid()
+    let el = AXUIElementCreateApplication(pid)
+    let window = NativeWindow(
+      app: NativeApp(pid: pid), birth: try processBirthToken(pid: pid), el: el, id: 7, cg: nil,
+      role: kAXWindowRole, title: "Browser", document: "about:blank", frame: nil,
+      minimized: false, focused: false, main: true, parentWindowId: nil, parentEl: nil)
+    let ref = try LiveActionRef(["type": "press", "ref": ["text": "Reload"]])!
+    var button = AXBatch(el, [])
+    button.merge(AXBatch.identity + AXBatch.labels + [kAXValueAttribute, kAXChildrenAttribute], [
+      kAXButtonRole as CFString, kCFNull!, "Reload" as CFString, kCFNull!, kCFNull!,
+      kCFNull!, kCFBooleanTrue!, kCFNull!, kCFNull!,
+    ])
+    let now = ContinuousClock.now
+    var chrome = try Tree(
+      projection: AXProjection([:]), focused: nil, menu: false, renderLines: false, markWindow: nil,
+      hostPid: pid, liveRef: ref, now: { now })
+    chrome.cachedPrefix[el] = button
+    func lookup(
+      _ wake: ContinuousClock.Instant?, refreshed: AXBatch? = nil, lazyHost: Bool = true
+    ) async throws -> StoredElement? {
+      var until = wake
+      let scan = try await chrome.collect(
+        root: el, window: window, web: false, manual: false, lazyWebWakeUntil: &until,
+        isLazyHost: { _ in lazyHost }, readEmptyWebArea: { _ in
+          guard let refreshed else { preconditionFailure("Unexpected web area read") }
+          return refreshed
+        }, wakeLazyAX: { _ in wake != nil })
+      precondition(!scan.truncated && !scan.liveMatches.isEmpty)
+      return try ref.uniqueMatch(in: scan)
+    }
+    let missing = try await lookup(nil)
+    let expired = try await lookup(now - .seconds(1))
+    precondition(missing == nil && expired == nil,
+      "A missing document renderer cannot establish uniqueness, even after wake grace")
+    let native = try await lookup(nil, lazyHost: false)
+    precondition(native != nil)
+
+    let area = AXUIElementCreateApplication(Int32.max)
+    let pageButton = AXUIElementCreateApplication(Int32.max - 1)
+    var web = AXBatch(area, [])
+    web.merge(AXBatch.identity + AXBatch.labels + [kAXValueAttribute, kAXChildrenAttribute], [
+      "AXWebArea" as CFString, kCFNull!, kCFNull!, kCFNull!, kCFNull!, kCFNull!,
+      kCFBooleanTrue!, kCFNull!, [] as CFArray,
+    ])
+    chrome.cachedPrefix[el]?.merge([kAXChildrenAttribute], [[area] as CFArray])
+    chrome.cachedPrefix[area] = web
+    let unknown = try await lookup(nil, refreshed: web)
+    web.merge([kAXLoadedAttribute], [kCFBooleanFalse!])
+    let loading = try await lookup(now - .seconds(1), refreshed: web)
+    chrome.sawPopulatedWebArea = true  // A populated sibling cannot clear a pending area.
+    let mixed = try await lookup(nil, refreshed: web)
+    chrome.sawPopulatedWebArea = false
+    precondition(unknown == nil && loading == nil && mixed == nil)
+    web.merge([kAXLoadedAttribute], [kCFBooleanTrue!])
+    let blank = try await lookup(now + .seconds(1), refreshed: web)
+    precondition(blank != nil, "Loaded empty content must not delay a unique chrome control")
+
+    // A page button appeared between reading the empty area and checking AXLoaded.
+    web.merge([kAXChildrenAttribute], [[pageButton] as CFArray])
+    chrome.cachedPrefix[pageButton] = button
+    do {
+      _ = try await lookup(nil, refreshed: web)
+      preconditionFailure("A newly published duplicate must prevent dispatch")
+    } catch let error as RPCError { precondition(error.code == .ambiguousTarget) }
+
+    func recheck(_ key: String, _ value: CFTypeRef) throws -> ErrorCode? {
+      var attrs = button
+      attrs.merge([key], [value])
+      do { try ref.recheck(&attrs); return nil }
+      catch let error as RPCError { return error.code }
+    }
+    var invalid = AXError.invalidUIElement
+    let recycled = try recheck(kAXRoleAttribute, AXValueCreate(.axError, &invalid)!)
+    let relabeled = try recheck(kAXTitleAttribute, "Stop" as CFString)
+    let disabled = try recheck(kAXEnabledAttribute, kCFBooleanFalse)
+    var hoverButton = button
+    hoverButton.merge([kAXEnabledAttribute], [kCFBooleanFalse!])
+    let hover = try LiveActionRef(["type": "hover", "ref": ["text": "Reload"]])!
+    try hover.recheck(&hoverButton)
+    var denied = AXError.apiDisabled
+    let permission = try recheck(kAXRoleAttribute, AXValueCreate(.axError, &denied)!)
+    try ref.recheck(&button)
+    precondition(permission == .permissionDenied)
+    precondition([recycled, relabeled, disabled].allSatisfy { $0 == .targetNotFound },
+      "Expected a fresh lookup for stale, relabeled and disabled controls: \([recycled, relabeled, disabled])")
   }
 
   @MainActor private static func checkWalkBudgetsAndTruncation() async throws {

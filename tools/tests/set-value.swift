@@ -4,6 +4,11 @@ import Foundation
 enum SetValueTest {
   @MainActor static func run() async throws {
     try checkVerifyModeParsing()
+    try checkLiteralReplacement()
+    try checkAutomaticSelectionText()
+    try checkSelectionWrite()
+    checkKeyboardRecipient()
+    try checkChildKeyboardRecipient()
     checkExactAndWebAreaNormalization()
     checkNormalizedMode()
     checkChangedMode()
@@ -47,6 +52,161 @@ enum SetValueTest {
       } catch let error as RPCError {
         precondition(error.code == .invalidArgument)
       }
+    }
+  }
+
+  private static func checkLiteralReplacement() throws {
+    let text = "🦊 é e\u{301}\r\nΩ🎉\tEND"
+    let match = try uniqueLiteralRange(of: "e\u{301}\r\nΩ🎉", in: text)
+    precondition(match == NSRange(location: 5, length: 7))
+    let composed = try uniqueLiteralRange(of: "é", in: text)
+    precondition(composed == NSRange(location: 3, length: 1))
+    let literal = try uniqueLiteralRange(of: "A.*", in: "a.* A.*")
+    precondition(literal == NSRange(location: 4, length: 3))
+
+    for (source, needle, code) in [
+      ("abc", "", ErrorCode.invalidArgument),
+      ("abc", "ABC", .targetNotFound),
+      ("é", "e\u{301}", .targetNotFound),
+      ("secret secret", "secret", .ambiguousTarget),
+      ("ababa", "aba", .ambiguousTarget),
+      ("🦊🦊🦊", "🦊🦊", .ambiguousTarget),
+    ] {
+      do {
+        _ = try uniqueLiteralRange(of: needle, in: source)
+        preconditionFailure("Expected \(code.rawValue) for literal match")
+      } catch let error as RPCError {
+        precondition(error.code == code)
+        precondition(!error.message.contains("secret") && error.details == nil)
+      }
+    }
+  }
+
+  private static func checkAutomaticSelectionText() throws {
+    let cases: [(String, Object, String?)] = [
+      ("type", ["text": "⚡️🦊"], "⚡️🦊"),
+      ("type", ["text": ""], nil),
+      ("type", ["text": "a\nb"], nil),
+      ("type", ["text": "a\rb"], nil),
+      ("type", ["text": "a\r\nb"], nil),
+      ("type", ["text": "a\tb"], nil),
+      ("type", ["text": "a", "delivery": "background"], nil),
+      ("type", ["text": "a", "delivery": "session"], nil),
+      ("key", ["key": "a"], nil),
+      ("paste", ["text": "a\r\nb\t"], "a\r\nb\t"),
+      ("paste", ["text": "a", "format": "text", "preserveClipboard": true], "a"),
+      ("paste", ["text": "a", "format": "md"], nil),
+      ("paste", ["text": "a", "format": "html"], nil),
+      ("paste", ["text": "a", "preserveClipboard": false], nil),
+      ("paste", ["text": "a", "delivery": "session"], nil),
+      ("paste", ["text": "a", "delivery": "background"], nil),
+    ]
+    for (kind, params, expected) in cases {
+      let literal = try InputDelivery(params).selectionText(kind, params)
+      precondition(literal == expected, "Unexpected AX route for \(kind) \(params)")
+    }
+  }
+
+  private static func checkSelectionWrite() throws {
+    let value = "A🦊B"
+    let entire = TextSelection(value: value, range: NSRange(location: 0, length: 4))
+    let empty = TextSelection(value: "", range: NSRange(location: 0, length: 0))
+    let part = TextSelection(value: value, range: NSRange(location: 1, length: 2))
+    func method(
+      _ selection: TextSelection, role: String = kAXTextFieldRole, web: Bool = false,
+      writable: Bool = true, focused: Bool = false
+    ) -> String? {
+      selection.inputAttribute(
+        role: role, inWebArea: web, writableValue: writable, allowFieldSelection: focused)
+    }
+    precondition(method(empty) == kAXValueAttribute)
+    precondition(method(entire) == kAXValueAttribute)
+    precondition(method(entire, role: kAXTextAreaRole) == kAXSelectedTextAttribute)
+    precondition(method(entire, web: true) == kAXSelectedTextAttribute)
+    precondition(method(entire, writable: false) == nil)
+    precondition(method(entire, writable: false, focused: true) == kAXSelectedTextAttribute)
+    precondition(method(part) == nil)
+    precondition(method(part, focused: true) == kAXSelectedTextAttribute)
+    precondition(method(part, role: kAXTextAreaRole) == kAXSelectedTextAttribute)
+    let caret = TextSelection(value: value, range: empty.range)
+    precondition(method(caret) == nil)
+    precondition(method(caret, focused: true) == kAXSelectedTextAttribute)
+
+    let same = CFRange(location: 1, length: 2)
+    try part.checkUnchanged(value: value, range: same)
+    for (text, range) in [
+      ("A🦉B", same), (value, CFRange(location: 0, length: 2)),
+      (value, CFRange(location: 1, length: 0)),
+    ] {
+      do {
+        try part.checkUnchanged(value: text, range: range)
+        preconditionFailure("A changed value or selection must not use keyboard fallback")
+      } catch let error as RPCError {
+        precondition(error.code == .targetChanged)
+      }
+    }
+  }
+
+  private static func checkKeyboardRecipient() {
+    let enter: (String, Object) = ("key", ["key": "return"])
+    let delay: (String, Object) = ("sleep", ["ms": 20])
+    let media: (String, Object) = ("key", ["key": "volume_up"])
+    for (kind, params) in [enter, ("type", ["text": "x"]), ("paste", ["text": "y"])] {
+      precondition(ActionDispatch(following: [(kind, params)]).needsKeyboardRecipient)
+      let delayed = ActionDispatch(following: [delay, delay, (kind, params)])
+      precondition(delayed.needsKeyboardRecipient)
+      var targeted = params
+      targeted["ref"] = "e2"
+      precondition(!ActionDispatch(following: [(kind, targeted)]).needsKeyboardRecipient)
+    }
+    precondition(!ActionDispatch().needsKeyboardRecipient)
+    precondition(!ActionDispatch(following: [delay]).needsKeyboardRecipient)
+    precondition(!ActionDispatch(following: [media]).needsKeyboardRecipient)
+    precondition(ActionDispatch(following: [media, enter]).needsKeyboardRecipient)
+    precondition(!ActionDispatch(following: [("click", ["ref": "e2"]), enter]).needsKeyboardRecipient)
+  }
+
+  private static func checkChildKeyboardRecipient() throws {
+    let parent = AXUIElementCreateApplication(getpid())
+    let field = AXUIElementCreateSystemWide()
+    func sheet(id: CGWindowID = 42, element: AXUIElement = field, owner: AXUIElement = parent)
+      -> NativeWindow
+    {
+      NativeWindow(
+        app: NativeApp(pid: getpid()), birth: "fixture", el: element, id: id, cg: nil,
+        role: kAXSheetRole, title: nil, document: nil, frame: nil, minimized: false, focused: false,
+        main: false, parentWindowId: 1, parentEl: owner)
+    }
+    var recipient = KeyboardRecipient()
+    let original = sheet()
+    let target: Object = ["ref": ["childRole": kAXSheetRole, "role": kAXTextFieldRole]]
+    func step(_ kind: String, _ action: Object, child: NativeWindow? = nil) throws -> NativeWindow? {
+      try recipient.followUp(kind, action, liveChild: child) { role in
+        precondition(role == kAXSheetRole)
+        return sheet()
+      }
+    }
+    let first = try step("type", target, child: original)
+    let sleep = try step("sleep", ["ms": 70])
+    let media = try step("key", ["key": "volume_up"])
+    precondition(first == nil && sleep == nil && media == nil)
+    for kind in ["type", "key", "paste"] {
+      let next = try step(kind, [:])
+      precondition(next.map { sameWindow($0, original) } == true)
+    }
+    for replacement in [sheet(id: 43), sheet(element: parent), sheet(owner: field)] {
+      do {
+        _ = try recipient.followUp("key", ["key": "return"], liveChild: nil) { _ in replacement }
+        preconditionFailure("A changed or detached sheet must not receive dependent input")
+      } catch let error as RPCError {
+        precondition(error.code == .targetChanged)
+      }
+    }
+    for (kind, action) in [("click", target), ("type", ["ref": "e2"])] {
+      _ = try step("paste", target, child: original)
+      _ = try step(kind, action)
+      let next = try step("key", ["key": "return"])
+      precondition(next == nil)
     }
   }
 
@@ -530,6 +690,13 @@ enum SetValueTest {
         ["value": NSNumber(value: 1234)], pid: pid, ref: secureRef, dispatch: d3)
     }
     precondition(!d3.sent)
+
+    let d4 = ActionDispatch()
+    await expectError(.permissionDenied, "secure literal replacement") {
+      _ = try await performReplaceText(
+        ["oldText": "secret", "newText": ""], pid: pid, ref: secureRef, dispatch: d4)
+    }
+    precondition(!d4.sent)
   }
 
   @MainActor private static func checkWriteAndVerifyAXAsyncNativeFormatter() async throws {
