@@ -635,7 +635,9 @@ func waitFallbackPollMs(intervalMs: Int, explicitInterval: Bool, hasAXWatches: B
   return max(intervalMs, axObserverFallbackPollMs)
 }
 
-@MainActor func waitFor(_ p: Object, _ store: SnapshotStore) async throws -> Object {
+@MainActor func waitFor(
+  _ p: Object, _ store: SnapshotStore, barrier: RPCQueue.Barrier = RPCQueue.Barrier()
+) async throws -> Object {
   guard let condition = p["condition"] as? Object else {
     throw RPCError(.invalidArgument, "Expected condition object.")
   }
@@ -678,12 +680,12 @@ func waitFallbackPollMs(intervalMs: Int, explicitInterval: Bool, hasAXWatches: B
   while true {
     try Task.checkCancellation()
     let revision = wake.revision
-    var probe: WaitProbe
-    if let surface {
-      probe = try surfaceWaitProbe(
-        surface, target: target, branches: resolvedBranches, deadline: scanDeadline)
-    } else {
-      probe = try await windowWaitProbe(
+    var probe: WaitProbe = try await barrier.withSharedRead {
+      if let surface {
+        return try surfaceWaitProbe(
+          surface, target: target, branches: resolvedBranches, deadline: scanDeadline)
+      }
+      return try await windowWaitProbe(
         target: &target, branches: resolvedBranches, identity: &identity,
         deadline: scanDeadline, lazyWebWakeUntil: &lazyWebWakeUntil)
     }
@@ -692,34 +694,36 @@ func waitFallbackPollMs(intervalMs: Int, explicitInterval: Bool, hasAXWatches: B
       deadline: scanDeadline, waitEnd: deadline, now: probeNow, isAnyOf: parsed.isAnyOf)
     {
       if probe.matched, let postMatch = probe.postMatch {
-        switch postMatch {
-        case .surface(let scope, let observeParams, let scan, let element):
-          do {
-            let fresh = try await (scan ?? scanSurface(scope, observeParams))
-              .observationWithCapture(observeParams)
-            try probe.attach(fresh, element: element, store: store)
-          } catch is CancellationError {
-            throw CancellationError()
-          } catch { probe.observation["error"] = errorFor(error).json }
-        case .window(let window, let baseTarget, let childRole, let element):
-          do {
-            var observeTarget = baseTarget
-            observeTarget.removeValue(forKey: "timeoutMs")
-            if childRole != nil {
-              observeTarget["windowId"] = window.id
-              observeTarget["pid"] = window.pid
-            }
-            let pending: PendingObservation
-            if try canReuseWindowScan(observeTarget) {
-              pending = try await snapshot(
-                observeTarget, window, store, waitPrefix: probe.waitPrefix).withAXText()
-            } else {
-              pending = try await observe(observeTarget, store, pinned: window)
-            }
-            try probe.attach(pending, element: element, store: store)
-          } catch is CancellationError {
-            throw CancellationError()
-          } catch { probe.observation["error"] = errorFor(error).json }
+        try await barrier.withSharedRead {
+          switch postMatch {
+          case .surface(let scope, let observeParams, let scan, let element):
+            do {
+              let fresh = try await (scan ?? scanSurface(scope, observeParams))
+                .observationWithCapture(observeParams)
+              try probe.attach(fresh, element: element, store: store)
+            } catch is CancellationError {
+              throw CancellationError()
+            } catch { probe.observation["error"] = errorFor(error).json }
+          case .window(let window, let baseTarget, let childRole, let element):
+            do {
+              var observeTarget = baseTarget
+              observeTarget.removeValue(forKey: "timeoutMs")
+              if childRole != nil {
+                observeTarget["windowId"] = window.id
+                observeTarget["pid"] = window.pid
+              }
+              let pending: PendingObservation
+              if try canReuseWindowScan(observeTarget) {
+                pending = try await snapshot(
+                  observeTarget, window, store, waitPrefix: probe.waitPrefix).withAXText()
+              } else {
+                pending = try await observe(observeTarget, store, pinned: window)
+              }
+              try probe.attach(pending, element: element, store: store)
+            } catch is CancellationError {
+              throw CancellationError()
+            } catch { probe.observation["error"] = errorFor(error).json }
+          }
         }
       }
       let finishedNow = clock.now

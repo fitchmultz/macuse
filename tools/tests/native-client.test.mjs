@@ -31,11 +31,23 @@ hooks.deregister();
 export { connectDaemon, daemonSocketPath };
 export const ensureHelperBundle = nodeTest.mock.fn(fixtureBundle);
 export const launchHelperSession = nodeTest.mock.fn(
-  async (/** @type {Parameters<typeof launchFixture>} */ ...args) => ({
-    ...(await launchFixture(...args)),
-    transport: "socket",
-    sharedDaemon: true,
-  }),
+  async (/** @type {Parameters<typeof launchFixture>} */ ...args) => {
+    const prevHello = sessions.helloPid;
+    if (prevHello === undefined) {
+      sessions.helloPid = 123;
+    }
+    try {
+      return {
+        ...(await launchFixture(...args)),
+        transport: "socket",
+        sharedDaemon: true,
+      };
+    } finally {
+      if (prevHello === undefined) {
+        delete sessions.helloPid;
+      }
+    }
+  },
 );
 export const terminateHelperPid = nodeTest.mock.fn(async (/** @type {number} */ pid) => {
   methods.push(`terminate:${pid}`);
@@ -328,6 +340,52 @@ nodeTest(
       assert.deepEqual(await unattended.call(method), { promptOnFirstUse: false });
     }
     assert.deepEqual(await interactive.call("permissions"), {});
+  },
+);
+
+nodeTest(
+  "shared daemon rejects missing hello identity and stale replacement before dispatch",
+  async (t) => {
+    const bundle = { ...(await fixtureBundle()), buildTag: "expected-tag" };
+    ensureHelperBundle.mock.mockImplementation(async () => bundle);
+    t.after(() => {
+      ensureHelperBundle.mock.restore();
+      launchHelperSession.mock.restore();
+    });
+
+    // Missing hello frame (socket closes without sending hello) fails before dispatch.
+    launchHelperSession.mock.mockImplementationOnce(async () => {
+      const session = await launchFixture(bundle.appPath, { promptOnFirstUse: false });
+      session.input.push(null);
+      return { ...session, transport: "socket", sharedDaemon: true };
+    });
+    const missingClient = await sharedClient();
+    t.after(() => missingClient.stop());
+    const beforeMissing = methods.length;
+    await assert.rejects(missingClient.call("list"), /did not identify itself before dispatch/u);
+    assert.deepEqual(methods.slice(beforeMissing), []);
+
+    // Stale initial daemon is shut down, and a still-stale replacement fails before dispatch.
+    const makeStale = async (/** @type {number} */ pid, /** @type {string} */ tag) => {
+      const session = await launchFixture(bundle.appPath, { promptOnFirstUse: false });
+      session.input.push(
+        `${JSON.stringify({ hello: true, pid, buildTag: tag, appPath: bundle.appPath })}\n`,
+      );
+      return { ...session, transport: "socket", sharedDaemon: true };
+    };
+    let staleAttempts = 0;
+    launchHelperSession.mock.mockImplementation(() => {
+      staleAttempts += 1;
+      return staleAttempts === 1 ? makeStale(4242, "old-tag") : makeStale(4243, "still-old-tag");
+    });
+    const staleClient = await sharedClient();
+    t.after(() => staleClient.stop());
+    const beforeStale = methods.length;
+    await assert.rejects(
+      staleClient.call("list"),
+      /Replacement Macuse Helper did not match the expected bundle identity/u,
+    );
+    assert.deepEqual(methods.slice(beforeStale), ["shutdown", "terminate:4242"]);
   },
 );
 

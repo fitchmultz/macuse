@@ -524,7 +524,7 @@ private func windowInventory(_ discovery: Discovery, _ apps: [NativeApp]) async
   case "wait":
     try params.validateInteger("timeoutMs", in: 1...600_000)
     try params.validateInteger("intervalMs", in: 50...5000)
-    return try await waitFor(params, store)
+    return try await waitFor(params, store, barrier: session.barrier)
   case "record_start":
     let duration = try params.int("maxDurationSec", 1800)
     guard (1...86_400).contains(duration) else {
@@ -569,6 +569,7 @@ private final class RPCSession: @unchecked Sendable {
   let store = SnapshotStore()
   let info: Object
   let recording = WorkflowRecorder.Session()
+  var barrier: RPCQueue.Barrier { requests.barrier }
   private let requests: RPCQueue
   private let writer: ResponseWriter
   private let daemon: Daemon?

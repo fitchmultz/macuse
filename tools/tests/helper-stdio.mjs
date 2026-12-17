@@ -100,6 +100,34 @@ async function checkDaemon(binary) {
     assert.equal((await readSecond()).id, "3");
     first.resume();
     assert.ok((await readFirst()).id === largeId);
+    // A sleeping wait on one connection must not block an exclusive mutation on another.
+    first.write(
+      `${JSON.stringify({
+        id: "wait-sleep",
+        method: "wait",
+        params: {
+          app: "NonexistentMacuseWaitFixtureApp",
+          timeoutMs: 5000,
+          intervalMs: 100,
+          condition: { kind: "window_present" },
+          includeAx: false,
+        },
+      })}\n`,
+    );
+    const mutationStart = Date.now();
+    second.write(
+      '{"id":"mut-during-wait","method":"act","params":{"action":{"type":"sleep","ms":1}}}\n',
+    );
+    const duringWait = await readSecond();
+    assert.equal(duringWait.id, "mut-during-wait");
+    assert.equal(duringWait.ok, true);
+    assert.ok(
+      Date.now() - mutationStart < 2000,
+      "mutation blocked on another client's sleeping wait",
+    );
+    first.write('{"cancel":"wait-sleep"}\n');
+    const cancelledWait = await readFirst();
+    assert.equal(cancelledWait.id, "wait-sleep");
     first.destroy();
     // A cancellation frame can interrupt an exclusive step without waiting for it.
     second.write(

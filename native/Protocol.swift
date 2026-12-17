@@ -8,14 +8,59 @@ typealias Object = [String: Any]
 /// Each connection owns its cancellation namespace. All connections share one
 /// admission order so a queued mutation cannot be overtaken by later reads.
 final class RPCQueue: @unchecked Sendable {
+  private final class ReadLease: @unchecked Sendable {
+    private let lock = NSLock()
+    private var released = false
+    private var continuation: CheckedContinuation<Void, Never>?
+    lazy var task: Task<Void, Never> = Task { [self] in
+      await withCheckedContinuation { cont in
+        let resumeNow = lock.withLock { () -> Bool in
+          if released { return true }
+          continuation = cont
+          return false
+        }
+        if resumeNow { cont.resume() }
+      }
+    }
+
+    func finish() {
+      let cont = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+        released = true
+        let active = continuation
+        continuation = nil
+        return active
+      }
+      cont?.resume()
+    }
+  }
+
   final class Barrier: @unchecked Sendable {
     fileprivate let lock = NSLock()
     fileprivate var readers = [UUID: Task<Void, Never>]()
     fileprivate var writer: Task<Void, Never>?
+
+    @MainActor func withSharedRead<T>(_ body: @MainActor () async throws -> T) async throws -> T {
+      let token = UUID()
+      let lease = ReadLease()
+      let leaseTask = lease.task
+      let prevWriter = lock.withLock { () -> Task<Void, Never>? in
+        let current = self.writer
+        self.readers[token] = leaseTask
+        return current
+      }
+      defer {
+        lock.withLock { self.readers[token] = nil }
+        lease.finish()
+      }
+      await prevWriter?.value
+      try Task.checkCancellation()
+      return try await body()
+    }
   }
 
-  private let barrier: Barrier
+  let barrier: Barrier
   private var pending = [String: Task<Void, Never>]()
+  private var sessionWaits = [UUID: Task<Void, Never>]()
 
   init(barrier: Barrier = Barrier()) { self.barrier = barrier }
 
@@ -31,27 +76,32 @@ final class RPCQueue: @unchecked Sendable {
   }
 
   func enqueue(id: String, method: String, run: @escaping @MainActor () async -> Void) {
-    let read = ["ping", "list", "observe", "snapshot", "screenshot", "wait", "record_status"]
+    let isWait = method == "wait"
+    let read = ["ping", "list", "observe", "snapshot", "screenshot", "record_status"]
       .contains(method)
     barrier.lock.withLock {
       let token = UUID()
       let writer = barrier.writer
-      let readers = read ? [] : Array(barrier.readers.values)
+      let readers = (read || isWait) ? [] : Array(barrier.readers.values) + Array(sessionWaits.values)
       let request = Task { @MainActor in
         await writer?.value
         for reader in readers { await reader.value }
         await run()
         barrier.lock.withLock {
           pending[id] = nil
-          barrier.readers[token] = nil
+          if read { barrier.readers[token] = nil }
+          if isWait { sessionWaits[token] = nil }
         }
       }
       pending[id] = request
       if read {
         barrier.readers[token] = request
+      } else if isWait {
+        sessionWaits[token] = request
       } else {
         barrier.writer = request
         barrier.readers.removeAll()
+        sessionWaits.removeAll()
       }
     }
   }

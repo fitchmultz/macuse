@@ -249,7 +249,7 @@ private final class GrantedAutomationCache: @unchecked Sendable {
   }
 
   func invalidate(pid: pid_t, birth: String) {
-    lock.withLock { granted.removeValue(forKey: "\(pid):\(birth)") }
+    _ = lock.withLock { granted.removeValue(forKey: "\(pid):\(birth)") }
   }
 }
 
