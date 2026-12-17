@@ -5,6 +5,7 @@ enum SetValueTest {
   @MainActor static func run() async throws {
     try checkVerifyModeParsing()
     try checkLiteralReplacement()
+    try checkAutomaticSelectionText()
     checkExactAndWebAreaNormalization()
     checkNormalizedMode()
     checkChangedMode()
@@ -75,6 +76,31 @@ enum SetValueTest {
         precondition(error.code == code)
         precondition(!error.message.contains("secret") && error.details == nil)
       }
+    }
+  }
+
+  private static func checkAutomaticSelectionText() throws {
+    let cases: [(String, Object, String?)] = [
+      ("type", ["text": "⚡️🦊"], "⚡️🦊"),
+      ("type", ["text": ""], nil),
+      ("type", ["text": "a\nb"], nil),
+      ("type", ["text": "a\rb"], nil),
+      ("type", ["text": "a\r\nb"], nil),
+      ("type", ["text": "a\tb"], nil),
+      ("type", ["text": "a", "delivery": "background"], nil),
+      ("type", ["text": "a", "delivery": "session"], nil),
+      ("key", ["key": "a"], nil),
+      ("paste", ["text": "a\r\nb\t"], "a\r\nb\t"),
+      ("paste", ["text": "a", "format": "text", "preserveClipboard": true], "a"),
+      ("paste", ["text": "a", "format": "md"], nil),
+      ("paste", ["text": "a", "format": "html"], nil),
+      ("paste", ["text": "a", "preserveClipboard": false], nil),
+      ("paste", ["text": "a", "delivery": "session"], nil),
+      ("paste", ["text": "a", "delivery": "background"], nil),
+    ]
+    for (kind, params, expected) in cases {
+      let literal = try InputDelivery(params).selectionText(kind, params)
+      precondition(literal == expected, "Unexpected AX route for \(kind) \(params)")
     }
   }
 

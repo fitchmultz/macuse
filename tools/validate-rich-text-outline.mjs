@@ -88,6 +88,24 @@ async function validateRichText(session, pinned, fixture) {
     (s) => s.windowB.richTextValue === "Alpha 🦉 Beta\nLine 2: 🌱\n\tΔ End",
   );
   assert.equal(after.windowA.isKey, true);
+
+  // Neither typing over a selection nor pasting at a caret should take the user's key window.
+  for (const [type, text, location, length, expected] of /** @type {const} */ ([
+    ["type", "Z", 6, 2, "Alpha Z Beta\nLine 2: 🌱\n\tΔ End"],
+    ["paste", "⚡️\n\t", 7, 0, "Alpha Z⚡️\n\t Beta\nLine 2: 🌱\n\tΔ End"],
+  ])) {
+    await act({ type: "set_selected_range", ref: rich.ref, location, length });
+    const result = await act({ type, ref: rich.ref, text });
+    const edit = records(result.steps)[0];
+    assert.equal(edit?.method, "AXSelectedText");
+    assert.equal(edit.delivery, "background");
+    assert.equal(edit.verified, true);
+    assert.equal(edit.focusChanged, false);
+    const current = await waitState(fixture, (s) => s.windowB.richTextValue === expected);
+    assert.equal(current.windowA.isKey, true);
+    assert.equal(current.windowA.becameKeyCount, state.windowA.becameKeyCount);
+    assert.equal(current.windowA.userInputValue, state.windowA.userInputValue);
+  }
 }
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
