@@ -1336,6 +1336,30 @@ import Carbon.HIToolbox
     precondition(prefix.predicate.matches(title: "Save As", desc: nil, id: nil, value: nil, enabled: true))
 
     let pid = getpid()
+    // AppKit text areas can advertise AXDescription but report kAXErrorFailure
+    // for that slot. Use the actual AX batch representation, without querying a UI.
+    let textOnly = try selector(["text": "agent-rich-text"])
+    func textArea(_ error: AXError, id: String, rich: String = "") throws -> Bool {
+      var attrs = AXBatch(AXUIElementCreateApplication(pid), [])
+      var code = error
+      let failure = AXValueCreate(.axError, &code)!
+      attrs.merge(AXBatch.identity + AXBatch.labels + [kAXValueAttribute], [
+        kAXTextAreaRole as CFString, kCFNull!, kCFNull!, failure, NSAttributedString(string: rich),
+        id as CFString, kCFBooleanTrue!, "Beta" as CFString,
+      ])
+      return try textOnly.matches(&attrs)
+    }
+    let identified = try textArea(.failure, id: "agent-rich-text")
+    let unrelated = try textArea(.failure, id: "agent-notes")
+    let duplicate = try textArea(.failure, id: "agent-notes", rich: "agent-rich-text")
+    precondition(identified && !unrelated && duplicate)
+    expectRPCError(.actionFailed, "unreadable label") {
+      _ = try textArea(.cannotComplete, id: "agent-notes")
+    }
+    expectRPCError(.permissionDenied, "inaccessible label") {
+      _ = try textArea(.apiDisabled, id: "agent-notes")
+    }
+
     var births = [pid_t: String?]()
     func element(_ pid: pid_t, enabled: Bool) -> StoredElement {
       StoredElement(el: AXUIElementCreateApplication(pid), role: kAXButtonRole, enabled: enabled,

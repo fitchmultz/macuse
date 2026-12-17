@@ -70,7 +70,7 @@ async function validateLiveSheet(session, pinned, fixture) {
     allowFocus: false,
     observeAfter: true,
     actions: [
-      { type: "press", ref: { role: "AXButton", text: "Open Sheet" } },
+      { type: "press", ref: { text: "Open Sheet" } },
       { type: "set_value", ref: { childRole: "AXSheet", text: "sheet-input" }, value: "Live OK" },
       { type: "press", ref: { childRole: "AXSheet", text: "Confirm Sheet" } },
     ],

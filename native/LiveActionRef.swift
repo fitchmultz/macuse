@@ -35,7 +35,7 @@ struct LiveActionRef {
     var keys = predicate.text == nil ? [kAXEnabledAttribute] : AXBatch.labels
     if predicate.text != nil && attrs.canReadValue { keys.append(kAXValueAttribute) }
     attrs.read(keys)
-    // A failed label read can hide a second match. Unsupported attributes are fine.
+    // Missing labels are fine; unreadable labels could hide a second match.
     for key in keys { _ = try attrs.checked(key) }
     return predicate.matches(
       title: attrs[kAXTitleAttribute] as? String, desc: attrs.description,

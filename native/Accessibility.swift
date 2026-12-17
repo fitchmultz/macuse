@@ -55,12 +55,22 @@ struct AXBatch {
       for key in missing { values[key] = (rc == .success ? .failure : rc, nil) }
       return
     }
-    for (key, item) in zip(missing, items) {
+    merge(missing, items)
+  }
+
+  mutating func merge(_ keys: [String], _ items: [CFTypeRef]) {
+    for (key, item) in zip(keys, items) {
       if CFGetTypeID(item) == CFNullGetTypeID() {
         values[key] = (.noValue, nil)
       } else if CFGetTypeID(item) == AXValueGetTypeID(), AXValueGetType(item as! AXValue) == .axError {
         var error = AXError.failure
-        _ = AXValueGetValue(item as! AXValue, .axError, &error)
+        // AppKit text areas can advertise AXDescription but return kAXErrorFailure
+        // for that optional label. Only normalize that slot in a successful batch.
+        if AXValueGetValue(item as! AXValue, .axError, &error),
+          key == kAXDescriptionAttribute, error == .failure
+        {
+          error = .noValue
+        }
         values[key] = (error, nil)
       } else {
         values[key] = (.success, item)
