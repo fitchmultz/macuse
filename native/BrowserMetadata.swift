@@ -70,10 +70,10 @@ struct BrowserScan {
     self.now = now
   }
 
-  init(maxDepth: Int) {
+  init(maxDepth: Int, deadline: ContinuousClock.Instant? = nil) {
     self.maxDepth = max(maxDepth, 24)
     self.maxElements = 4000
-    self.deadline = nil
+    self.deadline = deadline
     self.now = { ContinuousClock.now }
   }
 
@@ -174,8 +174,19 @@ struct BrowserScan {
   }
 }
 
+func browserScanDeadline(
+  from requestDeadline: DispatchTime?, now: DispatchTime = .now()
+) -> ContinuousClock.Instant? {
+  guard let requestDeadline else { return nil }
+  let nowNs = now.uptimeNanoseconds
+  let endNs = requestDeadline.uptimeNanoseconds
+  guard endNs > nowNs else { return ContinuousClock.now }
+  return ContinuousClock.now + .nanoseconds(Int64(bitPattern: endNs - nowNs))
+}
+
 func browserMetadata(
-  _ window: NativeWindow, maxDepth: Int = 24, scripting: Object = [:]
+  _ window: NativeWindow, maxDepth: Int = 24, scripting: Object = [:],
+  deadline: ContinuousClock.Instant? = nil
 ) -> Object {
   if scripting["source"] as? String == "applescript", scripting["tabs"] != nil {
     var out = scripting
@@ -183,9 +194,33 @@ func browserMetadata(
     if out["truncated"] == nil { out["truncated"] = false }
     return out
   }
-  var scan = BrowserScan(maxDepth: maxDepth)
+  var scan = BrowserScan(maxDepth: maxDepth, deadline: deadline)
   scan.walk(window.el)
   return scan.result(document: window.document).merging(scripting) { _, scripted in scripted }
+}
+
+/// Keep both cross-app and same-app window scans in the requesting task's cancellation tree.
+func browserMetadataForApps(
+  _ appWindows: [(pid: pid_t, windows: [NativeWindow], scripted: [CGWindowID: Object])],
+  maxDepth: Int = 24, deadline: ContinuousClock.Instant? = nil
+) async -> [CGWindowID: Object] {
+  await withTaskGroup(of: (CGWindowID, Object?).self) { group in
+    for app in appWindows {
+      for window in app.windows where window.role == kAXWindowRole {
+        guard let id = window.id else { continue }
+        let scripting = app.scripted[id] ?? [:]
+        group.addTask {
+          let metadata = await AXWorker.run {
+            browserMetadata(window, maxDepth: maxDepth, scripting: scripting, deadline: deadline)
+          }
+          return (id, metadata)
+        }
+      }
+    }
+    var merged = [CGWindowID: Object]()
+    for await (id, metadata) in group { merged[id] = metadata }
+    return merged
+  }
 }
 
 func browserActiveURL(

@@ -9,6 +9,7 @@ import Carbon.HIToolbox
     try await checkInputRouting()
     try await checkShortcutCancellation()
     checkDisplayRects()
+    checkWindowVisibility()
     checkAXLines()
     try checkElementProcessPins()
     try checkPreDispatchActValidation()
@@ -24,6 +25,67 @@ import Carbon.HIToolbox
     print(
       "Passed primary, above, below and side-by-side display coordinates, AX state, shortcuts and Dock URLs"
     )
+  }
+
+  private static func checkWindowVisibility() {
+    let pid = getpid()
+    let app = NativeApp(pid: pid)
+    let frame = CGRect(x: 10, y: 20, width: 300, height: 150)
+    func entry(
+      _ id: CGWindowID, owner: pid_t = getpid(), onScreen: Bool = false, layer: Int = 0,
+      alpha: Double = 1, sharing: Int = 1, store: Int = 2, bounds: CGRect? = nil
+    ) -> CGEntry {
+      CGEntry(
+        id: id, pid: owner, frame: bounds ?? frame, layer: layer, zOrder: 2, onScreen: onScreen,
+        name: "Fixture", alpha: alpha, sharingState: sharing, storeType: store)
+    }
+    func check(
+      _ cg: CGEntry?, _ expected: String, reason: String?, minimized: Bool = false,
+      onDisplay: Bool = true
+    ) {
+      let window = NativeWindow(
+        app: app, birth: "fixture", el: AXUIElementCreateApplication(pid), id: cg?.id, cg: cg,
+        role: kAXWindowRole, title: "Fixture", document: nil, frame: cg?.frame,
+        minimized: minimized, focused: false, main: false, parentWindowId: nil, parentEl: nil,
+        isOnDisplay: onDisplay)
+      precondition(window.visibility.rawValue == expected)
+      precondition(window.isLikelyCapturable == (reason == nil))
+      precondition(window.captureBlockReason == reason)
+      let json = window.json
+      precondition(json["visibility"] as? String == expected)
+      precondition(json["isLikelyCapturable"] as? Bool == window.isLikelyCapturable)
+      precondition(json["captureBlockReason"] as? String == reason)
+    }
+    let visible = entry(1, onScreen: true)
+    check(visible, "on_screen", reason: nil)
+    check(visible, "minimized", reason: "minimized", minimized: true)
+    check(visible, "off_display", reason: "off_display", onDisplay: false)
+    check(entry(2), "off_space", reason: "off_space")
+    check(entry(3, alpha: 0), "invisible", reason: "invisible")
+    check(nil, "unknown", reason: "no_cg_window")
+    check(entry(4, onScreen: true, sharing: 0), "on_screen", reason: "sharing_none")
+    let hidden = classifyWindowVisibility(
+      minimized: false, isAppHidden: true, cg: visible, frame: frame, isOnDisplay: true)
+    precondition(hidden.rawValue == "app_hidden")
+    precondition(
+      windowCaptureBlockReason(visibility: hidden, cg: visible, frame: frame, isOnDisplay: true)
+        == "app_hidden")
+
+    // Only a backed, visible-layer window missing from AX and owned by a requested app qualifies.
+    let discovery = Discovery(
+      inventory: [
+        visible, entry(2), entry(3, alpha: 0), entry(4, layer: 1), entry(5, store: 0),
+        entry(6, bounds: .zero), entry(7, owner: Int32.max), entry(8),
+      ], displays: [ActiveDisplay(id: 42, bounds: frame)])
+    let records = discovery.offSpaceCGWindows(apps: [app], existingWindowIds: [8])
+    precondition(records.count == 1 && records[0]["windowId"] as? CGWindowID == 2)
+    let offSpace = records[0]
+    precondition(offSpace["displayId"] as? CGDirectDisplayID == 42)
+    precondition(offSpace["visibility"] as? String == "off_space")
+    precondition(offSpace["isLikelyOffSpace"] as? Bool == true)
+    precondition(offSpace["axAccessible"] as? Bool == false)
+    precondition(offSpace["isLikelyCapturable"] as? Bool == false)
+    precondition(offSpace["captureBlockReason"] as? String == "off_space")
   }
 
   private static func checkPermissionPrompts() async throws {

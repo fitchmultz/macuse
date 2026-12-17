@@ -943,6 +943,33 @@ nodeTest("observe and wait cards render role, query/text, and non-default matchM
   assert.doesNotMatch(obsNoAxTextSlice, /AXButton/);
 });
 
+nodeTest("UI change waits identify the baseline and compact the observed diff", () => {
+  const meta = {
+    tool: "macuse_wait",
+    isError: false,
+    matched: true,
+    observation: {
+      diff: { fromSnapshotId: "baseline", changed: [{ value: "large changed record" }] },
+    },
+  };
+  const card = renderCard(
+    "macuse_wait",
+    {
+      windowId: 7,
+      condition: { kind: "ui_changed", snapshotId: "baseline", ref: "e2", role: "AXButton" },
+    },
+    {
+      content: [{ type: "text", text: JSON.stringify(meta) }],
+      details: { macuse: meta },
+      isError: false,
+    },
+    { expanded: true, width: 120 },
+  );
+  assert.match(card, /UI change AXButton e2 since baseline/u);
+  assert.match(card, /"fromSnapshotId": "baseline"/u);
+  assert.doesNotMatch(card, /large changed record/u);
+});
+
 nodeTest("wait cards display window_title, window_url, anyOf count, and matched #index", () => {
   const titleCard = renderCard(
     "macuse_wait",
@@ -1083,6 +1110,33 @@ nodeTest(
     }
   },
 );
+
+nodeTest("macuse_list badges highlight non-default window states only", () => {
+  const windows = [
+    {
+      windowId: 1,
+      title: "Main",
+      visibility: "on_screen",
+      isFullScreen: false,
+      axAccessible: true,
+    },
+    { windowId: 2, title: "Small", visibility: "minimized" },
+    { windowId: 3, title: "Background", visibility: "app_hidden" },
+    { windowId: 4, title: "Other", visibility: "off_space", axAccessible: false },
+    { windowId: 5, title: "Full", visibility: "on_screen", isFullScreen: true },
+  ];
+  const card = renderCard(
+    "macuse_list",
+    {},
+    { content: [], details: { macuse: { windows } }, isError: false },
+    { expanded: true, width: 120 },
+  );
+  assert.match(card, /window #1 — Main/u);
+  assert.match(card, /window #2 \[minimized\] — Small/u);
+  assert.match(card, /window #3 \[hidden\] — Background/u);
+  assert.match(card, /window #4 \[off-Space\] \[CG-only\] — Other/u);
+  assert.match(card, /window #5 \[full-screen\] — Full/u);
+});
 
 nodeTest("macuse_list cards tag AXSheet and AXPopover windows with optional parentWindowId", () => {
   const meta = {

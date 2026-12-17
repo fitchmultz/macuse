@@ -133,7 +133,8 @@ private func browserTimeout(dispatched: Bool) -> RPCError {
       : "Browser Automation did not respond before the deadline.")
 }
 
-private let browserQueue = DispatchQueue(label: "macuse.browser.apple-events")
+private let browserQueue = DispatchQueue(
+  label: "macuse.browser.apple-events", qos: .userInitiated, attributes: .concurrent)
 private let automationPromptQueue = DispatchQueue(label: "macuse.browser.automation-prompt")
 
 func browserWorkBudgetMs(

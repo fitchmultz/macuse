@@ -46,6 +46,39 @@ async function runStdioRpc(binary, requests) {
 }
 
 /** @param {string} binary */
+async function checkWindowInventory(binary) {
+  const options = [false, true];
+  const [status, ...responses] = await runStdioRpc(binary, [
+    { method: "list", params: { includeApps: false, includeWindows: false } },
+    ...options.map((includeOffSpace) => ({
+      method: "list",
+      params: { kind: "windows", includeOffSpace, promptOnFirstUse: false },
+    })),
+  ]);
+  const report = status?.result;
+  assert.ok(isObject(report) && isObject(report.permissions));
+  for (const [index, { ok, result, error }] of responses.entries()) {
+    if (report.permissions.accessibility === false) {
+      assert.equal(ok, false);
+      assert.ok(isObject(error) && error.code === "permission_denied");
+      continue;
+    }
+    assert.equal(ok, true);
+    assert.ok(isObject(result) && Array.isArray(result.windows));
+    for (const window of /** @type {unknown[]} */ (result.windows)) {
+      assert.ok(isObject(window));
+      assert.equal(typeof window.visibility, "string");
+      assert.equal(typeof window.isLikelyCapturable, "boolean");
+      assert.equal(typeof window.axAccessible, "boolean");
+      if (options[index] === false) {
+        assert.equal(window.axAccessible, true);
+        assert.notEqual(window.visibility, "off_space");
+      }
+    }
+  }
+}
+
+/** @param {string} binary */
 async function checkDaemon(binary) {
   // Keep the path within Darwin's sockaddr_un even under a long TMPDIR.
   const dir = await mkdtemp("/tmp/macuse-rpc-");
@@ -69,6 +102,7 @@ async function checkDaemon(binary) {
     assert.equal(hello.hello, true);
     assert.equal(hello.daemon, true);
     assert.equal(hello.transport, "socket");
+    assert.ok(Array.isArray(hello.capabilities) && hello.capabilities.includes("image_file_v1"));
     assert.equal(hello.pid, child.pid);
     assert.equal(typeof hello.buildTag, "string");
     assert.deepEqual(await readSecond(), hello);
@@ -151,10 +185,13 @@ async function checkDaemon(binary) {
     const pipeAct = await readFirst();
     assert.equal(pipeAct.id, "pipe-act");
     assert.equal(pipeAct.ok, true);
-    // Cancelling a read queued behind a writer must still return a terminal cancellation reply.
+    // Cancelling a read on another socket while a writer holds the barrier still returns an error frame.
     first.write(
-      '{"id":"hold-write","method":"act","params":{"action":{"type":"sleep","ms":150}}}\n',
+      '{"id":"hold-write","method":"act","params":{"action":{"type":"sleep","ms":200}}}\n',
     );
+    await new Promise((resolve) => {
+      setTimeout(resolve, 25);
+    });
     second.write(
       '{"id":"cancelled-read","method":"ping","params":{}}\n{"cancel":"cancelled-read"}\n',
     );
@@ -381,5 +418,6 @@ export async function checkStdio(binary) {
     assert.ok(response.ok === false && isObject(response.error));
     assert.equal(response.error.code, "invalid_argument");
   }
+  await checkWindowInventory(binary);
   await checkDaemon(binary);
 }

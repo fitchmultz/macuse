@@ -1,7 +1,63 @@
 import Foundation
 
 @main struct ObserverWakeTests {
+  @TaskLocal private static var request: String?
+
+  @MainActor private static func checkParallelReads() async {
+    let barrier = RPCQueue.Barrier()
+    let queue = RPCQueue(barrier: barrier)
+    let gates = [DispatchSemaphore(value: 0), DispatchSemaphore(value: 0)]
+    var finished = [String]()
+    for i in gates.indices {
+      let id = "read-\(i)"
+      // Neither reader can leave until both have entered their blocking AX work.
+      await withCheckedContinuation { started in
+        queue.enqueue(id: id, method: "observe") {
+          do {
+            try await $request.withValue(id) {
+              try await AXWorker.run {
+                precondition(request == id)
+                let cancelled = AXWorker.cancellationCheck
+                started.resume()
+                precondition(gates[i].wait(timeout: .now() + 5) == .success)
+                precondition(Task.isCancelled == (i == 0))
+                // concurrentPerform may run entirely on its caller. Force the fan-out
+                // off the Swift task so a task-only cancellation check cannot pass.
+                let checked = DispatchSemaphore(value: 0)
+                DispatchQueue.global().async {
+                  DispatchQueue.concurrentPerform(iterations: 2) { _ in
+                    precondition(cancelled() == (i == 0), "Lost cancellation in AX fan-out")
+                  }
+                  checked.signal()
+                }
+                precondition(checked.wait(timeout: .now() + 5) == .success)
+                try Task.checkCancellation()
+              }
+            }
+            precondition(i == 1)
+            finished.append(id)
+          } catch is CancellationError {
+            precondition(i == 0)
+            let skipped: Bool? = await AXWorker.run { preconditionFailure("Cancelled job ran") }
+            precondition(skipped == nil)
+            finished.append("cancelled")
+            gates[1].signal()
+          } catch { preconditionFailure("Unexpected AX worker error: \(error)") }
+        }
+      }
+    }
+    // The main actor runs this task only after the writer has registered and suspended.
+    Task { @MainActor in
+      queue.cancel("read-0")
+      gates[0].signal()
+    }
+    await barrier.withExclusiveWrite {
+      precondition(finished == ["cancelled", "read-1"], "Writer overtook a shared read")
+    }
+  }
+
   @MainActor static func main() async throws {
+    await checkParallelReads()
     let clock = ContinuousClock()
     let barrier = RPCQueue.Barrier()
     let queue = RPCQueue(barrier: barrier)

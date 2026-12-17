@@ -164,6 +164,17 @@ const waitCallLabel = (args: Evidence | undefined, condition: Evidence): string 
     const summary = count > 0 ? `anyOf (${count} conditions)` : "anyOf";
     return [surface, summary].filter(Boolean).join(" ");
   }
+  if (kind === "ui_changed") {
+    const baseline = stringField(condition, "snapshotId") ?? stringField(args, "snapshotId");
+    return [
+      "UI change",
+      stringField(condition, "role"),
+      stringField(condition, "ref"),
+      baseline === undefined ? "" : `since ${baseline}`,
+    ]
+      .filter(Boolean)
+      .join(" ");
+  }
   return [
     surface,
     kind,
@@ -391,16 +402,25 @@ const surfaceRoleTag = (entry: Evidence): string => {
   return parentId === undefined ? `[${kind}]` : `[${kind} of #${parentId}]`;
 };
 
+const visibilityTags = (entry: Evidence): string[] => [
+  entry.visibility === "minimized" ? "[minimized]" : "",
+  entry.visibility === "app_hidden" ? "[hidden]" : "",
+  entry.visibility === "off_space" ? "[off-Space]" : "",
+  entry.isFullScreen === true ? "[full-screen]" : "",
+  entry.axAccessible === false ? "[CG-only]" : "",
+];
+
 const listLines = (meta: Evidence): string[] => {
   const groups = ["windows", "apps", "displays"].flatMap((key) => {
     const entries = meta[key];
     return Array.isArray(entries) ? [{ key, entries: entries.filter(isRecord) }] : [];
   });
   const counts = groups.map(({ key, entries }) => `${entries.length} ${key}`).join(" · ");
-  const lines = groups.flatMap(({ entries }) =>
+  const lines = groups.flatMap(({ key, entries }) =>
     entries.map((entry) => {
       const name = clipInline(stringField(entry, "name") ?? stringField(entry, "title") ?? "", 56);
-      const prefix = [targetLabel(entry), surfaceRoleTag(entry)].filter(Boolean).join(" ");
+      const tags = key === "windows" ? visibilityTags(entry) : [];
+      const prefix = [targetLabel(entry), surfaceRoleTag(entry), ...tags].filter(Boolean).join(" ");
       return [prefix, name].filter(Boolean).join(" — ");
     }),
   );
@@ -443,15 +463,13 @@ const compactDiff = (record: Evidence): Evidence => {
 };
 
 const expandedFooter = (evidence: Evidence): string => {
-  const after = recordField(evidence, "observationAfter");
-  const base = compactDiff(evidence);
-  const preview =
-    after === undefined
-      ? base
-      : {
-          ...base,
-          observationAfter: compactDiff(after),
-        };
+  const preview = { ...compactDiff(evidence) };
+  for (const key of ["observationAfter", "observation"]) {
+    const observation = recordField(evidence, key);
+    if (observation !== undefined) {
+      preview[key] = compactDiff(observation);
+    }
+  }
   return JSON.stringify(preview, null, 2);
 };
 

@@ -2,8 +2,53 @@ import ApplicationServices
 import CoreGraphics
 import Darwin
 import Foundation
+import os
 
 typealias Object = [String: Any]
+
+enum AXWorker {
+  private static let queue = DispatchQueue(
+    label: "com.fitchmultz.macuse.ax-worker", qos: .userInitiated, attributes: .concurrent)
+
+  // Capture this closure before concurrentPerform: its GCD threads have no Swift task.
+  @TaskLocal static var cancellationCheck: @Sendable () -> Bool = { Task.isCancelled }
+
+  // One executor per invocation lets jobs overlap on the concurrent queue while keeping
+  // Swift's task context (including PermissionPrompt.request) inside synchronous AX calls.
+  private actor Job {
+    nonisolated let executor = DispatchSerialQueue(label: "macuse.ax.job", target: AXWorker.queue)
+    nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
+
+    func perform<T: Sendable>(_ work: @Sendable () throws -> T) throws -> T {
+      try Task.checkCancellation()
+      let result = try work()
+      try Task.checkCancellation()
+      return result
+    }
+  }
+
+  static func run<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+    try Task.checkCancellation()
+    let cancelled = OSAllocatedUnfairLock(initialState: false)
+    let job = Task {
+      try await $cancellationCheck.withValue({ cancelled.withLock { $0 } }) {
+        try await Job().perform(work)
+      }
+    }
+    // Keep the caller's read lease until even an uncancellable AX call has returned.
+    return try await withTaskCancellationHandler {
+      try await job.value
+    } onCancel: {
+      cancelled.withLock { $0 = true }
+      job.cancel()
+    }
+  }
+
+  // The only possible failure of non-throwing work is cancellation.
+  static func run<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T? {
+    try? await run(work as @Sendable () throws -> T)
+  }
+}
 
 /// Each connection owns its cancellation namespace and local session ordering.
 /// Shared daemon serialization applies only while reads, active wait probes,

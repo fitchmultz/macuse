@@ -9,6 +9,11 @@ import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv
 import { MacuseSession } from "../../lib/macuse-session.mjs";
 import { NativeRpcError } from "../../lib/native-client.mjs";
 import { isObject } from "../../lib/guards.mjs";
+import {
+  attachTransferredImageBytes,
+  saveImageBytes,
+  takeTransferredImageBytes,
+} from "../../lib/image-save.mjs";
 import { toolByName } from "../../lib/tools.mjs";
 import { screenshotData } from "./native-stream-fixture.mjs";
 
@@ -786,6 +791,18 @@ nodeTest(
   },
 );
 
+nodeTest("list forwards includeOffSpace and leaves the default to the helper", async () => {
+  const { session, calls } = fixture({ windows: [] });
+  for (const params of [{}, { includeOffSpace: true }, { includeOffSpace: false }]) {
+    const result = await session.callTool("macuse_list", params);
+    assert.equal(result.isError, false);
+    assert.deepEqual(calls.at(-1), { method: "list", params });
+  }
+  const invalid = await session.callTool("macuse_list", { includeOffSpace: "false" });
+  assert.equal(invalid.structuredContent.outcome, "not_dispatched");
+  assert.equal(calls.length, 3);
+});
+
 nodeTest("list preserves omitted, explicit and suppressed permission requests", async () => {
   const { session, calls } = fixture({});
   const list = toolByName.get("macuse_list");
@@ -919,6 +936,40 @@ nodeTest("browser metadata refuses non-window observation before native dispatch
   assert.deepEqual(calls, []);
 });
 
+nodeTest(
+  "a failed post-action screenshot keeps the confirmed action in the tool result",
+  async () => {
+    const steps = [{ type: "press", status: "ok", dispatched: true }];
+    const observationError = {
+      code: "capture_unavailable",
+      message: "Screenshot transfer failed.",
+    };
+    const { session, calls } = fixture({
+      completedCount: 1,
+      dispatched: true,
+      steps,
+      observationError,
+    });
+    const result = await session.callTool("macuse_act", {
+      windowId: 7,
+      action: press,
+      screenshotAfter: true,
+    });
+    const structured = assertStructured(result);
+    assert.equal(structured.outcome, null);
+    assert.equal(structured.dispatched, true);
+    assert.equal(structured.completedCount, 1);
+    assert.deepEqual(structured.steps, steps);
+    assert.deepEqual(structured.observationError, observationError);
+    assert.match(JSON.stringify(result.content), /capture_unavailable/u);
+    assert.equal(
+      result.content.some((item) => item.type === "image"),
+      false,
+    );
+    assert.equal(calls.length, 1);
+  },
+);
+
 nodeTest("partial and transport failures preserve evidence without replay", async () => {
   const steps = [{ status: "ok" }, { status: "failed", dispatched: true, outcome: "unknown" }];
   const batch = fixture({ steps, completedCount: 1 });
@@ -984,6 +1035,36 @@ nodeTest("partial and transport failures preserve evidence without replay", asyn
     message: "Screen Recording is not granted.",
   });
 });
+nodeTest("staged images export directly without decoding the inline base64", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "macuse-raw-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const bytes = Buffer.from(screenshotData, "base64");
+  const screenshot = { mimeType: "image/png", width: 1, height: 1, base64: "" };
+  attachTransferredImageBytes(screenshot, bytes);
+  // A fallback decode would reject the noncanonical spelling.
+  screenshot.base64 += "\n";
+  const { session } = fixture({ screenshot }, cwd);
+  const saveImagePath = "raw.png";
+  const result = await session.callTool("macuse_observe", { windowId: 7, saveImagePath });
+  const structured = assertStructured(result);
+  assert.equal(result.isError, false);
+  assert.equal(structured.savedImage?.sha256, hash("sha256", bytes));
+  assert.deepEqual(await readFile(join(cwd, saveImagePath)), bytes);
+  assert.equal(takeTransferredImageBytes(screenshot), undefined);
+  assert.ok(
+    result.content.some((item) => item.type === "image" && item.data === screenshot.base64),
+  );
+  await assert.rejects(saveImageBytes(bytes, "image/jpeg", saveImagePath, { cwd }), /header/u);
+  await assert.rejects(
+    saveImageBytes(bytes, "image/png", saveImagePath, { cwd, width: 2 }),
+    /dimensions/u,
+  );
+  await assert.rejects(
+    saveImageBytes(bytes, "image/png", saveImagePath, { cwd, overwrite: false }),
+    { code: "EEXIST" },
+  );
+});
+
 nodeTest(
   "saveImagePath replaces by default and preserves existing files with overwrite: false",
   async (t) => {
@@ -2099,7 +2180,7 @@ nodeTest(
     assert.equal("oneOf" in conditionSchema, false);
     const kindSchema = conditionSchema.properties.kind;
     assert.ok(isObject(kindSchema) && Array.isArray(kindSchema.enum));
-    for (const expected of ["window_title", "window_url", "anyOf"]) {
+    for (const expected of ["window_title", "window_url", "ui_changed", "anyOf"]) {
       assert.ok(kindSchema.enum.includes(expected), `missing kind ${expected}`);
     }
     const conditionsSchema = conditionSchema.properties.conditions;
@@ -2115,8 +2196,56 @@ nodeTest(
     assert.equal(leafKind.enum.includes("anyOf"), false);
     assert.ok(leafKind.enum.includes("window_title"));
     assert.ok(leafKind.enum.includes("window_url"));
+    assert.ok(leafKind.enum.includes("ui_changed"));
   },
 );
+
+nodeTest(
+  "ui_changed accepts window baselines, refs and roles, including inside anyOf",
+  async () => {
+    const { session, calls } = fixture({ matched: true });
+    const change = { kind: "ui_changed", snapshotId: "previous", ref: "e1", role: "AXButton" };
+    const anyOf = { kind: "anyOf", conditions: [change, { kind: "window_present" }] };
+    for (const params of [
+      { windowId: 7, condition: { kind: "ui_changed" } },
+      { scope: "window", windowId: 7, condition: change },
+      { snapshotId: "previous", condition: { kind: "ui_changed" } },
+      { windowId: 7, condition: anyOf },
+    ]) {
+      const result = await session.callTool("macuse_wait", params);
+      assert.equal(result.isError, false);
+      assert.deepEqual(calls.at(-1), { method: "wait", params });
+    }
+  },
+);
+
+nodeTest("ui_changed rejects surface scopes and text filters before dispatch", async () => {
+  const { session, calls } = fixture({});
+  const change = { kind: "ui_changed" };
+  const composite = (/** @type {object} */ leaf) => ({
+    kind: "anyOf",
+    conditions: [{ kind: "element_present" }, leaf],
+  });
+  for (const scope of ["extras", "dock", "notifications", "menus"]) {
+    for (const condition of [change, composite(change)]) {
+      const result = await session.callTool("macuse_wait", { scope, condition });
+      assert.equal(result.structuredContent.outcome, "not_dispatched");
+    }
+  }
+  for (const filter of [
+    { text: "Save" },
+    { matchMode: "exact" },
+    { title: "Title" },
+    { value: false },
+  ]) {
+    const invalid = { ...change, ...filter };
+    for (const condition of [invalid, composite(invalid)]) {
+      const result = await session.callTool("macuse_wait", { windowId: 7, condition });
+      assert.equal(result.structuredContent.outcome, "not_dispatched");
+    }
+  }
+  assert.deepEqual(calls, []);
+});
 
 nodeTest(
   "wait forwards window_title, window_url, and anyOf and preserves matchedIndex and timedOut",
