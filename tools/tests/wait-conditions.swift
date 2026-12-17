@@ -507,6 +507,65 @@ enum WaitConditionsTest {
       preconditionFailure("Expected first-probe ui_changed from supplied baseline")
     }
     precondition((delta.fields["diff"] as? Object)?["fromSnapshotId"] as? String == initialId)
+
+    // Automatic baseline recovery after transient .axError:
+    // Probe 1: partial (.axError) -> Probe 2: clean unchanged (promotes baseline) -> Probe 3: new AXStaticText matches.
+    let roleOnly = try ParsedWaitCondition(["kind": "ui_changed", "role": "AXStaticText"])
+    let resolvedRoleOnly = try resolveWaitSnapshots(["pid": pid], parsed: roleOnly, store: store)
+    let stableEl = AXUIElementCreateApplication(pid)
+    let addedEl = AXUIElementCreateApplication(pid &+ 1)
+    var remoteBirths = [pid_t: String?]()
+    let stableRec = ObservedElement(
+      ref: "e1",
+      stored: StoredElement(
+        el: stableEl, role: "AXButton", enabled: true, secure: false, inWebArea: false,
+        hostPid: pid, remoteBirths: &remoteBirths),
+      fields: ["role": "AXButton", "title": "OK"])
+    let addedRec = ObservedElement(
+      ref: "e2",
+      stored: StoredElement(
+        el: addedEl, role: "AXStaticText", enabled: true, secure: false, inWebArea: false,
+        hostPid: pid, remoteBirths: &remoteBirths),
+      fields: ["role": "AXStaticText", "title": "Loaded"])
+    let defaultProj = try AXProjection([:])
+    func makeSnap(_ records: [ObservedElement], reasons: [TruncationReason]) -> WindowSnapshot {
+      WindowSnapshot(
+        pid: pid, birthToken: birth, windowId: 7, windowDocument: nil, windowFrame: nil,
+        windowElement: root, menuBar: nil,
+        elements: Dictionary(uniqueKeysWithValues: records.map { ($0.ref, $0.stored) }),
+        root: root, projection: defaultProj, records: records,
+        truncated: !reasons.isEmpty, truncatedReasons: reasons,
+        windowMetadata: before.json)
+    }
+    let recoverySnapshots = [
+      makeSnap([stableRec], reasons: [.axError]),
+      makeSnap([stableRec], reasons: []),
+      makeSnap([stableRec, addedRec], reasons: []),
+    ]
+    var probeIdx = 0
+    var recoveryState = WindowWaitState()
+    var recoveryTarget: Object = ["pid": pid]
+    let runRecoveryProbe: () async throws -> WaitProbe = {
+      let snap = recoverySnapshots[probeIdx]
+      probeIdx += 1
+      return try await windowWaitProbe(
+        target: &recoveryTarget, branches: resolvedRoleOnly.branches, state: &recoveryState,
+        deadline: nil,
+        resolveWindow: { _, _, _ in before },
+        captureChange: { _, baseline, _ in
+          var fields: Object = ["window": before.json]
+          if let baseline {
+            fields["diff"] = snap.diff(from: baseline.snapshot, id: baseline.id).data
+          }
+          return PendingObservation(fields: fields, snapshot: .window(snap))
+        })
+    }
+    let rec1 = try await runRecoveryProbe()
+    precondition(!rec1.matched && recoveryState.initialSnapshot?.truncatedReasons == [.axError])
+    let rec2 = try await runRecoveryProbe()
+    precondition(!rec2.matched && recoveryState.initialSnapshot?.truncatedReasons.isEmpty == true)
+    let rec3 = try await runRecoveryProbe()
+    precondition(rec3.matched, "Role-filtered ui_changed must match new AXStaticText after clean baseline recovery")
     do {
       _ = try resolveWaitSnapshots(
         ["snapshotId": initialId, "windowId": 99], parsed: parsed, store: store)

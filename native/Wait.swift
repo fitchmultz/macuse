@@ -409,7 +409,8 @@ struct WindowWaitState {
   now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
   resolveWindow: ((Object, String?, String?) throws -> NativeWindow)? = nil,
   pinnedWindow: @escaping (CGWindowID) -> CGEntry? = CGEntry.pinned,
-  scanTree: (([IndexedWaitPredicate], NativeWindow, Int, ContinuousClock.Instant?) async throws -> MultiWaitResult)? = nil
+  scanTree: (([IndexedWaitPredicate], NativeWindow, Int, ContinuousClock.Instant?) async throws -> MultiWaitResult)? = nil,
+  captureChange: ((NativeWindow, (id: String, snapshot: WindowSnapshot)?, ContinuousClock.Instant?) async throws -> PendingObservation)? = nil
 ) async throws -> WaitProbe {
   let discovery = Discovery()
   var pinnedWindowExists = false
@@ -522,8 +523,13 @@ struct WindowWaitState {
       guard let baseline = branch.baseline?.snapshot ?? initialSnapshot else {
         // All unpinned branches share the same first probe, even within anyOf.
         if state.initialSnapshot == nil {
-          let pending = try await captureWindowSnapshot(
-            w, projection: AXProjection([:]), deadline: deadline)
+          let pending =
+            if let captureChange {
+              try await captureChange(w, nil, deadline)
+            } else {
+              try await captureWindowSnapshot(
+                w, projection: AXProjection([:]), deadline: deadline)
+            }
           state.initialSnapshot = try pending.snapshot?.requireWindow()
         }
         break
@@ -533,8 +539,13 @@ struct WindowWaitState {
       if let existing = candidates[id] {
         candidate = existing
       } else {
-        var pending = try await captureWindowSnapshot(
-          w, matching: (id: id, snapshot: baseline), deadline: deadline)
+        var pending =
+          if let captureChange {
+            try await captureChange(w, (id: id, snapshot: baseline), deadline)
+          } else {
+            try await captureWindowSnapshot(
+              w, matching: (id: id, snapshot: baseline), deadline: deadline)
+          }
         if branch.baseline == nil, var diff = pending.fields["diff"] as? Object {
           // The in-memory baseline isn't a public snapshot that a caller can reuse.
           diff.removeValue(forKey: "fromSnapshotId")
@@ -546,6 +557,13 @@ struct WindowWaitState {
       if branch.matchesChange(candidate, from: baseline) {
         cheapWinner = WindowBranchWin(
           branch: branch, window: w, match: nil, urlResult: nil, change: candidate)
+      } else if branch.baseline == nil,
+        hasTransientScanFailure(baseline.truncatedReasons),
+        case .window(let clean) = candidate.snapshot,
+        !hasTransientScanFailure(clean.truncatedReasons)
+      {
+        // Promote the first clean post-recovery scan to the automatic baseline so later additions match.
+        state.initialSnapshot = clean
       }
     case "element_present", "element_absent", "element_value", "element_enabled":
       if let w = base {
@@ -889,7 +907,7 @@ func waitFallbackPollMs(
       let finishedNow = clock.now
       let duration = start.duration(to: finishedNow).components
       var observation = probe.observation
-      let screenshot = observation.removeValue(forKey: "screenshot")
+      let capturedScreenshot = observation.removeValue(forKey: "screenshot")
       var result: Object = [
         "matched": probe.matched, "observation": observation,
         "elapsedMs": duration.seconds * 1000 + duration.attoseconds / 1_000_000_000_000_000,
@@ -902,7 +920,7 @@ func waitFallbackPollMs(
           result["timedOut"] = true
         }
       }
-      result["screenshot"] = screenshot
+      result["screenshot"] = capturedScreenshot
       result["axText"] = observation["axText"]
       if let error = observation["error"] {
         result["isError"] = true
