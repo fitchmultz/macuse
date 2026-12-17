@@ -191,6 +191,7 @@ async function checkOversizeAction(client) {
       name: "macuse_act",
       arguments: {
         windowId: 8,
+        snapshotId: "near-stdio-limit",
         action: { type: "press", ref: "e1" },
         observeAfter: true,
         screenshotAfter: true,

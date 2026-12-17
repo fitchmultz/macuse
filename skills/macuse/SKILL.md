@@ -27,6 +27,9 @@ Native macOS desktop automation through `MacuseHelper.app` for Pi, Google Antigr
    - Use `diffFromSnapshotId` on repeated window or menu bar checks to cut token overhead.
 3. **Act (background-first, full access when needed).**
    - `allowFocus` defaults to `true`: `macuse_act` still tries background Accessibility and window-targeted Quartz first, then raises/focuses or uses HID/session delivery when the target requires it. Pass `allowFocus: false` to enforce strict background-only execution, or set `delivery: "auto" | "background" | "session"` per pointer/keyboard action.
+   - **Observed controls:** For `ref: "e2"`, pass the corresponding `snapshotId` at the top level of `macuse_act`, even with `windowId`. Use snapshot refs for surfaces, `select_rows` (including `rowRefs`), drag endpoints, and `macuse_wait` refs.
+   - **Live window controls:** Target a window by `windowId`, `pid`, `app`, or window `snapshotId`. For a single `ref` other than `select_rows`, supply `role` (exact AXRole), `text`, or both. Text matches title, description, identifier, or nonsecure string value, case-sensitively. `matchMode` defaults to `"exact"`; use `"prefix"` or `"contains"` with text. Each step searches the same window afresh and waits for an enabled match (disabled is OK for `hover`) for up to 10 seconds by default, or the remaining top-level `timeoutMs` budget. `childRole: "AXSheet"` or `"AXPopover"` searches inside the attached child for that step only.
+   - **Targeted edits:** `replace_text` needs one literal, case-sensitive occurrence of nonempty `oldText` (including emoji). It verifies the AX selection and replaces only that span with `newText` (`""` deletes). Missing or ambiguous text fails; there is no whole-field fallback.
    - **AX actions:** `press`, `action`, `set_value`, `set_selected_text`, `set_selected_range`, `select_rows`, `set_disclosing`, `focus_element`, `scroll_to_visible`, `select_menu`.
    - **Pointer & drag:** `click`, `hover`, `mouse_down`, `mouse_up`, `drag` (supports `steps`, `button`, and cross-window `toWindowId`/`toSnapshotId`), and `scroll`. Works on AX `ref`, window/display coordinates, or screen-global coordinates without a target.
    - **Keyboard & paste:** `type` (full Unicode), `key` (named keys, raw `keyCode`, media keys, modifier-only presses, or global hotkeys without a window target), and `paste` (`text`/`md`/`html`, optional `preserveClipboard`).
@@ -34,8 +37,30 @@ Native macOS desktop automation through `MacuseHelper.app` for Pi, Google Antigr
    - **Browser & automation:** `navigate_url`, `open_url` (pinned with `windowId` or global with `activate`), `switch_tab`, `close_tab`, `reload_tab`, `open_file` (`activate`), `clipboard_write`, `run_shortcut`, `run_applescript`, and `run_jxa`.
    - Batch up to 200 ordered actions in `actions`. For a low-token follow-up, set `observeOptions.diffFromSnapshotId` on `macuse_act` to the pre-action snapshot ID.
 4. **Wait and verify.** Use `macuse_wait` (`timeoutMs` up to 600000 ms, supports `anyOf`), or `observeAfter: true`, `observeOptions`, `screenshotAfter`, `ocrAfter`, and `settleMs` (up to 30000 ms) on `macuse_act`. Pass `observeAfter`, `screenshotAfter`, and `ocrAfter` at the top level of `macuse_act`, not inside `observeOptions`.
+   - Read post-action `elements` and `snapshotId` directly on the structured result. For `macuse_wait`, look under `observation` instead.
    - For a window UI change, use `condition: { kind: "ui_changed" }`. This includes focus entering or leaving controls selected by the observation filters. Include the earlier `snapshotId` in the condition to catch changes that happened before the wait started.
 5. **Recover cleanly.** On `stale_snapshot` or `target_changed`, re-observe before retrying. Never auto-replay a dispatched or `unknown_outcome` mutation; inspect fresh state with `macuse_observe` before deciding follow-up actions.
+
+In Pi, combine steps and verification in one codemode script. For example, given the parent `windowId`, edit a note in a sheet and inspect the parent again:
+
+```js
+const childRole = "AXSheet";
+const result = await tools.macuse_act({
+  windowId,
+  actions: [
+    { type: "press", ref: { role: "AXButton", text: "Edit" } },
+    {
+      type: "replace_text",
+      ref: { role: "AXTextArea", childRole },
+      oldText: "Draft 📝",
+      newText: "Reviewed",
+    },
+    { type: "press", ref: { role: "AXButton", text: "Done", childRole } },
+  ],
+  observeOptions: { query: "Reviewed" },
+});
+return result.isError ? result.error : result.elements;
+```
 
 ## Reliability, safety, and macOS permissions
 

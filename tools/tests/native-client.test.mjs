@@ -183,6 +183,7 @@ nodeTest(
     const list = session.callTool("macuse_list", { includeApps: false });
     const observe = session.callTool("macuse_observe", { windowId: 7 });
     const action = session.callTool("macuse_act", {
+      snapshotId: "s",
       action: { type: "press", ref: "e2" },
     });
     const after = session.callTool("macuse_list");

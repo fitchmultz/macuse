@@ -23,7 +23,7 @@ type ImageRequestMap = Map<string, AgentMessage>;
 
 const MACOS_GUIDANCE = [
   "Use macuse for native macOS UI, desktop control, and browser chrome; prefer browser/CDP tools for ordinary web page DOM work. Discover targets with macuse_list and inspect with macuse_observe (AX trees, diffs, screenshots, OCR, surfaces, or clipboard).",
-  "Run actions with macuse_act (background AX and window-targeted Quartz are tried first, raising/focusing or using session input when needed unless allowFocus: false). Supports element actions, click/hover/drag/scroll, display-local and screen-global coordinates, typing/keys/media keys/paste, window and app lifecycle, browser tabs, AppleScript/JXA, clipboard, files, URLs, and Shortcuts. Wait for state changes with macuse_wait or observeAfter/settleMs. Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
+  "macuse_act tries background AX and window-targeted Quartz first, focusing or using session input only when needed unless allowFocus: false. Pair string refs with their top-level snapshotId. For controls that appear mid-batch, use live refs like { role: 'AXButton', text: 'Save' }. One codemode script can combine inspection, actions and verification: read post-action elements and snapshotId at the top level, but macuse_wait returns them under observation. Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
   "Workflow recording tools (macuse_record_start, macuse_record_status, macuse_record_stop) are discoverable via tool_search or codemode and capture Accessibility interaction steps locally (no video; password fields auto-redacted).",
 ].join("\n\n");
 

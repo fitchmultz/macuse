@@ -87,7 +87,9 @@ node tools/macuse-config.mjs cursor --pretty
 
 To keep snapshots or an active recording across multiple CLI calls, run `node tools/macuse.mjs session` and send one `{"tool":"...","input":{...}}` JSON line per request. See [MCP and Antigravity setup](cursor-mcp-setup.md) for client configuration.
 
-Window observations with Accessibility enabled return `window.windowId` and a `snapshotId` for subsequent actions. Stale or mismatched references fail before dispatch. Image-only observations (`includeAx: false`) return no `snapshotId` or AX element references.
+Window observations with Accessibility enabled return `window.windowId` and a `snapshotId`. With a string reference like `ref: "e2"`, pass that `snapshotId` at the top level of `macuse_act`. Stale or mismatched references fail before dispatch. Image-only observations (`includeAx: false`) return no `snapshotId` or AX element references.
+
+For controls that appear during a batch, a live window selector such as `ref: { role: "AXButton", text: "Save" }` waits for the control at that step. See the [action example](../../skills/macuse/SKILL.md#core-loop).
 
 By default, clients connect to a shared `MacuseHelper.app` Unix-socket daemon (set `MACUSE_ISOLATED_HELPER=1` for an isolated per-client process). After 5 minutes of client inactivity with no active recording, the client closes its socket cleanly and reconnects automatically on the next tool call (set `MACUSE_IDLE_TIMEOUT_MS` to customize, or `0` to disable). Call `macuse_reset({ restart: true })` to explicitly shut down and relaunch the helper.
 
