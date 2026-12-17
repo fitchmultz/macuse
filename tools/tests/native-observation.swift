@@ -10,6 +10,7 @@ import Carbon.HIToolbox
     try await checkShortcutCancellation()
     checkDisplayRects()
     checkWindowVisibility()
+    checkFocusSampling()
     checkAXLines()
     try checkElementProcessPins()
     try checkPreDispatchActValidation()
@@ -72,13 +73,22 @@ import Carbon.HIToolbox
         == "app_hidden")
 
     // Exclude untitled backing stores even when their other CG attributes match.
+    let untitled = entry(12, onScreen: true, store: 0, name: nil)
     let discovery = Discovery(
       inventory: [
         visible, entry(2, name: " Fixture\n"), entry(3, alpha: 0), entry(4, layer: 1), entry(5, store: 0),
         entry(6, bounds: .zero), entry(7, owner: Int32.max), entry(8),
         entry(9, name: nil), entry(10, name: ""), entry(11, name: " \t\n"),
+        untitled, entry(13, onScreen: true, layer: 1), entry(14, onScreen: true, alpha: 0),
+        entry(15, onScreen: true, bounds: .zero), entry(16, owner: Int32.max, onScreen: true),
+        entry(17, onScreen: true),
       ], displays: [ActiveDisplay(id: 42, bounds: frame)])
-    let records = discovery.offSpaceCGWindows(apps: [app], existingWindowIds: [8])
+    // A single-window miss must retain the matching off-screen entry, not just its owner.
+    let pin = discovery.pinnedWindow(2) { _ in nil }
+    precondition(pin?.id == 2 && pin?.pid == pid && pin?.zOrder == 2 && pin?.onScreen == false)
+    precondition(discovery.pinnedWindow(99) { _ in nil } == nil)
+    let records = discovery.cgOnlyWindows(
+      apps: [app], existingWindowIds: [8], includeOffSpace: true, unavailablePids: [])
     precondition(records.count == 1 && records[0]["windowId"] as? CGWindowID == 2)
     let offSpace = records[0]
     precondition(offSpace["title"] as? String == "Fixture")
@@ -88,6 +98,41 @@ import Carbon.HIToolbox
     precondition(offSpace["axAccessible"] as? Bool == false)
     precondition(offSpace["isLikelyCapturable"] as? Bool == false)
     precondition(offSpace["captureBlockReason"] as? String == "off_space")
+
+    // An AX failure exposes only visible windows of the affected process, even without a title.
+    let fallback = discovery.cgOnlyWindows(
+      apps: [app, NativeApp(pid: Int32.max)], existingWindowIds: [8, 17], includeOffSpace: false,
+      unavailablePids: [pid])
+    precondition(fallback.map { $0["windowId"] as? CGWindowID } == [1, 12])
+    let record = fallback[1]
+    precondition(record["title"] is NSNull && record["axAccessible"] as? Bool == false)
+    precondition(record["visibility"] as? String == "on_screen")
+    precondition(record["displayId"] as? CGDirectDisplayID == 42)
+    precondition(record["isLikelyCapturable"] as? Bool == true)
+    let single = untitled.windowJSON(
+      app: app, birth: try? processBirthToken(pid: pid), displays: discovery.displays)
+    precondition(NSDictionary(dictionary: record).isEqual(to: single))
+    let combined = discovery.cgOnlyWindows(
+      apps: [app], existingWindowIds: [8, 17], includeOffSpace: true, unavailablePids: [pid])
+    precondition(combined.map { $0["windowId"] as? CGWindowID } == [1, 2, 12])
+  }
+
+  private static func checkFocusSampling() {
+    let front = NSRunningApplication.current
+    let pid = front.processIdentifier
+    var reads = [pid_t]()
+    func sample(_ owner: pid_t) -> CGWindowID? {
+      reads.append(owner)
+      return CGWindowID(reads.count)
+    }
+    let same = focusState(pid, frontmost: front, lookup: sample)
+    precondition(reads == [pid])
+    precondition(same["frontmostWindowId"] as? CGWindowID == 1)
+    precondition(same["targetFocusedWindowId"] as? CGWindowID == 1)
+    let other = focusState(pid + 1, frontmost: front, lookup: sample)
+    precondition(reads == [pid, pid, pid + 1])
+    precondition(other["frontmostWindowId"] as? CGWindowID == 2)
+    precondition(other["targetFocusedWindowId"] as? CGWindowID == 3)
   }
 
   private static func checkPermissionPrompts() async throws {
@@ -1329,6 +1374,31 @@ import Carbon.HIToolbox
     precondition(waitTree.projectedCount == 0)
     precondition(!waitTree.truncated && waitTree.truncatedReasons.isEmpty)
     precondition(!waitTree.checkBudget())
+
+    // An invalid element returns an AX error for every requested attribute. In a retained
+    // prefix, checked() can therefore distinguish a skipped read (nil) from an attempted one.
+    let rowQuery = try AXProjection([
+      "query": "AXRow", "matchMode": "exact", "includeBounds": true, "interactiveOnly": true,
+    ])
+    var queryTree = Tree(
+      projection: rowQuery,
+      focused: nil, menu: false, renderLines: true, markWindow: nil, hostPid: getpid())
+    queryTree.waitPrefix = [:]
+    let missed = queryTree.project(
+      dummyEl, role: kAXCellRole, inWeb: false, childCount: 0, indent: 0, selectableRows: true)
+    precondition(!missed && queryTree.projectedCount == 0 && !queryTree.truncated)
+    let rejected = queryTree.waitPrefix![dummyEl]!
+    do {
+      _ = try rejected.checked(kAXTitleAttribute)
+      preconditionFailure("The query must check the label before rejecting the cell")
+    } catch is RPCError {}
+    for key in [kAXPositionAttribute, kAXFocusedAttribute, kAXIndexAttribute, kAXSelectedAttribute] {
+      let skipped = try rejected.checked(key)
+      precondition(skipped == nil)
+    }
+    let hit = queryTree.project(
+      dummyEl, role: kAXRowRole, inWeb: false, childCount: 0, indent: 0, selectableRows: true)
+    precondition(hit && queryTree.projectedCount == 1 && queryTree.records.first?.ref == "e1")
 
     // Tree.walk records max_elements, visit_limit, timeout, and ax_error accurately.
     var maxElTree = Tree(

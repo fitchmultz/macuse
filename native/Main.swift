@@ -41,15 +41,25 @@ import Darwin
     return result
   }
   let prior = try windowReferenceSnapshot(p, store, baseline: baseline)
+  let includeAx = try p.flag("includeAx", true)
+  let annotate = geometry?.annotate == true
+  let wantScreenshot = try geometry?.cropRect != nil || geometry?.cropRef != nil || annotate
+    || p.flag("screenshot") || p.flag("ocr")
+  if scope == "window", p["windowId"] != nil, !includeAx, wantScreenshot,
+    !includeBrowserMetadata, !annotate, pinned == nil, prior == nil, baseline == nil,
+    textRange == nil, p["snapshotId"] == nil
+  {
+    let capture = try await AXWorker.run { try Discovery().resolveCaptureWindow(p) }
+    var result = PendingObservation(fields: ["window": capture.json], snapshot: nil)
+    result.attachScreenshot(try await screenshot(p, capture.window, crop: geometry?.cropRect))
+    return result
+  }
   let w = try await AXWorker.run { try Discovery().resolveWindow(p) }
   if let pinned, !sameWindow(w, pinned) {
     throw RPCError(.targetChanged, "Post-action window or process identity changed.")
   }
   let (textSlice, crop) = try await resolveWindowReferences(
     w, prior: prior, textRange: textRange, geometry: geometry)
-  let includeAx = try p.flag("includeAx", true)
-  let annotate = geometry?.annotate == true
-  let wantScreenshot = try crop != nil || annotate || p.flag("screenshot") || p.flag("ocr")
   let browser: Object?
   if includeBrowserMetadata {
     let depth = try p.int("maxDepth", 24)
@@ -260,7 +270,7 @@ private let actionChanges =
   for (kind, action) in typedActions {
     try Task.checkCancellation()
     let dispatch = ActionDispatch()
-    defer { if kind != "sleep" { Screenshot.invalidateCache() } }
+    defer { if kind != "sleep" { Screenshot.invalidateCache(afterAction: true) } }
     var pid: pid_t?
     var before: Object?
     do {
@@ -433,7 +443,8 @@ private func windowInventory(_ discovery: Discovery, _ apps: [NativeApp]) async
   let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(p))
   let discovery = Discovery()
   let kind = p["kind"] as? String
-  let apps = try p["app"] != nil || p["pid"] != nil ? [discovery.resolveApp(p)] : discovery.apps
+  let singleTarget = p["app"] != nil || p["pid"] != nil
+  let apps = try singleTarget ? [discovery.resolveApp(p)] : discovery.apps
   let includeWindows = try p.flag("includeWindows", kind == nil || kind == "windows")
   let includeOffSpace = try p.flag("includeOffSpace")
   let includeBrowserTabs = try p.flag("includeBrowserTabs")
@@ -455,7 +466,7 @@ private func windowInventory(_ discovery: Discovery, _ apps: [NativeApp]) async
     let minimized = try p.flag("includeMinimized", true)
     var windows = [NativeWindow]()
     var allAxWindowIds = Set<CGWindowID>()
-    var unavailable = [Object]()
+    var unavailable = [(pid: pid_t, error: RPCError)]()
     var browserApps = [(pid: pid_t, windows: [NativeWindow])]()
     let inventories = await windowInventory(discovery, apps)
     for (app, inventory) in zip(apps, inventories) {
@@ -471,10 +482,17 @@ private func windowInventory(_ discovery: Discovery, _ apps: [NativeApp]) async
           browserApps.append((app.processIdentifier, shown))
         }
       } catch let e as RPCError {
-        if p["app"] != nil || p["pid"] != nil { throw e }
-        if discovery.isSilentSystemDaemon(app, axError: e.axError) { continue }
-        unavailable.append(["pid": app.processIdentifier, "error": e.json])
+        if !singleTarget, discovery.isSilentSystemDaemon(app, axError: e.axError) { continue }
+        unavailable.append((app.processIdentifier, e))
       }
+    }
+    let cgOnly = discovery.cgOnlyWindows(
+      apps: apps, existingWindowIds: allAxWindowIds, includeOffSpace: includeOffSpace,
+      unavailablePids: Set(unavailable.compactMap { $0.error.axError == nil ? nil : $0.pid }))
+    if singleTarget, let failure = unavailable.first,
+      !cgOnly.contains(where: { $0["visibility"] as? String == WindowVisibility.onScreen.rawValue })
+    {
+      throw failure.error
     }
     typealias BrowserWindows = (pid: pid_t, windows: [NativeWindow], scripted: [CGWindowID: Object])
     let scripted = try await withThrowingTaskGroup(of: BrowserWindows.self) { group in
@@ -491,8 +509,7 @@ private func windowInventory(_ discovery: Discovery, _ apps: [NativeApp]) async
     let deadline = browserScanDeadline(from: requestDeadline)
     let browser = await browserMetadataForApps(scripted, deadline: deadline)
     try Task.checkCancellation()
-    windows.sort { ($0.cg?.zOrder ?? .max) < ($1.cg?.zOrder ?? .max) }
-    var records = [Object]()
+    var records = cgOnly.filter { $0["isOnScreen"] as? Bool == true }
     for window in windows {
       var json = window.json
       if includeBrowserTabs, window.role == kAXWindowRole {
@@ -505,11 +522,12 @@ private func windowInventory(_ discovery: Discovery, _ apps: [NativeApp]) async
       }
       records.append(json)
     }
-    if includeOffSpace {
-      records += discovery.offSpaceCGWindows(apps: apps, existingWindowIds: allAxWindowIds)
-    }
+    records.sort { ($0["zOrder"] as? Int ?? .max) < ($1["zOrder"] as? Int ?? .max) }
+    if includeOffSpace { records += cgOnly.filter { $0["isOnScreen"] as? Bool == false } }
     result["windows"] = records
-    if !unavailable.isEmpty { result["unavailable"] = unavailable }
+    if !unavailable.isEmpty {
+      result["unavailable"] = unavailable.map { ["pid": $0.pid, "error": $0.error.json] as Object }
+    }
   }
   if try p.flag("includeDisplays", kind == "displays") { result["displays"] = listDisplays() }
   return result
@@ -551,7 +569,7 @@ private func windowInventory(_ discovery: Discovery, _ apps: [NativeApp]) async
     return try await snapshot(params, window, prior: prior, baseline: baseline).retain(in: store)
   case "screenshot":
     let display = params["scope"] as? String == "display" || params["displayId"] != nil
-    let w = try await display ? nil : AXWorker.run { try Discovery().resolveWindow(params) }
+    let w = try await display ? nil : AXWorker.run { try Discovery().resolveCaptureWindow(params).window }
     return try await screenshot(params, w)
   case "act":
     return try await WorkflowRecorder.shared.withHelperAction {
@@ -791,6 +809,9 @@ private final class Daemon: @unchecked Sendable {
     signal(SIGTERM, SIG_IGN)
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
+    _ = NotificationCenter.default.addObserver(
+      forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: nil
+    ) { _ in Screenshot.invalidateCache() }
     let args = CommandLine.arguments
     let daemonMode = args.contains("--daemon-socket")
     let info: Object = [

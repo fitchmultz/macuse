@@ -33,12 +33,15 @@ func readAX(_ element: AXUIElement, _ key: String) throws -> CFTypeRef? {
   }
   return value
 }
-func childrenAX(_ el: AXUIElement) throws -> [AXUIElement] {
-  guard let value = try readAX(el, kAXChildrenAttribute) else { return [] }
+private func readAXElements(_ el: AXUIElement, _ key: String) throws -> [AXUIElement] {
+  guard let value = try readAX(el, key) else { return [] }
   guard let children = value as? [AXUIElement] else {
-    throw RPCError(.actionFailed, "AXChildren did not contain elements.")
+    throw RPCError(.actionFailed, "\(key) did not contain elements.")
   }
   return children
+}
+func childrenAX(_ el: AXUIElement) throws -> [AXUIElement] {
+  try readAXElements(el, kAXChildrenAttribute)
 }
 func axElement(_ element: AXUIElement, _ key: String) -> AXUIElement? {
   guard let v = ax(element, key), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
@@ -169,6 +172,23 @@ struct CGEntry {
     else { return nil }
     // An including-window query has no global z-order.
     return parse(item, z: nil)
+  }
+
+  fileprivate var windowTitle: String? {
+    guard let title = name?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty
+    else { return nil }
+    return title
+  }
+
+  func windowJSON(
+    app: NativeApp, birth: String?, displays: [ActiveDisplay],
+    frontmostPid: pid_t? = NSWorkspace.shared.frontmostApplication?.processIdentifier
+  ) -> Object {
+    let placement = displayPlacement(for: frame, displays: displays)
+    return windowRecordJSON(
+      app: app, birth: birth, id: id, cg: self, title: windowTitle, frame: frame,
+      displayId: placement.displayId, isOnDisplay: placement.isOnDisplay,
+      frontmostPid: frontmostPid, ax: nil)
   }
 
   private static func parse(_ item: Object, z: Int?) -> Self? {
@@ -348,6 +368,39 @@ func sameWindow(_ live: NativeWindow, _ pinned: NativeWindow) -> Bool {
     && CFEqual(live.el, pinned.el)
 }
 
+/// An image target never grants an AX action or reference. A WindowServer-only
+/// target takes its geometry from the current lookup, not a prior observation.
+struct CaptureWindow {
+  let id: CGWindowID, pid: pid_t, birth: String, frame: CGRect
+  let cg: CGEntry?, displayId: CGDirectDisplayID?, element: AXUIElement?
+
+  init(_ w: NativeWindow) throws {
+    guard !w.minimized else {
+      throw RPCError(.captureUnavailable, "Cannot capture a minimized window.")
+    }
+    guard let id = w.id, let frame = w.frame, frame.isMeasurable else {
+      throw RPCError(.captureUnavailable, "Window has no measurable frame or ID.")
+    }
+    self.id = id
+    pid = w.pid
+    birth = w.birth
+    self.frame = frame
+    cg = w.cg
+    displayId = w.visibility == .onScreen ? w.displayId : nil
+    element = w.el
+  }
+
+  init(_ entry: CGEntry, birth: String, displayId: CGDirectDisplayID) {
+    id = entry.id
+    pid = entry.pid
+    self.birth = birth
+    frame = entry.frame
+    cg = entry
+    self.displayId = displayId
+    element = nil
+  }
+}
+
 struct SurfaceOwner {
   let pid: pid_t, birth: String, bundleId: String?, appName: String?, root: AXUIElement
 }
@@ -513,20 +566,6 @@ final class Discovery {
     let a = appAX(pid)
     let birth = try processBirthToken(pid: pid)
     let cachedDisplays = self.displays
-    func readAppList(_ key: String) throws -> [AXUIElement] {
-      try check()
-      var raw: CFTypeRef?
-      let rc = AXUIElementCopyAttributeValue(a, key as CFString, &raw)
-      if rc == .attributeUnsupported || rc == .noValue { return [] }
-      guard rc == .success else {
-        throw RPCError(
-          .actionFailed, "AX \(key) unavailable for pid \(pid) (\(rc.rawValue)).", axError: rc)
-      }
-      guard let items = raw as? [AXUIElement] else {
-        throw RPCError(.actionFailed, "AX \(key) unavailable for pid \(pid) (\(rc.rawValue)).")
-      }
-      return items
-    }
     func readOptionalList(_ el: AXUIElement, _ key: String) throws -> [AXUIElement] {
       try check()
       let (rc, raw) = axResult(el, key)
@@ -569,7 +608,8 @@ final class Discovery {
           id: try lookup(el), parentEl: safeParent))
     }
 
-    let appWindows = try readAppList(kAXWindowsAttribute)
+    try check()
+    let appWindows = try readAXElements(a, kAXWindowsAttribute)
     if let pinned {
       for el in appWindows where try lookup(el) == pinned.id {
         try addCandidate(el)
@@ -580,7 +620,8 @@ final class Discovery {
       }
     }
     for el in appWindows { try addCandidate(el) }
-    for el in try readAppList(kAXChildrenAttribute) where indices[el] == nil {
+    try check()
+    for el in try childrenAX(a) where indices[el] == nil {
       if let role = try checked(ax(el, kAXRoleAttribute)) as? String, surfaceRoles.contains(role) {
         try addCandidate(el, role: role)
       }
@@ -797,9 +838,11 @@ final class Discovery {
     }
     return targets
   }
-  func offSpaceCGWindows(
-    apps: [NativeApp], existingWindowIds: Set<CGWindowID>
+  func cgOnlyWindows(
+    apps: [NativeApp], existingWindowIds: Set<CGWindowID>, includeOffSpace: Bool,
+    unavailablePids: Set<pid_t>
   ) -> [Object] {
+    guard includeOffSpace || !unavailablePids.isEmpty else { return [] }
     let appsByPid = Dictionary(
       apps.map { ($0.processIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
     let cachedDisplays = self.displays
@@ -809,15 +852,15 @@ final class Discovery {
     for entry in cg {
       guard !existingWindowIds.contains(entry.id),
         entry.layer == 0,
-        !entry.onScreen,
         entry.frame.isMeasurable,
         entry.alpha > 0,
-        (entry.storeType ?? 0) != 0,
         let app = appsByPid[entry.pid]
       else { continue }
-      guard let rawTitle = entry.name?.trimmingCharacters(in: .whitespacesAndNewlines),
-        !rawTitle.isEmpty
-      else { continue }
+      if entry.onScreen {
+        guard unavailablePids.contains(entry.pid) else { continue }
+      } else {
+        guard includeOffSpace, (entry.storeType ?? 0) != 0, entry.windowTitle != nil else { continue }
+      }
       let birth: String?
       if let cached = birthTokens[entry.pid] {
         birth = cached
@@ -826,12 +869,9 @@ final class Discovery {
         birthTokens[entry.pid] = token
         birth = token
       }
-      let placement = displayPlacement(for: entry.frame, displays: cachedDisplays)
       records.append(
-        windowRecordJSON(
-          app: app, birth: birth, id: entry.id, cg: entry, title: rawTitle, frame: entry.frame,
-          displayId: placement.displayId, isOnDisplay: placement.isOnDisplay,
-          frontmostPid: frontmostPid, ax: nil))
+        entry.windowJSON(
+          app: app, birth: birth, displays: cachedDisplays, frontmostPid: frontmostPid))
     }
     return records
   }
@@ -878,24 +918,66 @@ final class Discovery {
     }
     return (owners, unavailable)
   }
+  func pinnedWindow(_ id: CGWindowID, lookup: (CGWindowID) -> CGEntry? = CGEntry.pinned) -> CGEntry? {
+    // A single-window query can miss ordered-out windows. Keep the full entry for AX matching.
+    lookup(id) ?? cg.first { $0.id == id }
+  }
+
+  private func windowOwner(_ p: Object, entry: CGEntry) throws -> NativeApp {
+    if p["pid"] != nil, try p.integer("pid", as: pid_t.self) != entry.pid {
+      throw RPCError(.targetChanged, "Window belongs to another PID.")
+    }
+    guard p["app"] != nil else { return NativeApp(pid: entry.pid) }
+    var pinned = p
+    pinned["pid"] = entry.pid
+    return try resolveApp(pinned)
+  }
+
+  // Only explicit, image-only requests can use WindowServer identity without AX.
+  func resolveCaptureWindow(_ p: Object) throws -> (window: CaptureWindow, json: Object) {
+    guard p["windowId"] != nil, let entry = try pinnedWindow(p.integer("windowId")) else {
+      let window = try resolveWindow(p)
+      return try (CaptureWindow(window), window.json)
+    }
+    return try captureWindow(p, entry: entry) { app in
+      guard AXIsProcessTrusted() else { return [] }
+      return try windows(app, pinned: entry)
+    }
+  }
+
+  func captureWindow(
+    _ p: Object, entry: CGEntry, axWindows: (NativeApp) throws -> [NativeWindow]
+  ) throws -> (window: CaptureWindow, json: Object) {
+    let app = try windowOwner(p, entry: entry)
+    let matches: [NativeWindow]
+    do {
+      matches = try axWindows(app).filter { $0.id == entry.id }
+    } catch let error as RPCError where error.axError != nil {
+      matches = []
+    }
+    guard matches.count <= 1 else {
+      throw RPCError(.ambiguousTarget, "Multiple windows match. Specify windowId.", matches.map(\.candidate))
+    }
+    if let window = matches.first { return try (CaptureWindow(window), window.json) }
+    let placement = displayPlacement(for: entry.frame, displays: displays)
+    guard let display = placement.displayId, entry.onScreen, entry.alpha > 0,
+      app.running?.isHidden != true
+    else { throw RPCError(.captureUnavailable, "Window is not visible on an active display.") }
+    let birth = try processBirthToken(pid: entry.pid)
+    return (
+      CaptureWindow(entry, birth: birth, displayId: display),
+      entry.windowJSON(app: app, birth: birth, displays: displays))
+  }
+
   func resolveWindow(_ p: Object, childRole: String? = nil, title: String? = nil) throws
     -> NativeWindow
   {
     try requireAX()
     let id: CGWindowID? = try p["windowId"] == nil ? nil : p.integer("windowId")
     let targets: [NativeApp]
-    let pinned = id.flatMap { CGEntry.pinned($0) }
-    if let owner = pinned?.pid ?? id.flatMap({ wid in cg.first { $0.id == wid }?.pid }) {
-      if p["pid"] != nil, try p.integer("pid", as: pid_t.self) != owner {
-        throw RPCError(.targetChanged, "Window belongs to another PID.")
-      }
-      if p["app"] != nil {
-        var pinned = p
-        pinned["pid"] = owner
-        targets = [try resolveApp(pinned)]
-      } else {
-        targets = [NativeApp(pid: owner)]
-      }
+    let pinned = id.flatMap { pinnedWindow($0) }
+    if let pinned {
+      targets = [try windowOwner(p, entry: pinned)]
     } else if p["pid"] != nil || p["app"] != nil {
       targets = [try resolveApp(p)]
     } else if id != nil {
@@ -934,8 +1016,7 @@ final class Discovery {
         unavailable)
     }
     guard !matches.isEmpty else {
-      if let id, childRole == nil,
-        let entry = pinned ?? cg.first(where: { $0.id == id }),
+      if let id, childRole == nil, let entry = pinned,
         entry.layer == 0, !entry.onScreen
       {
         let app = targets.first(where: { $0.processIdentifier == entry.pid }) ?? NativeApp(pid: entry.pid)

@@ -6,7 +6,7 @@ import { createConnection } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { isObject } from "../../lib/guards.mjs";
+import { isObject, isUnknownArray } from "../../lib/guards.mjs";
 
 /** @param {import("node:readline").Interface} lines */
 function reader(lines) {
@@ -45,21 +45,30 @@ async function runStdioRpc(binary, requests) {
   return responses;
 }
 
-/** @param {unknown} window @param {boolean} includeOffSpace */
-function checkListedWindow(window, includeOffSpace) {
+/** @param {unknown} window @param {boolean} includeOffSpace @param {unknown} unavailable */
+function checkListedWindow(window, includeOffSpace, unavailable) {
   assert.ok(isObject(window));
   assert.equal(typeof window.visibility, "string");
   assert.equal(typeof window.isLikelyCapturable, "boolean");
   assert.equal(typeof window.axAccessible, "boolean");
   if (!includeOffSpace) {
-    assert.equal(window.axAccessible, true);
     assert.notEqual(window.visibility, "off_space");
-  } else if (window.axAccessible === false) {
-    assert.ok(typeof window.title === "string" && window.title.trim().length > 0);
-    assert.ok(window.visibility === "off_space" || window.visibility === "app_hidden");
-    assert.equal(window.isLikelyCapturable, false);
-    assert.equal(window.captureBlockReason, window.visibility);
   }
+  if (window.axAccessible === true) {
+    return;
+  }
+  assert.equal(window.layer, 0);
+  assert.ok(typeof window.alpha === "number" && window.alpha > 0);
+  if (window.isOnScreen === true) {
+    assert.ok(isUnknownArray(unavailable));
+    assert.ok(unavailable.some((item) => isObject(item) && item.pid === window.pid));
+    return;
+  }
+  assert.equal(includeOffSpace, true);
+  assert.ok(typeof window.title === "string" && window.title.trim().length > 0);
+  assert.ok(window.visibility === "off_space" || window.visibility === "app_hidden");
+  assert.equal(window.isLikelyCapturable, false);
+  assert.equal(window.captureBlockReason, window.visibility);
 }
 
 /** @param {string} binary */
@@ -83,7 +92,7 @@ async function checkWindowInventory(binary) {
     assert.equal(ok, true);
     assert.ok(isObject(result) && Array.isArray(result.windows));
     for (const window of /** @type {unknown[]} */ (result.windows)) {
-      checkListedWindow(window, options[index]?.includeOffSpace === true);
+      checkListedWindow(window, options[index]?.includeOffSpace === true, result.unavailable);
     }
   }
 }

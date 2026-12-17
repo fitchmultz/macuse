@@ -69,6 +69,7 @@
     "validate:extension": "node tools/validate-macuse.mjs extension"
   },
   "dependencies": {
+    "@earendil-works/pi-schema": "1.10.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "jsonc-parser": "3.3.1",
     "write-file-atomic": "8.0.0"

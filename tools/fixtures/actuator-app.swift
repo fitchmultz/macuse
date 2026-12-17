@@ -816,7 +816,8 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     @objc private func openMenuPressed(_ sender: NSButton) {
-        DispatchQueue.main.async { [weak self, weak sender] in
+        // Let AXPress return before modal menu tracking starts, without holding the main queue.
+        RunLoop.main.perform { [weak self, weak sender] in
             guard let self, let sender else { return }
             let menu = NSMenu(title: "Fixture Popup")
             menu.autoenablesItems = false

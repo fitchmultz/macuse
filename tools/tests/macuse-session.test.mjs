@@ -9,6 +9,7 @@ import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv
 import { MacuseSession } from "../../lib/macuse-session.mjs";
 import { NativeRpcError } from "../../lib/native-client.mjs";
 import { isObject } from "../../lib/guards.mjs";
+import { validatedInput } from "../../lib/session-validation.mjs";
 import { toolByName } from "../../lib/tools.mjs";
 import { screenshotData } from "./native-stream-fixture.mjs";
 
@@ -49,6 +50,78 @@ function fixture(reply, cwd) {
 }
 const actionDefaults = { allowFocus: true, cwd: process.cwd() };
 const press = { type: "press", ref: "e2" };
+
+nodeTest("strict input validation agrees with the MCP validator on the published schemas", () => {
+  const setValue = { type: "set_value", ref: "e2", value: null };
+  const condition = { kind: "window_present" };
+  for (const [tool, inputs] of /** @type {const} */ ([
+    ["macuse_list", [{ includeApps: false }, { includeApps: "false" }]],
+    ["macuse_observe", [{ pid: 7, maxDepth: 120 }, { pid: 7, maxDepth: 121 }, { pid: "7" }]],
+    [
+      "macuse_act",
+      [
+        { action: setValue, allowFocus: undefined },
+        { action: { ...setValue, value: undefined } },
+        { actions: [press, { type: "click", x: 0.5, y: 0 }] },
+        { actions: [press, { type: "click", x: "0.5", y: 0 }] },
+        { action: { type: "clipboard_write", items: [{}] } },
+        { action: press, observeOptions: { screenshot: true } },
+      ],
+    ],
+    ["macuse_wait", [{ condition }, { condition, intervalMs: 50.5 }, { condition: {} }]],
+    ["macuse_reset", [{ restart: false }, { restart: null }]],
+    ["macuse_record_start", [{ maxDurationSec: 86_400 }, { maxDurationSec: 86_401 }]],
+    ["macuse_record_status", [{}, { extra: true }]],
+    ["macuse_record_stop", [{}, { extra: true }]],
+  ])) {
+    const spec = toolByName.get(tool);
+    assert.ok(spec);
+    const oracle = validator.getValidator(spec.inputSchema);
+    for (const input of inputs) {
+      const validate = () => validatedInput(tool, input);
+      if (oracle(input).valid) {
+        assert.doesNotThrow(validate);
+      } else {
+        assert.throws(validate, Error, `${tool}: ${JSON.stringify(input)}`);
+      }
+    }
+  }
+});
+
+nodeTest(
+  "action errors name the offending field and its path without unrelated alternatives",
+  async () => {
+    const { session, calls } = fixture({});
+    for (const [input, expected] of /** @type {const} */ ([
+      [{ action: { ...press, button: "left" } }, "/action/button: unknown field"],
+      [
+        { actions: [press, { type: "type", txet: "hello" }] },
+        "/actions/1/text: missing; /actions/1/txet: unknown field",
+      ],
+      [
+        { actions: [press, { type: "clik" }] },
+        "/actions/1/type: expected an action type from the macuse_act schema",
+      ],
+    ])) {
+      const result = assertStructured(await session.callTool("macuse_act", input));
+      assert.equal(result.outcome, "not_dispatched");
+      assert.equal(result.error?.message, `macuse_act: ${expected}`);
+    }
+    assert.deepEqual(calls, []);
+  },
+);
+
+nodeTest("validation snapshots nested input before a queued call can be changed", async () => {
+  const { session, calls } = fixture({});
+  const input = { condition: { kind: "window_title", text: "Original" } };
+  const barrier = session.reset();
+  const pending = session.callTool("macuse_wait", input);
+  assert.equal(calls.length, 1);
+  input.condition.text = "";
+  await barrier;
+  assert.equal((await pending).isError, false);
+  assert.deepEqual(calls[1]?.params.condition, { kind: "window_title", text: "Original" });
+});
 
 nodeTest("reads overlap, then an exclusive action fences all later reads", async () => {
   const { session, nativeClient } = fixture({});
