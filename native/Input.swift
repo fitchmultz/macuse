@@ -102,7 +102,7 @@ final class ActionDispatch {
 
   func checkBeforeInput() throws {
     try Task.checkCancellation()
-    guard let liveDeadline else { return }
+    guard !sent, let liveDeadline else { return }
     guard ContinuousClock.now < liveDeadline else {
       throw RPCError(.targetNotFound, "Live ref expired before dispatch.")
     }

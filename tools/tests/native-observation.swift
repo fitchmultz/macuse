@@ -1426,16 +1426,18 @@ import Carbon.HIToolbox
     let dispatch = ActionDispatch()
     dispatch.liveDeadline = .now
     expectRPCError(.targetNotFound, "expired lookup") { try dispatch.checkBeforeInput() }
+    precondition(!dispatch.sent)
+    // A lookup deadline must not split a selection change from its text write.
+    dispatch.sent = true
+    try dispatch.checkBeforeInput()
     let cancelled = Task {
       withUnsafeCurrentTask { $0?.cancel() }
-      dispatch.liveDeadline = .now + .seconds(10)
       try dispatch.checkBeforeInput()
     }
     do {
       try await cancelled.value
       preconditionFailure("cancelled lookup allowed dispatch")
     } catch is CancellationError {}
-    precondition(!dispatch.sent)
   }
 
   @MainActor private static func checkWalkBudgetsAndTruncation() async throws {
