@@ -813,15 +813,21 @@ func resolveWaitSnapshots(
     scope: scope, pinnedSnapshot: pinnedSnapshot, branches: resolvedBranches)
 }
 
-let axObserverFallbackPollMs = 1_000
-
-func waitFallbackPollMs(
-  intervalMs: Int, explicitInterval: Bool, hasAXWatches: Bool, branches: [ResolvedWaitBranch]
-) -> Int {
-  guard !explicitInterval && hasAXWatches else { return intervalMs }
+func nextWaitPoll(
+  after now: ContinuousClock.Instant, idleSince: ContinuousClock.Instant,
+  deadline: ContinuousClock.Instant, interval: Duration, explicitInterval: Bool,
+  hasAXWatches: Bool, branches: [ResolvedWaitBranch]
+) -> ContinuousClock.Instant {
+  let normal = min(deadline, now + interval)
+  guard !explicitInterval && hasAXWatches else { return normal }
   // macOS has no AXEnabledChanged notification.
-  if branches.contains(where: { $0.predicate.kind == "element_enabled" }) { return 300 }
-  return max(intervalMs, axObserverFallbackPollMs)
+  let backoff: Duration = branches.contains { $0.predicate.kind == "element_enabled" }
+    ? .milliseconds(300) : .seconds(1)
+  // Registration doesn't guarantee a useful notification. Back off only after a quiet
+  // period and leave time for another normal probe before the deadline.
+  let next = now + max(interval, backoff)
+  guard now - idleSince >= backoff, next + interval <= deadline else { return normal }
+  return next
 }
 
 @MainActor func waitFor(
@@ -856,7 +862,7 @@ func waitFallbackPollMs(
   let start = clock.now
   let timeout = try p.int("timeoutMs", 10_000)
   let explicitInterval = p["intervalMs"] != nil
-  let interval = max(50, try p.int("intervalMs", 150))
+  let interval = Duration.milliseconds(max(50, try p.int("intervalMs", 150)))
   guard timeout >= 0 else { throw RPCError(.invalidArgument, "Negative timeout.") }
   let deadline = start.advanced(by: .milliseconds(timeout))
   let scanDeadline = timeout > 0 ? deadline : nil
@@ -864,6 +870,7 @@ func waitFallbackPollMs(
   defer { wake.invalidate() }
   var windowState = WindowWaitState()
   var nextEventProbe: ContinuousClock.Instant?
+  var idleSince = start
 
   while true {
     try Task.checkCancellation()
@@ -958,13 +965,20 @@ func waitFallbackPollMs(
     } else {
       wake.stopWatchingWorkspace()
     }
-    if added { continue }  // Re-read state that may have changed during registration.
-    let fallbackPollMs = waitFallbackPollMs(
-      intervalMs: interval, explicitInterval: explicitInterval,
+    if added {
+      idleSince = clock.now
+      continue  // Re-read state that may have changed during registration.
+    }
+    let nextPoll = nextWaitPoll(
+      after: probeNow, idleSince: idleSince, deadline: deadline,
+      interval: interval, explicitInterval: explicitInterval,
       hasAXWatches: wake.hasInstalledWatches, branches: resolvedBranches)
-    try await wake.wait(
-      after: revision, notBefore: nextEventProbe,
-      until: min(deadline, probeNow + .milliseconds(fallbackPollMs)))
-    nextEventProbe = wake.revision != revision ? clock.now + .milliseconds(interval) : nil
+    try await wake.wait(after: revision, notBefore: nextEventProbe, until: nextPoll)
+    if wake.revision != revision {
+      idleSince = clock.now
+      nextEventProbe = idleSince + interval
+    } else {
+      nextEventProbe = nil
+    }
   }
 }

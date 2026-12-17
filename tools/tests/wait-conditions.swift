@@ -30,30 +30,49 @@ enum WaitConditionsTest {
   private static func checkFallbackPollBackoff() throws {
     let parsed = try ParsedWaitCondition([
       "kind": "anyOf",
-      "conditions": [["kind": "window_present"], ["kind": "element_enabled", "role": "AXButton"]],
+      "conditions": [
+        ["kind": "element_present", "role": "AXButton", "text": "Press", "matchMode": "exact"],
+        ["kind": "element_enabled", "role": "AXButton"],
+      ],
     ])
     let branches = parsed.branches.map { ResolvedWaitBranch(parsed: $0, expected: nil) }
     let normal = [branches[0]]
-    precondition(
-      waitFallbackPollMs(
-        intervalMs: 150, explicitInterval: false, hasAXWatches: true, branches: normal) == 1_000,
-      "AXObserver active without explicit intervalMs must back off fallback poll to 1000ms")
-    precondition(
-      waitFallbackPollMs(
-        intervalMs: 150, explicitInterval: false, hasAXWatches: false, branches: branches) == 150,
-      "Fallback poll stays fast when AXObserver has no installed watches")
-    precondition(
-      waitFallbackPollMs(
-        intervalMs: 150, explicitInterval: true, hasAXWatches: true, branches: branches) == 150,
-      "Explicit caller intervalMs must be preserved even when AXObserver is active")
-    precondition(
-      waitFallbackPollMs(
-        intervalMs: 2_500, explicitInterval: false, hasAXWatches: true, branches: normal) == 2_500,
-      "Fallback poll never shortens an interval above 1000ms")
-    precondition(
-      waitFallbackPollMs(
-        intervalMs: 150, explicitInterval: false, hasAXWatches: true, branches: branches) == 300,
-      "Enabled changes have no reliable AX wake notification")
+    let start = ContinuousClock.now
+    let interval = Duration.milliseconds(150)
+    func poll(
+      idle: Duration = .seconds(1), remaining: Duration = .seconds(10),
+      explicit: Duration? = nil, watched: Bool = true, enabled: Bool = false
+    ) -> Duration {
+      let now = start + idle
+      let next = nextWaitPoll(
+        after: now, idleSince: start, deadline: now + remaining, interval: explicit ?? interval,
+        explicitInterval: explicit != nil, hasAXWatches: watched, branches: enabled ? branches : normal)
+      precondition(next > now && next <= now + remaining)
+      return now.duration(to: next)
+    }
+
+    // A button can change title silently even with other observer notifications installed.
+    let deadline = start + .milliseconds(700)
+    let retry = start + poll(idle: .zero, remaining: start.duration(to: deadline))
+    var probe = WaitProbe(matched: retry >= start + .milliseconds(41))
+    guard probe.settle(deadline: deadline, waitEnd: deadline, now: retry, isAnyOf: false),
+      probe.matched
+    else { throw RPCError(.actionFailed, "Missed a silent button title change before timeout") }
+
+    precondition(poll(idle: .zero) == interval)
+    precondition(poll(idle: interval) == interval)
+    precondition(poll() == .seconds(1))
+    precondition(poll(remaining: .seconds(1) + interval) == .seconds(1))
+    precondition(poll(remaining: .milliseconds(1_001)) == interval)
+    precondition(poll(remaining: .seconds(1)) == interval)
+    precondition(poll(remaining: .milliseconds(700)) == interval)
+    precondition(poll(remaining: .milliseconds(40)) == .milliseconds(40))
+    precondition(poll(watched: false) == interval)
+    precondition(poll(explicit: .milliseconds(2_500)) == .milliseconds(2_500))
+    precondition(poll(remaining: .milliseconds(700), explicit: .seconds(1)) == .milliseconds(700))
+    precondition(poll(explicit: interval, enabled: true) == interval)
+    precondition(poll(enabled: true) == .milliseconds(300))
+    precondition(poll(remaining: .milliseconds(300), enabled: true) == interval)
   }
 
   private static func checkCaptureCancellation() async throws {
