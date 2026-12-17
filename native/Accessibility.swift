@@ -518,6 +518,9 @@ struct WindowSnapshot {
     return e
   }
   fileprivate func validateMembership(_ el: AXUIElement, _ w: NativeWindow) throws {
+    try Self.validateMembership(el, w, menuBar: menuBar)
+  }
+  private static func validateMembership(_ el: AXUIElement, _ w: NativeWindow, menuBar: AXUIElement?) throws {
     let belongs: Bool
     if let menuBar {
       guard let live = axElement(appAX(w.pid), kAXMenuBarAttribute), CFEqual(live, menuBar) else {
@@ -544,7 +547,17 @@ struct WindowSnapshot {
   {
     try validate(w)
     let e = try element(ref)
-    let live = AXBatch(e.el, AXBatch.identity + [kAXEnabledAttribute])
+    try Self.validateElement(e, w, menuBar: menuBar, enabledRequired: enabledRequired)
+    return e
+  }
+  static func validateElement(
+    _ e: StoredElement, _ w: NativeWindow, menuBar: AXUIElement? = nil, enabledRequired: Bool,
+    selector: LiveActionRef? = nil
+  ) throws {
+    var live = AXBatch(e.el, AXBatch.identity + [kAXEnabledAttribute])
+    if let selector, try !selector.matches(&live) {
+      throw RPCError(.targetChanged, "Element no longer matches the live ref.")
+    }
     let enabled = live[kAXEnabledAttribute] as? Bool
     guard e.hasLiveProcess(hostPid: w.pid), live.role == e.role,
       enabled == e.enabled || (e.enabled == false && enabled == true),
@@ -552,11 +565,10 @@ struct WindowSnapshot {
     else {
       throw RPCError(.targetChanged, "Element process, role, security or enabled state changed.")
     }
-    try validateMembership(e.el, w)
+    try validateMembership(e.el, w, menuBar: menuBar)
     if enabledRequired && enabled == false {
       throw RPCError(.unsupportedAction, "Element is disabled.")
     }
-    return e
   }
   func validateCropRefPreDispatch(_ ref: String, _ w: NativeWindow) throws {
     guard menuBar == nil else {
@@ -1186,6 +1198,8 @@ struct Tree {
   let hostPid: pid_t
   private var remoteBirths = [pid_t: String?]()
   let waitPredicates: [IndexedWaitPredicate]
+  let liveRef: LiveActionRef?
+  var liveMatches = [StoredElement]()
   var waitIndexCap: Int
   var waitMatches = [Int: WaitMatch]()
   var waitEliminated = Set<Int>()
@@ -1204,9 +1218,10 @@ struct Tree {
   var truncated: Bool { truncation.isTruncated }
   var truncatedReasons: [TruncationReason] { truncation.reasons }
   var visitedCount: Int { seen.count }
-  var hasWaitPredicates: Bool { !waitPredicates.isEmpty }
+  var hasWaitPredicates: Bool { liveRef != nil || !waitPredicates.isEmpty }
   var hasUndecidedWaitPredicate: Bool {
-    waitPredicates.contains { entry in
+    if liveRef != nil { return liveMatches.count < 2 }
+    return waitPredicates.contains { entry in
       entry.index < waitIndexCap
         && waitMatches[entry.index] == nil
         && !waitEliminated.contains(entry.index)
@@ -1219,7 +1234,7 @@ struct Tree {
   init(
     projection: AXProjection, focused: AXUIElement?, menu: Bool, renderLines: Bool,
     markWindow: (root: AXUIElement, origin: CGPoint)?, hostPid: pid_t,
-    predicate: WaitPredicate? = nil,
+    predicate: WaitPredicate? = nil, liveRef: LiveActionRef? = nil,
     waitPredicates: [IndexedWaitPredicate]? = nil,
     waitIndexCap: Int = Int.max,
     refOffset: Int = 0, maxRecords: Int? = nil, visitLimit: Int? = nil,
@@ -1235,11 +1250,12 @@ struct Tree {
     let predicates =
       waitPredicates ?? predicate.map { [IndexedWaitPredicate(index: 0, predicate: $0)] } ?? []
     self.waitPredicates = predicates
+    self.liveRef = liveRef
     self.waitIndexCap = waitIndexCap
     self.refOffset = refOffset
     self.maxRecords = maxRecords ?? projection.maxElements
     self.visitLimit =
-      visitLimit ?? projection.effectiveVisitLimit(hasPredicate: !predicates.isEmpty)
+      visitLimit ?? projection.effectiveVisitLimit(hasPredicate: liveRef != nil || !predicates.isEmpty)
     self.deadline = deadline
     self.now = now
   }
@@ -1299,7 +1315,7 @@ struct Tree {
       }
     }
     let isTableOrOutline = role == kAXTableRole || role == kAXOutlineRole
-    let tableSelectable = isTableOrOutline && isSettable(el, kAXSelectedRowsAttribute)
+    let tableSelectable = liveRef == nil && isTableOrOutline && isSettable(el, kAXSelectedRowsAttribute)
     let childSelectableRows = isTableOrOutline ? tableSelectable : selectableRows
     let visible = project(
       el, role: role, inWeb: inWeb, childCount: children.count, indent: indent,
@@ -1322,6 +1338,17 @@ struct Tree {
     indent: Int, selectableRows: Bool, base: AXBatch? = nil, tableSelectable: Bool = false
   ) -> Bool {
     var attrs = base ?? AXBatch(el, AXBatch.identity)
+    if let liveRef {
+      // Lookup needs neither presentation attributes nor a retained snapshot.
+      do {
+        if try liveRef.matches(&attrs) {
+          liveMatches.append(StoredElement(
+            el: el, role: role, enabled: attrs[kAXEnabledAttribute] as? Bool, secure: attrs.secure,
+            inWebArea: inWeb, hostPid: hostPid, remoteBirths: &remoteBirths))
+        }
+      } catch { truncation.record(.axError) }
+      return false
+    }
     defer { waitPrefix?[el] = attrs }
     let candidates = waitPredicates.filter { entry in
       entry.index < waitIndexCap && waitMatches[entry.index] == nil

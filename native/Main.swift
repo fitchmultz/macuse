@@ -185,6 +185,7 @@ private let actionChanges =
     }
     return (kind, args)
   }
+  let liveRefs = try typedActions.map { try LiveActionRef($0.1) }
   let hasLaunchApp = typedActions.contains(where: { $0.0 == GlobalAction.launchApp.rawValue })
   let launchBeforeWindow = GlobalAction.launchesBeforeWindowAction(typedActions)
   let needsLiveWindow =
@@ -209,7 +210,7 @@ private let actionChanges =
       if let app = target["app"] {
         _ = try Discovery().resolveApp(["app": app, "pid": prior.pid])
       }
-      if !launchBeforeWindow && needsLiveWindow {
+      if !launchBeforeWindow && needsLiveWindow && liveRefs[0] == nil {
         let live = try Discovery().resolveWindow(target)
         try prior.validate(live)
         pinned = live
@@ -236,6 +237,13 @@ private let actionChanges =
       }
       surface = snapshot
       target["scope"] = snapshot.scope.rawValue
+    }
+  }
+  if liveRefs.contains(where: { $0 != nil }) {
+    guard surface == nil, priorWindow?.menuBar == nil,
+      preflightTarget["windowId"] != nil || target["pid"] != nil || target["app"] != nil
+    else {
+      throw RPCError(.invalidArgument, "Live refs require a windowId, pid, app or window snapshot.")
     }
   }
   try observePlan.preflightLiveWindow(
@@ -267,7 +275,7 @@ private let actionChanges =
         }),
     ]
   }
-  for (kind, action) in typedActions {
+  for ((kind, action), liveRef) in zip(typedActions, liveRefs) {
     try Task.checkCancellation()
     let dispatch = ActionDispatch()
     defer { if kind != "sleep" { Screenshot.invalidateCache(afterAction: true) } }
@@ -303,7 +311,16 @@ private let actionChanges =
         }
       } else {
         var w: NativeWindow?
-        if GlobalAction.needsWindow(kind, action, target: target) {
+        var liveElement: StoredElement?
+        if let liveRef {
+          let deadline = browserScanDeadline(from: requestDeadline) ?? .now + .seconds(10)
+          dispatch.liveDeadline = deadline
+          let found = try await liveRef.resolve(
+            target: target, pinned: pinned, prior: priorWindow, deadline: deadline)
+          pinned = found.parent
+          w = found.window
+          liveElement = found.element
+        } else if GlobalAction.needsWindow(kind, action, target: target) {
           if kind == GlobalAction.openURL.rawValue {
             let explicit: CGWindowID = try action.integer("windowId")
             if target["windowId"] != nil, try target.integer("windowId", as: CGWindowID.self) != explicit {
@@ -317,14 +334,16 @@ private let actionChanges =
           }
           w = live
           pinned = live
-          pid = live.pid
-          target["pid"] = live.pid
-          target["windowId"] = live.id
-          if wake != nil { arm(live.pid, [live.el, appAX(live.pid)]) }
+        }
+        if let w, let pinned {
+          pid = w.pid
+          target["pid"] = pinned.pid
+          target["windowId"] = pinned.id
+          if wake != nil { arm(w.pid, [w.el, appAX(w.pid)]) }
         }
         before = focusState(pid)
         details = try await dispatchAction(
-          kind, action, w, store, dispatch, requestDeadline: requestDeadline
+          kind, action, w, store, dispatch, liveElement: liveElement, requestDeadline: requestDeadline
         ) { el in
           if let w, wake != nil { arm(w.pid, [el]) }
         }

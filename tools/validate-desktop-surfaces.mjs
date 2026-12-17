@@ -4,7 +4,7 @@ import { isObject, isUnknownArray } from "../lib/guards.mjs";
 
 /** @typedef {import("../lib/macuse-session.mjs").MacuseSession} MacuseSession */
 /** @typedef {Awaited<ReturnType<typeof import("./actuator-fixture.mjs").startTwoWindowFixture>>} Fixture */
-/** @typedef {{ target: { pid: number, windowId: number }, ref: (id: string) => unknown, act: (action: Record<string, unknown>) => Promise<import("../lib/macuse-session.mjs").MacuseResult> }} PinnedTarget */
+/** @typedef {{ target: { pid: number, windowId: number }, windowA: { windowId: unknown }, ref: (id: string) => unknown, act: (action: Record<string, unknown>) => Promise<import("../lib/macuse-session.mjs").MacuseResult> }} PinnedTarget */
 
 /** @param {unknown} value */
 function records(value) {
@@ -41,6 +41,37 @@ async function waitForObservation(session, input) {
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
 export async function validateSheetSurface(session, pinned, fixture) {
+  const before = await fixture.readState();
+  assert.equal(before.windowA.isKey, true);
+  const live = await checked(session, "macuse_act", {
+    ...pinned.target,
+    allowFocus: false,
+    observeAfter: true,
+    actions: [
+      { type: "press", ref: { role: "AXButton", text: "Open Sheet" } },
+      { type: "set_value", ref: { childRole: "AXSheet", text: "sheet-input" }, value: "Live OK" },
+      { type: "press", ref: { childRole: "AXSheet", text: "Confirm Sheet" } },
+    ],
+  });
+  assert.ok(isObject(live.window) && live.window.windowId === pinned.target.windowId);
+  assert.equal(live.completedCount, 3);
+  for (const step of records(live.steps)) {
+    assert.ok(isObject(step.focusBefore));
+    assert.equal(step.focusBefore.frontmostPid, fixture.pid);
+    assert.equal(step.focusBefore.targetFocusedWindowId, pinned.windowA.windowId);
+    assert.equal(step.focusChanged, false);
+  }
+  await waitForObservation(session, {
+    ...pinned.target,
+    condition: { kind: "window_absent", role: "AXSheet" },
+  });
+  const after = await waitState(
+    fixture,
+    (s) => !s.windowB.sheetOpen && s.windowB.sheetConfirmCount === 1,
+  );
+  assert.equal(after.windowB.sheetInputValue, "Live OK");
+  assert.deepEqual(after.windowA, before.windowA);
+
   const opened = await pinned.act({ type: "press", ref: pinned.ref("agent-sheet-button") });
   assert.equal(opened.isError, false, JSON.stringify(opened.details.macuse));
   const obs = await waitForObservation(session, {
@@ -70,7 +101,7 @@ export async function validateSheetSurface(session, pinned, fixture) {
   });
   const state = await waitState(
     fixture,
-    (s) => !s.windowB.sheetOpen && s.windowB.sheetConfirmCount === 1,
+    (s) => !s.windowB.sheetOpen && s.windowB.sheetConfirmCount === 2,
   );
   assert.equal(state.windowB.sheetInputValue, "Sheet OK");
   return { sheetWindowId: sheet.windowId };

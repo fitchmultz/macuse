@@ -28,6 +28,7 @@ nodeTest(
       repoPath("../../native/Protocol.swift"),
       repoPath("../../native/Discovery.swift"),
       repoPath("../../native/Accessibility.swift"),
+      repoPath("../../native/LiveActionRef.swift"),
       repoPath("../../native/BrowserMetadata.swift"),
       repoPath("../../native/BrowserScripting.swift"),
       repoPath("../../native/Observer.swift"),

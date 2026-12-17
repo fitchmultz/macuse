@@ -20,6 +20,7 @@ import Carbon.HIToolbox
     checkCloseSheetConfirmation()
     try checkTextMatchingAndFilters()
     try checkWaitPredicates()
+    try await checkLiveActionRefs()
     try printObserveOptionKeys()
     try await checkWalkBudgetsAndTruncation()
     try await checkTimedOutDiff()
@@ -1263,6 +1264,71 @@ import Carbon.HIToolbox
         "matchMode on \(nonElementKind)")
     }
     print("Passed offline WaitPredicate matchMode and strict validation checks")
+  }
+
+  private static func checkLiveActionRefs() async throws {
+    func selector(_ ref: Object, kind: String = "press") throws -> LiveActionRef {
+      try LiveActionRef(["type": kind, "ref": ref])!
+    }
+    let retained = try LiveActionRef(["type": "press", "ref": "e1"])
+    precondition(retained == nil)
+    precondition(GlobalAction.needsWindow("key", ["ref": ["text": "Search"]], target: [:]))
+    precondition(!GlobalAction.needsWindow("key", ["key": "escape"], target: [:]))
+    for bad: Object in [
+      [:], ["childRole": "AXSheet"], ["role": ""], ["text": ""],
+      ["role": "AXButton", "matchMode": "prefix"], ["text": "Save", "matchMode": "regex"],
+      ["role": "AXButton", "childRole": "AXWindow"], ["text": "Save", "index": 0],
+    ] {
+      expectInvalidArg({ _ = try selector(bad) }, "invalid live selector \(bad)")
+    }
+    expectInvalidArg({ _ = try selector(["role": "AXTable"], kind: "select_rows") }, "row refs")
+    let ref = try selector(["role": "AXButton", "text": "Save", "childRole": "AXSheet"])
+    precondition(ref.childRole == kAXSheetRole && !ref.predicate.accepts(role: "AXStaticText"))
+    precondition(ref.predicate.matches(title: nil, desc: nil, id: "Save", value: nil, enabled: true))
+    precondition(!ref.predicate.matches(title: "Save As", desc: "save", id: nil, value: nil, enabled: true))
+    let prefix = try selector(["text": "Save", "matchMode": "prefix"])
+    precondition(prefix.predicate.matches(title: "Save As", desc: nil, id: nil, value: nil, enabled: true))
+
+    let pid = getpid()
+    var births = [pid_t: String?]()
+    func element(_ pid: pid_t, enabled: Bool) -> StoredElement {
+      StoredElement(el: AXUIElementCreateApplication(pid), role: kAXButtonRole, enabled: enabled,
+        secure: false, inWebArea: false, hostPid: getpid(), remoteBirths: &births)
+    }
+    var tree = try Tree(
+      projection: AXProjection([:], defaultFilteredDepth: true), focused: nil, menu: false,
+      renderLines: false, markWindow: nil, hostPid: pid, liveRef: ref)
+    precondition(tree.visitLimit == AXWalkDefaults.filteredVisitLimit)
+    tree.liveMatches = [element(pid, enabled: false)]
+    let disabled = try ref.uniqueMatch(in: tree)
+    let hovered = try selector(["role": "AXButton"], kind: "hover").uniqueMatch(in: tree)
+    precondition(disabled == nil && hovered?.enabled == false)
+    tree.liveMatches = [element(pid, enabled: true)]
+    let enabled = try ref.uniqueMatch(in: tree)
+    precondition(enabled?.enabled == true && !tree.stopped)
+    var partial = tree
+    partial.truncation.record(.axError)
+    let incomplete = try ref.uniqueMatch(in: partial)
+    precondition(incomplete == nil)
+    partial.truncation.record(.maxDepth)
+    expectRPCError(.actionFailed, "cannot prove unique") { _ = try ref.uniqueMatch(in: partial) }
+    tree.liveMatches.append(element(getppid(), enabled: true))
+    precondition(tree.stopped)
+    expectRPCError(.ambiguousTarget, "two live matches") { _ = try ref.uniqueMatch(in: tree) }
+
+    let dispatch = ActionDispatch()
+    dispatch.liveDeadline = .now
+    expectRPCError(.targetNotFound, "expired lookup") { try dispatch.checkLiveDeadline() }
+    let cancelled = Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      dispatch.liveDeadline = .now + .seconds(10)
+      try dispatch.checkLiveDeadline()
+    }
+    do {
+      try await cancelled.value
+      preconditionFailure("cancelled lookup allowed dispatch")
+    } catch is CancellationError {}
+    precondition(!dispatch.sent)
   }
 
   @MainActor private static func checkWalkBudgetsAndTruncation() async throws {

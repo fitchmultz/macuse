@@ -32,14 +32,25 @@ private func checkAX(_ rc: AXError, _ label: String) throws {
 }
 final class ActionDispatch {
   var sent = false
+  var liveDeadline: ContinuousClock.Instant?
+
+  func checkLiveDeadline() throws {
+    guard let liveDeadline else { return }
+    try Task.checkCancellation()
+    guard ContinuousClock.now < liveDeadline else {
+      throw RPCError(.targetNotFound, "Live ref expired before dispatch.")
+    }
+  }
 
   func setAX(_ el: AXUIElement, _ key: String, _ value: CFTypeRef) throws {
     guard isSettable(el, key) else { throw RPCError(.unsupportedAction, "\(key) is not settable.") }
+    try checkLiveDeadline()
     sent = true
     try checkAX(AXUIElementSetAttributeValue(el, key as CFString, value), key)
   }
 
   func performAX(_ el: AXUIElement, _ name: String) throws {
+    try checkLiveDeadline()
     sent = true
     try checkAX(AXUIElementPerformAction(el, name as CFString), name)
   }
@@ -642,6 +653,7 @@ func remoteViewDescription(role: String?, pid: pid_t) -> String {
   if w.minimized {
     try dispatch.setAX(w.el, kAXMinimizedAttribute, kCFBooleanFalse)
   }
+  try dispatch.checkLiveDeadline()
   if running.isHidden {
     dispatch.sent = true
     _ = running.unhide()
@@ -822,6 +834,7 @@ private func postInput(_ event: CGEvent, to pid: pid_t?) {
     _ down: CGEvent, _ up: CGEvent, _ dispatch: ActionDispatch, duration: Int
   ) async throws {
     try checkFocus()
+    try dispatch.checkLiveDeadline()
     dispatch.sent = true
     postInput(down, to: pid)
     // Always release a pressed key, even on cancellation or if focus moves.
@@ -999,6 +1012,7 @@ func pasteboardBackup(_ pb: NSPasteboard) throws -> [NSPasteboardItem] {
     else { throw RPCError(.actionFailed, "Cannot prepare rich pasteboard data.") }
   }
   let restore = PendingPasteRestore.shared
+  try dispatch.checkLiveDeadline()
   if preserve {
     try restore.writeTemporaryItem(incoming, to: pb, replacing: original, savedItems: saved)
   } else {
@@ -1148,6 +1162,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
 
   let destination = toWindow ?? (window?.frame?.contains(to) == true ? window : nil)
   func prepareSessionPointer() async throws {
+    try dispatch.checkLiveDeadline()
     guard session, window != nil || destination != nil else { return }
     var windows = CGEntry.inventory(onlyOnScreen: true)
     func ensureVisible(_ point: CGPoint, _ w: NativeWindow) async throws {
@@ -1166,6 +1181,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
       throw RPCError(.targetChanged, "Drag destination is obscured.")
     }
     try Task.checkCancellation()
+    try dispatch.checkLiveDeadline()
   }
 
   func send(_ event: CGEvent, at point: CGPoint) {
@@ -1348,7 +1364,8 @@ enum GlobalAction: String {
     if match(kind, action) != nil { return false }
     switch kind {
     case "click", "hover", "mouse_down", "mouse_up", "drag", "scroll", "key", "type", "paste":
-      return ["windowId", "pid", "app", "snapshotId"].contains { target[$0] != nil }
+      return action["ref"] is Object
+        || ["windowId", "pid", "app", "snapshotId"].contains { target[$0] != nil }
     default: return true
     }
   }
@@ -1469,7 +1486,7 @@ private func actionURL(_ p: Object) throws -> URL {
 
 @MainActor func dispatchAction(
   _ kind: String, _ p: Object, _ w: NativeWindow?, _ store: SnapshotStore, _ dispatch: ActionDispatch,
-  requestDeadline: DispatchTime? = nil, onElement: (AXUIElement) -> Void
+  liveElement: StoredElement? = nil, requestDeadline: DispatchTime? = nil, onElement: (AXUIElement) -> Void
 ) async throws -> Object {
   let allow = try p.flag("allowFocus", true)
   if !allow {
@@ -1486,9 +1503,15 @@ private func actionURL(_ p: Object) throws -> URL {
   if let global = GlobalAction.match(kind, p) {
     return try await global.dispatch(p, dispatch, requestDeadline: requestDeadline)
   }
-  let prior = try (p["snapshotId"] as? String).map { try store.get($0).requireWindow() }
+  let prior = try liveElement == nil
+    ? (p["snapshotId"] as? String).map { try store.get($0).requireWindow() } : nil
   if let w { try prior?.validate(w) }
   func reference(_ key: String) throws -> StoredElement {
+    if let liveElement {
+      onElement(liveElement.el)
+      try dispatch.checkLiveDeadline()
+      return liveElement
+    }
     guard let prior, let w else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }
     let entry = try prior.resolve(p.string(key), w, enabledRequired: kind != "hover")
     onElement(entry.el)
