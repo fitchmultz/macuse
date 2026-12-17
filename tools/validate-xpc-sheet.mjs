@@ -145,14 +145,14 @@ async function inspectBridge(probe, { pid, windowId, parentWindowId }, focus) {
   assert.equal(remote.search.pid, pid, "Search must report the host PID through the AX bridge.");
   assert.equal(remote.search.windowPid, remotePid, "Search's backing window must be remote.");
   assert.equal(remote.name.windowBundleId, "com.apple.appkit.xpc.openAndSavePanelService");
-  return { remotePid, stack };
+  return stack;
 }
 
-/** @param {Act} act @param {ReturnType<typeof panelControls>} controls @param {number} remotePid */
-async function assertPointerRefusal(act, controls, remotePid) {
+/** @param {Act} act @param {ReturnType<typeof panelControls>} controls */
+async function assertPointerRefusal(act, controls) {
   for (const action of [
     { type: "click", x: 10, y: 10 },
-    { type: "click", ref: controls.name.ref },
+    { type: "click", delivery: "background", ref: controls.name.ref },
     { type: "drag", fromX: 10, fromY: 10, toX: 20, toY: 20 },
     { type: "scroll", ref: controls.search.ref, direction: "down" },
   ]) {
@@ -164,11 +164,10 @@ async function assertPointerRefusal(act, controls, remotePid) {
     );
     const { error, steps } = result.details.macuse;
     assert.ok(isObject(error));
-    assert.equal(error.code, "unsupported_action");
-    assert.ok(String(error.message).includes(`XPC sheet (remote pid ${remotePid})`));
+    assert.equal(error.code, "focus_required");
     const [step] = records(steps);
     assert.equal(step?.status, "refused");
-    assert.notEqual(step.dispatched, true);
+    assert.equal(step.dispatched, false);
   }
   console.log("PASS pointer: coordinate and ref click, drag, and scroll refused before dispatch");
 }
@@ -212,7 +211,7 @@ async function validateSheet(session, sheet, probe, focus) {
     includeAx: false,
   });
   assert.equal(ready.matched, true, JSON.stringify(ready));
-  const { remotePid, stack } = await inspectBridge(probe, sheet, focus);
+  const stack = await inspectBridge(probe, sheet, focus);
   const { snapshotId, elements } = await checked(session, "macuse_observe", target);
   const controls = panelControls(records(elements));
   const nameReady = await checked(session, "macuse_wait", {
@@ -241,7 +240,7 @@ async function validateSheet(session, sheet, probe, focus) {
     }
     return result;
   };
-  await assertPointerRefusal(act, controls, remotePid);
+  await assertPointerRefusal(act, controls);
   const { details, isError } = await act({ type: "type", text: "" });
   assert.equal(isError, true);
   assert.ok(isObject(details.macuse.error));

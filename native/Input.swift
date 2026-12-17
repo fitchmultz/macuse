@@ -1234,7 +1234,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
 
 @MainActor private func pointer(
   _ action: String, _ p: Object, _ dispatch: ActionDispatch, window: NativeWindow?,
-  fromRef: StoredElement?, toRef: StoredElement?, toWindow: NativeWindow? = nil
+  fromRef: StoredElement?, toRef: StoredElement?, toWindow: NativeWindow? = nil, menuBar: Bool = false
 ) async throws -> Object {
   let dragging = action == "drag"
   let from = try pointerPoint(
@@ -1255,11 +1255,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     return remoteHostPID(for: window, element: toRef.el, checkFocusedElement: false) != nil
   }
   let allow = try p.flag("allowFocus", true)
-  let session = try delivery.session(
-    required: local == nil || crossWindow || (delivery != .session && remote()), allowFocus: allow)
-  let target = session ? nil : local
   let flags = try modifiers(p)
-  let result: Object = ["verified": false, "delivery": session ? "session" : "background"]
   let button: CGMouseButton
   let down, up, dragged: CGEventType
   switch p["button"] as? String ?? "left" {
@@ -1271,6 +1267,24 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     (button, down, up, dragged) = (.center, .otherMouseDown, .otherMouseUp, .otherMouseDragged)
   default: throw RPCError(.invalidArgument, "Unknown mouse button.")
   }
+  let duration = try p.int("durationMs", dragging ? 150 : 0)
+  let count = try p.int("clickCount", 1)
+  // A targeted mouse-down can make another window key. Choose once, before posting any input.
+  if action == "click", delivery == .auto, button == .left, flags.isEmpty, count == 1, duration == 0,
+    p["x"] == nil, p["y"] == nil, let window, !menuBar, let ref = fromRef, ref.role == kAXButtonRole,
+    // Resolution rejected disabled buttons and permits false → true. Only unknown remains to exclude.
+    ref.enabled != nil,
+    NSWorkspace.shared.frontmostApplication?.processIdentifier != window.pid
+      || !hasKeyFocus(window, in: appAX(window.pid)),
+    actionNames(ref.el).contains(kAXPressAction)
+  {
+    try dispatch.performAX(ref.el, kAXPressAction)
+    return ["verified": false, "delivery": "background", "method": kAXPressAction]
+  }
+  let session = try delivery.session(
+    required: local == nil || crossWindow || (delivery != .session && remote()), allowFocus: allow)
+  let target = session ? nil : local
+  let result: Object = ["verified": false, "delivery": session ? "session" : "background"]
   if let window, !allow,
     dragging || (button == .left && (action == "click" || action == "mouse_down")),
     NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid,
@@ -1340,8 +1354,6 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     send(event, at: from)
     return result
   }
-  let duration = try p.int("durationMs", dragging ? 150 : 0)
-  let count = try p.int("clickCount", 1)
   let steps = try p.int("steps", max(2, duration / 16))
   guard duration >= 0, count > 0, steps > 0 else {
     throw RPCError(.invalidArgument, "Invalid click count, steps or duration.")
@@ -1672,7 +1684,8 @@ private func actionURL(_ p: Object) throws -> URL {
       }
     }
     return try await pointer(
-      kind, p, dispatch, window: w, fromRef: fromRef, toRef: toRef, toWindow: toWindow)
+      kind, p, dispatch, window: w, fromRef: fromRef, toRef: toRef, toWindow: toWindow,
+      menuBar: prior?.menuBar != nil)
   case "type", "key", "paste":
     let ref = try p["ref"].map { _ in try reference("ref") }
     return try await keyboard(kind, p, dispatch, window: w, ref: ref)
