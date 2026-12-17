@@ -128,6 +128,29 @@ async function checkDaemon(binary) {
     first.write('{"cancel":"wait-sleep"}\n');
     const cancelledWait = await readFirst();
     assert.equal(cancelledWait.id, "wait-sleep");
+    // Pipelining wait + act on one socket must not deadlock wait's next probe or block another socket.
+    first.write(
+      `${JSON.stringify({
+        id: "pipe-wait",
+        method: "wait",
+        params: {
+          app: "NonexistentMacuseWaitFixtureApp",
+          timeoutMs: 250,
+          intervalMs: 50,
+          condition: { kind: "window_present" },
+          includeAx: false,
+        },
+      })}\n{"id":"pipe-act","method":"act","params":{"action":{"type":"sleep","ms":1}}}\n`,
+    );
+    second.write('{"id":"peer-ping","method":"ping","params":{}}\n');
+    const peerPing = await readSecond();
+    assert.equal(peerPing.id, "peer-ping");
+    assert.equal(peerPing.ok, true);
+    const pipeWait = await readFirst();
+    assert.equal(pipeWait.id, "pipe-wait");
+    const pipeAct = await readFirst();
+    assert.equal(pipeAct.id, "pipe-act");
+    assert.equal(pipeAct.ok, true);
     first.destroy();
     // A cancellation frame can interrupt an exclusive step without waiting for it.
     second.write(

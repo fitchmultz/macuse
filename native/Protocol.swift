@@ -5,10 +5,11 @@ import Foundation
 
 typealias Object = [String: Any]
 
-/// Each connection owns its cancellation namespace. All connections share one
-/// admission order so a queued mutation cannot be overtaken by later reads.
+/// Each connection owns its cancellation namespace and local session ordering.
+/// Shared daemon serialization applies only while reads, active wait probes,
+/// or mutations are actually executing—never while a wait is sleeping.
 final class RPCQueue: @unchecked Sendable {
-  private final class ReadLease: @unchecked Sendable {
+  private final class Lease: @unchecked Sendable {
     private let lock = NSLock()
     private var released = false
     private var continuation: CheckedContinuation<Void, Never>?
@@ -41,7 +42,7 @@ final class RPCQueue: @unchecked Sendable {
 
     @MainActor func withSharedRead<T>(_ body: @MainActor () async throws -> T) async throws -> T {
       let token = UUID()
-      let lease = ReadLease()
+      let lease = Lease()
       let leaseTask = lease.task
       let prevWriter = lock.withLock { () -> Task<Void, Never>? in
         let current = self.writer
@@ -56,11 +57,33 @@ final class RPCQueue: @unchecked Sendable {
       try Task.checkCancellation()
       return try await body()
     }
+
+    @MainActor func withExclusiveWrite(_ body: @MainActor () async -> Void) async {
+      let lease = Lease()
+      let leaseTask = lease.task
+      let (prevWriter, prevReaders) = lock.withLock { () -> (Task<Void, Never>?, [Task<Void, Never>]) in
+        let currentWriter = self.writer
+        let currentReaders = Array(self.readers.values)
+        self.writer = leaseTask
+        self.readers.removeAll()
+        return (currentWriter, currentReaders)
+      }
+      defer {
+        lock.withLock {
+          if self.writer == leaseTask { self.writer = nil }
+        }
+        lease.finish()
+      }
+      await prevWriter?.value
+      for reader in prevReaders { await reader.value }
+      await body()
+    }
   }
 
   let barrier: Barrier
   private var pending = [String: Task<Void, Never>]()
   private var sessionWaits = [UUID: Task<Void, Never>]()
+  private var sessionWriter: Task<Void, Never>?
 
   init(barrier: Barrier = Barrier()) { self.barrier = barrier }
 
@@ -81,26 +104,30 @@ final class RPCQueue: @unchecked Sendable {
       .contains(method)
     barrier.lock.withLock {
       let token = UUID()
-      let writer = barrier.writer
-      let readers = (read || isWait) ? [] : Array(barrier.readers.values) + Array(sessionWaits.values)
+      let localWriter = sessionWriter
+      let localWaits = (read || isWait) ? [] : Array(sessionWaits.values)
       let request = Task { @MainActor in
-        await writer?.value
-        for reader in readers { await reader.value }
-        await run()
-        barrier.lock.withLock {
-          pending[id] = nil
-          if read { barrier.readers[token] = nil }
-          if isWait { sessionWaits[token] = nil }
+        defer {
+          barrier.lock.withLock {
+            pending[id] = nil
+            if isWait { sessionWaits[token] = nil }
+          }
+        }
+        await localWriter?.value
+        if isWait {
+          await run()
+        } else if read {
+          try? await barrier.withSharedRead { await run() }
+        } else {
+          for wait in localWaits { await wait.value }
+          await barrier.withExclusiveWrite { await run() }
         }
       }
       pending[id] = request
-      if read {
-        barrier.readers[token] = request
-      } else if isWait {
+      if isWait {
         sessionWaits[token] = request
-      } else {
-        barrier.writer = request
-        barrier.readers.removeAll()
+      } else if !read {
+        sessionWriter = request
         sessionWaits.removeAll()
       }
     }

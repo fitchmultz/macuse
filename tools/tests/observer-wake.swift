@@ -22,6 +22,8 @@ import Foundation
       }
     }
     // A second wait must run concurrently, even with the same ID on another connection.
+    // Same-session mutations wait for local waits before entering the shared barrier,
+    // while same-session reads follow that mutation.
     await withCheckedContinuation { done in
       other.enqueue(id: "1", method: "wait") {
         order.append("other")
@@ -33,7 +35,7 @@ import Foundation
         await Task.yield()
         order.append("act")
       }
-      other.enqueue(id: "3", method: "ping") {
+      queue.enqueue(id: "3", method: "ping") {
         order.append("ping")
         done.resume()
       }

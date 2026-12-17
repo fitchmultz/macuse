@@ -386,6 +386,28 @@ nodeTest(
       /Replacement Macuse Helper did not match the expected bundle identity/u,
     );
     assert.deepEqual(methods.slice(beforeStale), ["shutdown", "terminate:4242"]);
+
+    // Aborting via stop() while hello probe is still pending closes the uncached socket.
+    let closedPending = 0;
+    launchHelperSession.mock.mockImplementationOnce(async () => {
+      const session = await launchFixture(bundle.appPath, { promptOnFirstUse: false });
+      const origClose = session.close;
+      return {
+        ...session,
+        transport: "socket",
+        sharedDaemon: true,
+        close: async () => {
+          closedPending += 1;
+          await origClose();
+        },
+      };
+    });
+    const abortClient = await sharedClient();
+    const pendingCall = abortClient.call("list");
+    await Promise.resolve();
+    await abortClient.stop();
+    await assert.rejects(pendingCall);
+    assert.equal(closedPending, 1);
   },
 );
 
