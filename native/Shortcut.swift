@@ -16,22 +16,26 @@ enum Shortcut {
   }
 
   // Keep draining both pipes even after the preview fills so a verbose shortcut cannot block.
-  private static func capture(_ handle: FileHandle) async -> String {
+  private static func capture(_ handle: FileHandle) async -> (text: String, truncated: Bool) {
     let queue = DispatchQueue(label: "com.fitchmultz.macuse.shortcut.pipe", qos: .utility)
     let source = DispatchSource.makeReadSource(fileDescriptor: handle.fileDescriptor, queue: queue)
+    let limit = 256 * 1024
     return await withTaskCancellationHandler {
       await withCheckedContinuation { continuation in
         var data = Data()
+        var truncated = false
         source.setEventHandler {
           guard let chunk = try? handle.read(upToCount: 64 * 1024), !chunk.isEmpty else {
             source.cancel()
             return
           }
-          data.append(chunk.prefix(256 * 1024 - data.count))
+          let remaining = limit - data.count
+          if chunk.count > remaining { truncated = true }
+          if remaining > 0 { data.append(chunk.prefix(remaining)) }
         }
         source.setCancelHandler {
           try? handle.close()
-          continuation.resume(returning: String(decoding: data, as: UTF8.self))
+          continuation.resume(returning: (String(decoding: data, as: UTF8.self), truncated))
         }
         source.activate()
       }
@@ -104,10 +108,15 @@ enum Shortcut {
           continuation.resume()
         }
       }
-      return [
+      let out = await output
+      let err = await errors
+      var step: Object = [
         "dispatched": true, "verified": false, "exitStatus": child.terminationStatus,
-        "stdout": await output, "stderr": await errors,
+        "stdout": out.text, "stderr": err.text,
       ]
+      if out.truncated { step["stdoutTruncated"] = true }
+      if err.truncated { step["stderrTruncated"] = true }
+      return step
     } onCancel: {
       lifecycle.async {
         guard active?.0 === child, child.isRunning else { return }
