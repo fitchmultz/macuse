@@ -37,7 +37,8 @@ struct LiveActionRef {
       var keys = AXBatch.textLabels
       if readValue { keys.append(kAXValueAttribute) }
       attrs.read(keys)
-      for key in keys { try attrs.checkSelectorMetadata(key) }
+      for key in AXBatch.textLabels { try attrs.checkSelectorMetadata(key) }
+      if readValue { _ = try attrs.checked(kAXValueAttribute) }
       guard predicate.matches(
         title: attrs[kAXTitleAttribute] as? String, desc: attrs.description,
         id: attrs[kAXIdentifierAttribute] as? String, value: readValue ? attrs.scalar : nil,

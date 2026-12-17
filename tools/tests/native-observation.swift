@@ -1361,6 +1361,13 @@ import Carbon.HIToolbox
     expectRPCError(.permissionDenied, "inaccessible label") {
       _ = try textArea(.apiDisabled, id: "agent-notes")
     }
+    var unreadable = AXBatch(AXUIElementCreateApplication(pid), [])
+    unreadable.merge(AXBatch.identity + AXBatch.textLabels + [kAXValueAttribute], [
+      kAXTextAreaRole as CFString, kCFNull!, kCFNull!, kCFNull!, kCFNull!, kCFNull!, axError(.failure),
+    ])
+    expectRPCError(.actionFailed, "unreadable value could conceal another match") {
+      _ = try textOnly.matches(&unreadable)
+    }
 
     // Calculator buttons can have no usable subrole or attributed description.
     // A failed subrole must not authorize reading or matching the value.
