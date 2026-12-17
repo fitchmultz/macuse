@@ -20,6 +20,7 @@ export { convertToPng, formatDimensionNote } from "@earendil-works/pi-coding-age
 export const resizeImage = nodeTest.mock.fn(resize);
 
 async function countedImageIndex() {
+  resizeImage.mock.resetCalls();
   const url = new URL("../../lib/pi-images.mjs?count-resizes", import.meta.url).href;
   const hooks = registerHooks({
     resolve(specifier, context, next) {
@@ -38,16 +39,14 @@ async function countedImageIndex() {
   }
 }
 
-nodeTest("message_end and context verify the same resized screenshot only once", async () => {
-  const index = await countedImageIndex();
-  const sm = SessionManager.inMemory();
+async function resizedScreenshot() {
   const data =
     "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAC0lEQVR4nGNgQAcAABIAAXfx+gAAAAAASUVORK5CYII=";
   const profile = { maxWidth: 1, maxHeight: 1 };
   const resized = await resize(Buffer.from(data, "base64"), "image/png", profile);
   assert.ok(resized?.wasResized === true);
   const original = { type: "image", mimeType: "image/png", data };
-  /** @type {Parameters<typeof sm.appendMessage>[0]} */
+  /** @type {Parameters<SessionManager["appendMessage"]>[0]} */
   const message = {
     role: "toolResult",
     toolName: "macuse_observe",
@@ -60,6 +59,13 @@ nodeTest("message_end and context verify the same resized screenshot only once",
     ],
     details: { macuse: { originalContent: [original] } },
   };
+  return { message, profile, original, resized };
+}
+
+nodeTest("message_end and context verify the same resized screenshot only once", async () => {
+  const index = await countedImageIndex();
+  const sm = SessionManager.inMemory();
+  const { message, profile, original } = await resizedScreenshot();
   await index.messageEnd(message, profile);
   assert.equal(resizeImage.mock.callCount(), 1);
   sm.appendMessage(message);
@@ -78,6 +84,69 @@ nodeTest("message_end and context verify the same resized screenshot only once",
   resumed.appendMessage(structuredClone(message));
   await index.select(resumed, [message], profile);
   assert.equal(resizeImage.mock.callCount(), 2, "rehydrated bytes must be verified again");
+});
+
+nodeTest(
+  "journal copies reuse only their own verified resize, including the first append",
+  async () => {
+    const index = await countedImageIndex();
+    const sm = SessionManager.inMemory();
+    const { message, profile, original, resized } = await resizedScreenshot();
+    for (const id of ["first", "next"]) {
+      const ended = { ...structuredClone(message), toolCallId: `${id}|fc_${id}` };
+      await index.messageEnd(ended, profile);
+      // File-backed Fitch Pi hydrates a copy, then isolates the context hook's input.
+      const appended = structuredClone(ended);
+      sm.appendMessage(appended);
+      const selected = await index.select(sm, [structuredClone(appended)], profile);
+      const item = { type: "function_call_output", call_id: id };
+      const preview = {
+        type: "input_image",
+        detail: "auto",
+        image_url: `data:${resized.mimeType};base64,${resized.data}`,
+      };
+      const note = { type: "input_text", text: formatDimensionNote(resized) };
+      const payload = { input: [{ ...item, output: [preview, note] }] };
+      assert.deepEqual(restoreMacuseImages(payload, selected, model), {
+        input: [
+          {
+            ...item,
+            output: [{ ...preview, image_url: `data:image/png;base64,${original.data}` }],
+          },
+        ],
+      });
+      if (id === "next") {
+        sm.appendMessage(appended);
+        assert.equal(
+          (await index.select(sm, [appended], profile)).size,
+          0,
+          "two journal entries are ambiguous even with identical messages",
+        );
+      }
+    }
+    assert.equal(resizeImage.mock.callCount(), 2);
+  },
+);
+
+nodeTest("an edited journal resize profile cannot inherit a live verification", async () => {
+  const index = await countedImageIndex();
+  const sm = SessionManager.inMemory();
+  const { message, profile, original } = await resizedScreenshot();
+  await index.messageEnd(message, profile);
+  const appended = {
+    ...structuredClone(message),
+    details: {
+      macuse: {
+        originalImages: [{ index: 0, ...original }],
+        originalText: "",
+        originalResizeOptions: { maxWidth: 2, maxHeight: 2 },
+      },
+    },
+  };
+  sm.appendMessage(appended);
+  await index.select(sm, [appended], profile);
+  assert.equal(resizeImage.mock.callCount(), 2);
+  assert.deepEqual(appended.details.macuse, {}, "a 2×2 limit does not produce the 1×1 preview");
 });
 
 /** @param {number} pid */

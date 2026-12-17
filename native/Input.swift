@@ -7,12 +7,16 @@ import OSAKit
 private func focusedWindow(_ pid: pid_t) -> CGWindowID? {
   axElement(appAX(pid), kAXFocusedWindowAttribute).flatMap { axWindowId(for: $0) }
 }
-func focusState(_ target: pid_t?) -> Object {
-  let app = NSWorkspace.shared.frontmostApplication
+func focusState(
+  _ target: pid_t?, frontmost app: NSRunningApplication? = NSWorkspace.shared.frontmostApplication,
+  lookup: (pid_t) -> CGWindowID? = focusedWindow
+) -> Object {
+  let frontmostWindow = app.flatMap { lookup($0.processIdentifier) }
+  let targetWindow = target == app?.processIdentifier ? frontmostWindow : target.flatMap(lookup)
   return [
     "frontmostPid": nullable(app?.processIdentifier), "frontmostApp": nullable(app?.localizedName),
-    "frontmostWindowId": nullable(app.flatMap { focusedWindow($0.processIdentifier) }),
-    "targetFocusedWindowId": nullable(target.flatMap(focusedWindow)),
+    "frontmostWindowId": nullable(frontmostWindow),
+    "targetFocusedWindowId": nullable(targetWindow),
   ]
 }
 private func checkAX(_ rc: AXError, _ label: String) throws {

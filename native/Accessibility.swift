@@ -1331,25 +1331,14 @@ struct Tree {
     if let wantedRole = projection.role, role != wantedRole { return false }
     let subrole = attrs.subrole
     let secure = isSecureAXRole(role, subrole)
-    let isTextElement = !secure
-      && (Self.textRoles.contains(role) || isSettable(el, kAXSelectedTextRangeAttribute))
-    let isTableOrOutline = role == kAXTableRole || role == kAXOutlineRole
-    let isRowOrCell =
-      role == kAXRowRole || role == kAXCellRole || subrole == kAXOutlineRowSubrole
-    var keys = AXBatch.labels + [kAXFocusedAttribute]
-    if !secure && attrs.canReadValue { keys.append(kAXValueAttribute) }
-    if projection.includeBounds || markWindow != nil { keys += AXBatch.geometry }
-    if isTextElement && attrs.canReadValue {
-      keys += [kAXNumberOfCharactersAttribute, kAXSelectedTextRangeAttribute, kAXSelectedTextAttribute]
-    }
-    if isTableOrOutline { keys += [kAXRowCountAttribute, kAXColumnCountAttribute] }
-    if isRowOrCell {
-      keys += [kAXIndexAttribute, kAXSelectedAttribute, kAXDisclosingAttribute, kAXDisclosureLevelAttribute]
-    }
-    if menu && role == kAXMenuItemRole { keys += AXBatch.menuKeys }
+    let canReadValue = !secure && attrs.canReadValue
+    // Role/subrole hits can go straight to the full batch. Otherwise filter before
+    // probing selection support (a separate AX round trip) or reading presentation state.
+    let needsQueryText = projection.query != nil
+      && !projection.filter.matches(role: role, candidates: [role, subrole])
     var matchedEntries = [IndexedWaitPredicate]()
-    if hasWaitPredicates {
-      let needsText = candidates.contains { $0.predicate.text != nil }
+    if needsQueryText || hasWaitPredicates {
+      let needsText = needsQueryText || candidates.contains { $0.predicate.text != nil }
       var needed = needsText ? AXBatch.labels : []
       if !needsText {
         if candidates.contains(where: { $0.predicate.title != nil }) { needed.append(kAXTitleAttribute) }
@@ -1357,36 +1346,54 @@ struct Tree {
           needed.append(kAXEnabledAttribute)
         }
       }
-      if !secure && attrs.canReadValue && (needsText || candidates.contains {
+      if canReadValue && (needsText || candidates.contains {
         $0.predicate.kind == "element_value"
       }) { needed.append(kAXValueAttribute) }
       attrs.read(needed)
+      guard !expired() else { return false }
+      let title = attrs[kAXTitleAttribute] as? String
+      let desc = attrs.description
+      let id = attrs[kAXIdentifierAttribute] as? String
+      let value = attrs.scalar
+      if needsQueryText,
+        !projection.filter.matches(
+          role: role, candidates: [title, desc, id, value.map { String(describing: $0) }])
+      {
+        return false
+      }
       for entry in candidates {
         let pred = entry.predicate
         if pred.matches(
-          title: attrs[kAXTitleAttribute] as? String, desc: attrs.description,
-          id: attrs[kAXIdentifierAttribute] as? String, value: attrs.scalar,
-          enabled: attrs[kAXEnabledAttribute] as? Bool)
+          title: title, desc: desc, id: id, value: value, enabled: attrs[kAXEnabledAttribute] as? Bool)
         {
           matchedEntries.append(entry)
           if pred.kind != "element_absent" { break }
         }
       }
-      guard !matchedEntries.isEmpty, !expired() else { return false }
+      if hasWaitPredicates && matchedEntries.isEmpty { return false }
     }
+    let isTextElement = !secure
+      && (Self.textRoles.contains(role) || isSettable(el, kAXSelectedTextRangeAttribute))
+    let isTableOrOutline = role == kAXTableRole || role == kAXOutlineRole
+    let isRowOrCell =
+      role == kAXRowRole || role == kAXCellRole || subrole == kAXOutlineRowSubrole
+    var keys = AXBatch.labels + [kAXFocusedAttribute]
+    if canReadValue { keys.append(kAXValueAttribute) }
+    if projection.includeBounds || markWindow != nil { keys += AXBatch.geometry }
+    if isTextElement && canReadValue {
+      keys += [kAXNumberOfCharactersAttribute, kAXSelectedTextRangeAttribute, kAXSelectedTextAttribute]
+    }
+    if isTableOrOutline { keys += [kAXRowCountAttribute, kAXColumnCountAttribute] }
+    if isRowOrCell {
+      keys += [kAXIndexAttribute, kAXSelectedAttribute, kAXDisclosingAttribute, kAXDisclosureLevelAttribute]
+    }
+    if menu && role == kAXMenuItemRole { keys += AXBatch.menuKeys }
     attrs.read(keys)
     let title = attrs[kAXTitleAttribute] as? String
     let desc = attrs.description
     let id = attrs[kAXIdentifierAttribute] as? String
     let enabled = attrs[kAXEnabledAttribute] as? Bool
     let value = attrs.scalar
-    if projection.filter.query != nil,
-      !projection.filter.matches(
-        role: role,
-        candidates: [title, desc, id, role, subrole, value.map { String(describing: $0) }])
-    {
-      return false
-    }
     if (!hasWaitPredicates || base != nil) && expired() { return false }
     let anonymous = [title, desc, id].allSatisfy { $0?.isEmpty != false } && value == nil
     let isFocused =
@@ -1422,6 +1429,7 @@ struct Tree {
         "role": role, "actions": actions, "settable": settable, "secure": secure,
         "inWebArea": inWeb, "enabled": nullable(enabled),
       ]
+      if isFocused { item["isFocused"] = true }
       item["subrole"] = subrole
       item["title"] = title
       item["description"] = desc

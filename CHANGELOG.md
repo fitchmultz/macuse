@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- List visible windows even when an app’s Accessibility inventory fails. The error stays in `unavailable`. For a window marked `axAccessible: false`, pass its exact `windowId`, `includeAx: false`, and `screenshot: true` or `ocr: true` to inspect it without AX refs. Titled off-Space candidates still require `includeOffSpace: true` (MAC-244).
+- Capture fresh pixels on every screenshot, even when reusing window metadata. Restore full-size screenshots on later turns in file-backed Pi sessions.
+- Skip unnecessary Accessibility reads for nonmatching elements in queries and absence checks. `ui_changed` now detects focus entering or leaving controls included in the observation.
+- Report invalid tool inputs with shorter, field-specific errors.
 - Download and verify a signed, notarized Macuse Helper on first use and when a package update changes the helper release. Xcode Command Line Tools and local signing are now only needed for source builds (MAC-243).
 - Request Accessibility, Screen Recording, and per-browser Automation on first relevant use across Pi, Antigravity, CLI, and MCP clients. Installation and read-only permission checks stay quiet (MAC-242).
 - Keep `tool_search` off when Fitch Pi reloads or restores a session that had it disabled (PIF-362).

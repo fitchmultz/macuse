@@ -15,9 +15,12 @@ Native macOS desktop automation through `MacuseHelper.app` for Pi, Google Antigr
 
 ## Core loop
 
-1. **Discover.** Call `macuse_list` to find apps, windows (including sheets and popovers), browser tabs (`includeBrowserTabs: true`), displays (`includeDisplays: true`), and permission status. Pass `includeApps: false` for windows only. By default, off-Space windows are omitted. Pass `includeOffSpace: true` to also include off-Space AX windows plus titled CG-only candidates (which may be on another Space, hidden, or ordered out). Check `visibility` and `isLikelyCapturable` before requesting a screenshot; `captureBlockReason` explains likely failures.
+1. **Discover.** Call `macuse_list` to find apps, windows (including sheets and popovers), browser tabs (`includeBrowserTabs: true`), displays (`includeDisplays: true`), and permission status. Pass `includeApps: false` for windows only.
+   - If an app’s Accessibility (AX) inventory fails, `unavailable` reports the error. Visible windows can still appear through Core Graphics with `axAccessible: false`, even without a title.
+   - Pass `includeOffSpace: true` to also include off-Space AX windows and titled CG-only candidates that may be on another Space, hidden, or ordered out. Check `visibility` and `isLikelyCapturable` before requesting a screenshot; `captureBlockReason` explains likely failures.
 2. **Inspect.** Call `macuse_observe` on a `windowId`, `pid`, `app`, `displayId`, or scope (`"window"`, `"menubar"`, `"display"`, `"extras"`, `"dock"`, `"notifications"`, `"menus"`, `"clipboard"`).
    - Start with AX inspection (`includeAx: true`, `maxDepth` up to 120, `maxElements` up to 10000); add `screenshot: true`, `ocr: true`, `annotate: true`, `showsCursor: true`, or `saveImagePath` (overwrites by default; pass `overwrite: false` to keep existing files) on windows, displays, and non-window surfaces (`dock`, `extras`, `menus`, `notifications`).
+   - For a visible window with `axAccessible: false`, pass its exact `windowId`, `includeAx: false`, and either `screenshot: true` or `ocr: true`. This returns no AX refs.
    - Coordinate spaces: `includeBounds: true` reports screen-global `frame`/`bounds`; window-targeted `click`/`hover`/`drag`/`scroll`/`cropRect`/`ocr` use window-local logical points from top-left `(0, 0)`; `displayId` uses display-local logical points; untargeted pointer actions use absolute screen points.
    - OCR results include clickable center coordinates (`@ (x, y)` in text and `center` in `structuredContent.ocr`) for direct clicking on canvas, games, or unlabeled controls.
    - Clipboard reads use `scope: "clipboard"` with `clipboard.format` (`"text"`, `"html"`, `"rtf"`, `"png"`, `"fileURLs"`, `"types"`, `"base64"`) and/or custom `clipboard.uti`. PNG returns inline as an image (or saves to `clipboard.outputPath`); RTF returns inline base64 or saves to `clipboard.outputPath`.
@@ -31,7 +34,7 @@ Native macOS desktop automation through `MacuseHelper.app` for Pi, Google Antigr
    - **Browser & automation:** `navigate_url`, `open_url` (pinned with `windowId` or global with `activate`), `switch_tab`, `close_tab`, `reload_tab`, `open_file` (`activate`), `clipboard_write`, `run_shortcut`, `run_applescript`, and `run_jxa`.
    - Batch up to 200 ordered actions in `actions`. For a low-token follow-up, set `observeOptions.diffFromSnapshotId` on `macuse_act` to the pre-action snapshot ID.
 4. **Wait and verify.** Use `macuse_wait` (`timeoutMs` up to 600000 ms, supports `anyOf`), or `observeAfter: true`, `observeOptions`, `screenshotAfter`, `ocrAfter`, and `settleMs` (up to 30000 ms) on `macuse_act`. Pass `observeAfter`, `screenshotAfter`, and `ocrAfter` at the top level of `macuse_act`, not inside `observeOptions`.
-   - For a window UI change, use `condition: { kind: "ui_changed" }`. Include the earlier `snapshotId` in the condition to catch changes that happened before the wait started.
+   - For a window UI change, use `condition: { kind: "ui_changed" }`. This includes focus entering or leaving controls selected by the observation filters. Include the earlier `snapshotId` in the condition to catch changes that happened before the wait started.
 5. **Recover cleanly.** On `stale_snapshot` or `target_changed`, re-observe before retrying. Never auto-replay a dispatched or `unknown_outcome` mutation; inspect fresh state with `macuse_observe` before deciding follow-up actions.
 
 ## Reliability, safety, and macOS permissions

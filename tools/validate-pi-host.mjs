@@ -337,7 +337,7 @@ try {
     }
   }
   checkRegisteredTools(tools);
-  const sm = SessionManager.inMemory(scratch);
+  const sm = SessionManager.create(scratch, scratch);
   ({ session } = await createAgentSession({
     cwd: scratch,
     agentDir: scratch,

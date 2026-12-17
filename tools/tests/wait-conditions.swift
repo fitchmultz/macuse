@@ -17,6 +17,8 @@ enum WaitConditionsTest {
     try checkSurfaceMixedRefAndReflessProbe()
     try checkWaitProbeDeadlineSettlement()
     try await checkCaptureCancellation()
+    try checkScreenshotWindowPin()
+    try checkImageOnlyWindow()
     try await checkShareableContentCancellation()
     try await checkMultiPredicateTreeAndDeadlines()
     try checkFallbackPollBackoff()
@@ -72,17 +74,100 @@ enum WaitConditionsTest {
     }
   }
 
+  private static func checkScreenshotWindowPin() throws {
+    let frame = CGRect(x: 20, y: 10, width: 800, height: 600)
+    let resized = CGRect(x: 20, y: 10, width: 840, height: 600)
+    let el = AXUIElementCreateApplication(Int32.max)
+    let app = NativeApp(pid: getpid())
+    func entry(_ bounds: CGRect, visible: Bool = true, owner: pid_t = getpid()) -> CGEntry {
+      CGEntry(id: 7, pid: owner, frame: bounds, layer: 0, zOrder: nil, onScreen: visible, name: nil)
+    }
+    func pin(
+      birth: String = "original", display: UInt32 = 1, scale: CGFloat = 2,
+      bounds: CGRect? = nil, cg: CGEntry? = nil
+    ) -> Screenshot.WindowPin? {
+      let window = NativeWindow(
+        app: app, birth: birth, el: el, id: 7, cg: cg ?? entry(frame), role: kAXWindowRole,
+        title: nil, document: nil, frame: bounds ?? frame, minimized: false, focused: false,
+        main: true, parentWindowId: nil, parentEl: nil, displayId: display, isOnDisplay: true)
+      return try? Screenshot.WindowPin(CaptureWindow(window), displayScale: { _ in scale })
+    }
+    let original = pin()!
+    precondition(pin()!.canReuse(original, fresh: false, inventoryFrame: frame))
+    precondition(!original.canReuse(nil, fresh: false, inventoryFrame: frame))
+    precondition(original.canReuse(nil, fresh: true, inventoryFrame: frame))
+    precondition(!original.canReuse(nil, fresh: true, inventoryFrame: nil))
+    precondition(!original.canReuse(nil, fresh: true, inventoryFrame: resized))
+    for changed in [pin(birth: "new"), pin(display: 2), pin(scale: 1), pin(bounds: resized)] {
+      precondition(!changed!.canReuse(original, fresh: true, inventoryFrame: frame))
+    }
+    precondition(pin(cg: entry(frame, visible: false)) == nil)
+    precondition(!original.window.matches(nil))
+    precondition(!original.window.matches(entry(frame, owner: Int32.max)))
+    precondition(!original.window.matches(entry(resized)))
+    let axOnly = try CaptureWindow(NativeWindow(
+      app: app, birth: "original", el: el, id: 7, cg: nil, role: kAXWindowRole,
+      title: nil, document: nil, frame: frame, minimized: false, focused: false, main: true,
+      parentWindowId: nil, parentEl: nil))
+    precondition(Screenshot.WindowPin(axOnly) == nil)
+    precondition(axOnly.matchesInventory(original.window, frame: frame))
+    precondition(!axOnly.matchesInventory(nil, frame: resized))
+    precondition(!axOnly.matchesInventory(nil, frame: nil))
+    precondition(Screenshot.WindowPin(original.window, displayScale: { _ in nil }) == nil)
+    precondition(original.window.matchesInventory(nil, frame: frame))
+    precondition(!original.window.matchesInventory(pin(birth: "new")!.window, frame: frame))
+  }
+
+  private static func checkImageOnlyWindow() throws {
+    let frame = CGRect(x: 15, y: 30, width: 500, height: 350)
+    let entry = CGEntry(
+      id: 17, pid: getpid(), frame: frame, layer: 0, zOrder: nil, onScreen: true, name: "CG")
+    let discovery = Discovery(displays: [ActiveDisplay(id: 4, bounds: frame)])
+    let target: Object = ["pid": getpid(), "windowId": entry.id]
+    for disabled in [false, true] {
+      let capture = try discovery.captureWindow(target, entry: entry) { _ in
+        if disabled { throw RPCError(.permissionDenied, "Unavailable", axError: .apiDisabled) }
+        return []
+      }
+      precondition(capture.window.element == nil && capture.window.matches(entry))
+      precondition(capture.window.frame == frame && capture.window.displayId == 4)
+      precondition(capture.json["axAccessible"] as? Bool == false)
+      precondition(capture.json["title"] as? String == "CG")
+    }
+    let ax = AXUIElementCreateApplication(Int32.max)
+    let birth = try processBirthToken(pid: getpid())
+    let accessible = try discovery.captureWindow(target, entry: entry) { app in
+      [NativeWindow(
+        app: app, birth: birth, el: ax, id: entry.id, cg: entry, role: kAXWindowRole,
+        title: "AX", document: nil, frame: frame, minimized: false, focused: false, main: true,
+        parentWindowId: nil, parentEl: nil, displayId: 4, isOnDisplay: true)]
+    }
+    precondition(accessible.json["title"] as? String == "AX" && accessible.window.element == ax)
+    do {
+      _ = try discovery.captureWindow(["pid": Int32.max], entry: entry) { _ in
+        preconditionFailure("Checked AX before validating the window owner")
+      }
+      preconditionFailure("Captured a window belonging to another PID")
+    } catch let error as RPCError { precondition(error.code == .targetChanged) }
+    do {
+      _ = try discovery.captureWindow(["app": "Nonexistent-Macuse-Fixture"], entry: entry) { _ in
+        preconditionFailure("Checked AX before validating the app selector")
+      }
+      preconditionFailure("Captured a window belonging to another app")
+    } catch let error as RPCError { precondition(error.code == .targetNotFound) }
+  }
+
   private static func checkShareableContentCancellation() async throws {
-    let (registrations, signal) = AsyncStream<Bool>.makeStream()
+    let (registrations, signal) = AsyncStream<(Bool, CaptureCompletion)>.makeStream()
     var next = registrations.makeAsyncIterator()
     func subscribe() -> Task<ScreenshotRaster, Error> {
       Task {
         try await CaptureCompletion.capture { completion in
           var started = false
-          Screenshot.content(for: completion, enumerate: { _ in started = true }) { _, _ in
+          Screenshot.content(for: completion, enumerate: { _ in started = true }) { _, _, _ in
             preconditionFailure("Stalled enumeration unexpectedly completed")
           }
-          signal.yield(started)
+          signal.yield((started, completion))
         }
       }
     }
@@ -90,21 +175,34 @@ enum WaitConditionsTest {
     // subscribers must not trap the next request.
     let first = subscribe()
     let started = await next.next()
-    precondition(started == true)
+    precondition(started?.0 == true)
     let second = subscribe()
     let joined = await next.next()
-    precondition(joined == false)
+    precondition(joined?.0 == false)
     first.cancel()
     let third = subscribe()
     let stillJoined = await next.next()
-    precondition(stillJoined == false)
+    precondition(stillJoined?.0 == false)
     second.cancel()
     third.cancel()
     let replacement = subscribe()
     let restarted = await next.next()
-    precondition(restarted == true)
-    replacement.cancel()
-    for task in [first, second, third, replacement] {
+    precondition(restarted?.0 == true)
+    Screenshot.invalidateCache(afterAction: true)
+    let newer = subscribe()
+    let detached = await next.next()
+    precondition(detached?.0 == true)
+    restarted?.1.finish(.failure(RPCError(.captureUnavailable, "Old read failed")))
+    do {
+      _ = try await replacement.value
+      preconditionFailure("Expected capture failure")
+    } catch let error as RPCError { precondition(error.code == .captureUnavailable) }
+    let joinedNewer = subscribe()
+    let coalesced = await next.next()
+    precondition(coalesced?.0 == false)
+    newer.cancel()
+    joinedNewer.cancel()
+    for task in [first, second, third, newer, joinedNewer] {
       do {
         _ = try await task.value
         preconditionFailure("Expected capture cancellation")
@@ -617,6 +715,36 @@ enum WaitConditionsTest {
     let changed = candidate([item(10_001, "e3", "AXButton", "Stop")])
     precondition(any.matchesChange(changed, from: baseline) && ref.matchesChange(changed, from: baseline))
     precondition(!role.matchesChange(changed, from: baseline))
+
+    // Project the same buttons with only keyboard focus or traversal order changed.
+    let firstButton = AXUIElementCreateApplication(Int32.max)
+    let secondButton = AXUIElementCreateApplication(Int32.max - 1)
+    func buttons(_ order: [AXUIElement], focusIndex: Int) -> [ObservedElement] {
+      var tree = Tree(
+        projection: defaultProj, focused: order[focusIndex], menu: false, renderLines: false,
+        markWindow: nil, hostPid: pid)
+      for button in order {
+        _ = tree.project(
+          button, role: kAXButtonRole, inWeb: false, childCount: 0, indent: 0, selectableRows: false)
+      }
+      precondition(tree.focusedRef == "e\(focusIndex + 1)")
+      return tree.records
+    }
+    let order = [firstButton, secondButton]
+    let focused = snapshot(buttons(order, focusIndex: 0))
+    let focusId = store.retain(.window(focused))
+    let moved = candidate(buttons(order, focusIndex: 1), from: focused)
+    let renumbered = candidate(buttons(order.reversed(), focusIndex: 1), from: focused)
+    precondition(any.matchesChange(moved, from: focused), "Missed keyboard focus change")
+    precondition(!any.matchesChange(renumbered, from: focused), "Ref churn is not a focus change")
+    for buttonRef in ["e1", "e2"] {
+      let condition = try ParsedWaitCondition(["kind": "ui_changed", "ref": buttonRef])
+      let branch = try resolveWaitSnapshots(
+        ["snapshotId": focusId], parsed: condition, store: store).branches[0]
+      precondition(branch.matchesChange(moved, from: focused), "Missed focus change for \(buttonRef)")
+      precondition(!branch.matchesChange(renumbered, from: focused))
+    }
+
     precondition(ref.matchesChange(candidate([]), from: baseline))
     var unknownRemoval = candidate([])
     guard var uncertainDiff = unknownRemoval.fields["diff"] as? Object else {
@@ -674,7 +802,8 @@ enum WaitConditionsTest {
       storeType: 2)
     let discovery = Discovery(
       inventory: [orderedOut], displays: [ActiveDisplay(id: 42, bounds: frame)])
-    let records = discovery.offSpaceCGWindows(apps: [NativeApp(pid: pid)], existingWindowIds: [])
+    let records = discovery.cgOnlyWindows(
+      apps: [NativeApp(pid: pid)], existingWindowIds: [], includeOffSpace: true, unavailablePids: [])
     precondition(records.count == 1 && records[0]["visibility"] as? String == "off_space")
     let probe = try await windowWaitProbe(
       target: &target, branches: branches, state: &state, deadline: nil,
