@@ -6,6 +6,7 @@ enum SetValueTest {
     try checkVerifyModeParsing()
     try checkLiteralReplacement()
     try checkAutomaticSelectionText()
+    try checkSelectionWrite()
     checkExactAndWebAreaNormalization()
     checkNormalizedMode()
     checkChangedMode()
@@ -101,6 +102,34 @@ enum SetValueTest {
     for (kind, params, expected) in cases {
       let literal = try InputDelivery(params).selectionText(kind, params)
       precondition(literal == expected, "Unexpected AX route for \(kind) \(params)")
+    }
+  }
+
+  private static func checkSelectionWrite() throws {
+    let value = "A🦊B"
+    let entire = TextSelection(value: value, range: NSRange(location: 0, length: 4))
+    let empty = TextSelection(value: "", range: NSRange(location: 0, length: 0))
+    let part = TextSelection(value: value, range: NSRange(location: 1, length: 2))
+    precondition(empty.coversNativeField(role: kAXTextFieldRole, inWebArea: false))
+    precondition(entire.coversNativeField(role: kAXTextFieldRole, inWebArea: false))
+    precondition(!entire.coversNativeField(role: kAXTextAreaRole, inWebArea: false))
+    precondition(!entire.coversNativeField(role: kAXTextFieldRole, inWebArea: true))
+    precondition(!part.coversNativeField(role: kAXTextFieldRole, inWebArea: false))
+    let caret = TextSelection(value: value, range: empty.range)
+    precondition(!caret.coversNativeField(role: kAXTextFieldRole, inWebArea: false))
+
+    let same = CFRange(location: 1, length: 2)
+    try part.checkUnchanged(value: value, range: same)
+    for (text, range) in [
+      ("A🦉B", same), (value, CFRange(location: 0, length: 2)),
+      (value, CFRange(location: 1, length: 0)),
+    ] {
+      do {
+        try part.checkUnchanged(value: text, range: range)
+        preconditionFailure("A changed value or selection must not use keyboard fallback")
+      } catch let error as RPCError {
+        precondition(error.code == .targetChanged)
+      }
     }
   }
 

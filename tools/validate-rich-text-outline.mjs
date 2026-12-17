@@ -109,6 +109,40 @@ async function validateRichText(session, pinned, fixture) {
 }
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
+async function validatePlainField(session, pinned, fixture) {
+  const snap = await pinned.observe();
+  const field = records(snap.elements).find((el) => el.identifier === "agent-input");
+  assert.ok(field && typeof field.ref === "string");
+  const before = await fixture.readState();
+  /** @param {Record<string, unknown>} action */
+  const act = (action) =>
+    checked(session, "macuse_act", {
+      ...pinned.target,
+      snapshotId: snap.snapshotId,
+      allowFocus: false,
+      action: { ...action, ref: field.ref },
+    });
+  await act({ type: "set_value", value: "" });
+  let length = 0;
+  for (const [type, text] of /** @type {const} */ ([
+    ["type", "Draft 🦊"],
+    ["paste", "Updated"],
+    ["set_selected_text", before.windowB.agentInputValue],
+  ])) {
+    if (length > 0) {
+      await act({ type: "set_selected_range", location: 0, length });
+    }
+    const edit = records((await act({ type, text })).steps)[0];
+    assert.equal(edit?.method, "AXValue");
+    assert.equal(edit.verified, true);
+    assert.equal(edit.focusChanged, false);
+    const current = await waitState(fixture, (s) => s.windowB.agentInputValue === text);
+    assert.deepEqual(current.windowA, before.windowA);
+    length = text.length;
+  }
+}
+
+/** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
 async function validateOutline(session, pinned, fixture) {
   const initial = await checked(session, "macuse_observe", {
     ...pinned.target,
@@ -165,6 +199,7 @@ async function validateOutline(session, pinned, fixture) {
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
 export async function validateRichTextAndOutline(session, pinned, fixture) {
+  await validatePlainField(session, pinned, fixture);
   await validateRichText(session, pinned, fixture);
   await validateOutline(session, pinned, fixture);
   return { richTextSlice: true, outlineControls: true };

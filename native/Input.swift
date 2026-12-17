@@ -575,42 +575,97 @@ func uniqueLiteralRange(of oldText: String, in text: String) throws -> NSRange {
   }
   try await setSelectedRange(
     location: match.location, length: match.length, pid: pid, ref: ref, dispatch: dispatch)
-  try await writeTextSelection(
-    newText, range: match, in: text, pid: pid, ref: ref, dispatch: dispatch)
+  _ = try await writeTextSelection(
+    newText, selection: TextSelection(value: text, range: match), action: .replaceText,
+    pid: pid, ref: ref, dispatch: dispatch)
   return [
     "verified": true, "replacedRange": ["location": match.location, "length": match.length],
     "newLength": newText.utf16.count,
   ]
 }
 
+struct TextSelection {
+  let value: String
+  let range: NSRange
+
+  func coversNativeField(role: String, inWebArea: Bool) -> Bool {
+    role == kAXTextFieldRole && !inWebArea && range.location == 0 && range.length == value.utf16.count
+  }
+
+  func checkUnchanged(value: String?, range: CFRange?) throws {
+    guard sameValue(value, self.value), range?.location == self.range.location,
+      range?.length == self.range.length
+    else { throw RPCError(.targetChanged, "Field value or selection changed before editing.") }
+  }
+}
+
+private func currentTextSelection(_ ref: StoredElement) -> TextSelection? {
+  guard !ref.secure, let value = axScalar(ref.el) as? String,
+    let range = axRange(ref.el, kAXSelectedTextRangeAttribute)
+  else { return nil }
+  let count = value.utf16.count
+  guard range.location <= count, range.length <= count - range.location else { return nil }
+  return TextSelection(value: value, range: NSRange(location: range.location, length: range.length))
+}
+
+private enum SelectionAction { case automatic, setSelectedText, replaceText }
+
 @MainActor private func writeTextSelection(
-  _ newText: String, range: NSRange, in text: String, pid: pid_t, ref: StoredElement,
-  dispatch: ActionDispatch
-) async throws {
+  _ newText: String, selection: TextSelection, action: SelectionAction,
+  pid: pid_t, ref: StoredElement, dispatch: ActionDispatch
+) async throws -> String {
   let el = ref.el
-  let source = text as NSString
+  let source = selection.value as NSString
+  let range = selection.range
   let expected = source.replacingCharacters(in: range, with: newText)
+  // Inactive AppKit fields may accept AXSelectedText without changing the value.
+  // AXValue is equivalent only when there is no surrounding content to preserve.
+  let wholeField = action != .replaceText
+    && selection.coversNativeField(role: ref.role, inWebArea: ref.inWebArea)
+    && isSettable(el, kAXValueAttribute)
+  let attribute = wholeField ? kAXValueAttribute : kAXSelectedTextAttribute
   let verified = try await writeAndVerifyAX(
     pid: pid, element: el, waitForReadback: ref.inWebArea,
     notifications: [kAXValueChangedNotification],
     write: {
-      guard !isSecure(el), let current = axRange(el, kAXSelectedTextRangeAttribute),
-        current.location == range.location, current.length == range.length
-      else { throw RPCError(.targetChanged, "Text selection changed before editing.") }
-      if range.length > 0 {
-        guard let selected = try readAX(el, kAXSelectedTextAttribute) as? String else {
-          throw RPCError(.unsupportedAction, "Cannot read the selected text.")
-        }
-        guard sameValue(selected, source.substring(with: range)) else {
-          throw RPCError(.targetChanged, "Selected text changed before editing.")
+      func checkField() throws {
+        try selection.checkUnchanged(
+          value: axScalar(el) as? String, range: axRange(el, kAXSelectedTextRangeAttribute))
+      }
+      if wholeField || action == .setSelectedText {
+        try checkField()
+      } else {
+        guard !isSecure(el), let current = axRange(el, kAXSelectedTextRangeAttribute),
+          current.location == range.location, current.length == range.length
+        else { throw RPCError(.targetChanged, "Text selection changed before editing.") }
+        if range.length > 0, !sameValue(ax(el, kAXSelectedTextAttribute), source.substring(with: range)) {
+          guard action == .automatic else {
+            throw RPCError(.targetChanged, "Selected text changed before editing.")
+          }
+          // A stale AXSelectedText is an unsupported input path, not evidence the user moved.
+          try checkField()
+          throw RPCError(.unsupportedAction, "Cannot verify the selected text.")
         }
       }
-      try dispatch.setAX(el, kAXSelectedTextAttribute, newText as CFString)
+      try dispatch.setAX(el, attribute, newText as CFString)
     },
     matches: { sameValue(axScalar(el), expected) })
   guard verified else {
     throw RPCError(.verificationFailed, "The field did not match the expected replacement.")
   }
+  return attribute
+}
+
+@MainActor private func setSelectedText(
+  _ text: String, pid: pid_t, ref: StoredElement, dispatch: ActionDispatch
+) async throws -> Object {
+  if ref.role == kAXTextFieldRole, !ref.inWebArea, let selection = currentTextSelection(ref) {
+    let method = try await writeTextSelection(
+      text, selection: selection, action: .setSelectedText, pid: pid, ref: ref, dispatch: dispatch)
+    return ["method": method, "verified": true]
+  }
+  try dispatch.setAX(ref.el, kAXSelectedTextAttribute, text as CFString)
+  return ref.secure || isSecure(ref.el) ? ["secure": true] : [:]
 }
 
 private func hasKeyFocus(_ w: NativeWindow, in app: AXUIElement) -> Bool {
@@ -811,8 +866,7 @@ func remoteViewDescription(role: String?, pid: pid_t) -> String {
     try dispatch.performAX(el, "AXScrollToVisible")
     return [:]
   case "set_selected_text":
-    try dispatch.setAX(el, kAXSelectedTextAttribute, p.string("text") as CFString)
-    return ref.secure || isSecure(el) ? ["secure": true] : [:]
+    return try await setSelectedText(p.string("text"), pid: item.owner.pid, ref: ref, dispatch: dispatch)
   case "set_value":
     return try await performSetValue(p, pid: item.owner.pid, ref: ref, dispatch: dispatch)
   default:
@@ -1029,26 +1083,20 @@ private func referenceFocused(_ ref: StoredElement, window: NativeWindow?) -> Bo
 
 @MainActor private func insertWithoutFocus(
   _ text: String, ref: StoredElement, window: NativeWindow?, dispatch: ActionDispatch
-) async throws -> Bool {
+) async throws -> String? {
   let pid = window?.pid ?? ref.pid
   if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
     window.map({ hasKeyFocus($0, in: appAX(pid)) }) ?? true,
     referenceFocused(ref, window: window)
-  { return false }
-  let el = ref.el
-  guard !ref.secure, isSettable(el, kAXSelectedTextAttribute),
-    let value = axScalar(el) as? String, let range = axRange(el, kAXSelectedTextRangeAttribute)
-  else { return false }
-  let count = value.utf16.count
-  guard range.location <= count, range.length <= count - range.location else { return false }
+  { return nil }
+  guard let selection = currentTextSelection(ref) else { return nil }
   do {
-    try await writeTextSelection(
-      text, range: NSRange(location: range.location, length: range.length), in: value,
+    return try await writeTextSelection(
+      text, selection: selection, action: .automatic,
       pid: pid, ref: ref, dispatch: dispatch)
-    return true
   } catch let error as RPCError where !dispatch.sent && error.code == .unsupportedAction {
     // Fall back to keyboard delivery only if no selection write was attempted.
-    return false
+    return nil
   }
 }
 
@@ -1058,9 +1106,9 @@ private func referenceFocused(_ ref: StoredElement, window: NativeWindow?) -> Bo
   let delivery = try InputDelivery(p)
   let allow = try p.flag("allowFocus", true)
   if let ref, let text = try delivery.selectionText(kind, p),
-    try await insertWithoutFocus(text, ref: ref, window: window, dispatch: dispatch)
+    let method = try await insertWithoutFocus(text, ref: ref, window: window, dispatch: dispatch)
   {
-    return ["verified": true, "delivery": "background", "method": "AXSelectedText"]
+    return ["verified": true, "delivery": "background", "method": method]
   }
   let systemKey = kind == "key" && systemKeyCode(p) != nil
   let remote = window.flatMap { remoteHostPID(for: $0, element: ref?.el) }
@@ -1760,8 +1808,7 @@ private func actionURL(_ p: Object) throws -> URL {
     case "focus_element": try dispatch.setAX(el, kAXFocusedAttribute, kCFBooleanTrue)
     case "scroll_to_visible": try dispatch.performAX(el, "AXScrollToVisible")
     case "set_selected_text":
-      try dispatch.setAX(el, kAXSelectedTextAttribute, p.string("text") as CFString)
-      return ref.secure || isSecure(el) ? ["secure": true] : [:]
+      return try await setSelectedText(p.string("text"), pid: w.pid, ref: ref, dispatch: dispatch)
     default:
       return try await performSetValue(p, pid: w.pid, ref: ref, dispatch: dispatch)
     }
