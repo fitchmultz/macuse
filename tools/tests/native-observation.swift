@@ -121,19 +121,53 @@ import Carbon.HIToolbox
   private static func checkFocusSampling() {
     let front = NSRunningApplication.current
     let pid = front.processIdentifier
+    let field = AXUIElementCreateApplication(pid)
+    let otherField = AXUIElementCreateSystemWide()
     var reads = [pid_t]()
-    func sample(_ owner: pid_t) -> CGWindowID? {
+    func sample(_ owner: pid_t, _ frontmost: Bool) -> (CGWindowID?, AXUIElement?) {
+      precondition(frontmost == (owner == pid))
       reads.append(owner)
-      return CGWindowID(reads.count)
+      return (CGWindowID(reads.count), frontmost ? field : nil)
     }
-    let same = focusState(pid, frontmost: front, lookup: sample)
+    let same = focusState(pid, frontmost: front, lookup: sample).json
     precondition(reads == [pid])
     precondition(same["frontmostWindowId"] as? CGWindowID == 1)
     precondition(same["targetFocusedWindowId"] as? CGWindowID == 1)
-    let other = focusState(pid + 1, frontmost: front, lookup: sample)
+    let other = focusState(pid + 1, frontmost: front, lookup: sample).json
     precondition(reads == [pid, pid, pid + 1])
     precondition(other["frontmostWindowId"] as? CGWindowID == 2)
     precondition(other["targetFocusedWindowId"] as? CGWindowID == 3)
+    precondition(JSONSerialization.isValidJSONObject(other) && other.count == 4)
+
+    func state(
+      _ recipient: AXUIElement?, window: CGWindowID = 7, background: CGWindowID? = nil
+    ) -> FocusState {
+      focusState(background == nil ? pid : pid + 1, frontmost: front) { _, frontmost in
+        frontmost ? (window, recipient) : (background, nil)
+      }
+    }
+    let a = state(field), b = state(otherField)
+    precondition(!a.changed(to: state(AXUIElementCreateApplication(pid))))
+    precondition(!a.changed(to: state(nil)))
+    precondition(a.changed(to: b))
+    precondition(a.changed(to: state(field, window: 8)))
+    let background = state(field, background: 12)
+    precondition(background.changed(to: state(otherField, background: 12)))
+    precondition(background.changed(to: state(field, background: 13)))
+    var batch = BatchFocus()
+    precondition(batch.record(a, b) == true)
+    precondition(batch.record(b, a) == true)
+    precondition(batch.record(a, a) == false)
+    precondition(batch.changed == true && batch.first?.window == 7 && batch.last?.window == 7)
+    var mixed = BatchFocus()
+    precondition(mixed.record(a, a) == false)
+    precondition(mixed.record(background, background) == false && mixed.changed == false)
+    precondition(mixed.record(b, b) == false && mixed.changed == true)
+    var gap = BatchFocus()
+    precondition(gap.record(a, state(nil)) == false)
+    precondition(gap.record(state(nil), b) == false && gap.changed == true)
+    var refused = BatchFocus()
+    precondition(refused.record(nil, a) == nil && refused.changed == nil)
   }
 
   private static func checkPermissionPrompts() async throws {
@@ -1318,11 +1352,11 @@ import Carbon.HIToolbox
 
     let dispatch = ActionDispatch()
     dispatch.liveDeadline = .now
-    expectRPCError(.targetNotFound, "expired lookup") { try dispatch.checkLiveDeadline() }
+    expectRPCError(.targetNotFound, "expired lookup") { try dispatch.checkBeforeInput() }
     let cancelled = Task {
       withUnsafeCurrentTask { $0?.cancel() }
       dispatch.liveDeadline = .now + .seconds(10)
-      try dispatch.checkLiveDeadline()
+      try dispatch.checkBeforeInput()
     }
     do {
       try await cancelled.value

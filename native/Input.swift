@@ -4,21 +4,73 @@ import Carbon.HIToolbox
 import IOKit.hidsystem
 import OSAKit
 
-private func focusedWindow(_ pid: pid_t) -> CGWindowID? {
-  axElement(appAX(pid), kAXFocusedWindowAttribute).flatMap { axWindowId(for: $0) }
+struct FocusState {
+  let pid: pid_t?, app: String?, window: CGWindowID?, recipient: AXUIElement?
+  let target: pid_t?, targetWindow: CGWindowID?
+
+  var json: Object {
+    [
+      "frontmostPid": nullable(pid), "frontmostApp": nullable(app),
+      "frontmostWindowId": nullable(window), "targetFocusedWindowId": nullable(targetWindow),
+    ]
+  }
+
+  func changed(to next: FocusState) -> Bool {
+    if pid != next.pid || window != next.window { return true }
+    if target == next.target && targetWindow != next.targetWindow { return true }
+    // A missing AX sample isn't evidence of a different keyboard recipient.
+    guard let recipient, let other = next.recipient else { return false }
+    return !CFEqual(recipient, other)
+  }
 }
+
+struct BatchFocus {
+  private(set) var first: FocusState?, last: FocusState?
+  private var sawChange = false
+
+  var changed: Bool? {
+    guard let first, let last else { return nil }
+    return sawChange || first.changed(to: last)
+  }
+
+  mutating func record(_ before: FocusState?, _ after: FocusState) -> Bool? {
+    let step = before.map { $0.changed(to: after) }
+    if last == nil { first = before }
+    // Keep changes between samples as well as changes the app subsequently reversed.
+    sawChange = sawChange || step == true || last?.changed(to: before ?? after) == true
+    last = after
+    return step
+  }
+}
+
+private func appFocus(_ pid: pid_t, frontmost: Bool) -> (CGWindowID?, AXUIElement?) {
+  let app = appAX(pid)
+  guard frontmost else {
+    return (axElement(app, kAXFocusedWindowAttribute).flatMap { axWindowId(for: $0) }, nil)
+  }
+  let attrs = AXBatch(app, [kAXFocusedWindowAttribute, kAXFocusedUIElementAttribute])
+  func element(_ key: String) -> AXUIElement? {
+    guard let value = attrs[key], CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    return (value as! AXUIElement)
+  }
+  return (
+    element(kAXFocusedWindowAttribute).flatMap { axWindowId(for: $0) },
+    element(kAXFocusedUIElementAttribute)
+  )
+}
+
 func focusState(
   _ target: pid_t?, frontmost app: NSRunningApplication? = NSWorkspace.shared.frontmostApplication,
-  lookup: (pid_t) -> CGWindowID? = focusedWindow
-) -> Object {
-  let frontmostWindow = app.flatMap { lookup($0.processIdentifier) }
-  let targetWindow = target == app?.processIdentifier ? frontmostWindow : target.flatMap(lookup)
-  return [
-    "frontmostPid": nullable(app?.processIdentifier), "frontmostApp": nullable(app?.localizedName),
-    "frontmostWindowId": nullable(frontmostWindow),
-    "targetFocusedWindowId": nullable(targetWindow),
-  ]
+  lookup: (pid_t, Bool) -> (CGWindowID?, AXUIElement?) = appFocus
+) -> FocusState {
+  let pid = app?.processIdentifier
+  let (window, recipient) = pid.map { lookup($0, true) } ?? (nil, nil)
+  let targetWindow = target == pid ? window : target.flatMap { lookup($0, false).0 }
+  return FocusState(
+    pid: pid, app: app?.localizedName, window: window, recipient: recipient,
+    target: target, targetWindow: targetWindow)
 }
+
 private func checkAX(_ rc: AXError, _ label: String) throws {
   guard rc != .success else { return }
   let code: ErrorCode
@@ -34,9 +86,9 @@ final class ActionDispatch {
   var sent = false
   var liveDeadline: ContinuousClock.Instant?
 
-  func checkLiveDeadline() throws {
-    guard let liveDeadline else { return }
+  func checkBeforeInput() throws {
     try Task.checkCancellation()
+    guard let liveDeadline else { return }
     guard ContinuousClock.now < liveDeadline else {
       throw RPCError(.targetNotFound, "Live ref expired before dispatch.")
     }
@@ -44,13 +96,13 @@ final class ActionDispatch {
 
   func setAX(_ el: AXUIElement, _ key: String, _ value: CFTypeRef) throws {
     guard isSettable(el, key) else { throw RPCError(.unsupportedAction, "\(key) is not settable.") }
-    try checkLiveDeadline()
+    try checkBeforeInput()
     sent = true
     try checkAX(AXUIElementSetAttributeValue(el, key as CFString, value), key)
   }
 
   func performAX(_ el: AXUIElement, _ name: String) throws {
-    try checkLiveDeadline()
+    try checkBeforeInput()
     sent = true
     try checkAX(AXUIElementPerformAction(el, name as CFString), name)
   }
@@ -507,7 +559,6 @@ func uniqueLiteralRange(of oldText: String, in text: String) throws -> NSRange {
   guard isSettable(el, kAXSelectedTextAttribute) else {
     throw RPCError(.unsupportedAction, "AXSelectedText is not settable.")
   }
-  try Task.checkCancellation()
   try await setSelectedRange(
     location: match.location, length: match.length, pid: pid, ref: ref, dispatch: dispatch)
   try await writeTextSelection(
@@ -540,7 +591,6 @@ func uniqueLiteralRange(of oldText: String, in text: String) throws -> NSRange {
           throw RPCError(.targetChanged, "Selected text changed before editing.")
         }
       }
-      try Task.checkCancellation()
       try dispatch.setAX(el, kAXSelectedTextAttribute, newText as CFString)
     },
     matches: { sameValue(axScalar(el), expected) })
@@ -671,7 +721,7 @@ func remoteViewDescription(role: String?, pid: pid_t) -> String {
   if w.minimized {
     try dispatch.setAX(w.el, kAXMinimizedAttribute, kCFBooleanFalse)
   }
-  try dispatch.checkLiveDeadline()
+  try dispatch.checkBeforeInput()
   if running.isHidden {
     dispatch.sent = true
     _ = running.unhide()
@@ -872,7 +922,7 @@ private func postInput(_ event: CGEvent, to pid: pid_t?) {
     _ down: CGEvent, _ up: CGEvent, _ dispatch: ActionDispatch, duration: Int
   ) async throws {
     try checkFocus()
-    try dispatch.checkLiveDeadline()
+    try dispatch.checkBeforeInput()
     dispatch.sent = true
     postInput(down, to: pid)
     // Always release a pressed key, even on cancellation or if focus moves.
@@ -1081,7 +1131,7 @@ func pasteboardBackup(_ pb: NSPasteboard) throws -> [NSPasteboardItem] {
     else { throw RPCError(.actionFailed, "Cannot prepare rich pasteboard data.") }
   }
   let restore = PendingPasteRestore.shared
-  try dispatch.checkLiveDeadline()
+  try dispatch.checkBeforeInput()
   if preserve {
     try restore.writeTemporaryItem(incoming, to: pb, replacing: original, savedItems: saved)
   } else {
@@ -1231,7 +1281,6 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
 
   let destination = toWindow ?? (window?.frame?.contains(to) == true ? window : nil)
   func prepareSessionPointer() async throws {
-    try dispatch.checkLiveDeadline()
     guard session, window != nil || destination != nil else { return }
     var windows = CGEntry.inventory(onlyOnScreen: true)
     func ensureVisible(_ point: CGPoint, _ w: NativeWindow) async throws {
@@ -1249,8 +1298,6 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     if dragging, let destination, !sessionPointVisible(to, in: destination, windows: windows) {
       throw RPCError(.targetChanged, "Drag destination is obscured.")
     }
-    try Task.checkCancellation()
-    try dispatch.checkLiveDeadline()
   }
 
   func send(_ event: CGEvent, at point: CGPoint) {
@@ -1270,6 +1317,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
   }
   if action == "hover" {
     try await prepareSessionPointer()
+    try dispatch.checkBeforeInput()
     send(try mouse(.mouseMoved, from, 0), at: from)
     return result
   }
@@ -1286,7 +1334,9 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
       wheel2: horizontal, wheel3: 0)
     else { throw RPCError(.actionFailed, "Cannot construct scroll event.") }
     try await prepareSessionPointer()
+    try dispatch.checkBeforeInput()
     send(try mouse(.mouseMoved, from, 0), at: from)
+    try dispatch.checkBeforeInput()
     send(event, at: from)
     return result
   }
@@ -1298,6 +1348,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
   }
   if action == "mouse_down" || action == "mouse_up" {
     try await prepareSessionPointer()
+    if action == "mouse_down" { try dispatch.checkBeforeInput() }
     send(try mouse(action == "mouse_down" ? down : up, from, count), at: from)
     return result
   }
@@ -1306,6 +1357,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     let start = try mouse(down, from, n)
     let end = try mouse(up, to, n)
     var last = from
+    try dispatch.checkBeforeInput()
     send(start, at: from)
     defer {
       end.timestamp = DispatchTime.now().uptimeNanoseconds
@@ -1317,7 +1369,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
         let t = Double(i) / Double(steps)
         if duration > 0 {
           try await Task.sleep(until: began + .milliseconds(Double(duration) * t), clock: .continuous)
-        } else { try Task.checkCancellation() }
+        }
         if session, i == steps, let destination,
           !sessionPointVisible(to, in: destination, windows: CGEntry.inventory(onlyOnScreen: true))
         {
@@ -1327,6 +1379,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
         let event = try mouse(dragged, point, n)
         event.setDoubleValueField(.mouseEventDeltaX, value: point.x - last.x)
         event.setDoubleValueField(.mouseEventDeltaY, value: point.y - last.y)
+        try Task.checkCancellation()
         send(event, at: point)
         last = point
       }
@@ -1578,7 +1631,7 @@ private func actionURL(_ p: Object) throws -> URL {
   func reference(_ key: String) throws -> StoredElement {
     if let liveElement {
       onElement(liveElement.el)
-      try dispatch.checkLiveDeadline()
+      try dispatch.checkBeforeInput()
       return liveElement
     }
     guard let prior, let w else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }

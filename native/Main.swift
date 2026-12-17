@@ -262,17 +262,13 @@ private let actionChanges =
       "Targetless global actions have no post-action target to observe or settle. Pass windowId, pid, app, displayId, or snapshotId.")
   }
   var dispatched = false
+  var focus = BatchFocus()
   func report(completed: Int) -> Object {
-    let before = steps.first?["focusBefore"] as? Object
-    let after = steps.last?["focusAfter"] as? Object
-    return [
+    [
       "steps": steps, "completedCount": completed, "totalCount": actions.count,
       "dispatched": dispatched,
-      "focusBefore": nullable(before), "focusAfter": nullable(after),
-      "focusChanged": nullable(
-        before.flatMap { start in
-          after.map { !NSDictionary(dictionary: start).isEqual(to: $0) }
-        }),
+      "focusBefore": nullable(focus.first?.json), "focusAfter": nullable(focus.last?.json),
+      "focusChanged": nullable(focus.changed),
     ]
   }
   for ((kind, action), liveRef) in zip(typedActions, liveRefs) {
@@ -280,7 +276,7 @@ private let actionChanges =
     let dispatch = ActionDispatch()
     defer { if kind != "sleep" { Screenshot.invalidateCache(afterAction: true) } }
     var pid: pid_t?
-    var before: Object?
+    var before: FocusState?
     do {
       let details: Object
       if let surface {
@@ -364,16 +360,16 @@ private let actionChanges =
       steps.append(
         details.merging([
           "dispatched": sent,
-          "type": kind, "status": "ok", "focusBefore": nullable(before), "focusAfter": after,
-          "focusChanged": !NSDictionary(dictionary: before ?? [:]).isEqual(to: after),
+          "type": kind, "status": "ok", "focusBefore": nullable(before?.json), "focusAfter": after.json,
+          "focusChanged": nullable(focus.record(before, after)),
         ]) { a, _ in a })
     } catch {
       let e = errorFor(error)
       let after = focusState(pid)
       var failure: Object = [
-        "type": kind, "status": failedStep(e), "error": e.json, "focusBefore": nullable(before),
-        "focusAfter": after,
-        "focusChanged": nullable(before.map { !NSDictionary(dictionary: $0).isEqual(to: after) }),
+        "type": kind, "status": failedStep(e), "error": e.json, "focusBefore": nullable(before?.json),
+        "focusAfter": after.json,
+        "focusChanged": nullable(focus.record(before, after)),
       ]
       let sent = dispatch.sent || (e.details as? Object)?["dispatched"] as? Bool == true
       failure["dispatched"] = sent
