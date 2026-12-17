@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
 
 /** @typedef {import("../lib/macuse-session.mjs").MacuseSession} MacuseSession */
@@ -40,9 +41,10 @@ async function waitForObservation(session, input) {
 }
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
-export async function validateSheetSurface(session, pinned, fixture) {
+async function validateLiveSheet(session, pinned, fixture) {
   const before = await fixture.readState();
   assert.equal(before.windowA.isKey, true);
+  assert.equal(before.windowB.sheetConfirmCount, 0);
   const live = await checked(session, "macuse_act", {
     ...pinned.target,
     allowFocus: false,
@@ -53,14 +55,29 @@ export async function validateSheetSurface(session, pinned, fixture) {
       { type: "press", ref: { childRole: "AXSheet", text: "Confirm Sheet" } },
     ],
   });
-  assert.ok(isObject(live.window) && live.window.windowId === pinned.target.windowId);
+  assert.ok(isObject(live.window));
+  assert.equal(live.window.windowId, pinned.target.windowId);
   assert.equal(live.completedCount, 3);
-  for (const step of records(live.steps)) {
-    assert.ok(isObject(step.focusBefore));
-    assert.equal(step.focusBefore.frontmostPid, fixture.pid);
-    assert.equal(step.focusBefore.targetFocusedWindowId, pinned.windowA.windowId);
-    assert.equal(step.focusChanged, false);
+  const steps = records(live.steps);
+  assert.deepEqual(
+    steps.map((step) => step.type),
+    ["press", "set_value", "press"],
+  );
+  assert.equal(steps[1]?.verified, true);
+  assert.equal(steps[1].readbackMatched, "exact");
+  // AppKit's beginSheet can change the key window without Macuse requesting focus.
+  // Each step and the whole batch report their own before/after samples.
+  for (const result of [...steps, live]) {
+    assert.equal(result.dispatched, true);
+    assert.ok(isObject(result.focusBefore) && isObject(result.focusAfter));
+    assert.equal(result.focusChanged, !isDeepStrictEqual(result.focusBefore, result.focusAfter));
   }
+  assert.deepEqual(live.focusBefore, steps[0]?.focusBefore);
+  assert.deepEqual(live.focusAfter, steps[2]?.focusAfter);
+  assert.ok(isObject(live.focusBefore));
+  assert.ok(isObject(live.focusAfter));
+  assert.equal(live.focusBefore.frontmostPid, fixture.pid);
+  assert.equal(live.focusBefore.targetFocusedWindowId, pinned.windowA.windowId);
   await waitForObservation(session, {
     ...pinned.target,
     condition: { kind: "window_absent", role: "AXSheet" },
@@ -70,8 +87,20 @@ export async function validateSheetSurface(session, pinned, fixture) {
     (s) => !s.windowB.sheetOpen && s.windowB.sheetConfirmCount === 1,
   );
   assert.equal(after.windowB.sheetInputValue, "Live OK");
-  assert.deepEqual(after.windowA, before.windowA);
+  assert.equal(after.windowA.userInputValue, before.windowA.userInputValue);
+  assert.equal(after.windowB.agentInputValue, before.windowB.agentInputValue);
+  if (after.windowA.isKey || after.windowB.isKey) {
+    assert.equal(live.focusAfter.frontmostPid, fixture.pid);
+    assert.equal(
+      live.focusAfter.targetFocusedWindowId,
+      after.windowA.isKey ? pinned.windowA.windowId : pinned.target.windowId,
+    );
+  }
+}
 
+/** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
+export async function validateSheetSurface(session, pinned, fixture) {
+  await validateLiveSheet(session, pinned, fixture);
   const opened = await pinned.act({ type: "press", ref: pinned.ref("agent-sheet-button") });
   assert.equal(opened.isError, false, JSON.stringify(opened.details.macuse));
   const obs = await waitForObservation(session, {
