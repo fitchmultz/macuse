@@ -63,6 +63,7 @@ async function validateRichText(session, pinned, fixture) {
     checked(session, "macuse_act", {
       ...pinned.target,
       snapshotId: snap.snapshotId,
+      allowFocus: false,
       action,
     });
   const selected = await act({ type: "set_selected_range", ref: rich.ref, location: 6, length: 2 });
@@ -70,6 +71,23 @@ async function validateRichText(session, pinned, fixture) {
   await act({ type: "set_selected_text", ref: rich.ref, text: "🦉" });
   const state = await waitState(fixture, (s) => s.windowB.richTextValue.includes("Alpha 🦉 Beta"));
   assert.equal(state.windowA.isKey, true);
+
+  const oldText = "Ω🎉";
+  const newText = "🌱\n\tΔ";
+  const edited = await act({ type: "replace_text", ref: rich.ref, oldText, newText });
+  const step = records(edited.steps)[0];
+  assert.equal(step?.verified, true);
+  assert.equal(step.focusChanged, false);
+  assert.deepEqual(step.replacedRange, {
+    location: state.windowB.richTextValue.indexOf(oldText),
+    length: oldText.length,
+  });
+  assert.equal(step.newLength, newText.length);
+  const after = await waitState(
+    fixture,
+    (s) => s.windowB.richTextValue === "Alpha 🦉 Beta\nLine 2: 🌱\n\tΔ End",
+  );
+  assert.equal(after.windowA.isKey, true);
 }
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */

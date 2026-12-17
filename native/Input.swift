@@ -426,6 +426,100 @@ func secureSetValueVerificationError(
     seen = wake.revision
   }
 }
+@MainActor private func setSelectedRange(
+  location: Int, length: Int, pid: pid_t, ref: StoredElement, dispatch: ActionDispatch
+) async throws {
+  let el = ref.el
+  guard location >= 0, length >= 0 else {
+    throw RPCError(.invalidArgument, "Selected range location and length must be non-negative.")
+  }
+  let (end, overflow) = location.addingReportingOverflow(length)
+  guard !overflow else {
+    throw RPCError(.invalidArgument, "Selected range location + length overflows.")
+  }
+  guard isSettable(el, kAXSelectedTextRangeAttribute) else {
+    throw RPCError(.unsupportedAction, "AXSelectedTextRange is not settable.")
+  }
+  if let count = axInt(el, kAXNumberOfCharactersAttribute) {
+    guard location <= count && end <= count else {
+      throw RPCError(
+        .invalidArgument,
+        "Selected range \(location)..<\(end) is out of bounds for characterCount \(count).")
+    }
+  }
+  var range = CFRange(location: location, length: length)
+  guard let rangeVal = AXValueCreate(.cfRange, &range) else {
+    throw RPCError(.invalidArgument, "Invalid selected range.")
+  }
+  let verified = try await writeAndVerifyAX(
+    pid: pid, element: el, waitForReadback: ref.inWebArea,
+    notifications: [kAXSelectedTextChangedNotification],
+    write: { try dispatch.setAX(el, kAXSelectedTextRangeAttribute, rangeVal) },
+    matches: {
+      let actualRange = axRange(el, kAXSelectedTextRangeAttribute)
+      return actualRange?.location == location && actualRange?.length == length
+    })
+  guard verified else {
+    throw RPCError(
+      .actionFailed,
+      "AXSelectedTextRange readback did not match requested range \(location)..<\(end).")
+  }
+}
+
+func uniqueLiteralRange(of oldText: String, in text: String) throws -> NSRange {
+  guard !oldText.isEmpty else { throw RPCError(.invalidArgument, "oldText must not be empty.") }
+  // NSString uses AX's UTF-16 offsets. Comparing first and last also catches overlapping matches.
+  let source = text as NSString
+  let first = source.range(of: oldText, options: .literal)
+  guard first.location != NSNotFound else {
+    throw RPCError(.targetNotFound, "oldText was not found in the field.")
+  }
+  guard first == source.range(of: oldText, options: [.literal, .backwards]) else {
+    throw RPCError(.ambiguousTarget, "oldText matches more than once. Include more surrounding text.")
+  }
+  return first
+}
+
+@MainActor func performReplaceText(
+  _ p: Object, pid: pid_t, ref: StoredElement, dispatch: ActionDispatch
+) async throws -> Object {
+  let oldText = try p.string("oldText")
+  let newText = try p.string("newText")
+  let el = ref.el
+  guard !ref.secure, !isSecure(el) else {
+    throw RPCError(.permissionDenied, "Cannot search a secure field.")
+  }
+  guard let text = try readAX(el, kAXValueAttribute) as? String else {
+    throw RPCError(.unsupportedAction, "The field does not expose a text value.")
+  }
+  let match = try uniqueLiteralRange(of: oldText, in: text)
+  guard isSettable(el, kAXSelectedTextAttribute) else {
+    throw RPCError(.unsupportedAction, "AXSelectedText is not settable.")
+  }
+  let expected = (text as NSString).replacingCharacters(in: match, with: newText)
+  try Task.checkCancellation()
+  try await setSelectedRange(
+    location: match.location, length: match.length, pid: pid, ref: ref, dispatch: dispatch)
+  let verified = try await writeAndVerifyAX(
+    pid: pid, element: el, waitForReadback: ref.inWebArea,
+    notifications: [kAXValueChangedNotification],
+    write: {
+      guard !isSecure(el), sameValue(try readAX(el, kAXSelectedTextAttribute), oldText) else {
+        throw RPCError(.targetChanged, "Selected text no longer matches oldText.")
+      }
+      try Task.checkCancellation()
+      try dispatch.setAX(el, kAXSelectedTextAttribute, newText as CFString)
+    },
+    matches: { sameValue(axScalar(el), expected) })
+  guard verified else {
+    throw RPCError(.verificationFailed, "The field did not match the expected replacement.")
+  }
+  return [
+    "verified": true, "replacedRange": ["location": match.location, "length": match.length],
+    "newLength": newText.utf16.count,
+  ]
+}
+
 private func hasKeyFocus(_ w: NativeWindow, in app: AXUIElement) -> Bool {
   guard let key = axElement(app, kAXFocusedWindowAttribute) else { return false }
   if CFEqual(key, w.el) { return true }
@@ -1499,47 +1593,15 @@ private func actionURL(_ p: Object) throws -> URL {
     default:
       return try await performSetValue(p, pid: w.pid, ref: ref, dispatch: dispatch)
     }
+  case "replace_text":
+    return try await performReplaceText(p, pid: w.pid, ref: reference("ref"), dispatch: dispatch)
   case "set_selected_range":
     let ref = try reference("ref")
-    let el = ref.el
     let location: Int = try p.integer("location")
     let length: Int = try p.integer("length")
-    guard location >= 0, length >= 0 else {
-      throw RPCError(.invalidArgument, "Selected range location and length must be non-negative.")
-    }
-    let (end, overflow) = location.addingReportingOverflow(length)
-    guard !overflow else {
-      throw RPCError(.invalidArgument, "Selected range location + length overflows.")
-    }
-    guard isSettable(el, kAXSelectedTextRangeAttribute) else {
-      throw RPCError(.unsupportedAction, "AXSelectedTextRange is not settable.")
-    }
-    if let count = axInt(el, kAXNumberOfCharactersAttribute) {
-      guard location <= count && end <= count else {
-        throw RPCError(
-          .invalidArgument,
-          "Selected range \(location)..<\(end) is out of bounds for characterCount \(count).")
-      }
-    }
-    var range = CFRange(location: location, length: length)
-    guard let rangeVal = AXValueCreate(.cfRange, &range) else {
-      throw RPCError(.invalidArgument, "Invalid selected range.")
-    }
-    var actualRange: CFRange?
-    let verified = try await writeAndVerifyAX(
-      pid: w.pid, element: el, waitForReadback: ref.inWebArea,
-      notifications: [kAXSelectedTextChangedNotification],
-      write: { try dispatch.setAX(el, kAXSelectedTextRangeAttribute, rangeVal) },
-      matches: {
-        actualRange = axRange(el, kAXSelectedTextRangeAttribute)
-        return actualRange?.location == location && actualRange?.length == length
-      })
-    guard verified, let actual = actualRange else {
-      throw RPCError(
-        .actionFailed,
-        "AXSelectedTextRange readback did not match requested range \(location)..<\(end).")
-    }
-    return ["selectedRange": ["location": actual.location, "length": actual.length]]
+    try await setSelectedRange(
+      location: location, length: length, pid: w.pid, ref: ref, dispatch: dispatch)
+    return ["selectedRange": ["location": location, "length": length]]
   case "select_rows":
     let tableRef = try reference("ref")
     guard let prior else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }

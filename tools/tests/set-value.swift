@@ -4,6 +4,7 @@ import Foundation
 enum SetValueTest {
   @MainActor static func run() async throws {
     try checkVerifyModeParsing()
+    try checkLiteralReplacement()
     checkExactAndWebAreaNormalization()
     checkNormalizedMode()
     checkChangedMode()
@@ -46,6 +47,33 @@ enum SetValueTest {
         preconditionFailure("Expected invalidArgument for \(bad)")
       } catch let error as RPCError {
         precondition(error.code == .invalidArgument)
+      }
+    }
+  }
+
+  private static func checkLiteralReplacement() throws {
+    let text = "🦊 é e\u{301}\r\nΩ🎉\tEND"
+    let match = try uniqueLiteralRange(of: "e\u{301}\r\nΩ🎉", in: text)
+    precondition(match == NSRange(location: 5, length: 7))
+    let composed = try uniqueLiteralRange(of: "é", in: text)
+    precondition(composed == NSRange(location: 3, length: 1))
+    let literal = try uniqueLiteralRange(of: "A.*", in: "a.* A.*")
+    precondition(literal == NSRange(location: 4, length: 3))
+
+    for (source, needle, code) in [
+      ("abc", "", ErrorCode.invalidArgument),
+      ("abc", "ABC", .targetNotFound),
+      ("é", "e\u{301}", .targetNotFound),
+      ("secret secret", "secret", .ambiguousTarget),
+      ("ababa", "aba", .ambiguousTarget),
+      ("🦊🦊🦊", "🦊🦊", .ambiguousTarget),
+    ] {
+      do {
+        _ = try uniqueLiteralRange(of: needle, in: source)
+        preconditionFailure("Expected \(code.rawValue) for literal match")
+      } catch let error as RPCError {
+        precondition(error.code == code)
+        precondition(!error.message.contains("secret") && error.details == nil)
       }
     }
   }
@@ -530,6 +558,13 @@ enum SetValueTest {
         ["value": NSNumber(value: 1234)], pid: pid, ref: secureRef, dispatch: d3)
     }
     precondition(!d3.sent)
+
+    let d4 = ActionDispatch()
+    await expectError(.permissionDenied, "secure literal replacement") {
+      _ = try await performReplaceText(
+        ["oldText": "secret", "newText": ""], pid: pid, ref: secureRef, dispatch: d4)
+    }
+    precondition(!d4.sent)
   }
 
   @MainActor private static func checkWriteAndVerifyAXAsyncNativeFormatter() async throws {
