@@ -33,11 +33,12 @@ import Carbon.HIToolbox
     let frame = CGRect(x: 10, y: 20, width: 300, height: 150)
     func entry(
       _ id: CGWindowID, owner: pid_t = getpid(), onScreen: Bool = false, layer: Int = 0,
-      alpha: Double = 1, sharing: Int = 1, store: Int = 2, bounds: CGRect? = nil
+      alpha: Double = 1, sharing: Int = 1, store: Int = 2, bounds: CGRect? = nil,
+      name: String? = "Fixture"
     ) -> CGEntry {
       CGEntry(
         id: id, pid: owner, frame: bounds ?? frame, layer: layer, zOrder: 2, onScreen: onScreen,
-        name: "Fixture", alpha: alpha, sharingState: sharing, storeType: store)
+        name: name, alpha: alpha, sharingState: sharing, storeType: store)
     }
     func check(
       _ cg: CGEntry?, _ expected: String, reason: String?, minimized: Bool = false,
@@ -49,11 +50,10 @@ import Carbon.HIToolbox
         minimized: minimized, focused: false, main: false, parentWindowId: nil, parentEl: nil,
         isOnDisplay: onDisplay)
       precondition(window.visibility.rawValue == expected)
-      precondition(window.isLikelyCapturable == (reason == nil))
-      precondition(window.captureBlockReason == reason)
       let json = window.json
       precondition(json["visibility"] as? String == expected)
-      precondition(json["isLikelyCapturable"] as? Bool == window.isLikelyCapturable)
+      precondition(json["axAccessible"] as? Bool == true)
+      precondition(json["isLikelyCapturable"] as? Bool == (reason == nil))
       precondition(json["captureBlockReason"] as? String == reason)
     }
     let visible = entry(1, onScreen: true)
@@ -71,15 +71,17 @@ import Carbon.HIToolbox
       windowCaptureBlockReason(visibility: hidden, cg: visible, frame: frame, isOnDisplay: true)
         == "app_hidden")
 
-    // Only a backed, visible-layer window missing from AX and owned by a requested app qualifies.
+    // Exclude untitled backing stores even when their other CG attributes match.
     let discovery = Discovery(
       inventory: [
-        visible, entry(2), entry(3, alpha: 0), entry(4, layer: 1), entry(5, store: 0),
+        visible, entry(2, name: " Fixture\n"), entry(3, alpha: 0), entry(4, layer: 1), entry(5, store: 0),
         entry(6, bounds: .zero), entry(7, owner: Int32.max), entry(8),
+        entry(9, name: nil), entry(10, name: ""), entry(11, name: " \t\n"),
       ], displays: [ActiveDisplay(id: 42, bounds: frame)])
     let records = discovery.offSpaceCGWindows(apps: [app], existingWindowIds: [8])
     precondition(records.count == 1 && records[0]["windowId"] as? CGWindowID == 2)
     let offSpace = records[0]
+    precondition(offSpace["title"] as? String == "Fixture")
     precondition(offSpace["displayId"] as? CGDirectDisplayID == 42)
     precondition(offSpace["visibility"] as? String == "off_space")
     precondition(offSpace["isLikelyOffSpace"] as? Bool == true)

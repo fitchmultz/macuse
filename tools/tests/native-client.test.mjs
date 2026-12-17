@@ -1,16 +1,14 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import fs, { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
-import { registerHooks, syncBuiltinESMExports } from "node:module";
+import { mkdtemp, rm } from "node:fs/promises";
+import { registerHooks } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { PassThrough } from "node:stream";
 import nodeTest from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { isObject } from "../../lib/guards.mjs";
-import { takeTransferredImageBytes } from "../../lib/image-save.mjs";
 import {
   connectDaemon,
   daemonSocketPath,
@@ -22,7 +20,6 @@ import {
   gates,
   methods,
   mockHelperBundle,
-  screenshotData,
   sessions,
   launchHelperSession as launchFixture,
 } from "./native-stream-fixture.mjs";
@@ -116,251 +113,34 @@ const waitInput = {
   condition: { kind: "window_title", text: "ready", matchMode: "exact" },
 };
 
-/** @param {import("node:test").TestContext} t @param {string[] | undefined} capabilities */
-async function imageSocket(t, capabilities) {
-  const input = new PassThrough();
-  const output = new PassThrough();
-  const frames = createInterface({ input: output })[Symbol.asyncIterator]();
-  launchHelperSession.mock.mockImplementationOnce(async () => {
-    input.write(JSON.stringify({ hello: true, pid: 4242, capabilities }) + "\n");
-    return {
-      input,
-      output,
-      transport: "socket",
-      sharedDaemon: true,
-      setReferenced: () => undefined,
-      close: async () => {
-        input.end();
-        output.end();
-      },
-    };
-  });
-  const client = await sharedClient();
-  t.after(() => client.stop());
-  const next = async () => {
-    const frame = await frames.next();
-    assert.equal(frame.done, false);
-    const request = /** @type {unknown} */ (JSON.parse(frame.value));
-    assert.ok(isObject(request));
-    return request;
-  };
-  /** @param {unknown} id @param {unknown} result */
-  const reply = (id, result) => input.write(JSON.stringify({ id, ok: true, result }) + "\n");
-  return { client, next, reply, input };
+/** @param {string} appPath */
+async function openDaemon(appPath) {
+  const socket = await connectDaemon(daemonSocketPath(appPath), new AbortController().signal);
+  assert.ok(socket);
+  return { ...socket, transport: "socket", sharedDaemon: true };
 }
-
-nodeTest(
-  "socket image transfers preserve inline replies and hand off the original bytes",
-  async (t) => {
-    const { client, next, reply } = await imageSocket(t, ["image_file_v1"]);
-    const bytes = Buffer.from(screenshotData, "base64");
-    const metadata = { mimeType: "image/png", width: 1, height: 1, bytes: bytes.length };
-    const imageTransferFile = "file..png";
-    const uid = process.getuid?.();
-    assert.ok(uid !== undefined);
-    const dirs = new Set();
-    for (const [method, request] of Object.entries({
-      observe: { windowId: 7, screenshot: true },
-      wait: { ...waitInput, ocr: true },
-      act: { windowId: 7, screenshotAfter: true },
-      screenshot: { windowId: 7 },
-    })) {
-      const call = client.call(method, request);
-      const { id, params, imageStagingDir: dir } = await next();
-      assert.deepEqual(params, request);
-      assert.ok(typeof dir === "string");
-      assert.equal(dirname(dir), join(tmpdir(), `macuse-xfer-${uid}`));
-      assert.equal((await stat(dir)).mode & 0o777, 0o700);
-      assert.ok(!dirs.has(dir));
-      dirs.add(dir);
-      await writeFile(join(dir, imageTransferFile), bytes);
-      const image = { ...metadata, imageTransferFile };
-      reply(id, method === "screenshot" ? image : { screenshot: image });
-      const result = await call;
-      assert.ok(isObject(result));
-      const screenshot = method === "screenshot" ? result : result.screenshot;
-      assert.deepEqual(screenshot, { ...metadata, base64: screenshotData });
-      assert.deepEqual(takeTransferredImageBytes(screenshot), bytes);
-      assert.equal(takeTransferredImageBytes(screenshot), undefined);
-      await assert.rejects(stat(dir), { code: "ENOENT" });
-    }
-    const list = client.call("list");
-    const request = await next();
-    assert.ok(!("imageStagingDir" in request));
-    reply(request.id, {});
-    await list;
-  },
-);
 
 nodeTest(
   "a queued action snapshots nested parameters and capture settings at call time",
   async (t) => {
-    const { client, next, reply } = await imageSocket(t, ["image_file_v1"]);
+    await listeningDaemon(t);
+    launchHelperSession.mock.mockImplementationOnce(openDaemon);
+    const client = await sharedClient();
+    t.after(() => client.stop());
     const first = client.call("list");
-    const frame = await next();
     const key = { type: "key", key: "a" };
     const params = { actions: [key], screenshotAfter: false };
     const call = client.call("act", params);
     key.key = "b";
     params.actions.push(key);
     params.screenshotAfter = true;
-    reply(frame.id, {});
     await first;
-    const request = await next();
-    reply(request.id, {});
-    await call;
-    assert.deepEqual(request.params, {
+    assert.deepEqual(await call, {
       actions: [{ type: "key", key: "a" }],
       screenshotAfter: false,
     });
-    assert.ok(!("imageStagingDir" in request));
   },
 );
-
-nodeTest(
-  "image-free requests skip staging and unavailable staging falls back to inline",
-  async (t) => {
-    const { client, next, reply } = await imageSocket(t, ["image_file_v1"]);
-    const denied = t.mock.method(fs, "mkdir", async () => {
-      throw Object.assign(new Error("Permission denied"), { code: "EACCES" });
-    });
-    syncBuiltinESMExports();
-    t.after(() => {
-      denied.mock.restore();
-      syncBuiltinESMExports();
-    });
-    for (const [method, params] of Object.entries({
-      act: { actions: [{ type: "key", key: "a" }] },
-      observe: { windowId: 7 },
-      wait: waitInput,
-    })) {
-      const call = client.call(method, params);
-      const request = await Promise.race([next(), call.then(() => assert.fail("Missing frame"))]);
-      assert.ok(!("imageStagingDir" in request));
-      reply(request.id, { dispatched: true });
-      assert.deepEqual(await call, { dispatched: true });
-    }
-    assert.equal(denied.mock.callCount(), 0);
-    const call = client.call("act", { screenshotAfter: true });
-    const request = await Promise.race([next(), call.then(() => assert.fail("Missing frame"))]);
-    assert.equal(denied.mock.callCount(), 1);
-    assert.ok(!("imageStagingDir" in request));
-    const screenshot = { base64: screenshotData, mimeType: "image/png" };
-    reply(request.id, { screenshot });
-    assert.deepEqual(await call, { screenshot });
-  },
-);
-
-nodeTest(
-  "implicit captures request staging even without an explicit screenshot flag",
-  async (t) => {
-    const { client, next, reply } = await imageSocket(t, ["image_file_v1"]);
-    for (const [method, requests] of Object.entries({
-      observe: [
-        { scope: "display" },
-        { displayId: 7 },
-        { annotate: true },
-        { cropRef: "e2" },
-        { ocr: true },
-      ],
-      act: [
-        { ocrAfter: true },
-        { observeOptions: { annotate: true } },
-        { observeOptions: { cropRef: "e2" } },
-      ],
-      wait: [{ saveImagePath: "capture.png" }],
-    })) {
-      for (const params of requests) {
-        const call = client.call(method, params);
-        const request = await next();
-        reply(request.id, {});
-        await call;
-        assert.equal(typeof request.imageStagingDir, "string", JSON.stringify(params));
-      }
-    }
-  },
-);
-
-nodeTest("missing or invalid staged screenshots preserve the confirmed action", async (t) => {
-  const { client, next, reply } = await imageSocket(t, ["image_file_v1"]);
-  const confirmed = {
-    completedCount: 1,
-    steps: [{ type: "press", status: "ok", dispatched: true }],
-    dispatched: true,
-    focusChanged: true,
-  };
-  for (const imageTransferFile of ["missing.png", "../outside.png"]) {
-    const call = client.call("act", { screenshotAfter: true });
-    const { id, imageStagingDir: dir } = await next();
-    assert.ok(typeof dir === "string");
-    const screenshot = { mimeType: "image/png" };
-    reply(id, {
-      ...confirmed,
-      screenshot: { ...screenshot, imageTransferFile },
-      observationAfter: { snapshotId: "s", screenshot },
-    });
-    const result = await call;
-    assert.ok(isObject(result) && isObject(result.observationError));
-    assert.equal(result.observationError.code, "capture_unavailable");
-    assert.ok(typeof result.observationError.message === "string");
-    assert.match(result.observationError.message, /ENOENT|Invalid screenshot transfer filename/u);
-    assert.deepEqual(result, {
-      ...confirmed,
-      observationAfter: { snapshotId: "s" },
-      observationError: result.observationError,
-    });
-    await assert.rejects(stat(dir), { code: "ENOENT" });
-  }
-});
-
-nodeTest("sockets without image_file_v1 keep the inline protocol", async (t) => {
-  const { client, next, reply } = await imageSocket(t, undefined);
-  const call = client.call("observe", { screenshot: true });
-  const request = await next();
-  assert.ok(!("imageStagingDir" in request));
-  const screenshot = { base64: screenshotData, mimeType: "image/png" };
-  reply(request.id, { screenshot });
-  assert.deepEqual(await call, { screenshot });
-});
-
-nodeTest("invalid image transfer paths are rejected and staging is cleaned", async (t) => {
-  const { client, next, reply } = await imageSocket(t, ["image_file_v1"]);
-  for (const imageTransferFile of [".", "..", "../outside.png", "dir/file", "dir\\file"]) {
-    const call = client.call("observe", { screenshot: true });
-    const { id, imageStagingDir: dir } = await next();
-    assert.ok(typeof dir === "string");
-    reply(id, { screenshot: { imageTransferFile } });
-    await assert.rejects(call, /Invalid screenshot transfer filename/u);
-    await assert.rejects(stat(dir), { code: "ENOENT" });
-  }
-});
-
-nodeTest("aborted and disconnected transfers clean up and drain late replies", async (t) => {
-  const { client, next, reply, input } = await imageSocket(t, ["image_file_v1"]);
-  const controller = new AbortController();
-  const call = client.call(
-    "wait",
-    { ...waitInput, screenshot: true },
-    { signal: controller.signal },
-  );
-  const { id, imageStagingDir: dir } = await next();
-  assert.ok(typeof dir === "string");
-  await writeFile(join(dir, "frame.png"), "in progress");
-  controller.abort();
-  await assert.rejects(call, { code: "unknown_outcome" });
-  assert.deepEqual(await next(), { cancel: id });
-  await assert.rejects(stat(dir), { code: "ENOENT" });
-  reply(id, { screenshot: { imageTransferFile: "frame.png" } });
-  const list = client.call("list");
-  reply((await next()).id, { windows: [] });
-  assert.deepEqual(await list, { windows: [] });
-  const lost = client.call("observe", { screenshot: true });
-  const { imageStagingDir } = await next();
-  assert.ok(typeof imageStagingDir === "string");
-  input.end();
-  await assert.rejects(lost, { code: "unknown_outcome" });
-  await assert.rejects(stat(imageStagingDir), { code: "ENOENT" });
-});
 
 nodeTest(
   "tool sessions opt into first-use prompts; diagnostics and unattended runs do not",
@@ -573,12 +353,7 @@ nodeTest(
   "permission prompts are scoped to each client's requests on the same daemon",
   async (t) => {
     await listeningDaemon(t);
-    const open = async (/** @type {string} */ appPath) => {
-      const socket = await connectDaemon(daemonSocketPath(appPath), new AbortController().signal);
-      assert.ok(socket);
-      return { ...socket, transport: "socket", sharedDaemon: true };
-    };
-    launchHelperSession.mock.mockImplementation(open);
+    launchHelperSession.mock.mockImplementation(openDaemon);
     t.after(() => launchHelperSession.mock.restore());
     const interactive = await sharedClient({ promptOnFirstUse: true });
     const unattended = await sharedClient({ promptOnFirstUse: false });

@@ -45,14 +45,31 @@ async function runStdioRpc(binary, requests) {
   return responses;
 }
 
+/** @param {unknown} window @param {boolean} includeOffSpace */
+function checkListedWindow(window, includeOffSpace) {
+  assert.ok(isObject(window));
+  assert.equal(typeof window.visibility, "string");
+  assert.equal(typeof window.isLikelyCapturable, "boolean");
+  assert.equal(typeof window.axAccessible, "boolean");
+  if (!includeOffSpace) {
+    assert.equal(window.axAccessible, true);
+    assert.notEqual(window.visibility, "off_space");
+  } else if (window.axAccessible === false) {
+    assert.ok(typeof window.title === "string" && window.title.trim().length > 0);
+    assert.ok(window.visibility === "off_space" || window.visibility === "app_hidden");
+    assert.equal(window.isLikelyCapturable, false);
+    assert.equal(window.captureBlockReason, window.visibility);
+  }
+}
+
 /** @param {string} binary */
 async function checkWindowInventory(binary) {
-  const options = [false, true];
+  const options = [{}, { includeOffSpace: true }];
   const [status, ...responses] = await runStdioRpc(binary, [
     { method: "list", params: { includeApps: false, includeWindows: false } },
-    ...options.map((includeOffSpace) => ({
+    ...options.map((option) => ({
       method: "list",
-      params: { kind: "windows", includeOffSpace, promptOnFirstUse: false },
+      params: { kind: "windows", promptOnFirstUse: false, ...option },
     })),
   ]);
   const report = status?.result;
@@ -66,14 +83,7 @@ async function checkWindowInventory(binary) {
     assert.equal(ok, true);
     assert.ok(isObject(result) && Array.isArray(result.windows));
     for (const window of /** @type {unknown[]} */ (result.windows)) {
-      assert.ok(isObject(window));
-      assert.equal(typeof window.visibility, "string");
-      assert.equal(typeof window.isLikelyCapturable, "boolean");
-      assert.equal(typeof window.axAccessible, "boolean");
-      if (options[index] === false) {
-        assert.equal(window.axAccessible, true);
-        assert.notEqual(window.visibility, "off_space");
-      }
+      checkListedWindow(window, options[index]?.includeOffSpace === true);
     }
   }
 }
@@ -102,7 +112,6 @@ async function checkDaemon(binary) {
     assert.equal(hello.hello, true);
     assert.equal(hello.daemon, true);
     assert.equal(hello.transport, "socket");
-    assert.ok(Array.isArray(hello.capabilities) && hello.capabilities.includes("image_file_v1"));
     assert.equal(hello.pid, child.pid);
     assert.equal(typeof hello.buildTag, "string");
     assert.deepEqual(await readSecond(), hello);

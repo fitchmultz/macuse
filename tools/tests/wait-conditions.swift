@@ -1,7 +1,7 @@
 import AppKit
 
 @MainActor func observe(
-  _ p: Object, _ store: SnapshotStore, pinned: NativeWindow? = nil, stagingDir: String? = nil
+  _ p: Object, _ store: SnapshotStore, pinned: NativeWindow? = nil
 ) async throws -> PendingObservation {
   PendingObservation(fields: [:], snapshot: nil)
 }
@@ -667,25 +667,29 @@ enum WaitConditionsTest {
     let id: CGWindowID = 77
     var target: Object = ["windowId": id, "pid": pid]
     var state = WindowWaitState()
-    for details: Object in [["visibility": "off_space"], ["visibility": "hidden"]] {
-      let probe = try await windowWaitProbe(
-        target: &target, branches: branches, state: &state, deadline: nil,
-        resolveWindow: { _, _, _ in throw RPCError(.targetNotFound, "Not exposed by AX", details) },
-        pinnedWindow: { _ in preconditionFailure("Visibility already confirms existence") })
-      precondition(!probe.matched && probe.watchLifecycle)
-    }
-    let offSpace = CGEntry(
-      id: id, pid: pid, frame: .zero, layer: 0, zOrder: nil, onScreen: false, name: nil)
-    for entry in [offSpace, nil] {
-      let probe = try await windowWaitProbe(
-        target: &target, branches: branches, state: &state, deadline: nil,
-        resolveWindow: { _, _, _ in throw RPCError(.targetNotFound, "No AX match") },
-        pinnedWindow: { windowId in
-          precondition(!Thread.isMainThread && windowId == id)
-          return entry
-        })
-      precondition(probe.matched == (entry == nil))
-    }
+    // NSWindow.orderOut can leave a titled layer-zero CG window after AX stops exposing it.
+    let frame = CGRect(x: 10, y: 20, width: 300, height: 150)
+    let orderedOut = CGEntry(
+      id: id, pid: pid, frame: frame, layer: 0, zOrder: nil, onScreen: false, name: "Closed",
+      storeType: 2)
+    let discovery = Discovery(
+      inventory: [orderedOut], displays: [ActiveDisplay(id: 42, bounds: frame)])
+    let records = discovery.offSpaceCGWindows(apps: [NativeApp(pid: pid)], existingWindowIds: [])
+    precondition(records.count == 1 && records[0]["visibility"] as? String == "off_space")
+    let probe = try await windowWaitProbe(
+      target: &target, branches: branches, state: &state, deadline: nil,
+      resolveWindow: { _, _, _ in throw RPCError(.targetNotFound, "Not exposed by AX", records[0]) },
+      pinnedWindow: { $0 == id ? orderedOut : nil })
+    precondition(probe.matched && probe.observation["window"] is NSNull)
+    // Conversely, a visibly on-screen pinned window must NOT satisfy window_absent even if AX misses it.
+    let stillVisible = CGEntry(
+      id: id, pid: pid, frame: frame, layer: 0, zOrder: 0, onScreen: true, name: "Open",
+      storeType: 2)
+    let openProbe = try await windowWaitProbe(
+      target: &target, branches: branches, state: &state, deadline: nil,
+      resolveWindow: { _, _, _ in throw RPCError(.targetNotFound, "Missing from AX") },
+      pinnedWindow: { $0 == id ? stillVisible : nil })
+    precondition(!openProbe.matched)
   }
 
   private static func checkMultiPredicateSurfaceEvaluation() throws {

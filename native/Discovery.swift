@@ -298,48 +298,49 @@ struct NativeWindow {
       minimized: minimized, isAppHidden: isAppHidden, cg: cg, frame: frame, isOnDisplay: isOnDisplay)
   }
   var isLikelyOffSpace: Bool { visibility == .offSpace }
-  var isLikelyCapturable: Bool {
-    visibility == .onScreen && (frame?.isMeasurable ?? false) && (cg?.sharingState != 0)
-  }
-  var captureBlockReason: String? {
-    windowCaptureBlockReason(
-      visibility: visibility, cg: cg, frame: frame, isOnDisplay: isOnDisplay)
-  }
   var candidate: Object {
-    [
-      "windowId": nullable(id), "pid": pid, "title": nullable(title),
-      "document": nullable(document),
-      "isFocused": focused, "isMain": main, "isMinimized": minimized,
-    ]
+    json.filter {
+      ["windowId", "pid", "title", "document", "isFocused", "isMain", "isMinimized"].contains($0.key)
+    }
   }
   var json: Object {
-    let vis = visibility
-    var out = candidate.merging([
-      "processBirthToken": birth, "appName": nullable(app.localizedName),
-      "bundleId": nullable(app.bundleIdentifier),
-      "role": nullable(role),
-      "subrole": nullable(subrole),
-      "frame": nullable(frame?.json), "isOnScreen": nullable(cg?.onScreen),
-      "zOrder": nullable(cg?.zOrder), "layer": nullable(cg?.layer),
-      "isFrontmostApp": pid == NSWorkspace.shared.frontmostApplication?.processIdentifier,
-      "parentWindowId": nullable(parentWindowId),
-      "isAppHidden": isAppHidden,
-      "isOnDisplay": isOnDisplay,
-      "visibility": vis.rawValue,
-      "isLikelyOffSpace": vis == .offSpace,
-      "isLikelyCapturable": self.isLikelyCapturable,
-      "axAccessible": true,
-    ]) { a, _ in a }
-    if let fullScreen { out["isFullScreen"] = fullScreen }
-    if let alpha = cg?.alpha { out["alpha"] = alpha }
-    if let displayId { out["displayId"] = displayId }
-    if let reason = windowCaptureBlockReason(
-      visibility: vis, cg: cg, frame: frame, isOnDisplay: isOnDisplay)
-    {
-      out["captureBlockReason"] = reason
-    }
-    return out
+    windowRecordJSON(
+      app: app, birth: birth, id: id, cg: cg, title: title, frame: frame,
+      displayId: displayId, isOnDisplay: isOnDisplay,
+      frontmostPid: NSWorkspace.shared.frontmostApplication?.processIdentifier, ax: self)
   }
+}
+
+private func windowRecordJSON(
+  app: NativeApp, birth: String?, id: CGWindowID?, cg: CGEntry?, title: String?, frame: CGRect?,
+  displayId: CGDirectDisplayID?, isOnDisplay: Bool, frontmostPid: pid_t?, ax: NativeWindow?
+) -> Object {
+  let hidden = app.running?.isHidden ?? false
+  let minimized = ax?.minimized ?? false
+  let visibility = classifyWindowVisibility(
+    minimized: minimized, isAppHidden: hidden, cg: cg, frame: frame, isOnDisplay: isOnDisplay)
+  let reason = windowCaptureBlockReason(
+    visibility: visibility, cg: cg, frame: frame, isOnDisplay: isOnDisplay)
+  var out: Object = [
+    "windowId": nullable(id), "pid": app.processIdentifier, "title": nullable(title),
+    "document": nullable(ax?.document), "isFocused": ax?.focused ?? false,
+    "isMain": ax?.main ?? false, "isMinimized": minimized,
+    "processBirthToken": nullable(birth), "appName": nullable(app.localizedName),
+    "bundleId": nullable(app.bundleIdentifier),
+    "role": ax == nil ? kAXWindowRole : nullable(ax?.role), "subrole": nullable(ax?.subrole),
+    "frame": nullable(frame?.json), "isOnScreen": nullable(cg?.onScreen),
+    "zOrder": nullable(cg?.zOrder), "layer": nullable(cg?.layer),
+    "isFrontmostApp": app.processIdentifier == frontmostPid,
+    "parentWindowId": nullable(ax?.parentWindowId), "isAppHidden": hidden,
+    "isOnDisplay": isOnDisplay, "visibility": visibility.rawValue,
+    "isLikelyOffSpace": visibility == .offSpace,
+    "isLikelyCapturable": visibility == .onScreen && reason == nil, "axAccessible": ax != nil,
+  ]
+  if let fullScreen = ax?.fullScreen { out["isFullScreen"] = fullScreen }
+  if let alpha = cg?.alpha { out["alpha"] = alpha }
+  if let displayId { out["displayId"] = displayId }
+  if let reason { out["captureBlockReason"] = reason }
+  return out
 }
 
 func sameWindow(_ live: NativeWindow, _ pinned: NativeWindow) -> Bool {
@@ -814,6 +815,9 @@ final class Discovery {
         (entry.storeType ?? 0) != 0,
         let app = appsByPid[entry.pid]
       else { continue }
+      guard let rawTitle = entry.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !rawTitle.isEmpty
+      else { continue }
       let birth: String?
       if let cached = birthTokens[entry.pid] {
         birth = cached
@@ -822,45 +826,12 @@ final class Discovery {
         birthTokens[entry.pid] = token
         birth = token
       }
-      let isAppHidden = app.running?.isHidden ?? false
       let placement = displayPlacement(for: entry.frame, displays: cachedDisplays)
-      let vis = classifyWindowVisibility(
-        minimized: false, isAppHidden: isAppHidden, cg: entry, frame: entry.frame,
-        isOnDisplay: placement.isOnDisplay)
-      var record: Object = [
-        "windowId": entry.id,
-        "pid": entry.pid,
-        "title": nullable(entry.name),
-        "document": NSNull(),
-        "isFocused": false,
-        "isMain": false,
-        "isMinimized": false,
-        "processBirthToken": nullable(birth),
-        "appName": nullable(app.localizedName),
-        "bundleId": nullable(app.bundleIdentifier),
-        "role": kAXWindowRole,
-        "subrole": NSNull(),
-        "frame": entry.frame.json,
-        "isOnScreen": false,
-        "zOrder": nullable(entry.zOrder),
-        "layer": entry.layer,
-        "isFrontmostApp": entry.pid == frontmostPid,
-        "parentWindowId": NSNull(),
-        "isAppHidden": isAppHidden,
-        "alpha": entry.alpha,
-        "isOnDisplay": placement.isOnDisplay,
-        "visibility": vis.rawValue,
-        "isLikelyOffSpace": vis == .offSpace,
-        "isLikelyCapturable": false,
-        "axAccessible": false,
-      ]
-      if let displayId = placement.displayId { record["displayId"] = displayId }
-      if let reason = windowCaptureBlockReason(
-        visibility: vis, cg: entry, frame: entry.frame, isOnDisplay: placement.isOnDisplay)
-      {
-        record["captureBlockReason"] = reason
-      }
-      records.append(record)
+      records.append(
+        windowRecordJSON(
+          app: app, birth: birth, id: entry.id, cg: entry, title: rawTitle, frame: entry.frame,
+          displayId: placement.displayId, isOnDisplay: placement.isOnDisplay,
+          frontmostPid: frontmostPid, ax: nil))
     }
     return records
   }
@@ -975,7 +946,7 @@ final class Discovery {
           isOnDisplay: placement.isOnDisplay)
         throw RPCError(
           .targetNotFound,
-          "Window #\(id) is on another Space or in a hidden app and not currently exposed via Accessibility; activate its app or switch Spaces first.",
+          "Window #\(id) is not currently exposed via Accessibility (it may be closed/ordered-out, hidden, or on another Space).",
           ["windowId": id, "pid": entry.pid, "visibility": vis.rawValue])
       }
       throw RPCError(.targetNotFound, "No matching window. Use list to inspect windows.")
