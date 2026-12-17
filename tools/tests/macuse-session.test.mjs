@@ -410,7 +410,7 @@ nodeTest("output schemas distinguish window IDs and element refs across observat
   const window = { ...target, title: null, browser: {} };
   const element = { role: "AXButton", enabled: null, title: null, identifier: null, frame: {} };
   const observation = { window, elements: [{ ...element, ref: "e2" }], snapshotId: "s" };
-  const act = { ...target, action: press, observeAfter: true };
+  const act = { ...target, ...pressRequest, observeAfter: true };
   const wait = { ...target, condition: { kind: "element_present", role: "AXButton" } };
   const match = { matched: true, observation: { ...observation, element } };
   const miss = { matched: false, observation: { window: null, element: null } };
@@ -421,8 +421,8 @@ nodeTest("output schemas distinguish window IDs and element refs across observat
     ["macuse_list", {}, { windows: [{ windowId: null }] }, { windows: [badWindow] }],
     ["macuse_observe", target, observation, badTree],
     ["macuse_act", act, observation, { window: badWindow }],
-    ["macuse_wait", wait, match, { observation: badTree }],
-    ["macuse_wait", wait, miss, { observation: { element: badElement } }],
+    ["macuse_wait", wait, match, { observation: { ...match.observation, ...badTree } }],
+    ["macuse_wait", wait, miss, { observation: { ...miss.observation, element: badElement } }],
   ])) {
     const spec = toolByName.get(name);
     assert.ok(spec);
