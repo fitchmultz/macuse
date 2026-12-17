@@ -96,6 +96,44 @@ private func checkAX(_ rc: AXError, _ label: String) throws {
   }
   throw RPCError(code, "\(label) returned AX error \(rc.rawValue).")
 }
+private enum KeyboardStep {
+  case passthrough, targeted, dependent, other
+
+  init(_ kind: String, _ action: Object) {
+    if kind == "sleep" || (kind == "key" && systemKeyCode(action) != nil) {
+      self = .passthrough
+    } else if kind == "key" || kind == "type" || kind == "paste" {
+      self = action["ref"] == nil ? .dependent : .targeted
+    } else {
+      self = .other
+    }
+  }
+}
+
+/// Only an uninterrupted keyboard sequence inherits a live ref's attached window.
+struct KeyboardRecipient {
+  private var child: NativeWindow?
+
+  mutating func followUp(
+    _ kind: String, _ action: Object, liveChild: NativeWindow?,
+    resolve: (String) throws -> NativeWindow
+  ) throws -> NativeWindow? {
+    switch KeyboardStep(kind, action) {
+    case .passthrough: break
+    case .targeted: child = liveChild
+    case .other: child = nil
+    case .dependent:
+      guard let child, let role = child.role else { return nil }
+      let live = try resolve(role)
+      guard sameWindow(live, child), live.parentEl == child.parentEl,
+        child.document == nil || live.document == child.document
+      else { throw RPCError(.targetChanged, "Attached \(role) changed before keyboard input.") }
+      return live
+    }
+    return nil
+  }
+}
+
 final class ActionDispatch {
   var sent = false
   var liveDeadline: ContinuousClock.Instant?
@@ -125,12 +163,8 @@ final class ActionDispatch {
 
   init(following actions: ArraySlice<(String, Object)> = []) {
     // An unreferenced keyboard action uses the focus established by the preceding input.
-    let next = actions.first { kind, action in
-      kind != "sleep" && !(kind == "key" && systemKeyCode(action) != nil)
-    }
-    needsKeyboardRecipient = next.map { kind, action in
-      (kind == "key" || kind == "type" || kind == "paste") && action["ref"] == nil
-    } ?? false
+    let next = actions.lazy.map { KeyboardStep($0.0, $0.1) }.first { $0 != .passthrough }
+    needsKeyboardRecipient = next == .dependent
   }
 }
 func sameValue(_ a: Any?, _ b: Any?) -> Bool {
@@ -1703,7 +1737,8 @@ private func actionURL(_ p: Object) throws -> URL {
 
 @MainActor func dispatchAction(
   _ kind: String, _ p: Object, _ w: NativeWindow?, _ store: SnapshotStore, _ dispatch: ActionDispatch,
-  liveElement: StoredElement? = nil, requestDeadline: DispatchTime? = nil, onElement: (AXUIElement) -> Void
+  liveElement: StoredElement? = nil, keyboardChild: NativeWindow? = nil,
+  requestDeadline: DispatchTime? = nil, onElement: (AXUIElement) -> Void
 ) async throws -> Object {
   let allow = try p.flag("allowFocus", true)
   if !allow {
@@ -1771,7 +1806,7 @@ private func actionURL(_ p: Object) throws -> URL {
       menuBar: prior?.menuBar != nil)
   case "type", "key", "paste":
     let ref = try p["ref"].map { _ in try reference("ref") }
-    return try await keyboard(kind, p, dispatch, window: w, ref: ref)
+    return try await keyboard(kind, p, dispatch, window: keyboardChild ?? w, ref: ref)
   default: break
   }
   guard let w else { throw RPCError(.invalidArgument, "Action needs an exact window target.") }

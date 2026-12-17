@@ -272,6 +272,7 @@ private let actionChanges =
       "focusChanged": nullable(change?.any), "userFocusChanged": nullable(change?.user),
     ]
   }
+  var keyboardRecipient = KeyboardRecipient()
   for ((kind, action), liveRef) in zip(typedActions, liveRefs) {
     try Task.checkCancellation()
     let dispatch = ActionDispatch(following: typedActions.dropFirst(steps.count + 1))
@@ -332,7 +333,13 @@ private let actionChanges =
           w = live
           pinned = live
         }
-        if let w, let pinned {
+        // Keep snapshot validation and subsequent actions pinned to the parent.
+        let keyboardChild = try keyboardRecipient.followUp(
+          kind, action, liveChild: liveRef?.childRole == nil ? nil : w
+        ) { role in
+          try Discovery().resolveWindow(target, childRole: role)
+        }
+        if let w = keyboardChild ?? w, let pinned {
           pid = w.pid
           target["pid"] = pinned.pid
           target["windowId"] = pinned.id
@@ -340,7 +347,8 @@ private let actionChanges =
         }
         before = focusState(pid)
         details = try await dispatchAction(
-          kind, action, w, store, dispatch, liveElement: liveElement, requestDeadline: requestDeadline
+          kind, action, w, store, dispatch, liveElement: liveElement, keyboardChild: keyboardChild,
+          requestDeadline: requestDeadline
         ) { el in
           if let w, wake != nil { arm(w.pid, [el]) }
         }

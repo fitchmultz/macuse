@@ -8,6 +8,7 @@ enum SetValueTest {
     try checkAutomaticSelectionText()
     try checkSelectionWrite()
     checkKeyboardRecipient()
+    try checkChildKeyboardRecipient()
     checkExactAndWebAreaNormalization()
     checkNormalizedMode()
     checkChangedMode()
@@ -163,6 +164,50 @@ enum SetValueTest {
     precondition(!ActionDispatch(following: [media]).needsKeyboardRecipient)
     precondition(ActionDispatch(following: [media, enter]).needsKeyboardRecipient)
     precondition(!ActionDispatch(following: [("click", ["ref": "e2"]), enter]).needsKeyboardRecipient)
+  }
+
+  private static func checkChildKeyboardRecipient() throws {
+    let parent = AXUIElementCreateApplication(getpid())
+    let field = AXUIElementCreateSystemWide()
+    func sheet(id: CGWindowID = 42, element: AXUIElement = field, owner: AXUIElement = parent)
+      -> NativeWindow
+    {
+      NativeWindow(
+        app: NativeApp(pid: getpid()), birth: "fixture", el: element, id: id, cg: nil,
+        role: kAXSheetRole, title: nil, document: nil, frame: nil, minimized: false, focused: false,
+        main: false, parentWindowId: 1, parentEl: owner)
+    }
+    var recipient = KeyboardRecipient()
+    let original = sheet()
+    let target: Object = ["ref": ["childRole": kAXSheetRole, "role": kAXTextFieldRole]]
+    func step(_ kind: String, _ action: Object, child: NativeWindow? = nil) throws -> NativeWindow? {
+      try recipient.followUp(kind, action, liveChild: child) { role in
+        precondition(role == kAXSheetRole)
+        return sheet()
+      }
+    }
+    let first = try step("type", target, child: original)
+    let sleep = try step("sleep", ["ms": 70])
+    let media = try step("key", ["key": "volume_up"])
+    precondition(first == nil && sleep == nil && media == nil)
+    for kind in ["type", "key", "paste"] {
+      let next = try step(kind, [:])
+      precondition(next.map { sameWindow($0, original) } == true)
+    }
+    for replacement in [sheet(id: 43), sheet(element: parent), sheet(owner: field)] {
+      do {
+        _ = try recipient.followUp("key", ["key": "return"], liveChild: nil) { _ in replacement }
+        preconditionFailure("A changed or detached sheet must not receive dependent input")
+      } catch let error as RPCError {
+        precondition(error.code == .targetChanged)
+      }
+    }
+    for (kind, action) in [("click", target), ("type", ["ref": "e2"])] {
+      _ = try step("paste", target, child: original)
+      _ = try step(kind, action)
+      let next = try step("key", ["key": "return"])
+      precondition(next == nil)
+    }
   }
 
   private static func checkExactAndWebAreaNormalization() {
