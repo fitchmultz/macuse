@@ -221,6 +221,47 @@ nodeTest("row selection, drag endpoints and waits stay snapshot-based", () => {
   );
 });
 
+nodeTest("missing drag snapshots refuse the batch before a live press can dispatch", async () => {
+  const { session, calls } = fixture({});
+  const save = { type: "press", ref: { role: "AXButton", text: "Save" } };
+  for (const [drag, expected] of /** @type {const} */ ([
+    [{ fromRef: "e1", toX: 3, toY: 4 }, /actions\[1\]\.fromRef.*snapshotId/u],
+    [{ fromRef: "e1", toRef: "e2", toSnapshotId: "dest" }, /fromRef.*snapshotId/u],
+    [{ fromX: 1, fromY: 2, toRef: "e2" }, /actions\[1\]\.toRef.*snapshotId.*toSnapshotId/u],
+    [{ fromX: 1, fromY: 2, toWindowId: 8, toRef: "e2", toSnapshotId: "" }, /toRef.*toSnapshotId/u],
+  ])) {
+    const result = assertStructured(
+      await session.callTool("macuse_act", {
+        windowId: 7,
+        actions: [save, { type: "drag", ...drag }],
+      }),
+    );
+    assert.equal(result.outcome, "not_dispatched");
+    assert.equal(result.dispatched, false);
+    assert.match(result.error?.message ?? "", expected);
+  }
+  assert.deepEqual(calls, []);
+});
+
+nodeTest(
+  "drag endpoints can share a window or surface snapshot or use a destination snapshot",
+  async () => {
+    const { session, calls } = fixture({});
+    const drag = { type: "drag", fromRef: "e1", toRef: "e2" };
+    const destination = { toWindowId: 8, toSnapshotId: "dest" };
+    for (const params of [
+      { windowId: 7, snapshotId: "source", actions: [drag] },
+      { snapshotId: "surface", actions: [drag] },
+      { windowId: 7, snapshotId: "source", actions: [{ ...drag, ...destination }] },
+      { windowId: 7, actions: [{ type: "drag", fromX: 1, fromY: 2, toRef: "e2", ...destination }] },
+    ]) {
+      const result = await session.callTool("macuse_act", params);
+      assert.equal(result.isError, false, JSON.stringify(result.content));
+      assert.deepEqual(calls.at(-1)?.params, { ...actionDefaults, ...params });
+    }
+  },
+);
+
 nodeTest("validation snapshots nested input before a queued call can be changed", async () => {
   const { session, calls } = fixture({});
   const input = { condition: { kind: "window_title", text: "Original" } };
