@@ -2203,7 +2203,7 @@ private func notificationsSnapshot(_ p: Object, deadline: ContinuousClock.Instan
 }
 
 private func openMenus(
-  for app: NativeApp, deadline: ContinuousClock.Instant?, isCancelled: () -> Bool
+  for app: NativeApp, popups: [CGEntry], deadline: ContinuousClock.Instant?, isCancelled: () -> Bool
 ) throws -> [AXUIElement] {
   func expired() -> Bool {
     isCancelled() || (deadline.map { ContinuousClock.now >= $0 } ?? false)
@@ -2297,6 +2297,22 @@ private func openMenus(
         if expired() { return [] }
         consider(sub)
       }
+    }
+  }
+
+  // A popup can sit under an unfocused button. Hit-test its window within this
+  // app and follow AX parents instead of searching the entire window tree.
+  var visited = Set<AXUIElement>()
+  for popup in popups {
+    if expired() { return [] }
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(
+      appEl, Float(popup.frame.midX), Float(popup.frame.midY), &hit
+    ) == .success else { continue }
+    while let node = hit, visited.insert(node).inserted {
+      consider(node)
+      if expired() { return [] }
+      hit = axElement(node, kAXParentAttribute)
     }
   }
 
@@ -2473,11 +2489,18 @@ private func menusSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) thro
   // Discover roots independently, then assign refs and apply the shared traversal budget
   // in inventory order, regardless of which application answered first.
   let isCancelled = AXWorker.cancellationCheck
+  let popupLevel = Int(CGWindowLevelForKey(.popUpMenuWindow))
+  let popups = Dictionary(grouping: discovery.cg.filter {
+    $0.onScreen && $0.layer == popupLevel && $0.frame.isMeasurable
+  }, by: \.pid)
   let lock = NSLock()
   var scans = Array<Result<[AXUIElement], Error>>(repeating: .success([]), count: targets.count)
   DispatchQueue.concurrentPerform(iterations: targets.count) { i in
+    let app = targets[i]
     let result = Result {
-      try openMenus(for: targets[i], deadline: deadline, isCancelled: isCancelled)
+      try openMenus(
+        for: app, popups: popups[app.processIdentifier] ?? [], deadline: deadline,
+        isCancelled: isCancelled)
     }
     lock.withLock { scans[i] = result }
   }
