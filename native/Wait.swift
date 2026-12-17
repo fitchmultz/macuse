@@ -407,20 +407,20 @@ struct WindowWaitState {
   state: inout WindowWaitState,
   deadline: ContinuousClock.Instant?,
   now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
-  resolveWindow: ((Object, String?, String?) throws -> NativeWindow)? = nil,
+  resolveWindow: ((Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil,
   pinnedWindow: @escaping (CGWindowID) -> CGEntry? = CGEntry.pinned,
   scanTree: (([IndexedWaitPredicate], NativeWindow, Int, ContinuousClock.Instant?) async throws -> MultiWaitResult)? = nil,
   captureChange: ((NativeWindow, (id: String, snapshot: WindowSnapshot)?, ContinuousClock.Instant?) async throws -> PendingObservation)? = nil
 ) async throws -> WaitProbe {
   let discovery = Discovery()
   var visiblePinnedWindow = false
-  func resolve(_ p: Object, childRole: String? = nil, title: String? = nil) async throws
-    -> NativeWindow?
+  func resolve(_ p: Object, childRole: String? = nil, matchingTitle: WindowTitleMatch? = nil)
+    async throws -> NativeWindow?
   {
     do {
       return try await AXWorker.run {
-        if let resolveWindow { return try resolveWindow(p, childRole, title) }
-        return try discovery.resolveWindow(p, childRole: childRole, title: title)
+        if let resolveWindow { return try resolveWindow(p, childRole, matchingTitle) }
+        return try discovery.resolveWindow(p, childRole: childRole, matchingTitle: matchingTitle)
       }
     } catch let error as RPCError where error.code == .targetNotFound {
       // An ordered-out window (onScreen == false) can keep its CGWindowID after closing,
@@ -443,6 +443,13 @@ struct WindowWaitState {
     }
   }
   var probe = WaitProbe(observation: ["window": NSNull()])
+  // Don't pin an unrelated document while the requested one is still opening.
+  let titleMatch: WindowTitleMatch? =
+    if branches.count == 1, branches[0].predicate.kind == "window_title",
+      target["windowId"] == nil, state.identity == nil, target["pid"] != nil || target["app"] != nil
+    {
+      branches[0].predicate.matchesWindowText
+    } else { nil }
   var baseWindow: NativeWindow?
   var resolvedBase = false
   let initialSnapshot = state.initialSnapshot
@@ -463,7 +470,10 @@ struct WindowWaitState {
     let kind = branch.predicate.kind
     do {
       if let childRole = branch.childRole {
-        let childWin = try await resolve(target, childRole: childRole, title: branch.predicate.title)
+        let childTitle: WindowTitleMatch? = branch.predicate.title.map { title in
+          { $0?.contains(title) == true }
+        }
+        let childWin = try await resolve(target, childRole: childRole, matchingTitle: childTitle)
         childWindows[branch.index] = childWin
         let ok = kind == "window_present" ? childWin != nil : childWin == nil
         if ok {
@@ -471,7 +481,7 @@ struct WindowWaitState {
         }
       } else if !resolvedBase {
         resolvedBase = true
-        if let w = try await resolve(target) {
+        if let w = try await resolve(target, matchingTitle: titleMatch) {
           if let identity = state.identity, !sameWindow(w, identity) {
             throw RPCError(.targetChanged, "Window identity changed while waiting.")
           }
@@ -715,6 +725,9 @@ struct WindowWaitState {
   }
 
   if let pid = probe.pid {
+    if titleMatch != nil {
+      probe.watches += AXWatch.on(pid, appAX(pid), [kAXTitleChangedNotification])
+    }
     for branch in branches {
       if branch.childRole != nil {
         let childWin = childWindows[branch.index] ?? nil

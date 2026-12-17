@@ -38,6 +38,7 @@ Native macOS desktop automation through `MacuseHelper.app` for Pi, Google Antigr
    - Batch up to 200 ordered actions in `actions`. For a low-token follow-up, set `observeOptions.diffFromSnapshotId` on `macuse_act` to the pre-action snapshot ID.
 4. **Wait and verify.** Use `macuse_wait` (`timeoutMs` up to 600000 ms, supports `anyOf`), or `observeAfter: true`, `observeOptions`, `screenshotAfter`, `ocrAfter`, and `settleMs` (up to 30000 ms) on `macuse_act`. Pass `observeAfter`, `screenshotAfter`, and `ocrAfter` at the top level of `macuse_act`, not inside `observeOptions`.
    - Read post-action `elements` and `snapshotId` directly on the structured result. For `macuse_wait`, look under `observation` instead.
+   - With just `pid` or `app`, use `condition: { kind: "window_title", text: "Report", matchMode: "exact" }` to wait for one matching window.
    - For a window UI change, use `condition: { kind: "ui_changed" }`. This includes focus entering or leaving controls selected by the observation filters. Include the earlier `snapshotId` in the condition to catch changes that happened before the wait started.
 5. **Recover cleanly.** On `stale_snapshot` or `target_changed`, re-observe before retrying. Never auto-replay a dispatched or `unknown_outcome` mutation; inspect fresh state with `macuse_observe` before deciding follow-up actions.
 

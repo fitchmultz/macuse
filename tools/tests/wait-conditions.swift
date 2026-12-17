@@ -13,6 +13,7 @@ enum WaitConditionsTest {
     try checkAnyOfParsingAndValidation()
     try await checkUIChanged()
     try await checkWindowReadiness()
+    try await checkWindowTitleSelection()
     try await checkWindowAbsent()
     try checkMultiPredicateSurfaceEvaluation()
     try checkSurfaceMixedRefAndReflessProbe()
@@ -854,6 +855,72 @@ enum WaitConditionsTest {
         precondition(actual.code == error.code && actual.axError == error.axError)
       }
     }
+  }
+
+  @MainActor private static func checkWindowTitleSelection() async throws {
+    let pid = getpid()
+    let app = NativeApp(pid: pid)
+    let birth = try processBirthToken(pid: pid)
+    let discovery = Discovery(inventory: [], displays: [])
+    func window(_ id: CGWindowID, _ title: String) -> NativeWindow {
+      NativeWindow(
+        app: app, birth: birth, el: AXUIElementCreateApplication(Int32.max), id: id, cg: nil,
+        role: kAXWindowRole, title: title, document: nil, frame: nil, minimized: false,
+        focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    }
+    let other = window(1, "Report draft")
+    let wanted = window(2, "Report")
+    let exact: Object = ["kind": "window_title", "text": "Report", "matchMode": "exact"]
+    var target: Object = ["pid": pid]
+    var state = WindowWaitState()
+    func probe(_ candidates: [NativeWindow], _ condition: Object) async throws -> WaitProbe {
+      let branches = try ParsedWaitCondition(condition).branches.map {
+        ResolvedWaitBranch(parsed: $0, expected: nil)
+      }
+      return try await windowWaitProbe(
+        target: &target, branches: branches, state: &state, deadline: nil,
+        resolveWindow: { params, role, matches in
+          try discovery.selectWindow(
+            [.success(candidates)], for: [app], id: params["windowId"] as? CGWindowID,
+            pinned: nil, childRole: role, matchingTitle: matches)
+        })
+    }
+
+    let pending = try await probe([other], exact)
+    precondition(
+      !pending.matched && target["windowId"] == nil && state.identity == nil,
+      "Pinned the sole nonmatching document before the right one opened")
+    precondition(pending.watches.contains { $0.notification == kAXTitleChangedNotification })
+    let match = try await probe([other, wanted], exact)
+    precondition(match.matched && state.identity?.id == 2 && target["windowId"] as? CGWindowID == 2)
+    let renamed = try await probe([window(1, "Report"), window(2, "Changed")], exact)
+    precondition(!renamed.matched && state.identity?.id == 2)
+
+    target = ["pid": pid, "windowId": CGWindowID(1)]
+    state = WindowWaitState()
+    let pinned = try await probe([other, wanted], exact)
+    precondition(!pinned.matched && state.identity?.id == 1)
+
+    target = ["pid": pid]
+    state = WindowWaitState()
+    do {
+      _ = try await probe([other, wanted, window(3, "Report")], exact)
+      preconditionFailure("Duplicate titles must remain ambiguous")
+    } catch let error as RPCError {
+      precondition(error.code == .ambiguousTarget && (error.details as? [Object])?.count == 2)
+    }
+    do {
+      _ = try await probe([other, wanted], [
+        "kind": "anyOf", "conditions": [exact, ["kind": "window_present"]],
+      ])
+      preconditionFailure("A title branch cannot select the target of a composite wait")
+    } catch let error as RPCError { precondition(error.code == .ambiguousTarget) }
+
+    target = ["app": "Fixture"]
+    let prefix = try await probe([other, wanted], [
+      "kind": "window_title", "text": "Report d", "matchMode": "prefix",
+    ])
+    precondition(prefix.matched && state.identity?.id == 1)
   }
 
   @MainActor private static func checkWindowAbsent() async throws {
