@@ -37,4 +37,5 @@ Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/s
 - Fast: `npm run format:check` and `node --test tools/tests/repo-contracts.test.mjs` for docs and package contracts.
 - For native changes, [sign, notarize and pin the matching helper release](docs/reference/releasing.md). Never commit signing keys or credentials.
 - Acceptance gate: `npm run check:compat` runs lint, typechecks, unit and offline Swift tests, formatting, policy checks, the Pi host check, and `npm pack --dry-run`.
-- Live native fixture: `npm run validate:live-fixture` skips screenshots and OCR unless `-- --with-capture` is passed.
+- `npm run validate:live-fixture` skips screenshots and OCR by default. Never test live capture on a user's active desktop or from temporary, versioned, per-run or per-worktree helper paths. macOS can show a separate private window picker alert for each path even with Screen Recording granted and `MACUSE_NO_PERMISSION_PROMPT=1`.
+- Test screenshots and OCR (`-- --with-capture`) only on a dedicated test desktop. Use one stable, signed development installation, replacing builds in place one at a time. For process isolation, set `MACUSE_ISOLATED_HELPER=1` instead of changing `MACUSE_HELPER_DIR`.
