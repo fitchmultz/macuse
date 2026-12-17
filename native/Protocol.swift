@@ -40,7 +40,7 @@ final class RPCQueue: @unchecked Sendable {
     fileprivate var readers = [UUID: Task<Void, Never>]()
     fileprivate var writer: Task<Void, Never>?
 
-    @MainActor func withSharedRead<T>(_ body: @MainActor () async throws -> T) async throws -> T {
+    @MainActor func withSharedRead<T>(_ body: @MainActor () async throws -> T) async rethrows -> T {
       let token = UUID()
       let lease = Lease()
       let leaseTask = lease.task
@@ -54,7 +54,6 @@ final class RPCQueue: @unchecked Sendable {
         lease.finish()
       }
       await prevWriter?.value
-      try Task.checkCancellation()
       return try await body()
     }
 
@@ -117,7 +116,7 @@ final class RPCQueue: @unchecked Sendable {
         if isWait {
           await run()
         } else if read {
-          try? await barrier.withSharedRead { await run() }
+          await barrier.withSharedRead { await run() }
         } else {
           for wait in localWaits { await wait.value }
           await barrier.withExclusiveWrite { await run() }

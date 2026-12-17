@@ -151,6 +151,18 @@ async function checkDaemon(binary) {
     const pipeAct = await readFirst();
     assert.equal(pipeAct.id, "pipe-act");
     assert.equal(pipeAct.ok, true);
+    // Cancelling a read queued behind a writer must still return a terminal cancellation reply.
+    first.write(
+      '{"id":"hold-write","method":"act","params":{"action":{"type":"sleep","ms":150}}}\n',
+    );
+    second.write(
+      '{"id":"cancelled-read","method":"ping","params":{}}\n{"cancel":"cancelled-read"}\n',
+    );
+    const cancelledRead = await readSecond();
+    assert.equal(cancelledRead.id, "cancelled-read");
+    assert.equal(cancelledRead.ok, false);
+    assert.ok(isObject(cancelledRead.error) && cancelledRead.error.code === "action_failed");
+    assert.equal((await readFirst()).id, "hold-write");
     first.destroy();
     // A cancellation frame can interrupt an exclusive step without waiting for it.
     second.write(

@@ -681,6 +681,7 @@ func waitFallbackPollMs(intervalMs: Int, explicitInterval: Bool, hasAXWatches: B
     try Task.checkCancellation()
     let revision = wake.revision
     var probe: WaitProbe = try await barrier.withSharedRead {
+      try Task.checkCancellation()
       if let surface {
         return try surfaceWaitProbe(
           surface, target: target, branches: resolvedBranches, deadline: scanDeadline)
@@ -695,6 +696,7 @@ func waitFallbackPollMs(intervalMs: Int, explicitInterval: Bool, hasAXWatches: B
     {
       if probe.matched, let postMatch = probe.postMatch {
         try await barrier.withSharedRead {
+          try Task.checkCancellation()
           switch postMatch {
           case .surface(let scope, let observeParams, let scan, let element):
             do {
