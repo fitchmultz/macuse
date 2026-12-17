@@ -15,10 +15,12 @@ Native macOS desktop automation through `MacuseHelper.app` for Pi, Google Antigr
 
 ## Core loop
 
-1. **Discover.** Call `macuse_list` to find apps, windows (including sheets and popovers), browser tabs (`includeBrowserTabs: true`), displays (`includeDisplays: true`), and permission status. Pass `includeApps: false` for windows only.
+When the window and intended edit or control are clear, start with one `macuse_act` batch using live refs. Use `replace_text` for each unique phrase and verify the batch with `observeAfter: true` in the same call.
+
+1. **Discover if the target is unknown or ambiguous.** Call `macuse_list` to find apps, windows (including sheets and popovers), browser tabs (`includeBrowserTabs: true`), displays (`includeDisplays: true`), and permission status. Pass `includeApps: false` for windows only.
    - If an app’s Accessibility (AX) inventory fails, `unavailable` reports the error. Visible windows can still appear through Core Graphics with `axAccessible: false`, even without a title.
    - Pass `includeOffSpace: true` to also include off-Space AX windows and titled CG-only candidates that may be on another Space, hidden, or ordered out. Check `visibility` and `isLikelyCapturable` before requesting a screenshot; `captureBlockReason` explains likely failures.
-2. **Inspect.** Call `macuse_observe` on a `windowId`, `pid`, `app`, `displayId`, or scope (`"window"`, `"menubar"`, `"display"`, `"extras"`, `"dock"`, `"notifications"`, `"menus"`, `"clipboard"`).
+2. **Inspect if the control is unclear or you need a snapshot.** Call `macuse_observe` on a `windowId`, `pid`, `app`, `displayId`, or scope (`"window"`, `"menubar"`, `"display"`, `"extras"`, `"dock"`, `"notifications"`, `"menus"`, `"clipboard"`).
    - Start with AX inspection (`includeAx: true`, `maxDepth` up to 120, `maxElements` up to 10000); add `screenshot: true`, `ocr: true`, `annotate: true`, `showsCursor: true`, or `saveImagePath` (overwrites by default; pass `overwrite: false` to keep existing files) on windows, displays, and non-window surfaces (`dock`, `extras`, `menus`, `notifications`).
    - For a visible window with `axAccessible: false`, pass its exact `windowId`, `includeAx: false`, and either `screenshot: true` or `ocr: true`. This returns no AX refs.
    - Coordinate spaces: `includeBounds: true` reports screen-global `frame`/`bounds`; window-targeted `click`/`hover`/`drag`/`scroll`/`cropRect`/`ocr` use window-local logical points from top-left `(0, 0)`; `displayId` uses display-local logical points; untargeted pointer actions use absolute screen points.
