@@ -9,14 +9,41 @@ struct AXWatch: Hashable {
   }
 }
 
-let treeChanges = [
-  kAXCreatedNotification, kAXUIElementDestroyedNotification,
-  kAXLayoutChangedNotification, kAXValueChangedNotification, kAXTitleChangedNotification,
-  kAXSelectedChildrenChangedNotification,
-]
+let treeChanges = AXWake.treeChanges
 
 /// One request owns the observer, its callback context and its single stream consumer.
 @MainActor final class AXWake {
+  nonisolated static let treeChanges: [String] = [
+    kAXCreatedNotification, kAXUIElementDestroyedNotification,
+    kAXLayoutChangedNotification, kAXValueChangedNotification, kAXTitleChangedNotification,
+    kAXSelectedChildrenChangedNotification,
+  ]
+
+  nonisolated static let windowLifecycleChanges: [String] = [
+    kAXWindowCreatedNotification, kAXWindowDeminiaturizedNotification,
+    kAXWindowMiniaturizedNotification, kAXFocusedWindowChangedNotification,
+    kAXMainWindowChangedNotification, kAXApplicationShownNotification,
+    kAXApplicationHiddenNotification, kAXSheetCreatedNotification,
+  ]
+
+  nonisolated static let focusChanges: [String] = [
+    kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification,
+    kAXWindowDeminiaturizedNotification, kAXApplicationShownNotification,
+  ]
+
+  nonisolated static let webChanges: [String] = [
+    "AXLoadComplete", "AXLiveRegionChanged",
+  ]
+
+  nonisolated static let richTreeChanges: [String] =
+    treeChanges + [
+      kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification,
+      kAXApplicationShownNotification, kAXApplicationHiddenNotification,
+      "AXLoadComplete", "AXLiveRegionChanged",
+      kAXRowCountChangedNotification, kAXRowExpandedNotification, kAXRowCollapsedNotification,
+      kAXSelectedRowsChangedNotification, kAXMenuOpenedNotification, kAXMenuClosedNotification,
+      kAXSheetCreatedNotification,
+    ]
   private let (events, continuation) = AsyncStream<Void>.makeStream(
     bufferingPolicy: .bufferingNewest(1))
   private var observers = [pid_t: AXObserver]()
@@ -97,9 +124,15 @@ let treeChanges = [
     workspacePID = pid
     guard workspaceTokens.isEmpty else { return changed }
     let center = NSWorkspace.shared.notificationCenter
-    for name in [
-      NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
-    ] {
+    let appNotifications: [NSNotification.Name] = [
+      NSWorkspace.didLaunchApplicationNotification,
+      NSWorkspace.didTerminateApplicationNotification,
+      NSWorkspace.didActivateApplicationNotification,
+      NSWorkspace.didDeactivateApplicationNotification,
+      NSWorkspace.didHideApplicationNotification,
+      NSWorkspace.didUnhideApplicationNotification,
+    ]
+    for name in appNotifications {
       workspaceTokens.append(
         center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
           let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?
@@ -110,6 +143,14 @@ let treeChanges = [
           }
         })
     }
+    workspaceTokens.append(
+      center.addObserver(
+        forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated {
+          self?.signal(axChange: false)
+        }
+      })
     return true
   }
 

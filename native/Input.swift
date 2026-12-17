@@ -533,9 +533,20 @@ func remoteViewDescription(role: String?, pid: pid_t) -> String {
   func focused() -> Bool {
     NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid && hasKeyFocus(w, in: app)
   }
-  if !raise && focused() { return }
+  if !raise && !w.minimized && !(w.app.running?.isHidden ?? false) && focused() { return }
   guard let running = w.app.running else {
     throw RPCError(.actionFailed, "Application is not running.")
+  }
+  let wake = AXWake()
+  defer { wake.invalidate() }
+  wake.watchWorkspaceLifecycle(pid: w.pid)
+  wake.setWatches(AXWatch.on(w.pid, app, AXWake.focusChanges))
+  if w.minimized {
+    try dispatch.setAX(w.el, kAXMinimizedAttribute, kCFBooleanFalse)
+  }
+  if running.isHidden {
+    dispatch.sent = true
+    _ = running.unhide()
   }
   dispatch.sent = true
   guard running.activate(options: []) else {
@@ -555,9 +566,13 @@ func remoteViewDescription(role: String?, pid: pid_t) -> String {
   } else if let parent = w.parentEl, isSettable(parent, kAXMainAttribute) {
     try dispatch.setAX(parent, kAXMainAttribute, kCFBooleanTrue)
   }
-  for attempt in 0..<10 {
+  let deadline = ContinuousClock.now + .milliseconds(1000)
+  while true {
+    let seen = wake.revision
     if focused() { return }
-    if attempt < 9 { try await delay(ms: 25) }
+    let now = ContinuousClock.now
+    if now >= deadline { break }
+    try await wake.wait(after: seen, until: min(deadline, now + .milliseconds(50)))
   }
   throw RPCError(
     .verificationFailed, "Could not verify key focus on target; no input posted.")
@@ -913,7 +928,10 @@ private struct PointerTarget {
   let pid: pid_t, id: CGWindowID, frame: CGRect, setLocal: SetLocal
 
   init?(_ window: NativeWindow) {
-    guard let id = window.id, let frame = window.frame, !frame.isEmpty, let setLocal = setWindowLocation
+    guard !window.minimized,
+      !(window.app.running?.isHidden ?? false),
+      window.cg?.onScreen != false,
+      let id = window.id, let frame = window.frame, !frame.isEmpty, let setLocal = setWindowLocation
     else { return nil }
     self.pid = window.pid
     self.id = id
@@ -1650,11 +1668,31 @@ private func actionURL(_ p: Object) throws -> URL {
     guard let v = AXValueCreate(.cgPoint, &pt) else {
       throw RPCError(.invalidArgument, "Invalid position.")
     }
+    if w.minimized {
+      throw RPCError(
+        .actionFailed,
+        "Cannot move a minimized window; restore it with window_minimize (minimized: false) or window_focus first.")
+    }
+    if (w.fullScreen ?? (ax(w.el, "AXFullScreen") as? Bool)) == true {
+      throw RPCError(
+        .actionFailed,
+        "Cannot move a full-screen window; exit full screen with window_fullscreen (fullscreen: false) first.")
+    }
     try dispatch.setAX(w.el, kAXPositionAttribute, v)
   case "window_resize":
     var size = try CGSize(width: p.number("width"), height: p.number("height"))
     guard size.width > 0, size.height > 0, let v = AXValueCreate(.cgSize, &size) else {
       throw RPCError(.invalidArgument, "Invalid size.")
+    }
+    if w.minimized {
+      throw RPCError(
+        .actionFailed,
+        "Cannot resize a minimized window; restore it with window_minimize (minimized: false) or window_focus first.")
+    }
+    if (w.fullScreen ?? (ax(w.el, "AXFullScreen") as? Bool)) == true {
+      throw RPCError(
+        .actionFailed,
+        "Cannot resize a full-screen window; exit full screen with window_fullscreen (fullscreen: false) first.")
     }
     try dispatch.setAX(w.el, kAXSizeAttribute, v)
   default: throw RPCError(.unsupportedAction, "Unsupported action \(kind).")

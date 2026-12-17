@@ -398,6 +398,10 @@ struct WindowSnapshot {
   let windowElement: AXUIElement, menuBar: AXUIElement?, elements: [String: StoredElement]
   let root: AXUIElement, projection: AXProjection, records: [ObservedElement],
     truncated: Bool, truncatedReasons: [TruncationReason]
+  // A filtered subtree can omit its own root from records. Keep its process and web
+  // context so a later change probe doesn't need the original rootRef snapshot.
+  var rootEntry: StoredElement? = nil
+  var windowMetadata: Object? = nil
 
   private func pins(_ w: NativeWindow) -> Bool {
     w.pid == pid && w.birth == birthToken && w.id == windowId && CFEqual(w.el, windowElement)
@@ -575,10 +579,13 @@ struct WindowSnapshot {
     return crop
   }
 }
-func isDescendant(_ el: AXUIElement, of root: AXUIElement) -> Bool {
+func isDescendant(
+  _ el: AXUIElement, of root: AXUIElement, expired: () -> Bool = { false }
+) -> Bool {
   var cursor: AXUIElement? = el
   var seen = Set<AXUIElement>()
   while let node = cursor, seen.insert(node).inserted {
+    if expired() { return false }
     if CFEqual(node, root) { return true }
     cursor = axElement(node, kAXParentAttribute)
   }
@@ -811,7 +818,7 @@ struct WaitPredicate {
   static let legacyTextKinds: Set<String> = ["title_contains", "document_contains"]
   static let windowKinds: Set<String> = [
     "window_present", "window_absent", "title_contains", "document_contains",
-    "window_title", "window_url",
+    "window_title", "window_url", "ui_changed",
   ]
   static let leafKinds: Set<String> = elementKinds.union(windowKinds)
 
@@ -829,6 +836,12 @@ struct WaitPredicate {
     }
     guard condition["conditions"] == nil else {
       throw RPCError(.invalidArgument, "conditions is only supported when kind is \"anyOf\".")
+    }
+    if kind == "ui_changed" {
+      for field in ["text", "title", "value", "matchMode"] where condition[field] != nil {
+        throw RPCError(
+          .invalidArgument, "condition.kind: \"ui_changed\" does not support condition.\(field).")
+      }
     }
     self.kind = kind
     role = try condition["role"].map { _ in try condition.string("role") }
@@ -1522,12 +1535,12 @@ extension Tree {
       && (!hasWaitPredicates || hasUndecidedWaitPredicate)
   }
 
-  // Run synchronous AX IPC on the cooperative executor, not the observer's main run loop.
   func scanned(root: AXUIElement, web: Bool) async throws -> Tree {
-    try Task.checkCancellation()
-    var tree = self
-    tree.walk(root, depth: 0, indent: 0, web: web)
-    try Task.checkCancellation()
+    guard let tree = await AXWorker.run({
+      var tree = self
+      tree.walk(root, depth: 0, indent: 0, web: web)
+      return tree
+    }) else { throw CancellationError() }
     return tree
   }
 
@@ -1535,16 +1548,18 @@ extension Tree {
     root: AXUIElement, window: NativeWindow, web: Bool, manual: Bool,
     lazyWebWakeUntil: inout ContinuousClock.Instant?,
     isLazyHost: (NativeApp) -> Bool = supportsLazyWebAccessibility,
-    wakeLazyAX: (pid_t) -> Bool = wakeLazyWebAccessibility
+    wakeLazyAX: (pid_t) async -> Bool = { pid in
+      await AXWorker.run { wakeLazyWebAccessibility(pid: pid) } ?? false
+    }
   ) async throws -> Self {
     let lazyHost = !menu && window.role == kAXWindowRole && window.parentEl == nil
       && isLazyHost(window.app)
     var justWoke = false
     try Task.checkCancellation()
-    if manual { justWoke = wakeLazyAX(window.pid) }
+    if manual { justWoke = await wakeLazyAX(window.pid) }
     var tree = try await scanned(root: root, web: web)
     if !manual && tree.shouldRetryLazyWebAX(lazyHost: lazyHost) {
-      justWoke = wakeLazyAX(window.pid)
+      justWoke = await wakeLazyAX(window.pid)
       if justWoke {
         tree = try await scanned(root: root, web: web)
       }
@@ -1805,15 +1820,20 @@ struct SurfaceObservation {
     return bounds.isMeasurable ? bounds : nil
   }
 
-  func observationWithCapture(_ p: Object) async throws -> PendingObservation {
+  func observationWithCapture(_ p: Object, stagingDir: String? = nil) async throws
+    -> PendingObservation
+  {
     var result = try p.flag("includeAx", true) ? observation.withAXText()
       : PendingObservation(fields: ["scope": snapshot.scope.rawValue], snapshot: nil)
     if try p.flag("screenshot") || p.flag("ocr") || p["saveImagePath"] != nil {
-      guard let frame = screenFrame else {
-        try Task.checkCancellation()
-        throw RPCError(.captureUnavailable, "No measurable surface to capture.")
+      let frame = try await AXWorker.run {
+        guard let frame = screenFrame else {
+          try Task.checkCancellation()
+          throw RPCError(.captureUnavailable, "No measurable surface to capture.")
+        }
+        return frame
       }
-      result.attachScreenshot(try await screenshotRegion(p, frame: frame))
+      result.attachScreenshot(try await screenshotRegion(p, frame: frame, stagingDir: stagingDir))
     }
     return result
   }
@@ -1933,6 +1953,12 @@ struct SurfaceObservation {
       truncatedReasons: result.truncatedReasons,
       visitedCount: result.visitedCount)
   }
+}
+
+func scanSurfaceAsync(
+  _ scope: SurfaceScope, _ p: Object, deadline: ContinuousClock.Instant? = nil
+) async throws -> SurfaceObservation {
+  try await AXWorker.run { try scanSurface(scope, p, deadline: deadline) }
 }
 
 func scanSurface(
@@ -2171,14 +2197,10 @@ private func notificationsSnapshot(_ p: Object, deadline: ContinuousClock.Instan
 }
 
 private func openMenus(
-  for app: NativeApp, deadline: ContinuousClock.Instant?, timedOut: inout Bool
+  for app: NativeApp, deadline: ContinuousClock.Instant?, isCancelled: () -> Bool
 ) throws -> [AXUIElement] {
   func expired() -> Bool {
-    if let deadline, ContinuousClock.now >= deadline {
-      timedOut = true
-      return true
-    }
-    return false
+    isCancelled() || (deadline.map { ContinuousClock.now >= $0 } ?? false)
   }
   if expired() { return [] }
   let pid = app.processIdentifier
@@ -2247,7 +2269,9 @@ private func openMenus(
   }
 
   if !expired(), let extrasRoot = axElement(appEl, kAXExtrasMenuBarAttribute),
-    let items = try? extrasItems(under: extrasRoot)
+    let items = try? extrasItems(under: extrasRoot, check: {
+      if expired() { throw CancellationError() }
+    })
   {
     for item in items {
       if expired() { return [] }
@@ -2272,7 +2296,9 @@ private func openMenus(
 
   if expired() { return [] }
   return found.filter { menu in
-    !found.contains { other in !CFEqual(menu, other) && isDescendant(menu, of: other) }
+    !found.contains { other in
+      !CFEqual(menu, other) && isDescendant(menu, of: other, expired: expired)
+    }
   }
 }
 
@@ -2299,6 +2325,7 @@ private func menusSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) thro
   var remoteBirths = [pid_t: String?]()
 
   func walkMenu(_ menuEl: AXUIElement, owner: SurfaceOwner, depth: Int, indent: Int) {
+    if Task.isCancelled { return }
     if let deadline, ContinuousClock().now >= deadline {
       truncation.record(.timeout)
       return
@@ -2352,6 +2379,7 @@ private func menusSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) thro
       return
     }
     for child in children {
+      if Task.isCancelled { return }
       if let deadline, ContinuousClock().now >= deadline {
         truncation.record(.timeout)
         return
@@ -2436,19 +2464,26 @@ private func menusSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) thro
     }
   }
 
-  inventory: for app in targets {
+  // Discover roots independently, then assign refs and apply the shared traversal budget
+  // in inventory order, regardless of which application answered first.
+  let isCancelled = AXWorker.cancellationCheck
+  let lock = NSLock()
+  var scans = Array<Result<[AXUIElement], Error>>(repeating: .success([]), count: targets.count)
+  DispatchQueue.concurrentPerform(iterations: targets.count) { i in
+    let result = Result {
+      try openMenus(for: targets[i], deadline: deadline, isCancelled: isCancelled)
+    }
+    lock.withLock { scans[i] = result }
+  }
+  inventory: for (app, scan) in zip(targets, scans) {
+    try Task.checkCancellation()
     if let deadline, ContinuousClock.now >= deadline {
       truncation.record(.timeout)
       break inventory
     }
     let pid = app.processIdentifier
     do {
-      var timedOut = false
-      let menus = try openMenus(for: app, deadline: deadline, timedOut: &timedOut)
-      if timedOut {
-        truncation.record(.timeout)
-        break inventory
-      }
+      let menus = try scan.get()
       guard !menus.isEmpty else { continue }
       let birth = try processBirthToken(pid: pid)
       for menuEl in menus {
@@ -2494,42 +2529,67 @@ func axWalkLimits(
   }
   return (maxDepth, maxElements)
 }
+private enum WindowRoot {
+  case reference(WindowSnapshot, String)
+  case retained(StoredElement?)
+}
+
+// Pin the shared root/text/crop source before window discovery can suspend and evict it.
+func windowReferenceSnapshot(
+  _ p: Object, _ store: SnapshotStore, baseline: (id: String, snapshot: WindowSnapshot)?
+) throws -> WindowSnapshot? {
+  guard p["rootRef"] != nil || p["cropRef"] != nil || p["textRange"] != nil else { return nil }
+  let id = try p.string("snapshotId")
+  if let baseline, baseline.id == id { return baseline.snapshot }
+  return try store.get(id).requireWindow()
+}
+
 @MainActor func snapshot(
-  _ p: Object, _ w: NativeWindow, _ store: SnapshotStore,
+  _ p: Object, _ w: NativeWindow, prior: WindowSnapshot? = nil,
   collectMarks: (([ScreenshotMark]) -> Void)? = nil,
   baseline: (id: String, snapshot: WindowSnapshot)? = nil,
   deadline: ContinuousClock.Instant? = nil, waitPrefix: [AXUIElement: AXBatch]? = nil
 ) async throws -> PendingObservation {
-  guard let wid = w.id else { throw RPCError(.targetChanged, "No verified window ID.") }
-  let app = appAX(w.pid)
-  let menu = p["scope"] as? String == "menubar"
-  let menuRoot = menu ? axElement(app, kAXMenuBarAttribute) : nil
-  try baseline?.snapshot.validateDiffTarget(w, menuRoot: menuRoot)
-  if menu && menuRoot == nil {
-    throw RPCError(baseline == nil ? .targetNotFound : .targetChanged, "Menu bar unavailable.")
-  }
-  var root = menuRoot ?? w.el
-  var web = false
+  let root: WindowRoot
   if p["rootRef"] != nil {
-    let old = try store.get(p.string("snapshotId")).requireWindow()
-    let ref = try p.string("rootRef")
-    let entry: StoredElement
-    if baseline != nil {
-      try old.validateDiffTarget(w, menuRoot: menuRoot)
-      entry = try old.element(ref)
-      guard entry.hasLiveProcess(hostPid: w.pid) else {
-        throw RPCError(.targetChanged, "Root element process changed. Observe again.")
-      }
-      try old.validateMembership(entry.el, w)
-    } else {
-      entry = try old.resolve(ref, w, enabledRequired: false)
-      guard menu == (old.menuBar != nil) else {
-        throw RPCError(.targetChanged, "Root scope changed.")
-      }
-    }
-    root = entry.el
-    web = entry.inWebArea
+    guard let prior else { throw RPCError(.invalidArgument, "rootRef requires a snapshotId.") }
+    root = try .reference(prior, p.string("rootRef"))
+  } else {
+    root = .retained(nil)
   }
+  return try await captureWindowSnapshot(
+    w, menu: p["scope"] as? String == "menubar", root: root, projection: AXProjection(p),
+    manual: p.flag("enableManualAX"), collectMarks: collectMarks, baseline: baseline,
+    deadline: deadline ?? observeScanDeadline(p), waitPrefix: waitPrefix)
+}
+
+@MainActor func captureWindowSnapshot(
+  _ w: NativeWindow, projection: AXProjection, deadline: ContinuousClock.Instant? = nil
+) async throws -> PendingObservation {
+  try await captureWindowSnapshot(
+    w, menu: false, root: .retained(nil), projection: projection, manual: false, collectMarks: nil,
+    baseline: nil, deadline: deadline ?? observeScanDeadline([:]), waitPrefix: nil)
+}
+
+// A change probe uses the baseline's exact projection and subtree, even after the older
+// snapshot that supplied its rootRef has expired. Retain only the winning observation.
+@MainActor func captureWindowSnapshot(
+  _ w: NativeWindow, matching baseline: (id: String, snapshot: WindowSnapshot),
+  deadline: ContinuousClock.Instant? = nil
+) async throws -> PendingObservation {
+  try await captureWindowSnapshot(
+    w, menu: baseline.snapshot.menuBar != nil, root: .retained(baseline.snapshot.rootEntry),
+    projection: baseline.snapshot.projection, manual: false, collectMarks: nil,
+    baseline: baseline, deadline: deadline ?? observeScanDeadline([:]), waitPrefix: nil)
+}
+
+@MainActor private func captureWindowSnapshot(
+  _ w: NativeWindow, menu: Bool, root source: WindowRoot, projection: AXProjection,
+  manual: Bool, collectMarks: (([ScreenshotMark]) -> Void)?,
+  baseline: (id: String, snapshot: WindowSnapshot)?, deadline: ContinuousClock.Instant,
+  waitPrefix: [AXUIElement: AXBatch]?
+) async throws -> PendingObservation {
+  guard let wid = w.id else { throw RPCError(.targetChanged, "No verified window ID.") }
   let markWindow: (root: AXUIElement, origin: CGPoint)?
   if collectMarks != nil {
     guard let frame = w.frame, frame.isMeasurable else {
@@ -2539,43 +2599,87 @@ func axWalkLimits(
   } else {
     markWindow = nil
   }
-  let projection = try AXProjection(p)
-  if let before = baseline?.snapshot,
-    before.projection != projection || !CFEqual(before.root, root)
-  {
-    throw RPCError(
-      .invalidArgument, "Diff projection changed. Use the baseline filters, limits and root.")
+  let (base, menuRoot, entry) = try await AXWorker.run {
+    let app = appAX(w.pid)
+    let menuRoot = menu ? axElement(app, kAXMenuBarAttribute) : nil
+    try baseline?.snapshot.validateDiffTarget(w, menuRoot: menuRoot)
+    if menu && menuRoot == nil {
+      throw RPCError(baseline == nil ? .targetNotFound : .targetChanged, "Menu bar unavailable.")
+    }
+    let entry: StoredElement?
+    switch source {
+    case .retained(let root): entry = root
+    case .reference(let old, let ref):
+      if baseline != nil {
+        try old.validateDiffTarget(w, menuRoot: menuRoot)
+        entry = try old.element(ref)
+      } else {
+        entry = try old.resolve(ref, w, enabledRequired: false)
+        guard menu == (old.menuBar != nil) else {
+          throw RPCError(.targetChanged, "Root scope changed.")
+        }
+      }
+    }
+    if let before = baseline?.snapshot {
+      if let entry {
+        guard entry.hasLiveProcess(hostPid: w.pid) else {
+          throw RPCError(.targetChanged, "Root element process changed. Observe again.")
+        }
+        try before.validateMembership(entry.el, w)
+      }
+      guard before.projection == projection, CFEqual(before.root, entry?.el ?? menuRoot ?? w.el)
+      else {
+        throw RPCError(
+          .invalidArgument, "Diff projection changed. Use the baseline filters, limits and root.")
+      }
+    }
+    let base = Tree(
+      projection: projection, focused: axElement(app, kAXFocusedUIElementAttribute),
+      menu: menu, renderLines: baseline == nil, markWindow: markWindow, hostPid: w.pid,
+      deadline: deadline)
+    return (base, menuRoot, entry)
   }
-  let effectiveDeadline = try deadline ?? observeScanDeadline(p)
-  var base = Tree(
-    projection: projection, focused: axElement(app, kAXFocusedUIElementAttribute),
-    menu: menu, renderLines: baseline == nil, markWindow: markWindow, hostPid: w.pid,
-    deadline: effectiveDeadline)
+  let root = entry?.el ?? menuRoot ?? w.el
+  let web = entry?.inWebArea ?? false
   let tree: Tree
   if let waitPrefix {
     // The predicate walk already handled lazy web activation. Project its cached
     // prefix and continue from the first node it didn't have to visit.
+    var base = base
     base.cachedPrefix = waitPrefix
     tree = try await base.scanned(root: root, web: web)
   } else {
     var lazyWebWakeUntil: ContinuousClock.Instant?
     tree = try await base.collect(
-      root: root, window: w, web: web, manual: p.flag("enableManualAX"),
+      root: root, window: w, web: web, manual: manual,
       lazyWebWakeUntil: &lazyWebWakeUntil)
   }
+  collectMarks?(tree.marks)
+  guard let result = await AXWorker.run({
+    windowObservation(
+      w, wid: wid, tree: tree, menuRoot: menuRoot, entry: entry, baseline: baseline)
+  }) else { throw CancellationError() }
+  return result
+}
+
+private func windowObservation(
+  _ w: NativeWindow, wid: CGWindowID, tree: Tree, menuRoot: AXUIElement?, entry: StoredElement?,
+  baseline: (id: String, snapshot: WindowSnapshot)?
+) -> PendingObservation {
+  let windowMetadata = w.json
   let observed = WindowSnapshot(
     pid: w.pid, birthToken: w.birth, windowId: wid,
     windowDocument: w.document, windowFrame: w.frame,
     windowElement: w.el, menuBar: menuRoot,
     elements: Dictionary(uniqueKeysWithValues: tree.records.map { ($0.ref, $0.stored) }),
-    root: root, projection: projection, records: tree.records, truncated: tree.truncated,
-    truncatedReasons: tree.truncatedReasons)
-  collectMarks?(tree.marks)
+    root: entry?.el ?? menuRoot ?? w.el, projection: tree.projection,
+    records: tree.records, truncated: tree.truncated, truncatedReasons: tree.truncatedReasons,
+    rootEntry: entry, windowMetadata: windowMetadata)
   let header = AXText.singleLine(
     "\(w.app.localizedName ?? "App") pid=\(w.pid) windowId=\(wid) \((w.title ?? "").debugDescription)"
     + (w.document.map { " document=\($0.debugDescription)" } ?? ""))
   var result: Object = [
-    "window": w.json,
+    "window": windowMetadata,
     "focusedRef": nullable(tree.focusedRef), "truncated": tree.truncated,
     "visitedCount": tree.visitedCount,
   ]
@@ -2593,9 +2697,27 @@ func axWalkLimits(
   return PendingObservation(fields: result, snapshot: .window(observed))
 }
 
+typealias TextSlice = (data: Object, text: String, section: String)
+
+func resolveWindowReferences(
+  _ w: NativeWindow, prior: WindowSnapshot?,
+  textRange: TextRangeRequest?, geometry: ObserveGeometry?
+) async throws -> (textSlice: TextSlice?, crop: CGRect?) {
+  guard textRange != nil || geometry?.cropRef != nil else { return (nil, geometry?.cropRect) }
+  guard let prior else { throw RPCError(.invalidArgument, "Window references require a snapshotId.") }
+  return try await AXWorker.run {
+    let slice = try textRange.map {
+      try readTextSlice(
+        $0.rootRef, range: CFRange(location: $0.location, length: $0.length), from: prior, in: w)
+    }
+    let crop = try geometry?.cropRef.map { try prior.cropBounds($0, w) } ?? geometry?.cropRect
+    return (slice, crop)
+  }
+}
+
 func readTextSlice(
   _ ref: String, range: CFRange, from prior: WindowSnapshot, in w: NativeWindow
-) throws -> (data: Object, text: String, section: String) {
+) throws -> TextSlice {
   guard prior.menuBar == nil else {
     throw RPCError(.invalidArgument, "textRange cannot use a menu bar snapshot.")
   }

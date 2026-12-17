@@ -1,6 +1,7 @@
 import CoreGraphics
 import CoreText
 import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
@@ -11,36 +12,62 @@ struct ScreenshotMark {
   let frame: CGRect
 }
 
+func screenshotSize(_ size: CGSize, scale: CGFloat = 1, maxDimension: Int? = nil) -> CGSize {
+  let ratio = maxDimension.map { min(scale, CGFloat($0) / max(size.width, size.height)) } ?? scale
+  return CGSize(
+    width: max(1, (size.width * ratio).rounded()),
+    height: max(1, (size.height * ratio).rounded()))
+}
+
+/// Use the same integral pixel boundaries for an SCK source rect and its software fallback.
+struct ScreenshotCrop {
+  let pixels: CGRect
+  let logicalRect: CGRect
+
+  init(_ crop: CGRect, in bounds: CGRect, pixelSize: CGSize) throws {
+    let clipped = bounds.intersection(crop)
+    guard !clipped.isEmpty else {
+      throw RPCError(.captureUnavailable, "Screenshot crop does not intersect the target.")
+    }
+    let sampling = CGAffineTransform(
+      scaleX: pixelSize.width / bounds.width, y: pixelSize.height / bounds.height)
+    pixels = clipped.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
+      .applying(sampling).integral
+      .intersection(CGRect(origin: .zero, size: pixelSize))
+    guard !pixels.isEmpty else {
+      throw RPCError(.captureUnavailable, "Cannot sample screenshot crop.")
+    }
+    logicalRect = pixels.applying(sampling.inverted()).offsetBy(dx: bounds.minX, dy: bounds.minY)
+  }
+}
+
 struct ScreenshotRaster {
   let image: CGImage
   /// Extent of these pixels in the original target's top-left logical coordinates.
   let logicalRect: CGRect
   var requestedCrop: CGRect? = nil
 
-  private func cropped(to crop: CGRect, maxDimension: Int) throws -> Self {
-    if crop == logicalRect && max(image.width, image.height) <= maxDimension { return self }
-    let clipped = logicalRect.intersection(crop)
-    guard !clipped.isEmpty else {
-      throw RPCError(.captureUnavailable, "Screenshot crop does not intersect the target.")
+  private static let queue = DispatchQueue(
+    label: "macuse.screenshot", qos: .userInitiated, attributes: .concurrent,
+    autoreleaseFrequency: .workItem)
+
+  // Check cancellation on the calling task; a GCD work item has no Swift task context.
+  private static func process<T>(_ body: @escaping () throws -> T) async throws -> T {
+    try Task.checkCancellation()
+    let result: T = try await withCheckedThrowingContinuation { continuation in
+      queue.async { continuation.resume(with: Result(catching: body)) }
     }
-    let sampling = CGAffineTransform(
-      scaleX: CGFloat(image.width) / logicalRect.width,
-      y: CGFloat(image.height) / logicalRect.height)
-    let pixels = clipped.offsetBy(dx: -logicalRect.minX, dy: -logicalRect.minY)
-      .applying(sampling).integral
-      .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
-    guard !pixels.isEmpty, var sampled = image.cropping(to: pixels) else {
+    try Task.checkCancellation()
+    return result
+  }
+
+  private func cropped(to crop: CGRect) throws -> Self {
+    let sample = try ScreenshotCrop(
+      crop, in: logicalRect, pixelSize: CGSize(width: image.width, height: image.height))
+    guard let sampled = image.cropping(to: sample.pixels) else {
       throw RPCError(.captureUnavailable, "Cannot sample screenshot crop.")
     }
-    let delivered = pixels.applying(sampling.inverted())
-      .offsetBy(dx: logicalRect.minX, dy: logicalRect.minY)
-    if max(sampled.width, sampled.height) > maxDimension {
-      let scale = CGFloat(maxDimension) / CGFloat(max(sampled.width, sampled.height))
-      let width = max(1, Int((CGFloat(sampled.width) * scale).rounded()))
-      let height = max(1, Int((CGFloat(sampled.height) * scale).rounded()))
-      sampled = try sampled.canvas(width: width, height: height).finishedImage()
-    }
-    return Self(image: sampled, logicalRect: delivered)
+    return Self(image: sampled, logicalRect: sample.logicalRect)
   }
 
   private func recognize() throws -> [Object] {
@@ -62,15 +89,18 @@ struct ScreenshotRaster {
     }
   }
 
-  private func annotated(with marks: [ScreenshotMark]) throws -> (image: CGImage, drawn: Int) {
-    guard !marks.isEmpty else { return (image, 0) }
-    let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+  private func rendered(maxDimension: Int, marks: [ScreenshotMark]) throws -> (image: CGImage, drawn: Int) {
+    let original = CGSize(width: image.width, height: image.height)
+    let size = screenshotSize(original, maxDimension: maxDimension)
+    let bounds = CGRect(origin: .zero, size: size)
+    // Reuse the resize destination for badges. Otherwise allocate only for a visible badge.
+    var context = size == original ? nil : try image.canvas(size: size)
+    guard !marks.isEmpty else { return (try context?.finishedImage() ?? image, 0) }
     let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 13, nil)
     let attributes: [NSAttributedString.Key: Any] = [
       NSAttributedString.Key(kCTFontAttributeName as String): font,
       NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor.white,
     ]
-    var context: CGContext?
     var occupied: [CGRect] = []
     for mark in marks {
       let visible = mark.frame.intersection(logicalRect)
@@ -96,7 +126,7 @@ struct ScreenshotRaster {
       guard bounds.contains(badge), !occupied.contains(where: { $0.intersects(badge) }) else {
         continue
       }
-      let canvas = try context ?? image.canvas(width: image.width, height: image.height)
+      let canvas = try context ?? image.canvas(size: size)
       context = canvas
       canvas.setFillColor(CGColor.white)
       canvas.fill(badge)
@@ -109,10 +139,10 @@ struct ScreenshotRaster {
     return (try context?.finishedImage() ?? image, occupied.count)
   }
 
-  func result(_ p: Object, crop: CGRect?, maxDimension: Int, marks: [ScreenshotMark]?) throws
-    -> Object
-  {
-    let delivered = try crop.map { try cropped(to: $0, maxDimension: maxDimension) } ?? self
+  func result(
+    _ p: Object, crop: CGRect?, maxDimension: Int, marks: [ScreenshotMark]?,
+    stagingDir: String? = nil
+  ) async throws -> Object {
     let format = (p["screenshotFormat"] ?? p["format"]) as? String ?? "jpeg"
     guard ["jpeg", "png"].contains(format) else {
       throw RPCError(.invalidArgument, "screenshotFormat must be jpeg or png.")
@@ -121,13 +151,75 @@ struct ScreenshotRaster {
     guard (0...1).contains(quality) else {
       throw RPCError(.invalidArgument, "screenshotQuality must be 0...1.")
     }
-    // Vision reads the original pixels even when the encoder receives a marked copy.
-    var recognized: Result<[Object], Error>?
-    let ocr = DispatchWorkItem { recognized = Result { try delivered.recognize() } }
     let wantsOCR = try p.flag("ocr")
-    if wantsOCR { DispatchQueue.global(qos: .userInitiated).async(execute: ocr) }
-    let marked = try marks.map { try delivered.annotated(with: $0) }
-    let output = marked?.image ?? delivered.image
+    let source: Self
+    if let crop, crop != logicalRect {
+      source = try await Self.process { try cropped(to: crop) }
+    } else {
+      source = self
+    }
+
+    // Only Vision requires a separate, clean snapshot of a resized image.
+    let clean: Self
+    if wantsOCR && max(source.image.width, source.image.height) > maxDimension {
+      let resized = try await Self.process {
+        try source.rendered(maxDimension: maxDimension, marks: []).image
+      }
+      clean = Self(image: resized, logicalRect: source.logicalRect)
+    } else {
+      clean = source
+    }
+    async let recognized: [Object]? = wantsOCR ? Self.process { try clean.recognize() } : nil
+    let marked = try await Self.process {
+      try clean.rendered(maxDimension: maxDimension, marks: marks ?? [])
+    }
+    let output = marked.image
+    let bytes = try await Self.process { try output.encoded(format: format, quality: quality) }
+    let digest = try await Self.process {
+      SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+    let rect = clean.logicalRect
+    var result: Object = [
+      "mimeType": "image/" + format, "format": format, "bytes": bytes.count, "sha256": digest,
+      "width": output.width, "height": output.height, "logicalWidth": rect.width,
+      "logicalHeight": rect.height, "pixelScale": CGFloat(output.width) / rect.width,
+    ]
+    if crop != nil { result["cropRect"] = rect.json }
+    if let marks {
+      result["marksDrawn"] = marked.drawn
+      result["marksOmitted"] = marks.count - marked.drawn
+    }
+    let transfer = try await Self.process { bytes.transfer(format: format, stagingDir: stagingDir) }
+    result[transfer.key] = transfer.value
+    result["ocr"] = try await recognized
+    return result
+  }
+}
+
+private extension Data {
+  func transfer(format: String, stagingDir: String?) -> (key: String, value: String) {
+    if let stagingDir, count >= 32 * 1024 {
+      let filename = UUID().uuidString.lowercased() + "." + format
+      let path = (stagingDir as NSString).appendingPathComponent(filename)
+      let fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o600)
+      if fd >= 0 {
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+          try file.write(contentsOf: self)
+          try file.close()
+          return ("imageTransferFile", filename)
+        } catch {
+          try? file.close()
+          unlink(path)
+        }
+      }
+    }
+    return ("base64", base64EncodedString())
+  }
+}
+
+extension CGImage {
+  fileprivate func encoded(format: String, quality: Double) throws -> Data {
     let data = NSMutableData()
     let type: UTType = format == "jpeg" ? .jpeg : .png
     guard let dst = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil)
@@ -135,41 +227,22 @@ struct ScreenshotRaster {
       throw RPCError(.captureUnavailable, "Image encoder unavailable.")
     }
     CGImageDestinationAddImage(
-      dst, output, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+      dst, self, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
     guard CGImageDestinationFinalize(dst) else {
       throw RPCError(.captureUnavailable, "Image encoding failed.")
     }
-    let bytes = data as Data
-    let rect = delivered.logicalRect
-    var result: Object = [
-      "base64": bytes.base64EncodedString(), "mimeType": "image/" + format, "bytes": bytes.count,
-      "sha256": SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined(),
-      "width": output.width, "height": output.height, "logicalWidth": rect.width,
-      "logicalHeight": rect.height, "pixelScale": CGFloat(output.width) / rect.width,
-    ]
-    if crop != nil { result["cropRect"] = rect.json }
-    if let marks, let marked {
-      result["marksDrawn"] = marked.drawn
-      result["marksOmitted"] = marks.count - marked.drawn
-    }
-    if wantsOCR {
-      ocr.wait()
-      result["ocr"] = try recognized?.get()
-    }
-    return result
+    return data as Data
   }
-}
 
-extension CGImage {
-  fileprivate func canvas(width: Int, height: Int) throws -> CGContext {
+  fileprivate func canvas(size: CGSize) throws -> CGContext {
     guard
       let context = CGContext(
-        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+        data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
         space: colorSpace ?? CGColorSpaceCreateDeviceRGB(),
         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
     else { throw RPCError(.captureUnavailable, "Cannot allocate screenshot bitmap.") }
     context.interpolationQuality = .high
-    context.draw(self, in: CGRect(x: 0, y: 0, width: width, height: height))
+    context.draw(self, in: CGRect(origin: .zero, size: size))
     return context
   }
 }

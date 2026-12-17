@@ -3,7 +3,7 @@ import Darwin
 
 @MainActor func observe(
   _ p: Object, _ store: SnapshotStore, geometry: ObserveGeometry? = nil, pinned: NativeWindow? = nil,
-  requestDeadline: DispatchTime? = nil
+  requestDeadline: DispatchTime? = nil, stagingDir: String? = nil
 ) async throws -> PendingObservation {
   let requestDeadline = try requestDeadline ?? requestWorkDeadline(optionalTimeoutMs(p))
   if p["scope"] as? String == "clipboard" {
@@ -30,70 +30,77 @@ import Darwin
       .invalidArgument, "includeBrowserMetadata requires window scope without displayId.")
   }
   if let surfaceScope = SurfaceScope(rawValue: scope) {
-    return try await scanSurface(surfaceScope, p).observationWithCapture(p)
+    return try await scanSurfaceAsync(surfaceScope, p).observationWithCapture(
+      p, stagingDir: stagingDir)
   }
   guard ["window", "menubar", "display"].contains(scope) else {
     throw RPCError(.invalidArgument, "Unknown observe scope \(scope).")
   }
-  let w = try display ? nil : Discovery().resolveWindow(p)
-  if let pinned, let w, !sameWindow(w, pinned) {
+  if display {
+    var result = PendingObservation(fields: [:], snapshot: nil)
+    result.attachScreenshot(
+      try await screenshot(p, nil, crop: geometry?.cropRect, stagingDir: stagingDir))
+    return result
+  }
+  let prior = try windowReferenceSnapshot(p, store, baseline: baseline)
+  let w = try await AXWorker.run { try Discovery().resolveWindow(p) }
+  if let pinned, !sameWindow(w, pinned) {
     throw RPCError(.targetChanged, "Post-action window or process identity changed.")
   }
+  let (textSlice, crop) = try await resolveWindowReferences(
+    w, prior: prior, textRange: textRange, geometry: geometry)
+  let includeAx = try p.flag("includeAx", true)
   let annotate = geometry?.annotate == true
-  let cropRef = geometry?.cropRef
-  var crop = geometry?.cropRect
-  var marks: [ScreenshotMark]?
-  var result = PendingObservation(fields: [:], snapshot: nil)
-  if let w {
-    let textSlice: (data: Object, text: String, section: String)?
-    if let textRange {
-      // Resolve before any new AX snapshot can evict the previous one.
-      let prior = try store.get(textRange.snapshotId).requireWindow()
-      textSlice = try readTextSlice(
-        textRange.rootRef,
-        range: CFRange(location: textRange.location, length: textRange.length),
-        from: prior, in: w)
-    } else {
-      textSlice = nil
+  let wantScreenshot = try crop != nil || annotate || p.flag("screenshot") || p.flag("ocr")
+  let browser: Object?
+  if includeBrowserMetadata {
+    let depth = try p.int("maxDepth", 24)
+    let scripting = try await scriptedBrowserMetadata(for: [w], requestDeadline: requestDeadline)
+    browser = await AXWorker.run {
+      browserMetadata(
+        w, maxDepth: depth, scripting: w.id.flatMap { scripting[$0] } ?? [:],
+        deadline: browserScanDeadline(from: requestDeadline))
     }
-    if let cropRef {
-      // Resolve before the new AX snapshot can evict the previous one.
-      let prior = try store.get(p.string("snapshotId")).requireWindow()
-      crop = try prior.cropBounds(cropRef, w)
-    }
-    let browser: Object?
-    if includeBrowserMetadata {
-      let depth = try p.int("maxDepth", 24)
-      let scripting = try await scriptedBrowserMetadata(for: [w], requestDeadline: requestDeadline)
-      browser = browserMetadata(w, maxDepth: depth, scripting: w.id.flatMap { scripting[$0] } ?? [:])
-    } else {
-      browser = nil
-    }
-    if try p.flag("includeAx", true) {
+  } else {
+    browser = nil
+  }
+  var result: PendingObservation
+  if includeAx && wantScreenshot && !annotate && crop == nil {
+    async let ax = snapshot(p, w, prior: prior, baseline: baseline)
+    async let image = screenshot(p, w, stagingDir: stagingDir)
+    result = try await ax.withAXText()
+    result.attachScreenshot(try await image)
+  } else {
+    var marks: [ScreenshotMark]?
+    if includeAx {
       result = try await snapshot(
-        p, w, store, collectMarks: annotate ? { marks = $0 } : nil, baseline: baseline).withAXText()
+        p, w, prior: prior, collectMarks: annotate ? { marks = $0 } : nil, baseline: baseline).withAXText()
     } else {
-      result.fields["window"] = w.json
+      result = PendingObservation(fields: ["window": w.json], snapshot: nil)
     }
-    if let textSlice {
-      result.fields["textSlice"] = textSlice.data
-      if let existing = result.fields["axText"] as? String, !existing.isEmpty {
-        result.fields["axText"] = existing + "\n" + textSlice.section
-      } else {
-        result.fields["axText"] = textSlice.text
+    if wantScreenshot {
+      let image = try await screenshot(p, w, crop: crop, marks: marks, stagingDir: stagingDir)
+      if geometry?.cropRef != nil {
+        try await AXWorker.run {
+          guard axFrame(w.el) == w.frame else {
+            throw RPCError(.targetChanged, "Window frame changed while capturing cropRef. Observe again.")
+          }
+        }
       }
-    }
-    if let browser, var window = result.fields["window"] as? Object {
-      window["browser"] = browser
-      result.fields["window"] = window
+      result.attachScreenshot(image)
     }
   }
-  if try display || crop != nil || annotate || p.flag("screenshot") || p.flag("ocr") {
-    let image = try await screenshot(p, w, crop: crop, marks: marks)
-    if cropRef != nil, let w, axFrame(w.el) != w.frame {
-      throw RPCError(.targetChanged, "Window frame changed while capturing cropRef. Observe again.")
+  if let textSlice {
+    result.fields["textSlice"] = textSlice.data
+    if let existing = result.fields["axText"] as? String, !existing.isEmpty {
+      result.fields["axText"] = existing + "\n" + textSlice.section
+    } else {
+      result.fields["axText"] = textSlice.text
     }
-    result.attachScreenshot(image)
+  }
+  if let browser, var window = result.fields["window"] as? Object {
+    window["browser"] = browser
+    result.fields["window"] = window
   }
   return result
 }
@@ -113,7 +120,9 @@ private let actionChanges =
     kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification,
   ]
 
-@MainActor private func act(_ p: Object, _ store: SnapshotStore) async throws -> Object {
+@MainActor private func act(
+  _ p: Object, _ store: SnapshotStore, stagingDir: String?
+) async throws -> Object {
   let allowFocus = try p.flag("allowFocus", true)
   let settleMs = try p.int("settleMs", 0)
   guard (0...30_000).contains(settleMs) else {
@@ -395,13 +404,14 @@ private let actionChanges =
         let geometry = try ObserveGeometry(observeParams)
         let observation = try await observe(
           observeParams, store, geometry: geometry, pinned: pinned,
-          requestDeadline: requestDeadline).retain(in: store)
+          requestDeadline: requestDeadline, stagingDir: stagingDir).retain(in: store)
         result.merge(observation) { a, _ in a }
         var metadata = observation.filter {
           ["snapshotId", "scope", "truncated", "truncatedReasons", "visitedCount"].contains($0.key)
         }
         if var image = observation["screenshot"] as? Object {
           image.removeValue(forKey: "base64")
+          image.removeValue(forKey: "imageTransferFile")
           image.removeValue(forKey: "data")
           metadata["screenshot"] = image
         }
@@ -430,6 +440,7 @@ private func windowInventory(_ discovery: Discovery, _ apps: [NativeApp]) async
   let kind = p["kind"] as? String
   let apps = try p["app"] != nil || p["pid"] != nil ? [discovery.resolveApp(p)] : discovery.apps
   let includeWindows = try p.flag("includeWindows", kind == nil || kind == "windows")
+  let includeOffSpace = try p.flag("includeOffSpace", true)
   let includeBrowserTabs = try p.flag("includeBrowserTabs")
   let prompts = try PermissionRequests(p, onUse: includeWindows ? .onUse : nil)
   var access = prompts.report
@@ -448,19 +459,21 @@ private func windowInventory(_ discovery: Discovery, _ apps: [NativeApp]) async
     try requireAX(.check)
     let minimized = try p.flag("includeMinimized", true)
     var windows = [NativeWindow]()
+    var allAxWindowIds = Set<CGWindowID>()
     var unavailable = [Object]()
-    var browser = [pid_t: [CGWindowID: Object]]()
+    var browserApps = [(pid: pid_t, windows: [NativeWindow])]()
     let inventories = await windowInventory(discovery, apps)
     for (app, inventory) in zip(apps, inventories) {
       try Task.checkCancellation()
       do {
         let siblings = try inventory.get()
-        let shown = siblings.filter { minimized || !$0.minimized }
+        allAxWindowIds.formUnion(siblings.compactMap(\.id))
+        let shown = siblings.filter {
+          (minimized || !$0.minimized) && (includeOffSpace || !$0.isLikelyOffSpace)
+        }
         windows += shown
-        if includeBrowserTabs, BrowserFamily(app: app) != nil {
-          browser[app.processIdentifier] = try await scriptedBrowserMetadata(
-            for: shown, promptOnFirstUse: prompts.automation == .firstUse,
-            requestDeadline: requestDeadline)
+        if includeBrowserTabs, !shown.isEmpty, BrowserFamily(app: app) != nil {
+          browserApps.append((app.processIdentifier, shown))
         }
       } catch let e as RPCError {
         if p["app"] != nil || p["pid"] != nil { throw e }
@@ -468,24 +481,48 @@ private func windowInventory(_ discovery: Discovery, _ apps: [NativeApp]) async
         unavailable.append(["pid": app.processIdentifier, "error": e.json])
       }
     }
-    result["windows"] = windows.sorted {
-      ($0.cg?.zOrder ?? .max) < ($1.cg?.zOrder ?? .max)
-    }.map { window in
-      var json = window.json
-      if let scripted = browser[window.pid], window.role == kAXWindowRole {
-        json["browser"] = browserMetadata(window, scripting: window.id.flatMap { scripted[$0] } ?? [:])
+    typealias BrowserWindows = (pid: pid_t, windows: [NativeWindow], scripted: [CGWindowID: Object])
+    let scripted = try await withThrowingTaskGroup(of: BrowserWindows.self) { group in
+      for app in browserApps {
+        group.addTask {
+          let metadata = try await scriptedBrowserMetadata(
+            for: app.windows, promptOnFirstUse: prompts.automation == .firstUse,
+            requestDeadline: requestDeadline)
+          return (app.pid, app.windows, metadata)
+        }
       }
-      return json
+      return try await group.reduce(into: [BrowserWindows]()) { $0.append($1) }
     }
+    let deadline = browserScanDeadline(from: requestDeadline)
+    let browser = await browserMetadataForApps(scripted, deadline: deadline)
+    try Task.checkCancellation()
+    windows.sort { ($0.cg?.zOrder ?? .max) < ($1.cg?.zOrder ?? .max) }
+    var records = [Object]()
+    for window in windows {
+      var json = window.json
+      if includeBrowserTabs, window.role == kAXWindowRole {
+        if let id = window.id {
+          json["browser"] = browser[id]
+        } else if BrowserFamily(app: window.app) != nil {
+          // AX can expose a browser window without a matching Core Graphics ID.
+          json["browser"] = await AXWorker.run { browserMetadata(window, deadline: deadline) }
+        }
+      }
+      records.append(json)
+    }
+    if includeOffSpace {
+      records += discovery.offSpaceCGWindows(apps: apps, existingWindowIds: allAxWindowIds)
+    }
+    result["windows"] = records
     if !unavailable.isEmpty { result["unavailable"] = unavailable }
   }
   if try p.flag("includeDisplays", kind == "displays") { result["displays"] = listDisplays() }
   return result
 }
 
-@MainActor private func dispatch(_ method: String, _ params: Object, _ session: RPCSession)
-  async throws -> Object
-{
+@MainActor private func dispatch(
+  _ method: String, _ params: Object, _ session: RPCSession, stagingDir: String?
+) async throws -> Object {
   let store = session.store
   // Reject invalid options before any AX lookup, capture or action dispatch.
   if ["observe", "snapshot", "screenshot", "act", "wait"].contains(method) {
@@ -507,24 +544,28 @@ private func windowInventory(_ discovery: Discovery, _ apps: [NativeApp]) async
     return access
   case "list": return try await list(params)
   case "observe":
-    return try await observe(params, store, geometry: ObserveGeometry(params)).retain(in: store)
+    return try await observe(params, store, geometry: ObserveGeometry(params), stagingDir: stagingDir)
+      .retain(in: store)
   case "snapshot":
     let baseline = try diffBaseline(params, store)
     if let raw = params["scope"] as? String, let surface = SurfaceScope(rawValue: raw) {
-      return try scanSurface(surface, params).observation.retain(in: store)
+      return try await scanSurfaceAsync(surface, params).observation.retain(in: store)
     }
-    return try await snapshot(params, Discovery().resolveWindow(params), store, baseline: baseline)
-      .retain(in: store)
+    let prior = try windowReferenceSnapshot(params, store, baseline: baseline)
+    let window = try await AXWorker.run { try Discovery().resolveWindow(params) }
+    return try await snapshot(params, window, prior: prior, baseline: baseline).retain(in: store)
   case "screenshot":
-    let w =
-      try params["scope"] as? String == "display" || params["displayId"] != nil
-      ? nil : Discovery().resolveWindow(params)
-    return try await screenshot(params, w)
-  case "act": return try await WorkflowRecorder.shared.withHelperAction { try await act(params, store) }
+    let display = params["scope"] as? String == "display" || params["displayId"] != nil
+    let w = try await display ? nil : AXWorker.run { try Discovery().resolveWindow(params) }
+    return try await screenshot(params, w, stagingDir: stagingDir)
+  case "act":
+    return try await WorkflowRecorder.shared.withHelperAction {
+      try await act(params, store, stagingDir: stagingDir)
+    }
   case "wait":
     try params.validateInteger("timeoutMs", in: 1...600_000)
     try params.validateInteger("intervalMs", in: 50...5000)
-    return try await waitFor(params, store, barrier: session.barrier)
+    return try await waitFor(params, store, barrier: session.barrier, stagingDir: stagingDir)
   case "record_start":
     let duration = try params.int("maxDurationSec", 1800)
     guard (1...86_400).contains(duration) else {
@@ -582,7 +623,7 @@ private final class RPCSession: @unchecked Sendable {
     requests = RPCQueue(barrier: daemon?.barrier ?? RPCQueue.Barrier())
     writer = ResponseWriter(output)
     if input == output {
-      writer.send(info.merging(["hello": true]) { a, _ in a })
+      writer.send(info.merging(["hello": true, "capabilities": ["image_file_v1"]]) { a, _ in a })
     }
     let queue = DispatchQueue(label: "macuse.rpc.read", qos: .userInitiated)
     let source = DispatchSource.makeReadSource(fileDescriptor: input, queue: queue)
@@ -624,6 +665,7 @@ private final class RPCSession: @unchecked Sendable {
       }
       id = try request.string("id")
       let method = try request.string("method")
+      let stagingDir = request["imageStagingDir"] as? String
       guard let params = request["params"] as? Object else {
         throw RPCError(.invalidArgument, "Expected params object.")
       }
@@ -631,7 +673,7 @@ private final class RPCSession: @unchecked Sendable {
         do {
           try Task.checkCancellation()
           let result = try await PermissionPrompt.$request.withValue(PermissionPrompt.override(params)) {
-            try await dispatch(method, params, self)
+            try await dispatch(method, params, self, stagingDir: stagingDir)
           }
           let response: Object = ["id": id, "ok": true, "result": result]
           if method == "shutdown" {

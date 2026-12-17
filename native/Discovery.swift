@@ -149,6 +149,9 @@ func requireAX(_ prompt: PermissionPrompt = .onUse) throws {
 struct CGEntry {
   let id: CGWindowID, pid: pid_t, frame: CGRect, layer: Int, zOrder: Int?, onScreen: Bool
   let name: String?
+  var alpha: Double = 1.0
+  var sharingState: Int? = nil
+  var storeType: Int? = nil
   static func inventory(onlyOnScreen: Bool = false) -> [Self] {
     let info =
       CGWindowListCopyWindowInfo(
@@ -178,7 +181,86 @@ struct CGEntry {
     return Self(
       id: id, pid: pid, frame: frame, layer: layer, zOrder: z,
       onScreen: item[kCGWindowIsOnscreen as String] as? Bool ?? false,
-      name: item[kCGWindowName as String] as? String)
+      name: item[kCGWindowName as String] as? String,
+      alpha: item[kCGWindowAlpha as String] as? Double ?? 1.0,
+      sharingState: item[kCGWindowSharingState as String] as? Int,
+      storeType: item[kCGWindowStoreType as String] as? Int)
+  }
+}
+
+struct ActiveDisplay {
+  let id: CGDirectDisplayID
+  let bounds: CGRect
+}
+
+func activeDisplayBounds() -> [ActiveDisplay] {
+  var count: UInt32 = 0
+  guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+  var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+  guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
+  return ids.prefix(Int(count)).map { ActiveDisplay(id: $0, bounds: CGDisplayBounds($0)) }
+}
+
+func displayPlacement(
+  for frame: CGRect?, displays: [ActiveDisplay]
+) -> (displayId: CGDirectDisplayID?, isOnDisplay: Bool) {
+  guard let frame, frame.isMeasurable else { return (nil, false) }
+  var bestId: CGDirectDisplayID?
+  var bestArea: CGFloat = 0
+  for display in displays {
+    let intersection = frame.intersection(display.bounds)
+    if !intersection.isNull && intersection.width > 0 && intersection.height > 0 {
+      let area = intersection.width * intersection.height
+      if area > bestArea {
+        bestArea = area
+        bestId = display.id
+      }
+    }
+  }
+  return (bestId, bestId != nil)
+}
+
+enum WindowVisibility: String {
+  case onScreen = "on_screen"
+  case minimized = "minimized"
+  case appHidden = "app_hidden"
+  case offSpace = "off_space"
+  case offDisplay = "off_display"
+  case invisible = "invisible"
+  case unknown = "unknown"
+}
+
+func classifyWindowVisibility(
+  minimized: Bool, isAppHidden: Bool, cg: CGEntry?, frame: CGRect?, isOnDisplay: Bool
+) -> WindowVisibility {
+  if minimized { return .minimized }
+  if isAppHidden { return .appHidden }
+  guard let cg else { return .unknown }
+  if cg.alpha <= 0 { return .invisible }
+  if cg.onScreen && isOnDisplay { return .onScreen }
+  if cg.onScreen && !isOnDisplay { return .offDisplay }
+  if !cg.onScreen && cg.layer == 0 && (frame ?? cg.frame).isMeasurable { return .offSpace }
+  return .unknown
+}
+
+func windowCaptureBlockReason(
+  visibility: WindowVisibility, cg: CGEntry?, frame: CGRect?, isOnDisplay: Bool
+) -> String? {
+  let measurable = frame?.isMeasurable ?? false
+  let sharingNone = cg?.sharingState == 0
+  if visibility == .onScreen && measurable && !sharingNone { return nil }
+  switch visibility {
+  case .minimized: return "minimized"
+  case .appHidden: return "app_hidden"
+  case .offSpace: return "off_space"
+  case .offDisplay: return "off_display"
+  case .invisible: return "invisible"
+  case .onScreen:
+    return measurable ? "sharing_none" : "empty_frame"
+  case .unknown:
+    if cg == nil { return "no_cg_window" }
+    if !measurable { return "empty_frame" }
+    return sharingNone ? "sharing_none" : nil
   }
 }
 struct NativeApp {
@@ -206,7 +288,23 @@ struct NativeWindow {
   let minimized: Bool, focused: Bool, main: Bool
   let parentWindowId: CGWindowID?, parentEl: AXUIElement?
   var subrole: String? = nil
+  var fullScreen: Bool? = nil
+  var displayId: UInt32? = nil
+  var isOnDisplay: Bool = false
   var pid: pid_t { app.processIdentifier }
+  var isAppHidden: Bool { app.running?.isHidden ?? false }
+  var visibility: WindowVisibility {
+    classifyWindowVisibility(
+      minimized: minimized, isAppHidden: isAppHidden, cg: cg, frame: frame, isOnDisplay: isOnDisplay)
+  }
+  var isLikelyOffSpace: Bool { visibility == .offSpace }
+  var isLikelyCapturable: Bool {
+    visibility == .onScreen && (frame?.isMeasurable ?? false) && (cg?.sharingState != 0)
+  }
+  var captureBlockReason: String? {
+    windowCaptureBlockReason(
+      visibility: visibility, cg: cg, frame: frame, isOnDisplay: isOnDisplay)
+  }
   var candidate: Object {
     [
       "windowId": nullable(id), "pid": pid, "title": nullable(title),
@@ -215,7 +313,8 @@ struct NativeWindow {
     ]
   }
   var json: Object {
-    candidate.merging([
+    let vis = visibility
+    var out = candidate.merging([
       "processBirthToken": birth, "appName": nullable(app.localizedName),
       "bundleId": nullable(app.bundleIdentifier),
       "role": nullable(role),
@@ -224,7 +323,22 @@ struct NativeWindow {
       "zOrder": nullable(cg?.zOrder), "layer": nullable(cg?.layer),
       "isFrontmostApp": pid == NSWorkspace.shared.frontmostApplication?.processIdentifier,
       "parentWindowId": nullable(parentWindowId),
+      "isAppHidden": isAppHidden,
+      "isOnDisplay": isOnDisplay,
+      "visibility": vis.rawValue,
+      "isLikelyOffSpace": vis == .offSpace,
+      "isLikelyCapturable": self.isLikelyCapturable,
+      "axAccessible": true,
     ]) { a, _ in a }
+    if let fullScreen { out["isFullScreen"] = fullScreen }
+    if let alpha = cg?.alpha { out["alpha"] = alpha }
+    if let displayId { out["displayId"] = displayId }
+    if let reason = windowCaptureBlockReason(
+      visibility: vis, cg: cg, frame: frame, isOnDisplay: isOnDisplay)
+    {
+      out["captureBlockReason"] = reason
+    }
+    return out
   }
 }
 
@@ -277,6 +391,21 @@ final class Discovery {
   private let lock = NSLock()
   private var inventory: [CGEntry]?
   private var applications: [NativeApp]?
+  private var activeDisplays: [ActiveDisplay]?
+
+  init(inventory: [CGEntry]? = nil, displays: [ActiveDisplay]? = nil) {
+    self.inventory = inventory
+    self.activeDisplays = displays
+  }
+
+  var displays: [ActiveDisplay] {
+    lock.withLock {
+      if let activeDisplays { return activeDisplays }
+      let list = activeDisplayBounds()
+      activeDisplays = list
+      return list
+    }
+  }
 
   var cg: [CGEntry] {
     lock.withLock {
@@ -382,6 +511,7 @@ final class Discovery {
     let pid = app.processIdentifier
     let a = appAX(pid)
     let birth = try processBirthToken(pid: pid)
+    let cachedDisplays = self.displays
     func readAppList(_ key: String) throws -> [AXUIElement] {
       try check()
       var raw: CFTypeRef?
@@ -569,18 +699,23 @@ final class Discovery {
     ) throws -> NativeWindow {
       try check()
       var keys = [kAXSubroleAttribute, kAXTitleAttribute, kAXDocumentAttribute,
-        kAXMinimizedAttribute, kAXMainAttribute]
+        kAXMinimizedAttribute, kAXMainAttribute, "AXFullScreen"]
       if frame == nil { keys += [kAXPositionAttribute, kAXSizeAttribute] }
       let values = AXBatch(cand.el, keys)
+      let resolvedFrame = frame ?? values.frame
+      let placement = displayPlacement(for: resolvedFrame ?? entry?.frame, displays: cachedDisplays)
       return NativeWindow(
         app: app, birth: birth, el: cand.el, id: id, cg: entry, role: cand.role,
         title: values[kAXTitleAttribute] as? String,
-        document: values[kAXDocumentAttribute] as? String, frame: frame ?? values.frame,
+        document: values[kAXDocumentAttribute] as? String, frame: resolvedFrame,
         minimized: values[kAXMinimizedAttribute] as? Bool ?? false,
         focused: focused.map { CFEqual($0, cand.el) } ?? false,
         main: values[kAXMainAttribute] as? Bool ?? false,
         parentWindowId: parentWindowId, parentEl: cand.parentEl,
-        subrole: values[kAXSubroleAttribute] as? String)
+        subrole: values[kAXSubroleAttribute] as? String,
+        fullScreen: values["AXFullScreen"] as? Bool,
+        displayId: placement.displayId,
+        isOnDisplay: placement.isOnDisplay)
     }
     let frames = try candidates.map { candidate -> CGRect? in
       guard fallback else { return nil }
@@ -661,27 +796,113 @@ final class Discovery {
     }
     return targets
   }
+  func offSpaceCGWindows(
+    apps: [NativeApp], existingWindowIds: Set<CGWindowID>
+  ) -> [Object] {
+    let appsByPid = Dictionary(
+      apps.map { ($0.processIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
+    let cachedDisplays = self.displays
+    let frontmostPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    var birthTokens = [pid_t: String?]()
+    var records = [Object]()
+    for entry in cg {
+      guard !existingWindowIds.contains(entry.id),
+        entry.layer == 0,
+        !entry.onScreen,
+        entry.frame.isMeasurable,
+        entry.alpha > 0,
+        (entry.storeType ?? 0) != 0,
+        let app = appsByPid[entry.pid]
+      else { continue }
+      let birth: String?
+      if let cached = birthTokens[entry.pid] {
+        birth = cached
+      } else {
+        let token = try? processBirthToken(pid: entry.pid)
+        birthTokens[entry.pid] = token
+        birth = token
+      }
+      let isAppHidden = app.running?.isHidden ?? false
+      let placement = displayPlacement(for: entry.frame, displays: cachedDisplays)
+      let vis = classifyWindowVisibility(
+        minimized: false, isAppHidden: isAppHidden, cg: entry, frame: entry.frame,
+        isOnDisplay: placement.isOnDisplay)
+      var record: Object = [
+        "windowId": entry.id,
+        "pid": entry.pid,
+        "title": nullable(entry.name),
+        "document": NSNull(),
+        "isFocused": false,
+        "isMain": false,
+        "isMinimized": false,
+        "processBirthToken": nullable(birth),
+        "appName": nullable(app.localizedName),
+        "bundleId": nullable(app.bundleIdentifier),
+        "role": kAXWindowRole,
+        "subrole": NSNull(),
+        "frame": entry.frame.json,
+        "isOnScreen": false,
+        "zOrder": nullable(entry.zOrder),
+        "layer": entry.layer,
+        "isFrontmostApp": entry.pid == frontmostPid,
+        "parentWindowId": NSNull(),
+        "isAppHidden": isAppHidden,
+        "alpha": entry.alpha,
+        "isOnDisplay": placement.isOnDisplay,
+        "visibility": vis.rawValue,
+        "isLikelyOffSpace": vis == .offSpace,
+        "isLikelyCapturable": false,
+        "axAccessible": false,
+      ]
+      if let displayId = placement.displayId { record["displayId"] = displayId }
+      if let reason = windowCaptureBlockReason(
+        visibility: vis, cg: entry, frame: entry.frame, isOnDisplay: placement.isOnDisplay)
+      {
+        record["captureBlockReason"] = reason
+      }
+      records.append(record)
+    }
+    return records
+  }
+
   func extrasOwners(_ p: Object) throws -> (owners: [SurfaceOwner], unavailable: [Object]) {
     let singleTarget = p["pid"] != nil || p["app"] != nil
     let targets = try singleTarget ? [resolveApp(p)] : apps
-    var owners = [SurfaceOwner]()
-    var unavailable = [Object]()
-    for app in targets {
+    func probe(_ app: NativeApp) -> Result<SurfaceOwner?, Error> {
       let pid = app.processIdentifier
-      do {
-        guard let value = try readAX(appAX(pid), kAXExtrasMenuBarAttribute) else { continue }
+      return Result {
+        guard let value = try readAX(appAX(pid), kAXExtrasMenuBarAttribute) else { return nil }
         guard CFGetTypeID(value) == AXUIElementGetTypeID() else {
           throw RPCError(.actionFailed, "Invalid AXExtrasMenuBar root.")
         }
-        owners.append(
-          try SurfaceOwner(
-            pid: pid, birth: processBirthToken(pid: pid),
-            bundleId: app.bundleIdentifier, appName: app.localizedName, root: value as! AXUIElement)
-        )
+        return try SurfaceOwner(
+          pid: pid, birth: processBirthToken(pid: pid),
+          bundleId: app.bundleIdentifier, appName: app.localizedName, root: value as! AXUIElement)
+      }
+    }
+    let probed: [Result<SurfaceOwner?, Error>]
+    if targets.count <= 1 {
+      probed = targets.map(probe)
+    } else {
+      let resultLock = NSLock()
+      var buffer = Array<Result<SurfaceOwner?, Error>>(repeating: .success(nil), count: targets.count)
+      DispatchQueue.concurrentPerform(iterations: targets.count) { i in
+        let res = probe(targets[i])
+        resultLock.withLock { buffer[i] = res }
+      }
+      probed = buffer
+    }
+    var owners = [SurfaceOwner]()
+    var unavailable = [Object]()
+    for (app, result) in zip(targets, probed) {
+      do {
+        if let owner = try result.get() {
+          owners.append(owner)
+        }
       } catch let error as RPCError {
         if singleTarget { throw error }
         if isSilentSystemDaemon(app, axError: error.axError) { continue }
-        unavailable.append(["pid": pid, "error": error.json])
+        unavailable.append(["pid": app.processIdentifier, "error": error.json])
       }
     }
     return (owners, unavailable)
@@ -742,6 +963,21 @@ final class Discovery {
         unavailable)
     }
     guard !matches.isEmpty else {
+      if let id, childRole == nil,
+        let entry = pinned ?? cg.first(where: { $0.id == id }),
+        entry.layer == 0, !entry.onScreen
+      {
+        let app = targets.first(where: { $0.processIdentifier == entry.pid }) ?? NativeApp(pid: entry.pid)
+        let isHidden = app.running?.isHidden ?? false
+        let placement = displayPlacement(for: entry.frame, displays: displays)
+        let vis = classifyWindowVisibility(
+          minimized: false, isAppHidden: isHidden, cg: entry, frame: entry.frame,
+          isOnDisplay: placement.isOnDisplay)
+        throw RPCError(
+          .targetNotFound,
+          "Window #\(id) is on another Space or in a hidden app and not currently exposed via Accessibility; activate its app or switch Spaces first.",
+          ["windowId": id, "pid": entry.pid, "visibility": vis.rawValue])
+      }
       throw RPCError(.targetNotFound, "No matching window. Use list to inspect windows.")
     }
     guard matches.count == 1 else {

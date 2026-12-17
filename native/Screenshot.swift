@@ -109,46 +109,55 @@ enum Screenshot {
     filter: SCContentFilter, bounds: CGRect, crop: CGRect?, maxSize: Int, showsCursor: Bool,
     completion: CaptureCompletion
   ) {
-    func run(source: CGRect?) {
+    let nativeSize = screenshotSize(bounds.size, scale: CGFloat(filter.pointPixelScale))
+    func run(source: ScreenshotCrop?) {
       guard completion.pending else { return }
-      let size = (source ?? bounds).size
-      let nativeScale = CGFloat(filter.pointPixelScale)
-      let scale = source == nil && crop != nil
-        ? nativeScale : min(nativeScale, CGFloat(maxSize) / max(size.width, size.height))
+      // Only a failed source capture needs the full native pixels for software cropping.
+      let size = source == nil && crop != nil
+        ? nativeSize : screenshotSize(source?.pixels.size ?? nativeSize, maxDimension: maxSize)
       let config = SCStreamConfiguration()
-      if let source { config.sourceRect = source }
-      config.width = max(1, Int((size.width * scale).rounded()))
-      config.height = max(1, Int((size.height * scale).rounded()))
+      if let source { config.sourceRect = source.logicalRect }
+      config.width = Int(size.width)
+      config.height = Int(size.height)
       config.showsCursor = showsCursor
       config.ignoreShadowsSingleWindow = true
       SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { image, error in
         if source != nil && (error != nil || image?.width != config.width || image?.height != config.height) {
           run(source: nil)
         } else if let image {
+          // An SCK crop already represents the expanded pixel edges, even after resizing.
           completion.finish(.success(ScreenshotRaster(
-            image: image, logicalRect: source ?? bounds, requestedCrop: crop)))
+            image: image, logicalRect: source?.logicalRect ?? bounds,
+            requestedCrop: source?.logicalRect ?? crop)))
         } else {
           completion.finish(.failure(RPCError(
             .captureUnavailable, error?.localizedDescription ?? "No image returned.")))
         }
       }
     }
-    run(source: crop.flatMap { $0.isMeasurable && bounds.contains($0) ? $0 : nil })
+    do {
+      run(source: try crop.map { try ScreenshotCrop($0, in: bounds, pixelSize: nativeSize) })
+    } catch {
+      completion.finish(.failure(error))
+    }
   }
 }
 
 /// Screen-space AX frames use a top-left origin. Translate to the display with
 /// the largest visible intersection, including displays at negative origins.
-func screenshotRegion(_ p: Object, frame: CGRect, showsCursor: Bool = false) async throws -> Object {
+func screenshotRegion(
+  _ p: Object, frame: CGRect, showsCursor: Bool = false, stagingDir: String? = nil
+) async throws -> Object {
   guard frame.isMeasurable else {
     throw RPCError(.captureUnavailable, "Surface has no measurable frame.")
   }
-  return try await screenshot(p, nil, showsCursor: showsCursor, screenRegion: frame)
+  return try await screenshot(
+    p, nil, showsCursor: showsCursor, screenRegion: frame, stagingDir: stagingDir)
 }
 
 func screenshot(
   _ p: Object, _ window: NativeWindow?, crop: CGRect? = nil, marks: [ScreenshotMark]? = nil,
-  showsCursor: Bool = false, screenRegion: CGRect? = nil
+  showsCursor: Bool = false, screenRegion: CGRect? = nil, stagingDir: String? = nil
 ) async throws -> Object {
   if window?.minimized == true {
     throw RPCError(.captureUnavailable, "Cannot capture a minimized window.")
@@ -237,5 +246,6 @@ func screenshot(
   if marks != nil, let window, axFrame(window.el) != window.frame {
     throw RPCError(.captureUnavailable, "Window frame changed while capturing AX marks.")
   }
-  return try raster.result(p, crop: raster.requestedCrop, maxDimension: maxSize, marks: marks)
+  return try await raster.result(
+    p, crop: raster.requestedCrop, maxDimension: maxSize, marks: marks, stagingDir: stagingDir)
 }

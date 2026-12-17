@@ -1,7 +1,7 @@
 import AppKit
 
 @MainActor func observe(
-  _ p: Object, _ store: SnapshotStore, pinned: NativeWindow? = nil
+  _ p: Object, _ store: SnapshotStore, pinned: NativeWindow? = nil, stagingDir: String? = nil
 ) async throws -> PendingObservation {
   PendingObservation(fields: [:], snapshot: nil)
 }
@@ -11,29 +11,45 @@ enum WaitConditionsTest {
     try checkWindowTitleAndURLPredicates()
     try checkBrowserActiveURL()
     try checkAnyOfParsingAndValidation()
+    try await checkUIChanged()
+    try await checkWindowAbsent()
     try checkMultiPredicateSurfaceEvaluation()
     try checkSurfaceMixedRefAndReflessProbe()
     try checkWaitProbeDeadlineSettlement()
     try await checkCaptureCancellation()
     try await checkShareableContentCancellation()
     try await checkMultiPredicateTreeAndDeadlines()
-    checkFallbackPollBackoff()
+    try checkFallbackPollBackoff()
     print("Passed window_title, window_url, anyOf validation, and single-pass multi-predicate waits")
   }
 
-  private static func checkFallbackPollBackoff() {
+  private static func checkFallbackPollBackoff() throws {
+    let parsed = try ParsedWaitCondition([
+      "kind": "anyOf",
+      "conditions": [["kind": "window_present"], ["kind": "element_enabled", "role": "AXButton"]],
+    ])
+    let branches = parsed.branches.map { ResolvedWaitBranch(parsed: $0, expected: nil) }
+    let normal = [branches[0]]
     precondition(
-      waitFallbackPollMs(intervalMs: 150, explicitInterval: false, hasAXWatches: true) == 1_000,
+      waitFallbackPollMs(
+        intervalMs: 150, explicitInterval: false, hasAXWatches: true, branches: normal) == 1_000,
       "AXObserver active without explicit intervalMs must back off fallback poll to 1000ms")
     precondition(
-      waitFallbackPollMs(intervalMs: 150, explicitInterval: false, hasAXWatches: false) == 150,
+      waitFallbackPollMs(
+        intervalMs: 150, explicitInterval: false, hasAXWatches: false, branches: branches) == 150,
       "Fallback poll stays fast when AXObserver has no installed watches")
     precondition(
-      waitFallbackPollMs(intervalMs: 150, explicitInterval: true, hasAXWatches: true) == 150,
+      waitFallbackPollMs(
+        intervalMs: 150, explicitInterval: true, hasAXWatches: true, branches: branches) == 150,
       "Explicit caller intervalMs must be preserved even when AXObserver is active")
     precondition(
-      waitFallbackPollMs(intervalMs: 2_500, explicitInterval: false, hasAXWatches: true) == 2_500,
+      waitFallbackPollMs(
+        intervalMs: 2_500, explicitInterval: false, hasAXWatches: true, branches: normal) == 2_500,
       "Fallback poll never shortens an interval above 1000ms")
+    precondition(
+      waitFallbackPollMs(
+        intervalMs: 150, explicitInterval: false, hasAXWatches: true, branches: branches) == 300,
+      "Enabled changes have no reliable AX wake notification")
   }
 
   private static func checkCaptureCancellation() async throws {
@@ -394,6 +410,284 @@ enum WaitConditionsTest {
     _ = try absentAnyOf.validateCaptureArgs(["screenshot": false, "ocr": false])
   }
 
+  @MainActor private static func checkUIChanged() async throws {
+    let change: Object = ["kind": "ui_changed"]
+    let parsed = try ParsedWaitCondition(change)
+    let composite = try ParsedWaitCondition([
+      "kind": "anyOf", "conditions": [change, ["kind": "window_present"]],
+    ])
+    for scope in [SurfaceScope.extras, .dock, .menus, .notifications] {
+      for condition in [parsed, composite] {
+        expectInvalidArg(
+          { try condition.validateSurfaceScope(scope, target: [:]) }, "ui_changed on \(scope)")
+      }
+    }
+    for field in ["text", "title", "value", "matchMode"] {
+      expectInvalidArg(
+        { _ = try ParsedWaitCondition(["kind": "ui_changed", field: "exact"]) },
+        "ui_changed with \(field)")
+    }
+    let store = SnapshotStore()
+    let byRef = try ParsedWaitCondition(["kind": "ui_changed", "ref": "e1"])
+    expectInvalidArg(
+      { _ = try resolveWaitSnapshots([:], parsed: byRef, store: store) }, "ref without snapshotId")
+
+    let pid = getpid()
+    let birth = try processBirthToken(pid: pid)
+    let root = AXUIElementCreateApplication(Int32.max)
+    func window(_ title: String) -> NativeWindow {
+      NativeWindow(
+        app: NativeApp(pid: pid), birth: birth, el: root, id: 7, cg: nil, role: kAXWindowRole,
+        title: title, document: nil, frame: nil, minimized: false, focused: false, main: true,
+        parentWindowId: nil, parentEl: nil)
+    }
+    var state = WindowWaitState()
+    var target: Object = ["pid": pid]
+    let unpinned = try resolveWaitSnapshots(target, parsed: parsed, store: store)
+    let before = window("Before")
+    let after = window("After")
+    let first = try await windowWaitProbe(
+      target: &target, branches: unpinned.branches, state: &state, deadline: nil,
+      resolveWindow: { _, _, _ in
+        precondition(!Thread.isMainThread)
+        return before
+      })
+    precondition(!first.matched && first.watchLifecycle && first.pid == pid)
+    precondition(first.watches.contains { $0.notification == "AXLoadComplete" })
+    guard let initial = state.initialSnapshot else { preconditionFailure("Missing baseline") }
+    precondition(initial.projection.compact && !initial.projection.includeBounds)
+    precondition(initial.projection.maxDepth == 24 && initial.projection.maxElements == 600)
+    var second = try await windowWaitProbe(
+      target: &target, branches: unpinned.branches, state: &state, deadline: nil,
+      resolveWindow: { _, _, _ in after })
+    guard second.matched, case .change(_, let winner) = second.postMatch else {
+      preconditionFailure("A window title change must return its captured observation")
+    }
+    precondition((winner.fields["diff"] as? Object)?["fromSnapshotId"] == nil)
+    precondition(store.clear() == 0, "Intermediate probes must not consume snapshot slots")
+    try second.attachChange(winner, target: target, store: store)
+    let delivered = second.observation
+    precondition(delivered["axText"] is String && delivered["diff"] is Object)
+    let retained = try store.get(delivered.string("snapshotId")).requireWindow()
+    precondition(retained.windowMetadata?["title"] as? String == "After")
+
+    var matchOnlyTarget = target
+    matchOnlyTarget["includeAx"] = false
+    var matchOnly = try await windowWaitProbe(
+      target: &matchOnlyTarget, branches: unpinned.branches, state: &state, deadline: nil,
+      resolveWindow: { _, _, _ in after })
+    guard matchOnly.matched, case .change(_, let candidateSnapshot) = matchOnly.postMatch,
+      case .window = candidateSnapshot.snapshot, candidateSnapshot.fields["diff"] is Object
+    else { preconditionFailure("includeAx: false must still probe the full candidate") }
+    try matchOnly.attachChange(candidateSnapshot, target: matchOnlyTarget, store: store)
+    precondition(matchOnly.observation["snapshotId"] == nil && matchOnly.observation["diff"] == nil)
+    precondition(matchOnly.observation["axText"] == nil)
+    precondition(store.clear() == 1, "Only the original AX observation should have been retained")
+    matchOnlyTarget["screenshot"] = true
+    var capture = try await windowWaitProbe(
+      target: &matchOnlyTarget, branches: unpinned.branches, state: &state, deadline: nil,
+      resolveWindow: { _, _, _ in after })
+    guard capture.matched, case .change(_, var imageOnly) = capture.postMatch else {
+      preconditionFailure("A screenshot must still be captured when includeAx is false")
+    }
+    imageOnly.attachScreenshot(["width": 320])
+    try capture.attachChange(imageOnly, target: matchOnlyTarget, store: store)
+    let imageResult = capture.observation
+    precondition(imageResult["screenshot"] != nil && imageResult["snapshotId"] == nil)
+    precondition(imageResult["axText"] == nil && imageResult["diff"] == nil && store.clear() == 0)
+
+    // A change that preceded the first probe beats a later, already-satisfied anyOf leaf.
+    let initialId = store.retain(.window(initial))
+    let pinned = try resolveWaitSnapshots(["snapshotId": initialId], parsed: composite, store: store)
+    var pinnedState = WindowWaitState()
+    let immediate = try await windowWaitProbe(
+      target: &target, branches: pinned.branches, state: &pinnedState, deadline: nil,
+      resolveWindow: { _, _, _ in after })
+    guard immediate.matchedIndex == 0, case .change(_, let delta) = immediate.postMatch else {
+      preconditionFailure("Expected first-probe ui_changed from supplied baseline")
+    }
+    precondition((delta.fields["diff"] as? Object)?["fromSnapshotId"] as? String == initialId)
+
+    // Automatic baseline recovery after transient .axError:
+    // Probe 1: partial (.axError) -> Probe 2: clean unchanged (promotes baseline) -> Probe 3: new AXStaticText matches.
+    let roleOnly = try ParsedWaitCondition(["kind": "ui_changed", "role": "AXStaticText"])
+    let resolvedRoleOnly = try resolveWaitSnapshots(["pid": pid], parsed: roleOnly, store: store)
+    let stableEl = AXUIElementCreateApplication(pid)
+    let addedEl = AXUIElementCreateApplication(pid &+ 1)
+    var remoteBirths = [pid_t: String?]()
+    let stableRec = ObservedElement(
+      ref: "e1",
+      stored: StoredElement(
+        el: stableEl, role: "AXButton", enabled: true, secure: false, inWebArea: false,
+        hostPid: pid, remoteBirths: &remoteBirths),
+      fields: ["role": "AXButton", "title": "OK"])
+    let addedRec = ObservedElement(
+      ref: "e2",
+      stored: StoredElement(
+        el: addedEl, role: "AXStaticText", enabled: true, secure: false, inWebArea: false,
+        hostPid: pid, remoteBirths: &remoteBirths),
+      fields: ["role": "AXStaticText", "title": "Loaded"])
+    let defaultProj = try AXProjection([:])
+    func makeSnap(_ records: [ObservedElement], reasons: [TruncationReason]) -> WindowSnapshot {
+      WindowSnapshot(
+        pid: pid, birthToken: birth, windowId: 7, windowDocument: nil, windowFrame: nil,
+        windowElement: root, menuBar: nil,
+        elements: Dictionary(uniqueKeysWithValues: records.map { ($0.ref, $0.stored) }),
+        root: root, projection: defaultProj, records: records,
+        truncated: !reasons.isEmpty, truncatedReasons: reasons,
+        windowMetadata: before.json)
+    }
+    let recoverySnapshots = [
+      makeSnap([stableRec], reasons: [.axError]),
+      makeSnap([stableRec], reasons: []),
+      makeSnap([stableRec, addedRec], reasons: []),
+    ]
+    var probeIdx = 0
+    var recoveryState = WindowWaitState()
+    var recoveryTarget: Object = ["pid": pid]
+    let runRecoveryProbe: () async throws -> WaitProbe = {
+      let snap = recoverySnapshots[probeIdx]
+      probeIdx += 1
+      return try await windowWaitProbe(
+        target: &recoveryTarget, branches: resolvedRoleOnly.branches, state: &recoveryState,
+        deadline: nil,
+        resolveWindow: { _, _, _ in before },
+        captureChange: { _, baseline, _ in
+          var fields: Object = ["window": before.json]
+          if let baseline {
+            fields["diff"] = snap.diff(from: baseline.snapshot, id: baseline.id).data
+          }
+          return PendingObservation(fields: fields, snapshot: .window(snap))
+        })
+    }
+    let rec1 = try await runRecoveryProbe()
+    precondition(!rec1.matched && recoveryState.initialSnapshot?.truncatedReasons == [.axError])
+    let rec2 = try await runRecoveryProbe()
+    precondition(!rec2.matched && recoveryState.initialSnapshot?.truncatedReasons.isEmpty == true)
+    let rec3 = try await runRecoveryProbe()
+    precondition(rec3.matched, "Role-filtered ui_changed must match new AXStaticText after clean baseline recovery")
+    do {
+      _ = try resolveWaitSnapshots(
+        ["snapshotId": initialId, "windowId": 99], parsed: parsed, store: store)
+      preconditionFailure("Mismatched explicit window must not be used for a baseline")
+    } catch let error as RPCError { precondition(error.code == .targetChanged) }
+
+    var births = [pid_t: String?]()
+    func item(_ id: pid_t, _ ref: String, _ role: String, _ title: String) -> ObservedElement {
+      let stored = StoredElement(
+        el: AXUIElementCreateApplication(id), role: role, enabled: true, secure: false,
+        inWebArea: false, hostPid: pid, remoteBirths: &births)
+      return ObservedElement(ref: ref, stored: stored, fields: ["role": role, "title": title])
+    }
+    let button = item(10_001, "e1", "AXButton", "Start")
+    let label = item(10_002, "e2", "AXStaticText", "Ready")
+    func snapshot(_ records: [ObservedElement], reasons: [TruncationReason] = []) -> WindowSnapshot {
+      WindowSnapshot(
+        pid: pid, birthToken: birth, windowId: 7, windowDocument: nil, windowFrame: nil,
+        windowElement: root, menuBar: nil,
+        elements: Dictionary(uniqueKeysWithValues: records.map { ($0.ref, $0.stored) }),
+        root: root, projection: initial.projection, records: records, truncated: !reasons.isEmpty,
+        truncatedReasons: reasons, windowMetadata: before.json)
+    }
+    let baseline = snapshot([button])
+    let id = store.retain(.window(baseline))
+    let sliceSource = try windowReferenceSnapshot(
+      ["snapshotId": id, "textRange": ["location": 0, "length": 1]], store, baseline: nil)
+    precondition(sliceSource?.windowId == baseline.windowId)
+    let filtered = try ParsedWaitCondition([
+      "kind": "ui_changed", "role": "AXStaticText", "snapshotId": id,
+    ])
+    let role = try resolveWaitSnapshots([:], parsed: filtered, store: store).branches[0]
+    precondition(role.baseline?.id == id)
+    let ref = try resolveWaitSnapshots(["snapshotId": id], parsed: byRef, store: store).branches[0]
+    let any = unpinned.branches[0]
+    func candidate(
+      _ records: [ObservedElement], reasons: [TruncationReason] = [], from prior: WindowSnapshot? = nil
+    ) -> PendingObservation {
+      let current = snapshot(records, reasons: reasons)
+      return PendingObservation(
+        fields: ["window": before.json, "diff": current.diff(from: prior ?? baseline, id: id).data],
+        snapshot: .window(current))
+    }
+    let unchanged = candidate([button])
+    precondition(!any.matchesChange(unchanged, from: baseline))
+    let added = candidate([button, label])
+    precondition(any.matchesChange(added, from: baseline) && role.matchesChange(added, from: baseline))
+    precondition(!ref.matchesChange(added, from: baseline))
+    let changed = candidate([item(10_001, "e3", "AXButton", "Stop")])
+    precondition(any.matchesChange(changed, from: baseline) && ref.matchesChange(changed, from: baseline))
+    precondition(!role.matchesChange(changed, from: baseline))
+    precondition(ref.matchesChange(candidate([]), from: baseline))
+    var unknownRemoval = candidate([])
+    guard var uncertainDiff = unknownRemoval.fields["diff"] as? Object else {
+      preconditionFailure("Missing removal diff")
+    }
+    uncertainDiff["removalsUnknown"] = true
+    unknownRemoval.fields["diff"] = uncertainDiff
+    precondition(!ref.matchesChange(unknownRemoval, from: baseline))
+    for reason in [TruncationReason.timeout, .axError] {
+      let partial = snapshot([button], reasons: [reason])
+      let complete = candidate([button, label], from: partial)
+      precondition(!any.matchesChange(complete, from: partial))
+      precondition(ref.matchesChange(candidate([], from: partial), from: partial))
+      precondition(!any.matchesChange(candidate([], reasons: [reason]), from: baseline))
+      precondition(!any.matchesChange(candidate([button, label], reasons: [reason]), from: baseline))
+      let edited = candidate([item(10_001, "e3", "AXButton", "Stop")], reasons: [reason], from: partial)
+      precondition(ref.matchesChange(edited, from: partial))
+    }
+    for limit in [TruncationReason.maxElements, .maxDepth, .visitLimit] {
+      let limited = snapshot([button], reasons: [limit])
+      let addition = candidate([button, label], reasons: [limit], from: limited)
+      let removal = candidate([], reasons: [limit], from: limited)
+      precondition(role.matchesChange(addition, from: limited), "Missed addition at \(limit)")
+      precondition(ref.matchesChange(removal, from: limited), "Missed removal at \(limit)")
+      let failed = candidate([button, label], reasons: [limit, .axError], from: limited)
+      precondition(!role.matchesChange(failed, from: limited))
+    }
+    let changes: Object = [
+      "title": "New", "document": "file:///new", "isMinimized": true, "isOnScreen": true,
+      "visibility": "on_screen", "isFullScreen": true,
+      "frame": CGRect(x: 10, y: 20, width: 300, height: 200).json, "isFocused": true, "isMain": false,
+    ]
+    for (key, value) in changes {
+      var updated = unchanged
+      var metadata = before.json
+      metadata[key] = value
+      updated.fields["window"] = metadata
+      precondition(any.matchesChange(updated, from: baseline), "Missed \(key) change")
+      precondition(!role.matchesChange(updated, from: baseline))
+      precondition(!ref.matchesChange(updated, from: baseline))
+    }
+  }
+
+  @MainActor private static func checkWindowAbsent() async throws {
+    let parsed = try ParsedWaitCondition(["kind": "window_absent"])
+    let branches = try resolveWaitSnapshots([:], parsed: parsed, store: SnapshotStore()).branches
+    let pid = getpid()
+    let id: CGWindowID = 77
+    var target: Object = ["windowId": id, "pid": pid]
+    var state = WindowWaitState()
+    for details: Object in [["visibility": "off_space"], ["visibility": "hidden"]] {
+      let probe = try await windowWaitProbe(
+        target: &target, branches: branches, state: &state, deadline: nil,
+        resolveWindow: { _, _, _ in throw RPCError(.targetNotFound, "Not exposed by AX", details) },
+        pinnedWindow: { _ in preconditionFailure("Visibility already confirms existence") })
+      precondition(!probe.matched && probe.watchLifecycle)
+    }
+    let offSpace = CGEntry(
+      id: id, pid: pid, frame: .zero, layer: 0, zOrder: nil, onScreen: false, name: nil)
+    for entry in [offSpace, nil] {
+      let probe = try await windowWaitProbe(
+        target: &target, branches: branches, state: &state, deadline: nil,
+        resolveWindow: { _, _, _ in throw RPCError(.targetNotFound, "No AX match") },
+        pinnedWindow: { windowId in
+          precondition(!Thread.isMainThread && windowId == id)
+          return entry
+        })
+      precondition(probe.matched == (entry == nil))
+    }
+  }
+
   private static func checkMultiPredicateSurfaceEvaluation() throws {
     let pid = getpid()
     let birth = try processBirthToken(pid: pid)
@@ -675,6 +969,11 @@ enum WaitConditionsTest {
       ResolvedWaitBranch(parsed: parsedE.branches[0], expected: nil),
       ResolvedWaitBranch(parsed: parsedE.branches[1], expected: refA),
     ]
+    let waiting = try surfaceWaitProbe(
+      .extras, target: ["scope": "extras"], branches: [branchesE[0]], deadline: nil,
+      scanSurface: { _, _, _ in appBSurface })
+    precondition(!waiting.matched && waiting.watchLifecycle && waiting.pid == nil)
+    precondition(waiting.watches.contains { $0.pid == pidB && $0.notification == kAXMenuOpenedNotification })
     let probeE = try surfaceWaitProbe(
       .extras, target: ["scope": "extras", "includeAx": true], branches: branchesE,
       deadline: nil,
@@ -884,14 +1183,12 @@ enum WaitConditionsTest {
     ])
     let childBranches = childParsed.branches.map { ResolvedWaitBranch(parsed: $0, expected: nil) }
     var probeTarget: Object = ["windowId": 1, "pid": getpid()]
-    var probeIdentity: NativeWindow? = syntheticWindow
+    var probeState = WindowWaitState(identity: syntheticWindow)
     var childCalls = 0
     var simulatedNow = baseTime
-    var unusedLazyWake: ContinuousClock.Instant?
     let expiredChildProbe = try await windowWaitProbe(
-      target: &probeTarget, branches: childBranches, identity: &probeIdentity,
+      target: &probeTarget, branches: childBranches, state: &probeState,
       deadline: baseTime.advanced(by: .milliseconds(10)),
-      lazyWebWakeUntil: &unusedLazyWake,
       now: { simulatedNow },
       resolveWindow: { _, childRole, _ in
         guard let childRole else { return syntheticWindow }
@@ -908,10 +1205,10 @@ enum WaitConditionsTest {
 
     var immediateCalls = 0
     var immediateTarget: Object = ["windowId": 1, "pid": getpid()]
-    var immediateIdentity: NativeWindow? = syntheticWindow
+    var immediateState = WindowWaitState(identity: syntheticWindow)
     let immediateProbe = try await windowWaitProbe(
-      target: &immediateTarget, branches: childBranches, identity: &immediateIdentity,
-      deadline: nil, lazyWebWakeUntil: &unusedLazyWake,
+      target: &immediateTarget, branches: childBranches, state: &immediateState,
+      deadline: nil,
       resolveWindow: { _, childRole, _ in
         guard let childRole else { return syntheticWindow }
         immediateCalls += 1
@@ -921,6 +1218,14 @@ enum WaitConditionsTest {
     precondition(
       immediateProbe.matched && immediateProbe.matchedIndex == 1 && immediateCalls == 2,
       "timeoutMs: 0 (deadline: nil) must keep probing all child-window branches immediately")
+    let noChild = try await windowWaitProbe(
+      target: &immediateTarget, branches: childBranches, state: &immediateState, deadline: nil,
+      resolveWindow: { _, childRole, _ in
+        if childRole == nil { return syntheticWindow }
+        throw RPCError(.targetNotFound, "No child window.")
+      })
+    precondition(noChild.watchLifecycle && noChild.pid == getpid())
+    precondition(noChild.watches.contains { $0.notification == kAXApplicationShownNotification })
 
     // Earlier sheet branch wins without eagerly resolving an ambiguous plain window for a later branch.
     let sheetBeforeWindow = try ParsedWaitCondition([
@@ -938,11 +1243,11 @@ enum WaitConditionsTest {
       el: dummyEl, id: 2, cg: nil, role: "AXSheet", title: "Save", document: nil, frame: nil,
       minimized: false, focused: false, main: false, parentWindowId: 1, parentEl: dummyEl)
     var pidOnlyTarget: Object = ["pid": getpid()]
-    var pidOnlyIdentity: NativeWindow?
+    var pidOnlyState = WindowWaitState()
     var plainCalls = 0
     let sheetWinsProbe = try await windowWaitProbe(
-      target: &pidOnlyTarget, branches: sheetWindowBranches, identity: &pidOnlyIdentity,
-      deadline: nil, lazyWebWakeUntil: &unusedLazyWake,
+      target: &pidOnlyTarget, branches: sheetWindowBranches, state: &pidOnlyState,
+      deadline: nil,
       resolveWindow: { _, childRole, _ in
         if childRole == "AXSheet" { return syntheticSheet }
         plainCalls += 1
@@ -954,12 +1259,12 @@ enum WaitConditionsTest {
 
     // Once the earlier sheet branch does not match, the later plain-window branch still throws ambiguous_target.
     var fallbackTarget: Object = ["pid": getpid()]
-    var fallbackIdentity: NativeWindow?
+    var fallbackState = WindowWaitState()
     var sawAmbiguous = false
     do {
       _ = try await windowWaitProbe(
-        target: &fallbackTarget, branches: sheetWindowBranches, identity: &fallbackIdentity,
-        deadline: nil, lazyWebWakeUntil: &unusedLazyWake,
+        target: &fallbackTarget, branches: sheetWindowBranches, state: &fallbackState,
+        deadline: nil,
         resolveWindow: { _, childRole, _ in
           if childRole == "AXSheet" { throw RPCError(.targetNotFound, "No sheet.") }
           throw RPCError(.ambiguousTarget, "Multiple top-level windows.")
@@ -1134,8 +1439,7 @@ enum WaitConditionsTest {
 
     var lazyProbeStep = 0
     var lazyTarget: Object = ["windowId": 1, "pid": getpid()]
-    var lazyIdentity: NativeWindow? = browserDocWindow
-    var probeWakeState: ContinuousClock.Instant?
+    var lazyState = WindowWaitState(identity: browserDocWindow)
     let probeTimes: [Duration] = [
       .milliseconds(0), .milliseconds(3500), .milliseconds(3800), .milliseconds(4200),
     ]
@@ -1143,8 +1447,8 @@ enum WaitConditionsTest {
       let stepTime = baseTime.advanced(by: probeTimes[min(lazyProbeStep, probeTimes.count - 1)])
       lazyProbeStep += 1
       return try await windowWaitProbe(
-        target: &lazyTarget, branches: absentSpinnerBranches, identity: &lazyIdentity,
-        deadline: baseTime.advanced(by: .seconds(10)), lazyWebWakeUntil: &probeWakeState,
+        target: &lazyTarget, branches: absentSpinnerBranches, state: &lazyState,
+        deadline: baseTime.advanced(by: .seconds(10)),
         now: { stepTime },
         resolveWindow: { _, _, _ in browserDocWindow },
         scanTree: { _, _, _, _ in
@@ -1171,6 +1475,7 @@ enum WaitConditionsTest {
     }
     let probe1 = try await runLazyProbe()
     precondition(!probe1.matched && !probe1.timedOut, "Probe 1 must re-probe while AXWebArea wakes")
+    precondition(probe1.watches.contains { $0.notification == "AXLiveRegionChanged" })
     precondition(probe1.observation["truncated"] == nil)
     let probe2 = try await runLazyProbe()
     precondition(
