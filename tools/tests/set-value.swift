@@ -758,9 +758,12 @@ enum SetValueTest {
     precondition(!d3.sent)
 
     let d4 = ActionDispatch()
-    await expectError(.permissionDenied, "secure literal replacement") {
+    do {
       _ = try await performReplaceText(
         ["oldText": "secret", "newText": ""], pid: pid, ref: secureRef, dispatch: d4)
+      preconditionFailure("Expected secure literal replacement to be rejected")
+    } catch let error as RPCError {
+      precondition(error.code == .permissionDenied && error.message == "Cannot search a secure field.")
     }
     precondition(!d4.sent)
   }

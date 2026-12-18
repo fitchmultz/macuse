@@ -610,6 +610,13 @@ func uniqueLiteralRange(of oldText: String, in text: String) throws -> NSRange {
   return first
 }
 
+private func requireTextValue(_ value: CFTypeRef?) throws -> String {
+  guard let text = value as? String else {
+    throw RPCError(.unsupportedAction, "The field does not expose a text value.")
+  }
+  return text
+}
+
 func readTextValue(
   _ ref: StoredElement, readAttribute: (AXUIElement, String) throws -> CFTypeRef? = readAX
 ) throws -> String {
@@ -618,10 +625,7 @@ func readTextValue(
   else {
     throw RPCError(.permissionDenied, "Cannot confirm the field is nonsecure.")
   }
-  guard let text = try readAttribute(ref.el, kAXValueAttribute) as? String else {
-    throw RPCError(.unsupportedAction, "The field does not expose a text value.")
-  }
-  return text
+  return try requireTextValue(readAttribute(ref.el, kAXValueAttribute))
 }
 
 @MainActor func performReplaceText(
@@ -630,7 +634,10 @@ func readTextValue(
   let oldText = try p.string("oldText")
   let newText = try p.string("newText")
   let el = ref.el
-  let text = try readTextValue(ref)
+  guard !ref.secure, !isSecure(el) else {
+    throw RPCError(.permissionDenied, "Cannot search a secure field.")
+  }
+  let text = try requireTextValue(readAX(el, kAXValueAttribute))
   let match = try uniqueLiteralRange(of: oldText, in: text)
   guard isSettable(el, kAXSelectedTextAttribute) else {
     throw RPCError(.unsupportedAction, "AXSelectedText is not settable.")
