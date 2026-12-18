@@ -417,7 +417,7 @@ struct WindowWaitState {
       if includeChildren, inventory == nil, resolveWindow == nil {
         inventory = try await AXWorker.run {
           try discovery.windowInventory(
-            p, includeChildren: true, parentMatcher: childRole == nil ? matchingTitle : nil)
+            p, includeChildren: true, hasParentMatcher: childRole == nil && matchingTitle != nil)
         }
       }
       return try await AXWorker.run { [inventory] in

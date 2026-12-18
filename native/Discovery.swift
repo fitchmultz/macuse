@@ -377,13 +377,11 @@ struct WindowHandles {
   enum Lookup: Equatable {
     case listing, title, parent(CGWindowID)
 
-    static func target(
-      id: CGWindowID?, hasTitle: Bool, includeChildren: Bool, parentMatcher: WindowTitleMatch? = nil
-    ) -> Self? {
+    static func target(id: CGWindowID?, hasTitle: Bool, includeChildren: Bool) -> Self? {
       // A child inventory cannot use the single-window fast path, but its
       // parent is still pinned even after an initial title lookup.
       if let id { return includeChildren ? .parent(id) : nil }
-      return hasTitle || parentMatcher != nil ? .title : nil
+      return hasTitle ? .title : nil
     }
   }
 
@@ -1222,7 +1220,7 @@ final class Discovery {
     let pinned: CGEntry?
   }
 
-  func windowInventory(_ p: Object, includeChildren: Bool, parentMatcher: WindowTitleMatch?) throws -> WindowInventory {
+  func windowInventory(_ p: Object, includeChildren: Bool, hasParentMatcher: Bool) throws -> WindowInventory {
     try requireAX()
     let id: CGWindowID? = try p["windowId"] == nil ? nil : p.integer("windowId")
     let targets: [NativeApp]
@@ -1242,8 +1240,8 @@ final class Discovery {
     let inventories = targets.count == 1
       ? [Result {
         try windows(targets[0], pinned: includeChildren ? nil : pinned,
-          retained: .target(id: id, hasTitle: p["windowTitle"] != nil, includeChildren: includeChildren,
-            parentMatcher: parentMatcher),
+          retained: .target(id: id, hasTitle: p["windowTitle"] != nil || hasParentMatcher,
+            includeChildren: includeChildren),
           targeted: pinned != nil || p["pid"] != nil || p["app"] != nil)
       }]
       : windows(for: targets)
@@ -1255,7 +1253,7 @@ final class Discovery {
     inventory: WindowInventory? = nil
   ) throws -> NativeWindow {
     let found = try inventory ?? windowInventory(
-      p, includeChildren: childRole != nil, parentMatcher: childRole == nil ? matchingTitle : nil)
+      p, includeChildren: childRole != nil, hasParentMatcher: childRole == nil && matchingTitle != nil)
     let id: CGWindowID? = try p["windowId"] == nil ? nil : p.integer("windowId")
     return try selectWindow(
       found.windows, for: found.targets, id: id, pinned: found.pinned, childRole: childRole,
