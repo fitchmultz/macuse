@@ -14,6 +14,7 @@ import Carbon.HIToolbox
     try checkInactiveWindowHandles()
     checkFocusSampling()
     checkAXLines()
+    try await checkTableRows()
     try checkElementProcessPins()
     try checkPreDispatchActValidation()
     try checkSurfaceSettleWatchArming()
@@ -32,6 +33,141 @@ import Carbon.HIToolbox
     print(
       "Passed primary, above, below and side-by-side display coordinates, AX state, shortcuts and Dock URLs"
     )
+  }
+
+  private static func checkTableRows() async throws {
+    // Real AX identities, with every attribute supplied offline, including failed slots.
+    var nodes = [AXUIElement: Object]()
+    func node(_ role: String, _ fields: Object = [:]) -> AXUIElement {
+      let el = AXUIElementCreateApplication(pid_t(1000 + nodes.count))
+      nodes[el] = fields
+      nodes[el]?[kAXRoleAttribute] = role
+      return el
+    }
+    func column(_ index: Int) -> AXValue {
+      var range = CFRange(location: index, length: 1)
+      return AXValueCreate(.cfRange, &range)!
+    }
+    let header = node(kAXButtonRole, [kAXTitleAttribute: "Name"])
+    let name = node(kAXColumnRole, [kAXIndexAttribute: 0, kAXHeaderAttribute: header])
+    let state = node(kAXColumnRole, [kAXIndexAttribute: 2, kAXTitleAttribute: "State"])
+    let blank = node(kAXColumnRole, [kAXIndexAttribute: 1])
+    let table = node(kAXTableRole, [kAXColumnsAttribute: [state, blank, name]])
+    let long = "日本語 👩🏻‍💻\n" + String(repeating: "é", count: 8_000)
+    let text = node(kAXStaticTextRole, [kAXValueAttribute: long])
+    let first = node(kAXCellRole, [
+      kAXColumnIndexRangeAttribute: column(0), kAXChildrenAttribute: [text],
+    ])
+    let button = node(kAXButtonRole, [kAXTitleAttribute: "Pin", kAXValueAttribute: 1])
+    let last = node(kAXCellRole, [
+      kAXColumnIndexRangeAttribute: column(2), kAXChildrenAttribute: [button],
+    ])
+    let secret = node(kAXTextFieldRole, [
+      kAXSubroleAttribute: "AXSecureTextField", kAXValueAttribute: "classified",
+    ])
+    let live = node(kAXStaticTextRole, [kAXValueAttribute: "Staging"])
+    let a = node(kAXRowRole, [kAXChildrenAttribute: [live, secret, button], kAXSelectedAttribute: false])
+    let b = node(kAXRowRole, [
+      "AXCells": [last, first], kAXIdentifierAttribute: "row-b", kAXSelectedAttribute: true,
+    ])
+    let c = node(kAXRowRole, [kAXTitleAttribute: "Staging UK"])
+    var ranges = [Range<Int>]()
+    var exposed = [a, b, c]
+    var onLastRow: (() -> Void)?
+    var reader = AXTableRows(table: table, count: { _ in 3 }, slice: { _, range in
+      ranges.append(range)
+      return Array(exposed[range])
+    }, batch: { el, keys in
+      if el == c { onLastRow?() }
+      precondition(el != secret || !keys.contains(kAXValueAttribute))
+      var attrs = AXBatch(el, [])
+      let all = keys + AXBatch.textLabels + [kAXValueAttribute]
+      attrs.merge(all, all.map { nodes[el]?[$0] as CFTypeRef? ?? kCFNull! })
+      return attrs
+    })
+    let page = try reader.read(["start": 1, "count": 1])
+    let rows = page["rows"] as! [Object]
+    precondition(ranges == [1..<2] && page["rowCount"] as? Int == 3)
+    precondition(page["columns"] as? [String] == ["Name", "", "State"])
+    precondition(rows.count == 1 && rows[0]["index"] as? Int == 1)
+    precondition(rows[0]["cells"] as? [String] == [long, "", "Pin"])
+    precondition(rows[0]["selected"] as? Bool == true)
+    let empty = try reader.read(["start": 4])
+    precondition((empty["rows"] as? [Object])?.isEmpty == true && ranges == [1..<2])
+    nodes[table]?[kAXColumnsAttribute] = nil
+    let full = try reader.read([:])
+    let all = full["rows"] as! [Object]
+    precondition(full["columns"] == nil && all.count == 3)
+    precondition(all[0]["cells"] as? [String] == ["Staging", "", "Pin"])
+    precondition(all[0]["selected"] as? Bool == false && all[2]["selected"] == nil)
+    precondition(all[2]["cells"] as? [String] == ["Staging UK"])
+    ranges.removeAll()
+    let found = try reader.resolve([
+      ["text": "UK", "matchMode": "contains"], ["text": "Staging"], ["text": "row-b"],
+      ["text": "日本語", "matchMode": "prefix"],
+    ])
+    precondition(found == [c, a, b, b])
+    precondition(ranges == [0..<3, 2..<3, 0..<1, 1..<2])
+    // The table may sort or reuse the same AX element while we scan later rows.
+    nodes[c]?[kAXTitleAttribute] = "QA"
+    onLastRow = { nodes[live]?[kAXValueAttribute] = "Staging 2" }
+    expectRPCError(.targetChanged, "reused row still matches prefix") {
+      _ = try reader.resolve([["text": "Stag", "matchMode": "prefix"], ["text": "row-b"]])
+    }
+    nodes[live]?[kAXValueAttribute] = "Staging"
+    onLastRow = { nodes[a]?[kAXEnabledAttribute] = false }
+    expectRPCError(.targetChanged, "row disabled during scan") {
+      _ = try reader.resolve([["text": "Staging"]])
+    }
+    nodes[a]?[kAXEnabledAttribute] = true
+    onLastRow = { exposed.swapAt(0, 1) }
+    expectRPCError(.targetChanged, "row moved during scan") {
+      _ = try reader.resolve([["text": "Staging"]])
+    }
+    exposed = [a, b, c]
+    onLastRow = nil
+    nodes[c]?[kAXTitleAttribute] = "Staging UK"
+    for text in ["staging", "classified", "Staging Pin"] {
+      expectRPCError(.targetNotFound, "must match one nonsecure string: \(text)") {
+        _ = try reader.resolve([["text": text]])
+      }
+    }
+    expectRPCError(.ambiguousTarget, "same button in two rows") {
+      _ = try reader.resolve([["text": "Staging"], ["text": "Pin"]])
+    }
+    nodes[c]?[kAXEnabledAttribute] = false
+    expectRPCError(.unsupportedAction, "disabled named row") {
+      _ = try reader.resolve([["text": "Staging UK"]])
+    }
+    expectRPCError(.ambiguousTarget, "disabled duplicates still count") {
+      _ = try reader.resolve([["text": "Staging", "matchMode": "prefix"]])
+    }
+    var failed = AXError.cannotComplete
+    nodes[c]?[kAXChildrenAttribute] = AXValueCreate(.axError, &failed)
+    expectRPCError(.actionFailed, "failed read could hide a duplicate") {
+      _ = try reader.resolve([["text": "Staging"]])
+    }
+    for invalid: Object in [["start": -1], ["count": 0], ["count": 1.5], ["start": true]] {
+      expectInvalidArg({ _ = try reader.read(invalid) }, "invalid row slice")
+    }
+    for invalid: Object in [[:], ["text": ""], ["text": "x", "role": "AXButton"]] {
+      expectInvalidArg({ _ = try reader.resolve([invalid]) }, "invalid named row")
+    }
+    reader.slice = { _, _ in [a] }
+    expectRPCError(.targetChanged, "short row slice") { _ = try reader.read([:]) }
+    reader.deadline = .now()
+    expectRPCError(.actionFailed, "row read expired") { _ = try reader.read([:]) }
+    try await Task {
+      let cancelled = AXTableRows(table: table, count: { _ in
+        withUnsafeCurrentTask { $0?.cancel() }
+        return 3
+      }, slice: { _, _ in preconditionFailure("Read AXRows after cancellation") })
+      do {
+        _ = try cancelled.read([:])
+        preconditionFailure("Ignored row read cancellation")
+      } catch is CancellationError {}
+    }.value
+    print("Passed offline native row slices and named selection")
   }
 
   private static func checkWindowVisibility() {
