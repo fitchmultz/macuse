@@ -57,7 +57,16 @@ nodeTest("strict input validation agrees with the MCP validator on the published
   const condition = { kind: "window_present" };
   for (const [tool, inputs] of /** @type {const} */ ([
     ["macuse_list", [{ includeApps: false }, { includeApps: "false" }]],
-    ["macuse_observe", [{ pid: 7, maxDepth: 120 }, { pid: 7, maxDepth: 121 }, { pid: "7" }]],
+    [
+      "macuse_observe",
+      [
+        { pid: 7, maxDepth: 120 },
+        { pid: 7, maxDepth: 121 },
+        { pid: "7" },
+        { app: "Fixture", windowTitle: "Report", windowTitleMatchMode: "exact" },
+        { app: "Fixture", windowTitle: "" },
+      ],
+    ],
     [
       "macuse_act",
       [
@@ -209,6 +218,53 @@ nodeTest(
     assert.deepEqual(validatedInput("macuse_act", batch), { ...batch, allowFocus: true });
   },
 );
+
+nodeTest("windowTitle selects a document independently of AX filters and wait predicates", () => {
+  const target = { app: "Fixture", windowTitle: "Report" };
+  const observe = { ...target, query: "Save", matchMode: "prefix", diffFromSnapshotId: "before" };
+  assert.deepEqual(validatedInput("macuse_observe", observe), observe);
+  const action = { type: "press", ref: { text: "Save" } };
+  const act = { pid: 7, windowTitle: "Report", windowTitleMatchMode: "contains" };
+  assert.deepEqual(validatedInput("macuse_act", { ...act, action }), {
+    ...act,
+    actions: [action],
+    allowFocus: true,
+  });
+  const wait = {
+    ...target,
+    windowTitleMatchMode: "prefix",
+    condition: { kind: "window_title", text: "Saved", matchMode: "exact" },
+  };
+  assert.deepEqual(validatedInput("macuse_wait", wait), wait);
+});
+
+nodeTest("windowTitle rejects competing pins and invalid selectors before dispatch", async () => {
+  const { session, calls } = fixture({});
+  const target = { app: "Fixture", windowTitle: "Report", windowTitleMatchMode: "exact" };
+  const change = { kind: "ui_changed", snapshotId: "before" };
+  const open = { type: "open_url", windowId: 42, url: "https://example.com" };
+  for (const [tool, input] of /** @type {const} */ ([
+    ["macuse_observe", { windowTitle: "Report" }],
+    ["macuse_observe", { ...target, windowTitle: "" }],
+    ["macuse_observe", { ...target, windowTitleMatchMode: "fuzzy" }],
+    ["macuse_observe", { app: "Fixture", windowTitleMatchMode: "prefix" }],
+    ["macuse_observe", { ...target, scope: "menubar" }],
+    ["macuse_observe", { ...target, displayId: 1 }],
+    ["macuse_observe", { ...target, windowId: 42 }],
+    ["macuse_act", { ...target, ...pressRequest }],
+    ["macuse_act", { ...target, actions: [{ type: "click", x: 1, y: 2 }, open] }],
+    ["macuse_wait", { ...target, condition: change }],
+    [
+      "macuse_wait",
+      { ...target, condition: { kind: "anyOf", conditions: [{ kind: "window_present" }, change] } },
+    ],
+  ])) {
+    const result = assertStructured(await session.callTool(tool, input));
+    assert.equal(result.outcome, "not_dispatched");
+    assert.match(result.error?.message ?? "", /windowTitle/u);
+  }
+  assert.deepEqual(calls, []);
+});
 
 nodeTest("a pinned URL supplies a window only to later live refs", async () => {
   const { session, calls } = fixture({});

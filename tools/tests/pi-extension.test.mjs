@@ -1003,6 +1003,22 @@ nodeTest("UI change waits identify the baseline and compact the observed diff", 
   assert.doesNotMatch(card, /large changed record/u);
 });
 
+nodeTest("wait cards distinguish the initial document from the requested title change", () => {
+  const card = renderCard(
+    "macuse_wait",
+    {
+      app: "Fixture",
+      windowTitle: "Report",
+      windowTitleMatchMode: "prefix",
+      condition: { kind: "window_title", text: "Saved" },
+    },
+    { content: [], details: { macuse: { matched: true } }, isError: false },
+    { width: 120 },
+  );
+  assert.match(card, /Fixture.*prefix:"Report"/u);
+  assert.match(card, /window_title "Saved"/u);
+});
+
 nodeTest("wait cards display window_title, window_url, anyOf count, and matched #index", () => {
   const titleCard = renderCard(
     "macuse_wait",
