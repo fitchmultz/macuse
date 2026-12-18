@@ -18,20 +18,19 @@ struct RowRange {
 }
 
 struct RowSelector {
-  let text: String, mode: TextMatchMode
+  let index: Int?, text: String?, mode: TextMatchMode
 
   init(_ selector: Object) throws {
-    text = try selector.string("text")
-    guard !text.isEmpty, selector.keys.allSatisfy({ $0 == "text" || $0 == "matchMode" }) else {
-      throw RPCError(.invalidArgument, "A named row needs nonempty text and optional matchMode.")
+    index = try selector["index"].map { _ in try selector.integer("index") }
+    text = try selector["text"].map { _ in try selector.string("text") }
+    guard index != nil || text != nil, (index ?? 0) >= 0, text?.isEmpty != true,
+      text != nil || selector["matchMode"] == nil,
+      selector.keys.allSatisfy({ ["index", "text", "matchMode"].contains($0) })
+    else {
+      throw RPCError(.invalidArgument,
+        "A row selector needs a nonnegative index or nonempty text. matchMode requires text.")
     }
     mode = try TextMatchMode(selector["matchMode"] ?? "exact")
-  }
-
-  func match(in strings: [String?]) -> String? {
-    strings.lazy.compactMap { $0 }.first {
-      matchesText([$0], query: text, mode: mode, caseSensitive: true)
-    }
   }
 }
 
@@ -40,7 +39,7 @@ func readRows(_ action: Object, table: StoredElement, deadline: DispatchTime? = 
 }
 
 struct LiveRowMatch {
-  let el: AXUIElement, index: Int, text: String
+  let el: AXUIElement, index: Int, text: String?
 }
 
 private func checkRowsStatus(_ status: AXError) throws {
@@ -99,21 +98,24 @@ struct AXTableRows {
     }
   }
 
-  private func rows(_ range: RowRange) throws -> (total: Int, elements: [AXUIElement]) {
-    try check()
-    let total = try count(table)
-    let indices = range.indices(total: total)
+  private func rows(_ indices: Range<Int>) throws -> [AXUIElement] {
     try check()
     let elements = try indices.isEmpty ? [] : slice(table, indices)
     guard elements.count == indices.count else {
       throw RPCError(.targetChanged, "AXRows changed while reading the requested range.")
     }
-    return (total, elements)
+    return elements
+  }
+
+  private func row(at index: Int) throws -> AXUIElement {
+    try rows(index..<(index + 1))[0]
   }
 
   func read(_ action: Object) throws -> Object {
     let range = try RowRange(action)
-    let (total, elements) = try rows(range)
+    try check()
+    let total = try count(table)
+    let elements = try rows(range.indices(total: total))
     let columns = try columnLayout()
     var width = columns.names.count
     let result: [Object] = try elements.enumerated().map { offset, el in
@@ -134,22 +136,53 @@ struct AXTableRows {
   func resolve(_ selectors: [Object]) throws -> [LiveRowMatch] {
     let queries = try selectors.map(RowSelector.init)
     guard !queries.isEmpty else { return [] }
-    let (_, elements) = try rows(RowRange([:]))
-    var matches = [(row: LiveRowMatch, enabled: Bool)?](repeating: nil, count: queries.count)
-    for (index, el) in elements.enumerated() {
-      let row = try readRow(el)
-      for (i, query) in queries.enumerated() {
-        guard let text = query.match(in: row.strings) else { continue }
-        guard matches[i] == nil else {
-          throw RPCError(.ambiguousTarget, "Multiple rows match \(query.text.debugDescription).")
+    try check()
+    let total = try count(table)
+    var positions = [Int: [Int]](), names = [Int]()
+    for (i, query) in queries.enumerated() {
+      if let index = query.index {
+        guard index < total else {
+          throw RPCError(.targetNotFound, "Row index \(index) is outside the table's \(total) rows.")
         }
-        matches[i] = (LiveRowMatch(el: el, index: index, text: text), row.enabled)
+        positions[index, default: []].append(i)
+      } else {
+        names.append(i)
       }
+    }
+    var matches = [(row: LiveRowMatch, enabled: Bool)?](repeating: nil, count: queries.count)
+    func visit(_ el: AXUIElement, index: Int) throws {
+      let applicable = positions[index].map { $0 + names } ?? names
+      let row = try selectionData(el, needsText: applicable.contains { queries[$0].text != nil })
+      for i in applicable {
+        let query = queries[i]
+        var matched: String?
+        if let text = query.text {
+          matched = row.strings.lazy.compactMap { $0 }.first {
+            matchesText([$0], query: text, mode: query.mode, caseSensitive: true)
+          }
+          guard matched != nil else {
+            if query.index != nil {
+              throw RPCError(.targetChanged, "Row \(index) does not match \(text.debugDescription).")
+            }
+            continue
+          }
+          guard matches[i] == nil else {
+            throw RPCError(.ambiguousTarget, "Multiple rows match \(text.debugDescription).")
+          }
+        }
+        matches[i] = (LiveRowMatch(el: el, index: index, text: matched), row.enabled)
+      }
+    }
+    // Only an unpositioned name needs to prove uniqueness across the whole table.
+    if names.isEmpty {
+      for index in positions.keys.sorted() { try visit(row(at: index), index: index) }
+    } else {
+      for (index, el) in try rows(0..<total).enumerated() { try visit(el, index: index) }
     }
     let result = try zip(queries, matches).map { query, match in
       try check()
       guard let match else {
-        throw RPCError(.targetNotFound, "No row matches \(query.text.debugDescription).")
+        throw RPCError(.targetNotFound, "No row matches \(query.text?.debugDescription ?? "the selector").")
       }
       guard match.enabled else { throw RPCError(.unsupportedAction, "The matching row is disabled.") }
       return match.row
@@ -161,28 +194,40 @@ struct AXTableRows {
   // AppKit can reuse row objects after a sort. Before writing, require the
   // original slot and full string. A successful selection may itself reorder rows.
   func recheck(_ matches: [LiveRowMatch], verifyPosition: Bool = true) throws {
+    let withText = Set(matches.compactMap { $0.text == nil ? nil : $0.index })
     var verified = [Int: [String?]]()
     for match in matches {
       try check()
       let index = match.index
       if verified[index] == nil {
-        if verifyPosition, try slice(table, index..<(index + 1)) != [match.el] {
+        if verifyPosition, try row(at: index) != match.el {
           throw RPCError(.targetChanged, "The matching AXRow moved or disappeared.")
         }
-        let current = try readRow(match.el)
+        let current = try selectionData(match.el, needsText: withText.contains(index))
         guard current.enabled else { throw RPCError(.targetChanged, "The matching row was disabled.") }
         verified[index] = current.strings
       }
-      guard verified[index]?.contains(match.text) == true else {
+      if let text = match.text, verified[index]?.contains(text) != true {
         throw RPCError(.targetChanged, "The matching row's text changed.")
       }
     }
     try check()
   }
 
-  private func attributes(_ el: AXUIElement, _ keys: [String]) throws -> AXBatch {
+  private func selectionData(_ el: AXUIElement, needsText: Bool) throws -> (
+    strings: [String?], enabled: Bool
+  ) {
+    if needsText {
+      let row = try readRow(el)
+      return (row.strings, row.enabled)
+    }
+    let attrs = try attributes(el, [kAXEnabledAttribute], labels: false)
+    return ([], try attrs.checked(kAXEnabledAttribute) as? Bool != false)
+  }
+
+  private func attributes(_ el: AXUIElement, _ keys: [String], labels: Bool = true) throws -> AXBatch {
     try check()
-    let attrs = batch(el, AXBatch.identity + AXBatch.textLabels + keys)
+    let attrs = batch(el, AXBatch.identity + (labels ? AXBatch.textLabels : []) + keys)
     try check()
     guard try attrs.checked(kAXRoleAttribute) is String else {
       throw RPCError(.actionFailed, "Could not identify an element in AXRows.")

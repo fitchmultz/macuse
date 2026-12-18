@@ -224,7 +224,97 @@ import Carbon.HIToolbox
         preconditionFailure("Ignored row read cancellation")
       } catch is CancellationError {}
     }.value
+    try checkIndexedRows()
     print("Passed offline native row slices and named selection")
+  }
+
+  private static func checkIndexedRows() throws {
+    let first = AXUIElementCreateApplication(1101)
+    let last = AXUIElementCreateApplication(1102)
+    let label = AXUIElementCreateApplication(1103)
+    var ranges = [Range<Int>]()
+    var visited = [AXUIElement]()
+    var lastLabel = "Staging West"
+    var lastEnabled = true
+    var relocated = false
+    var reader = AXTableRows(
+      table: AXUIElementCreateSystemWide(), count: { _ in 10_000 },
+      slice: { _, range in
+        ranges.append(range)
+        precondition(range == 0..<1 || range == 9_999..<10_000, "Fetched unrelated AXRows")
+        return [range.lowerBound == 0 || relocated ? first : last]
+      }, batch: { el, keys in
+        visited.append(el)
+        var fields: Object = [kAXRoleAttribute: kAXRowRole]
+        if el == first {
+          precondition(Set(keys) == Set(AXBatch.identity + [kAXEnabledAttribute]))
+        } else if el == last {
+          fields[kAXEnabledAttribute] = lastEnabled
+          fields[kAXChildrenAttribute] = [label]
+        } else {
+          precondition(el == label)
+          fields = [kAXRoleAttribute: kAXStaticTextRole, kAXValueAttribute: lastLabel]
+        }
+        var attrs = AXBatch(el, [])
+        let all = keys + [kAXValueAttribute]
+        attrs.merge(all, all.map { fields[$0] as CFTypeRef? ?? kCFNull! })
+        return attrs
+      })
+    let indexed = try reader.resolve([
+      ["index": 9_999], ["index": 0], ["index": 9_999, "text": "Stag", "matchMode": "prefix"],
+    ])
+    precondition(indexed.map(\.el) == [last, first, last])
+    precondition(ranges.count == 4 && ranges.filter { $0.lowerBound == 0 }.count == 2)
+    precondition(visited.count == 6 && visited.filter { $0 == label }.count == 2)
+    lastLabel = "Staging East"
+    expectRPCError(.targetChanged, "full label changed under same prefix at same index") {
+      try reader.recheck(indexed)
+    }
+    relocated = true
+    expectRPCError(.targetChanged, "index-only row identity changed") {
+      try reader.recheck([indexed[0]])
+    }
+    relocated = false
+    lastEnabled = false
+    expectRPCError(.unsupportedAction, "disabled positional row") {
+      _ = try reader.resolve([["index": 9_999]])
+    }
+    ranges.removeAll()
+    expectRPCError(.targetNotFound, "position past end") {
+      _ = try reader.resolve([["index": 10_000]])
+    }
+    precondition(ranges.isEmpty)
+    for bad: Object in [
+      ["index": -1], ["index": 0.5], ["index": true], ["index": "0"],
+      ["index": 0, "text": ""], ["index": 0, "matchMode": "exact"],
+    ] {
+      expectInvalidArg({ _ = try reader.resolve([bad]) }, "invalid positional selector")
+    }
+    reader.count = { _ in 2 }
+    reader.slice = { _, range in
+      ranges.append(range)
+      return Array([first, last][range])
+    }
+    reader.batch = { el, keys in
+      let fields: Object = [
+        kAXRoleAttribute: kAXRowRole, kAXTitleAttribute: "Deploy",
+        kAXIdentifierAttribute: el == first ? "A" : "B",
+      ]
+      var attrs = AXBatch(el, [])
+      let all = keys + [kAXValueAttribute]
+      attrs.merge(all, all.map { fields[$0] as CFTypeRef? ?? kCFNull! })
+      return attrs
+    }
+    expectRPCError(.targetChanged, "wrong slot must not find the label elsewhere") {
+      _ = try reader.resolve([["index": 0, "text": "B"]])
+    }
+    precondition(ranges == [0..<1])
+    ranges.removeAll()
+    let mixed = try reader.resolve([
+      ["index": 1, "text": "Deploy"], ["text": "A"], ["index": 0], ["text": "B"],
+    ])
+    precondition(mixed.map(\.el) == [last, first, first, last])
+    precondition(ranges == [0..<2, 1..<2, 0..<1])
   }
 
   private static func checkWindowVisibility() {
