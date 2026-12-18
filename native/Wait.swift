@@ -1007,11 +1007,16 @@ private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 
   while true {
     try Task.checkCancellation()
     let revision = wake.revision
-    if let barrier {
-      probe = try await barrier.withSharedRead { try await readProbe() }
-    } else if clock.now >= deadline {
+    if clock.now >= deadline {
       // The final wake can be the deadline itself. Preserve the last actual observation.
       probe.timedOut = true
+    } else if let barrier {
+      if let fresh = try await barrier.withSharedRead(until: deadline, readProbe) {
+        probe = fresh
+      } else {
+        try Task.checkCancellation()
+        probe.timedOut = true
+      }
     } else {
       // An act request already owns the exclusive lease; re-entering it would deadlock.
       probe = try await readProbe()

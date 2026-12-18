@@ -16,6 +16,7 @@ enum WaitConditionsTest {
     try await checkRefAbsence()
     try await checkWindowTitleSelection()
     try await checkWaitSteps()
+    await checkQueuedWait()
     try await checkWindowAbsent()
     try checkMultiPredicateSurfaceEvaluation()
     try checkSurfaceMixedRefAndReflessProbe()
@@ -1196,6 +1197,63 @@ enum WaitConditionsTest {
       ) { _, _, _ in preconditionFailure("An exhausted request must not begin another scan") }
       preconditionFailure("An exhausted wait must stop the batch")
     } catch let error as RPCError { precondition(error.code == .verificationFailed) }
+  }
+
+  @MainActor private static func checkQueuedWait() async {
+    let barrier = RPCQueue.Barrier()
+    let writer = RPCQueue(barrier: barrier)
+    let reader = RPCQueue(barrier: barrier)
+    let gate = AXWake()
+    defer { gate.invalidate() }
+    var released = false
+    var nextWriterRan = false
+    await withCheckedContinuation { started in
+      writer.enqueue(id: "batch", method: "act") {
+        started.resume()
+        // Keep the exclusive lease until both waits return. Bound a broken implementation.
+        try? await gate.wait(after: gate.revision, until: .now + .seconds(2))
+        released = true
+      }
+    }
+    for cancel in [false, true] {
+      await withCheckedContinuation { done in
+        reader.enqueue(id: "probe", method: "wait") {
+          // Run after the probe suspends. The next writer captures its pending read lease.
+          Task { @MainActor in
+            if cancel {
+              reader.cancel("probe")
+            } else {
+              await barrier.withExclusiveWrite {
+                precondition(released, "Next writer overtook the batch")
+                nextWriterRan = true
+              }
+            }
+          }
+          let args: Object = [
+            "pid": Int32.max, "timeoutMs": cancel ? 10_000 : 100,
+            "condition": ["kind": "anyOf", "conditions": [
+              ["kind": "window_present"], ["kind": "window_absent"],
+            ]],
+          ]
+          do {
+            let result = try await waitFor(args, SnapshotStore(), barrier: barrier)
+            precondition(!released, "A wait was stuck behind another client's batch")
+            precondition(!cancel && result["matched"] as? Bool == false)
+            precondition(result["timedOut"] as? Bool == true && result["matchedIndex"] == nil)
+            precondition((result["elapsedMs"] as? Int64 ?? 0) >= 100)
+            let observation = result["observation"] as? Object
+            precondition(observation?["window"] == nil, "No window probe should have run")
+            precondition(observation?["truncatedReasons"] as? [String] == ["timeout"])
+          } catch is CancellationError {
+            precondition(cancel && !released, "Cancellation was stuck behind the batch")
+          } catch { preconditionFailure("Unexpected queued wait error: \(error)") }
+          done.resume()
+        }
+      }
+    }
+    Task { @MainActor in gate.signal() }
+    let admitted = await barrier.withSharedRead(until: .now + .seconds(2)) { nextWriterRan }
+    precondition(admitted == true, "A live probe must resume after both writers complete")
   }
 
   @MainActor private static func checkWindowAbsent() async throws {
