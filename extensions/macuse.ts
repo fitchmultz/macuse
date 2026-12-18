@@ -551,7 +551,7 @@ const registerCommands = (pi: ExtensionAPI, runtime: MacuseRuntime): void => {
   });
 };
 
-export default function macuse(pi: ExtensionAPI): void {
+function macuse(pi: ExtensionAPI): void {
   if (process.platform !== "darwin") {
     return;
   }
@@ -586,3 +586,5 @@ export default function macuse(pi: ExtensionAPI): void {
   attachSessionLifecycle(pi, runtime, images);
   registerCommands(pi, runtime);
 }
+
+export default Object.assign(macuse, { supportsLiveSteering: true as const });
