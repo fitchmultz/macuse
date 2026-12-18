@@ -15,6 +15,7 @@ import {
   terminateHelperPid as terminatePid,
 } from "../../lib/helper-bundle.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
+import { maxActions } from "../../lib/tool-schema.mjs";
 import {
   ensureHelperBundle as fixtureBundle,
   gates,
@@ -489,7 +490,13 @@ nodeTest("pure action reads overlap and cancellation preserves snapshots", async
     { type: "find_text", ref: "e1", text: "ready" },
     { type: "read_value", ref: "e2" },
   ];
-  const pending = [{ actions }, { action: read }, { action: "read_rows" }].map((params) =>
+  const batches = [
+    { actions },
+    { actions: Array.from({ length: maxActions }, () => read) },
+    { action: read },
+    { action: "read_rows" },
+  ];
+  const pending = batches.map((params) =>
     assert.rejects(client.call("act", params, { signal: controller.signal }), {
       code: "unknown_outcome",
       details: { dispatched: true, outcome: "unknown" },
@@ -500,11 +507,12 @@ nodeTest("pure action reads overlap and cancellation preserves snapshots", async
   const sent = methods.slice(start);
   controller.abort();
   const [observed] = await Promise.all([observe, ...pending]);
-  assert.deepEqual(sent, ["act", "act", "act", "observe"]);
+  assert.deepEqual(sent, ["act", "act", "act", "act", "observe"]);
   assert.deepEqual(observed, { windowId: 7 });
   assert.deepEqual(await client.reset(), { restarted: false, cleared: 1 });
   assert.deepEqual(methods.slice(start), [
     ...sent,
+    "cancel",
     "cancel",
     "cancel",
     "cancel",
@@ -520,17 +528,21 @@ nodeTest("a non-read or malformed batch on the wire fences later reads", async (
   const wait = client.call("wait", waitInput);
   const read = { type: "read_rows" };
   const press = { type: "press", ref: "e1" };
-  for (const actions of [
-    [],
-    [null],
-    [{ type: "future_action" }],
-    [{ type: "wait", condition: waitInput.condition }],
-    [{ type: "sleep", ms: 1 }],
-    [read, press],
-    [{ ...read, toJSON: () => press }],
+  for (const params of [
+    { actions: [] },
+    { actions: [null] },
+    { actions: Array.from({ length: maxActions + 1 }, () => read) },
+    { actions: [read], action: read },
+    { actions: [read], action: null },
+    { actions: null, action: read },
+    { actions: [{ type: "future_action" }] },
+    { actions: [{ type: "wait", condition: waitInput.condition }] },
+    { actions: [{ type: "sleep", ms: 1 }] },
+    { actions: [read, press] },
+    { actions: [{ ...read, toJSON: () => press }] },
   ]) {
     const controller = new AbortController();
-    const act = client.call("act", { actions }, { signal: controller.signal });
+    const act = client.call("act", params, { signal: controller.signal });
     const cancelled = assert.rejects(act, {
       details: { outcome: "not_dispatched" },
     });
