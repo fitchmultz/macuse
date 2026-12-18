@@ -2102,11 +2102,11 @@ import Carbon.HIToolbox
     precondition(frames.suffix(4) == [7, 8, 7, 8])
     precondition(fresh.0.frame.minX == 105 && fresh.1.frame.minX == 217)
     let late = try await LiveDrag.visualPair(
-      from: source, query: card, to: other, destination: drop, deadline: .now
-    ) { window in
-      precondition(window.id != other.id, "Expired lookup started another capture")
-      return OCRPage(lines: next)
-    }
+      from: source, query: card, to: other, destination: drop, deadline: .now,
+      capture: { window in
+        precondition(window.id != other.id, "Expired lookup started another capture")
+        return OCRPage(lines: next)
+      })
     precondition(late == nil)
     do {
       _ = try await attempt(source, next + [line("Drop", 210)])

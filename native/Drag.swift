@@ -130,8 +130,7 @@ struct LiveDrag {
     {
       var paired: ResolvedDrag.Endpoint?
       var destinationPin: OCRPin?
-      let hit = try await ref.resolve(target: target, pinned: pinned, prior: prior, deadline: deadline) {
-        base, window, query in
+      func lookupPair(_ base: NativeWindow, _ window: NativeWindow, _ query: OCRQuery) async throws -> OCRMatch? {
         if (id == nil || id == base.id), ref.childRole == other.childRole {
           try otherSnapshot?.validate(base)
           guard let pair = try await Self.visualPair(
@@ -161,6 +160,8 @@ struct LiveDrag {
         paired = ResolvedDrag.Endpoint(result, other)
         return first
       }
+      let hit = try await ref.resolve(
+        target: target, pinned: pinned, prior: prior, deadline: deadline, ocrLookup: lookupPair)
       guard let paired else { throw RPCError(.targetNotFound, "Missing OCR drag destination.") }
       source = ResolvedDrag.Endpoint(hit, ref)
       end = paired
