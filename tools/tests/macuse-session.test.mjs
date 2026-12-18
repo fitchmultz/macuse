@@ -977,6 +977,41 @@ nodeTest("reads overlap, then an exclusive action fences all later reads", async
   assert.deepEqual(started, ["list", "observe", "act", "list"]);
 });
 
+nodeTest("read actions overlap until a mixed batch queues, then resume on abort", async () => {
+  const gate = Promise.withResolvers();
+  const { session, calls } = fixture(gate.promise);
+  const read = { type: "read_text", ref: "e2" };
+  const batch = [{ type: "read_rows" }, read];
+  const first = session.callTool("macuse_wait", {
+    windowId: 7,
+    condition: { kind: "window_present" },
+  });
+  const second = session.callTool("macuse_act", { snapshotId: "s", actions: batch });
+  const list = session.callTool("macuse_list");
+  const controller = new AbortController();
+  const mixed = session.callTool(
+    "macuse_act",
+    { snapshotId: "s", actions: [read, press] },
+    { signal: controller.signal },
+  );
+  const last = session.callTool("macuse_act", { snapshotId: "s", action: read });
+  read.type = "press";
+  assert.deepEqual(
+    calls.map(({ method }) => method),
+    ["wait", "act", "list"],
+  );
+  controller.abort();
+  const cancelled = await mixed;
+  assert.equal(cancelled.structuredContent.outcome, "not_dispatched");
+  assert.equal(cancelled.structuredContent.totalCount, 2);
+  assert.equal(calls.length, 4);
+  assert.deepEqual(calls[3]?.params.actions, [{ type: "read_text", ref: "e2" }]);
+  gate.resolve({});
+  for (const result of await Promise.all([first, second, list, last])) {
+    assert.equal(result.isError, false);
+  }
+});
+
 nodeTest("a queued read aborts before the active mutation finishes", async () => {
   const gate = Promise.withResolvers();
   const { session, calls } = fixture(gate.promise);

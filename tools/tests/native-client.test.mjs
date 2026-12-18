@@ -477,6 +477,74 @@ nodeTest("cancelling a wait keeps the helper that owns the inspection snapshot",
   assert.equal(sessions.opened, opened + 1);
 });
 
+nodeTest("pure action reads overlap and cancellation preserves snapshots", async (t) => {
+  const client = new NativeClient();
+  t.after(() => client.stop());
+  const start = methods.length;
+  const controller = new AbortController();
+  const read = { type: "read_text", ref: "e1" };
+  const actions = [
+    { type: "read_rows" },
+    read,
+    { type: "find_text", ref: "e1", text: "ready" },
+    { type: "read_value", ref: "e2" },
+  ];
+  const pending = [{ actions }, { action: read }, { action: "read_rows" }].map((params) =>
+    assert.rejects(client.call("act", params, { signal: controller.signal }), {
+      code: "unknown_outcome",
+      details: { dispatched: true, outcome: "unknown" },
+    }),
+  );
+  const observe = client.call("observe", { windowId: 7 });
+  await nextTurn();
+  const sent = methods.slice(start);
+  controller.abort();
+  const [observed] = await Promise.all([observe, ...pending]);
+  assert.deepEqual(sent, ["act", "act", "act", "observe"]);
+  assert.deepEqual(observed, { windowId: 7 });
+  assert.deepEqual(await client.reset(), { restarted: false, cleared: 1 });
+  assert.deepEqual(methods.slice(start), [
+    ...sent,
+    "cancel",
+    "cancel",
+    "cancel",
+    "reset_snapshots",
+  ]);
+});
+
+nodeTest("a non-read or malformed batch on the wire fences later reads", async (t) => {
+  const release = hold(t, "wait");
+  const client = new NativeClient();
+  t.after(() => client.stop());
+  const start = methods.length;
+  const wait = client.call("wait", waitInput);
+  const read = { type: "read_rows" };
+  const press = { type: "press", ref: "e1" };
+  for (const actions of [
+    [],
+    [null],
+    [{ type: "future_action" }],
+    [{ type: "wait", condition: waitInput.condition }],
+    [{ type: "sleep", ms: 1 }],
+    [read, press],
+    [{ ...read, toJSON: () => press }],
+  ]) {
+    const controller = new AbortController();
+    const act = client.call("act", { actions }, { signal: controller.signal });
+    const cancelled = assert.rejects(act, {
+      details: { outcome: "not_dispatched" },
+    });
+    const list = client.call("list");
+    const active = client.status().activeRequests;
+    controller.abort();
+    await Promise.all([cancelled, list]);
+    assert.equal(active, 1);
+  }
+  assert.ok(!methods.slice(start).includes("act"));
+  release();
+  await wait;
+});
+
 nodeTest("reset aborts both active calls and clears queued work", async (t) => {
   hold(t, "wait");
   hold(t, "observe");
