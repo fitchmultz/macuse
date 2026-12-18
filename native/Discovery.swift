@@ -1016,12 +1016,14 @@ final class Discovery {
     let id: CGWindowID? = try p["windowId"] == nil ? nil : p.integer("windowId")
     return try selectWindow(
       found.windows, for: found.targets, id: id, pinned: found.pinned, childRole: childRole,
+      includeMinimized: p["windowTitle"] != nil,
       matchingTitle: childRole == nil ? matchingTitle ?? windowTitleSelector(p) : matchingTitle)
   }
 
   func selectWindow(
     _ inventories: [Result<[NativeWindow], Error>], for targets: [NativeApp],
-    id: CGWindowID?, pinned: CGEntry?, childRole: String?, matchingTitle: WindowTitleMatch?
+    id: CGWindowID?, pinned: CGEntry?, childRole: String?,
+    includeMinimized: Bool, matchingTitle: WindowTitleMatch?
   ) throws -> NativeWindow {
     var matches = [NativeWindow]()
     var unavailable = [Object]()
@@ -1040,7 +1042,8 @@ final class Discovery {
             && (matchingTitle?(w.title) ?? true)
         }
         if let id { return w.id == id }
-        return !w.minimized && w.role == kAXWindowRole && (matchingTitle?(w.title) ?? true)
+        return w.role == kAXWindowRole && (includeMinimized || !w.minimized)
+          && (matchingTitle?(w.title) ?? true)
       }
     }
     if matches.isEmpty && !unavailable.isEmpty {

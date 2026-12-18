@@ -881,10 +881,10 @@ enum WaitConditionsTest {
     let app = NativeApp(pid: pid)
     let birth = try processBirthToken(pid: pid)
     let discovery = Discovery(inventory: [], displays: [])
-    func window(_ id: CGWindowID, _ title: String) -> NativeWindow {
+    func window(_ id: CGWindowID, _ title: String, minimized: Bool = false) -> NativeWindow {
       NativeWindow(
         app: app, birth: birth, el: AXUIElementCreateApplication(Int32.max), id: id, cg: nil,
-        role: kAXWindowRole, title: title, document: nil, frame: nil, minimized: false,
+        role: kAXWindowRole, title: title, document: nil, frame: nil, minimized: minimized,
         focused: false, main: false, parentWindowId: nil, parentEl: nil)
     }
     let other = window(1, "Report draft")
@@ -970,6 +970,26 @@ enum WaitConditionsTest {
     target = ["app": "Fixture", "windowTitle": "draft", "windowTitleMatchMode": "contains"]
     let contains = try await probe([other, wanted], ["kind": "window_present"])
     precondition(contains.matched && state.identity?.id == 1)
+
+    let minimized = window(3, "Report", minimized: true)
+    target = selected
+    state = WindowWaitState()
+    let absent = try await probe([other, minimized], ["kind": "window_absent"])
+    precondition(!absent.matched && state.identity?.id == 3, "A minimized document is still present")
+    target = selected
+    state = WindowWaitState()
+    do {
+      _ = try await probe([wanted, minimized], ["kind": "window_present"])
+      preconditionFailure("A minimized duplicate must make explicit title selection ambiguous")
+    } catch let error as RPCError {
+      precondition(error.code == .ambiguousTarget && (error.details as? [Object])?.count == 2)
+    }
+    for condition: Object in [["kind": "window_present"], exact] {
+      target = ["app": "Fixture"]
+      state = WindowWaitState()
+      let visible = try await probe([wanted, minimized], condition)
+      precondition(visible.matched && state.identity?.id == 2)
+    }
 
     func sheet(_ parent: NativeWindow, _ title: String) -> NativeWindow {
       NativeWindow(
