@@ -119,8 +119,9 @@ async function observeFocus(act) {
   }
 }
 
-/** @param {number} tabId @param {number} timeoutMs @param {string|undefined} staleURL */
-async function loaded(tabId, timeoutMs, staleURL) {
+/** @param {number} tabId @param {Navigation} step @param {string|undefined} previousURL */
+async function loaded(tabId, step, previousURL) {
+  const sameURL = previousURL === new URL(step.url).href;
   /** @type {PromiseWithResolvers<chrome.tabs.Tab | undefined>} */
   const { promise, resolve } = Promise.withResolvers();
   /** @param {chrome.tabs.Tab} tab */
@@ -129,7 +130,7 @@ async function loaded(tabId, timeoutMs, staleURL) {
       tab.id === tabId &&
       tab.status === "complete" &&
       tab.pendingUrl === undefined &&
-      tab.url !== staleURL &&
+      (sameURL || tab.url !== previousURL) &&
       webURL(tab.url)
     ) {
       resolve(tab);
@@ -143,15 +144,29 @@ async function loaded(tabId, timeoutMs, staleURL) {
   }
   /** @param {number} _id @param {number} oldId */
   const replaced = (_id, oldId) => removed(oldId);
-  /** @param {number} _id @param {chrome.tabs.OnUpdatedInfo} _info @param {chrome.tabs.Tab} tab */
-  const updated = (_id, _info, tab) => check(tab);
+  /** @param {number} _id @param {chrome.tabs.OnUpdatedInfo} info @param {chrome.tabs.Tab} tab */
+  const updated = (_id, info, tab) => {
+    if (!sameURL || info.status === "complete") {
+      check(tab);
+    }
+  };
   chrome.tabs.onUpdated.addListener(updated);
   chrome.tabs.onRemoved.addListener(removed);
   chrome.tabs.onReplaced.addListener(replaced);
-  const timer = setTimeout(() => resolve(undefined), timeoutMs);
+  const timer = setTimeout(() => resolve(undefined), step.timeoutMs);
   try {
-    // Register first, then sample: even a cached page can finish before create/update resolves.
-    check(await chrome.tabs.get(tabId));
+    if (step.type === "page_navigate") {
+      // Subscribe before dispatch. A snapshot of a same-URL reload can still be the old page.
+      await chrome.tabs.update(tabId, { url: step.url });
+    }
+    if (!sameURL) {
+      // A new tab can finish before create resolves; a fragment change may not reload.
+      const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+      if (!tab) {
+        return;
+      }
+      check(tab);
+    }
     return await promise;
   } finally {
     clearTimeout(timer);
@@ -163,9 +178,7 @@ async function loaded(tabId, timeoutMs, staleURL) {
 
 /** @param {number} tabId @param {Navigation} step @param {string} [previousURL] */
 async function navigationResult(tabId, step, previousURL) {
-  // A canceled navigation can leave the old document reporting "complete".
-  const staleURL = previousURL === new URL(step.url).href ? undefined : previousURL;
-  const tab = await loaded(tabId, step.timeoutMs, staleURL).catch(() => undefined);
+  const tab = await loaded(tabId, step, previousURL);
   const result = tab
     ? { dispatched: true, verified: true, url: tab.url, title: tab.title ?? "" }
     : failure(
@@ -198,7 +211,7 @@ async function evaluate(tabId, expression) {
   } catch {
     return failure(
       "permission_denied",
-      "page_eval needs Allow User Scripts in the Macuse extension details.",
+      "page_eval requires Chromium 135+ and user script access. Check Allow User Scripts in Macuse extension details (138+) or Developer mode (135–137).",
     );
   }
   if (typeof chrome.userScripts.execute !== "function") {
@@ -207,7 +220,7 @@ async function evaluate(tabId, expression) {
   const [frame] = await chrome.userScripts.execute({
     target: { tabId },
     world: "USER_SCRIPT",
-    js: [{ code: `(async () => ({ result: await (\n${expression}\n) }))()` }],
+    js: [{ code: `(async () => ({ result: (await (\n${expression}\n)) ?? null }))()` }],
   });
   if (!record(frame?.result) || !Object.hasOwn(frame.result, "result")) {
     return failure("unknown_outcome", "The expression failed or did not return a JSON value.");
@@ -232,7 +245,6 @@ async function run(tabId, step) {
     return { dispatched: true, verified: true };
   }
   if (step.type === "page_navigate") {
-    await chrome.tabs.update(tabId, { url: step.url });
     return navigationResult(tabId, step, tab.url);
   }
   return inject(tab, tabId, step);

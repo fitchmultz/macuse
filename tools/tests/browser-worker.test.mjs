@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import nodeTest from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { Script } from "node:vm";
 
 function event() {
   /** @type {Set<(...args:unknown[]) => void>} */
@@ -40,7 +41,15 @@ nodeTest(
     const update = t.mock.fn(() => ({ ...old, pendingUrl: url }));
     const create = t.mock.fn(() => ({ id: 9 }));
     const executeScript = t.mock.fn(() => []);
-    const execute = t.mock.fn(() => [{ result: { result: { id: "page", tabId: "other" } } }]);
+    // Exercise the worker's generated expression with only fixture data and a JSON round trip.
+    const execute = t.mock.fn(
+      /** @param {{js:[{code:string}]}} injection */
+      async ({ js }) => {
+        const result = /** @type {unknown} */ (await new Script(js[0].code).runInNewContext());
+        return /** @type {unknown} */ (JSON.parse(JSON.stringify([{ result }])));
+      },
+    );
+    let available = false;
     let permitted = false;
     const userScripts = {
       getScripts() {
@@ -77,7 +86,15 @@ nodeTest(
     };
     Object.defineProperty(globalThis, "chrome", {
       configurable: true,
-      value: { runtime, tabs, windows, userScripts, scripting: { executeScript } },
+      value: {
+        runtime,
+        tabs,
+        windows,
+        scripting: { executeScript },
+        get userScripts() {
+          return available ? userScripts : undefined;
+        },
+      },
     });
     t.after(() => {
       Reflect.deleteProperty(globalThis, "chrome");
@@ -123,6 +140,21 @@ nodeTest(
     ]) {
       assert.equal(signal.listeners.size, 0);
     }
+    onMessage.fire({
+      id: "same",
+      tabId: "8",
+      step: { type: "page_navigate", url: old.url, timeoutMs: 5000 },
+    });
+    await nextTurn();
+    onUpdated.fire(8, { title: "Old title" }, old);
+    await nextTurn();
+    assert.equal(postMessage.mock.callCount(), 1);
+    onUpdated.fire(8, { status: "loading" }, { ...old, status: "loading" });
+    onUpdated.fire(8, { status: "complete" }, { ...old, title: "New title" });
+    await nextTurn();
+    assert.partialDeepStrictEqual(postMessage.mock.calls[1]?.arguments, [
+      { id: "same", verified: true, title: "New title" },
+    ]);
     /** @param {object} message */
     async function reply(message) {
       const count = postMessage.mock.callCount();
@@ -131,6 +163,16 @@ nodeTest(
       assert.equal(postMessage.mock.callCount(), count + 1);
       return postMessage.mock.calls[count]?.arguments;
     }
+    update.mock.mockImplementationOnce(() => {
+      onUpdated.fire(8, { status: "complete" }, { ...old, title: "Cached" });
+      return { ...old, pendingUrl: old.url };
+    });
+    const cached = await reply({
+      id: "cached",
+      tabId: "8",
+      step: { type: "page_navigate", url: old.url, timeoutMs: 5000 },
+    });
+    assert.partialDeepStrictEqual(cached, [{ id: "cached", verified: true, title: "Cached" }]);
     const opened = await reply({ id: "new", step: { type: "page_open", url, timeoutMs: 5000 } });
     assert.partialDeepStrictEqual(opened, [
       { tabId: "9", verified: true, browserTabChanged: false },
@@ -149,6 +191,16 @@ nodeTest(
     assert.partialDeepStrictEqual(denied, [
       { error: { code: "permission_denied" }, dispatched: false },
     ]);
+    assert.match(JSON.stringify(denied), /135.*Allow User Scripts/u);
+    available = true;
+    const revoked = await reply({
+      id: "revoked",
+      tabId: "5",
+      step: { type: "page_eval", expression: "42" },
+    });
+    assert.partialDeepStrictEqual(revoked, [
+      { error: { code: "permission_denied" }, dispatched: false },
+    ]);
     assert.equal(execute.mock.callCount(), 0);
     assert.equal(executeScript.mock.callCount(), 0);
     permitted = true;
@@ -162,6 +214,21 @@ nodeTest(
     ]);
     assert.partialDeepStrictEqual(value, [
       { id: "run", tabId: "8", result: { id: "page", tabId: "other" } },
+    ]);
+    const voidResult = await reply({
+      id: "void",
+      tabId: "8",
+      step: { type: "page_eval", expression: "Promise.resolve(undefined)" },
+    });
+    assert.partialDeepStrictEqual(voidResult, [{ id: "void", result: null, dispatched: true }]);
+    execute.mock.mockImplementationOnce(async () => [{ result: {} }]);
+    const lostEval = await reply({
+      id: "lost",
+      tabId: "8",
+      step: { type: "page_eval", expression: "42" },
+    });
+    assert.partialDeepStrictEqual(lostEval, [
+      { error: { code: "unknown_outcome" }, dispatched: true },
     ]);
     const lost = await reply({
       id: "edit",
