@@ -46,6 +46,9 @@ const pages = new Map([
     <table><tr><td>${longText}</td><td>Final</td></tr></table>
     <aside>
       <a id="blank" href="#destination" target="_blank"><span>${longText}</span></a>
+      <svg width="300" height="80"><a href="#destination" target="_blank">
+        <foreignObject width="300" height="80"><div id="svg-child">Report</div></foreignObject>
+      </a></svg>
       <a id="same" href="#same-tab" target="_self">Continue</a>
     </aside>
     <script>
@@ -58,10 +61,12 @@ const pages = new Map([
         record("selected:" + selected());
       });
       // A regression must register as a click without actually stealing the active tab.
-      document.getElementById("blank").addEventListener("click", (event) => {
-        event.preventDefault();
-        record("unexpected-click!");
-      });
+      for (const link of document.querySelectorAll('a[target="_blank"]')) {
+        link.addEventListener("click", (event) => {
+          event.preventDefault();
+          record("unexpected-click!");
+        });
+      }
       const field = document.getElementById("filter");
       // Like a controlled input, ignore events if a direct assignment already updated the tracker.
       const native = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
@@ -172,8 +177,9 @@ async function checkLinksAndRows(act, url) {
   );
   const links = await act({ type: "page_read", format: "links", css: "aside" });
   assert.equal(items(links.items)[0]?.href, `${url}#destination`);
-  for (const css of ["#blank", "#blank span"]) {
-    await act({ type: "page_click", target: { css } }, "focus_required");
+  for (const css of ["#blank", "#blank span", "#svg-child"]) {
+    const refusal = await act({ type: "page_click", target: { css } }, "focus_required");
+    assert.equal(refusal.href, `${url}#destination`);
   }
   await act({ type: "page_click", target: { css: "#same" } });
   await act({ type: "page_wait", url: "#same-tab" });
