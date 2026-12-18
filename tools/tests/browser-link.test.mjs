@@ -6,6 +6,7 @@ import { join } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import { listBrowsers, sendBrowserStep } from "../../lib/browser-link.mjs";
+import { fromBrowser } from "../../lib/browser-wire.mjs";
 import { isObject } from "../../lib/guards.mjs";
 
 const host = fileURLToPath(new URL("../macuse-browser-host.mjs", import.meta.url));
@@ -210,12 +211,21 @@ nodeTest(
     assert.deepEqual(await pinned, { browserId: first.browserId, ...refused });
     other.child.kill("SIGKILL");
     await once(other.child, "exit");
-    const result = sendBrowserStep(undefined, tab.tabId, { type: "page_read" }, signal());
+    const tabId = "137123456";
+    const result = sendBrowserStep(undefined, tabId, { type: "page_read" }, signal());
     const request = await first.next();
-    assert.deepEqual(request.step, { type: "page_read" });
-    const text = "x".repeat(1_048_577);
-    first.child.stdin.write(frame({ id: request.id, tabId: tab.tabId, text }));
-    assert.equal((await result).text, text);
+    const page = { title: tab.title, url: tab.url, text: "x".repeat(1_048_577) };
+    const reply = frame({
+      ...page,
+      tabId,
+      browserTabChanged: false,
+      browserFocusChanged: false,
+      id: request.id,
+    });
+    const envelopeBytes = reply.length - frame(page).length;
+    assert.deepEqual(request.step, { type: "page_read", replyBytes: fromBrowser - envelopeBytes });
+    first.child.stdin.write(reply);
+    assert.equal((await result).text, page.text);
     const list = listBrowsers({}, signal());
     first.child.stdin.write(frame({ id: (await first.next()).id, browser: "Chrome", tabs: [] }));
     assert.deepEqual(await list, {
@@ -245,7 +255,8 @@ nodeTest(
     child.stdin.write(frame({ id: late.id, tabId: tab.tabId, dispatched: true }));
     child.stdin.write(frame({ id: request.id, tabId: "wrong", dispatched: false }));
     const read = sendBrowserStep(browserId, tab.tabId, { type: "page_read" }, signal());
-    assert.deepEqual((await next()).step, { type: "page_read" });
+    const { step } = await next();
+    assert.ok(isObject(step) && step.type === "page_read");
     const lost = sendBrowserStep(
       browserId,
       tab.tabId,
