@@ -699,7 +699,8 @@ async function checkOcrDrag(session, fixture, windowA) {
     ],
   });
   const [drag, wait] = records(result.steps);
-  assert.equal(result.focusChanged, false);
+  // The inactive app can move AX focus from B to A without taking keyboard focus.
+  assert.equal(result.userFocusChanged, false);
   assert.equal(drag?.delivery, "background");
   assert.equal(drag.dispatched, true);
   assertOcrMatch(drag.fromOcrMatch, "Card");
