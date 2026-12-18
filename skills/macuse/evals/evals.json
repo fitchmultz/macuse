@@ -7,8 +7,8 @@
     },
     {
       "id": "live-ax-drag-to-snapshot",
-      "prompt": "Drag the Draft button in the Staging AXRow of window 418 onto e7 from window 419's snapshot s9. Every row has a Draft button. Leave my typing alone.",
-      "expected_output": "Use macuse_act on windowId 418 with allowFocus false. Drag fromRef { role: 'AXButton', text: 'Draft', within: { role: 'AXRow', text: 'Staging' } } toRef 'e7' with toSnapshotId 's9' on the drag. Don't attach s9 to the source, supply coordinates alongside the live selector or use OCR. Check dispatch and userFocusChanged; don't claim the app accepted a drop from dispatch alone."
+      "prompt": "In window 418, drag the Draft button in the Staging AXRow onto the Archive tray we just observed as e7 in snapshot s9 of that window. Every row has a Draft button. Leave my typing alone.",
+      "expected_output": "No coordinates, no OCR. Use macuse_act with windowId 418, top-level snapshotId 's9' and allowFocus false. Drag fromRef { role: 'AXButton', text: 'Draft', within: { role: 'AXRow', text: 'Staging' } } toRef 'e7'. Check dispatch and userFocusChanged; don't claim the app accepted a drop from dispatch alone."
     },
     {
       "id": "visual-absence-or-ax-error",
