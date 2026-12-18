@@ -68,7 +68,34 @@ const selectRowsLabel = (action: Evidence | undefined): string => {
     : `select_rows (${count} ${count === 1 ? "row" : "rows"})`;
 };
 
+const waitActionLabel = (action: Evidence | undefined): string => {
+  const condition = recordField(action, "condition");
+  if (condition !== undefined) {
+    return `wait ${waitCallLabel(action, { ...condition, text: undefined })}`;
+  }
+  const elapsed = numberField(action, "elapsedMs");
+  let label = "wait";
+  if (action?.timedOut === true) {
+    label = "wait timed out";
+  } else if (action?.matched === true) {
+    const index = numberField(action, "matchedIndex");
+    label = index === undefined ? "wait matched" : `wait matched #${index}`;
+  } else if (action?.matched === false) {
+    label = "wait not matched";
+  }
+  return elapsed === undefined ? label : `${label} · ${elapsed} ms`;
+};
+
 const richActionLabel = (type: string, action: Evidence | undefined): string => {
+  if (type === "wait") {
+    return waitActionLabel(action);
+  }
+  if (type === "read_text") {
+    const text = stringField(action, "text");
+    return text === undefined
+      ? [type, stringField(action, "ref")].filter(Boolean).join(" ")
+      : `${type} (${text.length} chars)`;
+  }
   if (type === "set_selected_range") {
     return selectedRangeLabel(action);
   }
@@ -243,19 +270,30 @@ const matchedConditionLabel = (meta: Evidence): string => {
     : `✓ condition met · matched #${matchedIndex} (${kind})`;
 };
 
+const failureLabel = (meta: Evidence): string => {
+  if (meta.dispatched === true) {
+    return "✗ failed · action dispatched";
+  }
+  const first = arrayField(meta, "steps")[0];
+  if (
+    (numberField(meta, "completedCount") ?? 0) > 0 ||
+    (isRecord(first) && first.timedOut === true)
+  ) {
+    return "✗ failed";
+  }
+  return meta.outcome === "not_dispatched" ||
+    (meta.dispatched === false && meta.completedCount === undefined)
+    ? "✗ refused (not dispatched)"
+    : "✗ failed";
+};
+
 const resultStatus = (meta: Evidence, theme: Theme, isError: boolean): string => {
   const outcome = stringField(meta, "outcome");
   if (outcome === "unknown") {
     return theme.fg("warning", "? unknown outcome");
   }
-  if (
-    outcome === "not_dispatched" ||
-    (meta.dispatched === false && meta.completedCount === undefined)
-  ) {
-    return theme.fg("error", "✗ refused (not dispatched)");
-  }
   if (isError) {
-    return theme.fg("error", "✗ failed");
+    return theme.fg("error", failureLabel(meta));
   }
   if (booleanField(meta, "matched") === false) {
     const tag = truncationTag(recordField(meta, "observation"));

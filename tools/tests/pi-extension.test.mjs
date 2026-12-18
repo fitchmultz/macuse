@@ -644,6 +644,78 @@ nodeTest(
   },
 );
 
+nodeTest("action cards summarize text reads and wait matches without previewing values", () => {
+  const text = "private value".repeat(100);
+  const conditions = [
+    { kind: "element_present", text },
+    { kind: "element_absent", text },
+  ];
+  const read = { type: "read_text", status: "ok", dispatched: false, text };
+  const wait = {
+    type: "wait",
+    status: "ok",
+    dispatched: false,
+    matched: true,
+    elapsedMs: 32,
+    matchedIndex: 0,
+  };
+  for (const [action, step, call, receipt] of /** @type {const} */ ([
+    [{ type: "read_text", ref: "e4" }, read, /read_text e4/u, /read_text \(1300 chars\)/u],
+    [
+      { type: "wait", condition: { kind: "anyOf", conditions } },
+      wait,
+      /wait anyOf \(2 conditions\)/u,
+      /wait matched #0 · 32 ms/u,
+    ],
+  ])) {
+    const macuse = {
+      tool: "macuse_act",
+      isError: false,
+      dispatched: false,
+      completedCount: 1,
+      steps: [step],
+    };
+    const card = renderCard(
+      "macuse_act",
+      { action },
+      {
+        content: [{ type: "text", text: JSON.stringify(macuse) }],
+        details: { macuse },
+        isError: false,
+      },
+    );
+    assert.match(card, call);
+    assert.match(card, receipt);
+    assert.doesNotMatch(card, /private value|refused/u);
+  }
+});
+
+nodeTest("a timed-out wait does not imply a refused batch or undo earlier dispatch", () => {
+  const wait = {
+    type: "wait",
+    matched: false,
+    elapsedMs: 500,
+    timedOut: true,
+    status: "failed",
+    dispatched: false,
+  };
+  for (const prior of [undefined, "read_text", "press"]) {
+    const dispatched = prior === "press";
+    const steps = prior === undefined ? [wait] : [{ type: prior, status: "ok", dispatched }, wait];
+    const macuse = {
+      steps,
+      completedCount: steps.length - 1,
+      dispatched,
+      ...(!dispatched && { outcome: "not_dispatched" }),
+    };
+    const card = renderCard("macuse_act", {}, { content: [], details: { macuse }, isError: true });
+    assert.match(card, /✗ failed/u);
+    assert.match(card, /wait timed out · 500 ms/u);
+    assert.doesNotMatch(card, /refused|not dispatched/u);
+    assert.equal(card.includes("action dispatched"), dispatched);
+  }
+});
+
 nodeTest(
   "workflow recording cards show state, counts, artifacts and a private step preview",
   () => {
