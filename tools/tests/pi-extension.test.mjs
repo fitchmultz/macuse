@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { registerHooks } from "node:module";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
 import { crc32, deflateSync } from "node:zlib";
@@ -11,7 +11,7 @@ import {
   initTheme,
   resizeImage,
 } from "@earendil-works/pi-coding-agent";
-import { TuiMainScreen } from "@earendil-works/pi-tui";
+import { Text, TuiMainScreen } from "@earendil-works/pi-tui";
 import { renderersForTool } from "../../extensions/macuse-renderers.ts";
 import {
   canRestoreMacuseImages,
@@ -582,9 +582,8 @@ nodeTest("Safari setup separates Automation from the manual JavaScript setting",
   }
 });
 
-export const installBrowserHost = nodeTest.mock.fn(
-  async () => "/fixture/Application Support/macuse/browser",
-);
+const browserFolder = "Library/Application Support/macuse/browser";
+export const installBrowserHost = nodeTest.mock.fn(async () => join(homedir(), browserFolder));
 
 nodeTest(
   "Chrome and Brave setup gives per-profile steps without starting Macuse Helper",
@@ -603,9 +602,11 @@ nodeTest(
     assert.equal(installBrowserHost.mock.callCount(), 0);
     for (const browser of ["Chrome", "Brave"]) {
       const { message } = await run("macuse-setup", browser);
-      assert.ok(message.includes(`${browser.toLowerCase()}://extensions`));
       assert.match(message, /profile.*Developer mode.*Load unpacked.*Cmd-Shift-G/s);
-      assert.match(message, /\n\/fixture\/Application Support\/macuse\/browser/);
+      // Pi pads status notices by one column on each side. Both values must copy as one line.
+      const rows = new Set(new Text(message, 1, 0).render(46).map((line) => line.trim()));
+      assert.ok(rows.has(`${browser.toLowerCase()}://extensions`));
+      assert.ok(rows.has(`~/${browserFolder}`));
     }
     assert.equal(installBrowserHost.mock.callCount(), 2);
     installBrowserHost.mock.mockImplementationOnce(async () => {

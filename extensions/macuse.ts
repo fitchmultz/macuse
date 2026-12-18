@@ -1,4 +1,5 @@
-import { isAbsolute } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, relative } from "node:path";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -459,10 +460,12 @@ const setup = async (runtime: MacuseRuntime, ctx: ExtensionContext): Promise<voi
       const { installBrowserHost } = await import("../lib/browser-install.mjs");
       const directory = await installBrowserHost();
       ui.notify(
-        `Once per ${choice} profile, open ${choice.toLowerCase()}://extensions.\n` +
-          "Turn on Developer mode and choose Load unpacked.\n" +
-          "Press Cmd-Shift-G, paste this path, press Return and select the folder:\n" +
-          sanitizeInlineText(directory),
+        `Once per ${choice} profile, open:\n` +
+          `${choice.toLowerCase()}://extensions\n` +
+          "Enable Developer mode. Choose Load unpacked.\n" +
+          "Press Cmd-Shift-G, then paste this path:\n" +
+          `~/${sanitizeInlineText(relative(homedir(), directory))}\n` +
+          "Press Return and select the folder.",
         "info",
       );
     } else if (choice === "Mac apps" || choice === "Screenshots and OCR" || choice === "Safari") {
