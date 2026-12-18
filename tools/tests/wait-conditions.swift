@@ -13,6 +13,7 @@ enum WaitConditionsTest {
     try checkAnyOfParsingAndValidation()
     try await checkUIChanged()
     try await checkWindowReadiness()
+    try await checkRefAbsence()
     try await checkWindowTitleSelection()
     try await checkWaitSteps()
     try await checkWindowAbsent()
@@ -894,6 +895,72 @@ enum WaitConditionsTest {
         precondition(actual.code == error.code && actual.axError == error.axError)
       }
     }
+  }
+
+  @MainActor private static func checkRefAbsence() async throws {
+    let pid = getpid()
+    let el = AXUIElementCreateApplication(pid)
+    let window = NativeWindow(
+      app: NativeApp(pid: pid), birth: "fixture", el: el, id: 7, cg: nil, role: kAXWindowRole,
+      title: nil, document: nil, frame: nil, minimized: false, focused: false, main: true,
+      parentWindowId: nil, parentEl: nil)
+    var births = [pid_t: String?]()
+    let store = SnapshotStore()
+    let stored = StoredElement(
+      el: el, role: kAXTextFieldRole, enabled: true, secure: false, inWebArea: false,
+      hostPid: pid, remoteBirths: &births)
+    let id = store.retain(.window(WindowSnapshot(
+      pid: pid, birthToken: window.birth, windowId: 7, windowDocument: nil, windowFrame: nil,
+      windowElement: el, menuBar: nil, elements: ["e1": stored], root: el,
+      projection: try AXProjection([:]), records: [], truncated: false, truncatedReasons: [])))
+    func sample() -> AXBatch {
+      var attrs = AXBatch(el, [])
+      attrs.merge(AXBatch.identity, [kAXTextFieldRole as CFString, NSNull()])
+      attrs.merge(AXBatch.labels, ["Name" as CFString, NSNull(), NSNull(), NSNull(), kCFBooleanTrue!])
+      attrs.merge([kAXValueAttribute], ["Draft" as CFString])
+      return attrs
+    }
+    func probe(_ attrs: AXBatch, _ fields: Object = [:], ordered: Bool = false) async throws -> WaitProbe {
+      let condition = fields.merging(["kind": "element_absent", "ref": "e1"]) { $1 }
+      let target: Object = ["snapshotId": id, "includeAx": false]
+      let plan = try WaitPlan(["condition": condition, "snapshotId": id], store: store,
+        batchTarget: ordered ? target : nil)
+      var params = target
+      var state = WindowWaitState(expectedSnapshot: ordered ? plan.snapshots.pinnedSnapshot : nil,
+        isStep: ordered)
+      return try await windowWaitProbe(
+        target: &params, branches: plan.snapshots.branches, state: &state,
+        deadline: .now + .seconds(5), resolveWindow: { _, _, _ in window },
+        readRefAttributes: { _, _ in attrs })
+    }
+    for ordered in [false, true] {
+      var attrs = sample()
+      attrs.merge(AXBatch.identity + AXBatch.labels, nil, status: .cannotComplete)
+      let busy = try await probe(attrs, ordered: ordered)
+      precondition(!busy.matched && !busy.timedOut, "A busy element must not count as absent")
+      precondition(busy.observation["truncatedReasons"] as? [String] == ["ax_error"])
+      attrs.merge(AXBatch.identity + AXBatch.labels, nil, status: .invalidUIElement)
+      let gone = try await probe(attrs, ordered: ordered)
+      precondition(gone.matched && gone.observation["truncated"] == nil)
+    }
+    for (key, fields): (String, Object) in [
+      (kAXTitleAttribute, ["title": "Name"]), (kAXSubroleAttribute, ["text": "Draft"]),
+      (kAXValueAttribute, ["text": "Draft"]), (kAXIdentifierAttribute, ["text": "Saved"]),
+    ] {
+      var attrs = sample()
+      attrs.merge([key], nil, status: .cannotComplete)
+      let miss = try await probe(attrs, fields)
+      precondition(!miss.matched && miss.observation["truncated"] as? Bool == true, "Unreadable \(key)")
+      let present = try await probe(attrs)
+      precondition(!present.matched && present.observation["truncated"] == nil)
+    }
+    var readable = sample()
+    readable.merge([kAXEnabledAttribute], nil, status: .cannotComplete)
+    let changed = try await probe(readable, ["text": "Saved"])
+    precondition(changed.matched && changed.observation["truncated"] == nil)
+    readable.merge([kAXSubroleAttribute], ["AXSecureTextField" as CFString])
+    let secure = try await probe(readable, ["text": "Draft"])
+    precondition(secure.matched && secure.observation["truncated"] == nil)
   }
 
   @MainActor private static func checkWindowTitleSelection() async throws {

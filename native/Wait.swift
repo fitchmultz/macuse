@@ -112,12 +112,10 @@ struct WaitProbe {
   var watchLifecycle = false
   var pid: pid_t?
 
-  mutating func recordTimeoutTruncation() {
+  mutating func recordTruncation(_ reason: TruncationReason) {
     observation["truncated"] = true
     var reasons = (observation["truncatedReasons"] as? [String]) ?? []
-    if !reasons.contains(TruncationReason.timeout.rawValue) {
-      reasons.append(TruncationReason.timeout.rawValue)
-    }
+    if !reasons.contains(reason.rawValue) { reasons.append(reason.rawValue) }
     observation["truncatedReasons"] = reasons
   }
 
@@ -136,9 +134,9 @@ struct WaitProbe {
       if isAnyOf {
         observation.removeValue(forKey: "element")
       }
-      recordTimeoutTruncation()
+      recordTruncation(.timeout)
     } else if timedOut {
-      recordTimeoutTruncation()
+      recordTruncation(.timeout)
     }
     return matched || timedOut || now >= waitEnd
   }
@@ -209,11 +207,12 @@ func surfaceWaitProbe(
       }
       if refWinner == nil {
         let match = try expected.evaluate(branch.predicate, pidFilter: pidFilter)
-        let ok = branch.predicate.kind == "element_absent" ? match.el == nil : match.el != nil
+        let ok = match.satisfiesRef(branch.predicate)
+        for reason in match.truncatedReasons { probe.recordTruncation(reason) }
         if let deadline, now() >= deadline {
           if ok || branch.index + 1 < branches.count {
             probe.timedOut = true
-            probe.recordTimeoutTruncation()
+            probe.recordTruncation(.timeout)
           } else if branches.count == 1 {
             probe.observation["element"] = nullable(match.fields)
           }
@@ -283,14 +282,9 @@ func surfaceWaitProbe(
     probe.timedOut = true
     if let treeResult {
       probe.observation["visitedCount"] = treeResult.visitedCount
-      if treeResult.truncated {
-        probe.observation["truncated"] = true
-        if !treeResult.truncatedReasons.isEmpty {
-          probe.observation["truncatedReasons"] = treeResult.truncatedReasons.map(\.rawValue)
-        }
-      }
+      for reason in treeResult.truncatedReasons { probe.recordTruncation(reason) }
     }
-    probe.recordTimeoutTruncation()
+    probe.recordTruncation(.timeout)
     return probe
   }
 
@@ -318,12 +312,7 @@ func surfaceWaitProbe(
 
   if let treeResult {
     probe.observation["visitedCount"] = treeResult.visitedCount
-    if treeResult.truncated {
-      probe.observation["truncated"] = true
-      if !treeResult.truncatedReasons.isEmpty {
-        probe.observation["truncatedReasons"] = treeResult.truncatedReasons.map(\.rawValue)
-      }
-    }
+    for reason in treeResult.truncatedReasons { probe.recordTruncation(reason) }
     if branches.count == 1 {
       probe.observation["element"] = nullable(treeResult.matches[0]?.fields)
     }
@@ -411,6 +400,7 @@ struct WindowWaitState {
   now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
   resolveWindow: ((Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil,
   pinnedWindow: @escaping (CGWindowID) -> CGEntry? = CGEntry.pinned,
+  readRefAttributes: @escaping (AXUIElement, [String]) -> AXBatch = AXBatch.init,
   scanTree: (([IndexedWaitPredicate], NativeWindow, Int, ContinuousClock.Instant?) async throws -> MultiWaitResult)? = nil,
   captureChange: ((NativeWindow, (id: String, snapshot: WindowSnapshot)?, ContinuousClock.Instant?) async throws -> PendingObservation)? = nil
 ) async throws -> WaitProbe {
@@ -474,6 +464,7 @@ struct WindowWaitState {
   var cachedBrowserURL: BrowserURLResult?
   var treeBranches = [ResolvedWaitBranch]()
   var lastRefBlocking: WaitMatch?
+  var truncation = TruncationTracker()
   var inventoryUnreadable = false
 
   for branch in branches {
@@ -620,8 +611,11 @@ struct WindowWaitState {
     case "element_present", "element_absent", "element_value", "element_enabled":
       if let w = base {
         if let expected = branch.expected {
-          let match = try await AXWorker.run { try expected.evaluate(branch.predicate, window: w) }
-          let ok = kind == "element_absent" ? match.el == nil : match.el != nil
+          let match = try await AXWorker.run {
+            try expected.evaluate(branch.predicate, window: w, readAttributes: readRefAttributes)
+          }
+          let ok = match.satisfiesRef(branch.predicate)
+          for reason in match.truncatedReasons { truncation.record(reason) }
           if ok {
             cheapWinner = WindowBranchWin(branch: branch, window: w, match: match, urlResult: nil)
           } else {
@@ -719,7 +713,6 @@ struct WindowWaitState {
     probe.observation["window"] = nullable(singleChild?.json)
   }
 
-  var truncation = TruncationTracker()
   if inventoryUnreadable { truncation.record(.axError) }
   if let treeResult {
     probe.observation["visitedCount"] = treeResult.visitedCount
