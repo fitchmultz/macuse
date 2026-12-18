@@ -166,7 +166,10 @@ async function checkReads(act) {
 /** @param {ReturnType<typeof inTab>} act @param {string} url */
 async function checkLinksAndRows(act, url) {
   const rows = await act({ type: "page_read", format: "rows", css: "table" });
-  assert.deepEqual(items(rows.items).map((row) => row.cells), [[longText, "Final"]]);
+  assert.deepEqual(
+    items(rows.items).map((row) => row.cells),
+    [[longText, "Final"]],
+  );
   const links = await act({ type: "page_read", format: "links", css: "aside" });
   assert.equal(items(links.items)[0]?.href, `${url}#destination`);
   for (const css of ["#blank", "#blank span"]) {
