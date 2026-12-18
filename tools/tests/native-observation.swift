@@ -1966,6 +1966,21 @@ import Carbon.HIToolbox
     precondition(isPassiveStep("read_rows") && !isPassiveStep("select_rows"))
     let next = ActionDispatch(following: [("read_rows", read), ("key", ["key": "return"])])
     precondition(next.needsKeyboardRecipient)
+    // Simulate a fast table lookup followed by a scan longer than the default lookup wait.
+    let started = ContinuousClock.now - .seconds(31)
+    for kind in ["read_rows", "select_rows", "press"] {
+      let dispatch = ActionDispatch()
+      let lookup = dispatch.beginLiveLookup(kind, requestDeadline: nil, now: started)
+      precondition(lookup < .now)
+      if kind == "press" {
+        expectRPCError(.targetNotFound, "expired control") { try dispatch.checkBeforeInput() }
+      } else {
+        try dispatch.checkBeforeInput()
+      }
+      _ = dispatch.beginLiveLookup(kind, requestDeadline: .now())
+      expectRPCError(.targetNotFound, "expired request") { try dispatch.checkBeforeInput() }
+      precondition(!dispatch.sent)
+    }
     let store = SnapshotStore()
     func preflight(_ action: Object, prior: WindowSnapshot? = nil) throws {
       let first: (String, Object) = ("click", ["x": 0, "y": 0])
@@ -1987,7 +2002,10 @@ import Carbon.HIToolbox
     }
     try preflight(["type": "select_rows", "ref": table, "rowRefs": []])
     try preflight(["type": "read_rows", "ref": "e1"], prior: snapshot)
-    let mixed: [Any] = ["e2", ["text": "Prod", "matchMode": "prefix"]]
+    let mixed: [Any] = [
+      "e2", ["text": "Prod", "matchMode": "prefix"], ["index": 0], ["index": 2, "text": "QA"],
+    ]
+    try preflight(["type": "select_rows", "rowRefs": mixed], prior: snapshot)
     for ref: Any in ["e1", table] {
       try preflight(["type": "select_rows", "ref": ref, "rowRefs": mixed], prior: snapshot)
     }

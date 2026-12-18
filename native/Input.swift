@@ -149,6 +149,16 @@ final class ActionDispatch {
   var sent = false
   var liveDeadline: ContinuousClock.Instant?
 
+  func beginLiveLookup(
+    _ kind: String, requestDeadline: DispatchTime?, now: ContinuousClock.Instant = .now
+  ) -> ContinuousClock.Instant {
+    let request = browserScanDeadline(from: requestDeadline)
+    let lookup = request ?? now + .seconds(10)
+    // The default wait bounds discovery, not a subsequent scan of a resolved table.
+    liveDeadline = kind == "select_rows" || kind == "read_rows" ? request : lookup
+    return lookup
+  }
+
   func checkBeforeInput() throws {
     try Task.checkCancellation()
     guard !sent, let liveDeadline else { return }
@@ -2026,7 +2036,22 @@ private func resolveSelectedRows(
     // Resolve the entire replacement before either the container write or any per-row toggle.
     let reader = AXTableRows(table: tableRef.el, deadline: requestDeadline)
     let (rows, named) = try await AXWorker.run {
-      try resolveSelectedRows(rowRefs, reader: reader, snapshot: prior, window: w)
+      let selection = try resolveSelectedRows(rowRefs, reader: reader, snapshot: prior, window: w)
+      if liveMatch != nil || !selection.named.isEmpty {
+        // A long scan may outlive the original document or table. Recheck the pinned
+        // handles and selector, never search for a replacement or replay the scan.
+        let selector = try LiveActionRef(p)
+        var target: Object = ["pid": w.pid]
+        target["windowId"] = selector?.childRole == nil ? w.id : w.parentWindowId
+        let current = try Discovery().resolveWindow(target, childRole: selector?.childRole)
+        guard sameWindow(current, w), current.parentEl == w.parentEl,
+          w.document == nil || current.document == w.document
+        else { throw RPCError(.targetChanged, "Window or document changed while resolving rows.") }
+        try WindowSnapshot.validateElement(
+          tableRef, current, menuBar: prior?.menuBar, enabledRequired: true, selector: selector,
+          deadline: browserScanDeadline(from: requestDeadline))
+      }
+      return selection
     }
     for row in rows { onElement(row) }
     let expectedSet = Set(rows)
