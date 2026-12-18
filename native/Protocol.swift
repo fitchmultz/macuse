@@ -365,6 +365,14 @@ struct RPCError: Error {
   var isTransientAXReadFailure: Bool {
     code == .actionFailed && axError == .cannotComplete
   }
+  func stepFailure(sent: Bool) -> (status: String, dispatched: Bool) {
+    let dispatched = sent || (details as? Object)?["dispatched"] as? Bool == true
+    switch code {
+    case .unknownOutcome: return ("unknown", dispatched)
+    case .actionFailed, .verificationFailed: return ("failed", dispatched)
+    default: return (dispatched ? "failed" : "refused", dispatched)
+    }
+  }
   var json: Object {
     var object: Object = ["code": code.rawValue, "message": message]
     object["details"] = details

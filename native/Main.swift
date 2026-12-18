@@ -118,13 +118,6 @@ import Darwin
   }
   return result
 }
-private func failedStep(_ error: RPCError) -> String {
-  switch error.code {
-  case .unknownOutcome: return "unknown"
-  case .actionFailed, .verificationFailed: return "failed"
-  default: return "refused"
-  }
-}
 private let actionChanges =
   treeChanges + [
     kAXWindowCreatedNotification, kAXWindowMovedNotification,
@@ -390,17 +383,17 @@ private let actionChanges =
         ]) { a, _ in a })
     } catch {
       let e = errorFor(error)
-      let after = try await sampleFocus(pid)
-      let change = focus.record(before, after)
+      let step = e.stepFailure(sent: dispatch.sent || details["dispatched"] as? Bool == true)
+      // A cancelled focus lookup must not replace the action's error or dispatch evidence.
+      let after = try? await sampleFocus(pid)
+      let change = after.flatMap { focus.record(before, $0) }
       var failure: Object = [
-        "type": kind, "status": failedStep(e), "error": e.json, "focusBefore": nullable(before?.json),
-        "focusAfter": after.json,
+        "type": kind, "status": step.status, "dispatched": step.dispatched, "error": e.json,
+        "focusBefore": nullable(before?.json), "focusAfter": nullable(after?.json),
         "focusChanged": nullable(change?.any), "userFocusChanged": nullable(change?.user),
       ]
       failure.merge(details) { existing, _ in existing }
-      let sent = dispatch.sent || (e.details as? Object)?["dispatched"] as? Bool == true
-      failure["dispatched"] = sent
-      dispatched = dispatched || sent
+      dispatched = dispatched || step.dispatched
       steps.append(failure)
       var result = report(completed: steps.count - 1).merging([
         "isError": true, "error": e.json, "summary": e.message,
@@ -470,8 +463,9 @@ private let actionChanges =
       result["summary"] = e.message
     }
     // The app may take focus after dispatch, even if the follow-up observation failed.
-    let after = try await sampleFocus(focus.last?.target)
-    _ = focus.record(nil, after)
+    if let after = try? await sampleFocus(focus.last?.target) {
+      _ = focus.record(nil, after)
+    }
   }
   return report(completed: steps.count).merging(result) { a, _ in a }
 }

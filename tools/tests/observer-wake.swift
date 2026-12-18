@@ -40,6 +40,18 @@ import Foundation
     precondition(!RPCRequest("reset_snapshots", ["action": reads[0]]).isRead)
   }
 
+  private static func checkStepFailures() {
+    let partial = RPCError(.targetChanged, "Text changed.", ["replacedCount": 1, "matchCount": 2])
+    precondition(partial.stepFailure(sent: true) == ("failed", true))
+    let invalid = RPCError(.invalidArgument, "Range is not a whole character.")
+    precondition(invalid.stepFailure(sent: false) == ("refused", false))
+    precondition(invalid.stepFailure(sent: true) == ("failed", true))
+    let reported = RPCError(.permissionDenied, "Script failed.", ["dispatched": true])
+    precondition(reported.stepFailure(sent: false) == ("failed", true))
+    let unknown = RPCError(.unknownOutcome, "Timed out.")
+    precondition(unknown.stepFailure(sent: true) == ("unknown", true))
+  }
+
   @MainActor private static func checkParallelReads() async {
     let barrier = RPCQueue.Barrier()
     let queue = RPCQueue(barrier: barrier)
@@ -115,6 +127,7 @@ import Foundation
 
   @MainActor static func main() async throws {
     try checkActions()
+    checkStepFailures()
     await checkParallelReads()
     await checkQueuedReadOrder()
     let clock = ContinuousClock()
