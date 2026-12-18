@@ -2626,6 +2626,67 @@ nodeTest(
     assert.deepEqual(calls, []);
   },
 );
+nodeTest("read_value and set_checked preserve scalar values and explicit false", async () => {
+  const ref = { role: "AXCheckBox", text: "Alerts", within: { role: "AXGroup", text: "Mail" } };
+  const actions = [
+    { type: "read_value", ref: "e1" },
+    { type: "read_value", ref: "e2" },
+    { type: "set_checked", ref, checked: false },
+    { type: "read_value", ref },
+    { type: "set_checked", ref: "e3", checked: true },
+  ];
+  const steps = [
+    { type: "read_value", value: "", dispatched: false },
+    { type: "read_value", value: 0, dispatched: false },
+    { type: "set_checked", checked: false, verified: true, dispatched: false },
+    { type: "read_value", value: false, dispatched: false },
+    { type: "set_checked", checked: true, verified: true, dispatched: true },
+  ];
+  const { session, calls } = fixture({ steps, dispatched: true });
+  const input = { snapshotId: "s", actions };
+  const result = assertStructured(await session.callTool("macuse_act", input));
+  assert.deepEqual(calls, [{ method: "act", params: { ...actionDefaults, ...input } }]);
+  assert.deepEqual(result.steps, steps);
+  const spec = toolByName.get("macuse_act");
+  assert.ok(spec);
+  const validate = validator.getValidator(spec.outputSchema);
+  assert.equal(validate({ ...result, steps: [{ type: "read_value", value: {} }] }).valid, false);
+});
+
+nodeTest("invalid read_value and set_checked steps stop the batch before dispatch", async () => {
+  const { session, calls } = fixture({});
+  const read = { type: "read_value" };
+  const set = { type: "set_checked", checked: false };
+  for (const step of [
+    read,
+    set,
+    { ...read, ref: "" },
+    { ...read, ref: { ocr: "Alerts" } },
+    { ...set, ref: {} },
+    { ...set, ref: { ocr: "Alerts" } },
+    { ...read, ref: "e1", checked: true },
+    { type: "set_checked", ref: "e1" },
+    ...[0, "false", null, undefined].map((checked) => ({ type: set.type, ref: "e1", checked })),
+  ]) {
+    const result = await session.callTool("macuse_act", {
+      snapshotId: "s",
+      actions: [press, step],
+    });
+    assert.equal(result.structuredContent.outcome, "not_dispatched", JSON.stringify(step));
+  }
+  for (const step of [read, set]) {
+    assert.throws(
+      () => validatedInput("macuse_act", { windowId: 7, action: { ...step, ref: "e1" } }),
+      /snapshotId/u,
+    );
+    assert.throws(
+      () => validatedInput("macuse_act", { action: { ...step, ref: { text: "Alerts" } } }),
+      /windowId/u,
+    );
+  }
+  assert.deepEqual(calls, []);
+});
+
 nodeTest(
   "set_value schema exposes optional verify modes and preserves readback evidence",
   async () => {
