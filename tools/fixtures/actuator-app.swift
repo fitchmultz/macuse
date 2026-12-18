@@ -8,6 +8,7 @@ struct LaunchConfig {
     var bundleId: String
     var titlePrefix: String
     var twoWindows: Bool
+    var paintedBoard: Bool
     var statusItemTitle: String?
 
     static func parse(arguments: [String]) -> LaunchConfig {
@@ -15,6 +16,7 @@ struct LaunchConfig {
         var bundleId = Bundle.main.bundleIdentifier ?? "com.macuse.actuator-fixture"
         var titlePrefix = "MAC-203 Fixture"
         var twoWindows = true
+        var paintedBoard = false
         var statusItemTitle: String?
 
         var index = 1
@@ -38,6 +40,8 @@ struct LaunchConfig {
                 }
             case "--two-windows":
                 twoWindows = true
+            case "--painted-board":
+                paintedBoard = true
             case "--status-item":
                 if index + 1 < arguments.count {
                     statusItemTitle = arguments[index + 1]
@@ -55,6 +59,7 @@ struct LaunchConfig {
             bundleId: bundleId,
             titlePrefix: titlePrefix,
             twoWindows: twoWindows,
+            paintedBoard: paintedBoard,
             statusItemTitle: statusItemTitle
         )
     }
@@ -66,6 +71,7 @@ struct WindowAState: Encodable {
     let isSelectedTab: Bool
     let userInputValue: String
     let becameKeyCount: Int
+    let cardMoved: Bool?
 }
 
 struct WindowBState: Encodable {
@@ -203,6 +209,60 @@ final class ClickTargetView: NSView {
     }
 }
 
+// No AX labels: the controls and their row/column headings exist only in the drawing.
+final class PaintedBoard: NSView {
+    var onDrop: (() -> Void)?
+    private(set) var cardMoved = false
+    private enum Gesture { case idle, pickedUp, dragged }
+    private var gesture = Gesture.idle
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 492, height: 288) }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private func cell(_ column: Int, _ row: Int) -> NSRect {
+        NSRect(x: column * 164, y: row * 96, width: 164, height: 96).insetBy(dx: 24, dy: 20)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        gesture = cell(1, 0).contains(convert(event.locationInWindow, from: nil)) ? .pickedUp : .idle
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if gesture == .pickedUp { gesture = .dragged }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        defer { gesture = .idle }
+        guard gesture == .dragged, cell(2, 0).contains(convert(event.locationInWindow, from: nil)) else {
+            return
+        }
+        cardMoved = true
+        display()
+        onDrop?()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.white.setFill()
+        bounds.fill()
+        let rows = [
+            cardMoved ? ["Staging", "Drop", "Card"] : ["Staging", "Card", "Drop"],
+            ["Testing", "Card", "Drop"],
+            ["", "Queue", "Ready"],
+        ]
+        for (row, labels) in rows.enumerated() {
+            for (column, text) in labels.enumerated() {
+                let label = NSAttributedString(string: text, attributes: [
+                    .font: NSFont.systemFont(ofSize: 26, weight: .semibold),
+                    .foregroundColor: NSColor.black,
+                ])
+                let frame = cell(column, row)
+                let size = label.size()
+                label.draw(at: NSPoint(x: frame.midX - size.width / 2, y: frame.midY - size.height / 2))
+            }
+        }
+    }
+}
+
 final class TrackedScrollView: NSScrollView {
     var onScrollWheelEvent: (() -> Void)?
 
@@ -230,6 +290,7 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     // Two-window state
     private var windowA: NSWindow?
     private var windowB: NSWindow?
+    private var board: PaintedBoard?
     private var userInput: TrackedTextField?
     private var agentInput: TrackedTextField?
     private var agentStatusLabel: NSTextField?
@@ -466,6 +527,14 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         }
         userInput = field
         stack.addArrangedSubview(field)
+
+        if config.paintedBoard {
+            let board = PaintedBoard()
+            board.translatesAutoresizingMaskIntoConstraints = false
+            board.onDrop = { [weak self] in self?.writeState() }
+            self.board = board
+            stack.addArrangedSubview(board)
+        }
 
         if let contentView = window.contentView {
             contentView.addSubview(stack)
@@ -1049,7 +1118,8 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
                 isKey: windowA?.isKeyWindow ?? false,
                 isSelectedTab: windowASelectedTab,
                 userInputValue: userInputValue,
-                becameKeyCount: windowABecameKeyCount
+                becameKeyCount: windowABecameKeyCount,
+                cardMoved: board?.cardMoved
             ),
             windowB: WindowBState(
                 title: windowB?.title ?? "\(config.titlePrefix) Agent Target",

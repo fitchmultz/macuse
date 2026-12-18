@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
  *   isSelectedTab: boolean,
  *   userInputValue: string,
  *   becameKeyCount: number,
+ *   cardMoved?: boolean,
  * }} FixtureWindowAState
  */
 
@@ -58,6 +59,7 @@ import { fileURLToPath } from "node:url";
 /**
  * @typedef {{
  *   twoWindows?: boolean | undefined,
+ *   paintedBoard?: boolean | undefined,
  *   statusItemTitle?: string | undefined,
  *   titlePrefix?: string | undefined,
  *   bundleId?: string | undefined,
@@ -99,7 +101,8 @@ function isWindowAState(value) {
     typeof value.isKey === "boolean" &&
     typeof value.isSelectedTab === "boolean" &&
     typeof value.userInputValue === "string" &&
-    typeof value.becameKeyCount === "number"
+    typeof value.becameKeyCount === "number" &&
+    (value.cardMoved === undefined || typeof value.cardMoved === "boolean")
   );
 }
 
@@ -303,12 +306,13 @@ function buildInfoPlist(bundleId) {
 
 /**
  * Build CLI arguments for the fixture binary.
- * @param {{ twoWindows: boolean, stateFile: string, bundleId: string, titlePrefix: string, statusItemTitle: string | undefined }} config
+ * @param {{ twoWindows: boolean, paintedBoard: boolean, stateFile: string, bundleId: string, titlePrefix: string, statusItemTitle: string | undefined }} config
  * @returns {string[]}
  */
 function buildLaunchArgs(config) {
   return [
     config.twoWindows ? "--two-windows" : "--single-window",
+    ...(config.paintedBoard ? ["--painted-board"] : []),
     "--state-file",
     config.stateFile,
     "--bundle-id",
@@ -385,6 +389,7 @@ export async function startActuatorFixture(options = {}) {
     await compileFixture(binary);
     const args = buildLaunchArgs({
       twoWindows,
+      paintedBoard: options.paintedBoard === true,
       stateFile,
       bundleId: app,
       titlePrefix,
@@ -426,12 +431,13 @@ export async function startActuatorFixture(options = {}) {
 
 /**
  * Convenience launcher for the MAC-203 two-window AppKit fixture.
- * @param {{ titlePrefix?: string | undefined, bundleId?: string | undefined }} [options]
+ * @param {{ titlePrefix?: string | undefined, bundleId?: string | undefined, paintedBoard?: boolean | undefined }} [options]
  * @returns {Promise<ActuatorFixtureHandle>}
  */
 export async function startTwoWindowFixture(options = {}) {
   return startActuatorFixture({
     twoWindows: true,
+    paintedBoard: options.paintedBoard,
     titlePrefix: options.titlePrefix,
     bundleId: options.bundleId,
   });
