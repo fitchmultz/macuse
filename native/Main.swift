@@ -46,7 +46,7 @@ import Darwin
   let wantScreenshot = try CaptureRequest(p).requested
   if scope == "window", p["windowId"] != nil, !includeAx, wantScreenshot,
     !includeBrowserMetadata, !annotate, pinned == nil, prior == nil, baseline == nil,
-    textRange == nil, p["snapshotId"] == nil
+    textRange == nil, p["snapshotId"] == nil, geometry?.cropRef == nil
   {
     let capture = try await AXWorker.run { try Discovery().resolveCaptureWindow(p) }
     var result = PendingObservation(fields: ["window": capture.json], snapshot: nil)
@@ -72,7 +72,7 @@ import Darwin
     browser = nil
   }
   var result: PendingObservation
-  if includeAx && wantScreenshot && !annotate && crop == nil {
+  if includeAx && wantScreenshot && !annotate && crop == nil && geometry?.cropRef == nil {
     async let ax = snapshot(p, w, prior: prior, baseline: baseline)
     async let image = screenshot(p, w)
     result = try await ax.withAXText()
@@ -86,7 +86,14 @@ import Darwin
       result = PendingObservation(fields: ["window": w.json], snapshot: nil)
     }
     if wantScreenshot {
-      let image = try await screenshot(p, w, crop: crop, marks: marks)
+      // Measure live elements after the batch and any AX projection, right before capture.
+      let bounds: CGRect?
+      if case .live(let selector) = geometry?.cropRef {
+        bounds = try await selector.cropBounds(in: w, requestDeadline: requestDeadline)
+      } else {
+        bounds = crop
+      }
+      let image = try await screenshot(p, w, crop: bounds, marks: marks)
       if geometry?.cropRef != nil {
         try await AXWorker.run {
           guard axFrame(w.el) == w.frame else {

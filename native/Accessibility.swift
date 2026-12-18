@@ -589,9 +589,13 @@ struct WindowSnapshot {
   }
   func cropBounds(_ ref: String, _ w: NativeWindow) throws -> CGRect {
     try validateCropRefPreDispatch(ref, w)
-    let entry = try element(ref)
+    return try element(ref).cropBounds(in: w)
+  }
+}
+extension StoredElement {
+  fileprivate func cropBounds(in w: NativeWindow) throws -> CGRect {
     guard let frame = w.frame, frame.isMeasurable,
-      let crop = axFrame(entry.el)?.measuredRelative(to: frame.origin)
+      let crop = axFrame(el)?.measuredRelative(to: frame.origin)
     else { throw RPCError(.captureUnavailable, "Window or cropRef has no measurable bounds.") }
     return crop
   }
@@ -2921,11 +2925,15 @@ private enum WindowRoot {
   case retained(StoredElement?)
 }
 
+private func usesWindowReferences(_ p: Object) -> Bool {
+  p["rootRef"] != nil || p["cropRef"] is String || p["textRange"] != nil
+}
+
 // Pin the shared root/text/crop source before window discovery can suspend and evict it.
 func windowReferenceSnapshot(
   _ p: Object, _ store: SnapshotStore, baseline: (id: String, snapshot: WindowSnapshot)?
 ) throws -> WindowSnapshot? {
-  guard p["rootRef"] != nil || p["cropRef"] != nil || p["textRange"] != nil else { return nil }
+  guard usesWindowReferences(p) else { return nil }
   let id = try p.string("snapshotId")
   if let baseline, baseline.id == id { return baseline.snapshot }
   return try store.get(id).requireWindow()
@@ -3090,15 +3098,28 @@ func resolveWindowReferences(
   _ w: NativeWindow, prior: WindowSnapshot?,
   textRange: TextRangeRequest?, geometry: ObserveGeometry?
 ) async throws -> (textSlice: TextSlice?, crop: CGRect?) {
-  guard textRange != nil || geometry?.cropRef != nil else { return (nil, geometry?.cropRect) }
+  guard textRange != nil || geometry?.retainedCropRef != nil else { return (nil, geometry?.cropRect) }
   guard let prior else { throw RPCError(.invalidArgument, "Window references require a snapshotId.") }
   return try await AXWorker.run {
     let slice = try textRange.map {
       try readTextSlice(
         $0.rootRef, range: CFRange(location: $0.location, length: $0.length), from: prior, in: w)
     }
-    let crop = try geometry?.cropRef.map { try prior.cropBounds($0, w) } ?? geometry?.cropRect
+    let crop = try geometry?.retainedCropRef.map { try prior.cropBounds($0, w) } ?? geometry?.cropRect
     return (slice, crop)
+  }
+}
+
+extension LiveActionRef {
+  @MainActor func cropBounds(in w: NativeWindow, requestDeadline: DispatchTime?) async throws -> CGRect {
+    guard let id = w.id else { throw RPCError(.targetChanged, "No verified window ID.") }
+    let deadline = try browserScanDeadline(from: requestDeadline) ?? observeScanDeadline([:])
+    let found = try await resolve(
+      target: ["windowId": id, "pid": w.pid], pinned: w, prior: nil, deadline: deadline)
+    guard sameOCRWindow(found.window, w), case .element(let entry) = found.match else {
+      throw RPCError(.targetChanged, "Window, document or bounds changed while resolving cropRef.")
+    }
+    return try await AXWorker.run { try entry.cropBounds(in: w) }
   }
 }
 
@@ -3177,10 +3198,21 @@ func readTextSlice(
 }
 
 struct ObserveGeometry {
-  let cropRef: String?, cropRect: CGRect?, annotate: Bool
+  enum CropRef {
+    case retained(String)
+    case live(LiveActionRef)
+  }
+  let cropRef: CropRef?, cropRect: CGRect?, annotate: Bool
+  var retainedCropRef: String? {
+    if case .retained(let ref) = cropRef { return ref }
+    return nil
+  }
 
   init(_ p: Object) throws {
-    cropRef = try p["cropRef"].map { _ in try p.string("cropRef") }
+    cropRef = try p["cropRef"].map { raw in
+      if let selector = raw as? Object { return .live(try LiveActionRef(cropRef: selector)) }
+      return .retained(try p.string("cropRef"))
+    }
     cropRect = try p["cropRect"].map { raw in
       guard let rect = raw as? Object, rect.count == 4 else {
         throw RPCError(.invalidArgument, "cropRect requires x, y, width and height.")
@@ -3207,7 +3239,7 @@ struct ObserveGeometry {
     if scope == "display" || p["displayId"] != nil, cropRef != nil || annotate {
       throw RPCError(.invalidArgument, "cropRef and annotate: true require a window target.")
     }
-    if let cropRef {
+    if let cropRef = retainedCropRef {
       guard !cropRef.isEmpty, let id = p["snapshotId"] as? String, !id.isEmpty else {
         throw RPCError(
           .invalidArgument, "cropRef and a previous window snapshotId must be nonempty.")
@@ -3293,8 +3325,7 @@ struct ActObservePlan {
   let annotate: Bool
   var captureAfter: Bool { observeAfter || capture.requested || includeBrowserMetadata }
   var referencesRetainedSnapshot: Bool {
-    options["diffFromSnapshotId"] != nil || options["rootRef"] != nil
-      || options["cropRef"] != nil || options["textRange"] != nil
+    options["diffFromSnapshotId"] != nil || usesWindowReferences(options)
   }
 
   init(_ p: Object) throws {
@@ -3339,8 +3370,7 @@ struct ActObservePlan {
     topParams p: Object, target: Object, surface: SurfaceSnapshot?, priorWindow: WindowSnapshot?
   ) -> Object {
     var obs = options
-    if obs["snapshotId"] == nil,
-      obs["rootRef"] != nil || obs["cropRef"] != nil || obs["textRange"] != nil,
+    if obs["snapshotId"] == nil, usesWindowReferences(obs),
       let topSnapshotId = p["snapshotId"]
     {
       obs["snapshotId"] = topSnapshotId
@@ -3458,7 +3488,7 @@ struct ActObservePlan {
         rootEntry = try prior.element(rootRef)
       }
     }
-    if let cropRef = geometry.cropRef {
+    if let cropRef = geometry.retainedCropRef {
       let prior = try store.get(obs.string("snapshotId")).requireWindow()
       guard prior.menuBar == nil else {
         throw RPCError(.invalidArgument, "cropRef cannot use a menu bar snapshot.")

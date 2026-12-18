@@ -26,6 +26,7 @@ import Carbon.HIToolbox
     try checkTextMatchingAndFilters()
     try checkWaitPredicates()
     try await checkLiveActionRefs()
+    try checkLiveCrops()
     try await checkRecycledRows()
     try await checkVisualDrags()
     try checkVisualPointers()
@@ -1998,6 +1999,47 @@ import Carbon.HIToolbox
         "matchMode on \(nonElementKind)")
     }
     print("Passed offline WaitPredicate matchMode and strict validation checks")
+  }
+
+  private static func checkLiveCrops() throws {
+    let store = SnapshotStore()
+    let ref: Object = [
+      "text": "Show", "within": ["role": kAXRowRole, "text": "Berlin", "matchMode": "prefix"],
+    ]
+    let target: Object = ["windowId": 7]
+    let p: Object = ["observeOptions": ["cropRef": ref], "observeAfter": false]
+    let plan = try ActObservePlan(p)
+    // A step can create the control. Only validate the selector before dispatch.
+    try plan.validatePreDispatch(
+      topParams: p, target: target, surface: nil, priorWindow: nil, store: store)
+    precondition(plan.captureAfter && !plan.referencesRetainedSnapshot)
+    let obs = plan.buildObserveParams(
+      topParams: ["snapshotId": "action-only"], target: target, surface: nil, priorWindow: nil)
+    let prior = try windowReferenceSnapshot(obs, store, baseline: nil)
+    precondition(prior == nil && obs["snapshotId"] == nil && obs["includeAx"] as? Bool == false)
+    guard case .live(let selector) = try ObserveGeometry(obs).cropRef,
+      case .element(let predicate) = selector.query
+    else { preconditionFailure("Expected live AX crop") }
+    precondition(!selector.enabledRequired && predicate.matchMode == .exact)
+    precondition(selector.within?.text == "Berlin" && selector.within?.matchMode == .prefix)
+    for bad: Object in [
+      [:], ["text": ""], ["role": kAXButtonRole, "matchMode": "prefix"],
+      ["ocr": "Show"], ["text": "Show", "childRole": kAXSheetRole],
+      ["text": "Show", "within": ["text": "Berlin"]],
+    ] {
+      expectInvalidArg({
+        let invalid: Object = ["observeOptions": ["cropRef": bad]]
+        try ActObservePlan(invalid).validatePreDispatch(
+          topParams: invalid, target: target, surface: nil, priorWindow: nil, store: store)
+      }, "invalid post-action crop \(bad)")
+    }
+    for conflict: Object in [
+      ["displayId": 2], ["scope": "menubar"], ["scope": "dock"],
+      ["cropRect": ["x": 0, "y": 0, "width": 10, "height": 10]],
+    ] {
+      expectInvalidArg({ _ = try ObserveGeometry(conflict.merging(["cropRef": ref]) { _, v in v }) },
+        "incompatible crop options \(conflict)")
+    }
   }
 
   private static func checkLiveActionRefs() async throws {

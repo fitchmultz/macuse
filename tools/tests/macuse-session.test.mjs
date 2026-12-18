@@ -1591,6 +1591,60 @@ nodeTest(
 
 const cropRect = { x: -0.5, y: 8, width: 20.5, height: 10 };
 
+nodeTest("live AX crops need no snapshot or returned AX tree", async () => {
+  const { session, calls } = fixture({});
+  const cropRef = {
+    role: "AXButton",
+    text: "Show",
+    matchMode: "prefix",
+    within: { role: "AXRow", text: "Berlin" },
+  };
+  const observe = { windowId: 7, cropRef, includeAx: false };
+  const action = { type: "press", ref: { text: "Expand" } };
+  const act = { windowId: 7, action, observeOptions: { cropRef }, observeAfter: false };
+  assert.equal((await session.callTool("macuse_observe", observe)).isError, false);
+  assert.equal((await session.callTool("macuse_act", act)).isError, false);
+  assert.deepEqual(calls[0]?.params, observe);
+  assert.deepEqual(calls[1]?.params.observeOptions, act.observeOptions);
+  assert.equal(calls[1].params.observeAfter, false);
+  assert.equal(calls[1].params.screenshotAfter, true);
+});
+
+nodeTest("live crops reject non-window targets and invalid AX selectors", async () => {
+  const { session, calls } = fixture({});
+  const action = { type: "sleep", ms: 0 };
+  const valid = { role: "AXButton" };
+  for (const options of [
+    { cropRef: {} },
+    { cropRef: { ...valid, text: "" } },
+    { cropRef: { ...valid, matchMode: "exact" } },
+    { cropRef: { ...valid, within: { role: "AXRow" } } },
+    { cropRef: { ...valid, childRole: "AXSheet" } },
+    { cropRef: { ocr: "Show" } },
+    { cropRef: valid, cropRect },
+  ]) {
+    const observe = await session.callTool("macuse_observe", { windowId: 7, ...options });
+    const act = await session.callTool("macuse_act", {
+      windowId: 7,
+      action,
+      observeOptions: options,
+    });
+    assert.equal(observe.details.macuse.outcome, "not_dispatched", JSON.stringify(options));
+    assert.equal(act.details.macuse.outcome, "not_dispatched", JSON.stringify(options));
+  }
+  for (const target of [{ displayId: 1 }, { scope: "menubar", pid: 7 }, { scope: "dock" }]) {
+    const result = await session.callTool("macuse_observe", { ...target, cropRef: valid });
+    assert.equal(result.details.macuse.outcome, "not_dispatched");
+  }
+  const result = await session.callTool("macuse_act", {
+    displayId: 1,
+    action,
+    observeOptions: { cropRef: valid },
+  });
+  assert.equal(result.details.macuse.outcome, "not_dispatched");
+  assert.deepEqual(calls, []);
+});
+
 nodeTest("observe forwards window and display image geometry to the helper", async () => {
   const { session, calls } = fixture({});
   const inputs = [
