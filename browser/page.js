@@ -1,0 +1,774 @@
+/**
+ * @typedef {{ref?:string, css?:string, role?:string, name?:string, text?:string}} Target
+ * @typedef {{type:"page_read", format?:"controls"|"links"|"rows"|"frames"|"text", css?:string,
+ *   query?:string, start?:number, count?:number}} ReadStep
+ * @typedef {{type:"page_wait", target?:Target, text?:string, url?:string, state?:"present"|"absent",
+ *   timeoutMs?:number}} WaitStep
+ * @typedef {{type:"page_click", target:Target} | {type:"page_check", target:Target, checked:boolean}
+ *   | {type:"page_fill"|"page_select", target:Target, value:string}} EditStep
+ * @typedef {(ReadStep|WaitStep|EditStep) & {frame?:string[]}} PageStep
+ * @typedef {{ref?:string, role?:string, name?:string, text?:string, href?:string, src?:string,
+ *   title?:string, sameOrigin?:boolean, cells?:string[], value?:string, disabled?:boolean,
+ *   checked?:boolean, selected?:boolean, expanded?:boolean, required?:boolean, readOnly?:boolean,
+ *   truncated?:boolean}} Item
+ */
+
+/**
+ * Serialized verbatim for both scripting.executeScript and Apple Events. Each invocation
+ * performs one synchronous observation or action; deadlines and waits belong to the host.
+ * @param {PageStep} step
+ */
+export function runPage(step) {
+  let dispatched = false;
+
+  class PageError extends Error {
+    /** @param {string} code @param {string} message */
+    constructor(code, message) {
+      super(message);
+      this.code = code;
+    }
+  }
+
+  /** @param {string | null} text */
+  function normalize(text) {
+    return (text ?? "").replace(/\s+/gu, " ").trim();
+  }
+
+  /** @param {Document} root @param {string} css */
+  function select(root, css) {
+    try {
+      return root.querySelectorAll(css);
+    } catch {
+      throw new PageError("invalid_argument", "Invalid CSS selector.");
+    }
+  }
+
+  /** @template T @param {ArrayLike<T>} options @param {string} what @returns {T} */
+  function unique(options, what) {
+    const first = options[0];
+    if (first === undefined) {
+      throw new PageError("target_not_found", `No matching ${what}.`);
+    }
+    if (options.length > 1) {
+      throw new PageError("ambiguous_target", `Multiple matching ${what}s. Narrow the selector.`);
+    }
+    return first;
+  }
+
+  /** @param {Document} root @param {string} css */
+  function enterFrame(root, css) {
+    const frame = unique(select(root, css), "frame");
+    if (!(frame instanceof (root.defaultView ?? window).HTMLIFrameElement)) {
+      throw new PageError("invalid_argument", "Frame selector must identify an iframe.");
+    }
+    if (frame.contentDocument === null) {
+      throw new PageError("unsupported_action", "Cross-origin or inaccessible frame.");
+    }
+    return frame.contentDocument;
+  }
+
+  /** @type {Document} */
+  let doc = document;
+  let view = window;
+
+  // Keep refs out of markup. A new document gets a new registry, and neither index
+  // keeps removed nodes alive. A re-render is never permission to pick a replacement.
+  function registry() {
+    const key = Symbol.for("macuse.page.refs");
+    /** @type {Document & {[key]?: ReturnType<typeof newRegistry>}} */
+    const owner = doc;
+    if (owner[key]) {
+      return owner[key];
+    }
+    const index = newRegistry();
+    Object.defineProperty(owner, key, { value: index });
+    return index;
+  }
+
+  function newRegistry() {
+    /** @type {WeakMap<Element,string>} */
+    const ids = new WeakMap();
+    /** @type {Map<string,WeakRef<Element>>} */
+    const nodes = new Map();
+    /** @type {FinalizationRegistry<string>} */
+    const cleanup = new FinalizationRegistry((id) => nodes.delete(id));
+    return { ids, nodes, cleanup };
+  }
+
+  /** @param {Element} element */
+  function reference(element) {
+    const { ids, nodes, cleanup } = registry();
+    const existing = ids.get(element);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const id = Array.from(crypto.getRandomValues(new Uint32Array(3)), (word) =>
+      word.toString(36),
+    ).join("");
+    ids.set(element, id);
+    nodes.set(id, new WeakRef(element));
+    cleanup.register(element, id);
+    return id;
+  }
+
+  /** @param {Element} element */
+  function visible(element) {
+    if (element.closest("script,style,template,noscript,[hidden],[aria-hidden=true]")) {
+      return false;
+    }
+    const root = element.getRootNode();
+    if (root instanceof view.ShadowRoot && !visible(root.host)) {
+      return false;
+    }
+    if (typeof element.checkVisibility === "function") {
+      return element.checkVisibility({ visibilityProperty: true });
+    }
+    if (view.getComputedStyle(element).visibility === "hidden") {
+      return false;
+    }
+    /** @type {Element | null} */
+    let node = element;
+    while (node) {
+      if (view.getComputedStyle(node).display === "none") {
+        return false;
+      }
+      node = node.parentElement;
+    }
+    return true;
+  }
+
+  /** @param {Element} element */
+  function rendered(element) {
+    return "innerText" in element && typeof element.innerText === "string"
+      ? element.innerText
+      : element.textContent;
+  }
+
+  /** @param {Element | ShadowRoot} root @returns {Generator<Element>} */
+  function* tree(root) {
+    const walker = doc.createNodeIterator(root, NodeFilter.SHOW_ELEMENT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (node instanceof view.Element) {
+        yield node;
+        if (node.shadowRoot) {
+          yield* tree(node.shadowRoot);
+        }
+      }
+    }
+  }
+
+  const controls =
+    "a[href],button,input:not([type=hidden]),select,textarea,summary,[contenteditable]:not([contenteditable=false]),[tabindex],[onclick]," +
+    [
+      "button",
+      "checkbox",
+      "combobox",
+      "link",
+      "listbox",
+      "menuitem",
+      "menuitemcheckbox",
+      "menuitemradio",
+      "option",
+      "radio",
+      "searchbox",
+      "slider",
+      "spinbutton",
+      "switch",
+      "tab",
+      "textbox",
+      "treeitem",
+    ]
+      .map((value) => `[role~="${value}"]`)
+      .join(",");
+  const rowSelector = "tr,[role=row]";
+  /** @type {Record<string,string>} */
+  const nativeRoles = {
+    summary: "button",
+    textarea: "textbox",
+    tr: "row",
+    td: "cell",
+    nav: "navigation",
+    li: "listitem",
+    ul: "list",
+    ol: "list",
+    progress: "progressbar",
+    output: "status",
+  };
+
+  /** @param {HTMLInputElement} element */
+  function inputRole(element) {
+    switch (element.type) {
+      case "button":
+      case "image":
+      case "reset":
+      case "submit":
+        return "button";
+      case "checkbox":
+      case "radio":
+        return element.type;
+      case "range":
+        return "slider";
+      case "number":
+        return "spinbutton";
+      case "search":
+        return element.list ? "combobox" : "searchbox";
+      case "email":
+      case "tel":
+      case "url":
+      case "text":
+        return element.list ? "combobox" : "textbox";
+      default:
+        return "input";
+    }
+  }
+
+  /** @param {Element} element */
+  function role(element) {
+    const explicit = /\S+/u.exec(normalize(element.getAttribute("role")));
+    if (explicit) {
+      return explicit[0];
+    }
+    if (element instanceof view.HTMLInputElement) {
+      return inputRole(element);
+    }
+    if (element instanceof view.HTMLSelectElement) {
+      return element.multiple || element.size > 1 ? "listbox" : "combobox";
+    }
+    if (element.matches("a[href]")) {
+      return "link";
+    }
+    if (element.matches("h1,h2,h3,h4,h5,h6")) {
+      return "heading";
+    }
+    if (element.matches("[contenteditable]:not([contenteditable=false])")) {
+      return "textbox";
+    }
+    return nativeRoles[element.localName] ?? element.localName;
+  }
+
+  /** @param {Element} element */
+  function labelledBy(element) {
+    const ids = normalize(element.getAttribute("aria-labelledby"));
+    if (ids === "") {
+      return "";
+    }
+    const root = element.getRootNode();
+    const scope = root instanceof view.ShadowRoot ? root : doc;
+    return normalize(
+      ids
+        .split(" ")
+        .map((id) => scope.getElementById(id)?.textContent)
+        .join(" "),
+    );
+  }
+
+  // A wrapping label names its input, not every option in the enclosed select.
+  /** @param {Node} node @returns {string} */
+  function labelText(node) {
+    if (node instanceof view.Text) {
+      return node.data;
+    }
+    if (
+      !(node instanceof view.Element) ||
+      node.matches("input,select,textarea,button") ||
+      !visible(node)
+    ) {
+      return "";
+    }
+    if (node instanceof view.HTMLImageElement) {
+      return node.alt;
+    }
+    return Array.from(node.childNodes, labelText).join("");
+  }
+
+  /** @param {Element} element */
+  function nativeLabel(element) {
+    if (
+      element instanceof view.HTMLInputElement ||
+      element instanceof view.HTMLSelectElement ||
+      element instanceof view.HTMLTextAreaElement ||
+      element instanceof view.HTMLButtonElement
+    ) {
+      return normalize(Array.from(element.labels ?? [], labelText).join(" "));
+    }
+    return "";
+  }
+
+  /** @param {Element} element */
+  function contentName(element) {
+    if (
+      element instanceof view.HTMLInputElement &&
+      element.matches("[type=button],[type=reset],[type=submit]")
+    ) {
+      return normalize(element.value);
+    }
+    if (element.matches("input,select,textarea,[contenteditable]")) {
+      return normalize(element.getAttribute("placeholder"));
+    }
+    // Generic wrappers have descendant text, not a control name.
+    if (
+      !element.matches(controls) &&
+      !element.matches("h1,h2,h3,h4,h5,h6,th,td,tr,option,[role]")
+    ) {
+      return "";
+    }
+    const text = normalize(rendered(element));
+    if (text !== "") {
+      return text;
+    }
+    return normalize(element.querySelector("img[alt]")?.getAttribute("alt") ?? "");
+  }
+
+  /** @param {Element} element */
+  function name(element) {
+    for (const label of [
+      labelledBy(element),
+      normalize(element.getAttribute("aria-label")),
+      nativeLabel(element),
+      normalize(element.getAttribute("alt")),
+    ]) {
+      if (label !== "") {
+        return label;
+      }
+    }
+    const content = contentName(element);
+    return content === "" ? normalize(element.getAttribute("title")) : content;
+  }
+
+  /** @param {Element} element @param {Target} target */
+  function matches(element, target) {
+    if (target.role !== undefined && role(element) !== normalize(target.role)) {
+      return false;
+    }
+    if (
+      !visible(element) ||
+      (target.name !== undefined && name(element) !== normalize(target.name))
+    ) {
+      return false;
+    }
+    if (target.text === undefined) {
+      return true;
+    }
+    const text = normalize(target.text);
+    if (normalize(rendered(element)) !== text) {
+      return false;
+    }
+    // A bare text lookup should not select all of the matching label's ancestors.
+    return (
+      Object.keys(target).length > 1 ||
+      !Array.from(element.children).some(
+        (child) => visible(child) && normalize(rendered(child)) === text,
+      )
+    );
+  }
+
+  /** @param {string} ref */
+  function fromRef(ref) {
+    const node = registry().nodes.get(ref)?.deref();
+    if (!node || !node.isConnected || node.ownerDocument !== doc) {
+      throw new PageError(
+        "stale_snapshot",
+        "Page ref expired or was replaced. Read fresh controls.",
+      );
+    }
+    return visible(node) ? [node] : [];
+  }
+
+  /** @param {Target} target */
+  function locate(target) {
+    if (target.ref !== undefined) {
+      return fromRef(target.ref);
+    }
+    // Explicit CSS has native document scope and avoids scanning the entire tree.
+    const nodes = target.css === undefined ? tree(doc.documentElement) : select(doc, target.css);
+    const found = [];
+    for (const element of nodes) {
+      if (matches(element, target)) {
+        found.push(element);
+        if (found.length === 2) {
+          break;
+        }
+      }
+    }
+    return found;
+  }
+
+  /** @param {Element} element */
+  function disabled(element) {
+    return (
+      element.matches(":disabled") ||
+      element.closest('button:disabled,[aria-disabled="true"],[inert]') !== null
+    );
+  }
+
+  /** @param {Element} element @param {string} key */
+  function booleanState(element, key) {
+    const value = element.getAttribute(key);
+    if (value === "true" || value === "false") {
+      return value === "true";
+    }
+    return;
+  }
+
+  /** @param {Element} element */
+  function checked(element) {
+    if (
+      element instanceof view.HTMLInputElement &&
+      element.matches("[type=checkbox],[type=radio]")
+    ) {
+      return element.indeterminate ? undefined : element.checked;
+    }
+    return booleanState(element, "aria-checked");
+  }
+
+  /** @param {Element} element */
+  function fieldValue(element) {
+    if (
+      element instanceof view.HTMLInputElement &&
+      !element.matches("[type=password],[type=hidden],[type=file]")
+    ) {
+      return element.value;
+    }
+    if (element instanceof view.HTMLSelectElement || element instanceof view.HTMLTextAreaElement) {
+      return element.value;
+    }
+    return;
+  }
+
+  /** @param {Element} element @returns {Item} */
+  function control(element) {
+    /** @type {Item} */
+    const item = { role: role(element), name: name(element) };
+    const states = {
+      value: fieldValue(element),
+      checked: checked(element),
+      selected: booleanState(element, "aria-selected"),
+      expanded: booleanState(element, "aria-expanded"),
+    };
+    for (const [key, value] of Object.entries(states)) {
+      if (value !== undefined) {
+        Object.assign(item, { [key]: value });
+      }
+    }
+    if (disabled(element)) {
+      item.disabled = true;
+    }
+    if (element.matches(":required,[aria-required=true]")) {
+      item.required = true;
+    }
+    if (element.matches("[readonly],[aria-readonly=true]")) {
+      item.readOnly = true;
+    }
+    if (element instanceof view.HTMLAnchorElement) {
+      item.href = element.href;
+    }
+    return item;
+  }
+
+  /** @param {Element} element @param {ReadStep["format"]} format @returns {Item} */
+  function record(element, format) {
+    if (format === "links" && element instanceof view.HTMLAnchorElement) {
+      return {
+        role: role(element),
+        name: name(element),
+        href: element.href,
+        text: normalize(rendered(element)),
+      };
+    }
+    if (format === "frames" && element instanceof view.HTMLIFrameElement) {
+      return {
+        title: element.title,
+        name: element.name,
+        src: element.src,
+        sameOrigin: element.contentDocument !== null,
+      };
+    }
+    if (format === "rows") {
+      const cells = Array.from(
+        element.querySelectorAll(
+          "th,td,[role=cell],[role=gridcell],[role=columnheader],[role=rowheader]",
+        ),
+      )
+        .filter((cell) => cell.closest(rowSelector) === element && visible(cell))
+        .map((cell) => normalize(rendered(cell)));
+      return { cells };
+    }
+    return control(element);
+  }
+
+  // One enormous field or row must not crowd all other matches out of the reply.
+  /** @param {Item} item @param {Element} element */
+  function compact(item, element) {
+    let remaining = 4096;
+    const result = { ...item };
+    /** @param {string} value */
+    function clip(value) {
+      if (value.length > remaining) {
+        result.truncated = true;
+      }
+      const part = value.slice(0, remaining);
+      remaining -= part.length;
+      return part;
+    }
+    for (const [key, value] of Object.entries(item)) {
+      if (typeof value === "string") {
+        Object.assign(result, { [key]: clip(value) });
+      }
+    }
+    if (item.cells) {
+      result.cells = [];
+      for (const cell of item.cells) {
+        if (remaining === 0) {
+          result.truncated = true;
+          break;
+        }
+        remaining--;
+        result.cells.push(clip(cell));
+      }
+    }
+    if (item.role !== undefined) {
+      result.ref = reference(element);
+    }
+    return result;
+  }
+
+  /** @param {Element[]} roots */
+  function textOf(roots) {
+    const parts = [];
+    for (const root of roots) {
+      parts.push(rendered(root));
+      for (const element of tree(root)) {
+        if (element.shadowRoot) {
+          parts.push(...Array.from(element.shadowRoot.children).filter(visible).map(rendered));
+        }
+      }
+    }
+    return parts.join("\n");
+  }
+
+  /** @param {ReadStep} request */
+  function read(request) {
+    const roots =
+      request.css === undefined
+        ? [doc.querySelector("body") ?? doc.documentElement]
+        : Array.from(select(doc, request.css)).filter(visible);
+    const start = request.start ?? 0;
+    const query = normalize(request.query ?? "").toLowerCase();
+    if (request.format === "text") {
+      let text = textOf(roots);
+      if (query !== "") {
+        text = text
+          .split("\n")
+          .filter((line) => normalize(line).toLowerCase().includes(query))
+          .join("\n");
+      }
+      const end = start + Math.min(request.count ?? 12_000, 100_000);
+      return { text: text.slice(start, end), total: text.length, hasMore: end < text.length };
+    }
+    return readItems(roots, request, query, start);
+  }
+
+  /** @param {Element[]} roots @param {ReadStep["format"]} format */
+  function* candidates(roots, format) {
+    const selector = { controls, links: "a[href]", rows: rowSelector, frames: "iframe", text: "" }[
+      format ?? "controls"
+    ];
+    const seen = roots.length > 1 ? new Set() : null;
+    for (const root of roots) {
+      for (const element of tree(root)) {
+        if (element.matches(selector) && seen?.has(element) !== true && visible(element)) {
+          seen?.add(element);
+          yield element;
+        }
+      }
+    }
+  }
+
+  /** @param {Item} item @param {string} query */
+  function includesQuery(item, query) {
+    return Object.values(item)
+      .flat()
+      .some((part) => typeof part === "string" && normalize(part).toLowerCase().includes(query));
+  }
+
+  /** @param {Element[]} roots @param {ReadStep} request @param {string} query @param {number} start */
+  function readItems(roots, request, query, start) {
+    const count = request.count ?? 50;
+    let total = 0;
+    let length = 0;
+    const items = [];
+    for (const element of candidates(roots, request.format)) {
+      const match = query === "" ? null : record(element, request.format);
+      if (match && !includesQuery(match, query)) {
+        continue;
+      }
+      if (total++ < start || items.length >= count || length >= 100_000) {
+        continue;
+      }
+      const item = compact(match ?? record(element, request.format), element);
+      items.push(item);
+      length += JSON.stringify(item).length;
+    }
+    return { items, total, hasMore: start + items.length < total };
+  }
+
+  /** @param {WaitStep} request */
+  function wait(request) {
+    if (request.url !== undefined) {
+      return doc.URL.includes(request.url);
+    }
+    if (request.target) {
+      return locate(request.target).length > 0;
+    }
+    return normalize(textOf([doc.querySelector("body") ?? doc.documentElement])).includes(
+      normalize(request.text ?? ""),
+    );
+  }
+
+  /** @param {HTMLElement} element */
+  function click(element) {
+    dispatched = true;
+    element.click();
+  }
+
+  /** @param {HTMLElement} element @param {boolean} wanted */
+  function check(element, wanted) {
+    const current = checked(element);
+    if (current === undefined) {
+      throw new PageError("unsupported_action", "Expected a checkable control with a known state.");
+    }
+    if (current !== wanted) {
+      if (!wanted && role(element) === "radio") {
+        throw new PageError(
+          "unsupported_action",
+          "Select another radio button to change the group.",
+        );
+      }
+      click(element);
+    }
+    return checked(element) === wanted;
+  }
+
+  /** @param {HTMLElement} element @param {object} prototype @param {string} key @param {string | number} value */
+  function setField(element, prototype, key, value) {
+    // Use the browser setter even when controlled fields install their own value tracker.
+    const descriptor = Object.getOwnPropertyDescriptor(prototype, key);
+    if (!descriptor?.set) {
+      throw new PageError("unsupported_action", "This field has no native setter.");
+    }
+    dispatched = true;
+    descriptor.set.call(element, value);
+    element.dispatchEvent(new view.Event("input", { bubbles: true, composed: true }));
+    if (element.isConnected) {
+      element.dispatchEvent(new view.Event("change", { bubbles: true }));
+    }
+  }
+
+  /** @param {HTMLElement} element @param {string} value */
+  function fill(element, value) {
+    if (element.matches("[readonly],[aria-readonly=true]")) {
+      throw new PageError("action_failed", "The field is read-only.");
+    }
+    if (element instanceof view.HTMLTextAreaElement) {
+      setField(element, view.HTMLTextAreaElement.prototype, "value", value);
+      return element.value === value;
+    }
+    if (
+      element instanceof view.HTMLInputElement &&
+      !["button", "checkbox", "file", "hidden", "image", "radio", "reset", "submit"].includes(
+        element.type,
+      )
+    ) {
+      setField(element, view.HTMLInputElement.prototype, "value", value);
+      return element.value === value;
+    }
+    if (element.isContentEditable) {
+      setField(element, view.Node.prototype, "textContent", value);
+      return element.textContent === value;
+    }
+    throw new PageError("unsupported_action", "Expected an editable field.");
+  }
+
+  /** @param {HTMLElement} element @param {string} value */
+  function choose(element, value) {
+    if (!(element instanceof view.HTMLSelectElement)) {
+      throw new PageError(
+        "unsupported_action",
+        "Expected a native select. Click a custom menu's option instead.",
+      );
+    }
+    const option = unique(
+      Array.from(element.options).filter(
+        (entry) => entry.value === value || normalize(entry.label) === normalize(value),
+      ),
+      "option",
+    );
+    if (disabled(option)) {
+      throw new PageError("action_failed", "The option is disabled.");
+    }
+    setField(element, view.HTMLSelectElement.prototype, "selectedIndex", option.index);
+    return option.selected && option.closest("select") === element;
+  }
+
+  /** @param {EditStep} request */
+  function edit(request) {
+    const element = unique(locate(request.target), "visible element");
+    if (!(element instanceof view.HTMLElement)) {
+      throw new PageError("unsupported_action", "Target the containing HTML control.");
+    }
+    if (disabled(element)) {
+      throw new PageError("action_failed", "The control is disabled.");
+    }
+    let verified;
+    switch (request.type) {
+      case "page_click":
+        click(element);
+        return { dispatched, verified: false };
+      case "page_check":
+        verified = check(element, request.checked);
+        break;
+      case "page_fill":
+        verified = fill(element, request.value);
+        break;
+      case "page_select":
+        verified = choose(element, request.value);
+        break;
+    }
+    if (!verified || !element.isConnected || element.ownerDocument !== doc) {
+      throw new PageError(
+        "verification_failed",
+        "The control changed or did not retain the requested state. Read fresh controls.",
+      );
+    }
+    return request.type === "page_check"
+      ? { dispatched, verified, checked: request.checked }
+      : { dispatched, verified };
+  }
+
+  function failure() {
+    const code = dispatched ? "unknown_outcome" : "action_failed";
+    return {
+      error: { code, message: "Page operation failed. Inspect the page before continuing." },
+      dispatched,
+    };
+  }
+
+  try {
+    doc = (step.frame ?? []).reduce(enterFrame, document);
+    view = doc.defaultView ?? window;
+    const page = { url: doc.URL, title: doc.title };
+    if (step.type === "page_read") {
+      return { ...page, ...read(step) };
+    }
+    if (step.type === "page_wait") {
+      return { ...page, matched: wait(step) !== (step.state === "absent") };
+    }
+    return { ...page, ...edit(step) };
+  } catch (cause) {
+    if (cause instanceof PageError) {
+      return { error: { code: cause.code, message: cause.message }, dispatched };
+    }
+    return failure();
+  }
+}
