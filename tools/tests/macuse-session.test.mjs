@@ -162,6 +162,45 @@ nodeTest("strict input validation agrees with the MCP validator on the published
   }
 });
 
+nodeTest("list search accepts nonempty queries and requires one for matchMode", () => {
+  const search = { query: "Notes", pid: 7, includeBrowserTabs: true };
+  assert.deepEqual(validatedInput("macuse_list", search), search);
+  for (const matchMode of ["contains", "exact", "prefix"]) {
+    const input = { ...search, matchMode };
+    assert.deepEqual(validatedInput("macuse_list", input), input);
+  }
+  assert.throws(() => validatedInput("macuse_list", { query: "" }), /query/u);
+  assert.throws(
+    () => validatedInput("macuse_list", { ...search, matchMode: "regex" }),
+    /matchMode/u,
+  );
+  assert.throws(() => validatedInput("macuse_list", { matchMode: "exact" }), /requires query/u);
+});
+
+nodeTest("window_tile keeps the destination display separate from the window target", () => {
+  const { displayId } = actionBranch("window_tile").properties;
+  assert.ok(isObject(displayId));
+  assert.equal(displayId.type, "number", "Pi truncates fractional integer inputs");
+  const tile = { type: "window_tile", position: "top_left", displayId: 4_000_000_000 };
+  const centered = { type: "window_tile", position: "center" };
+  const actions = [tile, centered];
+  assert.deepEqual(validatedInput("macuse_act", { windowId: 7, actions }).actions, actions);
+  assert.deepEqual(validatedInput("macuse_act", { snapshotId: "s", action: tile }).actions, [tile]);
+  assert.throws(() => validatedInput("macuse_act", { displayId: 1, action: tile }), /windowId/u);
+  for (const action of [
+    { type: "window_tile" },
+    { ...tile, position: "corner" },
+    { ...tile, displayId: -1 },
+    { ...tile, displayId: 1.5 },
+    { ...tile, displayId: 2 ** 32 },
+  ]) {
+    assert.throws(
+      () => validatedInput("macuse_act", { windowId: 7, action }),
+      /position|displayId/u,
+    );
+  }
+});
+
 nodeTest(
   "action errors name the offending field and its path without unrelated alternatives",
   async () => {
