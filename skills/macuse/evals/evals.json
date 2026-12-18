@@ -141,6 +141,11 @@
       "expected_output": "Pin Finder's windowId via macuse_list and call macuse_observe with windowId, screenshot true, saveImagePath .scratch/finder.png, and overwrite false (since saveImagePath overwrites by default). Verify savedImage evidence (actual MIME type, dimensions, and SHA-256) rather than merely claiming success."
     },
     {
+      "id": "clipboard-change-only",
+      "prompt": "The clipboard change count was 73 before I clicked Copy. Tell me if it’s changed since then, waiting up to five seconds if necessary. Don’t read or show the contents.",
+      "expected_output": "Use macuse_wait with condition { kind: 'clipboard_changed', changeCount: 73 } and timeoutMs 5000, no window target or anyOf. Check matched and observation.changeCount. Don't establish a new baseline, read the clipboard, send Copy, or assume a change proves which app wrote it."
+    },
+    {
       "id": "clipboard-inline-png-and-types",
       "prompt": "Check what formats are currently on my clipboard and, if there is a PNG image, inspect it directly.",
       "expected_output": "Call macuse_observe with scope clipboard and clipboard { format: 'types' } without needing a safetyNote, then if PNG is present call macuse_observe with scope clipboard and clipboard { format: 'png' } (omitting outputPath to return the image inline)."

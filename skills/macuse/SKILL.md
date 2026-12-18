@@ -54,6 +54,7 @@ After a tab switch, try the earlier document's title or `windowId` directly. Mac
    - Read post-action `elements` and `snapshotId` directly on the structured result. For `macuse_wait`, look under `observation` instead. A comparison with an earlier snapshot can return `diff` instead of `elements`.
    - With just `pid` or `app`, use `condition: { kind: "window_title", text: "Report", matchMode: "exact" }` to wait for one matching window.
    - For a window UI change, use `condition: { kind: "ui_changed" }`. This includes focus entering or leaving controls selected by the observation filters. Include the earlier `snapshotId` in the condition to catch changes that happened before the wait started.
+   - To detect a clipboard change without reading the contents, use `macuse_wait({ condition: { kind: "clipboard_changed", changeCount } })` without a window target (optional `scope: "clipboard"`). Pass a count from a previous clipboard observation or `clipboard_write` to match any different count immediately. Omit it to wait for the next change. The same condition works in a `wait` step, never inside `anyOf`. Check `matched` and `observation.changeCount`; a change doesn't prove what was copied or by whom.
 5. **Recover cleanly.** On `stale_snapshot` or `target_changed`, re-observe before retrying. Never auto-replay a dispatched or `unknown_outcome` mutation; inspect fresh state with `macuse_observe` before deciding follow-up actions.
 
 In Pi, given the parent `windowId`, edit a note in a sheet and check the parent again in the same call:
