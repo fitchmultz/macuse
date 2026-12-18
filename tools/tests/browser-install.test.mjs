@@ -3,6 +3,7 @@ import { execFile, spawn } from "node:child_process";
 import { hash } from "node:crypto";
 import { once } from "node:events";
 import {
+  appendFile,
   chmod,
   copyFile,
   mkdir,
@@ -146,9 +147,17 @@ nodeTest(
           await readFile(join(directory, "browser/page.js"), "utf8"),
           files.get("browser/page.js"),
         );
+        // Pi is replacing the checkout: one source has changed, another is still missing.
+        const installed = await timestamps(support);
+        await appendFile(join(root, "lib/guards.mjs"), "\n// Revision 3\n");
         await rm(join(root, "browser/worker.js"));
         const { stderr } = await request("list");
         assert.equal(stderr.match(/could not update the browser integration/gu)?.length, 1);
+        assert.equal(
+          await readFile(join(directory, "lib/guards.mjs"), "utf8"),
+          files.get("lib/guards.mjs"),
+        );
+        assert.deepEqual(await timestamps(support), installed);
       }
       await rm(root, { recursive: true });
       const child = spawn(launcher, [origin], { env, timeout: 5_000 });
