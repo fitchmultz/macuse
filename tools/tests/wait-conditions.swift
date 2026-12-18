@@ -15,6 +15,7 @@ enum WaitConditionsTest {
     try await checkUIChanged()
     try await checkWindowReadiness()
     try await checkRefAbsence()
+    try checkScopedMenuRefAbsence()
     try await checkWindowTitleSelection()
     try await checkWaitSteps()
     await checkQueuedWait()
@@ -1100,6 +1101,73 @@ enum WaitConditionsTest {
         "within": ["role": kAXTextFieldRole, "text": "Name"],
       ], ordered: ordered)
       precondition(outside.matched, "The snapshot root cannot be its own ancestor")
+    }
+  }
+
+  private static func checkScopedMenuRefAbsence() throws {
+    let pid = getpid(), birth = try processBirthToken(pid: pid)
+    let item = appAX(pid), menu = appAX(0), group = appAX(1), other = appAX(2)
+    let window = NativeWindow(
+      app: NativeApp(pid: pid), birth: birth, el: other, id: 7, cg: nil, role: kAXWindowRole,
+      title: nil, document: nil, frame: nil, minimized: false, focused: false, main: true,
+      parentWindowId: nil, parentEl: nil)
+    var births = [pid_t: String?]()
+    let stored = StoredElement(
+      el: item, role: kAXMenuItemRole, enabled: true, secure: false, inWebArea: false,
+      hostPid: pid, remoteBirths: &births)
+    let snapshot = WindowSnapshot(
+      pid: pid, birthToken: birth, windowId: 7, windowDocument: nil, windowFrame: nil,
+      windowElement: other, menuBar: menu, elements: ["e1": stored], root: menu,
+      projection: try AXProjection([:]), records: [], truncated: false, truncatedReasons: [])
+    let owner = SurfaceOwner(pid: pid, birth: birth, bundleId: nil, appName: "Fixture", root: menu)
+    let entry = SurfaceItem(owner: owner, stored: stored, subrole: nil)
+    let extras = SurfaceSnapshot(scope: .extras, elements: ["e1": entry])
+    let absent = try WaitPredicate([
+      "role": kAXMenuItemRole, "within": ["role": kAXMenuRole, "text": "Staging"],
+    ], kind: "element_absent")
+    for ref in [WaitRef.window(snapshot, stored), .surface(extras, entry)] {
+      var parent = AXBatch(group, [])
+      parent.merge(AXBatch.identity + AXBatch.labels + [kAXValueAttribute, kAXChildrenAttribute], [
+        kAXMenuRole as CFString, NSNull(), "Staging" as CFString, NSNull(), NSNull(), NSNull(),
+        kCFBooleanTrue!, NSNull(), [item] as CFArray,
+      ])
+      func evaluate(currentMenu: AXUIElement = menu) throws -> WaitMatch {
+        var parentReads = 0
+        let result = try ref.evaluate(absent, window: window, readAttributes: { el, keys in
+          var attrs = AXBatch(el, [])
+          if keys.contains(kAXMenuBarAttribute) || keys.contains(kAXExtrasMenuBarAttribute) {
+            attrs.merge(keys, [currentMenu])
+          } else if el == item {
+            attrs.merge(AXBatch.identity + AXBatch.labels + [kAXValueAttribute, kAXParentAttribute], [
+              kAXMenuItemRole as CFString, NSNull(), "Restart" as CFString, NSNull(), NSNull(), NSNull(),
+              kCFBooleanTrue!, NSNull(), group,
+            ])
+          } else if el == group {
+            parentReads += 1
+            return parent
+          } else {
+            precondition(el == other, "Do not climb beyond the snapshot's menu root")
+            attrs.merge([kAXParentAttribute], [NSNull()])
+          }
+          return attrs
+        })
+        precondition(parentReads == 1, "Check membership and scope using the same parent read")
+        return result
+      }
+      parent.merge([kAXParentAttribute], nil, status: .cannotComplete)
+      let busy = try evaluate()
+      precondition(!busy.satisfiesRef(absent) && busy.truncatedReasons == [.axError])
+      parent.merge([kAXParentAttribute], [menu])
+      let present = try evaluate()
+      precondition(present.el == item && !present.satisfiesRef(absent))
+      let replaced = try evaluate(currentMenu: other)
+      precondition(replaced.satisfiesRef(absent))
+      parent.merge([kAXParentAttribute], [other])
+      let moved = try evaluate()
+      precondition(moved.satisfiesRef(absent))
+      parent.merge([kAXParentAttribute], nil, status: .invalidUIElement)
+      let gone = try evaluate()
+      precondition(gone.satisfiesRef(absent))
     }
   }
 

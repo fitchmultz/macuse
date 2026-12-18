@@ -714,15 +714,21 @@ struct SurfaceSnapshot {
       throw RPCError(.targetChanged, "Surface owner process changed or exited. Observe again.")
     }
   }
-  fileprivate func validateMembership(_ item: SurfaceItem, direct: Bool = false) throws {
+  fileprivate func validateMembership(
+    _ item: SurfaceItem, direct: Bool = false, ancestors: [AXUIElement]? = nil
+  ) throws {
     let owner = item.owner
     let entry = item.stored
+    func belongs() -> Bool {
+      if let ancestors { return ancestors.last == owner.root }
+      return isDescendant(entry.el, of: owner.root)
+    }
     switch scope {
     case .extras:
       guard let root = axElement(appAX(owner.pid), kAXExtrasMenuBarAttribute),
         CFEqual(root, owner.root),
         try direct
-          ? isDescendant(entry.el, of: root)
+          ? belongs()
           : extrasItems(under: root).contains(where: { CFEqual($0, entry.el) })
       else {
         throw RPCError(.targetChanged, "Extras item or its owner changed. Observe again.")
@@ -730,7 +736,7 @@ struct SurfaceSnapshot {
     case .dock:
       let lists = try childrenAX(appAX(owner.pid))
       guard lists.contains(where: { CFEqual($0, owner.root) }),
-        try isDescendant(entry.el, of: owner.root)
+        try belongs()
           || (!direct && childrenAX(owner.root).contains(where: { CFEqual($0, entry.el) }))
       else {
         throw RPCError(.targetChanged, "Dock item or Dock list changed. Observe again.")
@@ -741,19 +747,19 @@ struct SurfaceSnapshot {
         ((try? readAX(ncApp, kAXWindowsAttribute) as? [AXUIElement]) ?? [])
         + ((try? childrenAX(ncApp)) ?? [])
       guard ncWindows.contains(where: { CFEqual($0, owner.root) }),
-        CFEqual(entry.el, owner.root) || isDescendant(entry.el, of: owner.root)
+        CFEqual(entry.el, owner.root) || belongs()
       else {
         throw RPCError(.targetChanged, "Notification Center surface changed. Observe again.")
       }
     case .menus:
       guard ax(owner.root, kAXRoleAttribute) as? String == kAXMenuRole,
         axFrame(owner.root)?.isMeasurable == true,
-        CFEqual(entry.el, owner.root) || isDescendant(entry.el, of: owner.root)
+        CFEqual(entry.el, owner.root) || belongs()
       else {
         throw RPCError(.targetChanged, "Menu closed or changed. Observe again.")
       }
       if !CFEqual(entry.el, owner.root),
-        let parentMenu = axElement(entry.el, kAXParentAttribute),
+        let parentMenu = ancestors?.first ?? axElement(entry.el, kAXParentAttribute),
         ax(parentMenu, kAXRoleAttribute) as? String == kAXMenuRole,
         axFrame(parentMenu)?.isMeasurable != true
       {
@@ -878,15 +884,14 @@ struct AXScopeScan {
     }
   }
 
-  private mutating func ancestors(of element: AXUIElement) throws -> [AXUIElement] {
+  fileprivate mutating func ancestors(of element: AXUIElement) throws -> [AXUIElement]? {
     var cursor = element
     var seen = Set<AXUIElement>()
     var ancestors = [AXUIElement]()
     while cursor != root {
       try checkDeadline()
-      guard seen.insert(cursor).inserted,
-        let raw = try attributes(cursor).checked(kAXParentAttribute),
-        CFGetTypeID(raw) == AXUIElementGetTypeID()
+      guard let raw = try attributes(cursor).checked(kAXParentAttribute) else { return nil }
+      guard seen.insert(cursor).inserted, CFGetTypeID(raw) == AXUIElementGetTypeID()
       else { throw RPCError(.targetNotFound, "Cannot verify the enclosing element.") }
       cursor = raw as! AXUIElement
       ancestors.append(cursor)
@@ -894,8 +899,19 @@ struct AXScopeScan {
     return ancestors
   }
 
+  private mutating func requiredAncestors(of element: AXUIElement) throws -> [AXUIElement] {
+    guard let path = try ancestors(of: element) else {
+      throw RPCError(.targetNotFound, "Cannot verify the enclosing element.")
+    }
+    return path
+  }
+
   mutating func matches(_ scope: AXWithin, element: AXUIElement) throws -> Bool {
-    for ancestor in try ancestors(of: element) {
+    try matches(scope, ancestors: requiredAncestors(of: element))
+  }
+
+  fileprivate mutating func matches(_ scope: AXWithin, ancestors: [AXUIElement]) throws -> Bool {
+    for ancestor in ancestors {
       guard let role = try attributes(ancestor).checked(kAXRoleAttribute) as? String else {
         throw RPCError(.targetNotFound, "Cannot verify the enclosing role.")
       }
@@ -924,7 +940,7 @@ struct AXScopeScan {
       let strings = try attrs.selectorText()
       batches[el] = attrs
       if matchesText(strings, query: scope.text, mode: scope.matchMode, caseSensitive: true),
-        try el == ancestor || ancestors(of: el).contains(ancestor)
+        try el == ancestor || requiredAncestors(of: el).contains(ancestor)
       {
         return true
       }
@@ -1915,6 +1931,33 @@ enum WaitRef {
   }
   var element: AXUIElement { stored.el }
 
+  private func matches(_ scope: AXWithin, in scan: inout AXScopeScan) throws -> Bool {
+    // A checked path proves both membership and scope. isDescendant's Boolean
+    // result cannot distinguish a removed item from a transient AXParent error.
+    let path: [AXUIElement]
+    do {
+      guard let parents = try scan.ancestors(of: element), !parents.isEmpty else { return false }
+      path = parents
+    } catch let error as RPCError where error.axError == .invalidUIElement {
+      return false
+    }
+    func checkMenuRoot(_ pid: pid_t, _ key: String) throws -> Bool {
+      guard let live = try scan.readAttributes(appAX(pid), [key]).checked(key) else { return false }
+      return CFEqual(live, scan.root)
+    }
+    switch self {
+    case .window(let snapshot, _):
+      if snapshot.menuBar != nil, try !checkMenuRoot(snapshot.pid, kAXMenuBarAttribute) { return false }
+    case .surface(let snapshot, let item):
+      if snapshot.scope == .extras {
+        guard try checkMenuRoot(item.owner.pid, kAXExtrasMenuBarAttribute) else { return false }
+      } else {
+        try snapshot.validateMembership(item, direct: true, ancestors: path)
+      }
+    }
+    return try scan.matches(scope, ancestors: path)
+  }
+
   func evaluate(
     _ predicate: WaitPredicate, window: NativeWindow? = nil, pidFilter: pid_t? = nil,
     deadline: ContinuousClock.Instant? = nil,
@@ -1928,9 +1971,7 @@ enum WaitRef {
       root = snapshot.menuBar ?? window.el
       try snapshot.validate(window)
       guard stored.hasLiveProcess(hostPid: window.pid) else { return WaitMatch() }
-      if predicate.within == nil || snapshot.menuBar != nil {
-        // A scoped match already checks the complete AXParent chain. The ordinary
-        // membership shortcut treats unreadable parents as a departed element.
+      if predicate.within == nil {
         do { try snapshot.validateMembership(element, window) } catch let error as RPCError
           where error.code == .targetChanged
         { return WaitMatch() }
@@ -1939,9 +1980,11 @@ enum WaitRef {
       root = item.owner.root
       try snapshot.validateOwner(item.owner, pidFilter: pidFilter)
       guard stored.hasLiveProcess(hostPid: item.owner.pid) else { return WaitMatch() }
-      do { try snapshot.validateMembership(item, direct: true) } catch let error as RPCError
-        where error.code == .targetChanged
-      { return WaitMatch() }
+      if predicate.within == nil {
+        do { try snapshot.validateMembership(item, direct: true) } catch let error as RPCError
+          where error.code == .targetChanged
+        { return WaitMatch() }
+      }
     }
     var attrs = readAttributes(element, AXBatch.identity + AXBatch.labels)
     guard let role = attrs.role else {
@@ -1972,7 +2015,9 @@ enum WaitRef {
     if let within = predicate.within {
       var scan = AXScopeScan(root: root, deadline: deadline, now: now, readAttributes: readAttributes)
       do {
-        guard try scan.matches(within, element: element) else { return WaitMatch() }
+        guard try matches(within, in: &scan) else { return WaitMatch() }
+      } catch let error as RPCError where error.code == .targetChanged {
+        return WaitMatch()
       } catch let error as RPCError where error.code != .permissionDenied {
         return WaitMatch(truncated: true, truncatedReasons: [.axError])
       }
