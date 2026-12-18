@@ -442,6 +442,15 @@ func shouldIgnoreUnfilteredSurfaceFailure(
 
 typealias WindowTitleMatch = (String?) -> Bool
 
+// A title selects an initial window. Once pinned, edits and navigation may change it.
+func windowTitleSelector(_ target: Object) throws -> WindowTitleMatch? {
+  guard target["windowId"] == nil, target["windowTitle"] != nil else { return nil }
+  let title = try target.string("windowTitle")
+  guard !title.isEmpty else { throw RPCError(.invalidArgument, "windowTitle must not be empty.") }
+  let mode = try TextMatchMode(target["windowTitleMatchMode"] ?? "exact")
+  return { matchesText([$0], query: title, mode: mode, caseSensitive: true) }
+}
+
 /// Per-request inventory. AX work never runs while the inventory lock is held.
 final class Discovery {
   private let lock = NSLock()
@@ -971,9 +980,12 @@ final class Discovery {
       entry.windowJSON(app: app, birth: birth, displays: displays))
   }
 
-  func resolveWindow(_ p: Object, childRole: String? = nil, matchingTitle: WindowTitleMatch? = nil)
-    throws -> NativeWindow
-  {
+  struct WindowInventory {
+    let targets: [NativeApp], windows: [Result<[NativeWindow], Error>]
+    let pinned: CGEntry?
+  }
+
+  func windowInventory(_ p: Object, includeChildren: Bool) throws -> WindowInventory {
     try requireAX()
     let id: CGWindowID? = try p["windowId"] == nil ? nil : p.integer("windowId")
     let targets: [NativeApp]
@@ -984,23 +996,34 @@ final class Discovery {
       targets = [try resolveApp(p)]
     } else if id != nil {
       targets = apps
-      if childRole == nil, !cg.isEmpty {
+      if !includeChildren, !cg.isEmpty {
         throw RPCError(.targetNotFound, "No matching window. Use list to inspect windows.")
       }
     } else {
       throw RPCError(.invalidArgument, "Specify windowId, pid, or app.")
     }
     let inventories = targets.count == 1
-      ? [Result { try windows(targets[0], pinned: childRole == nil ? pinned : nil) }]
+      ? [Result { try windows(targets[0], pinned: includeChildren ? nil : pinned) }]
       : windows(for: targets)
+    return WindowInventory(targets: targets, windows: inventories, pinned: pinned)
+  }
+
+  func resolveWindow(
+    _ p: Object, childRole: String? = nil, matchingTitle: WindowTitleMatch? = nil,
+    inventory: WindowInventory? = nil
+  ) throws -> NativeWindow {
+    let found = try inventory ?? windowInventory(p, includeChildren: childRole != nil)
+    let id: CGWindowID? = try p["windowId"] == nil ? nil : p.integer("windowId")
     return try selectWindow(
-      inventories, for: targets, id: id, pinned: pinned, childRole: childRole,
-      matchingTitle: matchingTitle)
+      found.windows, for: found.targets, id: id, pinned: found.pinned, childRole: childRole,
+      includeMinimized: p["windowTitle"] != nil,
+      matchingTitle: childRole == nil ? matchingTitle ?? windowTitleSelector(p) : matchingTitle)
   }
 
   func selectWindow(
     _ inventories: [Result<[NativeWindow], Error>], for targets: [NativeApp],
-    id: CGWindowID?, pinned: CGEntry?, childRole: String?, matchingTitle: WindowTitleMatch?
+    id: CGWindowID?, pinned: CGEntry?, childRole: String?,
+    includeMinimized: Bool, matchingTitle: WindowTitleMatch?
   ) throws -> NativeWindow {
     var matches = [NativeWindow]()
     var unavailable = [Object]()
@@ -1019,7 +1042,8 @@ final class Discovery {
             && (matchingTitle?(w.title) ?? true)
         }
         if let id { return w.id == id }
-        return !w.minimized && w.role == kAXWindowRole && (matchingTitle?(w.title) ?? true)
+        return w.role == kAXWindowRole && (includeMinimized || !w.minimized)
+          && (matchingTitle?(w.title) ?? true)
       }
     }
     if matches.isEmpty && !unavailable.isEmpty {

@@ -17,6 +17,8 @@ Native macOS desktop automation through `MacuseHelper.app` for Pi, Google Antigr
 
 When the window and intended edit or control are clear, start with one `macuse_act` batch using live refs. Use `replace_text` for each unique phrase and verify the batch with `observeAfter: true` in the same call.
 
+For a known document, pass `app: "TextEdit", windowTitle: "Report.txt"` to `macuse_act`, `macuse_observe` or `macuse_wait` instead of looking up an ID. Use `app` or `pid`, without a window or snapshot ID. Matching is case-sensitive and exact by default. For a partial title, set `windowTitleMatchMode` to `"prefix"` or `"contains"`. Only one window may match, including minimized windows. Inactive tabs may not be separate windows. The call stays on the selected window if its title changes. A `window_title` wait condition checks what its title becomes.
+
 1. **Discover if the target is unknown or ambiguous.** Call `macuse_list` to find apps, windows (including sheets and popovers), browser tabs (`includeBrowserTabs: true`), displays (`includeDisplays: true`), and permission status. Pass `includeApps: false` for windows only.
    - If an app’s Accessibility (AX) inventory fails, `unavailable` reports the error. Visible windows can still appear through Core Graphics with `axAccessible: false`, even without a title.
    - Pass `includeOffSpace: true` to also include off-Space AX windows and titled CG-only candidates that may be on another Space, hidden, or ordered out. Check `visibility` and `isLikelyCapturable` before requesting a screenshot; `captureBlockReason` explains likely failures.

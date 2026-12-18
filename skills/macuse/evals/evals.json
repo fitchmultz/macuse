@@ -1,6 +1,11 @@
 {
   "evals": [
     {
+      "id": "named-document-edit",
+      "prompt": "I have three TextEdit windows open. In Budget.txt, change ‘Limit: 30’ to ‘Limit: 45’ and verify it without interrupting my typing elsewhere.",
+      "expected_output": "Use macuse_act with app TextEdit, windowTitle Budget.txt, allowFocus false, a replace_text action on the live AXTextArea and observeAfter true. Verify the intended document and edit and check userFocusChanged. If more than one window has that title, inspect the candidates rather than choosing the frontmost window."
+    },
+    {
       "id": "native-app-inspection",
       "prompt": "Use macuse to inspect Activity Monitor and tell me whether it preserved focus.",
       "expected_output": "Call macuse_list to discover and pin Activity Monitor's exact windowId, then call macuse_observe on that windowId without mutating state. Report observed focus behavior and coverage honestly without asserting universal focus isolation."

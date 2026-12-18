@@ -414,13 +414,23 @@ struct WindowWaitState {
 ) async throws -> WaitProbe {
   let discovery = Discovery()
   var visiblePinnedWindow = false
+  let titledParent = target["windowTitle"] != nil
+  let includeChildren = titledParent && branches.contains { $0.childRole != nil }
+  var inventory: Discovery.WindowInventory?
   func resolve(_ p: Object, childRole: String? = nil, matchingTitle: WindowTitleMatch? = nil)
     async throws -> NativeWindow?
   {
     do {
-      return try await AXWorker.run {
+      // Resolve a titled parent and all its attached branches from one AX inventory per probe.
+      if includeChildren, inventory == nil, resolveWindow == nil {
+        inventory = try await AXWorker.run {
+          try discovery.windowInventory(p, includeChildren: true)
+        }
+      }
+      return try await AXWorker.run { [inventory] in
         if let resolveWindow { return try resolveWindow(p, childRole, matchingTitle) }
-        return try discovery.resolveWindow(p, childRole: childRole, matchingTitle: matchingTitle)
+        return try discovery.resolveWindow(
+          p, childRole: childRole, matchingTitle: matchingTitle, inventory: inventory)
       }
     } catch let error as RPCError where error.code == .targetNotFound {
       // An ordered-out window (onScreen == false) can keep its CGWindowID after closing,
@@ -445,7 +455,9 @@ struct WindowWaitState {
   var probe = WaitProbe(observation: ["window": NSNull()])
   // Don't pin an unrelated document while the requested one is still opening.
   let titleMatch: WindowTitleMatch? =
-    if branches.count == 1, branches[0].predicate.kind == "window_title",
+    if titledParent {
+      try windowTitleSelector(target)
+    } else if branches.count == 1, branches[0].predicate.kind == "window_title",
       target["windowId"] == nil, state.identity == nil, target["pid"] != nil || target["app"] != nil
     {
       branches[0].predicate.matchesWindowText
@@ -469,17 +481,7 @@ struct WindowWaitState {
     }
     let kind = branch.predicate.kind
     do {
-      if let childRole = branch.childRole {
-        let childTitle: WindowTitleMatch? = branch.predicate.title.map { title in
-          { $0?.contains(title) == true }
-        }
-        let childWin = try await resolve(target, childRole: childRole, matchingTitle: childTitle)
-        childWindows[branch.index] = childWin
-        let ok = kind == "window_present" ? childWin != nil : childWin == nil
-        if ok {
-          cheapWinner = WindowBranchWin(branch: branch, window: childWin, match: nil, urlResult: nil)
-        }
-      } else if !resolvedBase {
+      if !resolvedBase, titledParent || branch.childRole == nil {
         resolvedBase = true
         if let w = try await resolve(target, matchingTitle: titleMatch) {
           if let identity = state.identity, !sameWindow(w, identity) {
@@ -490,6 +492,23 @@ struct WindowWaitState {
           target["pid"] = w.pid
           baseWindow = w
           probe.observation["window"] = w.json
+        }
+      }
+      if let childRole = branch.childRole {
+        let childTitle: WindowTitleMatch? = branch.predicate.title.map { title in
+          { $0?.contains(title) == true }
+        }
+        let childWin = titledParent && baseWindow == nil ? nil
+          : try await resolve(target, childRole: childRole, matchingTitle: childTitle)
+        if titledParent, let childWin,
+          childWin.parentEl != baseWindow?.el || childWin.birth != baseWindow?.birth
+        {
+          throw RPCError(.targetChanged, "Parent window changed while waiting for \(childRole).")
+        }
+        childWindows[branch.index] = childWin
+        let ok = kind == "window_present" ? childWin != nil : childWin == nil
+        if ok {
+          cheapWinner = WindowBranchWin(branch: branch, window: childWin, match: nil, urlResult: nil)
         }
       }
     } catch let error as RPCError where error.isTransientAXReadFailure {

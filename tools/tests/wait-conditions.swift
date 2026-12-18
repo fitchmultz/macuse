@@ -881,10 +881,10 @@ enum WaitConditionsTest {
     let app = NativeApp(pid: pid)
     let birth = try processBirthToken(pid: pid)
     let discovery = Discovery(inventory: [], displays: [])
-    func window(_ id: CGWindowID, _ title: String) -> NativeWindow {
+    func window(_ id: CGWindowID, _ title: String, minimized: Bool = false) -> NativeWindow {
       NativeWindow(
         app: app, birth: birth, el: AXUIElementCreateApplication(Int32.max), id: id, cg: nil,
-        role: kAXWindowRole, title: title, document: nil, frame: nil, minimized: false,
+        role: kAXWindowRole, title: title, document: nil, frame: nil, minimized: minimized,
         focused: false, main: false, parentWindowId: nil, parentEl: nil)
     }
     let other = window(1, "Report draft")
@@ -899,9 +899,9 @@ enum WaitConditionsTest {
       return try await windowWaitProbe(
         target: &target, branches: branches, state: &state, deadline: nil,
         resolveWindow: { params, role, matches in
-          try discovery.selectWindow(
-            [.success(candidates)], for: [app], id: params["windowId"] as? CGWindowID,
-            pinned: nil, childRole: role, matchingTitle: matches)
+          try discovery.resolveWindow(
+            params, childRole: role, matchingTitle: matches,
+            inventory: .init(targets: [app], windows: [.success(candidates)], pinned: nil))
         })
     }
 
@@ -940,6 +940,84 @@ enum WaitConditionsTest {
       "kind": "window_title", "text": "Report d", "matchMode": "prefix",
     ])
     precondition(prefix.matched && state.identity?.id == 1)
+
+    // The selector identifies the initial document, not the title we're waiting for.
+    let selected: Object = ["pid": pid, "windowTitle": "Report"]
+    let direct = try discovery.resolveWindow(
+      selected, inventory: .init(targets: [app], windows: [.success([other, wanted])], pinned: nil))
+    precondition(direct.id == 2, "Direct observation and action lookup must use the same selector")
+    target = selected
+    state = WindowWaitState()
+    let edited: Object = ["kind": "window_title", "text": "Edited"]
+    let unopened = try await probe([other, window(3, "report")], edited)
+    precondition(!unopened.matched && state.identity == nil)
+    precondition(unopened.watches.contains { $0.notification == kAXTitleChangedNotification })
+    let beforeEdit = try await probe([other, wanted], edited)
+    precondition(!beforeEdit.matched && state.identity?.id == 2)
+    let afterEdit = try await probe([window(1, "Report"), window(2, "Report — Edited")], edited)
+    precondition(afterEdit.matched && state.identity?.id == 2)
+    let disappeared = try await probe([window(1, "Report")], ["kind": "window_present"])
+    precondition(!disappeared.matched && state.identity?.id == 2)
+
+    target = ["app": "Fixture", "windowTitle": "Report", "windowTitleMatchMode": "prefix"]
+    state = WindowWaitState()
+    do {
+      _ = try await probe([other, wanted], ["kind": "window_present"])
+      preconditionFailure("Ambiguous title selectors must not choose the first window")
+    } catch let error as RPCError {
+      precondition(error.code == .ambiguousTarget && (error.details as? [Object])?.count == 2)
+    }
+    target = ["app": "Fixture", "windowTitle": "draft", "windowTitleMatchMode": "contains"]
+    let contains = try await probe([other, wanted], ["kind": "window_present"])
+    precondition(contains.matched && state.identity?.id == 1)
+
+    let minimized = window(3, "Report", minimized: true)
+    target = selected
+    state = WindowWaitState()
+    let absent = try await probe([other, minimized], ["kind": "window_absent"])
+    precondition(!absent.matched && state.identity?.id == 3, "A minimized document is still present")
+    target = selected
+    state = WindowWaitState()
+    do {
+      _ = try await probe([wanted, minimized], ["kind": "window_present"])
+      preconditionFailure("A minimized duplicate must make explicit title selection ambiguous")
+    } catch let error as RPCError {
+      precondition(error.code == .ambiguousTarget && (error.details as? [Object])?.count == 2)
+    }
+    for condition: Object in [["kind": "window_present"], exact] {
+      target = ["app": "Fixture"]
+      state = WindowWaitState()
+      let visible = try await probe([wanted, minimized], condition)
+      precondition(visible.matched && state.identity?.id == 2)
+    }
+
+    func sheet(_ parent: NativeWindow, _ title: String) -> NativeWindow {
+      NativeWindow(
+        app: app, birth: birth, el: AXUIElementCreateApplication(Int32.max - 1),
+        id: parent.id! + 10, cg: nil, role: kAXSheetRole, title: title, document: nil,
+        frame: nil, minimized: false, focused: false, main: false,
+        parentWindowId: parent.id, parentEl: parent.el)
+    }
+    let save: Object = ["kind": "window_present", "role": "AXSheet", "title": "Save"]
+    target = selected
+    state = WindowWaitState()
+    let sibling = sheet(other, "Save As")
+    let missingParent = try await probe([other, sibling], save)
+    precondition(!missingParent.matched && state.identity == nil)
+    let siblingOnly = try await probe([other, sibling, wanted, sheet(wanted, "Print")], save)
+    precondition(!siblingOnly.matched && state.identity?.id == 2)
+    let changed = window(2, "Edited")
+    let child = try await probe([window(1, "Report"), sibling, changed, sheet(changed, "Save As")], save)
+    guard case .window(let win, let base, let role, _) = child.postMatch else {
+      preconditionFailure("Missing selected sheet observation")
+    }
+    precondition(win.id == 12 && role == kAXSheetRole && base["windowId"] as? CGWindowID == 2)
+    target = selected
+    state = WindowWaitState()
+    let childFirst = try await probe([other, sibling, wanted], [
+      "kind": "anyOf", "conditions": [save, ["kind": "window_present"]],
+    ])
+    precondition(childFirst.matchedIndex == 1 && state.identity?.id == 2)
   }
 
   @MainActor private static func checkWindowAbsent() async throws {

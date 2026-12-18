@@ -796,6 +796,26 @@ import Carbon.HIToolbox
     precondition(
       launchResolveCalls == 0 && appOnlyPinned == nil,
       "Leading launch_app on app-only batch must defer live window preflight")
+    let titled: Object = [
+      "app": "Fixture", "windowTitle": "Report", "windowTitleMatchMode": "prefix",
+      "observeAfter": true,
+    ]
+    let plan = try ActObservePlan(titled)
+    var launched = titled
+    launched["pid"] = hostPid
+    let unpinned = plan.buildObserveParams(
+      topParams: titled, target: launched, surface: nil, priorWindow: nil)
+    precondition(
+      unpinned["windowTitle"] as? String == "Report"
+        && unpinned["windowTitleMatchMode"] as? String == "prefix",
+      "A launch-only observation needs the original window selector")
+    launched["windowId"] = 101
+    let selected = plan.buildObserveParams(
+      topParams: titled, target: launched, surface: nil, priorWindow: nil)
+    precondition(
+      selected["windowId"] as? Int == 101 && selected["windowTitle"] == nil
+        && selected["windowTitleMatchMode"] == nil,
+      "Post-action observation must follow the selected window after its title changes")
     expectRPCError(.invalidArgument, "conflicting open_url.windowId vs batch windowId") {
       _ = try GlobalAction.preflightTarget(
         for: [("open_url", ["type": "open_url", "url": "https://example.com", "windowId": 202])],

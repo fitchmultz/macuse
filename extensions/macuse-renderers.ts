@@ -33,11 +33,14 @@ const targetLabel = (target: Evidence | undefined): string => {
     stringField(target, "appName") ?? stringField(target, "bundleId") ?? stringField(target, "app");
   const pid = numberField(target, "pid");
   const windowId = numberField(target, "windowId");
+  const title = stringField(target, "windowTitle");
+  const mode = stringField(target, "windowTitleMatchMode") ?? "exact";
   const displayId = numberField(target, "displayId");
   return [
     clipInline(app ?? "", 42),
     pid === undefined ? "" : `PID ${pid}`,
     windowId === undefined ? "" : `window #${windowId}`,
+    title === undefined ? "" : `window ${mode}:${JSON.stringify(clipLiteralInline(title, 42))}`,
     displayId === undefined ? "" : `display #${displayId}`,
   ]
     .filter(Boolean)

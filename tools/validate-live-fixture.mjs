@@ -111,6 +111,49 @@ async function backgroundActions(pinned, fixture) {
     "Selected text must reach Window B",
   );
 }
+/** @param {MacuseSession} session @param {Pinned} pinned @param {Fixture} fixture */
+async function titleTargets(session, pinned, fixture) {
+  const before = await fixture.readState();
+  // Both siblings have one AXTextField. Only the window title distinguishes the writes.
+  const field = { role: "AXTextField" };
+  /** @param {string} title @param {unknown} id @param {string} value */
+  const edit = async (title, id, value) => {
+    const snapshot = await checked(session, "macuse_observe", {
+      pid: fixture.pid,
+      windowTitle: title.slice(0, title.lastIndexOf(" ")),
+      windowTitleMatchMode: "prefix",
+    });
+    assert.ok(isObject(snapshot.window));
+    assert.equal(snapshot.window.windowId, id);
+    const result = await checked(session, "macuse_act", {
+      pid: fixture.pid,
+      windowTitle: title,
+      allowFocus: false,
+      action: { type: "set_value", ref: field, value },
+    });
+    const step = records(result.steps)[0];
+    assert.equal(step?.verified, true);
+    assert.equal(step.focusChanged, false);
+    const wait = await checked(session, "macuse_wait", {
+      pid: fixture.pid,
+      windowTitle: title.slice(fixture.titlePrefix.length + 1),
+      windowTitleMatchMode: "contains",
+      condition: { kind: "element_value", ...field, value },
+    });
+    assert.equal(wait.matched, true);
+    const state = await fixture.readState();
+    assert.equal(state.windowA.isKey, true);
+    assert.equal(state.windowB.isKey, false);
+    assert.equal(state.windowA.becameKeyCount, before.windowA.becameKeyCount);
+    return state;
+  };
+  const b = await edit(fixture.windowB.title, pinned.target.windowId, "Document B");
+  assert.equal(b.windowB.agentInputValue, "Document B");
+  assert.equal(b.windowA.userInputValue, before.windowA.userInputValue);
+  const a = await edit(fixture.windowA.title, pinned.windowA.windowId, "Document A");
+  assert.equal(a.windowA.userInputValue, "Document A");
+  assert.equal(a.windowB.agentInputValue, "Document B");
+}
 /** @param {Awaited<ReturnType<typeof checked>>} observation */
 function diffOf({ diff }) {
   assert.ok(isObject(diff));
@@ -521,6 +564,7 @@ export async function liveFixture({ withCapture = false } = {}) {
     await refusals(pinned, fixture);
     await observationDiffs(session, pinned, fixture);
     await observationDiffValidation(session, pinned);
+    await titleTargets(session, pinned, fixture);
     const waited = await checked(session, "macuse_wait", {
       ...pinned.target,
       condition: { kind: "title_contains", text: fixture.windowB.title },
@@ -559,6 +603,7 @@ export async function liveFixture({ withCapture = false } = {}) {
       richTextAndOutline,
       focusRefusals: 8,
       observationDiffs: true,
+      titleTargets: true,
       menuCommand: true,
       extras,
       sheet,
