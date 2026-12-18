@@ -22,12 +22,12 @@
   {
     "query": "Use macuse to inspect Activity Monitor without stealing focus.",
     "should_trigger": true,
-    "reason": "Native macOS inspection with explicit macuse routing; report focus limits honestly."
+    "reason": "The request names Macuse for a background inspection. Report only what the focus evidence supports, including any limits."
   },
   {
     "query": "Dogfood macuse on Finder in the background and report pain points.",
     "should_trigger": true,
-    "reason": "Native app QA through macuse desktop automation tools."
+    "reason": "Testing Macuse in Finder requires operating a Mac app."
   },
   {
     "query": "Use macuse to switch Activity Monitor tabs in the background and restore the original tab.",
@@ -37,7 +37,7 @@
   {
     "query": "Inspect Calendar with macuse_observe and summarize its visible controls.",
     "should_trigger": true,
-    "reason": "Native app Accessibility and OCR inspection through the v1.0 macuse tools."
+    "reason": "The request names macuse_observe, which can inspect Calendar’s controls through Accessibility and OCR."
   },
   {
     "query": "Insert or paste Unicode text at the current TextEdit selection with macuse.",
@@ -72,7 +72,7 @@
   {
     "query": "Debug the Swift compiler flags in MacuseHelper.app's build script.",
     "should_trigger": false,
-    "reason": "Native helper build debugging is repo engineering, not macuse app operation."
+    "reason": "Debugging the helper build doesn’t require operating a Mac app."
   },
   {
     "query": "Use Peekaboo to inspect Finder's toolbar.",

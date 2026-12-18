@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { registerHooks } from "node:module";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
 import { crc32, deflateSync } from "node:zlib";
@@ -10,7 +11,7 @@ import {
   initTheme,
   resizeImage,
 } from "@earendil-works/pi-coding-agent";
-import { TuiMainScreen } from "@earendil-works/pi-tui";
+import { Text, TuiMainScreen } from "@earendil-works/pi-tui";
 import { renderersForTool } from "../../extensions/macuse-renderers.ts";
 import {
   canRestoreMacuseImages,
@@ -18,7 +19,7 @@ import {
   retainMacuseOriginals,
 } from "../../lib/pi-images.mjs";
 import { tools as specs } from "../../lib/tools.mjs";
-import { NativeClient } from "../../lib/native-client.mjs";
+import { NativeClient, NativeRpcError } from "../../lib/native-client.mjs";
 
 /**
  * @param {unknown} value
@@ -227,7 +228,10 @@ nodeTest("Pi registers five direct tools and three deferred recording tools", ma
       "Fallback polling interval in milliseconds. Accessibility notifications can trigger an earlier check; bursts are coalesced.",
     );
     assert.equal(f.tools.get("macuse_act")?.parameters.properties?.settleMs?.default, 0);
-    assert.deepEqual([...f.commands.keys()], ["macuse-status", "macuse-stop", "macuse-reset"]);
+    assert.deepEqual(
+      [...f.commands.keys()],
+      ["macuse-setup", "macuse-status", "macuse-stop", "macuse-reset"],
+    );
   };
   const verifyToolResultFlag = () => {
     const result = {
@@ -459,35 +463,189 @@ nodeTest(
   },
 );
 
-nodeTest("macuse status and stop commands do not notify in headless sessions", mac, async () => {
+/** @param {import("node:test").TestContext} t */
+function commandFixture(t) {
   const f = extensionFixture();
-  for (const name of ["macuse-status", "macuse-stop"]) {
-    const cmd = f.commands.get(name);
-    if (cmd === undefined) {
-      assert.fail(`missing command: ${name}`);
+  t.after(async () => {
+    await f.handlers.get("session_shutdown")?.();
+  });
+  const call = t.mock.method(NativeClient.prototype, "call", async () => ({}));
+  /** @param {string} name @param {string} [choice] */
+  async function run(name, choice, hasUI = true) {
+    const command = f.commands.get(name);
+    assert.ok(command, name);
+    const select = t.mock.fn(
+      async (/** @type {string} */ _title, /** @type {string[]} */ _options) => choice,
+    );
+    const notify = t.mock.fn((/** @type {string} */ message, /** @type {string} */ level) => ({
+      message,
+      level,
+    }));
+    await command.handler("", { hasUI, ui: { select, notify } });
+    const { message, level } = notify.mock.calls[0]?.result ?? { message: "", level: "" };
+    return { select, notify, message, level };
+  }
+  return { call, run };
+}
+
+nodeTest("headless commands and cancelled setup leave Macuse idle", mac, async (t) => {
+  const { call, run } = commandFixture(t);
+  for (const name of ["macuse-setup", "macuse-status", "macuse-stop", "macuse-reset"]) {
+    const { notify, select } = await run(name, undefined, false);
+    assert.equal(notify.mock.callCount(), 0);
+    assert.equal(select.mock.callCount(), 0);
+  }
+  const { notify, select } = await run("macuse-setup");
+  assert.deepEqual(select.mock.calls[0]?.arguments[1], [
+    "Mac apps",
+    "Screenshots and OCR",
+    "Chrome",
+    "Brave",
+    "Safari",
+  ]);
+  assert.equal(notify.mock.callCount(), 0);
+  assert.match((await run("macuse-status")).message, /Macuse is idle/);
+  assert.equal(call.mock.callCount(), 0);
+});
+
+nodeTest(
+  "setup requests only the selected Mac permission and reports its actual state",
+  mac,
+  async (t) => {
+    const { call, run } = commandFixture(t);
+    call.mock.mockImplementation(async () => ({
+      permissions: { accessibility: false, screenCapture: true },
+    }));
+    const apps = await run("macuse-setup", "Mac apps");
+    assert.match(apps.message, /Macuse Helper.*System Settings.*Accessibility/);
+    assert.doesNotMatch(apps.message, /Screen|granted/);
+    const screen = await run("macuse-setup", "Screenshots and OCR");
+    assert.match(screen.message, /Screen Recording.*granted/);
+    assert.doesNotMatch(screen.message, /Accessibility/);
+    assert.deepEqual(
+      call.mock.calls.map(({ arguments: args }) => args.slice(0, 2)),
+      [
+        ["list", { includeWindows: false, includeApps: false, promptAccessibility: true }],
+        ["list", { includeWindows: false, includeApps: false, promptScreenCapture: true }],
+      ],
+    );
+    call.mock.mockImplementation(async () => ({
+      permissions: { accessibility: true, screenCapture: false },
+    }));
+    assert.match((await run("macuse-setup", "Mac apps")).message, /Accessibility: granted/);
+    assert.match(
+      (await run("macuse-setup", "Screenshots and OCR")).message,
+      /Screen & System Audio Recording/,
+    );
+  },
+);
+
+nodeTest("Safari setup separates Automation from the manual JavaScript setting", mac, async (t) => {
+  const { call, run } = commandFixture(t);
+  call.mock.mockImplementation(async () => {
+    throw new NativeRpcError("target_not_found", "No matching running application.");
+  });
+  const closed = await run("macuse-setup", "Safari");
+  assert.match(closed.message, /Open Safari.*\/macuse-setup/);
+  assert.doesNotMatch(closed.message, /granted/);
+  for (const status of ["denied", "not_determined", "unavailable", "granted"]) {
+    call.mock.mockImplementation(async () => ({
+      permissions: { automation: [{ bundleId: "com.apple.Safari", status }] },
+    }));
+    const { message } = await run("macuse-setup", "Safari");
+    assert.ok(message.includes(status === "not_determined" ? "awaiting permission" : status));
+    assert.match(message, /Show features for web developers/);
+    assert.match(message, /Developer.*Allow JavaScript from Apple Events/);
+    if (status === "granted") {
+      assert.match(message, /Automation.*granted/);
+    } else {
+      assert.doesNotMatch(message, /granted/);
+      assert.match(message, /Automation.*Macuse Helper/);
     }
-    /** @type {string[]} */
-    const cmdNotices = [];
-    await cmd.handler("", {
-      hasUI: false,
-      ui: {
-        notify: (/** @type {string} */ msg) => {
-          cmdNotices.push(msg);
-        },
+  }
+  call.mock.mockImplementation(async () => ({
+    permissions: { automationError: { message: "The request timed out." } },
+  }));
+  const timeout = await run("macuse-setup", "Safari");
+  assert.match(timeout.message, /unavailable.*timed out/s);
+  assert.doesNotMatch(timeout.message, /granted|\{/);
+  for (const { arguments: args } of call.mock.calls) {
+    assert.deepEqual(args.slice(0, 2), [
+      "list",
+      {
+        includeWindows: false,
+        includeApps: false,
+        app: "com.apple.Safari",
+        promptAutomation: true,
       },
-    });
-    assert.equal(cmdNotices.length, 0);
-    await cmd.handler("", {
-      hasUI: true,
-      ui: {
-        notify: (/** @type {string} */ msg) => {
-          cmdNotices.push(msg);
-        },
-      },
-    });
-    assert.equal(cmdNotices.length, 1);
+    ]);
   }
 });
+
+const browserFolder = "Library/Application Support/macuse/browser";
+export const installBrowserHost = nodeTest.mock.fn(async () => join(homedir(), browserFolder));
+
+nodeTest(
+  "Chrome and Brave setup gives per-profile steps without starting Macuse Helper",
+  mac,
+  async (t) => {
+    const hooks = registerHooks({
+      resolve(specifier, context, next) {
+        return specifier === "../lib/browser-install.mjs"
+          ? { url: import.meta.url, shortCircuit: true }
+          : next(specifier, context);
+      },
+    });
+    t.after(() => hooks.deregister());
+    const { call, run } = commandFixture(t);
+    await run("macuse-setup");
+    assert.equal(installBrowserHost.mock.callCount(), 0);
+    for (const browser of ["Chrome", "Brave"]) {
+      const { message } = await run("macuse-setup", browser);
+      assert.match(message, /profile.*Developer mode.*Load unpacked.*Cmd-Shift-G/s);
+      // Pi pads status notices by one column on each side. Both values must copy as one line.
+      const rows = new Set(new Text(message, 1, 0).render(46).map((line) => line.trim()));
+      assert.ok(rows.has(`${browser.toLowerCase()}://extensions`));
+      assert.ok(rows.has(`~/${browserFolder}`));
+    }
+    assert.equal(installBrowserHost.mock.callCount(), 2);
+    installBrowserHost.mock.mockImplementationOnce(async () => {
+      throw new Error("\u001b[31mCould not write the browser files\u001b[0m");
+    });
+    const failed = await run("macuse-setup", "Chrome");
+    assert.equal(failed.level, "error");
+    assert.equal(failed.message, "Could not write the browser files");
+    assert.match((await run("macuse-status")).message, /Macuse is idle/);
+    assert.equal(call.mock.callCount(), 0);
+  },
+);
+
+nodeTest(
+  "Macuse commands describe the connection and disconnect only this session",
+  mac,
+  async (t) => {
+    const { run } = commandFixture(t);
+    const stop = t.mock.method(NativeClient.prototype, "stop", async () => undefined);
+    t.mock.method(NativeClient.prototype, "status", () => ({
+      running: true,
+      sharedDaemon: true,
+      pid: 123,
+      transport: "socket",
+      activeRequests: 2,
+      signingMode: "release",
+      bundlePath: "/fixture/\u001b[31mMacuseHelper.app\u001b[0m",
+    }));
+    await run("macuse-setup", "Mac apps");
+    const { message } = await run("macuse-status");
+    assert.match(message, /connected.*shared.*socket.*PID 123.*Active requests: 2/);
+    assert.match(message, /Signing: release/);
+    assert.match(message, /\/fixture\/MacuseHelper\.app/);
+    assert.doesNotMatch(message, /[{}]/);
+    assert.match((await run("macuse-stop")).message, /disconnected/);
+    assert.equal(stop.mock.callCount(), 1);
+    assert.match((await run("macuse-status")).message, /Macuse is idle/);
+  },
+);
 
 /** @returns {import("@earendil-works/pi-tui").Terminal} */
 function createTestTerminal() {
@@ -2004,29 +2162,13 @@ nodeTest(
 nodeTest(
   "idle /macuse-reset notifies without creating a session or starting helper",
   mac,
-  async () => {
-    const f = extensionFixture();
-    const resetCommand = f.commands.get("macuse-reset");
-    const statusCommand = f.commands.get("macuse-status");
-    if (resetCommand === undefined || statusCommand === undefined) {
-      assert.fail("missing macuse commands");
-    }
-    /** @type {{ text: string, level: string }[]} */
-    const notices = [];
-    const ctx = {
-      hasUI: true,
-      ui: {
-        notify: (/** @type {string} */ value, /** @type {string} */ level) => {
-          notices.push({ text: value, level });
-        },
-      },
-    };
-    await resetCommand.handler("", ctx);
-    await statusCommand.handler("", ctx);
-    assert.deepEqual(notices, [
-      { text: "macuse is stopped; no snapshots to clear.", level: "info" },
-      { text: "macuse is stopped; starts on first tool call.", level: "info" },
-    ]);
+  async (t) => {
+    const { run, call } = commandFixture(t);
+    const reset = await run("macuse-reset");
+    assert.equal(reset.message, "No snapshots to clear");
+    assert.equal(reset.level, "info");
+    assert.match((await run("macuse-status")).message, /Macuse is idle/);
+    assert.equal(call.mock.callCount(), 0);
   },
 );
 

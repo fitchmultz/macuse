@@ -11,7 +11,30 @@ import { tools } from "../lib/tools.mjs";
 async function printUsage() {
   const { VERSION } = await import("./macuse-utils.mjs");
   process.stdout.write(
-    `macuse ${VERSION}\n\nUsage:\n  macuse tools [--pretty]\n  macuse call <tool> [json] [--file path]\n  macuse session\n  macuse browser install\n  macuse --help\n\nUse inline JSON or --file for the argument object. Omit both for {}.\nSession input: one {"tool":"macuse_list","input":{}} per line, with one JSON result per request. Snapshots persist within the session.\n`,
+    `Macuse ${VERSION}
+
+Usage:
+  node tools/macuse.mjs tools [--pretty]
+  node tools/macuse.mjs call <tool> [json | --file path]
+  node tools/macuse.mjs session
+  node tools/macuse.mjs browser install
+  node tools/macuse.mjs --help
+
+If macuse is on your PATH, use it in place of node tools/macuse.mjs.
+
+List running apps without requesting Accessibility:
+  node tools/macuse.mjs call macuse_list '{"includeWindows":false}'
+
+The tools command lists each tool and the inputs it accepts. When calling
+a tool, pass a JSON object inline or with --file. The default input is {}.
+
+Use session to keep snapshots and recordings across calls. Send one request
+per line and read one JSON result per request. For example:
+  {"tool":"macuse_list","input":{"includeWindows":false}}
+
+To link Chrome or Brave, run browser install once, then follow the printed
+steps in each profile you want to use.
+`,
   );
 }
 
@@ -85,7 +108,7 @@ async function withSession(run) {
 async function runCall(args, file) {
   const [tool, json, extra] = args;
   if (tool === undefined || extra !== undefined) {
-    throw new Error("Usage: macuse call <tool> [json] [--file path]");
+    throw new Error("Usage: node tools/macuse.mjs call <tool> [json | --file path]");
   }
   if (json !== undefined && file !== undefined) {
     throw new Error("Use inline JSON or --file, not both.");
@@ -108,7 +131,7 @@ function checkArguments(command, args, values) {
   }
   if (command === "browser") {
     if (args.length !== 1 || args[0] !== "install") {
-      throw new Error("Usage: macuse browser install");
+      throw new Error("Usage: node tools/macuse.mjs browser install");
     }
   } else if (args.length > 0 && command !== "call") {
     throw new Error(`${command} does not take positional arguments.`);
@@ -135,7 +158,14 @@ async function main() {
       const { installBrowserHost } = await import("../lib/browser-install.mjs");
       const directory = await installBrowserHost();
       process.stdout.write(
-        `Registered the Macuse host for Chrome and Brave on macOS.\nOnce per profile, open chrome://extensions or brave://extensions, turn on Developer mode and choose Load unpacked.\nPress Command-Shift-G and paste this folder path:\n${directory}\n`,
+        `Macuse is ready to link Chrome and Brave.
+
+Once per profile:
+1. Open chrome://extensions or brave://extensions.
+2. Turn on Developer mode and choose Load unpacked.
+3. Press Command-Shift-G, paste this path and select the folder:
+${directory}
+`,
       );
       break;
     }
@@ -149,7 +179,7 @@ async function main() {
       await runCall(args, values.file);
       break;
     default:
-      throw new Error(`Unknown command: ${command}. See macuse --help.`);
+      throw new Error(`Unknown command: ${command}. See node tools/macuse.mjs --help.`);
   }
 }
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, globSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import nodeTest from "node:test";
@@ -247,6 +247,19 @@ nodeTest(
   },
 );
 
+nodeTest("Antigravity loads the entire Macuse skill body", () => {
+  // agy 1.6.0: `agy plugin validate --strict .` measures the trimmed body without frontmatter.
+  const maxBytes = 24_000;
+  const file = "skills/macuse/SKILL.md";
+  const skill = readFileSync(resolve(repoRoot, file), "utf8");
+  const body = skill.replace(/^---\r?\n.*?\r?\n---\r?\n/su, "").trim();
+  const bytes = Buffer.byteLength(body);
+  assert.ok(
+    bytes <= maxBytes,
+    `${file} body is ${bytes} UTF-8 bytes. Trim it to ${maxBytes} bytes or less so Antigravity loads it in full.`,
+  );
+});
+
 nodeTest("macuse-config supports antigravity and merges into existing mcp_config.json", () => {
   const configBin = resolve(repoRoot, "tools/macuse-config.mjs");
   for (const client of ["antigravity", "cursor", "claude-desktop", "generic"]) {
@@ -331,9 +344,10 @@ nodeTest("macuse-config preserves custom server fields when refreshing launch se
   }
 });
 
-nodeTest("shipped markdown files contain no broken relative links or heading anchors", () => {
+nodeTest("shipped markdown, docs and AGENTS.md have valid relative links and anchors", () => {
   const files = shippedMarkdownFiles();
   assert.ok(files.length > 0, "Expected at least one shipped markdown file");
+  files.push("AGENTS.md", ...globSync("docs/**/*.md", { cwd: repoRoot }));
   /** @type {Map<string, Set<string>>} */
   const headingCache = new Map();
   /** @type {string[]} */

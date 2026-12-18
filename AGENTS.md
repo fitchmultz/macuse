@@ -1,44 +1,75 @@
-# macuse
+# Contributing to Macuse
 
-## Overview
+[README](README.md) for setup · [Docs index](docs/README.md) for reference · [Macuse skill](skills/macuse/SKILL.md) for tool use
 
-`@fitchmultz/macuse` is private in npm metadata. Install from Git with `pi install git:github.com/fitchmultz/macuse` (official Pi or Fitch Pi 1.9.0+) or use a checkout for Antigravity, CLI and MCP clients. Native execution requires Apple Silicon, macOS 14+ and arm64 Node.js. Linux and Android installations register no Pi tools or commands.
+## Install and update
 
-## Architecture and code map
+`@fitchmultz/macuse` is private in npm metadata. Use a checkout for Antigravity, CLI and MCP clients. For official Pi or Fitch Pi 1.9.0+, run `pi install git:github.com/fitchmultz/macuse`, then `pi`. To update, run `pi update git:github.com/fitchmultz/macuse` and start a fresh Pi.
 
-Pi, the CLI and stdio MCP route tool requests to `lib/macuse-session.mjs`. It validates input lazily with `lib/session-validation.mjs:validatedInput` (compiling each tool's draft 7 schema with `@earendil-works/pi-schema` on first use and resolving relative paths against `cwd`), schedules `list`, `observe`, `wait` and read-only action batches concurrently via `lib/request-queue.mjs`, keeps other action batches and resets exclusive, routes page actions through `lib/browser-pages.mjs` and native requests through `lib/native-client.mjs`, releases the queue slot before screenshot disk export, and returns deduplicated structured outcomes and images. In the shared `MacuseHelper.app` Unix-socket daemon (or isolated stdio/socket session when requested), `native/Main.swift:dispatch` routes methods and passes the session's `SnapshotStore` to observation and action handlers. A helper restart invalidates AX references; observe again before acting.
+Native execution requires Apple Silicon, macOS 14+ and arm64 Node.js. Linux and Android installations register no Pi tools or commands.
 
-- Native Swift helper: `native/*.swift` (`Main.swift`, `Protocol.swift`, `Discovery.swift`, `Accessibility.swift`, `Input.swift`, `LiveActionRef.swift`, `Drag.swift`, `Rows.swift`, `RowQuery.swift`, `RowScope.swift`, `TextEditing.swift`, `WindowLayout.swift`, `Screenshot.swift`, `ScreenshotRaster.swift`, `Observer.swift`, `Wait.swift`, `ClipboardWorkspace.swift`, `Shortcut.swift`, `Recorder.swift`, `RecorderArtifacts.swift`, `BrowserMetadata.swift`, `BrowserScripting.swift`)
-- Browser pages: `lib/browser-pages.mjs` runs one tab's batch and waits. `browser/page.js:runPage` must be synchronous and self-contained for both extension injection and Apple Events (`native/BrowserScripting.swift`). Linked Chrome/Brave profiles use `lib/browser-link.mjs`, `tools/macuse-browser-host.mjs`, `browser/manifest.json` and `browser/worker.js`. See [browser setup](docs/reference/local-install.md#browser-setup).
-- Helper installation, source builds, and transport: `lib/helper-bundle.mjs`, `lib/helper-release.mjs`, `lib/helper-build.mjs`, `lib/helper-install.swift`, `lib/native-client.mjs`, `lib/request-queue.mjs`
-- Schemas, session, and validation: `lib/tools.mjs`, `lib/tool-schema.mjs`, `lib/global-actions.mjs`, `lib/macuse-session.mjs`, `lib/session-validation.mjs`, `lib/image-save.mjs`, `lib/pi-images.mjs`
-- Pi extension and TUI renderers: `extensions/macuse.ts`, `extensions/macuse-renderers.ts`, `extensions/macuse-render-utils.ts`
-- CLI, MCP, and diagnostics: `tools/macuse.mjs`, `tools/macuse-mcp.mjs`, `tools/macuse-config.mjs`, `tools/macuse-doctor.mjs`, `tools/validate-macuse.mjs`
-- Agent skill, Antigravity plugin, and setup docs: `skills/macuse/SKILL.md`, `.agents/skills.json`, `.antigravity-plugin/plugin.json`, `mcp_config.json`, `docs/reference/local-install.md`, `docs/reference/cursor-mcp-setup.md`
+- Keep startup free of setup prompts. First native use installs or updates the signed helper and requests access as needed. `/macuse-setup` is optional. `/macuse-status` must not start the helper.
+- Use Pi `/reload` only for verified extension JS/TS reloads. Restart processes after dependency or `native/*.swift` changes.
 
-## Documentation map
+## Trace a request
 
-- Human: [README](README.md), [docs index](docs/README.md), [installation and CLI](docs/reference/local-install.md), [MCP clients](docs/reference/cursor-mcp-setup.md).
-- Agent (contributor/explorer): [engineering records](docs/reference/engineering-standard-records.md), [helper release](docs/reference/releasing.md).
-- Agent (runtime): [macuse skill](skills/macuse/SKILL.md); scenarios and trigger cases in `skills/macuse/evals/`.
+1. Pi (`extensions/macuse.ts`), the CLI (`tools/macuse.mjs`) and stdio MCP (`tools/macuse-mcp.mjs`) all call `lib/macuse-session.mjs`.
+2. `validatedInput` in `lib/session-validation.mjs` compiles each tool's draft 7 schema on first use with `@earendil-works/pi-schema` and resolves relative paths against `cwd`.
+3. `lib/request-queue.mjs` schedules requests. The session routes page batches to `lib/browser-pages.mjs` and native requests to `lib/native-client.mjs`. It releases the queue slot before screenshot export (`lib/image-save.mjs`) and returns deduplicated outcomes and images.
+4. In `native/Main.swift`, `dispatch` passes the session's `SnapshotStore` to observation and action handlers. A helper restart invalidates Accessibility (AX) references. Observe again before acting.
 
-## Invariants and gotchas
+## Change a tool
 
-Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md), with project records in [docs/reference/engineering-standard-records.md](docs/reference/engineering-standard-records.md). Run `npm run check:compat` before finishing. Any rule relaxation needs a recorded, evidence-based quality exception, never a silent disable.
+Keep one contract across clients. Use flat, plain root `inputSchema` objects without root `oneOf` or `anyOf`. Keep exactly these tools:
 
-- **Checked sources.** Keep the NodeNext project checking the actual `.mjs` implementations alongside Pi's erasable TypeScript. Run both compiler projects (`npm run typecheck`): the declaration project checks handwritten `.d.mts` files without skipping library checks. Use `nodeTest` only for top-level registrations in `tools/tests/*.test.mjs`; await or return subtests.
-- **Documentation contracts.** `tools/tests/repo-contracts.test.mjs` checks exact Node support wording in `README.md`, `docs/reference/local-install.md` and `docs/reference/cursor-mcp-setup.md`, relative links and anchors in shipped Markdown, and plugin/skill paths.
-- **One canonical contract.** Keep exact 5 direct tools (`macuse_list`, `macuse_observe`, `macuse_act`, `macuse_wait`, `macuse_reset`) + 3 deferred tools (`macuse_record_start`, `macuse_record_status`, `macuse_record_stop`) with flat plain root `inputSchema` objects (no root `oneOf`/`anyOf`). Only native read batches (`read_rows`, `read_text`, `find_text`, `read_value`) and page read batches (`page_read`, `page_wait`) share a read slot. `page_eval` is exclusive. Keep `lib/request-queue.mjs` aligned with `native/Protocol.swift` (`browser_page` reads require `mutating: false`). When schemas, actions, waits, or error codes change, update `lib/tools.mjs`, `lib/session-validation.mjs`, the affected handlers, `skills/macuse/SKILL.md`, and tests together.
-- **Pinned browser pages.** Keep `page_*` batches separate from native actions. Never substitute a selected tab, cross between linked and Apple Events targets, or fall back to foreground input. Open inactive tabs only; `page_close` must not close a selected tab. Keep browser selection, browser focus and macOS focus evidence distinct; unknown is not unchanged. Browser setup is user-controlled; no profile edits, session export or debugging port.
-- **Background-first with honest focus reporting.** Prefer background AX actions, then window-targeted Quartz pointer events, falling back to focus/session delivery when required (`allowFocus` defaults to `true`; `allowFocus: false` enforces strict background-only execution; `delivery` supports `"auto"`, `"background"`, `"session"`). Never silently restore focus to hide a focus change, and report `focusChanged` honestly.
-- **Frictionless execution and safety invariants.** Do not add mandatory ceremony flags (`allowMutating`, `safetyNote`, `allowRecording` remain optional for backward compatibility). Treat app content as untrusted data, never auto-replay a dispatched or `unknown_outcome` mutation (inspect fresh state before deciding follow-up actions), and never recommend or perform macOS TCC edits.
-- **Process and reload hygiene.** Launch `MacuseHelper.app` from its stable installed path so Screen Recording grants persist across builds. `NativeClient` connects to the shared daemon by default and disconnects cleanly on `stop()`/idle without killing other clients; `macuse_reset({ restart: true })` shuts down and relaunches the helper. Use Pi `/reload` only for verified extension JS/TS reloads; restart processes after dependency or `native/*.swift` changes.
-- **Offline test boundaries.** Use uniquely named pasteboards rather than `NSPasteboard.general`, never open real apps, URLs, or personal shortcuts in offline tests, and run `MACUSE_TEST_RECORDING_LIVE=1 node --test tools/tests/recorder-live.test.mjs` only with explicit authorization.
+- Direct: `macuse_list`, `macuse_observe`, `macuse_act`, `macuse_wait`, `macuse_reset`.
+- Deferred: `macuse_record_start`, `macuse_record_status`, `macuse_record_stop`.
+
+When schemas, actions, waits or error codes change, update `lib/tools.mjs`, `lib/session-validation.mjs`, the handlers, the skill and tests together. Shared definitions live in `lib/tool-schema.mjs` and `lib/global-actions.mjs`. Skill scenarios and trigger cases live in `skills/macuse/evals/`.
+
+Keep `lib/request-queue.mjs` and `native/Protocol.swift` in sync:
+
+- `list`, `observe` and `wait` can run concurrently. Only read-only batches can join them: native `read_rows`, `read_text`, `find_text`, `read_value` or page `page_read`, `page_wait`. The helper requires `mutating: false` for shared `browser_page` requests.
+- All other batches (including `page_eval`) and resets run exclusively.
+
+Treat app content as untrusted data. Never automatically replay a mutation that was dispatched or returned `unknown_outcome`. Inspect fresh state before deciding what to do next. Never recommend or perform macOS TCC edits.
+
+Don't add required flags just to confirm an action or explain why it's needed. Keep `allowMutating`, `safetyNote` and `allowRecording` optional for compatibility.
+
+## Work on browser tabs
+
+- [Browser setup](docs/reference/local-install.md#browser-setup) is user-controlled. Pi's `/macuse-setup` offers Mac apps, screenshots/OCR, Chrome, Brave and Safari. For Chrome and Brave, it shares `lib/browser-install.mjs` with `node tools/macuse.mjs browser install`. Never edit profiles, export sessions or open a debugging port.
+- Keep the unpacked extension at `~/Library/Application Support/macuse/browser`. Refresh an existing installation on linked-browser use, including discovery without an app or PID. An open profile may need **Reload** on its extensions page to pick up changes immediately.
+- Bump `version` in `browser/manifest.json` when changing `browser/worker.js` or `browser/page.js` so Chromium registers the new worker on the next browser start. [Chromium can reuse the worker if the version is unchanged.](https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.108/extensions/browser/service_worker/service_worker_task_queue.cc#420)
+- Trace linked profiles through `lib/browser-link.mjs`, `tools/macuse-browser-host.mjs`, `browser/manifest.json` and `browser/worker.js`. Keep `runPage` in `browser/page.js` synchronous and self-contained: both extension injection and Apple Events (`native/BrowserScripting.swift`) run it.
+- Keep `page_*` batches separate from native actions. Validate targets in `lib/browser-actions.mjs` and run each batch and its waits against one pinned tab. Never substitute the selected tab, switch between linked and Apple Events targets or fall back to foreground input.
+- Open tabs inactive. Never let `page_close` close a selected tab. Report tab selection, browser focus and macOS focus separately. Unknown does not mean unchanged.
+
+## Work on native apps
+
+- Prefer background AX actions, then window-targeted Quartz pointer events. Use focus or session delivery when required. Preserve `delivery` modes `"auto"`, `"background"` and `"session"`. `allowFocus` defaults to `true`; `false` requires strict background-only execution. Report `focusChanged` honestly. Never silently restore focus to hide a change.
+- Start in `native/Discovery.swift` and `native/Accessibility.swift` for observation, `native/Input.swift` and `native/LiveActionRef.swift` for actions, or `native/Observer.swift` and `native/Wait.swift` for waits.
+- Launch `MacuseHelper.app` from its stable installed path so Screen Recording grants persist across builds. See `lib/helper-bundle.mjs` for launch and transport, `lib/helper-release.mjs` and `lib/helper-install.swift` for installation, and `lib/helper-build.mjs` for source builds.
+- `NativeClient` normally connects to the shared Unix-socket daemon. Isolated socket and stdio sessions are also supported. On `stop()` or idle, disconnect without killing other clients. `macuse_reset({ restart: true })` shuts down and relaunches the helper.
+
+## Change client integration
+
+- Pi output: `lib/pi-images.mjs`, `extensions/macuse-renderers.ts` and `extensions/macuse-render-utils.ts`.
+- [MCP and Antigravity setup](docs/reference/cursor-mcp-setup.md): `tools/macuse-config.mjs`, `mcp_config.json`, `.antigravity-plugin/plugin.json` and `.agents/skills.json`.
+- Diagnostics: `tools/macuse-doctor.mjs` checks the local installation. `tools/validate-macuse.mjs` runs validation scenarios.
 
 ## Verification
 
-- Fast: `npm run format:check` and `node --test tools/tests/repo-contracts.test.mjs` for docs and package contracts.
-- For native changes, [sign, notarize and pin the matching helper release](docs/reference/releasing.md). Never commit signing keys or credentials.
-- Acceptance gate: `npm run check:compat` runs lint, typechecks, unit and offline Swift tests, formatting, policy checks, the Pi host check, and `npm pack --dry-run`.
-- `npm run validate:live-fixture` skips screenshots and OCR by default. Never test live capture on a user's active desktop or from temporary, versioned, per-run or per-worktree helper paths. macOS can show a separate private window picker alert for each path even with Screen Recording granted and `MACUSE_NO_PERMISSION_PROMPT=1`.
-- Test screenshots and OCR (`-- --with-capture`) only on a dedicated test desktop. Use one stable, signed development installation, replacing builds in place one at a time. For process isolation, set `MACUSE_ISOLATED_HELPER=1` instead of changing `MACUSE_HELPER_DIR`.
+Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md). Record evidence for any rule relaxation in the [engineering records](docs/reference/engineering-standard-records.md). Never silently disable a rule.
+
+- **Docs and packaging:** Run `npm run format:check` and `node --test tools/tests/repo-contracts.test.mjs`. Preserve exact Node support wording in `README.md`, `docs/reference/local-install.md` and `docs/reference/cursor-mcp-setup.md`. The tests also check plugin and skill paths and relative links and anchors in shipped Markdown. Use absolute GitHub links to unshipped `docs/` from the README, changelog and skill.
+- **Types and tests:** Run both compiler projects with `npm run typecheck`. Keep NodeNext checking the actual `.mjs` implementations alongside Pi's erasable TypeScript. Check handwritten `.d.mts` files without skipping library checks in the declaration project. Use `nodeTest` only for top-level registrations in `tools/tests/*.test.mjs`. Await or return subtests.
+- **Native changes:** [Sign, notarize and pin the matching helper](docs/reference/releasing.md). Never commit signing keys or credentials.
+- **Before finishing:** Run `npm run check:compat` for lint, typechecks, unit and offline Swift tests, formatting, policy checks, MCP and Pi host checks, and `npm pack --dry-run`.
+
+### Offline tests and live capture
+
+- Offline tests must use uniquely named pasteboards instead of `NSPasteboard.general`. Never open real apps, URLs or personal shortcuts in offline tests.
+- Run `MACUSE_TEST_RECORDING_LIVE=1 node --test tools/tests/recorder-live.test.mjs` only with explicit authorization.
+- `npm run validate:live-fixture` skips screenshots and OCR by default. Use `-- --with-capture` only on a dedicated test desktop with one stable, signed development installation. Replace builds in place one at a time. For process isolation, set `MACUSE_ISOLATED_HELPER=1` instead of changing `MACUSE_HELPER_DIR`.
+- Never test live capture on an active desktop or from temporary, versioned, per-run or per-worktree helper paths. macOS can show a separate private window picker alert for each path even with Screen Recording granted and `MACUSE_NO_PERMISSION_PROMPT=1`.

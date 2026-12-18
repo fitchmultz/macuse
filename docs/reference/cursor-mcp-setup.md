@@ -1,55 +1,113 @@
 # MCP and Antigravity setup
 
-`tools/macuse-mcp.mjs` exposes all eight `macuse` tools directly over stdio MCP and shares `MacuseHelper.app`, which launches on the first native call and stops active workflow recordings if the client disconnects. Complete [local installation and permissions](local-install.md) first.
+You can use Macuse without Pi. Your client runs a local MCP server on your Mac and gets all eight Macuse tools over stdio.
 
-To work in signed-in tabs, follow [browser setup](local-install.md#browser-setup) on the Mac running the server. Use `macuse_list` with `includeBrowserTabs: true` and `macuse_act` with [page actions](../../skills/macuse/SKILL.md#signed-in-browser-tabs). No extra MCP server is needed.
+## Get Macuse
 
-## Google Antigravity
-
-From a checkout with runtime dependencies installed (`npm ci --omit=dev --ignore-scripts`):
+On an Apple Silicon Mac running macOS 14 or later, use the arm64 build of Node.js `24.22.3+` (24.x) or `26.13.1+`. In Terminal, go to the folder where you want to keep Macuse and run:
 
 ```bash
-# Install as an Antigravity plugin (bundles the MCP server and /macuse skill)
-agy plugin install /absolute/path/to/macuse
-
-# Or merge into ~/.gemini/config/mcp_config.json while preserving existing servers
-node /absolute/path/to/macuse/tools/macuse-config.mjs antigravity --pretty --out ~/.gemini/config/mcp_config.json
-
-# Or register directly through the agy CLI
-agy mcp add macuse "$(command -v node)" /absolute/path/to/macuse/tools/macuse-mcp.mjs
+git clone https://github.com/fitchmultz/macuse.git
+cd macuse
+npm ci --omit=dev --ignore-scripts
 ```
 
-Opening the `macuse` repository in Antigravity also loads `skills/macuse/SKILL.md` through `.agents/skills.json`. To load the skill across all workspaces without installing the plugin, add `{ "path": "/absolute/path/to/macuse/skills" }` to `entries` in `~/.gemini/config/skills.json`.
+If you already have a checkout, go to that `macuse` folder and run just the `npm ci` command. It installs the server's dependencies there. Run the remaining commands from that same folder.
 
-## Cursor, Claude Desktop, and generic MCP clients
+## Connect your client
 
-From an installed checkout (`npm ci --ignore-scripts`):
+Choose your client below. The `--out` commands create the JSON file if needed or update just the `macuse` server, leaving other servers in place. They save absolute paths to the current Node executable and `tools/macuse-mcp.mjs`, so keep the checkout where it is.
+
+### Cursor
+
+For all projects:
 
 ```bash
-node tools/macuse-config.mjs antigravity --pretty
-node tools/macuse-config.mjs cursor --pretty
-node tools/macuse-config.mjs claude-desktop --pretty
+node tools/macuse-config.mjs cursor --pretty --out ~/.cursor/mcp.json
+```
+
+For [one project](https://cursor.com/docs/mcp) instead, set `--out` to `/absolute/path/to/your-project/.cursor/mcp.json`. Reopen Cursor and check that `macuse` is enabled in MCP settings.
+
+### Claude Desktop
+
+Quit Claude with **⌘Q**, run this command, then reopen Claude:
+
+```bash
+node tools/macuse-config.mjs claude-desktop --pretty --out "$HOME/Library/Application Support/Claude/claude_desktop_config.json"
+```
+
+You can open this file from [Claude → Settings → Developer → Edit Config](https://modelcontextprotocol.io/docs/develop/connect-local-servers).
+
+### Google Antigravity
+
+To run the server straight from your checkout in all workspaces:
+
+```bash
+node tools/macuse-config.mjs antigravity --pretty --out ~/.gemini/config/mcp_config.json
+```
+
+For one workspace, use `/absolute/path/to/your-workspace/.agents/mcp_config.json` instead. Start a new session or open [`/mcp`](https://antigravity.google/docs/mcp/) in the CLI and restart `macuse`.
+
+Alternatively, let the Antigravity CLI register the server for all workspaces:
+
+```bash
+agy mcp add --env "MACUSE_CWD=$PWD" macuse "$(node -p 'process.execPath')" "$PWD/tools/macuse-mcp.mjs"
+```
+
+Antigravity also discovers the `/macuse` skill when you open the Macuse checkout as a workspace. To use it everywhere, add `{ "path": "/absolute/path/to/macuse/skills" }` to `entries` in [`~/.gemini/config/skills.json`](https://antigravity.google/docs/skills/).
+
+**Prefer the server and skill together?** Install the [local plugin](https://antigravity.google/docs/build-plugins/) instead of registering either separately:
+
+```bash
+agy plugin install "$PWD"
+```
+
+Start a new Antigravity session. The plugin runs `node` by name, so Antigravity needs to be able to find it on `PATH`. If it can't, use the checkout configuration above to specify Node's full path.
+
+### Other MCP clients
+
+If your client uses a JSON file with an `mcpServers` object, supply its path:
+
+```bash
+node tools/macuse-config.mjs generic --pretty --out /absolute/path/to/config.json
+```
+
+For clients with a setup form or a different file format, print the settings and enter the `command`, `args` and `env` values for a local stdio server:
+
+```bash
 node tools/macuse-config.mjs generic --pretty
 ```
 
-Flags include `--out <path>` to create or merge `mcpServers.<name>` into an existing JSON config file without clobbering other servers, `--server <name>` (default `macuse`), `--cwd <path>` to set `MACUSE_CWD` for relative `saveImagePath` values (default repo root), and `--pretty`.
+Restart the server in your client after saving.
 
-```json
-{
-  "mcpServers": {
-    "macuse": {
-      "command": "/path/to/node",
-      "args": ["/Users/yourname/Projects/macuse/tools/macuse-mcp.mjs"],
-      "env": {
-        "MACUSE_CWD": "/Users/yourname/Projects/macuse"
-      }
-    }
-  }
-}
+## Try it
+
+Ask your agent:
+
+> Call `macuse_list` with `{"includeWindows":false}` and tell me which apps are running.
+
+You should get a list of apps without a permission prompt. This first native call downloads and verifies the signed Macuse Helper. When you ask for windows, screenshots or OCR, macOS requests [access for Macuse Helper](local-install.md) as needed.
+
+For signed-in tabs, follow [browser setup](local-install.md#browser-setup) on the same Mac, then ask the agent to call `macuse_list` with `includeBrowserTabs: true`. The same server handles [page actions](../../skills/macuse/SKILL.md#signed-in-browser-tabs) through `macuse_act`.
+
+## Update Macuse
+
+From the Macuse checkout:
+
+```bash
+git pull --ff-only
+npm ci --omit=dev --ignore-scripts
 ```
 
-The server downloads and verifies the signed helper on first use. Set `MACUSE_HELPER_DIR` in `env` to change its installation directory. Leave `MACUSE_HELPER_SIGN_IDENTITY` unset unless you are [building from source](local-install.md#building-from-source-developers-only).
+- **Server running from the checkout:** No configuration change is needed unless you moved the checkout or Node changed paths. In that case, rerun your registration command with the same options to refresh the paths.
+- **Antigravity plugin:** Run `agy plugin install "$PWD"` again to replace Antigravity’s copy with the updated checkout.
 
-Ensure `command` points to Node `24.22.3+` (24.x) or `26.13.1+`, keep the checkout at its configured path, and restart the MCP server after updating code, dependencies, or `native/*.swift`.
+Restart the MCP server or quit and reopen the client so it uses the new code and dependencies. Disconnecting stops any workflow recording in that session. The next native call updates the shared helper if needed.
 
-See the [agent usage skill](../../skills/macuse/SKILL.md) for action ordering and authorization rules.
+If you linked Chrome or Brave, the installed files refresh the next time Macuse uses the link. To apply an extension change to an open profile right away, click **Reload** for Macuse on `chrome://extensions` or `brave://extensions`.
+
+## Customize the server
+
+Omit `--out` on any `macuse-config.mjs` command to preview the generated settings. Use `--pretty` for readable JSON, `--server <name>` to choose a name other than `macuse`, and `--cwd <path>` to change where relative paths such as `saveImagePath` resolve. The default is the Macuse checkout.
+
+Refreshing an existing entry replaces the launch command, arguments and `MACUSE_CWD` but keeps other environment variables. To change the helper's installation folder, set `MACUSE_HELPER_DIR` in the server's `env`. Leave `MACUSE_HELPER_SIGN_IDENTITY` unset unless you're [building from source](local-install.md#building-from-source-developers-only).

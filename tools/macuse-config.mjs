@@ -46,7 +46,27 @@ function hasCode(error, code) {
 
 function help() {
   process.stdout.write(
-    `macuse config ${VERSION}\n\nUsage:\n  macuse-config [antigravity|cursor|claude-desktop|generic] [options]\n\nGenerates the stdio MCP configuration for the native macuse server.\n\nOptions:\n  --out <path>       Write or merge config into a JSON file instead of stdout.\n  --server <name>    MCP server name. Default: macuse.\n  --cwd <path>       Base directory for relative paths. Default: package root.\n  --pretty           Pretty-print JSON.\n  -h, --help         Show this help.\n`,
+    `Macuse MCP configuration ${VERSION}
+
+Usage:
+  node tools/macuse-config.mjs [client] [options]
+
+Clients: antigravity, cursor (default), claude-desktop, generic.
+If macuse-config is on your PATH, use it in place of node tools/macuse-config.mjs.
+
+Preview the stdio MCP configuration without changing any files:
+  node tools/macuse-config.mjs cursor --pretty
+
+Options:
+  --out <path>       Create or update a JSON file, keeping other servers.
+  --server <name>    Name of the MCP server entry. Default: macuse.
+  --cwd <path>       Resolve relative paths from here. Default: package root.
+  --pretty           Format the JSON for reading.
+  -h, --help         Show this help.
+
+The configuration uses the full paths to Node and this checkout. If either
+moves, regenerate the configuration and restart the MCP server.
+`,
   );
 }
 
@@ -252,7 +272,7 @@ async function main() {
   }
   if (!supportedClients.has(client) || extra !== undefined) {
     throw new Error(
-      "Expected antigravity, cursor, claude-desktop, or generic. See macuse-config --help.",
+      "Expected antigravity, cursor, claude-desktop, or generic. See node tools/macuse-config.mjs --help.",
     );
   }
   const serverEntry = {

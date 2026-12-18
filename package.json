@@ -2,7 +2,7 @@
   "name": "@fitchmultz/macuse",
   "version": "1.0.0",
   "private": true,
-  "description": "Native macOS desktop automation for coding agents without moving the cursor.",
+  "description": "Coding agents can read and control Mac apps and signed-in browser tabs. Macuse works in the background when possible.",
   "keywords": [
     "automation",
     "computer-use",

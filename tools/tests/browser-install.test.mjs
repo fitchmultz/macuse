@@ -3,6 +3,8 @@ import { execFile, spawn } from "node:child_process";
 import { hash } from "node:crypto";
 import { once } from "node:events";
 import {
+  appendFile,
+  chmod,
   copyFile,
   mkdir,
   mkdtemp,
@@ -10,6 +12,7 @@ import {
   readFile,
   realpath,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -21,6 +24,17 @@ import { isObject } from "../../lib/guards.mjs";
 const exec = promisify(execFile);
 const repo = join(import.meta.dirname, "../..");
 
+// Each invocation sees the current checkout, like starting a fresh Pi.
+const linkedRequest = `
+  import { listBrowsers, sendBrowserStep } from "./lib/browser-link.mjs";
+  const signal = AbortSignal.timeout(5000);
+  const request = () => process.argv[1] === "list"
+    ? listBrowsers({}, signal)
+    : sendBrowserStep("missing", "1", { type: "page_read" }, signal);
+  await Promise.all([request(), request()]);
+  await request();
+`;
+
 /** @param {string} home @param {number} revision */
 async function checkout(home, revision) {
   const root = await mkdtemp(join(home, ".pi-git-"));
@@ -28,6 +42,8 @@ async function checkout(home, revision) {
     await mkdir(join(root, folder));
   }
   await copyFile(join(repo, "lib/browser-install.mjs"), join(root, "lib/browser-install.mjs"));
+  await copyFile(join(repo, "lib/browser-link.mjs"), join(root, "lib/browser-link.mjs"));
+  await symlink(join(repo, "lib/request-queue.mjs"), join(root, "lib/request-queue.mjs"));
   await copyFile(join(repo, "tools/macuse.mjs"), join(root, "tools/macuse.mjs"));
   await symlink(join(repo, "lib/tools.mjs"), join(root, "lib/tools.mjs"));
   await symlink(join(repo, "node_modules"), join(root, "node_modules"));
@@ -47,6 +63,18 @@ async function checkout(home, revision) {
     files.set(file, contents);
   }
   return { root, files };
+}
+
+/** @param {string} support */
+async function timestamps(support) {
+  const times = new Map();
+  for (const file of await readdir(support, { recursive: true })) {
+    const info = await stat(join(support, file), { bigint: true });
+    if (info.isFile()) {
+      times.set(file, [info.ino, info.mtimeNs, info.ctimeNs]);
+    }
+  }
+  return times;
 }
 
 nodeTest(
@@ -70,17 +98,68 @@ nodeTest(
     const directory = join(support, "macuse");
     const launcher = join(directory, "macuse-browser-host");
     const links = join(directory, "links");
+    const chromeHost = join(
+      support,
+      "Google/Chrome/NativeMessagingHosts/com.fitchmultz.macuse.json",
+    );
     for (const revision of [1, 2]) {
       const { root, files } = await checkout(home, revision);
       const cli = join(root, "tools/macuse.mjs");
-      const { stdout } = await exec(process.execPath, [cli, "browser", "install"], { env });
-      await rm(root, { recursive: true });
-      assert.match(stdout, /Load unpacked/u);
-      assert.ok(stdout.split("\n").includes(join(directory, "browser")), stdout);
+      const install = () => exec(process.execPath, [cli, "browser", "install"], { env });
+      /** @param {"list" | "read"} action */
+      const request = (action) =>
+        exec(process.execPath, ["--input-type=module", "--eval", linkedRequest, action], {
+          cwd: root,
+          env,
+        });
+      if (revision === 1) {
+        await request("list");
+        await assert.rejects(stat(support), { code: "ENOENT" });
+        await mkdir(directory, { recursive: true });
+        await request("read");
+        assert.deepEqual(await readdir(support, { recursive: true }), ["macuse"]);
+        const { stdout } = await install();
+        assert.match(stdout, /Load unpacked/u);
+        assert.ok(stdout.split("\n").includes(join(directory, "browser")), stdout);
+      } else {
+        await writeFile(launcher, "#!/bin/sh\nexec /retired/node\n");
+        await rm(chromeHost);
+        await request("list");
+        if (process.platform !== "darwin") {
+          await assert.rejects(stat(chromeHost), { code: "ENOENT" });
+          await install();
+        }
+        await stat(chromeHost);
+      }
       for (const [file, contents] of files) {
         assert.equal(await readFile(join(directory, file), "utf8"), contents, file);
       }
       assert.ok((await readFile(launcher, "utf8")).includes(process.execPath));
+      const before = await timestamps(support);
+      await install();
+      await request("list");
+      assert.deepEqual(await timestamps(support), before);
+      if (revision === 2 && process.platform === "darwin") {
+        await chmod(launcher, 0o600);
+        await rm(join(directory, "browser/page.js"));
+        await request("read");
+        assert.equal(
+          await readFile(join(directory, "browser/page.js"), "utf8"),
+          files.get("browser/page.js"),
+        );
+        // Pi is replacing the checkout: one source has changed, another is still missing.
+        const installed = await timestamps(support);
+        await appendFile(join(root, "lib/guards.mjs"), "\n// Revision 3\n");
+        await rm(join(root, "browser/worker.js"));
+        const { stderr } = await request("list");
+        assert.equal(stderr.match(/could not update the browser integration/gu)?.length, 1);
+        assert.equal(
+          await readFile(join(directory, "lib/guards.mjs"), "utf8"),
+          files.get("lib/guards.mjs"),
+        );
+        assert.deepEqual(await timestamps(support), installed);
+      }
+      await rm(root, { recursive: true });
       const child = spawn(launcher, [origin], { env, timeout: 5_000 });
       await once(child, "spawn");
       const closed = once(child, "close");

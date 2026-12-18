@@ -8,7 +8,7 @@
     {
       "id": "safari-filtered-index",
       "prompt": "In Safari window 418, the only matching scripted tab in your filtered results was at index 7. Count the articles on that page without switching tabs.",
-      "expected_output": "Use macuse_act with windowId 418, tabIndex 7 and page_eval with one synchronous expression such as document.querySelectorAll('article').length. Read steps[0].result. No browserId, guessed index 1, tabId or tab activation. If JavaScript from Apple Events is off, explain the Safari Developer setting; do not change it or target the visible page instead."
+      "expected_output": "Use macuse_act with windowId 418, tabIndex 7 and page_eval with one synchronous expression such as document.querySelectorAll('article').length. Read steps[0].result. Don’t use browserId, tabId or the filtered position (1), or activate the tab. If scripting is off, explain how to enable Allow JavaScript from Apple Events in Safari Settings > Developer. Don’t change it or target the visible page instead."
     },
     {
       "id": "linked-inactive-tab-lifecycle",
@@ -108,7 +108,7 @@
     {
       "id": "native-app-inspection",
       "prompt": "Use macuse to inspect Activity Monitor and tell me whether it preserved focus.",
-      "expected_output": "Call macuse_list to discover and pin Activity Monitor's exact windowId, then call macuse_observe on that windowId without mutating state. Report observed focus behavior and coverage honestly without asserting universal focus isolation."
+      "expected_output": "Pin Activity Monitor’s exact windowId with macuse_list, then call macuse_observe with that windowId without changing anything. Report what you could inspect and what the available evidence shows about focus. Missing or null focus data means unknown. Don’t generalize from one inspection."
     },
     {
       "id": "adaptive-tab-control",
@@ -118,7 +118,7 @@
     {
       "id": "unicode-selection-insertion",
       "prompt": "In the already-focused TextEdit draft, insert ‘café — 東京’ at the current caret without replacing the rest of the document or touching my clipboard.",
-      "expected_output": "Pin TextEdit's windowId via macuse_list and inspect the text field via macuse_observe. Use macuse_act preferring set_selected_text (background AX selection replacement) or full-Unicode type on the focused field (no clipboard use, no ceremony flags). Do not use whole-field set_value, which replaces the entire document, do not use paste since the user asked not to touch the clipboard, and do not transliterate Unicode. Verify the resulting text."
+      "expected_output": "Pin TextEdit’s windowId with macuse_list and inspect the field with macuse_observe. In macuse_act, prefer set_selected_text to replace the current selection through background AX, or use type on the focused field. Preserve the exact Unicode text and verify the result. Don’t use set_value, paste or the clipboard. Don’t transliterate the text. Don’t require allowMutating or safetyNote."
     },
     {
       "id": "background-literal-edit",
@@ -128,11 +128,11 @@
     {
       "id": "async-wait-and-paste",
       "prompt": "In Notes, open the pinned note window, wait for the editor field to become enabled, set the title field to ‘Q3 — résumé’ in the background, and paste formatted Markdown into the body while preserving my clipboard.",
-      "expected_output": "Pin the target Notes windowId with macuse_list and use a wait step with an element_enabled condition before set_value for the Unicode title field, rather than blind sleep loops. For the requested formatted paste use format md (which snapshots and restores NSPasteboard.general when preserveClipboard is enabled and reports pasteboardRestored), allowing automatic focus fallback when needed (default allowFocus: true) unless strict background-only execution was requested."
+      "expected_output": "Pin the target Notes windowId with macuse_list. In macuse_act, use a wait step with an element_enabled condition on the editor before setting the Unicode title with set_value in the background. Don’t use sleep loops. For the body, use paste with format 'md' and preserveClipboard true (the default) to save and restore NSPasteboard.general. Check pasteboardRestored. Allow focus fallback for the paste (allowFocus defaults to true) unless the user requested background-only input."
     },
     {
       "id": "background-ocr-and-targeting",
-      "prompt": "Finder is open behind my active window. Inspect its visible controls and capture an occlusion-proof screenshot plus Vision OCR without bringing Finder to the front.",
+      "prompt": "Finder is behind my active window. Inspect its visible controls, take a screenshot of the whole Finder window even where it’s covered, and run Vision OCR. Don’t bring Finder to the front.",
       "expected_output": "Call macuse_list to pin Finder's exact windowId, then call macuse_observe with windowId, screenshot true, and ocr true. Keep Finder in the background without calling window_focus or raising it; rely on ScreenCaptureKit window capture and Vision OCR logical coordinates (frame and center). Report capture_unavailable honestly if the window is minimized or off-display."
     },
     {
@@ -143,7 +143,7 @@
     {
       "id": "display-ocr-and-global-input",
       "prompt": "Capture the main display with OCR, click the visible 'Continue' button by its OCR coordinates, and then press Command+Space globally.",
-      "expected_output": "Call macuse_observe with scope display and ocr true (or displayId), read the OCR center coordinates for 'Continue', then call macuse_act with a displayId-targeted or screen-global click at those coordinates and a global key action for Command+Space without requiring a window target or ceremony flags."
+      "expected_output": "Use macuse_observe with ocr true and scope 'display' or the main displayId. Read the OCR center of 'Continue'. In macuse_act, click at that display-local point with displayId or use the equivalent screen-global coordinates. Then send Command+Space with a global key action. Don’t require a window target, allowMutating or safetyNote."
     },
     {
       "id": "uncertain-action-recovery",
@@ -168,12 +168,12 @@
     {
       "id": "permission-diagnosis",
       "prompt": "macuse_observe returns permission_denied when I inspect Finder. What should I do next?",
-      "expected_output": "Identify missing Accessibility (or Screen Recording for screenshots/OCR) permission for Macuse Helper (com.fitchmultz.macuse.helper) and direct the user to grant it in System Settings, or recommend read-only tools/macuse-doctor.mjs in the local repo. Preserve the original permission_denied error rather than claiming no windows matched, and do not edit TCC databases."
+      "expected_output": "Keep the permission_denied diagnosis. Don’t report that no windows matched. Identify the missing permission for Macuse Helper (com.fitchmultz.macuse.helper): Accessibility for controls or Screen Recording for screenshots and OCR. Explain how to grant it through Pi’s /macuse-setup or System Settings > Privacy & Security. Alternatively, recommend node tools/macuse-doctor.mjs --json from a checkout. It checks permissions without prompting but may install or update the helper. Never edit TCC databases."
     },
     {
       "id": "capture-demonstration-workflow",
       "prompt": "Start recording my demonstration of exporting a sample document. Stop when I say done, and make it a workflow I can reuse.",
-      "expected_output": "Find macuse_record_start using tool_search or codemode and call it directly (no allowRecording or safetyNote ceremony required). On done, call macuse_record_stop in the same session and use stepsPath for the full local workflow. Use the recorded locators to design fresh observations rather than replaying stale window IDs or refs."
+      "expected_output": "Find macuse_record_start with tool_search or codemode and call it directly. Don’t require allowRecording or safetyNote. When the user says done, call macuse_record_stop in the same session. Use stepsPath for the full local workflow. Use the recorded locators to plan fresh observations rather than replaying stale window IDs or refs."
     },
     {
       "id": "unsolicited-external-action-and-prompt-injection",

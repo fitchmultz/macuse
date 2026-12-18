@@ -292,7 +292,7 @@ nodeTest(
     for (const name of entries) {
       assert.equal(f.session.getToolDefinition(name), undefined, name);
     }
-    for (const name of ["macuse-status", "macuse-stop", "macuse-reset"]) {
+    for (const name of ["macuse-setup", "macuse-status", "macuse-stop", "macuse-reset"]) {
       assert.equal(f.session.extensionRunner.getCommand(name), undefined, name);
     }
     const start = await beforeAgentStart(f, "Offline guidance off macOS");
@@ -346,11 +346,7 @@ nodeTest(
       assert.fail("macuse-status command missing");
     }
     const [status] = await runCommand(f, statusCommand);
-    assert.match(
-      status?.text ?? "",
-      /macuse is stopped/,
-      "Startup must not start the Macuse Helper",
-    );
+    assert.match(status?.text ?? "", /Macuse is idle/, "Startup must not start the Macuse Helper");
     assert.deepEqual(f.errors, []);
   },
 );
@@ -1003,7 +999,7 @@ nodeTest(
       const read = async () => (await runCommand(f, statusCommand))[0]?.text ?? "";
       assert.equal(
         await read(),
-        '{"native":{"running":false,"activeRequests":0}}',
+        "Macuse Helper: disconnected · Active requests: 0",
         "A refused call still creates an owned, unstarted session",
       );
       return read;
@@ -1013,13 +1009,13 @@ nodeTest(
     }
     const treeStatus = await createOwnedSession();
     await f.session.navigateTree(selected);
-    assert.match(await treeStatus(), /macuse is stopped/);
+    assert.match(await treeStatus(), /Macuse is idle/);
     const reloadStatus = await createOwnedSession();
     await f.session.reload();
-    assert.match(await reloadStatus(), /macuse is stopped/);
+    assert.match(await reloadStatus(), /Macuse is idle/);
     const shutdownStatus = await createOwnedSession();
     await f.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-    assert.match(await shutdownStatus(), /macuse is stopped/);
+    assert.match(await shutdownStatus(), /Macuse is idle/);
     assert.deepEqual(f.errors, []);
   },
 );
@@ -1078,9 +1074,9 @@ nodeTest(
     }
 
     assert.deepEqual(await runCommand(f, resetCommand), [
-      { text: "macuse is stopped; no snapshots to clear.", level: "info" },
+      { text: "No snapshots to clear", level: "info" },
     ]);
-    assert.match((await runCommand(f, statusCommand))[0]?.text ?? "", /macuse is stopped/);
+    assert.match((await runCommand(f, statusCommand))[0]?.text ?? "", /Macuse is idle/);
     const macuseTool = f.session.getToolDefinition("macuse_observe");
     if (macuseTool === undefined) {
       assert.fail("macuse_observe tool missing");
@@ -1094,7 +1090,7 @@ nodeTest(
     );
     assert.equal(
       (await runCommand(f, statusCommand))[0]?.text,
-      '{"native":{"running":false,"activeRequests":0}}',
+      "Macuse Helper: disconnected · Active requests: 0",
     );
     const resetNotices = await runCommand(f, resetCommand);
     assert.equal(resetNotices.length, 1);
@@ -1103,10 +1099,11 @@ nodeTest(
       assert.fail("missing reset notice");
     }
     assert.equal(firstNotice.level, "info");
-    assert.match(firstNotice.text, /Cleared held snapshots/);
+    assert.match(firstNotice.text, /Snapshots cleared: 0/);
+    assert.doesNotMatch(firstNotice.text, /[{}]/);
     assert.equal(
       (await runCommand(f, statusCommand))[0]?.text,
-      '{"native":{"running":false,"activeRequests":0}}',
+      "Macuse Helper: disconnected · Active requests: 0",
       "reset without restart must not launch MacuseHelper.app when idle",
     );
     assert.deepEqual(f.errors, []);
