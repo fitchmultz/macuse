@@ -29,6 +29,10 @@ struct VisualPointer {
   }
 }
 
+func requiresEnabledElement(_ kind: String) -> Bool {
+  kind != "hover" && kind != "read_text"
+}
+
 /// A single window action can identify its element at execution time instead of
 /// using an earlier observation. The batch stays pinned to the parent window.
 struct LiveActionRef {
@@ -54,7 +58,7 @@ struct LiveActionRef {
     if let childRole, childRole != kAXSheetRole && childRole != kAXPopoverRole {
       throw RPCError(.invalidArgument, "ref.childRole must be AXSheet or AXPopover.")
     }
-    enabledRequired = kind != "hover"
+    enabledRequired = requiresEnabledElement(kind)
     if ref["ocr"] != nil {
       guard ["click", "hover", "mouse_down", "mouse_up", "scroll"].contains(kind),
         action["x"] == nil, action["y"] == nil,

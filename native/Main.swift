@@ -190,38 +190,24 @@ private let actionChanges =
   let launchBeforeWindow = GlobalAction.launchesBeforeWindowAction(typedActions)
   let needsLiveWindow =
     observePlan.captureAfter || settleMs > 0
-    || typedActions.contains(where: { GlobalAction.needsWindow($0.0, $0.1, target: p) })
+    || typedActions.contains(where: { $0.0 != "wait" && GlobalAction.needsWindow($0.0, $0.1, target: p) })
   var steps = [Object]()
   var target = p
   var pinned: NativeWindow?
   var priorWindow: WindowSnapshot?
   var surface: SurfaceSnapshot?
-  var preflightTarget = try GlobalAction.preflightTarget(for: typedActions, baseTarget: target)
   if p["snapshotId"] != nil {
     let id = try p.string("snapshotId")
     switch try store.get(id) {
     case .window(let prior):
       priorWindow = prior
-      try prior.validateExplicitTarget(preflightTarget)
+      try prior.validateExplicitTarget(target)
       target["windowId"] = prior.windowId
       target["pid"] = prior.pid
-      preflightTarget["windowId"] = prior.windowId
-      preflightTarget["pid"] = prior.pid
       if let app = target["app"] {
         _ = try Discovery().resolveApp(["app": app, "pid": prior.pid])
       }
-      if !launchBeforeWindow && needsLiveWindow && liveRefs[0] == nil {
-        let live = try Discovery().resolveWindow(target)
-        try prior.validate(live)
-        pinned = live
-      }
     case .surface(let snapshot):
-      guard preflightTarget["windowId"] == nil, target["displayId"] == nil
-      else {
-        throw RPCError(
-          .invalidArgument,
-          "Surface actions cannot target a window or display.")
-      }
       if (snapshot.scope == .dock || snapshot.scope == .notifications)
         && (p["pid"] != nil || p["app"] != nil)
       {
@@ -241,6 +227,18 @@ private let actionChanges =
   }
   if (surface != nil || priorWindow?.menuBar != nil), liveRefs.contains(where: { $0 != nil }) {
     throw RPCError(.invalidArgument, "Live refs require a window snapshot.")
+  }
+  let (preflightTarget, waits) = try GlobalAction.preflightTarget(
+    for: typedActions, baseTarget: target, store: store, priorWindow: priorWindow)
+  if surface != nil, preflightTarget["windowId"] != nil || target["displayId"] != nil {
+    throw RPCError(.invalidArgument, "Surface actions cannot target a window or display.")
+  }
+  if let priorWindow, !launchBeforeWindow, needsLiveWindow, liveRefs[0] == nil,
+    typedActions[0].0 != "wait"
+  {
+    let live = try Discovery().resolveWindow(target)
+    try priorWindow.validate(live)
+    pinned = live
   }
   try observePlan.preflightLiveWindow(
     topParams: p, actions: typedActions, preflightTarget: preflightTarget, target: &target,
@@ -272,12 +270,18 @@ private let actionChanges =
   for ((kind, action), liveRef) in zip(typedActions, liveRefs) {
     try Task.checkCancellation()
     let dispatch = ActionDispatch(following: typedActions.dropFirst(steps.count + 1))
-    defer { if kind != "sleep" { Screenshot.invalidateCache(afterAction: true) } }
+    defer { if !isPassiveStep(kind) { Screenshot.invalidateCache(afterAction: true) } }
     var pid: pid_t?
     var before: FocusState?
+    var details: Object = [:]
     do {
-      let details: Object
-      if let surface {
+      if let wait = waits[steps.count] {
+        pid = pinned?.pid ?? wait.snapshots.pinnedSnapshot?.pid ?? target["pid"] as? pid_t
+        before = focusState(pid)
+        try await wait.runStep(
+          target: target, pinned: &pinned, requestDeadline: requestDeadline, details: &details)
+        wait.advanceTarget(&target, pinned: pinned)
+      } else if let surface {
         if kind == "sleep" {
           before = focusState(nil)
           try await delay(ms: action.integer("ms"))
@@ -288,7 +292,7 @@ private let actionChanges =
           before = focusState(pid)
           let filter: pid_t? = try p["pid"] == nil ? nil : p.integer("pid")
           func resolve(_ ref: String) throws -> SurfaceItem {
-            let item = try surface.resolve(ref, pidFilter: filter, enabledRequired: kind != "hover")
+            let item = try surface.resolve(ref, pidFilter: filter, enabledRequired: requiresEnabledElement(kind))
             if let app = p["app"] {
               _ = try Discovery().resolveApp(["app": app, "pid": item.owner.pid])
             }
@@ -378,6 +382,7 @@ private let actionChanges =
         "focusAfter": after.json,
         "focusChanged": nullable(change?.any), "userFocusChanged": nullable(change?.user),
       ]
+      failure.merge(details) { existing, _ in existing }
       let sent = dispatch.sent || (e.details as? Object)?["dispatched"] as? Bool == true
       failure["dispatched"] = sent
       dispatched = dispatched || sent
@@ -456,10 +461,12 @@ private let actionChanges =
 }
 
 // Run the blocking AX fan-out on the generic executor, preserving task cancellation.
-private func windowInventory(_ discovery: Discovery, _ apps: [NativeApp]) async
+private func windowInventory(
+  _ discovery: Discovery, _ apps: [NativeApp], includeOffSpace: Bool, targeted: Bool
+) async
   -> [Result<[NativeWindow], Error>]
 {
-  discovery.windows(for: apps)
+  discovery.windows(for: apps, includeOffSpace: includeOffSpace, targeted: targeted)
 }
 
 @MainActor func list(_ p: Object) async throws -> Object {
@@ -491,7 +498,8 @@ private func windowInventory(_ discovery: Discovery, _ apps: [NativeApp]) async
     var allAxWindowIds = Set<CGWindowID>()
     var unavailable = [(pid: pid_t, error: RPCError)]()
     var browserApps = [(pid: pid_t, windows: [NativeWindow])]()
-    let inventories = await windowInventory(discovery, apps)
+    let inventories = await windowInventory(
+      discovery, apps, includeOffSpace: includeOffSpace, targeted: singleTarget)
     for (app, inventory) in zip(apps, inventories) {
       try Task.checkCancellation()
       do {
@@ -599,8 +607,6 @@ private func windowInventory(_ discovery: Discovery, _ apps: [NativeApp]) async
       try await act(params, store)
     }
   case "wait":
-    try params.validateInteger("timeoutMs", in: 1...600_000)
-    try params.validateInteger("intervalMs", in: 50...5000)
     return try await waitFor(params, store, barrier: session.barrier)
   case "record_start":
     let duration = try params.int("maxDurationSec", 1800)

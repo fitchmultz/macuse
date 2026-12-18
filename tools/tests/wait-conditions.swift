@@ -13,7 +13,10 @@ enum WaitConditionsTest {
     try checkAnyOfParsingAndValidation()
     try await checkUIChanged()
     try await checkWindowReadiness()
+    try await checkRefAbsence()
     try await checkWindowTitleSelection()
+    try await checkWaitSteps()
+    await checkQueuedWait()
     try await checkWindowAbsent()
     try checkMultiPredicateSurfaceEvaluation()
     try checkSurfaceMixedRefAndReflessProbe()
@@ -627,6 +630,25 @@ enum WaitConditionsTest {
     }
     precondition((delta.fields["diff"] as? Object)?["fromSnapshotId"] as? String == initialId)
 
+    let fromLeaf: Object = ["kind": "ui_changed", "snapshotId": initialId]
+    let step = try WaitPlan(["condition": fromLeaf], store: store, batchTarget: [:])
+    var pinnedWindow: NativeWindow?
+    var evidence: Object = [:]
+    try await step.runStep(
+      target: [:], pinned: &pinnedWindow, requestDeadline: nil, details: &evidence
+    ) { params, _, _ in
+      precondition(params["windowId"] as? CGWindowID == before.id)
+      return after
+    }
+    let observation = evidence["observation"] as? Object
+    precondition(evidence["matched"] as? Bool == true && pinnedWindow?.title == "After")
+    precondition(observation?["snapshotId"] == nil && observation?["axText"] == nil)
+    precondition((observation?["diff"] as? Object)?["added"] is Int)
+    do {
+      _ = try WaitPlan(["condition": fromLeaf], store: store, batchTarget: ["windowId": 8])
+      preconditionFailure("A wait must not switch the batch's window via a leaf snapshot")
+    } catch let error as RPCError { precondition(error.code == .targetChanged) }
+
     // Automatic baseline recovery after transient .axError:
     // Probe 1: partial (.axError) -> Probe 2: clean unchanged (promotes baseline) -> Probe 3: new AXStaticText matches.
     let roleOnly = try ParsedWaitCondition(["kind": "ui_changed", "role": "AXStaticText"])
@@ -876,6 +898,72 @@ enum WaitConditionsTest {
     }
   }
 
+  @MainActor private static func checkRefAbsence() async throws {
+    let pid = getpid()
+    let el = AXUIElementCreateApplication(pid)
+    let window = NativeWindow(
+      app: NativeApp(pid: pid), birth: "fixture", el: el, id: 7, cg: nil, role: kAXWindowRole,
+      title: nil, document: nil, frame: nil, minimized: false, focused: false, main: true,
+      parentWindowId: nil, parentEl: nil)
+    var births = [pid_t: String?]()
+    let store = SnapshotStore()
+    let stored = StoredElement(
+      el: el, role: kAXTextFieldRole, enabled: true, secure: false, inWebArea: false,
+      hostPid: pid, remoteBirths: &births)
+    let id = store.retain(.window(WindowSnapshot(
+      pid: pid, birthToken: window.birth, windowId: 7, windowDocument: nil, windowFrame: nil,
+      windowElement: el, menuBar: nil, elements: ["e1": stored], root: el,
+      projection: try AXProjection([:]), records: [], truncated: false, truncatedReasons: [])))
+    func sample() -> AXBatch {
+      var attrs = AXBatch(el, [])
+      attrs.merge(AXBatch.identity, [kAXTextFieldRole as CFString, NSNull()])
+      attrs.merge(AXBatch.labels, ["Name" as CFString, NSNull(), NSNull(), NSNull(), kCFBooleanTrue!])
+      attrs.merge([kAXValueAttribute], ["Draft" as CFString])
+      return attrs
+    }
+    func probe(_ attrs: AXBatch, _ fields: Object = [:], ordered: Bool = false) async throws -> WaitProbe {
+      let condition = fields.merging(["kind": "element_absent", "ref": "e1"]) { $1 }
+      let target: Object = ["snapshotId": id, "includeAx": false]
+      let plan = try WaitPlan(["condition": condition, "snapshotId": id], store: store,
+        batchTarget: ordered ? target : nil)
+      var params = target
+      var state = WindowWaitState(expectedSnapshot: ordered ? plan.snapshots.pinnedSnapshot : nil,
+        isStep: ordered)
+      return try await windowWaitProbe(
+        target: &params, branches: plan.snapshots.branches, state: &state,
+        deadline: .now + .seconds(5), resolveWindow: { _, _, _ in window },
+        readRefAttributes: { _, _ in attrs })
+    }
+    for ordered in [false, true] {
+      var attrs = sample()
+      attrs.merge(AXBatch.identity + AXBatch.labels, nil, status: .cannotComplete)
+      let busy = try await probe(attrs, ordered: ordered)
+      precondition(!busy.matched && !busy.timedOut, "A busy element must not count as absent")
+      precondition(busy.observation["truncatedReasons"] as? [String] == ["ax_error"])
+      attrs.merge(AXBatch.identity + AXBatch.labels, nil, status: .invalidUIElement)
+      let gone = try await probe(attrs, ordered: ordered)
+      precondition(gone.matched && gone.observation["truncated"] == nil)
+    }
+    for (key, fields): (String, Object) in [
+      (kAXTitleAttribute, ["title": "Name"]), (kAXSubroleAttribute, ["text": "Draft"]),
+      (kAXValueAttribute, ["text": "Draft"]), (kAXIdentifierAttribute, ["text": "Saved"]),
+    ] {
+      var attrs = sample()
+      attrs.merge([key], nil, status: .cannotComplete)
+      let miss = try await probe(attrs, fields)
+      precondition(!miss.matched && miss.observation["truncated"] as? Bool == true, "Unreadable \(key)")
+      let present = try await probe(attrs)
+      precondition(!present.matched && present.observation["truncated"] == nil)
+    }
+    var readable = sample()
+    readable.merge([kAXEnabledAttribute], nil, status: .cannotComplete)
+    let changed = try await probe(readable, ["text": "Saved"])
+    precondition(changed.matched && changed.observation["truncated"] == nil)
+    readable.merge([kAXSubroleAttribute], ["AXSecureTextField" as CFString])
+    let secure = try await probe(readable, ["text": "Draft"])
+    precondition(secure.matched && secure.observation["truncated"] == nil)
+  }
+
   @MainActor private static func checkWindowTitleSelection() async throws {
     let pid = getpid()
     let app = NativeApp(pid: pid)
@@ -1018,6 +1106,154 @@ enum WaitConditionsTest {
       "kind": "anyOf", "conditions": [save, ["kind": "window_present"]],
     ])
     precondition(childFirst.matchedIndex == 1 && state.identity?.id == 2)
+
+    let batch: Object = ["pid": pid]
+    let wait = try WaitPlan(["condition": save], store: SnapshotStore(), batchTarget: batch)
+    var parent: NativeWindow?
+    var details: Object = [:]
+    let inventory = Discovery.WindowInventory(
+      targets: [app], windows: [.success([other, sibling, wanted])], pinned: nil)
+    try await wait.runStep(target: batch, pinned: &parent, requestDeadline: nil, details: &details) {
+      params, role, matches in
+      try discovery.resolveWindow(params, childRole: role, matchingTitle: matches, inventory: inventory)
+    }
+    let actual = (details["observation"] as? Object)?["window"] as? Object
+    precondition(actual?["windowId"] as? CGWindowID == sibling.id && parent?.id == other.id)
+  }
+
+  @MainActor private static func checkWaitSteps() async throws {
+    let store = SnapshotStore()
+    let app = NativeApp(pid: Int32.max)
+    let root = AXUIElementCreateApplication(app.processIdentifier)
+    func window(_ title: String, birth: String = "fixture") -> NativeWindow {
+      NativeWindow(
+        app: app, birth: birth, el: root, id: 7, cg: nil, role: kAXWindowRole,
+        title: title, document: nil, frame: nil, minimized: false, focused: false, main: true,
+        parentWindowId: nil, parentEl: nil)
+    }
+    let selected: Object = [
+      "pid": app.processIdentifier, "windowTitle": "Draft", "screenshotAfter": true,
+      "saveImagePath": "/unused", "observeAfter": true,
+    ]
+    let ready: Object = ["kind": "window_title", "text": "Saved"]
+    let either: Object = ["kind": "anyOf", "conditions": [
+      ["kind": "window_title", "text": "Error"], ready,
+    ]]
+    for invalid: Object in [
+      ["condition": ready, "timeoutMs": 0], ["condition": ready, "intervalMs": 49],
+      ["condition": ["kind": "element_value"]], ["condition": ["kind": "anyOf"]],
+      ["condition": ["kind": "element_present", "ref": "e1"]],
+    ] {
+      expectInvalidArg(
+        { _ = try WaitPlan(invalid, store: store, batchTarget: selected) },
+        "Invalid wait step must fail during preflight")
+    }
+    let plan = try WaitPlan(
+      ["condition": either, "intervalMs": 50], store: store, batchTarget: selected)
+    var pin: NativeWindow?
+    var details: Object = [:]
+    var probes = 0
+    try await plan.runStep(
+      target: selected, pinned: &pin, requestDeadline: nil, details: &details
+    ) { params, _, matches in
+      probes += 1
+      precondition(params["includeAx"] as? Bool == false && params["saveImagePath"] == nil)
+      if probes == 1 {
+        precondition(matches?("Draft") == true)
+        return window("Draft")
+      }
+      precondition(matches == nil && params["windowId"] as? CGWindowID == 7)
+      return window("Saved")
+    }
+    precondition(probes == 2 && pin?.title == "Saved" && store.clear() == 0)
+    precondition(details["matched"] as? Bool == true && details["matchedIndex"] as? Int == 1)
+    precondition(details["matchedCondition"] == nil && details["elapsedMs"] is Int64)
+    let observed = details["observation"] as? Object
+    precondition((observed?["window"] as? Object)?["title"] as? String == "Saved")
+    precondition(observed?["snapshotId"] == nil && observed?["axText"] == nil)
+
+    let target: Object = ["windowId": CGWindowID(7), "pid": app.processIdentifier]
+    let single = try WaitPlan(["condition": ready], store: store, batchTarget: target)
+    do {
+      try await single.runStep(target: target, pinned: &pin, requestDeadline: nil, details: &details) {
+        _, _, _ in window("Saved", birth: "replacement")
+      }
+      preconditionFailure("A prior input's pin must reject reused window IDs")
+    } catch let error as RPCError { precondition(error.code == .targetChanged) }
+
+    do {
+      try await single.runStep(
+        target: target, pinned: &pin, requestDeadline: .now() + .milliseconds(100), details: &details
+      ) { _, _, _ in window("Pending") }
+      preconditionFailure("An unmet wait must stop the batch")
+    } catch let error as RPCError { precondition(error.code == .verificationFailed) }
+    precondition(details["matched"] as? Bool == false && details["timedOut"] as? Bool == true)
+    precondition(details["matchedIndex"] == nil && details["elapsedMs"] is Int64)
+    let missed = details["observation"] as? Object
+    precondition((missed?["window"] as? Object)?["title"] as? String == "Pending")
+    do {
+      try await single.runStep(
+        target: target, pinned: &pin, requestDeadline: .now(), details: &details
+      ) { _, _, _ in preconditionFailure("An exhausted request must not begin another scan") }
+      preconditionFailure("An exhausted wait must stop the batch")
+    } catch let error as RPCError { precondition(error.code == .verificationFailed) }
+  }
+
+  @MainActor private static func checkQueuedWait() async {
+    let barrier = RPCQueue.Barrier()
+    let writer = RPCQueue(barrier: barrier)
+    let reader = RPCQueue(barrier: barrier)
+    let gate = AXWake()
+    defer { gate.invalidate() }
+    var released = false
+    var nextWriterRan = false
+    await withCheckedContinuation { started in
+      writer.enqueue(id: "batch", method: "act") {
+        started.resume()
+        // Keep the exclusive lease until both waits return. Bound a broken implementation.
+        try? await gate.wait(after: gate.revision, until: .now + .seconds(2))
+        released = true
+      }
+    }
+    for cancel in [false, true] {
+      await withCheckedContinuation { done in
+        reader.enqueue(id: "probe", method: "wait") {
+          // Run after the probe suspends. The next writer captures its pending read lease.
+          Task { @MainActor in
+            if cancel {
+              reader.cancel("probe")
+            } else {
+              await barrier.withExclusiveWrite {
+                precondition(released, "Next writer overtook the batch")
+                nextWriterRan = true
+              }
+            }
+          }
+          let args: Object = [
+            "pid": Int32.max, "timeoutMs": cancel ? 10_000 : 100,
+            "condition": ["kind": "anyOf", "conditions": [
+              ["kind": "window_present"], ["kind": "window_absent"],
+            ]],
+          ]
+          do {
+            let result = try await waitFor(args, SnapshotStore(), barrier: barrier)
+            precondition(!released, "A wait was stuck behind another client's batch")
+            precondition(!cancel && result["matched"] as? Bool == false)
+            precondition(result["timedOut"] as? Bool == true && result["matchedIndex"] == nil)
+            precondition((result["elapsedMs"] as? Int64 ?? 0) >= 100)
+            let observation = result["observation"] as? Object
+            precondition(observation?["window"] == nil, "No window probe should have run")
+            precondition(observation?["truncatedReasons"] as? [String] == ["timeout"])
+          } catch is CancellationError {
+            precondition(cancel && !released, "Cancellation was stuck behind the batch")
+          } catch { preconditionFailure("Unexpected queued wait error: \(error)") }
+          done.resume()
+        }
+      }
+    }
+    Task { @MainActor in gate.signal() }
+    let admitted = await barrier.withSharedRead(until: .now + .seconds(2)) { nextWriterRan }
+    precondition(admitted == true, "A live probe must resume after both writers complete")
   }
 
   @MainActor private static func checkWindowAbsent() async throws {
@@ -1383,6 +1619,37 @@ enum WaitConditionsTest {
     precondition(resolvedSingle.scope == "window")
     precondition(resolvedSingle.pinnedSnapshot?.windowId == 202)
     precondition(resolvedSingle.branches.count == 1 && resolvedSingle.branches[0].expected != nil)
+
+    // Both windows belong to the same process. A later wait on B must not fail only
+    // after a live edit was already sent to A.
+    func wait(_ snapshotId: String) -> (String, Object) {
+      ("wait", ["condition": ["kind": "window_present", "snapshotId": snapshotId]])
+    }
+    let waitA = wait(snapIdA), waitB = wait(snapIdB)
+    let edit: (String, Object) = ("set_value", ["ref": ["role": "AXTextArea"], "value": "updated"])
+    let openB: (String, Object) = ("open_url", ["windowId": 202])
+    let unpinned: (String, Object) = ("wait", ["condition": ["kind": "window_present"]])
+    let sameWindow = wait(store.retain(try store.get(snapIdA)))
+    for target: Object in [[:], ["pid": getpid()]] {
+      for actions in [[waitA, edit, waitB], [openB, edit, waitA], [waitA, edit, openB]] {
+        do {
+          _ = try GlobalAction.preflightTarget(for: actions, baseTarget: target, store: store)
+          preconditionFailure("Preflight accepted conflicting window identities surrounding an edit")
+        } catch let error as RPCError {
+          precondition(error.code == (actions.last?.0 == "open_url" ? .invalidArgument : .targetChanged))
+        }
+      }
+      let valid = try GlobalAction.preflightTarget(
+        for: [waitA, edit, unpinned, sameWindow], baseTarget: target, store: store)
+      precondition(valid.target["windowId"] as? CGWindowID == 101 && valid.target["snapshotId"] == nil)
+      precondition(valid.waits.count == 4 && valid.waits[1] == nil && valid.waits[2] != nil)
+      _ = try GlobalAction.preflightTarget(for: [waitB, edit, openB], baseTarget: target, store: store)
+    }
+    for earlier in [edit, unpinned] {
+      expectInvalidArg({
+        _ = try GlobalAction.preflightTarget(for: [earlier, waitA], baseTarget: [:], store: store)
+      }, "A later wait must not authorize an earlier step")
+    }
 
     let compositeCrossWin = try ParsedWaitCondition([
       "kind": "anyOf",

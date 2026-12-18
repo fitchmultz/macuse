@@ -17,7 +17,9 @@ Native macOS desktop automation through `MacuseHelper.app` for Pi, Google Antigr
 
 When the window and intended edit or control are clear, start with one `macuse_act` batch using live refs. Use `replace_text` for each unique phrase and verify the batch with `observeAfter: true` in the same call.
 
-For a known document, pass `app: "TextEdit", windowTitle: "Report.txt"` to `macuse_act`, `macuse_observe` or `macuse_wait` instead of looking up an ID. Use `app` or `pid`, without a window or snapshot ID. Matching is case-sensitive and exact by default. For a partial title, set `windowTitleMatchMode` to `"prefix"` or `"contains"`. Only one window may match, including minimized windows. Inactive tabs may not be separate windows. The call stays on the selected window if its title changes. A `window_title` wait condition checks what its title becomes.
+For a known document, pass `app: "TextEdit", windowTitle: "Report.txt"` to `macuse_act`, `macuse_observe` or `macuse_wait` instead of looking up an ID. Use `app` or `pid`, without a window or snapshot ID. Matching is case-sensitive and exact by default. For a partial title, set `windowTitleMatchMode` to `"prefix"` or `"contains"`. Only one window may match, including minimized windows. The call stays on the selected window if its title changes. A `window_title` wait condition checks what its title becomes.
+
+After a tab switch, try the earlier document's title or `windowId` directly. Macuse retains accessible windows it has seen and rechecks their identity without switching tabs. An unseen inactive tab may not be exposed as a window.
 
 1. **Discover if the target is unknown or ambiguous.** Call `macuse_list` to find apps, windows (including sheets and popovers), browser tabs (`includeBrowserTabs: true`), displays (`includeDisplays: true`), and permission status. Pass `includeApps: false` for windows only.
    - If an app’s Accessibility (AX) inventory fails, `unavailable` reports the error. Visible windows can still appear through Core Graphics with `axAccessible: false`, even without a title.
@@ -34,7 +36,8 @@ For a known document, pass `app: "TextEdit", windowTitle: "Report.txt"` to `macu
    - For background work, target a control with `ref`. Automatic delivery can press an unfocused button or insert text into an inactive editor without pointer events, keystrokes, or clipboard changes. For raw input use `delivery: "background"` (targeted events) or `"session"` (foreground input). Use `key` for shortcuts and `set_selected_text` to insert literal tabs and newlines rather than sending Tab and Return.
    - **Observed controls:** For `ref: "e2"`, pass the corresponding `snapshotId` at the top level of `macuse_act`, even with `windowId`. Use snapshot refs for surfaces, `select_rows` (including `rowRefs`), drag endpoints, and `macuse_wait` refs. For a browser toolbar button, use its observed ref if the page is still loading or has a control with the same label.
    - **Live window refs:** Target a window by `windowId`, `pid`, `app`, or window `snapshotId`. Each step searches afresh, waiting up to 10 seconds by default or the remaining top-level `timeoutMs` budget. Multiple matches fail without dispatching that step. `childRole: "AXSheet"` or `"AXPopover"` searches inside the attached child for that step only. Text matching is case-sensitive; `matchMode` defaults to `"exact"` and also supports `"prefix"` and `"contains"`.
-   - **Prefer AX:** For a single `ref` other than `select_rows`, supply `role` (exact AXRole), `text`, or both. Text matches title, description, identifier, or nonsecure string value. Macuse waits for the control to become enabled (except for `hover`); disabled duplicates still count as ambiguous.
+   - **Prefer AX:** For a single `ref` other than `select_rows`, supply `role` (exact AXRole), `text`, or both. Text matches title, description, identifier, or nonsecure string value. Macuse waits for the control to become enabled (except for `hover` and `read_text`); disabled duplicates still count as ambiguous.
+   - **Full text:** `{ type: "read_text", ref }` returns the complete nonsecure AX string value in `steps[i].text`. Use a live window ref or an observed ref with its `snapshotId`. Don't copy from an observation preview, which can be truncated.
    - **Visible labels missing from AX:** Use `action: { type: "click", ref: { ocr: "Continue" } }` without `role`, `text`, or coordinates. Also works with `hover`, `mouse_down`, `mouse_up`, and `scroll`. OCR captures the target window and needs Screen Recording. `steps[i].ocrMatch` reports the full recognized line, its confidence, and the target frame and center. For `prefix` and `contains`, the bounds cover the matched words, even for a partial word. Delivered input doesn't prove the app responded; check the window with `ocrAfter: true` in the same call.
    - **Targeted edits:** `replace_text` needs one literal, case-sensitive occurrence of nonempty `oldText` (including emoji). It verifies the AX selection and replaces only that span with `newText` (`""` deletes). Missing or ambiguous text fails; there is no whole-field fallback.
    - **AX actions:** `press`, `action`, `set_value`, `replace_text`, `set_selected_text`, `set_selected_range`, `select_rows`, `set_disclosing`, `focus_element`, `scroll_to_visible`, `select_menu`.
@@ -44,17 +47,20 @@ For a known document, pass `app: "TextEdit", windowTitle: "Report.txt"` to `macu
    - **Browser & automation:** `navigate_url`, `open_url` (pinned with `windowId` or global with `activate`), `switch_tab`, `close_tab`, `reload_tab`, `open_file` (`activate`), `clipboard_write`, `run_shortcut`, `run_applescript`, and `run_jxa`.
    - Batch up to 200 ordered actions in `actions`. For a low-token follow-up, set `observeOptions.diffFromSnapshotId` on `macuse_act` to the pre-action snapshot ID.
 4. **Wait and verify.** Use `macuse_wait` (`timeoutMs` up to 600000 ms, supports `anyOf`), or `observeAfter: true`, `observeOptions`, `screenshotAfter`, `ocrAfter`, and `settleMs` (up to 30000 ms) on `macuse_act`. Pass `observeAfter`, `screenshotAfter`, and `ocrAfter` at the top level of `macuse_act`, not inside `observeOptions`.
+   - Inside `actions`, use `{ type: "wait", condition }` on the batch target before a dependent step. It accepts the same conditions as `macuse_wait`, including `anyOf`, and optional `timeoutMs` and `intervalMs`. Check `steps[i].matched`, `elapsedMs`, `timedOut`, the compact `observation` and, for a match in `anyOf`, zero-based `matchedIndex`. If different matches need different actions, branch in JavaScript after the wait.
+   - `read_text` and `wait` send no input (`dispatched: false`). A wait timeout stops the batch with `verification_failed`. Later steps are skipped; earlier edits still count. Check `isError`, `completedCount` and batch `dispatched` before continuing.
    - Read post-action `elements` and `snapshotId` directly on the structured result. For `macuse_wait`, look under `observation` instead. A comparison with an earlier snapshot can return `diff` instead of `elements`.
    - With just `pid` or `app`, use `condition: { kind: "window_title", text: "Report", matchMode: "exact" }` to wait for one matching window.
    - For a window UI change, use `condition: { kind: "ui_changed" }`. This includes focus entering or leaving controls selected by the observation filters. Include the earlier `snapshotId` in the condition to catch changes that happened before the wait started.
 5. **Recover cleanly.** On `stale_snapshot` or `target_changed`, re-observe before retrying. Never auto-replay a dispatched or `unknown_outcome` mutation; inspect fresh state with `macuse_observe` before deciding follow-up actions.
 
-In Pi, combine steps and verification in one codemode script. For example, given the parent `windowId`, edit a note in a sheet and inspect the parent again:
+In Pi, given the parent `windowId`, edit a note in a sheet and check the parent again in the same call:
 
 ```js
 const childRole = "AXSheet";
 const result = await tools.macuse_act({
   windowId,
+  allowFocus: false,
   actions: [
     { type: "press", ref: { role: "AXButton", text: "Edit" } },
     {
@@ -67,8 +73,42 @@ const result = await tools.macuse_act({
   ],
   observeOptions: { query: "Reviewed" },
 });
-const { error, dispatched, completedCount, userFocusChanged, elements } = result;
-return { error, dispatched, completedCount, userFocusChanged, elements };
+const { isError, dispatched, completedCount, userFocusChanged, elements } = result;
+return { isError, dispatched, completedCount, userFocusChanged, matches: elements?.length };
+```
+
+## Link actions across apps in Pi
+
+Use one codemode script with `allowFocus: false` on each `macuse_act`. Check the read before transforming the full string in JavaScript. Use `replace_text` for one unique placeholder or `set_value` only to replace the whole field. No keystrokes or clipboard are needed.
+
+For example, wait for a log viewer in window 418 to say “Ready”, expand every tab to four spaces, and replace all of `Report.txt` in TextEdit. Each window has one `AXTextArea`. Verify the full readback and return only status:
+
+```js
+const ref = { role: "AXTextArea" };
+const read = { type: "read_text", ref };
+const ready = { role: "AXStaticText", text: "Ready", matchMode: "exact" };
+const source = await tools.macuse_act({
+  windowId: 418,
+  allowFocus: false,
+  actions: [{ type: "wait", condition: { kind: "element_present", ...ready } }, read],
+});
+const status = ({ error, outcome, completedCount, dispatched, userFocusChanged }) => {
+  return { code: error?.code, outcome, completedCount, dispatched, userFocusChanged };
+};
+const complete = (r) => !r.isError && r.outcome === null && r.completedCount === 2;
+const input = source.steps[1]?.text;
+if (!complete(source) || source.steps[0]?.matched !== true || typeof input !== "string") {
+  return { verified: false, source: status(source) };
+}
+const value = input.replaceAll("\t", "    ");
+const destination = await tools.macuse_act({
+  app: "TextEdit",
+  windowTitle: "Report.txt",
+  allowFocus: false,
+  actions: [{ type: "set_value", ref, value }, read],
+});
+const verified = complete(destination) && destination.steps[1]?.text === value;
+return { verified, source: status(source), destination: status(destination) };
 ```
 
 ## Reliability, safety, and macOS permissions

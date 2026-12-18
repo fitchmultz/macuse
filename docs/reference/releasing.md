@@ -1,6 +1,6 @@
 # Releasing Macuse Helper
 
-Only native changes need a new helper. The release tag identifies the Swift sources, installer, bundle ID and build recipe. `npm run check:compat` rejects a package whose pin no longer matches those inputs. For local development before signing, use the [source build](local-install.md#building-from-source-developers-only).
+Only native changes need a new helper. The release tag identifies the Swift sources, Objective-C bridging header, installer, bundle ID and build recipe. `npm run check:compat` rejects a package whose pin no longer matches those inputs. For local development before signing, use the [source build](local-install.md#building-from-source-developers-only).
 
 ## Sign and notarize
 

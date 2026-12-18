@@ -103,11 +103,15 @@ private func checkAX(_ rc: AXError, _ label: String) throws {
   }
   throw RPCError(code, "\(label) returned AX error \(rc.rawValue).")
 }
+func isPassiveStep(_ kind: String) -> Bool {
+  kind == "sleep" || kind == "wait" || kind == "read_text"
+}
+
 private enum KeyboardStep {
   case passthrough, targeted, dependent, other
 
   init(_ kind: String, _ action: Object) {
-    if kind == "sleep" || (kind == "key" && systemKeyCode(action) != nil) {
+    if isPassiveStep(kind) || (kind == "key" && systemKeyCode(action) != nil) {
       self = .passthrough
     } else if kind == "key" || kind == "type" || kind == "paste" {
       self = action["ref"] == nil ? .dependent : .targeted
@@ -610,6 +614,24 @@ func uniqueLiteralRange(of oldText: String, in text: String) throws -> NSRange {
   return first
 }
 
+private func requireTextValue(_ value: CFTypeRef?) throws -> String {
+  guard let text = value as? String else {
+    throw RPCError(.unsupportedAction, "The field does not expose a text value.")
+  }
+  return text
+}
+
+func readTextValue(
+  _ ref: StoredElement, readAttribute: (AXUIElement, String) throws -> CFTypeRef? = readAX
+) throws -> String {
+  guard !ref.secure, let role = try readAttribute(ref.el, kAXRoleAttribute) as? String,
+    try !isSecureAXRole(role, readAttribute(ref.el, kAXSubroleAttribute) as? String)
+  else {
+    throw RPCError(.permissionDenied, "Cannot confirm the field is nonsecure.")
+  }
+  return try requireTextValue(readAttribute(ref.el, kAXValueAttribute))
+}
+
 @MainActor func performReplaceText(
   _ p: Object, pid: pid_t, ref: StoredElement, dispatch: ActionDispatch
 ) async throws -> Object {
@@ -619,9 +641,7 @@ func uniqueLiteralRange(of oldText: String, in text: String) throws -> NSRange {
   guard !ref.secure, !isSecure(el) else {
     throw RPCError(.permissionDenied, "Cannot search a secure field.")
   }
-  guard let text = try readAX(el, kAXValueAttribute) as? String else {
-    throw RPCError(.unsupportedAction, "The field does not expose a text value.")
-  }
+  let text = try requireTextValue(readAX(el, kAXValueAttribute))
   let match = try uniqueLiteralRange(of: oldText, in: text)
   guard isSettable(el, kAXSelectedTextAttribute) else {
     throw RPCError(.unsupportedAction, "AXSelectedText is not settable.")
@@ -931,6 +951,8 @@ func remoteViewDescription(role: String?, pid: pid_t) -> String {
     return [:]
   case "set_selected_text":
     return try await setSelectedText(p.string("text"), pid: item.owner.pid, ref: ref, dispatch: dispatch)
+  case "read_text":
+    return ["text": try readTextValue(ref)]
   case "set_value":
     return try await performSetValue(p, pid: item.owner.pid, ref: ref, dispatch: dispatch)
   default:
@@ -1534,8 +1556,13 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
   return result
 }
 
-private func applicationURL(_ selector: String) throws -> URL {
+func installedApplicationURL(_ selector: String) -> URL? {
   let ws = NSWorkspace.shared
+  return ws.urlForApplication(withBundleIdentifier: selector)
+    ?? MacuseApplicationPath(ws, selector).map { URL(fileURLWithPath: $0) }
+}
+
+func applicationURL(_ selector: String) throws -> URL {
   var url: URL?
   if selector.hasPrefix("/") || selector.hasPrefix("~") {
     url = try localPath(selector)
@@ -1543,9 +1570,7 @@ private func applicationURL(_ selector: String) throws -> URL {
     do { url = try Discovery().resolveApp(["app": selector]).bundleURL } catch let e as RPCError
       where e.code == .targetNotFound
     {
-      url =
-        ws.urlForApplication(withBundleIdentifier: selector)
-        ?? ws.fullPath(forApplication: selector).map { URL(fileURLWithPath: $0) }
+      url = installedApplicationURL(selector)
     }
   }
   guard let url, url.pathExtension == "app", Bundle(url: url)?.executableURL != nil else {
@@ -1653,21 +1678,31 @@ enum GlobalAction: String {
   }
 
   static func preflightTarget(
-    for actions: [(String, Object)], baseTarget: Object
-  ) throws -> Object {
+    for actions: [(String, Object)], baseTarget: Object, store: SnapshotStore,
+    priorWindow: WindowSnapshot? = nil
+  ) throws -> (target: Object, waits: [WaitPlan?]) {
     var result = baseTarget
-    for (kind, action) in actions {
+    var expected = priorWindow
+    // Advance only the validation target. Dispatch acquires each pin at its own step.
+    let waits = try actions.map { kind, action -> WaitPlan? in
+      if kind == "wait" {
+        let wait = try WaitPlan(action, store: store, batchTarget: result, priorWindow: expected)
+        expected = wait.snapshots.pinnedSnapshot ?? expected
+        wait.advanceTarget(&result)
+        return wait
+      }
       if action["ref"] is Object && !hasWindowTarget(result) {
         throw RPCError(.invalidArgument, "Live refs require a windowId, pid, app or window snapshot.")
       }
-      guard kind == Self.openURL.rawValue, action["windowId"] != nil else { continue }
+      guard kind == Self.openURL.rawValue, action["windowId"] != nil else { return nil }
       let id: CGWindowID = try action.integer("windowId")
       if result["windowId"] != nil, try result.integer("windowId", as: CGWindowID.self) != id {
         throw RPCError(.invalidArgument, "open_url.windowId must match the action batch's windowId.")
       }
       result["windowId"] = id
+      return nil
     }
-    return result
+    return (result, waits)
   }
 
   @MainActor func dispatch(
@@ -1787,7 +1822,7 @@ private func actionURL(_ p: Object) throws -> URL {
       return liveElement
     }
     guard let prior, let w else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }
-    let entry = try prior.resolve(p.string(key), w, enabledRequired: kind != "hover")
+    let entry = try prior.resolve(p.string(key), w, enabledRequired: requiresEnabledElement(kind))
     onElement(entry.el)
     return entry
   }
@@ -1890,6 +1925,8 @@ private func actionURL(_ p: Object) throws -> URL {
     default:
       return try await performSetValue(p, pid: w.pid, ref: ref, dispatch: dispatch)
     }
+  case "read_text":
+    return ["text": try readTextValue(reference("ref"))]
   case "replace_text":
     return try await performReplaceText(p, pid: w.pid, ref: reference("ref"), dispatch: dispatch)
   case "set_selected_range":

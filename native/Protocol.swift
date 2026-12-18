@@ -54,72 +54,71 @@ enum AXWorker {
 /// Shared daemon serialization applies only while reads, active wait probes,
 /// or mutations are actually executing—never while a wait is sleeping.
 final class RPCQueue: @unchecked Sendable {
-  private final class Lease: @unchecked Sendable {
-    private let lock = NSLock()
-    private var released = false
-    private var continuation: CheckedContinuation<Void, Never>?
-    lazy var task: Task<Void, Never> = Task { [self] in
-      await withCheckedContinuation { cont in
-        let resumeNow = lock.withLock { () -> Bool in
-          if released { return true }
-          continuation = cont
-          return false
-        }
-        if resumeNow { cont.resume() }
+  @MainActor private final class Lease {
+    private(set) var released = false
+    private var waiters = [UUID: () -> Void]()
+
+    func wait(until deadline: ContinuousClock.Instant? = nil) async {
+      guard !released else { return }
+      let id = UUID()
+      guard let deadline else {
+        // Ordinary reads and writes must keep their place even when cancelled.
+        await withCheckedContinuation { cont in waiters[id] = { cont.resume() } }
+        return
+      }
+      // A probe sleeps only until release, its deadline or caller cancellation.
+      let timer = Task { try await Task.sleep(until: deadline, clock: .continuous) }
+      waiters[id] = { timer.cancel() }
+      defer { waiters[id] = nil }
+      await withTaskCancellationHandler {
+        _ = await timer.result
+      } onCancel: {
+        timer.cancel()
       }
     }
 
     func finish() {
-      let cont = lock.withLock { () -> CheckedContinuation<Void, Never>? in
-        released = true
-        let active = continuation
-        continuation = nil
-        return active
-      }
-      cont?.resume()
+      released = true
+      for resume in waiters.values { resume() }
+      waiters.removeAll()
     }
   }
 
   final class Barrier: @unchecked Sendable {
     fileprivate let lock = NSLock()
-    fileprivate var readers = [UUID: Task<Void, Never>]()
-    fileprivate var writer: Task<Void, Never>?
+    @MainActor private var readers = [UUID: Lease]()
+    @MainActor private var writer: Lease?
 
-    @MainActor func withSharedRead<T>(_ body: @MainActor () async throws -> T) async rethrows -> T {
+    @discardableResult @MainActor func withSharedRead<T>(
+      until deadline: ContinuousClock.Instant? = nil, _ body: @MainActor () async throws -> T
+    ) async rethrows -> T? {
       let token = UUID()
       let lease = Lease()
-      let leaseTask = lease.task
-      let prevWriter = lock.withLock { () -> Task<Void, Never>? in
-        let current = self.writer
-        self.readers[token] = leaseTask
-        return current
-      }
+      readers[token] = lease
       defer {
-        lock.withLock { self.readers[token] = nil }
+        readers[token] = nil
         lease.finish()
       }
-      await prevWriter?.value
+      if let writer {
+        await writer.wait(until: deadline)
+        guard writer.released else { return nil }
+      }
+      if let deadline, Task.isCancelled || .now >= deadline { return nil }
       return try await body()
     }
 
     @MainActor func withExclusiveWrite(_ body: @MainActor () async -> Void) async {
       let lease = Lease()
-      let leaseTask = lease.task
-      let (prevWriter, prevReaders) = lock.withLock { () -> (Task<Void, Never>?, [Task<Void, Never>]) in
-        let currentWriter = self.writer
-        let currentReaders = Array(self.readers.values)
-        self.writer = leaseTask
-        self.readers.removeAll()
-        return (currentWriter, currentReaders)
-      }
+      let prevWriter = writer
+      let prevReaders = readers.values
+      writer = lease
+      readers.removeAll()
       defer {
-        lock.withLock {
-          if self.writer == leaseTask { self.writer = nil }
-        }
+        if writer === lease { writer = nil }
         lease.finish()
       }
-      await prevWriter?.value
-      for reader in prevReaders { await reader.value }
+      await prevWriter?.wait()
+      for reader in prevReaders { await reader.wait() }
       await body()
     }
   }

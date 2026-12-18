@@ -1716,6 +1716,10 @@ struct WaitMatch {
     self.truncatedReasons = truncatedReasons
     self.visitedCount = visitedCount
   }
+
+  func satisfiesRef(_ predicate: WaitPredicate) -> Bool {
+    predicate.kind == "element_absent" ? el == nil && !truncated : el != nil
+  }
 }
 
 enum WaitRef {
@@ -1741,9 +1745,10 @@ enum WaitRef {
   }
   var element: AXUIElement { stored.el }
 
-  func evaluate(_ predicate: WaitPredicate, window: NativeWindow? = nil, pidFilter: pid_t? = nil)
-    throws -> WaitMatch
-  {
+  func evaluate(
+    _ predicate: WaitPredicate, window: NativeWindow? = nil, pidFilter: pid_t? = nil,
+    readAttributes: (AXUIElement, [String]) -> AXBatch = AXBatch.init
+  ) throws -> WaitMatch {
     switch self {
     case .window(let snapshot, _):
       guard let window else { throw RPCError(.targetChanged, "Snapshot window disappeared.") }
@@ -1759,19 +1764,32 @@ enum WaitRef {
         where error.code == .targetChanged
       { return WaitMatch() }
     }
-    var attrs = AXBatch(element, AXBatch.identity + AXBatch.labels)
-    guard let role = attrs.role, predicate.accepts(role: role)
-    else { return WaitMatch() }
+    var attrs = readAttributes(element, AXBatch.identity + AXBatch.labels)
+    guard let role = attrs.role else {
+      return try missing(predicate, attributes: attrs, checking: [kAXRoleAttribute])
+    }
+    guard predicate.accepts(role: role) else { return WaitMatch() }
     let subrole = attrs.subrole
     let title = attrs[kAXTitleAttribute] as? String
     let desc = attrs.description
     let id = attrs[kAXIdentifierAttribute] as? String
     let secure = stored.secure || attrs.secure
-    if !secure && attrs.canReadValue { attrs.read([kAXValueAttribute]) }
-    let value = attrs.scalar
+    let readValue = !secure && attrs.canReadValue
+    if readValue { attrs.read([kAXValueAttribute]) }
+    let value = readValue ? attrs.scalar : nil
     let enabled = attrs[kAXEnabledAttribute] as? Bool
     guard predicate.matches(title: title, desc: desc, id: id, value: value, enabled: enabled)
-    else { return WaitMatch() }
+    else {
+      // Only a failed comparison depends on unreadable fields. A title mismatch alone
+      // rules out the element; text, in contrast, can match any label or readable value.
+      if let wanted = predicate.title, wanted != title {
+        return try missing(predicate, attributes: attrs, checking: [kAXTitleAttribute])
+      }
+      var keys = AXBatch.textLabels
+      if !secure { keys.append(kAXSubroleAttribute) }
+      if readValue { keys.append(kAXValueAttribute) }
+      return try missing(predicate, attributes: attrs, checking: keys)
+    }
     var fields: Object = ["role": role, "secure": secure]
     fields["subrole"] = subrole
     fields["title"] = title
@@ -1780,6 +1798,20 @@ enum WaitRef {
     fields["value"] = value
     fields["enabled"] = enabled
     return WaitMatch(fields: fields, el: element)
+  }
+
+  private func missing(_ predicate: WaitPredicate, attributes: AXBatch, checking keys: [String])
+    throws -> WaitMatch
+  {
+    guard predicate.kind == "element_absent" else { return WaitMatch() }
+    do {
+      for key in keys { try attributes.checkSelectorMetadata(key) }
+    } catch let error as RPCError where error.isTransientAXReadFailure {
+      return WaitMatch(truncated: true, truncatedReasons: [.axError])
+    } catch let error as RPCError where error.axError == .invalidUIElement {
+      return WaitMatch()
+    }
+    return WaitMatch()
   }
 }
 

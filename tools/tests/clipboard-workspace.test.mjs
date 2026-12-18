@@ -20,6 +20,7 @@ nodeTest(
     const binary = join(dir, "clipboard-workspace-test");
     await exec("xcrun", [
       "swiftc",
+      "-warnings-as-errors",
       "-framework",
       "AppKit",
       repoPath("../../native/Protocol.swift"),

@@ -18,6 +18,7 @@ nodeTest("native screenshot raster cropping, marks, and OCR pass offline", mac, 
   try {
     await exec("xcrun", [
       "swiftc",
+      "-warnings-as-errors",
       "-framework",
       "CoreGraphics",
       "-framework",

@@ -73,9 +73,12 @@ async function buildFixture(dir) {
   );
   await exec("/usr/bin/xcrun", [
     "swiftc",
+    "-warnings-as-errors",
     "-parse-as-library",
     "-target",
     "arm64-apple-macosx14.0",
+    "-import-objc-header",
+    join(native, "ApplicationName.h"),
     ...sources.map((name) => join(native, name)),
     // The fixture owns @main. Use the offline observation stub for Wait.swift.
     join(root, "tools/tests/wait-conditions.swift"),

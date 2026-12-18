@@ -231,9 +231,11 @@ function beforeAgentStart(f, prompt) {
 
 /** The guidance for the macuse tool, exactly as the model reads it. */
 const guidance = [
-  "Use macuse for native macOS UI, desktop control, and browser chrome; prefer browser/CDP tools for ordinary web page DOM work. When the window and intended edit or control are clear, start with one macuse_act batch. For a named document, pass app and windowTitle directly instead of looking up its windowId. Use live refs like { role: 'AXButton', text: 'Save' }, or replace_text on a unique phrase. Verify in the same call with observeAfter. For canvas labels missing from Accessibility, use ref: { ocr: 'Continue' } on each requested click in one batch. Each step finds the label again even if it moves. Verify with ocrAfter.",
-  "For unknown targets use macuse_list, then macuse_observe for AX trees, diffs, screenshots, OCR, surfaces, or clipboard. String refs need their top-level snapshotId. macuse_act controls apps, windows, input, browser tabs, files, URLs, clipboard, AppleScript/JXA and Shortcuts. It tries background AX and window events first; allowFocus: false disables focus and session fallback. In codemode, post-action elements are on the result; macuse_wait returns them under observation. Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
-  "Workflow recording tools (macuse_record_start, macuse_record_status, macuse_record_stop) are discoverable via tool_search or codemode and capture Accessibility interaction steps locally (no video; password fields auto-redacted).",
+  "Use macuse for native macOS UI, desktop control, and browser chrome; prefer browser/CDP tools for ordinary web page DOM work. For known steps on one target, start with one macuse_act batch. Put all dependent steps and final verification in the same actions array (e.g. press → wait → press → wait). Use { type: 'wait', condition } with a macuse_wait condition. Timeout skips later steps, so don't split at waits.",
+  "For named documents use app and windowTitle, no windowId lookup. Use live refs like { role: 'AXButton', text: 'Save' } or replace_text on a unique phrase. Verify in the same call with observeAfter. For canvas labels missing from Accessibility, batch clicks with ref: { ocr: 'Continue' }. Each click finds it again even if it moves. Verify with ocrAfter.",
+  "Transfer text across apps in one codemode script with allowFocus: false on each macuse_act. Read with { type: 'read_text', ref }, check success, transform the full steps[i].text in JavaScript, then replace_text or set_value and verify by readback. No keys or clipboard. Check isError, completedCount and userFocusChanged. Return only the data the user needs.",
+  "Unknown target? Use macuse_list, then macuse_observe for AX trees, diffs, screenshots, OCR, surfaces or clipboard. String refs need their top-level snapshotId. After a tab switch, target previously seen AX windows by title or ID; Macuse rechecks identity without switching tabs. macuse_act controls apps, windows, input, browser tabs, files, URLs, clipboard, AppleScript/JXA and Shortcuts. It tries background AX and window events first; allowFocus: false disables focus and session fallback. In codemode, post-action elements are on the result; macuse_wait returns them under observation. Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
+  "Record local AX workflows (no video; password fields auto-redacted): find macuse_record_start, macuse_record_status and macuse_record_stop via tool_search or codemode.",
 ].join("\n\n");
 const macosSection = `<macos>\n${guidance}\n</macos>`;
 /** @param {string} prompt */
@@ -441,6 +443,13 @@ nodeTest(
     assert.match(afterLookup.results, /macuse_observe\(args:/u);
     assert.match(afterLookup.results, /macuse_act\(args:/u);
     assert.match(afterLookup.results, /windowTitle\?: string/u);
+    assert.match(afterLookup.results, /type: "read_text"; ref: string \| \{/u);
+    assert.match(afterLookup.results, /type: "wait"; condition: \{ kind: [^;]+"anyOf"/u);
+    assert.match(afterLookup.results, /intervalMs\?: number/u);
+    assert.match(afterLookup.results, /text\?: string; matched\?: boolean/u);
+    assert.match(afterLookup.results, /elapsedMs\?: number/u);
+    assert.match(afterLookup.results, /matchedIndex\?: number/u);
+    assert.match(afterLookup.results, /timedOut\?: boolean/u);
     assert.match(afterLookup.results, /replace_text/u);
     assert.match(afterLookup.results, /AXPopover/u);
     assert.match(afterLookup.results, /\bocr: string/u);

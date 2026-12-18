@@ -87,11 +87,15 @@ node tools/macuse-config.mjs cursor --pretty
 
 To keep snapshots or an active recording across multiple CLI calls, run `node tools/macuse.mjs session` and send one `{"tool":"...","input":{...}}` JSON line per request. See [MCP and Antigravity setup](cursor-mcp-setup.md) for client configuration.
 
-If you know the document name, pass `app: "TextEdit", windowTitle: "Report.txt"` to observe, act or wait without looking up a window ID. Titles match exactly by default. When only part is known, use `windowTitleMatchMode: "prefix"` or `"contains"` for a unique, case-sensitive match. A title selects a window, not a tab in an app’s tab bar.
+If you know the document name, pass `app: "TextEdit", windowTitle: "Report.txt"` to observe, act or wait without looking up a window ID. Titles match exactly by default. When only part is known, use `windowTitleMatchMode: "prefix"` or `"contains"` for a unique, case-sensitive match. After a tab switch, Macuse can still target a previously seen, accessible window by title or `windowId`. It rechecks the window's identity without switching tabs. An unseen inactive tab may be unavailable.
 
 Window observations with Accessibility enabled return `window.windowId` and a `snapshotId`. With a string reference like `ref: "e2"`, pass that `snapshotId` at the top level of `macuse_act`. Stale or mismatched references fail before dispatch. Image-only observations (`includeAx: false`) return no `snapshotId` or AX element references.
 
 For controls that appear during a batch, prefer a live Accessibility selector such as `ref: { role: "AXButton", text: "Save" }`. If a label is visible only on screen, use `action: { type: "click", ref: { ocr: "Continue" } }`. This captures the target window and requires Screen Recording. Verify the result with `ocrAfter: true` or another observation; delivered input alone doesn't confirm the app responded. See the [action example](../../skills/macuse/SKILL.md#core-loop).
+
+To link actions on one target, put `{ type: "wait", condition }` in `macuse_act` before the step that depends on it. Use a `macuse_wait` condition, including `anyOf`, and optional `timeoutMs` and `intervalMs`. A timeout returns `verification_failed` and skips the rest of the batch. Inspect what changed before continuing; don't replay earlier actions.
+
+To move text between apps, use `{ type: "read_text", ref: { role: "AXTextArea" } }` to read a unique editor's entire nonsecure AX string from `steps[0].text`. Like `wait`, the read sends no input. In Pi, [use one codemode script](../../skills/macuse/SKILL.md#link-actions-across-apps-in-pi) to transform it, write to the other app with `replace_text` or `set_value`, and verify by readback. Use `allowFocus: false` on both calls and leave the keyboard and clipboard alone.
 
 By default, clients connect to a shared `MacuseHelper.app` Unix-socket daemon (set `MACUSE_ISOLATED_HELPER=1` for an isolated per-client process). After 5 minutes of client inactivity with no active recording, the client closes its socket cleanly and reconnects automatically on the next tool call (set `MACUSE_IDLE_TIMEOUT_MS` to customize, or `0` to disable). Call `macuse_reset({ restart: true })` to explicitly shut down and relaunch the helper.
 

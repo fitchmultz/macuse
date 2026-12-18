@@ -63,6 +63,7 @@ struct LaunchConfig {
 struct WindowAState: Encodable {
     let title: String
     let isKey: Bool
+    let isSelectedTab: Bool
     let userInputValue: String
     let becameKeyCount: Int
 }
@@ -320,7 +321,19 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
             item.target = self
             item.isEnabled = title != "Disabled Item"
         }
+        if config.twoWindows {
+            fixture.addItem(
+                withTitle: "Group Windows", action: #selector(groupWindows(_:)), keyEquivalent: ""
+            ).target = self
+        }
         NSApp.mainMenu = main
+    }
+
+    @objc private func groupWindows(_ sender: NSMenuItem) {
+        guard let windowA, let windowB else { return }
+        windowA.addTabbedWindow(windowB, ordered: .below)
+        windowA.tabGroup?.selectedWindow = windowA
+        invoked(sender)
     }
 
     @objc private func invoked(_ sender: AnyObject) {
@@ -986,6 +999,11 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
 
     // MARK: - Atomic JSON State Persistence
 
+    private var windowASelectedTab: Bool {
+        guard let windowA, let windowB, let group = windowA.tabGroup else { return false }
+        return group.selectedWindow === windowA && group.windows.contains(windowB)
+    }
+
     private func writeState() {
         guard let stateFile = config.stateFile, !stateFile.isEmpty else { return }
         let snapshot = FixtureState(
@@ -997,6 +1015,7 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
             windowA: WindowAState(
                 title: windowA?.title ?? "\(config.titlePrefix) User Active",
                 isKey: windowA?.isKeyWindow ?? false,
+                isSelectedTab: windowASelectedTab,
                 userInputValue: userInputValue,
                 becameKeyCount: windowABecameKeyCount
             ),

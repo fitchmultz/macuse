@@ -112,12 +112,10 @@ struct WaitProbe {
   var watchLifecycle = false
   var pid: pid_t?
 
-  mutating func recordTimeoutTruncation() {
+  mutating func recordTruncation(_ reason: TruncationReason) {
     observation["truncated"] = true
     var reasons = (observation["truncatedReasons"] as? [String]) ?? []
-    if !reasons.contains(TruncationReason.timeout.rawValue) {
-      reasons.append(TruncationReason.timeout.rawValue)
-    }
+    if !reasons.contains(reason.rawValue) { reasons.append(reason.rawValue) }
     observation["truncatedReasons"] = reasons
   }
 
@@ -136,9 +134,9 @@ struct WaitProbe {
       if isAnyOf {
         observation.removeValue(forKey: "element")
       }
-      recordTimeoutTruncation()
+      recordTruncation(.timeout)
     } else if timedOut {
-      recordTimeoutTruncation()
+      recordTruncation(.timeout)
     }
     return matched || timedOut || now >= waitEnd
   }
@@ -209,11 +207,12 @@ func surfaceWaitProbe(
       }
       if refWinner == nil {
         let match = try expected.evaluate(branch.predicate, pidFilter: pidFilter)
-        let ok = branch.predicate.kind == "element_absent" ? match.el == nil : match.el != nil
+        let ok = match.satisfiesRef(branch.predicate)
+        for reason in match.truncatedReasons { probe.recordTruncation(reason) }
         if let deadline, now() >= deadline {
           if ok || branch.index + 1 < branches.count {
             probe.timedOut = true
-            probe.recordTimeoutTruncation()
+            probe.recordTruncation(.timeout)
           } else if branches.count == 1 {
             probe.observation["element"] = nullable(match.fields)
           }
@@ -283,14 +282,9 @@ func surfaceWaitProbe(
     probe.timedOut = true
     if let treeResult {
       probe.observation["visitedCount"] = treeResult.visitedCount
-      if treeResult.truncated {
-        probe.observation["truncated"] = true
-        if !treeResult.truncatedReasons.isEmpty {
-          probe.observation["truncatedReasons"] = treeResult.truncatedReasons.map(\.rawValue)
-        }
-      }
+      for reason in treeResult.truncatedReasons { probe.recordTruncation(reason) }
     }
-    probe.recordTimeoutTruncation()
+    probe.recordTruncation(.timeout)
     return probe
   }
 
@@ -318,12 +312,7 @@ func surfaceWaitProbe(
 
   if let treeResult {
     probe.observation["visitedCount"] = treeResult.visitedCount
-    if treeResult.truncated {
-      probe.observation["truncated"] = true
-      if !treeResult.truncatedReasons.isEmpty {
-        probe.observation["truncatedReasons"] = treeResult.truncatedReasons.map(\.rawValue)
-      }
-    }
+    for reason in treeResult.truncatedReasons { probe.recordTruncation(reason) }
     if branches.count == 1 {
       probe.observation["element"] = nullable(treeResult.matches[0]?.fields)
     }
@@ -398,6 +387,8 @@ private struct WindowBranchWin {
 
 struct WindowWaitState {
   var identity: NativeWindow?
+  var expectedSnapshot: WindowSnapshot?
+  var isStep = false
   var lazyWebWakeUntil: ContinuousClock.Instant?
   var initialSnapshot: WindowSnapshot?
 }
@@ -409,22 +400,24 @@ struct WindowWaitState {
   now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
   resolveWindow: ((Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil,
   pinnedWindow: @escaping (CGWindowID) -> CGEntry? = CGEntry.pinned,
+  readRefAttributes: @escaping (AXUIElement, [String]) -> AXBatch = AXBatch.init,
   scanTree: (([IndexedWaitPredicate], NativeWindow, Int, ContinuousClock.Instant?) async throws -> MultiWaitResult)? = nil,
   captureChange: ((NativeWindow, (id: String, snapshot: WindowSnapshot)?, ContinuousClock.Instant?) async throws -> PendingObservation)? = nil
 ) async throws -> WaitProbe {
   let discovery = Discovery()
   var visiblePinnedWindow = false
-  let titledParent = target["windowTitle"] != nil
-  let includeChildren = titledParent && branches.contains { $0.childRole != nil }
+  let selectParent = target["windowTitle"] != nil || (state.isStep && target["windowId"] != nil)
+  let includeChildren = (state.isStep || selectParent) && branches.contains { $0.childRole != nil }
   var inventory: Discovery.WindowInventory?
   func resolve(_ p: Object, childRole: String? = nil, matchingTitle: WindowTitleMatch? = nil)
     async throws -> NativeWindow?
   {
     do {
-      // Resolve a titled parent and all its attached branches from one AX inventory per probe.
+      // Resolve a selected parent and all its attached branches from one AX inventory per probe.
       if includeChildren, inventory == nil, resolveWindow == nil {
         inventory = try await AXWorker.run {
-          try discovery.windowInventory(p, includeChildren: true)
+          try discovery.windowInventory(
+            p, includeChildren: true, hasParentMatcher: childRole == nil && matchingTitle != nil)
         }
       }
       return try await AXWorker.run { [inventory] in
@@ -455,7 +448,7 @@ struct WindowWaitState {
   var probe = WaitProbe(observation: ["window": NSNull()])
   // Don't pin an unrelated document while the requested one is still opening.
   let titleMatch: WindowTitleMatch? =
-    if titledParent {
+    if target["windowTitle"] != nil {
       try windowTitleSelector(target)
     } else if branches.count == 1, branches[0].predicate.kind == "window_title",
       target["windowId"] == nil, state.identity == nil, target["pid"] != nil || target["app"] != nil
@@ -472,6 +465,7 @@ struct WindowWaitState {
   var cachedBrowserURL: BrowserURLResult?
   var treeBranches = [ResolvedWaitBranch]()
   var lastRefBlocking: WaitMatch?
+  var truncation = TruncationTracker()
   var inventoryUnreadable = false
 
   for branch in branches {
@@ -481,12 +475,14 @@ struct WindowWaitState {
     }
     let kind = branch.predicate.kind
     do {
-      if !resolvedBase, titledParent || branch.childRole == nil {
+      if !resolvedBase, selectParent || branch.childRole == nil {
         resolvedBase = true
         if let w = try await resolve(target, matchingTitle: titleMatch) {
           if let identity = state.identity, !sameWindow(w, identity) {
             throw RPCError(.targetChanged, "Window identity changed while waiting.")
           }
+          try state.expectedSnapshot?.validatePreDispatchTarget(
+            target: target, priorWindow: nil, pinned: w)
           state.identity = w
           target["windowId"] = w.id
           target["pid"] = w.pid
@@ -498,10 +494,18 @@ struct WindowWaitState {
         let childTitle: WindowTitleMatch? = branch.predicate.title.map { title in
           { $0?.contains(title) == true }
         }
-        let childWin = titledParent && baseWindow == nil ? nil
+        let childWin = selectParent && baseWindow == nil ? nil
           : try await resolve(target, childRole: childRole, matchingTitle: childTitle)
-        if titledParent, let childWin,
-          childWin.parentEl != baseWindow?.el || childWin.birth != baseWindow?.birth
+        // An app-only wait may uniquely identify a sheet among several documents.
+        // Pin its parent for the next action using the same inventory, never the sheet.
+        if state.isStep, kind == "window_present", !resolvedBase, let id = childWin?.parentWindowId {
+          var parent = target
+          parent["windowId"] = id
+          baseWindow = try await resolve(parent)
+          state.identity = baseWindow
+        }
+        if includeChildren, let childWin, let baseWindow, !sameWindow(childWin, baseWindow),
+          childWin.parentEl != baseWindow.el || childWin.birth != baseWindow.birth
         {
           throw RPCError(.targetChanged, "Parent window changed while waiting for \(childRole).")
         }
@@ -608,8 +612,11 @@ struct WindowWaitState {
     case "element_present", "element_absent", "element_value", "element_enabled":
       if let w = base {
         if let expected = branch.expected {
-          let match = try await AXWorker.run { try expected.evaluate(branch.predicate, window: w) }
-          let ok = kind == "element_absent" ? match.el == nil : match.el != nil
+          let match = try await AXWorker.run {
+            try expected.evaluate(branch.predicate, window: w, readAttributes: readRefAttributes)
+          }
+          let ok = match.satisfiesRef(branch.predicate)
+          for reason in match.truncatedReasons { truncation.record(reason) }
           if ok {
             cheapWinner = WindowBranchWin(branch: branch, window: w, match: match, urlResult: nil)
           } else {
@@ -707,7 +714,6 @@ struct WindowWaitState {
     probe.observation["window"] = nullable(singleChild?.json)
   }
 
-  var truncation = TruncationTracker()
   if inventoryUnreadable { truncation.record(.axError) }
   if let treeResult {
     probe.observation["visitedCount"] = treeResult.visitedCount
@@ -718,8 +724,14 @@ struct WindowWaitState {
   } else if branches.count == 1, branches[0].predicate.isElementKind, baseWindow != nil {
     probe.observation["element"] = nullable(lastRefBlocking?.fields)
   }
-  if let urlRes = cachedBrowserURL, urlRes.truncated {
-    for reason in urlRes.truncatedReasons { truncation.record(reason) }
+  if let urlRes = cachedBrowserURL {
+    if state.isStep, !urlRes.timedOut {
+      probe.observation["url"] = nullable(urlRes.url)
+      probe.observation["urlSource"] = urlRes.source
+    }
+    if urlRes.truncated {
+      for reason in urlRes.truncatedReasons { truncation.record(reason) }
+    }
   }
   if probe.timedOut {
     truncation.record(.timeout)
@@ -849,134 +861,180 @@ func nextWaitPoll(
   return next
 }
 
-@MainActor func waitFor(
-  _ p: Object, _ store: SnapshotStore, barrier: RPCQueue.Barrier = RPCQueue.Barrier()
-) async throws -> Object {
-  guard let condition = p["condition"] as? Object else {
-    throw RPCError(.invalidArgument, "Expected condition object.")
-  }
-  let parsed = try ParsedWaitCondition(condition)
-  let savePath = try parsed.validateCaptureArgs(p)
+struct WaitPlan {
+  let parsed: ParsedWaitCondition
+  let snapshots: ResolvedWaitSnapshots
+  let surface: SurfaceScope?
+  let timeoutMs: Int
+  let interval: Duration
+  let explicitInterval: Bool
 
-  var target = p
-  if savePath != nil { target["screenshot"] = true }
-  let resolvedContext = try resolveWaitSnapshots(p, parsed: parsed, store: store)
-  let scope = resolvedContext.scope
-  let pinnedSnapshot = resolvedContext.pinnedSnapshot
-  let resolvedBranches = resolvedContext.branches
-
-  let surface = scope.flatMap(SurfaceScope.init(rawValue:))
-  if let surface {
-    try parsed.validateSurfaceScope(surface, target: target)
-    try requireAX()
-  } else if scope != nil && scope != "window" {
-    throw RPCError(.invalidArgument, "Unknown wait scope.")
+  init(_ p: Object, store: SnapshotStore, batchTarget: Object? = nil, priorWindow: WindowSnapshot? = nil)
+    throws
+  {
+    try p.validateInteger("timeoutMs", in: 1...600_000)
+    try p.validateInteger("intervalMs", in: 50...5000)
+    timeoutMs = try p.int("timeoutMs", 10_000)
+    explicitInterval = p["intervalMs"] != nil
+    interval = .milliseconds(try p.int("intervalMs", 150))
+    guard let condition = p["condition"] as? Object else {
+      throw RPCError(.invalidArgument, "Expected condition object.")
+    }
+    parsed = try ParsedWaitCondition(condition)
+    let target = batchTarget ?? p
+    snapshots = try resolveWaitSnapshots(target, parsed: parsed, store: store)
+    surface = snapshots.scope.flatMap(SurfaceScope.init(rawValue:))
+    if let surface {
+      try parsed.validateSurfaceScope(surface, target: target)
+    } else if snapshots.scope != nil && snapshots.scope != "window" {
+      throw RPCError(.invalidArgument, "Unknown wait scope.")
+    }
+    guard batchTarget != nil else { return }
+    if let snapshot = snapshots.pinnedSnapshot {
+      guard target["windowTitle"] == nil else {
+        throw RPCError(.invalidArgument, "windowTitle cannot be combined with condition.snapshotId.")
+      }
+      try snapshot.validatePreDispatchTarget(target: target, priorWindow: priorWindow, pinned: nil)
+      if let app = target["app"], priorWindow == nil {
+        _ = try Discovery().resolveApp(["app": app, "pid": snapshot.pid])
+      }
+    } else if surface == nil && target["windowId"] == nil && target["pid"] == nil && target["app"] == nil {
+      throw RPCError(.invalidArgument, "A wait step requires windowId, pid, app or a snapshot.")
+    }
   }
-  if let s = pinnedSnapshot, target["windowId"] == nil {
+
+  // An absence match may have no live window. Keep its snapshot's identity for later steps
+  // instead of falling back to whichever document is now the only one in the app.
+  func advanceTarget(_ target: inout Object, pinned: NativeWindow? = nil) {
+    guard let id = pinned?.id ?? snapshots.pinnedSnapshot?.windowId else { return }
+    target["windowId"] = id
+    target["pid"] = pinned?.pid ?? snapshots.pinnedSnapshot?.pid
+  }
+
+  @MainActor func runStep(
+    target: Object, pinned: inout NativeWindow?, requestDeadline: DispatchTime?, details: inout Object,
+    resolveWindow: ((Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil
+  ) async throws {
+    try snapshots.pinnedSnapshot?.validatePreDispatchTarget(
+      target: target, priorWindow: nil, pinned: pinned)
+    var params = target.filter {
+      ["app", "pid", "windowId", "windowTitle", "windowTitleMatchMode"].contains($0.key)
+    }
+    params["includeAx"] = false
+    var state = WindowWaitState(identity: pinned, expectedSnapshot: snapshots.pinnedSnapshot, isStep: true)
+    let start = ContinuousClock.now
+    let probe = try await waitForMatch(
+      self, target: &params, state: &state, start: start, barrier: nil,
+      requestDeadline: browserScanDeadline(from: requestDeadline), resolveWindow: resolveWindow)
+    pinned = state.identity
+    details = [
+      "matched": probe.matched, "elapsedMs": elapsedMilliseconds(since: start),
+      "observation": probe.stepObservation,
+    ]
+    guard probe.matched else {
+      details["timedOut"] = true
+      throw RPCError(.verificationFailed, "Timed out waiting for the expected condition.")
+    }
+    if parsed.isAnyOf { details["matchedIndex"] = probe.matchedIndex }
+  }
+}
+
+private extension WaitProbe {
+  var stepObservation: Object {
+    // Return the actual witness, not an unretained ref, a full AX tree or an echoed predicate.
+    func preview(_ value: Any?) -> Any? {
+      guard let text = value as? String else { return value }
+      let clipped = truncatedUTF16(text, limit: 200)
+      return clipped.truncated ? clipped.text + "…" : text
+    }
+    var result: Object = [:]
+    for key in ["scope", "url", "urlSource", "visitedCount", "truncated", "truncatedReasons"] {
+      result[key] = preview(observation[key])
+    }
+    for (key, fields) in [
+      ("window", ["windowId", "pid", "role", "title", "document", "parentWindowId"]),
+      ("element", ["role", "title", "description", "identifier", "value", "enabled"]),
+    ] {
+      if let record = observation[key] as? Object {
+        var selected: Object = [:]
+        for field in fields where !(record[field] is NSNull) { selected[field] = preview(record[field]) }
+        result[key] = selected
+      } else if observation[key] is NSNull {
+        result[key] = NSNull()
+      }
+    }
+    if case .change(_, let pending) = postMatch, let diff = pending.fields["diff"] as? Object {
+      var counts: Object = [:]
+      for key in ["added", "changed", "removed"] {
+        counts[key] = (diff[key] as? [Object])?.count
+      }
+      if diff["removalsUnknown"] as? Bool == true { counts["removed"] = NSNull() }
+      result["diff"] = counts
+    }
+    return result
+  }
+}
+
+private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 {
+  let duration = start.duration(to: .now).components
+  return duration.seconds * 1000 + duration.attoseconds / 1_000_000_000_000_000
+}
+
+@MainActor private func waitForMatch(
+  _ plan: WaitPlan, target: inout Object, state: inout WindowWaitState,
+  start: ContinuousClock.Instant, barrier: RPCQueue.Barrier?,
+  requestDeadline: ContinuousClock.Instant? = nil,
+  resolveWindow: ((Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil
+) async throws -> WaitProbe {
+  if plan.surface != nil { try requireAX() }
+  if let s = plan.snapshots.pinnedSnapshot, target["windowId"] == nil {
     target["windowId"] = s.windowId
     if target["pid"] == nil { target["pid"] = s.pid }
   }
-
+  let resolvedBranches = plan.snapshots.branches
   let clock = ContinuousClock()
-  let start = clock.now
-  let timeout = try p.int("timeoutMs", 10_000)
-  let explicitInterval = p["intervalMs"] != nil
-  let interval = Duration.milliseconds(max(50, try p.int("intervalMs", 150)))
-  guard timeout >= 0 else { throw RPCError(.invalidArgument, "Negative timeout.") }
-  let deadline = start.advanced(by: .milliseconds(timeout))
-  let scanDeadline = timeout > 0 ? deadline : nil
+  let end = start.advanced(by: .milliseconds(plan.timeoutMs))
+  let deadline = min(end, requestDeadline ?? end)
   let wake = AXWake()
   defer { wake.invalidate() }
-  var windowState = WindowWaitState()
   var nextEventProbe: ContinuousClock.Instant?
   var idleSince = start
 
+  func readProbe() async throws -> WaitProbe {
+    try Task.checkCancellation()
+    if let surface = plan.surface {
+      return try await AXWorker.run { [target] in
+        try surfaceWaitProbe(surface, target: target, branches: resolvedBranches, deadline: deadline)
+      }
+    }
+    return try await windowWaitProbe(
+      target: &target, branches: resolvedBranches, state: &state, deadline: deadline,
+      resolveWindow: resolveWindow)
+  }
+
+  var probe = WaitProbe()
   while true {
     try Task.checkCancellation()
     let revision = wake.revision
-    var probe: WaitProbe = try await barrier.withSharedRead {
-      try Task.checkCancellation()
-      if let surface {
-        return try await AXWorker.run { [target] in
-          try surfaceWaitProbe(
-            surface, target: target, branches: resolvedBranches, deadline: scanDeadline)
-        }
+    if clock.now >= deadline {
+      // The final wake can be the deadline itself. Preserve the last actual observation.
+      probe.timedOut = true
+    } else if let barrier {
+      if let fresh = try await barrier.withSharedRead(until: deadline, readProbe) {
+        probe = fresh
+      } else {
+        try Task.checkCancellation()
+        probe.timedOut = true
       }
-      return try await windowWaitProbe(
-        target: &target, branches: resolvedBranches, state: &windowState, deadline: scanDeadline)
+    } else {
+      // An act request already owns the exclusive lease; re-entering it would deadlock.
+      probe = try await readProbe()
     }
     let probeNow = clock.now
     if probe.settle(
-      deadline: scanDeadline, waitEnd: deadline, now: probeNow, isAnyOf: parsed.isAnyOf)
+      deadline: deadline, waitEnd: deadline, now: probeNow, isAnyOf: plan.parsed.isAnyOf)
     {
-      if probe.matched, let postMatch = probe.postMatch {
-        try await barrier.withSharedRead {
-          try Task.checkCancellation()
-          switch postMatch {
-          case .surface(let scope, let observeParams, let scan, let element):
-            do {
-              let surface: SurfaceObservation
-              if let scan { surface = scan }
-              else { surface = try await scanSurfaceAsync(scope, observeParams) }
-              let fresh = try await surface.observationWithCapture(observeParams)
-              try probe.attach(fresh, element: element, store: store)
-            } catch is CancellationError {
-              throw CancellationError()
-            } catch { probe.observation["error"] = errorFor(error).json }
-          case .change(let window, var pending):
-            if try target.flag("screenshot") || target.flag("ocr") {
-              do {
-                pending.attachScreenshot(try await screenshot(target, window))
-              } catch is CancellationError {
-                throw CancellationError()
-              } catch { pending.fields["error"] = errorFor(error).json }
-            }
-            try probe.attachChange(pending, target: target, store: store)
-          case .window(let window, let baseTarget, let childRole, let element):
-            do {
-              var observeTarget = baseTarget
-              observeTarget.removeValue(forKey: "timeoutMs")
-              if childRole != nil {
-                observeTarget["windowId"] = window.id
-                observeTarget["pid"] = window.pid
-              }
-              let pending: PendingObservation
-              if try canReuseWindowScan(observeTarget) {
-                pending = try await snapshot(
-                  observeTarget, window, waitPrefix: probe.waitPrefix).withAXText()
-              } else {
-                pending = try await observe(observeTarget, store, pinned: window)
-              }
-              try probe.attach(pending, element: element, store: store)
-            } catch is CancellationError {
-              throw CancellationError()
-            } catch { probe.observation["error"] = errorFor(error).json }
-          }
-        }
-      }
-      let finishedNow = clock.now
-      let duration = start.duration(to: finishedNow).components
-      var observation = probe.observation
-      let capturedScreenshot = observation.removeValue(forKey: "screenshot")
-      var result: Object = [
-        "matched": probe.matched, "observation": observation,
-        "elapsedMs": duration.seconds * 1000 + duration.attoseconds / 1_000_000_000_000_000,
-      ]
-      if parsed.isAnyOf {
-        if probe.matched, let matchedIndex = probe.matchedIndex {
-          result["matchedIndex"] = matchedIndex
-          result["matchedCondition"] = resolvedBranches[matchedIndex].raw
-        } else {
-          result["timedOut"] = true
-        }
-      }
-      result["screenshot"] = capturedScreenshot
-      result["axText"] = observation["axText"]
-      if let error = observation["error"] {
-        result["isError"] = true
-        result["error"] = error
-      }
-      return result
+      return probe
     }
     var added = wake.setWatches(probe.watches)
     if probe.watchLifecycle {
@@ -990,14 +1048,92 @@ func nextWaitPoll(
     }
     let nextPoll = nextWaitPoll(
       after: probeNow, idleSince: idleSince, deadline: deadline,
-      interval: interval, explicitInterval: explicitInterval,
+      interval: plan.interval, explicitInterval: plan.explicitInterval,
       hasAXWatches: wake.hasInstalledWatches, branches: resolvedBranches)
     try await wake.wait(after: revision, notBefore: nextEventProbe, until: nextPoll)
     if wake.revision != revision {
       idleSince = clock.now
-      nextEventProbe = idleSince + interval
+      nextEventProbe = idleSince + plan.interval
     } else {
       nextEventProbe = nil
     }
   }
+}
+
+@MainActor func waitFor(
+  _ p: Object, _ store: SnapshotStore, barrier: RPCQueue.Barrier
+) async throws -> Object {
+  let plan = try WaitPlan(p, store: store)
+  var target = p
+  if try plan.parsed.validateCaptureArgs(p) != nil { target["screenshot"] = true }
+  let start = ContinuousClock.now
+  var state = WindowWaitState()
+  var probe = try await waitForMatch(
+    plan, target: &target, state: &state, start: start, barrier: barrier)
+  if probe.matched, let postMatch = probe.postMatch {
+    try await barrier.withSharedRead {
+      try Task.checkCancellation()
+      switch postMatch {
+      case .surface(let scope, let observeParams, let scan, let element):
+        do {
+          let surface: SurfaceObservation
+          if let scan { surface = scan }
+          else { surface = try await scanSurfaceAsync(scope, observeParams) }
+          let fresh = try await surface.observationWithCapture(observeParams)
+          try probe.attach(fresh, element: element, store: store)
+        } catch is CancellationError {
+          throw CancellationError()
+        } catch { probe.observation["error"] = errorFor(error).json }
+      case .change(let window, var pending):
+        if try target.flag("screenshot") || target.flag("ocr") {
+          do {
+            pending.attachScreenshot(try await screenshot(target, window))
+          } catch is CancellationError {
+            throw CancellationError()
+          } catch { pending.fields["error"] = errorFor(error).json }
+        }
+        try probe.attachChange(pending, target: target, store: store)
+      case .window(let window, let baseTarget, let childRole, let element):
+        do {
+          var observeTarget = baseTarget
+          observeTarget.removeValue(forKey: "timeoutMs")
+          if childRole != nil {
+            observeTarget["windowId"] = window.id
+            observeTarget["pid"] = window.pid
+          }
+          let pending: PendingObservation
+          if try canReuseWindowScan(observeTarget) {
+            pending = try await snapshot(
+              observeTarget, window, waitPrefix: probe.waitPrefix).withAXText()
+          } else {
+            pending = try await observe(observeTarget, store, pinned: window)
+          }
+          try probe.attach(pending, element: element, store: store)
+        } catch is CancellationError {
+          throw CancellationError()
+        } catch { probe.observation["error"] = errorFor(error).json }
+      }
+    }
+  }
+  var observation = probe.observation
+  let capturedScreenshot = observation.removeValue(forKey: "screenshot")
+  var result: Object = [
+    "matched": probe.matched, "observation": observation,
+    "elapsedMs": elapsedMilliseconds(since: start),
+  ]
+  if plan.parsed.isAnyOf {
+    if probe.matched, let matchedIndex = probe.matchedIndex {
+      result["matchedIndex"] = matchedIndex
+      result["matchedCondition"] = plan.snapshots.branches[matchedIndex].raw
+    } else {
+      result["timedOut"] = true
+    }
+  }
+  result["screenshot"] = capturedScreenshot
+  result["axText"] = observation["axText"]
+  if let error = observation["error"] {
+    result["isError"] = true
+    result["error"] = error
+  }
+  return result
 }

@@ -6,10 +6,12 @@ import Carbon.HIToolbox
     try await SetValueTest.run()
     try await WaitConditionsTest.run()
     try await checkPermissionPrompts()
+    try checkApplicationURLs()
     try await checkInputRouting()
     try await checkShortcutCancellation()
     checkDisplayRects()
     checkWindowVisibility()
+    try checkInactiveWindowHandles()
     checkFocusSampling()
     checkAXLines()
     try checkElementProcessPins()
@@ -118,6 +120,109 @@ import Carbon.HIToolbox
     let combined = discovery.cgOnlyWindows(
       apps: [app], existingWindowIds: [8, 17], includeOffSpace: true, unavailablePids: [pid])
     precondition(combined.map { $0["windowId"] as? CGWindowID } == [1, 2, 12])
+  }
+
+  private static func checkInactiveWindowHandles() throws {
+    let pid = getpid(), app = NativeApp(pid: pid)
+    let birth = try processBirthToken(pid: pid)
+    let a = AXUIElementCreateApplication(pid), b = AXUIElementCreateSystemWide()
+    let frame = CGRect(x: 0, y: 0, width: 300, height: 180)
+    func entry(_ id: CGWindowID, owner: pid_t = getpid()) -> CGEntry {
+      CGEntry(id: id, pid: owner, frame: frame, layer: 0, zOrder: nil, onScreen: id == 2, name: nil)
+    }
+    func window(_ el: AXUIElement, _ cg: CGEntry, _ title: String, role: String = kAXWindowRole)
+      -> NativeWindow
+    {
+      NativeWindow(
+        app: app, birth: birth, el: el, id: cg.id, cg: cg, role: role, title: title, document: nil,
+        frame: frame, minimized: false, focused: cg.onScreen, main: cg.onScreen,
+        parentWindowId: nil, parentEl: nil, isOnDisplay: true)
+    }
+    let original = window(a, entry(1), "Original"), visible = window(b, entry(2), "Visible")
+    var handles = WindowHandles(pid: pid, birth: birth)
+    precondition(!handles.remember(window(a, entry(3), "Dialog", role: kAXSheetRole)))
+    precondition(!handles.remember(window(a, entry(3, owner: pid + 1), "Foreign")))
+    precondition(handles.remember(original) && !handles.remember(original))
+    precondition(handles.remember(visible))
+    let unavailable = RPCError(.actionFailed, "Window unavailable", axError: .cannotComplete)
+    let listed = try handles.missing(from: [], entries: [entry(1), entry(2)], birth: birth, lookup: .listing) { el in
+      if el == a { throw unavailable }
+      return (pid, 2, kAXWindowRole)
+    }
+    precondition(listed.count == 1 && listed[0].0 == b)
+    let parentLookup = WindowHandles.Lookup.target(id: 1, hasTitle: false, includeChildren: true)
+    precondition(parentLookup == .parent(1))
+    precondition(WindowHandles.Lookup.target(id: 1, hasTitle: true, includeChildren: true) == parentLookup)
+    precondition(WindowHandles.Lookup.target(id: nil, hasTitle: false, includeChildren: true) == nil)
+    let parents = handles.missing(from: [], entries: [entry(1), entry(2)], birth: birth, lookup: parentLookup) { el in
+      precondition(el == a, "A sibling must not participate in a pinned child inventory")
+      return (pid, 1, kAXWindowRole)
+    }
+    precondition(parents.count == 1 && parents[0].1.id == 1)
+    do {
+      _ = try handles.missing(from: [visible], entries: [entry(1)], birth: birth, lookup: .title) { _ in
+        throw unavailable
+      }
+      preconditionFailure("Unreadable is neither absent nor proof of a unique match")
+    } catch let error as RPCError { precondition(error.isTransientAXReadFailure) }
+    do {
+      _ = try handles.missing(from: [visible], entries: [entry(1)], birth: birth, lookup: .listing) { _ in
+        throw CancellationError()
+      }
+      preconditionFailure("Off-Space inventory swallowed cancellation")
+    } catch is CancellationError {}
+    func absent(_ entries: [CGEntry], process: String, current: [NativeWindow] = [visible]) -> Bool {
+      handles.missing(from: current, entries: entries, birth: process) { _ in
+        preconditionFailure("Must not query a live, absent, or recycled window")
+      }.isEmpty
+    }
+    precondition(absent([entry(1), entry(2)], process: birth, current: [original, visible]))
+    precondition(absent([entry(2), entry(3)], process: birth))
+    precondition(absent([entry(1, owner: pid + 1)], process: birth))
+    precondition(absent([entry(1)], process: "new process"))
+    for invalid in [(pid + 1, CGWindowID(1), kAXWindowRole), (pid, 3, kAXWindowRole), (pid, 1, kAXSheetRole)] {
+      precondition(handles.missing(from: [visible], entries: [entry(1)], birth: birth) { _ in invalid }.isEmpty)
+    }
+
+    let recovered = handles.missing(from: [visible], entries: [entry(1), entry(2)], birth: birth) { el in
+      precondition(el == a)
+      return (pid, 1, kAXWindowRole)
+    }.map { window($0, $1, "Renamed") }
+    precondition(recovered.count == 1 && sameWindow(recovered[0], original))
+    precondition(recovered[0].visibility == .offSpace && recovered[0].json["axAccessible"] as? Bool == true)
+    let discovery = Discovery(inventory: [], displays: [])
+    func select(_ target: Object, sibling: NativeWindow) throws -> NativeWindow {
+      try discovery.resolveWindow(target, inventory: .init(
+        targets: [app], windows: [.success([sibling] + recovered)], pinned: nil))
+    }
+    let named: Object = ["pid": pid, "windowTitle": "Renamed"]
+    let byTitle = try select(named, sibling: visible)
+    let byID = try select(["windowId": 1], sibling: visible)
+    precondition(sameWindow(byTitle, original) && sameWindow(byID, original))
+    do {
+      _ = try select(named, sibling: window(b, entry(2), "Renamed"))
+      preconditionFailure("A matching inactive tab must count toward ambiguity")
+    } catch let error as RPCError { precondition(error.code == .ambiguousTarget) }
+    handles.forget(a)
+    precondition(absent([entry(1), entry(2)], process: birth))
+    precondition(handles.elements.count == 1 && handles.elements[2] == b)
+    precondition(handles.remember(window(b, entry(1), "Moved")))
+    handles.forget(a)  // A late close for A must not drop B at A's old ID.
+    precondition(handles.elements.count == 1 && handles.elements[1] == b)
+
+    // A creation event can be the only opportunity to see a window before the
+    // next tab opens. It still needs a live WindowServer owner on lookup.
+    handles.forget(b)
+    precondition(!handles.remember(a, id: 3, birth: "prior process"))
+    precondition(handles.remember(a, id: 3, birth: birth))
+    precondition(!handles.remember(a, id: 3, birth: birth))
+    precondition(absent([entry(3, owner: pid + 1)], process: birth))
+    let created = handles.missing(from: [visible], entries: [entry(3)], birth: birth) { _ in
+      (pid, 3, kAXWindowRole)
+    }
+    precondition(created.count == 1 && created[0].0 == a && created[0].1.id == 3)
+    handles.forget(a)
+    precondition(absent([entry(3)], process: birth))
   }
 
   private static func checkFocusSampling() {
@@ -266,6 +371,24 @@ import Carbon.HIToolbox
       }
     }
     print("Passed offline first-use permission checks")
+  }
+
+  private static func checkApplicationURLs() throws {
+    // Exercise the fallback directly, even when one of these apps is already running.
+    for (name, id) in [
+      ("Calculator", "com.apple.calculator"), ("Archive Utility", "com.apple.archiveutility"),
+      ("System Preferences", "com.apple.systempreferences"), ("Siri", "com.apple.Siri"),
+    ] {
+      guard let expected = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
+        preconditionFailure("Missing system application: \(id)")
+      }
+      precondition(installedApplicationURL(name) == expected, name)
+      precondition(installedApplicationURL(id) == expected, id)
+      let path = try applicationURL(expected.path)
+      precondition(path == expected)
+    }
+    precondition(installedApplicationURL("calculator.app") == installedApplicationURL("Calculator"))
+    precondition(installedApplicationURL("Calculat*r") == nil)
   }
 
   @MainActor private static func checkInputRouting() async throws {
@@ -708,23 +831,25 @@ import Carbon.HIToolbox
       ("scroll", ["type": "scroll", "x": 10, "y": 10, "deltaY": -20]),
       ("open_url", ["type": "open_url", "url": "https://example.com", "windowId": 202]),
     ]
-    let foldedTarget = try GlobalAction.preflightTarget(for: mixedActions, baseTarget: dispatchTarget)
+    let foldedTarget = try GlobalAction.preflightTarget(
+      for: mixedActions, baseTarget: dispatchTarget, store: store).target
     precondition(foldedTarget["windowId"] as? CGWindowID == 202)
     let down: (String, Object) = ("mouse_down", ["x": 10, "y": 20])
     let pinnedURL = mixedActions[1]
     for ref in [["ocr": "Drop"], ["text": "Drop"]] {
       let up: (String, Object) = ("mouse_up", ["ref": ref])
       expectRPCError(.invalidArgument, "a later open_url cannot target an earlier live ref") {
-        _ = try GlobalAction.preflightTarget(for: [down, up, pinnedURL], baseTarget: [:])
+        _ = try GlobalAction.preflightTarget(for: [down, up, pinnedURL], baseTarget: [:], store: store)
       }
-      let earlier = try GlobalAction.preflightTarget(for: [pinnedURL, up], baseTarget: [:])
+      let earlier = try GlobalAction.preflightTarget(for: [pinnedURL, up], baseTarget: [:], store: store).target
       precondition(earlier["windowId"] as? CGWindowID == 202)
       for target: Object in [["windowId": 202], ["pid": remotePid], ["app": "Test"], ["snapshotId": snapB]] {
-        _ = try GlobalAction.preflightTarget(for: [up], baseTarget: target)
+        _ = try GlobalAction.preflightTarget(for: [up], baseTarget: target, store: store)
       }
     }
     _ = try GlobalAction.preflightTarget(
-      for: [down, ("mouse_up", ["x": 10, "y": 20]), ("key", ["key": "escape"])], baseTarget: [:])
+      for: [down, ("mouse_up", ["x": 10, "y": 20]), ("key", ["key": "escape"])],
+      baseTarget: [:], store: store)
     let matchingBaselineParams: Object = [
       "pid": remotePid, "observeOptions": ["diffFromSnapshotId": snapB],
     ]
@@ -819,7 +944,7 @@ import Carbon.HIToolbox
     expectRPCError(.invalidArgument, "conflicting open_url.windowId vs batch windowId") {
       _ = try GlobalAction.preflightTarget(
         for: [("open_url", ["type": "open_url", "url": "https://example.com", "windowId": 202])],
-        baseTarget: ["windowId": 101])
+        baseTarget: ["windowId": 101], store: store)
     }
     print("Passed pre-dispatch act validation: refs, diff baseline identity, and snapshot target")
   }

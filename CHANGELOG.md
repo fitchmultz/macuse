@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Read a field’s full nonsecure Accessibility value with `read_text` and wait for a condition between `macuse_act` steps with `wait`. A timeout stops the batch without undoing earlier actions. In Pi, one codemode script can transform text and verify it in another app without keystrokes or the clipboard.
+- Target a previously seen document window by title or ID after a tab switch. Macuse rechecks that the window is still accessible and matches without switching tabs.
 - Target a named window directly in `macuse_act`, `macuse_observe` and `macuse_wait` with `app` or `pid` plus `windowTitle`. No need to list windows first. The selection stays on that window if its title changes.
 
 - Click a visible label even when the app exposes no Accessibility control. Use `ref: { ocr: "Continue" }` on a window pointer action. Macuse waits for a unique match and looks again for each step, so a moving target needs no saved coordinates. This uses Screen Recording.
