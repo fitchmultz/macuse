@@ -1953,6 +1953,20 @@ import Carbon.HIToolbox
       on: screens, readFrame: { current }, canSet: { $0 == kAXPositionAttribute }, write: write)
     precondition(writes == [kAXPositionAttribute] && current.size == secondary.visibleFrame.size)
     precondition(current.origin == CGPoint(x: 80, y: 63))
+    let wide = center.frame(in: primary.visibleFrame, currentSize: CGSize(width: 1600, height: 600))
+    precondition(wide == CGRect(x: 0, y: 138, width: 1440, height: 600))
+    let tall = center.frame(in: primary.visibleFrame, currentSize: CGSize(width: 900, height: 1000))
+    precondition(tall == CGRect(x: 270, y: 24, width: 900, height: 828))
+    let larger = DisplayArea(
+      display: ActiveDisplay(id: 3, bounds: CGRect(x: 1440, y: 0, width: 1920, height: 1200)),
+      visibleFrame: CGRect(x: 1440, y: 24, width: 1920, height: 1176), scaleFactor: 1, isMain: false)
+    current = CGRect(x: 1600, y: 100, width: 1600, height: 1000)
+    precondition(center.frame(in: visible, currentSize: current.size) == visible)
+    writes.removeAll()
+    let fitted = try center.apply(
+      on: [primary, larger], readFrame: { current }, canSet: { _ in true }, write: write)
+    precondition(current == primary.visibleFrame && fitted["verified"] as? Bool == true)
+    precondition(writes == [kAXSizeAttribute, kAXPositionAttribute])
     writes.removeAll()
     expectRPCError(.targetNotFound, "off-display window needs an explicit destination") {
       _ = try fill.apply(

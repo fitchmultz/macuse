@@ -61,10 +61,16 @@ struct WindowTile {
     case .top, .topLeft, .topRight: return top
     case .bottom, .bottomLeft, .bottomRight: return bottom
     case .center:
+      let size = CGSize(
+        width: min(currentSize.width, visible.width), height: min(currentSize.height, visible.height))
+      // A fractional work area may not have room for a whole-point origin.
+      func centered(_ start: CGFloat, space: CGFloat) -> CGFloat {
+        min(max((start + space / 2).rounded(), start), start + space)
+      }
       let origin = CGPoint(
-        x: (visible.midX - currentSize.width / 2).rounded(),
-        y: (visible.midY - currentSize.height / 2).rounded())
-      return CGRect(origin: origin, size: currentSize)
+        x: centered(visible.minX, space: visible.width - size.width),
+        y: centered(visible.minY, space: visible.height - size.height))
+      return CGRect(origin: origin, size: size)
     case .left, .right, .fill: return column
     }
   }
