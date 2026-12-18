@@ -94,13 +94,26 @@ const withinLabel = (selector: Evidence | undefined): string => {
   return scope === "" ? "" : `in ${scope}`;
 };
 
-const namedRowLabel = (rows: unknown[]): string => {
-  const named = rows.find(isRecord);
-  if (named === undefined) {
+const rowSelectionLabel = (rows: unknown[]): string => {
+  const shown: Evidence[] = [];
+  for (const row of rows) {
+    if (isRecord(row) && (shown.length === 0 || row.index !== undefined)) {
+      shown.push(row);
+    }
+    if (shown.length === 2) {
+      break;
+    }
+  }
+  if (shown.length === 0) {
     return "";
   }
-  const others = rows.length > 1 ? ` +${rows.length - 1}` : "";
-  return `${selectorLabel(named)}${others}`;
+  const labels = shown.map((row) => {
+    const index = numberField(row, "index");
+    const guard = selectorLabel(row);
+    return index === undefined ? guard : [`index ${index}`, guard].filter(Boolean).join(" ");
+  });
+  const others = rows.length > shown.length ? ` +${rows.length - shown.length}` : "";
+  return `${labels.join(", ")}${others}`;
 };
 
 const actionContext = (action: Evidence | undefined): string => {
@@ -123,7 +136,7 @@ const actionContext = (action: Evidence | undefined): string => {
       .filter(Boolean)
       .join(" ");
   }
-  const row = namedRowLabel(arrayField(action, "rowRefs"));
+  const row = rowSelectionLabel(arrayField(action, "rowRefs"));
   return [row, target === "" ? "" : `on ${target}`, scope].filter(Boolean).join(" ");
 };
 

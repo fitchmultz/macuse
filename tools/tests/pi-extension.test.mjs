@@ -764,6 +764,24 @@ nodeTest("scoped controls, waits and named rows distinguish target and enclosing
   }
 });
 
+nodeTest("row selections show zero-based positions and optional label guards", () => {
+  const action = {
+    type: "select_rows",
+    ref: "e7",
+    rowRefs: [{ index: 0 }, { index: 749, text: "Staging" }],
+  };
+  for (const expanded of [false, true]) {
+    const card = renderCard("macuse_act", { action }, undefined, { expanded, width: 120 });
+    assert.match(card, /select_rows \(2 rows\) index 0, index 749 exact:"Staging" on e7/u);
+    const rowRefs = [{ text: "Dev" }, "e9", { index: 5, text: "Prod", matchMode: "prefix" }];
+    const mixed = renderCard("macuse_act", { action: { ...action, rowRefs } }, undefined, {
+      expanded,
+      width: 120,
+    });
+    assert.match(mixed, /exact:"Dev", index 5 prefix:"Prod" \+1 on e7/u);
+  }
+});
+
 nodeTest("expanded wait evidence bounds even a long matched row label", () => {
   const matchedCondition = {
     kind: "element_present",
