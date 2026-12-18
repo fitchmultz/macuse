@@ -632,6 +632,12 @@ export function runPage(step) {
           "One full record exceeds the browser reply limit. Narrow the query or read paged text with format:text.",
         );
       }
+      if (units < 0) {
+        throw new PageError(
+          "action_failed",
+          "First record exceeds the default page size. Set count:1 to read it whole, or narrow the query or CSS scope.",
+        );
+      }
       return bytes >= 0;
     };
   }
