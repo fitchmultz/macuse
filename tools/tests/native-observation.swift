@@ -374,16 +374,20 @@ import Carbon.HIToolbox
   }
 
   private static func checkApplicationURLs() throws {
-    // Exercise the nonrunning lookup directly, even when Calculator happens to be open.
-    let id = "com.apple.calculator"
-    guard let expected = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
-      preconditionFailure("Missing system Calculator")
+    // Exercise the fallback directly, even when one of these apps is already running.
+    for (name, id) in [
+      ("Calculator", "com.apple.calculator"), ("Archive Utility", "com.apple.archiveutility"),
+      ("System Preferences", "com.apple.systempreferences"), ("Siri", "com.apple.Siri"),
+    ] {
+      guard let expected = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
+        preconditionFailure("Missing system application: \(id)")
+      }
+      precondition(installedApplicationURL(name) == expected, name)
+      precondition(installedApplicationURL(id) == expected, id)
+      let path = try applicationURL(expected.path)
+      precondition(path == expected)
     }
-    for selector in [id, "Calculator", "calculator.app"] {
-      precondition(installedApplicationURL(selector) == expected, selector)
-    }
-    let path = try applicationURL(expected.path)
-    precondition(path == expected)
+    precondition(installedApplicationURL("calculator.app") == installedApplicationURL("Calculator"))
     precondition(installedApplicationURL("Calculat*r") == nil)
   }
 

@@ -1558,27 +1558,8 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
 
 func installedApplicationURL(_ selector: String) -> URL? {
   let ws = NSWorkspace.shared
-  if let url = ws.urlForApplication(withBundleIdentifier: selector) { return url }
-
-  // Launch Services accepts bundle IDs, not bare names. Include the application directories
-  // explicitly so filename lookup also works when Spotlight indexing is disabled.
-  let name = selector.lowercased().hasSuffix(".app") ? selector : selector + ".app"
-  let expression = NSPredicate(format: "kMDItemFSName == %@", name).predicateFormat + "c"
-  guard let query = MDQueryCreate(nil, expression as CFString, nil, nil) else { return nil }
-  let roots = FileManager.default.urls(for: .applicationDirectory, in: .allDomainsMask)
-  MDQuerySetSearchScope(query, (roots + [kMDQueryScopeComputerIndexed as Any]) as CFArray, 0)
-  guard MDQueryExecute(query, CFOptionFlags(kMDQuerySynchronous.rawValue)) else { return nil }
-  for index in 0..<MDQueryGetResultCount(query) {
-    guard let raw = MDQueryGetResultAtIndex(query, index) else { continue }
-    let item = Unmanaged<MDItem>.fromOpaque(raw).takeUnretainedValue()
-    guard let path = MDItemCopyAttribute(item, kMDItemPath) as? String else { continue }
-    let url = URL(fileURLWithPath: path)
-    guard url.lastPathComponent.caseInsensitiveCompare(name) == .orderedSame,
-      let bundle = Bundle(url: url), bundle.executableURL != nil
-    else { continue }
-    return bundle.bundleIdentifier.flatMap(ws.urlForApplication(withBundleIdentifier:)) ?? url
-  }
-  return nil
+  return ws.urlForApplication(withBundleIdentifier: selector)
+    ?? MacuseApplicationPath(ws, selector).map { URL(fileURLWithPath: $0) }
 }
 
 func applicationURL(_ selector: String) throws -> URL {

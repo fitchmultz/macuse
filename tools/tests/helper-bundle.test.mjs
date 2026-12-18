@@ -49,13 +49,14 @@ nodeTest(
     await cp(new URL("../../lib/", import.meta.url), lib, { recursive: true });
     await mkdir(native);
 
-    // Use two small Swift inputs to exercise real compilation and signing without launching an app.
+    // Changing only the imported header must invalidate the cached binary.
+    await writeFile(
+      source,
+      "@main struct Main { static func main() { print(MACUSE_REVISION) } }\n",
+    );
     /** @param {number} revision */
     const writeRevision = (revision) =>
-      writeFile(
-        source,
-        `@main struct Main { static func main() { print("revision ${revision}") } }\n`,
-      );
+      writeFile(join(native, "ApplicationName.h"), `#define MACUSE_REVISION ${revision}\n`);
     const ensure = async () => {
       const { stdout } = await execute(
         process.execPath,
