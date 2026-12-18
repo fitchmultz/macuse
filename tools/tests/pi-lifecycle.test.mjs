@@ -461,6 +461,7 @@ async function checkDiscovery(dir, results, prefix) {
       { type: "read_text", ref, range: { location: 0, length: 3 } },
       { type: "read_text", ref, selectionOnly: true },
       { type: "find_text", ref, text: "Ada" },
+      { type: "find_text", ref, text: "Ada", start: 1, count: 2 },
       { type: "select_text", ref, text: "Ada", occurrence: 2 },
       { type: "select_text", ref, text: "Ada", occurrence: "last" },
       { type: "replace_text", ref, oldText: "Ada", newText: "Eve", occurrence: "all" },
@@ -481,6 +482,7 @@ async function checkDiscovery(dir, results, prefix) {
     step.text satisfies string | undefined;
     step.ranges?.[0] satisfies { location: number; length: number } | undefined;
     step.matchCount satisfies number | undefined;
+    step.hasMore satisfies boolean | undefined;
     step.selectedRange?.location satisfies number | undefined;
     step.replacedCount satisfies number | undefined;
     step.value satisfies string | number | boolean | undefined;
@@ -572,7 +574,7 @@ for (const prefix of ["", "mcp__fixture__"]) {
   });
 }
 
-nodeTest("Pi rejects fractional row positions and page sizes instead of rounding them", () => {
+nodeTest("Pi rejects fractional row and text match positions and page sizes", () => {
   const act = primaryTools.find((tool) => tool.name === "macuse_act");
   assert.ok(act);
   const tool = { ...act, parameters: act.inputSchema };
@@ -588,6 +590,13 @@ nodeTest("Pi rejects fractional row positions and page sizes instead of rounding
   }
   const input = { windowId: 7, action: { type: "read_rows", start: 0, count: 1 } };
   assert.deepEqual(validateToolArguments(tool, fauxToolCall(tool.name, input)), input);
+  const find = { type: "find_text", ref: { role: "AXTextArea" }, text: "Ada" };
+  for (const page of [{ start: 0.5 }, { count: 1.5 }]) {
+    const call = fauxToolCall(tool.name, { windowId: 7, action: { ...find, ...page } });
+    assert.throws(() => validateToolArguments(tool, call), /action\.(?:start|count)/u);
+  }
+  const countOnly = { windowId: 7, action: { ...find, count: 0 } };
+  assert.deepEqual(validateToolArguments(tool, fauxToolCall(tool.name, countOnly)), countOnly);
 });
 
 nodeTest("Pi codemode displays macuse images and receives structured errors", mac, async (t) => {

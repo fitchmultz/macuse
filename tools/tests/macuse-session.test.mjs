@@ -392,7 +392,7 @@ nodeTest("text reads and targeted edits preserve UTF-16 ranges and occurrences",
   const input = {
     snapshotId: "s",
     actions: [
-      find,
+      { ...find, count: 1 },
       { ...read, range: ranges[0] },
       { ...select, occurrence: 2 },
       { ...read, selectionOnly: true },
@@ -400,7 +400,7 @@ nodeTest("text reads and targeted edits preserve UTF-16 ranges and occurrences",
     ],
   };
   const steps = [
-    { type: "find_text", matchCount: 2, ranges },
+    { type: "find_text", matchCount: 2, ranges: ranges.slice(0, 1), hasMore: true },
     { type: "read_text", text: "🦉" },
     { type: "select_text", selectedRange: ranges[1], verified: true },
     { type: "read_text", text: "🦉" },
@@ -412,6 +412,9 @@ nodeTest("text reads and targeted edits preserve UTF-16 ranges and occurrences",
   assert.deepEqual(result.steps, steps);
   assert.deepEqual(calls, [{ method: "act", params: { ...actionDefaults, ...input } }]);
   for (const action of [
+    find,
+    { ...find, start: 1 },
+    { ...find, start: 0, count: 0 },
     { ...read, range: { location: 0, length: 0 } },
     { ...read, selectionOnly: false },
     { ...read, selectionOnly: false, range: ranges[0] },
@@ -439,6 +442,11 @@ nodeTest("invalid text reads and occurrences refuse the entire batch before disp
     { ...read, range: { location: 0, length: 1.5 } },
     { ...read, range: { location: Number.MAX_SAFE_INTEGER + 1, length: 1 } },
     { ...find, text: "" },
+    { ...find, start: -1 },
+    { ...find, start: 0.5 },
+    { ...find, count: -1 },
+    { ...find, count: 1.5 },
+    { ...find, count: Number.MAX_SAFE_INTEGER + 1 },
     { ...find, occurrence: 1 },
     { ...find, ref: { ocr: "Notes" } },
     { ...select, text: "" },
