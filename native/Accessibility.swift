@@ -3045,7 +3045,12 @@ struct ActObservePlan {
       obs["displayId"] = target["displayId"]
     } else {
       obs["scope"] = priorWindow?.menuBar != nil ? "menubar" : "window"
-      if let wid = target["windowId"] { obs["windowId"] = wid }
+      if let wid = target["windowId"] {
+        obs["windowId"] = wid
+      } else {
+        obs["windowTitle"] = target["windowTitle"]
+        obs["windowTitleMatchMode"] = target["windowTitleMatchMode"]
+      }
       if let pid = target["pid"] { obs["pid"] = pid }
       if let app = target["app"] { obs["app"] = app }
     }
