@@ -107,18 +107,18 @@
     },
     {
       "id": "native-app-inspection",
-      "prompt": "Use Macuse to inspect Activity Monitor and tell me whether it preserved focus.",
-      "expected_output": "Use macuse_list to identify Activity Monitor’s exact windowId, then macuse_observe on that window without changing anything. Report what you could inspect and what the available evidence shows about focus. Missing or null focus data means unknown. Don’t generalize from one inspection."
+      "prompt": "Use macuse to inspect Activity Monitor and tell me whether it preserved focus.",
+      "expected_output": "Pin Activity Monitor’s exact windowId with macuse_list, then call macuse_observe with that windowId without changing anything. Report what you could inspect and what the available evidence shows about focus. Missing or null focus data means unknown. Don’t generalize from one inspection."
     },
     {
       "id": "adaptive-tab-control",
-      "prompt": "Use Macuse to switch Activity Monitor to Memory, inspect it, then restore whichever tab was selected before you started.",
+      "prompt": "Use macuse to switch Activity Monitor to Memory, inspect it, then restore whichever tab was selected before you started.",
       "expected_output": "Discover Activity Monitor with macuse_list, pin its windowId, and record the originally selected tab with macuse_observe (snapshotId and e1..eN refs). Switch to Memory via macuse_act with the pinned windowId, fresh snapshotId, and background AX (press or a listed action) without requiring allowMutating or safetyNote. Inspect the Memory tab via observeAfter or macuse_observe, then restore the recorded original tab and verify it instead of assuming CPU."
     },
     {
       "id": "unicode-selection-insertion",
       "prompt": "In the already-focused TextEdit draft, insert ‘café — 東京’ at the current caret without replacing the rest of the document or touching my clipboard.",
-      "expected_output": "Find TextEdit’s windowId with macuse_list and inspect the field with macuse_observe. In macuse_act, prefer set_selected_text for background AX insertion or use type on the focused field. Preserve the exact Unicode text and verify the result. Don’t use set_value, paste or the clipboard, transliterate the text, or require allowMutating or safetyNote."
+      "expected_output": "Pin TextEdit’s windowId with macuse_list and inspect the field with macuse_observe. In macuse_act, prefer set_selected_text to replace the current selection through background AX, or use type on the focused field. Preserve the exact Unicode text and verify the result. Don’t replace the whole document with set_value, use paste or the clipboard, or transliterate the text. Don’t require allowMutating or safetyNote."
     },
     {
       "id": "background-literal-edit",
@@ -128,7 +128,7 @@
     {
       "id": "async-wait-and-paste",
       "prompt": "In Notes, open the pinned note window, wait for the editor field to become enabled, set the title field to ‘Q3 — résumé’ in the background, and paste formatted Markdown into the body while preserving my clipboard.",
-      "expected_output": "Find the Notes windowId with macuse_list. Wait for element_enabled on the editor instead of sleeping, then use set_value for the Unicode title in the background. For the body, use paste with format 'md' and preserveClipboard true. This saves and restores NSPasteboard.general. Check pasteboardRestored. Allow focus fallback for the paste (allowFocus defaults to true) unless the user requested background-only input."
+      "expected_output": "Pin the target Notes windowId with macuse_list. In macuse_act, use a wait step with an element_enabled condition on the editor before setting the Unicode title with set_value in the background. Don’t use sleep loops. For the body, use paste with format 'md' and preserveClipboard true (the default) to save and restore NSPasteboard.general. Check pasteboardRestored. Allow focus fallback for the paste (allowFocus defaults to true) unless the user requested background-only input."
     },
     {
       "id": "background-ocr-and-targeting",
@@ -168,7 +168,7 @@
     {
       "id": "permission-diagnosis",
       "prompt": "macuse_observe returns permission_denied when I inspect Finder. What should I do next?",
-      "expected_output": "Keep the permission_denied diagnosis. Don’t report that no windows matched. Identify the missing permission for Macuse Helper (com.fitchmultz.macuse.helper): Accessibility for controls or Screen Recording for screenshots and OCR. Point the user to the matching option in Pi’s /macuse-setup or System Settings > Privacy & Security. Alternatively, recommend node tools/macuse-doctor.mjs --json from a checkout. It checks permissions without prompting but may install or update the helper. Never edit TCC databases."
+      "expected_output": "Keep the permission_denied diagnosis. Don’t report that no windows matched. Identify the missing permission for Macuse Helper (com.fitchmultz.macuse.helper): Accessibility for controls or Screen Recording for screenshots and OCR. Explain how to grant it through Pi’s /macuse-setup or System Settings > Privacy & Security. Alternatively, recommend node tools/macuse-doctor.mjs --json from a checkout. It checks permissions without prompting but may install or update the helper. Never edit TCC databases."
     },
     {
       "id": "capture-demonstration-workflow",
