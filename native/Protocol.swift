@@ -55,6 +55,7 @@ struct RPCRequest {
   var isRead: Bool {
     switch method {
     case "ping", "list", "observe", "snapshot", "screenshot", "record_status": return true
+    case "browser_page": return (try? params.flag("mutating", true)) == false
     case "act":
       guard case .success(let steps) = actions else { return false }
       return steps.allSatisfy { isReadAction($0.0) }

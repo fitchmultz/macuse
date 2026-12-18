@@ -9,7 +9,11 @@ import type { ToolSpec } from "../lib/tools.mjs";
 import {
   addPreviewText,
   arrayField,
+  batchLabel,
   booleanField,
+  browserTabLines,
+  browserTarget,
+  callNote,
   captureLabel,
   clipInline,
   clipLiteralInline,
@@ -23,7 +27,10 @@ import {
   isRecord,
   numberField,
   ocrReceipt,
+  pageControlLabel,
   pageLabel,
+  pageReadLabel,
+  pageStepMetadata,
   rangeLabel,
   readRowsLabel,
   recordField,
@@ -53,6 +60,7 @@ const targetLabel = (target: Evidence | undefined): string => {
     clipInline(app ?? "", 42),
     pid === undefined ? "" : `PID ${pid}`,
     windowId === undefined ? "" : `window #${windowId}`,
+    browserTarget(target),
     title === undefined ? "" : `window ${mode}:${JSON.stringify(clipLiteralInline(title, 42))}`,
     displayId === undefined ? "" : `display #${displayId}`,
   ]
@@ -86,6 +94,12 @@ const actionContext = (action: Evidence | undefined): string => {
   const scope = withinLabel(ref);
   const target = stringField(action, "ref") ?? selectorLabel(ref);
   switch (action.type) {
+    case "page_fill":
+    case "page_click":
+    case "page_select":
+    case "page_check":
+    case "page_wait":
+      return pageControlLabel(recordField(action, "target"));
     case "find_text":
       return [target, scope, pageLabel(action)].filter(Boolean).join(" ");
     case "select_text":
@@ -119,6 +133,9 @@ const waitActionLabel = (action: Evidence | undefined): string => {
 };
 
 const richActionLabel = (type: string, action: Evidence | undefined): string => {
+  if (type === "page_wait") {
+    return `page_${waitActionLabel(action)}`;
+  }
   if (type === "wait") {
     return waitActionLabel(action);
   }
@@ -144,6 +161,9 @@ const actionLabel = (
   const type = stringField(action, "type");
   if (type === undefined) {
     return undefined;
+  }
+  if (type === "page_read" && action !== undefined) {
+    return [pageReadLabel(action, undefined), pageLabel(action)].filter(Boolean).join(" ");
   }
   if (type !== "select_menu") {
     const label = richActionLabel(type, action);
@@ -260,7 +280,12 @@ const callOperation = (args: Evidence | undefined, action: Evidence | undefined)
   if (operation !== undefined) {
     return operation;
   }
-  return batch.length > 0 ? `${batch.length} actions` : observeOperation(args);
+  if (batch.length > 0) {
+    return batchLabel(batch);
+  }
+  return [args?.includeBrowserTabs === true ? "browser tabs" : "", observeOperation(args)]
+    .filter(Boolean)
+    .join(" ");
 };
 
 const formatCall = (name: string, args: Evidence | undefined, theme: Theme): string => {
@@ -406,13 +431,17 @@ const textSliceSummary = (meta: Evidence): string => {
 };
 
 const focusBadge = (meta: Evidence, theme: Theme): string => {
-  if (meta.focusChanged !== true) {
-    return "";
+  const badges = [];
+  if (meta.focusChanged === true) {
+    badges.push(meta.userFocusChanged === false ? "[background focus changed]" : "[focus changed]");
   }
-  return theme.fg(
-    "warning",
-    meta.userFocusChanged === false ? "[background focus changed]" : "[focus changed]",
-  );
+  if (meta.browserTabChanged === true) {
+    badges.push("[tab changed]");
+  }
+  if (meta.browserFocusChanged === true) {
+    badges.push("[browser focus changed]");
+  }
+  return badges.length === 0 ? "" : theme.fg("warning", badges.join(" "));
 };
 
 const headerBadges = (meta: Evidence, theme: Theme): string[] => {
@@ -436,11 +465,13 @@ const resultHeader = (
   const window =
     recordField(meta, "window") ?? recordField(recordField(meta, "observation"), "window");
   const target = window === undefined ? surfaceSummary(meta) : targetLabel(window);
+  const tab = browserTarget(meta);
   const browser = browserSummary(window);
   const slice = textSliceSummary(meta);
   return [
     resultStatus(meta, theme, context.isError),
     target === "" ? "" : theme.fg("accent", target),
+    tab === "" ? "" : theme.fg("accent", tab),
     ...headerBadges(meta, theme),
     browser === "" ? "" : theme.fg("muted", browser),
     slice === "" ? "" : theme.fg("muted", slice),
@@ -485,6 +516,8 @@ const stepLine = (step: Evidence, theme: Theme, expanded: boolean, label: string
 
 const stepLabel = (step: Evidence, input: Evidence | undefined): string => {
   switch (step.type) {
+    case "page_read":
+      return pageReadLabel(step, input);
     case "read_rows":
       return readRowsLabel(step, input);
     case "find_text":
@@ -535,17 +568,27 @@ const visibilityTags = (entry: Evidence): string[] => [
 ];
 
 const listLines = (meta: Evidence): string[] => {
-  const groups = ["windows", "apps", "displays"].flatMap((key) => {
+  const groups = ["browsers", "windows", "apps", "displays"].flatMap((key) => {
     const entries = meta[key];
     return Array.isArray(entries) ? [{ key, entries: entries.filter(isRecord) }] : [];
   });
   const counts = groups.map(({ key, entries }) => `${entries.length} ${key}`).join(" · ");
   const lines = groups.flatMap(({ key, entries }) =>
-    entries.map((entry) => {
+    entries.flatMap((entry) => {
+      if (key === "browsers") {
+        const browser = clipInline(stringField(entry, "browser") ?? "", 42);
+        return [
+          [browser, browserTarget(entry)].filter(Boolean).join(" · "),
+          ...browserTabLines(entry),
+        ];
+      }
       const name = clipInline(stringField(entry, "name") ?? stringField(entry, "title") ?? "", 56);
       const tags = key === "windows" ? visibilityTags(entry) : [];
       const prefix = [targetLabel(entry), surfaceRoleTag(entry), ...tags].filter(Boolean).join(" ");
-      return [prefix, name].filter(Boolean).join(" — ");
+      return [
+        [prefix, name].filter(Boolean).join(" — "),
+        ...browserTabLines(recordField(entry, "browser")),
+      ];
     }),
   );
   return counts === "" ? lines : [counts, ...lines];
@@ -599,6 +642,9 @@ const expandedFooter = (evidence: Evidence): string => {
     preview.steps = evidence.steps.map((step: unknown) => {
       if (!isRecord(step)) {
         return step;
+      }
+      if (stringField(step, "type")?.startsWith("page_") === true) {
+        return pageStepMetadata(step);
       }
       if (step.type === "read_text" || step.type === "read_value" || step.type === "find_text") {
         const { text: _text, value: _value, ranges: _ranges, ...metadata } = step;
@@ -735,18 +781,12 @@ const missingError = (
   return undefined;
 };
 
-const touchesClipboard = (args: Evidence | undefined): boolean =>
-  args?.scope === "clipboard" ||
-  recordField(args, "action")?.type === "clipboard_write" ||
-  arrayField(args, "actions").some((step) => isRecord(step) && step.type === "clipboard_write");
-
 export const renderersForTool = (name: ToolSpec["name"]): ToolRenderers => ({
   renderCall(args: unknown, theme: Theme, context: RenderContext): Component {
     const component = resetContainer(context.lastComponent);
     const input = isRecord(args) ? args : undefined;
     component.addChild(new Text(formatCall(name, input, theme), 0, 0));
-    const privateCall = touchesClipboard(input) || name === "macuse_record_start";
-    const note = !context.expanded && privateCall ? undefined : stringField(input, "safetyNote");
+    const note = callNote(input, context.expanded, name);
     if (note !== undefined && note.trim() !== "") {
       component.addChild(
         new Text(theme.fg("muted", `note: ${clipInline(note, context.expanded ? 200 : 64)}`), 0, 0),

@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Macuse",
+  "version": "1.0.0",
+  "description": "Connect this browser profile to Macuse for background tab and page actions.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmcz9civZ0znek8NIPWu6BgYgbpCoHAp4Twz6/X9SBMF/OK4D3Wn+Z0e06kzAgDifXJrTDN/gTqDpVhoNWbnYnWeMR4RqboJPdw5QYuL7Np1CxybEzbVH09wdgtLq7ym/Tf7qlFhyRmpV0pcXaz7MnD0lnK30VRsxexxUVhUZbsD7V5n9TOc3LaGd/Nr+4fPKhGNcExNx1OLNPrzOCsNP4o0lxqIgsqPT/bS1rT9URZbsYUqmyBlFC0yuFUA2gg/fgDybYP+wp4cayvBYozlMAZO5LwAhP662x5bTQd6O6zQNMYGCj8v63tiK0Q+OEpfYiRSLLFL3CNCQwN8TWromGQIDAQAB",
+  "background": { "service_worker": "worker.js", "type": "module" },
+  "permissions": ["tabs", "scripting", "nativeMessaging", "userScripts"],
+  "host_permissions": ["http://*/*", "https://*/*"]
+}

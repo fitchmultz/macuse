@@ -59,6 +59,35 @@ enum BrowserFamily {
   var tabClass: FourCharCode { code(self == .safari ? "bTab" : "CrTb") }
   var currentTab: FourCharCode { code(self == .safari ? "cTab" : "acTa") }
   var url: FourCharCode { code(self == .safari ? "pURL" : "URL ") }
+
+  // Safari.sdef's do JavaScript takes source directly and the tab as "in".
+  // Chromium's scripting.sdef reverses them: execute <tab> javascript <source>.
+  func pageEvent(
+    target: NSAppleEventDescriptor, tab: NSAppleEventDescriptor, script: String
+  ) -> NSAppleEventDescriptor {
+    let source = Descriptor(string: script)
+    let event = Descriptor(
+      eventClass: code(self == .safari ? "sfri" : "CrSu"),
+      eventID: code(self == .safari ? "dojs" : "ExJa"), targetDescriptor: target,
+      returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+    event.setParam(self == .safari ? source : tab, forKeyword: AEKeyword(keyDirectObject))
+    event.setParam(self == .safari ? tab : source, forKeyword: code(self == .safari ? "dcnm" : "JvSc"))
+    return event
+  }
+
+  // Browser script errors, not OSStatus: Safari dojs (8) and Chromium
+  // chrome/browser/ui/cocoa/applescript/error_applescript.h (12 and 13).
+  func pagePermissionHint(_ error: Int) -> String? {
+    switch (self, error) {
+    case (.safari, 8):
+      return "Safari requires Allow JavaScript from Apple Events in Safari Settings > Developer."
+    case (.chromium, 12):
+      return "This profile requires View > Developer > Allow JavaScript from Apple Events."
+    case (.chromium, 13):
+      return "The browser's developer tools policy prevents JavaScript on this page."
+    default: return nil
+    }
+  }
 }
 
 enum AutomationPermission: String {
@@ -113,7 +142,7 @@ final class BrowserOperation: @unchecked Sendable {
   }
 
   func cancel() {
-    // Once navigation has been dispatched, only a reply or its deadline
+    // Once a mutation has been dispatched, only a reply or its deadline
     // can classify the outcome. Reads can detach from a blocking AppleEvent.
     let resume = lock.withLock { () -> (@Sendable () -> Void)? in
       guard !sent, let resumeCancelled else { return nil }
@@ -129,8 +158,17 @@ private func browserTimeout(dispatched: Bool) -> RPCError {
   RPCError(
     dispatched ? .unknownOutcome : .actionFailed,
     dispatched
-      ? "Browser navigation was dispatched, but the browser did not confirm the outcome. Observe before retrying."
+      ? "The browser did not confirm the dispatched action. Observe before retrying."
       : "Browser Automation did not respond before the deadline.")
+}
+
+func browserPageReply(_ value: NSAppleEventDescriptor, mutating: Bool) throws -> String {
+  // A page may have navigated away after the action, before returning its JSON.
+  guard let text = value.browserString, !text.isEmpty else {
+    throw RPCError(mutating ? .unknownOutcome : .actionFailed,
+      "The browser returned no page result. Observe the tab before retrying.")
+  }
+  return text
 }
 
 private let browserQueue = DispatchQueue(
@@ -285,12 +323,16 @@ private struct BrowserConnection {
     _ eventID: AEEventID, direct: Descriptor? = nil, arguments: [AEKeyword: Descriptor] = [:],
     mutating: Bool = false, eventClass: AEEventClass = kAECoreSuite
   ) throws -> Descriptor {
-    try checkTarget()
     let event = Descriptor(
       eventClass: eventClass, eventID: eventID, targetDescriptor: address,
       returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
     if let direct { event.setParam(direct, forKeyword: AEKeyword(keyDirectObject)) }
     for (key, value) in arguments { event.setParam(value, forKeyword: key) }
+    return try send(event, mutating: mutating)
+  }
+
+  func send(_ event: Descriptor, mutating: Bool, page: BrowserFamily? = nil) throws -> Descriptor {
+    try checkTarget()
     try op.check(mutating: mutating)
     var reply = AppleEvent()
     let remaining = op.deadline.uptimeNanoseconds
@@ -309,8 +351,11 @@ private struct BrowserConnection {
       throw RPCError(.permissionDenied, automationHint)
     case errAETimeout: throw browserTimeout(dispatched: mutating)
     default:
+      if status == noErr, let hint = page?.pagePermissionHint(Int(error)) {
+        throw RPCError(.permissionDenied, hint)
+      }
       throw RPCError(
-        mutating && status != noErr ? .unknownOutcome : .actionFailed,
+        mutating && (status != noErr || page != nil) ? .unknownOutcome : .actionFailed,
         "Browser AppleEvent returned error \(error).")
     }
   }
@@ -562,19 +607,13 @@ private struct BrowserWindowCatalog {
     ]
   }
 
-  func control(
-    _ action: TabAction, window: Descriptor, tabIndex: Int?, tabId: String?,
-    validate: () throws -> Void
-  ) throws {
-    let tab: Descriptor
-    let index: Int?
+  private func resolveTab(_ window: Descriptor, tabIndex: Int?, tabId: String?) throws
+    -> (tab: Descriptor, index: Int)
+  {
     if let tabId {
       guard family == .chromium else {
         throw RPCError(.unsupportedAction, "Safari tabs are addressed by tabIndex.")
       }
-      // AX validation can block. Resolve the live position only after that round trip;
-      // Chromium accepts an index, not a stable specifier, for active tab selection.
-      if action == .select { try validate() }
       let all = every(family.tabClass, in: window)
       let ids = try connection.withScalarFallback {
         try connection.column(pID, of: all)
@@ -584,21 +623,80 @@ private struct BrowserWindowCatalog {
       guard let offset = ids.firstIndex(where: { $0.browserString == tabId }) else {
         throw RPCError(.targetNotFound, "Tab ID not found in this window.")
       }
-      index = offset + 1
-      tab = specifier(family.tabClass, formUniqueID, ids[offset], in: window)
-    } else if let tabIndex, let position = Int32(exactly: tabIndex), position > 0 {
-      index = tabIndex
-      let requested = specifier(family.tabClass, formAbsolutePosition, Descriptor(int32: position), in: window)
-      // Resolve once before dispatch. Chromium returns a stable tab specifier.
-      tab = try connection.get(requested)
-      guard tab.descriptorType == typeObjectSpecifier else {
-        throw RPCError(.targetNotFound, "Tab not found in this window.")
-      }
-    } else if tabIndex == nil && action == .reload {
+      return (specifier(family.tabClass, formUniqueID, ids[offset], in: window), offset + 1)
+    }
+    guard let tabIndex, let position = Int32(exactly: tabIndex), position > 0 else {
+      throw RPCError(.invalidArgument, "Supply a positive tabIndex or a tabId.")
+    }
+    let requested = specifier(family.tabClass, formAbsolutePosition, Descriptor(int32: position), in: window)
+    // Resolve once before dispatch. Chromium returns a stable tab specifier.
+    let tab = try connection.get(requested)
+    guard tab.descriptorType == typeObjectSpecifier else {
+      throw RPCError(.targetNotFound, "Tab not found in this window.")
+    }
+    return (tab, tabIndex)
+  }
+
+  private func selectedTab(_ window: Descriptor) -> String? {
+    let active = property(family.currentTab, of: window)
+    if family == .safari {
+      guard let index = try? connection.get(property(pIndex, of: active)).int32Value, index > 0
+      else { return nil }
+      return String(index)
+    }
+    guard let id = try? connection.get(property(pID, of: active)).browserString, !id.isEmpty
+    else { return nil }
+    return id
+  }
+
+  func page(
+    window: Descriptor, tabIndex: Int?, tabId: String?, script: String, mutating: Bool,
+    validate: () throws -> Void
+  ) throws -> (Result<String, Error>, Object) {
+    let (tab, index) = try resolveTab(window, tabIndex: tabIndex, tabId: tabId)
+    var info = Object()
+    func safariDocument() throws -> (String?, String?) {
+      try (connection.get(property(family.url, of: tab)).browserString,
+        connection.get(property(pName, of: tab)).browserString)
+    }
+    // Safari has no tab ID. Detect a reordered or navigated index across the blocking AX check.
+    let document = family == .safari && mutating ? try safariDocument() : nil
+    if family == .chromium {
+      guard let id = try tabId ?? connection.get(property(pID, of: tab)).browserString, !id.isEmpty
+      else { throw RPCError(.targetChanged, "Chromium did not return a stable tab ID.") }
+      info["tabId"] = id
+    } else {
+      info["tabIndex"] = index
+    }
+    let event = family.pageEvent(target: connection.address, tab: tab, script: script)
+    let before = selectedTab(window)
+    try validate()
+    if let document, try safariDocument() != document {
+      throw RPCError(.targetChanged, "The Safari tab changed before dispatch. Observe again.")
+    }
+    let reply = Result {
+      let value = try connection.send(event, mutating: mutating, page: family)
+      return try browserPageReply(value, mutating: mutating)
+    }
+    // Compare the selected tab, not the scripted tab. Missing evidence is not a negative.
+    let after = selectedTab(window)
+    info["browserTabChanged"] = nullable(before.flatMap { a in after.map { a != $0 } })
+    return (reply, info)
+  }
+
+  func control(
+    _ action: TabAction, window: Descriptor, tabIndex: Int?, tabId: String?,
+    validate: () throws -> Void
+  ) throws {
+    let tab: Descriptor
+    let index: Int?
+    if tabId == nil && tabIndex == nil && action == .reload {
       index = nil
       tab = property(family.currentTab, of: window)
     } else {
-      throw RPCError(.invalidArgument, "Supply a positive tabIndex or a tabId.")
+      // AX validation can block. Chromium accepts only a live index for selection.
+      if tabId != nil && action == .select { try validate() }
+      (tab, index) = try resolveTab(window, tabIndex: tabIndex, tabId: tabId)
     }
 
     switch action {
@@ -764,10 +862,10 @@ private func browserPermission(
 
 private enum TabAction { case select, close, reload }
 
-@MainActor private func mutateBrowserWindow(
+@MainActor private func withBrowserWindow<T>(
   _ w: NativeWindow, dispatch: ActionDispatch, requestDeadline: DispatchTime?,
-  perform: @escaping @Sendable (BrowserWindowCatalog, Descriptor, () throws -> Void) throws -> Void
-) async throws {
+  perform: @escaping @Sendable (BrowserWindowCatalog, Descriptor, () throws -> Void) throws -> T
+) async throws -> T {
   guard let family = BrowserFamily(app: w.app), w.role == kAXWindowRole, w.parentEl == nil else {
     throw RPCError(.unsupportedAction, "This action requires a scriptable Safari or Chromium browser window.")
   }
@@ -781,17 +879,56 @@ private enum TabAction { case select, close, reload }
     let target = BrowserWindowTarget(window: w)
     let catalog = try BrowserWindowCatalog(connection, family: family)
     let pinned = try catalog.resolve(target, forMutation: true)
-    try perform(catalog, pinned.window) { try target.checkIdentity(op) }
+    return try perform(catalog, pinned.window) { try target.checkIdentity(op) }
   }
   dispatch.sent = sent
-  try result.get()
+  return try result.get()
+}
+
+@MainActor func browserPage(_ params: Object) async throws -> Object {
+  let deadline = requestWorkDeadline(try optionalTimeoutMs(params))
+  let windowId = try params.integer("windowId", as: CGWindowID.self)
+  let tabIndex: Int? = try params["tabIndex"].map { _ in try params.integer("tabIndex") }
+  let tabId = try params["tabId"].map { _ in try params.string("tabId") }
+  let script = try params.string("script")
+  let mutating = try params.flag("mutating")
+  guard windowId != 0, !script.isEmpty, params["mutating"] != nil,
+    (tabIndex == nil) != (tabId == nil), tabId?.isEmpty != true, (tabIndex ?? 1) > 0
+  else { throw RPCError(.invalidArgument, "Expected windowId, one tabId or tabIndex, script and mutating.") }
+  let w = try await AXWorker.run { try Discovery().resolveWindow(["windowId": windowId]) }
+  let before = await AXWorker.run { focusState(w.pid) }
+  let dispatch = ActionDispatch()
+  let reply: Result<String, Error>
+  var info: Object
+  do {
+    (reply, info) = try await withBrowserWindow(w, dispatch: dispatch, requestDeadline: deadline) {
+      try $0.page(window: $1, tabIndex: tabIndex, tabId: tabId, script: script,
+        mutating: mutating, validate: $2)
+    }
+  } catch {
+    reply = .failure(error)
+    info = ["browserTabChanged": NSNull()]
+  }
+  let after = await AXWorker.run { focusState(w.pid) }
+  let change = before.flatMap { state in after.map { state.change(to: $0) } }
+  info["focusChanged"] = nullable(change?.any)
+  info["userFocusChanged"] = nullable(change?.user)
+  switch reply {
+  case .success(let text):
+    info["reply"] = text
+    return info
+  case .failure(let error):
+    let failure = errorFor(error)
+    info["dispatched"] = dispatch.sent && failure.code != .permissionDenied
+    throw RPCError(failure.code, failure.message, info)
+  }
 }
 
 @MainActor func navigateBrowserWindow(
   _ w: NativeWindow, url: URL, newTab: Bool, dispatch: ActionDispatch,
   requestDeadline: DispatchTime? = nil
 ) async throws -> Object {
-  try await mutateBrowserWindow(w, dispatch: dispatch, requestDeadline: requestDeadline) {
+  try await withBrowserWindow(w, dispatch: dispatch, requestDeadline: requestDeadline) {
     try $0.navigate($1, to: url, newTab: newTab, validate: $2)
   }
   return ["windowId": nullable(w.id), "url": url.absoluteString, "newTab": newTab, "verified": false]
@@ -804,7 +941,7 @@ private enum TabAction { case select, close, reload }
   guard tabId == nil || tabIndex == nil, tabId?.isEmpty != true,
     tabId != nil || (tabIndex.map { $0 > 0 } ?? (action == .reload))
   else { throw RPCError(.invalidArgument, "Expected one tabIndex or tabId.") }
-  try await mutateBrowserWindow(w, dispatch: dispatch, requestDeadline: requestDeadline) {
+  try await withBrowserWindow(w, dispatch: dispatch, requestDeadline: requestDeadline) {
     try $0.control(action, window: $1, tabIndex: tabIndex, tabId: tabId, validate: $2)
   }
   var result: Object = ["windowId": nullable(w.id), "verified": action == .select && tabId != nil]

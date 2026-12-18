@@ -1,0 +1,281 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { lstat, mkdtemp, readdir, rm } from "node:fs/promises";
+import { join } from "node:path";
+import nodeTest from "node:test";
+import { fileURLToPath } from "node:url";
+import { listBrowsers, sendBrowserStep } from "../../lib/browser-link.mjs";
+import { fromBrowser } from "../../lib/browser-wire.mjs";
+import { isObject } from "../../lib/guards.mjs";
+
+const host = fileURLToPath(new URL("../macuse-browser-host.mjs", import.meta.url));
+const tab = {
+  tabId: "7",
+  title: "Ångström",
+  url: "https://example.org/",
+  selected: false,
+  index: 1,
+  browserWindowId: 2,
+};
+const click = { type: "page_click", target: { name: "☀️" } };
+const signal = () => AbortSignal.timeout(5_000);
+
+/** @param {unknown} message */
+function frame(message) {
+  const body = Buffer.from(JSON.stringify(message));
+  const header = Buffer.alloc(4);
+  header.writeUInt32LE(body.length);
+  return Buffer.concat([header, body]);
+}
+
+/** @param {Record<string, unknown>} request @param {string} tabId @param {string} text */
+function pageReply(request, tabId, text) {
+  const page = { title: tab.title, url: tab.url, text };
+  const reply = frame({
+    ...page,
+    tabId,
+    browserTabChanged: false,
+    browserFocusChanged: false,
+    id: request.id,
+  });
+  const envelopeBytes = reply.length - frame(page).length;
+  assert.deepEqual(request.step, { type: "page_read", replyBytes: fromBrowser - envelopeBytes });
+  return reply;
+}
+
+/** @param {import('node:stream').Readable} output */
+async function* requests(output) {
+  let bytes = Buffer.alloc(0);
+  for await (const block of output) {
+    assert.ok(Buffer.isBuffer(block));
+    bytes = Buffer.concat([bytes, block]);
+    while (bytes.length >= 4 && bytes.length >= 4 + bytes.readUInt32LE()) {
+      const end = 4 + bytes.readUInt32LE();
+      const message = /** @type {unknown} */ (JSON.parse(bytes.toString("utf8", 4, end)));
+      assert.ok(isObject(message) && typeof message.id === "string");
+      yield message;
+      bytes = bytes.subarray(end);
+    }
+  }
+}
+
+/** @param {import('node:test').TestContext} t */
+async function fixture(t) {
+  const previous = process.env.HOME;
+  const home = await mkdtemp("/tmp/macuse-link-");
+  process.env.HOME = home;
+  const dir = join(home, "Library", "Application Support", "macuse", "links");
+  /** @type {import('node:child_process').ChildProcessWithoutNullStreams[]} */
+  const children = [];
+  t.after(async () => {
+    if (previous === undefined) {
+      delete process.env.HOME;
+    } else {
+      process.env.HOME = previous;
+    }
+    for (const child of children) {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill();
+        await once(child, "exit");
+      }
+    }
+    await rm(home, { recursive: true, force: true });
+  });
+  const launch = async () => {
+    const names = new Set(await readdir(dir).catch(() => []));
+    const child = spawn(process.execPath, [host]);
+    children.push(child);
+    const socket = await t.waitFor(async () => {
+      const entry = (await readdir(dir)).find((name) => !names.has(name));
+      assert.ok(entry !== undefined && entry.endsWith(".sock"));
+      return entry;
+    });
+    const messages = requests(child.stdout);
+    const next = async () => {
+      const result = await messages.next();
+      assert.ok(result.done !== true);
+      return result.value;
+    };
+    return { child, browserId: socket.slice(0, -5), next, socket: join(dir, socket) };
+  };
+  return { launch, dir };
+}
+
+nodeTest(
+  "native messaging multiplexes clients and matches tab inventory without trusting routing fields",
+  { timeout: 10_000 },
+  async (t) => {
+    const { launch, dir } = await fixture(t);
+    assert.deepEqual(await listBrowsers({}, signal()), { browsers: [], unavailable: [] });
+    const { child, browserId, next, socket } = await launch();
+    assert.equal((await lstat(dir)).mode & 0o777, 0o700);
+    assert.equal((await lstat(socket)).mode & 0o077, 0);
+    const action = sendBrowserStep(undefined, tab.tabId, click, signal());
+    const first = await next();
+    assert.deepEqual(first, { id: first.id, tabId: tab.tabId, step: click });
+    const listing = listBrowsers({ query: "ång", matchMode: "prefix" }, signal());
+    const second = await next();
+    assert.notEqual(first.id, second.id);
+    assert.deepEqual(second.step, { type: "page_tabs" });
+    const tabs = [tab, { ...tab, tabId: "9", title: "Other", url: "https://example.net/" }];
+    const replies = Buffer.concat([
+      frame({ id: second.id, browser: "Brave", tabs }),
+      frame({ id: first.id, tabId: tab.tabId, browserId: "wrong", dispatched: true }),
+    ]);
+    child.stdin.write(replies.subarray(0, 2));
+    child.stdin.write(replies.subarray(2, 20));
+    child.stdin.write(replies.subarray(20));
+    assert.deepEqual(await listing, {
+      browsers: [{ browserId, browser: "Brave", tabs: [tab] }],
+      unavailable: [],
+    });
+    assert.deepEqual(await action, { browserId, tabId: tab.tabId, dispatched: true });
+    for (const [query, expected] of /** @type {const} */ ([
+      ["BRAVE", tabs],
+      ["HTTPS://EXAMPLE.ORG/", [tab]],
+      ["ång", []],
+    ])) {
+      const list = listBrowsers({ query, matchMode: "exact" }, signal());
+      child.stdin.write(frame({ id: (await next()).id, browser: "Brave", tabs }));
+      assert.deepEqual(await list, {
+        browsers: expected.length > 0 ? [{ browserId, browser: "Brave", tabs: expected }] : [],
+        unavailable: [],
+      });
+    }
+    child.stdin.end();
+    await once(child, "exit");
+    assert.deepEqual(await readdir(dir), []);
+  },
+);
+
+nodeTest(
+  "one failed profile cannot hide matching tabs or the other inventory failures",
+  { timeout: 10_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const good = await launch();
+    const refused = await launch();
+    const malformed = await launch();
+    const lost = await launch();
+    const stalled = await launch();
+    const listing = listBrowsers({ query: "example.org", timeoutMs: 1_000 }, signal());
+    const error = { code: "permission_denied", message: "Cannot read tabs." };
+    refused.child.stdin.write(frame({ id: (await refused.next()).id, error, dispatched: false }));
+    malformed.child.stdin.write(
+      frame({
+        id: (await malformed.next()).id,
+        browser: "Brave",
+        tabs: [{ ...tab, index: 0 }],
+      }),
+    );
+    await lost.next();
+    lost.child.stdin.end();
+    await stalled.next();
+    good.child.stdin.write(
+      frame({
+        id: (await good.next()).id,
+        browser: "Chrome",
+        tabs: [tab, { ...tab, tabId: "8", url: "" }],
+      }),
+    );
+    const { browsers, unavailable } = await listing;
+    assert.deepEqual(browsers, [{ browserId: good.browserId, browser: "Chrome", tabs: [tab] }]);
+    assert.equal(unavailable.length, 4);
+    const failures = new Map(unavailable.map((entry) => [entry.browserId, entry.error]));
+    assert.deepEqual(failures.get(refused.browserId), error);
+    assert.equal(failures.get(malformed.browserId)?.code, "action_failed");
+    assert.equal(failures.get(lost.browserId)?.code, "action_failed");
+    assert.equal(failures.get(stalled.browserId)?.code, "timeout");
+
+    const caller = new AbortController();
+    const cancelled = listBrowsers({}, caller.signal);
+    await stalled.next();
+    caller.abort(new DOMException("Caller deadline", "TimeoutError"));
+    await assert.rejects(cancelled, { name: "TimeoutError", message: "Caller deadline" });
+  },
+);
+
+nodeTest(
+  "missing, ambiguous and oversized requests never dispatch; stale sockets do not shadow live profiles",
+  { timeout: 10_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const first = await launch();
+    const other = await launch();
+    for (const id of [undefined, "../nope"]) {
+      const result = await sendBrowserStep(id, tab.tabId, click, signal());
+      assert.equal(result.dispatched, false);
+      assert.ok(isObject(result.error));
+      assert.equal(result.error.code, id === undefined ? "ambiguous_target" : "target_not_found");
+    }
+    const large = await sendBrowserStep(
+      first.browserId,
+      tab.tabId,
+      { type: "page_fill", value: "é".repeat(524_288) },
+      signal(),
+    );
+    assert.equal(large.dispatched, false);
+    assert.ok(isObject(large.error) && large.error.code === "invalid_argument");
+    const pinned = sendBrowserStep(first.browserId, tab.tabId, click, signal());
+    const refused = {
+      error: { code: "target_not_found", message: "Tab no longer exists." },
+      dispatched: false,
+    };
+    first.child.stdin.write(frame({ id: (await first.next()).id, ...refused }));
+    assert.deepEqual(await pinned, { browserId: first.browserId, ...refused });
+    other.child.kill("SIGKILL");
+    await once(other.child, "exit");
+    const tabId = "137123456";
+    const result = sendBrowserStep(undefined, tabId, { type: "page_read" }, signal());
+    const text = "x".repeat(1_048_577);
+    first.child.stdin.write(pageReply(await first.next(), tabId, text));
+    assert.equal((await result).text, text);
+    const list = listBrowsers({}, signal());
+    first.child.stdin.write(frame({ id: (await first.next()).id, browser: "Chrome", tabs: [] }));
+    assert.deepEqual(await list, {
+      browsers: [{ browserId: first.browserId, browser: "Chrome", tabs: [] }],
+      unavailable: [],
+    });
+    assert.ok((await lstat(other.socket)).isSocket());
+  },
+);
+
+nodeTest(
+  "cancellation, malformed replies and port loss never replay or report a sent mutation as safe to retry",
+  { timeout: 10_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const { next, child, browserId } = await launch();
+    const abort = new AbortController();
+    const cancelled = sendBrowserStep(browserId, tab.tabId, click, abort.signal);
+    const late = await next();
+    abort.abort();
+    assert.equal(
+      (await sendBrowserStep(browserId, tab.tabId, click, abort.signal)).dispatched,
+      false,
+    );
+    const invalid = sendBrowserStep(browserId, tab.tabId, click, signal());
+    const request = await next();
+    child.stdin.write(frame({ id: late.id, tabId: tab.tabId, dispatched: true }));
+    child.stdin.write(frame({ id: request.id, tabId: "wrong", dispatched: false }));
+    const read = sendBrowserStep(browserId, tab.tabId, { type: "page_read" }, signal());
+    pageReply(await next(), tab.tabId, "not delivered");
+    const lost = sendBrowserStep(
+      browserId,
+      tab.tabId,
+      { type: "page_read", toJSON: () => ({ type: "page_eval", expression: "1" }) },
+      signal(),
+    );
+    assert.deepEqual((await next()).step, { type: "page_eval", expression: "1" });
+    const header = Buffer.alloc(4);
+    header.writeUInt32LE(fromBrowser + 1);
+    child.stdin.end(header);
+    assert.equal((await read).dispatched, false);
+    for (const result of [await cancelled, await invalid, await lost]) {
+      assert.equal(result.browserId, browserId);
+      assert.equal(result.dispatched, true);
+      assert.ok(isObject(result.error) && result.error.code === "unknown_outcome");
+    }
+  },
+);

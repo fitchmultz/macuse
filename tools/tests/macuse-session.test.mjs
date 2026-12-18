@@ -1884,7 +1884,18 @@ nodeTest("list forwards includeOffSpace and leaves the default to the helper", a
   assert.equal(calls.length, 3);
 });
 
-nodeTest("list preserves omitted, explicit and suppressed permission requests", async () => {
+nodeTest("list preserves omitted, explicit and suppressed permission requests", async (t) => {
+  const previous = process.env.HOME;
+  const home = await mkdtemp(join(tmpdir(), "macuse-list-"));
+  process.env.HOME = home;
+  t.after(async () => {
+    if (previous === undefined) {
+      delete process.env.HOME;
+    } else {
+      process.env.HOME = previous;
+    }
+    await rm(home, { recursive: true, force: true });
+  });
   const { session, calls } = fixture({});
   const list = toolByName.get("macuse_list");
   for (const key of [

@@ -1659,7 +1659,40 @@ import Carbon.HIToolbox
         complete: true, cancelId: nil) == nil)
   }
 
+  private static func checkBrowserPageEvents() {
+    precondition(RPCRequest("browser_page", ["mutating": false]).isRead)
+    for invalidOrMutating: Object in [[:], ["mutating": true], ["mutating": 0], ["mutating": "false"]] {
+      precondition(!RPCRequest("browser_page", invalidOrMutating).isRead)
+    }
+    // Inspect the actual Apple Event descriptors without sending them.
+    let target = NSAppleEventDescriptor(processIdentifier: getpid())
+    let tab = NSAppleEventDescriptor(int32: 17)
+    let script = "JSON.stringify({title:'🧭'})"
+    let direct = NSHFSTypeCodeFromFileType("'----'")
+    let chromium = BrowserFamily.chromium.pageEvent(target: target, tab: tab, script: script)
+    precondition(chromium.eventClass == NSHFSTypeCodeFromFileType("'CrSu'"))
+    precondition(chromium.eventID == NSHFSTypeCodeFromFileType("'ExJa'"))
+    precondition(chromium.paramDescriptor(forKeyword: direct)?.int32Value == 17)
+    precondition(chromium.paramDescriptor(forKeyword: NSHFSTypeCodeFromFileType("'JvSc'"))?.stringValue == script)
+    let safari = BrowserFamily.safari.pageEvent(target: target, tab: tab, script: script)
+    precondition(safari.eventClass == NSHFSTypeCodeFromFileType("'sfri'"))
+    precondition(safari.eventID == NSHFSTypeCodeFromFileType("'dojs'"))
+    precondition(safari.paramDescriptor(forKeyword: direct)?.stringValue == script)
+    precondition(safari.paramDescriptor(forKeyword: NSHFSTypeCodeFromFileType("'dcnm'"))?.int32Value == 17)
+    precondition(BrowserFamily.safari.pagePermissionHint(8) != nil)
+    precondition(BrowserFamily.chromium.pagePermissionHint(8) == nil)
+    precondition(BrowserFamily.chromium.pagePermissionHint(12) != nil)
+    precondition(BrowserFamily.chromium.pagePermissionHint(13) != nil)
+    expectRPCError(.unknownOutcome, "missing page mutation reply") {
+      _ = try browserPageReply(.null(), mutating: true)
+    }
+    expectRPCError(.actionFailed, "missing page read reply") {
+      _ = try browserPageReply(.null(), mutating: false)
+    }
+  }
+
   private static func checkBrowserMetadata() async throws {
+    checkBrowserPageEvents()
     let tinySnapshot = try axWalkLimits(["maxDepth": 1, "maxElements": 1])
     var scan = BrowserScan(maxDepth: tinySnapshot.maxDepth)
     for pid in 1...4000 {

@@ -51,8 +51,18 @@
   },
   {
     "query": "Open this website and fill the signup form in the browser DOM.",
+    "should_trigger": true,
+    "reason": "A linked Chrome or Brave profile can open an inactive tab and fill web controls directly."
+  },
+  {
+    "query": "Read the failed jobs in my signed-in Safari tab without switching to it while I type in Mail.",
+    "should_trigger": true,
+    "reason": "Use the existing Safari window and scripted tab index for page actions via Apple Events."
+  },
+  {
+    "query": "Write a Playwright test for our signup form that runs headlessly in Linux CI.",
     "should_trigger": false,
-    "reason": "Ordinary web-page automation belongs to browser/CDP tooling."
+    "reason": "A test suite for another platform does not operate the Mac's browser."
   },
   {
     "query": "Change the Pi extension lifecycle code and package metadata.",

@@ -45,7 +45,7 @@ function isDeclaration(path) {
 }
 /** @param {string} path */
 function recognizedSource(path) {
-  return /^(?:extensions|lib|tools|\.github\/scripts)\//.test(path);
+  return /^(?:browser|extensions|lib|tools|\.github\/scripts)\//.test(path);
 }
 
 /** @returns {Set<string>} */
