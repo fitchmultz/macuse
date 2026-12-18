@@ -25,6 +25,7 @@ import Carbon.HIToolbox
     try checkWaitPredicates()
     try await checkLiveActionRefs()
     try await checkRecycledRows()
+    try await checkVisualDrags()
     try checkVisualPointers()
     try await checkLiveLookupTransitions()
     try checkOuterTableLookup()
@@ -836,6 +837,7 @@ import Carbon.HIToolbox
     let targetA: Object = ["windowId": 101, "pid": hostPid]
     let targetB: Object = ["windowId": 202, "pid": remotePid]
     try checkRowActions(snapshot: windowA)
+    try checkDragActions(snapshot: windowA, menu: windowAMenuBar, other: windowB)
 
     // 1. Retained ref validation pre-dispatch: rootRef, cropRef, textRange.
     expectRPCError(.staleSnapshot, "missing rootRef") {
@@ -1992,6 +1994,108 @@ import Carbon.HIToolbox
       try await cancelled.value
       preconditionFailure("cancelled lookup allowed dispatch")
     } catch is CancellationError {}
+  }
+
+  private static func checkDragActions(
+    snapshot: WindowSnapshot, menu: WindowSnapshot, other: WindowSnapshot
+  ) throws {
+    let store = SnapshotStore()
+    let destination = store.retain(.window(other))
+    let visual = ["ocr": "Card", "sameRowAs": "Staging", "sameColumnAs": "Queue"]
+    let ax: Object = [
+      "role": kAXButtonRole, "text": "Drop", "within": ["role": kAXRowRole, "text": "Staging"],
+      "childRole": kAXSheetRole,
+    ]
+    func plan(_ fields: Object, target: Object = ["windowId": 101], prior: WindowSnapshot? = nil)
+      throws -> LiveDrag?
+    {
+      let actions: [(String, Object)] = [("click", ["x": 10, "y": 20]), ("drag", fields)]
+      return try GlobalAction.preflightTarget(
+        for: actions, baseTarget: target, store: store, priorWindow: prior).drags[1]
+    }
+    let paired: Object = ["fromRef": visual, "toRef": ax, "toWindowId": 202]
+    precondition(GlobalAction.needsWindow("drag", paired, target: [:]))
+    let mixed = try plan(paired)!
+    precondition(mixed.destination.id == 202 && mixed.to.selector?.childRole == kAXSheetRole)
+    guard case .ocr(let query) = mixed.from.selector?.query else { preconditionFailure() }
+    precondition(query.sameRowAs == "Staging" && query.sameColumnAs == "Queue")
+    precondition(mixed.to.selector?.within != nil && mixed.to.selector?.enabledRequired == true)
+    let source = try plan(["fromRef": "e1", "toRef": visual], prior: snapshot)!
+    let end = try plan(["fromRef": ax, "toRef": "e1", "toSnapshotId": destination])!
+    precondition(source.from.element?.el == snapshot.elements["e1"]?.el)
+    precondition(end.to.element?.el == other.elements["e1"]?.el && end.destination.id == other.windowId)
+    _ = try plan(["fromRef": ax, "toX": 1, "toY": 2])
+    _ = try plan(["fromX": 1, "fromY": 2, "toRef": visual])
+    let global = try plan(["fromX": 1, "fromY": 2, "toX": 3, "toY": 4], target: [:])
+    let explicit = try plan(["fromRef": "e1", "toRef": "e2"], prior: menu)
+    precondition(global == nil && explicit == nil)
+    for target: Object in [[:], ["displayId": 1], ["scope": "dock", "snapshotId": "dock"]] {
+      expectInvalidArg({ _ = try plan(paired, target: target) }, "live endpoints outside a window")
+    }
+    expectInvalidArg({ _ = try plan(paired, prior: menu) }, "live drag in a menu")
+    for invalid: Object in [
+      ["fromRef": ax, "fromX": 1, "toRef": visual],
+      ["fromRef": ax, "toY": 2, "toRef": visual],
+      ["fromRef": visual, "toRef": ["text": "Drop", "ocr": "Drop"]],
+      ["fromRef": ["ocr": "Card", "sameColumnAs": ""], "toRef": ax],
+      ["fromRef": visual, "toX": 1],
+    ] {
+      expectInvalidArg({ _ = try plan(invalid) }, "invalid live drag after a click")
+    }
+    expectRPCError(.staleSnapshot, "mixed drag needs a source snapshot") {
+      _ = try plan(["fromRef": "e1", "toRef": visual])
+    }
+    expectRPCError(.staleSnapshot, "unknown destination ref") {
+      _ = try plan(["fromRef": ax, "toRef": "e3"], prior: snapshot)
+    }
+    expectRPCError(.targetChanged, "destination snapshot belongs to another window") {
+      _ = try plan(["fromRef": ax, "toRef": visual, "toSnapshotId": destination, "toWindowId": 101])
+    }
+  }
+
+  @MainActor private static func checkVisualDrags() async throws {
+    func window(_ id: CGWindowID) -> NativeWindow {
+      NativeWindow(
+        app: NativeApp(pid: getpid()), birth: "fixture", el: AXUIElementCreateApplication(getpid()),
+        id: id, cg: nil, role: kAXWindowRole, title: nil, document: nil,
+        frame: CGRect(x: 300, y: 200, width: 500, height: 400), minimized: false,
+        focused: false, main: true, parentWindowId: nil, parentEl: nil)
+    }
+    func line(_ text: String, _ x: CGFloat, _ y: CGFloat = 100) -> OCRMatch {
+      OCRMatch(text: text, confidence: 1, frame: CGRect(x: x, y: y, width: 40, height: 12))
+    }
+    let source = window(7), other = window(8)
+    let card = OCRQuery(text: "Card", sameRowAs: "Staging", sameColumnAs: "Queue")
+    let drop = OCRQuery(text: "Drop", sameRowAs: "Staging", sameColumnAs: "Ready")
+    let deadline = ContinuousClock.now + .seconds(10)
+    var frames = [CGWindowID]()
+    func attempt(_ destination: NativeWindow, _ lines: [OCRMatch]) async throws -> (OCRMatch, OCRMatch)? {
+      try await LiveDrag.visualPair(
+        from: source, query: card, to: destination, destination: drop, deadline: deadline
+      ) { window in
+        frames.append(window.id!)
+        return OCRPage(lines: lines)
+      }
+    }
+    let headers = [line("Staging", 0), line("Queue", 100, 10), line("Ready", 200, 10)]
+    let missing = try await attempt(source, headers + [line("Card", 100)])
+    precondition(missing == nil && frames == [7])
+    let next = headers + [line("Card", 113), line("Card", 100, 150), line("Drop", 201)]
+    let pair = try await attempt(source, next)!
+    precondition(pair.0.frame.minX == 113 && pair.1.frame.minX == 201 && frames == [7, 7])
+    _ = try await attempt(other, next)
+    precondition(frames == [7, 7, 7, 8])
+    let late = try await LiveDrag.visualPair(
+      from: source, query: card, to: other, destination: drop, deadline: .now
+    ) { window in
+      precondition(window.id != other.id, "Expired lookup started another capture")
+      return OCRPage(lines: next)
+    }
+    precondition(late == nil)
+    do {
+      _ = try await attempt(source, next + [line("Drop", 210)])
+      preconditionFailure("A duplicate destination must prevent a drag")
+    } catch let error as RPCError { precondition(error.code == .ambiguousTarget) }
   }
 
   private static func checkRowActions(snapshot: WindowSnapshot) throws {
