@@ -440,6 +440,7 @@ nodeTest(
     assert.equal(guidanceCount(first.prompt), guidanceCount(codemodeSection));
     assert.match(afterLookup.results, /macuse_observe\(args:/u);
     assert.match(afterLookup.results, /macuse_act\(args:/u);
+    assert.match(afterLookup.results, /windowTitle\?: string/u);
     assert.match(afterLookup.results, /replace_text/u);
     assert.match(afterLookup.results, /AXPopover/u);
     assert.match(afterLookup.results, /\bocr: string/u);
