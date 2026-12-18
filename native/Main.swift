@@ -601,6 +601,11 @@ private func windowInventory(
     ) { _, status in status }
     return access
   case "list": return try await list(params)
+  case "browser_page":
+    if request.isRead { return try await browserPage(params) }
+    return try await WorkflowRecorder.shared.withHelperAction {
+      try await browserPage(params)
+    }
   case "observe":
     return try await observe(params, store, geometry: ObserveGeometry(params))
       .retain(in: store)
