@@ -127,21 +127,19 @@ struct AXTableRows {
     let range = try RowRange(action)
     try check()
     let total = try count(table)
-    let elements = try scopedRows(range.scope, range: range.indices(total: total), total: total)
     let columns = try columnLayout()
     let query = try range.query.resolve(names: columns.names, count: columns.count)
-    let predicates = query.predicateIndices
+    let elements = try scopedRows(range.scope, range: range.indices(total: total), total: total)
     let sparse = range.query.hasPredicates || query.projection != nil
     var width = columns.names.count
     let result: [Object] = try elements.compactMap { index, el in
       var row = try readRow(el, columns: columns, selecting: false, sparse: sparse)
       if sparse {
-        try load(&row, indices: predicates)
-        guard query.matches(row.cells) else { return nil }
+        guard try query.matches({ try load(&row, at: $0) }) else { return nil }
         if let projection = query.projection {
-          try load(&row, indices: projection)
+          for column in projection { _ = try load(&row, at: column) }
         } else {
-          try load(&row, indices: row.cells.indices)
+          for column in row.cells.indices { _ = try load(&row, at: column) }
         }
       }
       var entry: Object = ["index": index, "cells": query.project(row.cells)]
@@ -179,16 +177,11 @@ struct AXTableRows {
       guard let columns else { return nil }
       return try selector.query?.resolve(names: columns.names, count: columns.count)
     }
-    let searchColumns = Set(searches.flatMap { filters[$0]?.predicateIndices ?? [] })
     var matches = [(row: LiveRowMatch, enabled: Bool)?](repeating: nil, count: queries.count)
     func visit(_ el: AXUIElement, index: Int) throws {
       let applicable = positions[index].map { $0 + searches } ?? searches
-      var indices = searchColumns
-      for i in positions[index] ?? [] {
-        if let filter = filters[i] { indices.formUnion(filter.predicateIndices) }
-      }
-      let row = try selectionData(el, needsText: applicable.contains { queries[$0].text != nil },
-        columns: columns, indices: indices)
+      var row = try selectionData(el, needsText: applicable.contains { queries[$0].text != nil },
+        columns: applicable.contains { filters[$0] != nil } ? columns : nil)
       for i in applicable {
         let query = queries[i]
         var matched: String?
@@ -204,7 +197,7 @@ struct AXTableRows {
             continue
           }
         } else if let filter = filters[i] {
-          guard filter.matches(row.cells) else {
+          guard try filter.matches({ try load(&row, at: $0) }) else {
             if query.index != nil {
               throw RPCError(.targetChanged, "Row \(index) does not match the column conditions.")
             }
@@ -253,15 +246,15 @@ struct AXTableRows {
       guard group.allSatisfy({ $0.columns == nil || $0.columns == columns }) else {
         throw RPCError(.targetChanged, "The table's columns changed.")
       }
-      let current = try selectionData(match.el, needsText: group.contains { $0.text != nil },
-        columns: columns, indices: Set(group.flatMap { $0.cells.keys }))
+      var current = try selectionData(match.el, needsText: group.contains { $0.text != nil },
+        columns: group.contains(where: \.hasCellGuard) ? columns : nil)
       guard current.enabled else { throw RPCError(.targetChanged, "The matching row was disabled.") }
       for guardRow in group {
         if let text = guardRow.text, !current.strings.contains(text) {
           throw RPCError(.targetChanged, "The matching row's text changed.")
         }
         for (column, text) in guardRow.cells {
-          guard current.cells.indices.contains(column), current.cells[column] == text else {
+          guard try load(&current, at: column) == text else {
             throw RPCError(.targetChanged, "The matching row's cell in column \(column) changed.")
           }
         }
@@ -270,17 +263,12 @@ struct AXTableRows {
     try check()
   }
 
-  private func selectionData(
-    _ el: AXUIElement, needsText: Bool, columns: Columns?, indices: Set<Int>
-  ) throws -> RowData {
-    if !needsText && indices.isEmpty {
+  private func selectionData(_ el: AXUIElement, needsText: Bool, columns: Columns?) throws -> RowData {
+    if !needsText && columns == nil {
       let attrs = try attributes(el, [kAXEnabledAttribute], labels: false)
       return RowData(enabled: try attrs.checked(kAXEnabledAttribute) as? Bool != false)
     }
-    var row = try readRow(el, columns: indices.isEmpty ? nil : columns,
-      selecting: true, sparse: !needsText)
-    if !needsText { try load(&row, indices: indices) }
-    return row
+    return try readRow(el, columns: columns, selecting: true, sparse: !needsText)
   }
 
   private func attributes(_ el: AXUIElement, _ keys: [String], labels: Bool = true) throws -> AXBatch {
@@ -376,14 +364,19 @@ struct AXTableRows {
 
   // Resolve positions before fetching any projected text. AXCells may be sparse,
   // out of order or merged; the offset in AXChildren alone isn't a column index.
-  private func load(_ row: inout RowData, indices: some Sequence<Int>) throws {
-    for index in indices {
-      guard row.pending.indices.contains(index), var cell = row.pending[index] else { continue }
+  private func load(_ row: inout RowData, at index: Int) throws -> String? {
+    guard row.cells.indices.contains(index) else { return nil }
+    if row.pending.indices.contains(index), var cell = row.pending[index] {
       try check()
+      // Fetch child handles in the same IPC as selectorText's missing labels and safe value.
+      if !cell.secure {
+        cell.read(AXBatch.textLabels + [kAXChildrenAttribute] + (cell.canReadValue ? [kAXValueAttribute] : []))
+      }
       var strings = [String?]()
       row.cells[index] = try cellText(&cell, strings: &strings)
       row.pending[index] = nil
     }
+    return row.cells[index]
   }
 
   private func readRow(
@@ -402,7 +395,8 @@ struct AXTableRows {
       if sparse { pending.append((attrs, nil)) }
       else if let own = display(attrs), !own.isEmpty { cells.append((own, nil)) }
     }
-    let keys = columns == nil ? [kAXChildrenAttribute] : [kAXChildrenAttribute, kAXColumnIndexRangeAttribute]
+    var keys = sparse ? [] : [kAXChildrenAttribute]
+    if columns != nil { keys.append(kAXColumnIndexRangeAttribute) }
     for child in children {
       var cell = try attributes(child, keys, labels: !sparse)
       if cell.role == kAXDisclosureTriangleRole { continue }

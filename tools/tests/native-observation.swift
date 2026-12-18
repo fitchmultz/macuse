@@ -94,7 +94,7 @@ import Carbon.HIToolbox
         precondition(el == table && scopeKey == key, "Unrequested row scope")
       }
       if el == omittedCell {
-        precondition(Set(keys).isDisjoint(with: AXBatch.textLabels + [kAXValueAttribute]))
+        precondition(Set(keys).isDisjoint(with: AXBatch.textLabels + [kAXValueAttribute, kAXChildrenAttribute]))
       }
       if selecting {
         precondition(el != table && !keys.contains(kAXColumnIndexRangeAttribute))
@@ -102,7 +102,8 @@ import Carbon.HIToolbox
       }
       precondition(el != secret || !keys.contains(kAXValueAttribute))
       var attrs = AXBatch(el, [])
-      let all = keys + AXBatch.textLabels + [kAXValueAttribute]
+      // Supply deferred slots offline too; the checks above inspect the actual positioning request.
+      let all = keys + AXBatch.textLabels + [kAXValueAttribute, kAXChildrenAttribute]
       attrs.merge(all, all.map { nodes[el]?[$0] as CFTypeRef? ?? kCFNull! })
       return attrs
     })
@@ -191,8 +192,18 @@ import Carbon.HIToolbox
       let sparsePage = try reader.read(["start": 1, "count": 1, "columns": [2, 1]])
       precondition(sparsePage["columns"] as? [String] == ["State", ""])
       precondition((sparsePage["rows"] as! [Object])[0]["cells"] as? [String] == ["Pin", ""])
-      let rejected = try reader.read(["start": 1, "count": 1, "where": [["column": 2, "text": "pin"]]])
+      let wrongCase: Object = ["column": 2, "text": "pin"]
+      let rejected = try reader.read(["start": 1, "count": 1, "where": [wrongCase]])
       precondition((rejected["rows"] as? [Object])?.isEmpty == true && !visits.contains(text))
+      let shortCircuit = try reader.read(["start": 1, "count": 1, "where": [wrongCase, stage]])
+      precondition((shortCircuit["rows"] as? [Object])?.isEmpty == true && !visits.contains(text))
+      expectRPCError(.targetChanged, "a failed first guard skips the unreadable second cell") {
+        _ = try reader.resolve([["index": 1, "where": [wrongCase, stage]]])
+      }
+      visits.removeAll()
+      let repeated = try reader.read(["start": 1, "count": 1, "where": [pin, pin], "columns": [2, 2]])
+      precondition((repeated["rows"] as! [Object])[0]["cells"] as? [String] == ["Pin", "Pin"])
+      precondition(visits.filter { $0 == button }.count == 1, "A guard and projection share one cell read")
       ranges.removeAll()
       let indexed = try reader.resolve([["index": 1, "where": [pin]]])
       precondition(indexed.map(\.el) == [b] && !visits.contains(text))
@@ -200,11 +211,16 @@ import Carbon.HIToolbox
       nodes[first]?[kAXValueAttribute] = nil
       omittedCell = nil
 
+      ranges.removeAll()
       for key: Any in ["name", 3] {
         expectRPCError(.targetNotFound, "unknown column \(key)") {
           _ = try reader.read(["columns": [key]])
         }
+        expectRPCError(.targetNotFound, "unknown predicate column \(key)") {
+          _ = try reader.read(["where": [["column": key, "text": "Pin"]]])
+        }
       }
+      precondition(ranges.isEmpty, "Resolve columns before fetching AXRows")
       nodes[blank]?[kAXTitleAttribute] = "Name"
       expectRPCError(.ambiguousTarget, "duplicate header") { _ = try reader.resolve([match]) }
       nodes[blank]?[kAXTitleAttribute] = "0"

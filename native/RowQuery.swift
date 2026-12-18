@@ -81,10 +81,10 @@ struct ResolvedRowQuery {
   fileprivate let predicates: [RowPredicate<Int>]
   var predicateIndices: Set<Int> { Set(predicates.map(\.column)) }
 
-  func matches(_ cells: [String]) -> Bool {
-    predicates.allSatisfy { predicate in
-      cells.indices.contains(predicate.column)
-        && matchesText([cells[predicate.column]], query: predicate.text, mode: predicate.mode, caseSensitive: true)
+  func matches(_ cell: (Int) throws -> String?) rethrows -> Bool {
+    try predicates.allSatisfy { predicate in
+      guard let text = try cell(predicate.column) else { return false }
+      return matchesText([text], query: predicate.text, mode: predicate.mode, caseSensitive: true)
     }
   }
 
