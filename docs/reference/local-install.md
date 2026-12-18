@@ -11,7 +11,7 @@ Open a Finder window and ask Pi:
 
 > Which folder is my Finder window showing? Leave the selection alone.
 
-No setup is required for Mac apps. Macuse installs its signed helper on the first native request and asks for access as needed. For the Finder example, grant **Macuse Helper** Accessibility access when prompted.
+No setup is required for Mac apps. Macuse installs its signed helper on the first native request and asks for access as needed. For the Finder example, grant **Macuse Helper** Accessibility access when prompted. If the prompt interrupted the lookup, ask Pi again.
 
 - **Want to grant access ahead of time?** Run `/macuse-setup` in Pi and choose **Mac apps** or **Screenshots and OCR**.
 - **Working in a signed-in tab?** Set up [Chrome or Brave](#link-chrome-or-brave) or [Safari](#use-apple-events-without-an-extension).
@@ -33,7 +33,9 @@ pi
 - **Mac apps:** The next native request updates the helper if needed. `/macuse-status` shows this Pi session’s connection without starting the helper. An idle session is normal before first use.
 - **Linked Chrome or Brave profiles:** The next time Macuse looks for linked tabs or uses one, it refreshes the installed browser files. You don’t need to link the profile again. To apply an extension change immediately in an open profile, click **Reload** on the Macuse card on its extensions page after the files refresh.
 
-Pi, Antigravity, the CLI and MCP clients share `~/Library/Application Support/macuse/MacuseHelper.app` and its permissions. The app is signed with Developer ID and notarized by Apple. Macuse verifies the SHA-256 hash of the ZIP from GitHub Releases against the value in the package. If download or verification fails, Macuse leaves the existing app in place without running an older version or building a replacement.
+Pi, Antigravity, the CLI and MCP clients share `~/Library/Application Support/macuse/MacuseHelper.app` and its permissions. To use a different installation folder, set `MACUSE_HELPER_DIR` in the client’s environment.
+
+The app is signed with Developer ID and notarized by Apple. Macuse verifies the SHA-256 hash of the ZIP from GitHub Releases against the value in the package. If download or verification fails, Macuse leaves the existing app in place without running an older version or building a replacement.
 
 ## Browser setup
 
@@ -86,45 +88,55 @@ If you dismissed a request or see `permission_denied`, open **System Settings �
 
 ### Checking or requesting access explicitly
 
-For a quiet check in Pi, ask for `macuse_list({ includeWindows: false })` and look at `permissions`. This starts the helper if needed without requesting access. From a [checkout](#install-and-reload), `node tools/macuse-doctor.mjs --json` also checks installation, signing and discovery. Add `--out .scratch/doctor` to save the report. The doctor reports missing Accessibility or Screen Recording as failures even if your task doesn’t need them.
+For a quiet check in Pi, ask for `macuse_list({ includeWindows: false })` and look at `permissions`. This starts the helper if needed without requesting access.
 
-To request a specific permission with `macuse_list`, pass one of these inputs:
+From a [checkout](#install-and-reload), run `node tools/macuse-doctor.mjs --json` to check installation, signing, permissions and discovery without prompts. Add `--out .scratch/doctor` to save the report. If the command exits with code 1, check which test failed. For example, if only Screen Recording is missing, you can still work with app controls without taking screenshots or using OCR.
 
-```jsonl
-{"includeWindows":false,"promptAccessibility":true}
-{"includeWindows":false,"promptScreenCapture":true}
-{"includeWindows":false,"app":"com.apple.Safari","promptAutomation":true}
-```
+To request one permission, run the matching command from your checkout:
 
-An explicit `true` requests only the selected permissions, even with automatic requests off. Use `promptAccessibility: false` or `promptAutomation: false` to suppress that request. `node tools/macuse-doctor.mjs --prompt` requests all three, including Automation for **every running supported browser**.
+- **Accessibility:** `node tools/macuse.mjs call macuse_list '{"includeWindows":false,"promptAccessibility":true}'`
+- **Screen Recording:** `node tools/macuse.mjs call macuse_list '{"includeWindows":false,"promptScreenCapture":true}'`
+- **Safari Automation** (open Safari first): `node tools/macuse.mjs call macuse_list '{"includeWindows":false,"app":"com.apple.Safari","promptAutomation":true}'`
+
+Each JSON object is the input to `macuse_list`. An explicit `true` requests only the selected permission, even with automatic requests off. Use `promptAccessibility: false` or `promptAutomation: false` to suppress that request. In contrast, adding `--prompt` to the doctor requests all three, including Automation for **every running supported browser**.
 
 For unattended use, set `MACUSE_NO_PERMISSION_PROMPT=1` before starting the client. Automatic requests are already off in CI, Node tests and direct helper launches without LaunchServices. macOS can still show a separate private window picker alert on capture for each new app path, even with Screen Recording granted.
 
 ## Install and reload
 
-For the **CLI, Antigravity, MCP or development**, clone the repository and run the remaining `node` commands in this guide from its root:
+For the **CLI, Antigravity, MCP or a local Pi installation**, clone the repository and install its runtime dependencies:
 
 ```bash
 git clone https://github.com/fitchmultz/macuse.git
 cd macuse
-npm ci --ignore-scripts
+npm ci --omit=dev --ignore-scripts
 ```
+
+Run the `node` commands in this guide from that `macuse` folder.
 
 To print a client configuration, run `node tools/macuse-config.mjs cursor --pretty`. Substitute `antigravity`, `claude-desktop` or `generic` as needed. See [MCP and Antigravity setup](cursor-mcp-setup.md) to merge it with your existing configuration.
 
-To use this checkout in Pi instead of the Git package, run `pi install /absolute/path/to/macuse`.
+To use this checkout in Pi instead of the Git package, run `pi install "$PWD"` from that folder, then start `pi`.
 
-To update a checkout on `main`, run `git pull --ff-only` and `npm ci --ignore-scripts`, then start a fresh client or restart the MCP server. Pi’s `/reload` is enough for extension-only TypeScript edits. Restart after dependency or native Swift changes.
+**To update a checkout on `main`**, run these commands in the same folder, then restart Pi or your MCP server if it’s running:
+
+```bash
+git pull --ff-only
+npm ci --omit=dev --ignore-scripts
+```
+
+**Contributing to Macuse?** Use `npm ci --ignore-scripts` instead of the `--omit=dev` command for both installation and updates. This includes the development tools. Pi’s `/reload` is enough for extension-only TypeScript edits. Restart after dependency or native Swift changes.
 
 ## CLI and session lifetime
 
-Inspect the tools, list displays without requesting window access or pass a JSON file of observation options:
+Inspect the tools or list just your displays without requesting window access:
 
 ```bash
 node tools/macuse.mjs tools --pretty
-node tools/macuse.mjs call macuse_list '{"includeDisplays":true,"includeWindows":false}'
-node tools/macuse.mjs call macuse_observe --file observe-args.json
+node tools/macuse.mjs call macuse_list '{"includeDisplays":true,"includeWindows":false,"includeApps":false}'
 ```
+
+You can pass a file instead of inline JSON. For example, save `{"app":"TextEdit","windowTitle":"Report.txt"}` as `observe-args.json`. With that document open, run `node tools/macuse.mjs call macuse_observe --file observe-args.json`.
 
 Each `call` starts a new session. To reuse an observation or keep a workflow recording active, run `node tools/macuse.mjs session` and send one JSON object per line. For example, with `Report.txt` open in TextEdit:
 
