@@ -221,15 +221,19 @@ func readScalarValue(
   throw RPCError(.unsupportedAction, "AXValue is not a string, boolean or finite number.")
 }
 
+private func requestedCheckedState(_ p: Object) throws -> Bool {
+  guard p["checked"] != nil else {
+    throw RPCError(.invalidArgument, "Expected a boolean for checked.")
+  }
+  return try p.flag("checked")
+}
+
 @MainActor func performSetChecked(
   _ p: Object, pid: pid_t, ref: StoredElement,
   readAttribute: (AXUIElement, String) throws -> CFTypeRef? = readAX,
   write: (AXUIElement, Bool) throws -> Void
 ) async throws -> Object {
-  guard p["checked"] != nil else {
-    throw RPCError(.invalidArgument, "Expected a boolean for checked.")
-  }
-  let requested = try p.flag("checked")
+  let requested = try requestedCheckedState(p)
   func current() throws -> Bool {
     let (role, subrole) = try nonsecureRole(ref, readAttribute: readAttribute)
     guard role == kAXCheckBoxRole || role == kAXSwitchSubrole
@@ -1806,6 +1810,7 @@ enum GlobalAction: String {
       switch kind {
       case "read_text", "find_text": _ = try TextRead(kind, action)
       case "select_text", "replace_text": _ = try LiteralTextEdit(kind, action)
+      case "set_checked": _ = try requestedCheckedState(action)
       case "window_tile": _ = try WindowTile(action)
       default: break
       }

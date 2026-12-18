@@ -17,6 +17,7 @@ enum SetValueTest {
     checkVerificationErrorFormatting()
     checkSecureFieldVerificationAndRedaction()
     try await checkPerformSetValuePreDispatchValidation()
+    try await checkSetCheckedPreflight()
     try await checkControlValues()
     try await checkWriteAndVerifyAXAsyncNativeFormatter()
     print("Passed set_value readback, verify modes, AXWebArea normalization, and secure redaction")
@@ -871,6 +872,23 @@ enum SetValueTest {
       precondition(error.code == .permissionDenied && !error.message.contains("secret") && error.details == nil)
     }
     precondition(!d4.sent)
+  }
+
+  private static func checkSetCheckedPreflight() async throws {
+    func preflight(_ checked: Any?) throws {
+      let press: Object = ["type": "press", "ref": ["role": kAXButtonRole]]
+      var toggle: Object = ["type": "set_checked", "ref": ["role": kAXCheckBoxRole]]
+      toggle["checked"] = checked
+      let request = RPCRequest("act", ["pid": getpid(), "actions": [press, toggle]])
+      _ = try GlobalAction.preflightTarget(
+        for: request.actions.get(), baseTarget: request.params, store: SnapshotStore())
+    }
+    for invalid: Any? in [nil, NSNull(), 0, 1, "false"] {
+      await expectError(.invalidArgument, "invalid set_checked must reject the batch before press") {
+        try preflight(invalid)
+      }
+    }
+    try preflight(false)
   }
 
   @MainActor private static func checkControlValues() async throws {
