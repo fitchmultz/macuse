@@ -1,6 +1,11 @@
 import AppKit
 import ScreenCaptureKit
 
+private struct CaptureWindowChanged: Error {
+  let current: CGEntry?
+  var failure: RPCError { RPCError(.captureUnavailable, "Window changed while capturing.") }
+}
+
 // ScreenCaptureKit XPC callbacks (SCShareableContent/SCScreenshotManager) can stall indefinitely
 // on minimized, off-Space, or Stage Manager windows. A structured task group waits for cancelled
 // children, so race an unstructured completion against a 10s deadline (well below the 30s RPC
@@ -178,11 +183,12 @@ enum Screenshot {
         if source != nil && (error != nil || image?.width != config.width || image?.height != config.height) {
           run(source: nil)
         } else if let image {
-          if let w = verifyWindow,
-            !w.matches(CGEntry.pinned(w.id)) || (try? processBirthToken(pid: w.pid)) != w.birth
-          {
-            completion.finish(.failure(RPCError(.captureUnavailable, "Window changed while capturing.")))
-            return
+          if let w = verifyWindow {
+            let current = CGEntry.pinned(w.id)
+            if !w.matches(current) || (try? processBirthToken(pid: w.pid)) != w.birth {
+              completion.finish(.failure(CaptureWindowChanged(current: current)))
+              return
+            }
           }
           // An SCK crop already represents the expanded pixel edges, even after resizing.
           completion.finish(.success(ScreenshotRaster(
@@ -249,20 +255,45 @@ func screenshot(
   try await screenshot(p, CaptureWindow(window), crop: crop, marks: marks)
 }
 
+// AppKit can animate WindowServer bounds on orderFront without changing the
+// actual AX window. Only resolve AX again when presentation moved during OCR.
+@MainActor func checkOCRPresentation(
+  _ window: NativeWindow, current: (CGWindowID) -> CGEntry? = CGEntry.pinned,
+  resolve: @escaping (Object) throws -> NativeWindow = { try Discovery().resolveWindow($0) }
+) async throws {
+  guard let before = window.cg, let now = current(before.id), now.frame != before.frame else { return }
+  let live = try await AXWorker.run { try resolve(["pid": window.pid, "windowId": before.id]) }
+  try validateOCRFrame(live, window)
+  // The presentation may already have returned to its original bounds during AX IPC.
+  throw OCRFrameChanged()
+}
+
 @MainActor func ocrPage(in window: NativeWindow, options: Object = [:]) async throws -> OCRPage {
   // A small exported thumbnail must not lower recognition quality or prove a false absence.
   let dimension = max(Screenshot.defaultMaxDimension, try options.int("maxImageDimension", 0))
   let keepImage = try options.flag("screenshot") || options.flag("ocr")
-  let (raster, _) = try await captureRaster(["maxImageDimension": dimension], CaptureWindow(window))
-  return try await raster.ocrPage(retainingImage: keepImage)
+  let raster: ScreenshotRaster
+  do {
+    (raster, _) = try await captureRaster(["maxImageDimension": dimension], CaptureWindow(window))
+  } catch let change as CaptureWindowChanged {
+    // A reused inventory pin may detect the movement before Vision even runs.
+    try await checkOCRPresentation(window, current: { _ in change.current })
+    throw change.failure
+  }
+  let page = try await raster.ocrPage(retainingImage: keepImage)
+  try await checkOCRPresentation(window)
+  return page
 }
 
 func screenshot(
   _ p: Object, _ window: CaptureWindow?, crop: CGRect? = nil, marks: [ScreenshotMark]? = nil,
   showsCursor: Bool = false, screenRegion: CGRect? = nil
 ) async throws -> Object {
-  let (raster, maxSize) = try await captureRaster(
-    p, window, crop: crop, showsCursor: showsCursor, screenRegion: screenRegion)
+  let raster: ScreenshotRaster, maxSize: Int
+  do {
+    (raster, maxSize) = try await captureRaster(
+      p, window, crop: crop, showsCursor: showsCursor, screenRegion: screenRegion)
+  } catch let change as CaptureWindowChanged { throw change.failure }
   if marks != nil, let window, let element = window.element, axFrame(element) != window.frame {
     throw RPCError(.captureUnavailable, "Window frame changed while capturing AX marks.")
   }

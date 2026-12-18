@@ -1,8 +1,37 @@
 import AppKit
 
-func sameOCRWindow(_ live: NativeWindow, _ pinned: NativeWindow) -> Bool {
+func sameOCRTarget(_ live: NativeWindow, _ pinned: NativeWindow) -> Bool {
   sameWindow(live, pinned) && live.document == pinned.document && live.parentEl == pinned.parentEl
-    && live.frame == pinned.frame && live.cg?.frame == pinned.cg?.frame
+    && live.frame == pinned.frame
+}
+
+func sameOCRWindow(_ live: NativeWindow, _ pinned: NativeWindow) -> Bool {
+  sameOCRTarget(live, pinned) && live.cg?.frame == pinned.cg?.frame
+}
+
+// Only acquisition can discard an animated frame. A resolved pointer must
+// still match both sets of bounds exactly, including after raising a window.
+struct OCRFrameChanged: Error {}
+
+func validateOCRFrame(_ live: NativeWindow, _ pinned: NativeWindow) throws {
+  if sameOCRTarget(live, pinned) {
+    if live.cg?.frame == pinned.cg?.frame { return }
+    if let previous = pinned.cg, let current = live.cg,
+      previous.onScreen, current.onScreen, previous.alpha > 0, current.alpha > 0,
+      previous.sharingState == current.sharingState
+    { throw OCRFrameChanged() }
+  }
+  throw RPCError(.targetChanged, "Window, document or bounds changed during OCR.")
+}
+
+struct OCRPin {
+  let parent, window: NativeWindow
+
+  func validate(parent: NativeWindow, window: NativeWindow) throws {
+    guard sameOCRTarget(parent, self.parent), sameOCRTarget(window, self.window) else {
+      throw RPCError(.targetChanged, "Window, document or bounds changed between OCR attempts.")
+    }
+  }
 }
 
 struct VisualPointer {
@@ -199,6 +228,10 @@ struct LiveActionRef {
 
   @MainActor func resolve(
     target: Object, pinned: NativeWindow?, prior: WindowSnapshot?, deadline: ContinuousClock.Instant,
+    resolveWindow: @escaping (Object, String?) throws -> NativeWindow = {
+      try Discovery().resolveWindow($0, childRole: $1)
+    },
+    retryOCRFrame: Bool = true,
     ocrLookup: (@MainActor (NativeWindow, NativeWindow, OCRQuery) async throws -> OCRMatch?)? = nil
   ) async throws -> (parent: NativeWindow, window: NativeWindow, match: Match) {
     let wake = AXWake()
@@ -207,6 +240,7 @@ struct LiveActionRef {
     var parent = pinned
     var child: NativeWindow?
     var pinDocument = false
+    var retryPin: OCRPin?
     var lazyWebWakeUntil: ContinuousClock.Instant?
     var lookup = Lookup()
     let projection = try AXProjection([:], defaultFilteredDepth: true)
@@ -214,7 +248,7 @@ struct LiveActionRef {
       try Task.checkCancellation()
       let revision = wake.revision
       do {
-        let base = try await AXWorker.run { [params] in try Discovery().resolveWindow(params) }
+        let base = try await AXWorker.run { [params] in try resolveWindow(params, nil) }
         if let parent, !sameWindow(base, parent) || (pinDocument && !sameDocument(base, parent)) {
           throw RPCError(.targetChanged, "Target window changed while resolving the live ref.")
         }
@@ -224,9 +258,7 @@ struct LiveActionRef {
         params["windowId"] = base.id
         let window: NativeWindow
         if let childRole {
-          window = try await AXWorker.run { [params] in
-            try Discovery().resolveWindow(params, childRole: childRole)
-          }
+          window = try await AXWorker.run { [params] in try resolveWindow(params, childRole) }
           guard window.parentEl == base.el, window.birth == base.birth,
             child.map({ sameWindow($0, window) && sameDocument(window, $0) }) ?? true
           else { throw RPCError(.targetChanged, "Attached \(childRole) changed.") }
@@ -235,16 +267,24 @@ struct LiveActionRef {
           window = base
         }
         if case .ocr(let query) = query {
+          try retryPin?.validate(parent: base, window: window)
           pinDocument = true
           lookup.error = RPCError(.targetNotFound, "The window image lookup did not finish in time.")
           try Task.checkCancellation()
           guard ContinuousClock.now < deadline else { break }
           let match: OCRMatch?
-          if let ocrLookup {
-            match = try await ocrLookup(base, window, query)
-          } else {
-            let page = try await ocrPage(in: window)
-            match = try await ScreenshotRaster.process { try page.uniqueMatch(query) }
+          do {
+            if let ocrLookup {
+              match = try await ocrLookup(base, window, query)
+            } else {
+              let page = try await ocrPage(in: window)
+              match = try await ScreenshotRaster.process { try page.uniqueMatch(query) }
+            }
+          } catch is OCRFrameChanged where retryOCRFrame {
+            // For a pair, only the outer lookup can retry: both images must be discarded.
+            retryPin = OCRPin(parent: base, window: window)
+            lookup.error = RPCError(.targetChanged, "Window bounds did not settle during OCR.")
+            continue
           }
           try Task.checkCancellation()
           guard let match else {
@@ -267,7 +307,7 @@ struct LiveActionRef {
           // Reads may suspend for AX IPC. Check the current window and the actual
           // element again: virtualized rows can reuse a handle with a new label.
           let live = try await AXWorker.run { [params] in
-            let current = try Discovery().resolveWindow(params, childRole: childRole)
+            let current = try resolveWindow(params, childRole)
             guard sameWindow(current, window), sameDocument(current, window),
               childRole == nil || current.parentEl == base.el
             else { throw RPCError(.targetChanged, "Window changed during live ref lookup.") }

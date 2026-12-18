@@ -27,6 +27,7 @@ import Carbon.HIToolbox
     try await checkRecycledRows()
     try await checkVisualDrags()
     try checkVisualPointers()
+    try await checkOCRPresentationRetry()
     try await checkLiveLookupTransitions()
     try checkOuterTableLookup()
     try printObserveOptionKeys()
@@ -2285,6 +2286,53 @@ import Carbon.HIToolbox
     }
     expectRPCError(.targetChanged, "OCR sheet replaced") {
       try visual.validate { _, _ in parent }
+    }
+  }
+
+  @MainActor private static func checkOCRPresentationRetry() async throws {
+    let pid = getpid(), root = AXUIElementCreateApplication(pid)
+    let bounds = CGRect(x: 300, y: 200, width: 500, height: 400)
+    func window(_ presentation: CGRect, ax: CGRect? = nil, doc: String = "initial") -> NativeWindow {
+      let cg = CGEntry(id: 7, pid: pid, frame: presentation, layer: 0, zOrder: nil, onScreen: true, name: nil)
+      return NativeWindow(
+        app: NativeApp(pid: pid), birth: "fixture", el: root, id: cg.id, cg: cg,
+        role: kAXWindowRole, title: "Board", document: doc, frame: ax ?? bounds,
+        minimized: false, focused: false, main: true, parentWindowId: nil, parentEl: nil)
+    }
+    let opening = window(bounds.insetBy(dx: 4, dy: 2))
+    let stable = window(bounds)
+    let moved = window(bounds, ax: bounds.offsetBy(dx: 5, dy: 0))
+    let selector = try LiveActionRef(["type": "click", "ref": ["ocr": "Card"]])!
+    var captures = 0
+    func lookup(during: NativeWindow, next: NativeWindow) async throws -> VisualPointer {
+      captures = 0
+      let result = try await selector.resolve(
+        target: ["windowId": 7], pinned: nil, prior: nil, deadline: .now + .seconds(2),
+        resolveWindow: { params, _ in params["pid"] == nil ? opening : next }
+      ) { _, window, query in
+        captures += 1
+        let hit = OCRMatch(text: "Card", confidence: 1, frame: CGRect(x: captures * 10, y: 0, width: 5, height: 5))
+        let page = OCRPage(lines: [hit])
+        try await checkOCRPresentation(window, current: { _ in during.cg }) { target in
+          precondition(target["windowId"] as? CGWindowID == 7 && target["pid"] as? pid_t == pid)
+          precondition(window.cg?.frame == opening.cg?.frame, "Stable frames need no extra AX lookup")
+          return during
+        }
+        return try page.uniqueMatch(query)
+      }
+      guard case .visual(let pointer) = result.match else { preconditionFailure("Missing visual match") }
+      return pointer
+    }
+    let result = try await lookup(during: stable, next: stable)
+    precondition(captures == 2 && result.match.frame.minX == 20 && sameOCRWindow(result.window, stable))
+    expectRPCError(.targetChanged, "Presentation changed after lookup") {
+      try result.validate { _, _ in opening }
+    }
+    for (during, next) in [(moved, stable), (stable, moved), (window(bounds, doc: "new"), stable)] {
+      do {
+        _ = try await lookup(during: during, next: next)
+        preconditionFailure("Retried a different window, document or AX frame")
+      } catch let error as RPCError { precondition(error.code == .targetChanged && captures == 1) }
     }
   }
 
