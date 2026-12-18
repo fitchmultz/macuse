@@ -24,6 +24,9 @@ struct RPCRequest {
     // Schedule and dispatch the same parsed steps. Report invalid batches in queue order.
     actions = Result {
       guard method == "act" else { return [] }
+      guard (params["action"] == nil) != (params["actions"] == nil) else {
+        throw RPCError(.invalidArgument, "macuse_act requires exactly one of action or actions.")
+      }
       let steps: [Object]
       if let batch = params["actions"] as? [Object] {
         steps = batch

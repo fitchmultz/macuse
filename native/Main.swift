@@ -162,6 +162,14 @@ private let actionChanges =
   var lastLaunch: (pid: pid_t, birth: String?)?
   let actions = try request.actions.get()
   let store = sessionStore.actionInputs(for: request, observeOptions: observePlan.options)
+  let sharedRead = request.isRead
+  @MainActor func resolveActionWindow(_ target: Object) async throws -> NativeWindow {
+    let resolve: @Sendable () throws -> NativeWindow = { try Discovery().resolveWindow(target) }
+    guard sharedRead else { return try resolve() }
+    let live = try await AXWorker.run(resolve)
+    try Task.checkCancellation()
+    return live
+  }
   let typedActions = actions.map { kind, action -> (String, Object) in
     var args = action
     args["allowFocus"] = allowFocus
@@ -228,7 +236,7 @@ private let actionChanges =
   if let priorWindow, !launchBeforeWindow, needsLiveWindow, liveRefs[0] == nil, drags[0] == nil,
     typedActions[0].0 != "wait"
   {
-    let live = try Discovery().resolveWindow(target)
+    let live = try await resolveActionWindow(target)
     try priorWindow.validate(live)
     pinned = live
   }
@@ -297,7 +305,8 @@ private let actionChanges =
           let item = try resolve(ref)
           let toItem = try kind == "drag" && action["toRef"] != nil
             ? resolve(action.string("toRef")) : nil
-          details = try await dispatchSurfaceAction(kind, action, item, dispatch, toItem: toItem)
+          details = try await dispatchSurfaceAction(
+            kind, action, item, dispatch, toItem: toItem, requestDeadline: requestDeadline)
         }
       } else {
         var w: NativeWindow?
@@ -324,7 +333,7 @@ private let actionChanges =
             }
             target["windowId"] = explicit
           }
-          let live = try Discovery().resolveWindow(target)
+          let live = try await resolveActionWindow(target)
           if let pinned, !sameWindow(live, pinned) {
             throw RPCError(.targetChanged, "Target window changed during batch.")
           }
@@ -606,6 +615,7 @@ private func windowInventory(
     let w = try await display ? nil : AXWorker.run { try Discovery().resolveCaptureWindow(params).window }
     return try await screenshot(params, w)
   case "act":
+    if request.isRead { return try await act(request, store) }
     return try await WorkflowRecorder.shared.withHelperAction {
       try await act(request, store)
     }

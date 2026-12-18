@@ -12,14 +12,18 @@ import Foundation
       precondition(flat.isRead && parsed.count == 1 && parsed[0].0 == step["type"])
       precondition(parsed[0].1["type"] as? String == parsed[0].0 && parsed[0].1["ref"] as? String == "e1")
     }
+    precondition(RPCRequest("act", ["actions": reads]).isRead)
     for kind in ["wait", "sleep", "click", "select_text", "set_checked", "unknown"] {
-      let params: Object = [
-        "actions": reads + [["type": kind]], "action": reads[0], "readOnly": true,
-      ]
-      precondition(!RPCRequest("act", params).isRead)
+      let params: Object = ["actions": reads + [["type": kind]], "readOnly": true]
+      let mixed = RPCRequest("act", params)
+      let steps = try mixed.actions.get()
+      precondition(!mixed.isRead && steps.last?.0 == kind)
     }
     let invalidBatches: [Object] = [
-      [:], ["actions": [], "action": reads[0]], ["actions": [[:]]],
+      [:], ["actions": []], ["actions": [[:]]], ["actions": [NSNull()]],
+      ["actions": [NSNull()], "action": ["type": "press"]],
+      ["actions": NSNull(), "action": "read_text"],
+      ["actions": reads, "action": NSNull()], ["actions": reads, "action": reads[0]],
       ["actions": Array(repeating: reads[0], count: 201)],
     ]
     for invalid in invalidBatches {
