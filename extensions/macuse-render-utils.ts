@@ -71,7 +71,71 @@ export const clipInline = (value: string, maxWidth = 72): string =>
 
 /** Sanitize and clip a quoted literal while preserving leading and trailing spaces. */
 export const clipLiteralInline = (value: string, maxWidth = 24): string =>
-  truncateToWidth(replaceControlCharacters(stripTerminalSequences(value)), maxWidth, "...");
+  stripTerminalSequences(
+    truncateToWidth(replaceControlCharacters(stripTerminalSequences(value)), maxWidth, "..."),
+  );
+
+type Evidence = Record<string, unknown>;
+
+export const isOcrCondition = (condition: Evidence | undefined): boolean =>
+  condition?.kind === "ocr_present" || condition?.kind === "ocr_absent";
+
+export const selectorLabel = (selector: Evidence | undefined): string => {
+  const ocr = stringField(selector, "ocr");
+  const text = ocr ?? stringField(selector, "text");
+  const mode = stringField(selector, "matchMode") ?? "exact";
+  const row = stringField(selector, "sameRowAs");
+  const column = stringField(selector, "sameColumnAs");
+  return [
+    ocr === undefined ? clipInline(stringField(selector, "role") ?? "", 24) : "OCR",
+    text === undefined ? "" : `${mode}:${JSON.stringify(clipLiteralInline(text))}`,
+    row === undefined ? "" : `row:${JSON.stringify(clipLiteralInline(row))}`,
+    column === undefined ? "" : `column:${JSON.stringify(clipLiteralInline(column))}`,
+    stringField(selector, "childRole"),
+  ]
+    .filter(Boolean)
+    .join(" ");
+};
+
+export const withinLabel = (selector: Evidence | undefined): string => {
+  const scope = selectorLabel(recordField(selector, "within"));
+  return scope === "" ? "" : `in ${scope}`;
+};
+
+const dragEndpoint = (action: Evidence, side: "from" | "to"): string => {
+  const ref = recordField(action, `${side}Ref`);
+  const x = numberField(action, `${side}X`);
+  const y = numberField(action, `${side}Y`);
+  const windowId = side === "to" ? numberField(action, "toWindowId") : undefined;
+  return clipInline(
+    [
+      windowId === undefined ? "" : `window #${windowId}`,
+      stringField(action, `${side}Ref`) ?? selectorLabel(ref),
+      withinLabel(ref),
+      x === undefined || y === undefined ? "" : `(${x}, ${y})`,
+    ]
+      .filter(Boolean)
+      .join(" "),
+    60,
+  );
+};
+
+export const dragLabel = (action: Evidence): string =>
+  [dragEndpoint(action, "from"), dragEndpoint(action, "to")].filter(Boolean).join(" → ");
+
+export const ocrReceipt = (result: Evidence): string => {
+  const count = numberField(recordField(result, "observation"), "ocrMatchCount");
+  if (count !== undefined) {
+    return `[OCR: ${count} ${count === 1 ? "match" : "matches"}]`;
+  }
+  const endpoints = ["from", "to"].filter(
+    (side) => recordField(result, `${side}OcrMatch`) !== undefined,
+  );
+  if (endpoints.length > 0) {
+    return `[OCR matched: ${endpoints.join(", ")}]`;
+  }
+  return recordField(result, "ocrMatch") === undefined ? "" : "[OCR matched]";
+};
 
 class VisualPreview implements Component {
   readonly #text: string;

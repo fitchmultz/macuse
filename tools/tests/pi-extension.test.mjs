@@ -764,6 +764,105 @@ nodeTest("scoped controls, waits and named rows distinguish target and enclosing
   }
 });
 
+nodeTest("canvas cards distinguish drag endpoints and report the matched visual wait", () => {
+  const fromRef = { ocr: "Card", sameRowAs: "Staging", sameColumnAs: "Queue" };
+  const toRef = { ...fromRef, ocr: "Drop", sameColumnAs: "Ready" };
+  const drag = { type: "drag", fromRef, toRef };
+  const visual = { kind: "ocr_present", text: "Card", sameRowAs: "Staging", sameColumnAs: "Ready" };
+  const condition = { kind: "anyOf", conditions: [{ kind: "element_enabled" }, visual] };
+  const match = { text: "Card" };
+  const steps = [
+    { type: "drag", status: "ok", fromOcrMatch: match, toOcrMatch: { text: "Drop" } },
+    {
+      type: "wait",
+      status: "ok",
+      matched: true,
+      matchedIndex: 1,
+      observation: { ocrMatchCount: 2 },
+    },
+  ];
+  for (const expanded of [false, true]) {
+    const options = { width: 180, expanded };
+    const batch = renderCard(
+      "macuse_act",
+      { actions: [drag, { type: "wait", condition }] },
+      { content: [], details: { macuse: { steps } }, isError: false },
+      options,
+    );
+    assert.match(
+      batch,
+      /drag OCR exact:"Card" row:"Staging" column:"Queue" → OCR exact:"Drop" row:"Staging" column:"Ready"/u,
+    );
+    assert.match(batch, /OCR matched: from, to/u);
+    assert.match(
+      batch,
+      /wait matched #1.*ocr_present exact:"Card" row:"Staging" column:"Ready".*2 matches/u,
+    );
+    const mixed = {
+      ...drag,
+      fromRef: { role: "AXButton", text: "Send" },
+      toRef: "e5",
+      toWindowId: 8,
+    };
+    assert.match(
+      renderCard("macuse_act", { action: mixed }, undefined, options),
+      /drag AXButton exact:"Send" → window #8 e5/u,
+    );
+    const point = { type: "drag", fromX: 0, fromY: 22, toRef };
+    assert.match(
+      renderCard("macuse_act", { action: point }, undefined, options),
+      /drag \(0, 22\) → OCR exact:"Drop"/u,
+    );
+  }
+});
+
+nodeTest("visual calls clip anchors and distinguish proven absence from unresolved waits", () => {
+  const sameColumnAs = `Ready${"x".repeat(500)}`;
+  const ref = { ocr: "Card", matchMode: "prefix", sameColumnAs };
+  const click = renderCard("macuse_act", { action: { type: "click", ref } }, undefined, {
+    width: 120,
+  });
+  assert.match(click, /click OCR prefix:"Card" column:"Ready/u);
+  assert.doesNotMatch(click, /x{25}|\\u001b/u);
+  const condition = { kind: "ocr_absent", text: "Card", sameColumnAs };
+  for (const matched of [false, true]) {
+    const observation = matched ? { ocrMatchCount: 0 } : {};
+    const macuse = { matched, observation };
+    const card = renderCard(
+      "macuse_wait",
+      { condition },
+      { content: [], details: { macuse }, isError: false },
+      { width: 120 },
+    );
+    assert.match(card, /ocr_absent exact:"Card" column:"Ready/u);
+    assert.doesNotMatch(card, /x{25}/u);
+    assert.equal(card.includes("0 matches"), matched);
+    assert.equal(card.includes("Condition not met"), !matched);
+  }
+  const matchedCondition = { ...condition, kind: "ocr_present" };
+  const macuse = {
+    tool: "macuse_wait",
+    isError: false,
+    matched: true,
+    matchedIndex: 0,
+    matchedCondition,
+    observation: { ocrMatchCount: 1, ocrMatch: { text: "Card" } },
+  };
+  const card = renderCard(
+    "macuse_wait",
+    { condition: { kind: "anyOf", conditions: [matchedCondition, { kind: "window_absent" }] } },
+    {
+      content: [{ type: "text", text: JSON.stringify(macuse) }],
+      details: { macuse },
+      isError: false,
+    },
+    { expanded: true, width: 180 },
+  );
+  assert.match(card, /matched #0 \(ocr_present\) exact:"Card" column:"Ready/u);
+  assert.match(card, /OCR: 1 match\]/u);
+  assert.doesNotMatch(card, /x{25}/u);
+});
+
 nodeTest("row selections show zero-based positions and optional label guards", () => {
   const action = {
     type: "select_rows",

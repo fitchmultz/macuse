@@ -23,6 +23,7 @@ Run `/macuse-status` in Pi to check the helper. For a permission check without p
 
 ## What you can do
 
+- Ask “In the Staging row, drag Card from Queue to Ready and check it landed there. Leave my typing alone.” Even when a native app draws the board without Accessibility controls, macuse can [locate repeated labels by row and column, drag and verify in one call](skills/macuse/SKILL.md#drag-and-verify).
 - Ask “Press Run beside Staging and check that the same row says Running.” Use [`within` to distinguish repeated buttons](skills/macuse/SKILL.md#repeated-controls-and-tables) by row or group. Read rows or select them by name without scrolling, even offscreen if Accessibility exposes them. Macuse finds a single outer table or outline automatically.
 - Edit a phrase in place with `replace_text`, without calculating offsets or rewriting a document. Address controls by role or label, even when an earlier step opens the sheet or popover that contains them. See the [live control example](skills/macuse/SKILL.md#core-loop).
 - Inspect windows, sheets, popovers, menu bars, the Dock, notifications, displays and the clipboard (text, HTML, RTF, inline or saved PNG, file URLs, available types, or custom UTIs). Capture covered windows or surfaces and run Vision OCR with clickable coordinates without bringing windows forward.

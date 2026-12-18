@@ -1391,13 +1391,14 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
 @MainActor private func pointer(
   _ action: String, _ p: Object, _ dispatch: ActionDispatch, window: NativeWindow?,
   fromRef: StoredElement?, toRef: StoredElement?, toWindow: NativeWindow? = nil, menuBar: Bool = false,
-  visual: VisualPointer? = nil
+  visual: VisualPointer? = nil, liveDrag: ResolvedDrag? = nil
 ) async throws -> Object {
   let dragging = action == "drag"
   let from = try pointerPoint(
     p, prefix: dragging ? "from" : "", ref: fromRef, window: window, allowOutside: false)
+  let allowOutside = liveDrag.map { !$0.explicitDestination && $0.to.selector == nil } ?? (toWindow == nil)
   let to = try dragging
-    ? pointerPoint(p, prefix: "to", ref: toRef, window: toWindow ?? window, allowOutside: toWindow == nil)
+    ? pointerPoint(p, prefix: "to", ref: toRef, window: toWindow ?? window, allowOutside: allowOutside)
     : from
   let delivery = try InputDelivery(p)
   let local = window.flatMap(PointerTarget.init)
@@ -1450,21 +1451,29 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     throw RPCError(.focusRequired, "Mouse input may change key focus. Use press or allowFocus: true.")
   }
 
-  let destination = toWindow ?? (window?.frame?.contains(to) == true ? window : nil)
-  func preparePointer() async throws {
-    // OCR resolved a point against an earlier frame. Recheck the pinned surface
-    // before posting, including after a session delivery that had to raise it.
+  let destination = allowOutside
+    ? (toWindow ?? window).flatMap { $0.frame?.contains(to) == true ? $0 : nil }
+    : toWindow
+  func validateTargets() async throws {
     if let visual {
       try dispatch.checkBeforeInput()
       try await AXWorker.run { try visual.validate() }
     }
+    if let liveDrag {
+      try dispatch.checkBeforeInput()
+      try await AXWorker.run { try liveDrag.validate(from: from, to: to) }
+    }
+  }
+  func preparePointer() async throws {
+    // Raising a window can move a control, replace a sheet or navigate.
+    try await validateTargets()
     guard session, window != nil || destination != nil else { return }
     var windows = CGEntry.inventory(onlyOnScreen: true)
     func ensureVisible(_ point: CGPoint, _ w: NativeWindow) async throws {
       if sessionPointVisible(point, in: w, windows: windows) { return }
       guard allow else { throw RPCError(.focusRequired, "Target window is obscured.") }
       try await focusWindow(w, dispatch, raise: true)
-      if let visual { try await AXWorker.run { try visual.validate() } }
+      try await validateTargets()
       windows = CGEntry.inventory(onlyOnScreen: true)
       guard sessionPointVisible(point, in: w, windows: windows), axFrame(w.el) == w.frame else {
         throw RPCError(.targetChanged, "Target window moved or is still obscured at the pointer point.")
@@ -1534,6 +1543,10 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     let end = try mouse(up, to, n)
     var last = from
     try dispatch.checkBeforeInput()
+    // Session delivery can already have raised a window, but the drag hasn't begun.
+    if let liveDrag, ContinuousClock.now >= liveDrag.deadline {
+      throw RPCError(.targetNotFound, "Live drag expired before input.")
+    }
     send(start, at: from)
     defer {
       end.timestamp = DispatchTime.now().uptimeNanoseconds
@@ -1669,7 +1682,8 @@ enum GlobalAction: String {
     if match(kind, action) != nil { return false }
     switch kind {
     case "click", "hover", "mouse_down", "mouse_up", "drag", "scroll", "key", "type", "paste":
-      return action["ref"] is Object || hasWindowTarget(target)
+      return action["ref"] is Object || (kind == "drag" && LiveDrag.usesLiveRef(action))
+        || hasWindowTarget(target)
     default: return true
     }
   }
@@ -1717,11 +1731,13 @@ enum GlobalAction: String {
   static func preflightTarget(
     for actions: [(String, Object)], baseTarget: Object, store: SnapshotStore,
     priorWindow: WindowSnapshot? = nil
-  ) throws -> (target: Object, waits: [WaitPlan?]) {
+  ) throws -> (target: Object, waits: [WaitPlan?], drags: [Int: LiveDrag]) {
     var result = baseTarget
     var expected = priorWindow
+    var drags = [Int: LiveDrag]()
     // Advance only the validation target. Dispatch acquires each pin at its own step.
-    let waits = try actions.map { kind, action -> WaitPlan? in
+    let waits = try actions.enumerated().map { index, step -> WaitPlan? in
+      let (kind, action) = step
       if kind == "wait" {
         let wait = try WaitPlan(action, store: store, batchTarget: result, priorWindow: expected)
         expected = wait.snapshots.pinnedSnapshot ?? expected
@@ -1730,8 +1746,15 @@ enum GlobalAction: String {
       }
       let rowAction = kind == "read_rows" || kind == "select_rows"
       let implicitTable = rowAction && action["ref"] == nil
-      if (implicitTable || action["ref"] is Object) && !hasWindowTarget(result) {
+      let liveDrag = kind == "drag" && LiveDrag.usesLiveRef(action)
+      if (implicitTable || action["ref"] is Object || liveDrag) && !hasWindowTarget(result) {
         throw RPCError(.invalidArgument, "Live refs require a windowId, pid, app or window snapshot.")
+      }
+      if liveDrag {
+        if let scope = result["scope"] as? String, scope == "menubar" || SurfaceScope(rawValue: scope) != nil {
+          throw RPCError(.invalidArgument, "Live drag refs require a window.")
+        }
+        drags[index] = try LiveDrag(action, prior: priorWindow, store: store)
       }
       if rowAction { try preflightRows(kind, action, snapshot: priorWindow) }
       guard kind == Self.openURL.rawValue, action["windowId"] != nil else { return nil }
@@ -1742,7 +1765,7 @@ enum GlobalAction: String {
       result["windowId"] = id
       return nil
     }
-    return (result, waits)
+    return (result, waits, drags)
   }
 
   @MainActor func dispatch(
@@ -1876,7 +1899,7 @@ private func resolveSelectedRows(
 
 @MainActor func dispatchAction(
   _ kind: String, _ p: Object, _ w: NativeWindow?, _ store: SnapshotStore, _ dispatch: ActionDispatch,
-  liveMatch: LiveActionRef.Match? = nil, keyboardChild: NativeWindow? = nil,
+  liveMatch: LiveActionRef.Match? = nil, liveDrag: ResolvedDrag? = nil, keyboardChild: NativeWindow? = nil,
   requestDeadline: DispatchTime? = nil, onElement: (AXUIElement) -> Void
 ) async throws -> Object {
   let allow = try p.flag("allowFocus", true)
@@ -1893,6 +1916,24 @@ private func resolveSelectedRows(
   }
   if let global = GlobalAction.match(kind, p) {
     return try await global.dispatch(p, dispatch, requestDeadline: requestDeadline)
+  }
+  if let liveDrag {
+    try dispatch.checkBeforeInput()
+    var args = p
+    for (prefix, endpoint) in [("from", liveDrag.from), ("to", liveDrag.to)] {
+      if let element = endpoint.element { onElement(element.el) }
+      if let visual = endpoint.visual {
+        args[prefix + "X"] = visual.match.frame.midX
+        args[prefix + "Y"] = visual.match.frame.midY
+      }
+    }
+    var result = try await pointer(
+      kind, args, dispatch, window: liveDrag.from.window,
+      fromRef: liveDrag.from.element, toRef: liveDrag.to.element,
+      toWindow: liveDrag.to.window, liveDrag: liveDrag)
+    result["fromOcrMatch"] = liveDrag.from.visual?.match.json
+    result["toOcrMatch"] = liveDrag.to.visual?.match.json
+    return result
   }
   if case .visual(let visual) = liveMatch {
     var result = try await pointer(
@@ -1926,12 +1967,9 @@ private func resolveSelectedRows(
     var toWindow: NativeWindow?
     var toRef: StoredElement?
     if kind == "drag" {
-      let destination = try p["toSnapshotId"].map { _ in
-        try store.get(p.string("toSnapshotId")).requireWindow()
-      }
-      let id: CGWindowID? = try p["toWindowId"].map { _ in try p.integer("toWindowId") }
-        ?? destination?.windowId
-      if let id {
+      let request = try DragDestination(p, store: store)
+      let destination = request.snapshot
+      if let id = request.id {
         let live = try Discovery().resolveWindow(["windowId": id])
         try destination?.validate(live)
         toWindow = live

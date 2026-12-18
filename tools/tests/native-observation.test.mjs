@@ -33,6 +33,7 @@ nodeTest(
       repoPath("../../native/Accessibility.swift"),
       repoPath("../../native/Rows.swift"),
       repoPath("../../native/LiveActionRef.swift"),
+      repoPath("../../native/Drag.swift"),
       repoPath("../../native/BrowserMetadata.swift"),
       repoPath("../../native/BrowserScripting.swift"),
       repoPath("../../native/Observer.swift"),

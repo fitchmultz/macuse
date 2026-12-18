@@ -1,5 +1,10 @@
 [
   {
+    "query": "In the native Mac board app, drag the Staging card from Queue to Ready and check it landed. The board is drawn on a canvas and I'm typing in another app.",
+    "should_trigger": true,
+    "reason": "Background native window drag and verification by visible row and column labels."
+  },
+  {
     "query": "Use macuse to inspect Activity Monitor without stealing focus.",
     "should_trigger": true,
     "reason": "Native macOS inspection with explicit macuse routing; report focus limits honestly."

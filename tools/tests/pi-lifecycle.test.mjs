@@ -70,6 +70,7 @@ const { SessionManager } = await load("session-manager.js");
 const { ModelRuntime } = await load("model-runtime.js");
 const { createToolSearchExtension } = await load("../extensions/tool-search/index.js");
 const { createCodemodeExtension } = await load("../extensions/codemode/index.js");
+const { createMcpExtension } = await load("../extensions/mcp/index.js");
 const aiPackage = findPackageJSON(
   "@earendil-works/pi-ai",
   pathToFileURL(join(root, "package.json")).href,
@@ -232,12 +233,13 @@ function beforeAgentStart(f, prompt) {
 
 /** The guidance for the macuse tool, exactly as the model reads it. */
 const guidance = [
-  "Use macuse for native macOS UI, desktop control, and browser chrome; prefer browser/CDP tools for ordinary web page DOM work. For known steps on one target, start with one macuse_act batch. Put all dependent steps and final verification in the same actions array (e.g. press → wait → press → wait). Use { type: 'wait', condition } with a macuse_wait condition. Timeout skips later steps, so don't split at waits.",
-  "Named documents: app and windowTitle, no ID lookup. Use live refs like {role:'AXButton', text:'Save'} or replace_text on a unique phrase. Verify with observeAfter. Non-AX canvas labels: batch clicks with ref: {ocr:'Continue'}; each finds it if it moves. Verify with ocrAfter.",
-  "Repeated controls: add within: {role:'AXRow',text:'Dev'} to live AX refs and element_* waits. read_rows/select_rows: omit ref for one outer table/outline; set for multiple or nested. rowRefs: [{text:'Dev'}]: add index from read_rows.",
-  "Cross-app text: one codemode script, allowFocus: false per macuse_act. Use {type:'read_text', ref}, check success, transform full steps[i].text in JS, replace_text or set_value, verify by readback. No keys or clipboard. Check isError, completedCount and userFocusChanged. Return only needed data.",
-  "Unknown target? macuse_list, then macuse_observe for AX trees, diffs, screenshots, OCR, surfaces or clipboard. String refs need top-level snapshotId. Reuse previously seen AX windows by title or ID; Macuse rechecks identity without switching tabs. macuse_act controls apps, windows, input, browser tabs, files, URLs, clipboard, AppleScript/JXA and Shortcuts. It tries background AX/window events first; allowFocus: false disables focus and session fallback. Codemode: result.elements after actions, observation.elements for macuse_wait. Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
-  "Local AX recording (no video; passwords auto-redacted): find macuse_record_start, macuse_record_status and macuse_record_stop via tool_search or codemode.",
+  "Use macuse for native macOS UI, desktop and browser chrome; prefer browser/CDP tools for ordinary web page DOM work. Batch known dependent steps and final checks per target in one macuse_act actions array. Don't split at waits: {type:'wait',condition} uses macuse_wait conditions; timeout skips the rest.",
+  "Documents: app + windowTitle, no ID lookup. Live ref:{role:'AXButton',text:'Save'} or replace_text on a unique phrase. Verify via observeAfter.",
+  "Painted labels: batch click ref:{ocr:'Go'} or drag live AX/OCR fromRef/toRef. Fresh per step; no guessed coordinates. Unique exact anchors: {ocr:'Job',sameRowAs:'QA',sameColumnAs:'New'}. Verify by wait alone: {kind:'ocr_present',text:'Job',sameRowAs:'QA',sameColumnAs:'Done'} or ocr_absent. ocrAfter only for full-board reads.",
+  "Repeated AX controls: add within:{role:'AXRow',text:'Dev'} to live refs and element_* waits. read_rows/select_rows: omit ref for one outer table/outline; set for multiple or nested. Add read_rows index to rowRefs:[{text:'Dev'}].",
+  "Cross-app text: one codemode script, allowFocus: false per macuse_act. read_text by ref, check success, transform full steps[i].text in JS, replace_text or set_value, verify by readback. No keys or clipboard. Check isError, completedCount, userFocusChanged. Return only needed data.",
+  "Unknown target? macuse_list then macuse_observe for AX trees, diffs, screenshots, OCR, surfaces or clipboard. String refs need top-level snapshotId. Reuse AX windows by title or ID; identity rechecked without switching tabs. macuse_act: apps, windows, input, browser tabs, files, URLs, clipboard, AppleScript/JXA, Shortcuts. Uses background AX/window events first; allowFocus: false blocks focus and session fallback. Codemode AX: act → result.elements, wait → observation.elements. Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
+  "Local AX recording (no video; passwords redacted): tool_search or codemode for macuse_record_start, macuse_record_status, macuse_record_stop.",
 ].join("\n\n");
 const macosSection = `<macos>\n${guidance}\n</macos>`;
 /** @param {string} prompt */
@@ -363,6 +365,7 @@ nodeTest(
       assert.fail("no model request");
     }
     assert.ok(request.tools.includes("macuse_observe"));
+    assert.match(request.sections.tools ?? "", /macuse_wait: [^\n]*OCR/u);
     assert.equal(request.sections.macos, macosSection);
     assert.equal(guidanceCount(request.prompt), 1);
     assert.deepEqual(f.errors, []);
@@ -417,23 +420,40 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "with macuse callable only from codemode scripts, a run has no macos section and a script can look up the macuse signature",
-  mac,
-  async (t) => {
+// MCP's JSON round trip loses object identity, which affects how Pi renders
+// repeated selectors and whether references fit its discovery budget.
+for (const prefix of ["", "mcp__fixture__"]) {
+  nodeTest(`codemode discovers ${prefix}macuse signatures`, mac, async (t) => {
+    const extensions = [createCodemodeExtension({ mode: "only", models: false })];
+    if (prefix !== "") {
+      const source = fileURLToPath(new URL("../macuse-mcp.mjs", import.meta.url));
+      extensions.push(
+        createMcpExtension({
+          loadConfig: () => ({
+            servers: [
+              { name: "fixture", source, config: { command: process.execPath, args: [source] } },
+            ],
+            errors: [],
+          }),
+        }),
+      );
+    }
     const f = await scriptedFixture(
       t,
       [
-        fauxToolCall("codemode", { code: 'return await api("macuse_observe", "macuse_act")' }),
+        fauxToolCall("codemode", { code: `return await api("${prefix}macuse_act")` }),
+        fauxToolCall("codemode", {
+          code: `return await api("${prefix}macuse_observe", "${prefix}macuse_wait")`,
+        }),
         undefined,
       ],
-      [createCodemodeExtension({ mode: "only", models: false })],
+      extensions,
     );
     f.session.setActiveToolsByName([...f.session.getActiveToolNames(), "codemode"]);
     await f.session.prompt("Offline run that looks macuse up");
-    const [first, afterLookup] = f.requests;
+    const [first, , afterLookup] = f.requests;
     if (first === undefined || afterLookup === undefined) {
-      assert.fail(`expected two model requests, got ${f.requests.length}`);
+      assert.fail(`expected three model requests, got ${f.requests.length}`);
     }
     assert.ok(first.tools.includes("codemode"));
     assert.ok(!first.tools.includes("macuse_observe"));
@@ -442,22 +462,28 @@ nodeTest(
     assert.ok(typeof codemodeSection === "string", "missing codemode section");
     assert.match(codemodeSection, /macuse_observe/u);
     assert.equal(guidanceCount(first.prompt), guidanceCount(codemodeSection));
-    assert.match(afterLookup.results, /macuse_observe\(args:/u);
-    assert.match(afterLookup.results, /macuse_act\(args:/u);
     assert.match(afterLookup.results, /windowTitle\?: string/u);
     const scope = '{ role: string; text: string; matchMode?: "exact" | "prefix" | "contains" }';
     const selector =
       '{ role?: string; text?: string; matchMode?: "exact" | "prefix" | "contains"; childRole?: "AXSheet" | "AXPopover"; within?: AXScope }';
+    const match =
+      "{ text: string; confidence: number; frame: { x: number; y: number; width: number; height: number }; center: { x: number; y: number } }";
     // Pi may inline repeated objects after serialization. Fold only exact copies
     // of the types whose declarations we also require below.
     const results = afterLookup.results
       .replaceAll(`within?: ${scope}`, "within?: AXScope")
-      .replaceAll(`string | ${selector}`, "string | AXSelector");
+      .replaceAll(`string | ${selector}`, "string | AXSelector")
+      .replaceAll(`Match?: ${match}`, "Match?: OCRMatch");
     for (const signature of [
+      `${prefix}macuse_observe(args:`,
+      `${prefix}macuse_act(args:`,
+      `${prefix}macuse_wait(args:`,
       `type AXScope = ${scope}`,
       `type AXSelector = ${selector}`,
-      'type OCRSelector = { ocr: string; matchMode?: "exact" | "prefix" | "contains"; childRole?: "AXSheet" | "AXPopover" }',
+      'type OCRSelector = { ocr: string; sameRowAs?: string; sameColumnAs?: string; matchMode?: "exact" | "prefix" | "contains"; childRole?: "AXSheet" | "AXPopover" }',
       'type: "click"; ref?: string | AXSelector | OCRSelector',
+      'type: "drag"; fromRef?: string | AXSelector | OCRSelector',
+      "toRef?: string | AXSelector | OCRSelector",
       'type: "read_text"; ref: string | AXSelector',
       'type: "replace_text"; ref: string | AXSelector; oldText: string; newText: string',
       'type: "read_rows"; ref?: string | AXSelector; start?: number; count?: number',
@@ -467,21 +493,30 @@ nodeTest(
       "ref?: string; snapshotId?: string; within?: AXScope; conditions?:",
       "ref?: string; snapshotId?: string; within?: AXScope }[]",
       "intervalMs?: number",
-      "steps: { ocrMatch?: { text: string; confidence: number",
+      `type OCRMatch = ${match}`,
+      "ocrMatchCount?: number; ocrMatch?: OCRMatch",
+      "steps: { ocrMatch?: OCRMatch; fromOcrMatch?: OCRMatch; toOcrMatch?: OCRMatch",
       "text?: string; rowCount?: number; columns?: string[]; rows?: { index: number; cells: string[]; selected?: boolean }[]",
       "matched?: boolean; elapsedMs?: number; matchedIndex?: number; timedOut?: boolean",
     ]) {
       assert.ok(results.includes(signature), `Missing codemode signature: ${signature}`);
     }
     assert.equal(results.match(/Macuse_read_rows \| Macuse_select_rows/gu)?.length, 2);
+    // Both wait entry points expose the same leaf directly and inside anyOf.
+    assert.equal(
+      results.match(
+        /kind: [^;]+"ocr_present" \| "ocr_absent"[^{}]+sameRowAs\?: string; sameColumnAs\?: string/gu,
+      )?.length,
+      4,
+    );
     assert.match(results, /type: "wait"; condition: \{ kind: [^;]+"anyOf"/u);
     assert.doesNotMatch(
       results,
       /\b(?:ref|within|rowRefs|action|actions)\??: (?:Array<)?unknown\b/u,
     );
     assert.deepEqual(f.errors, []);
-  },
-);
+  });
+}
 
 nodeTest("Pi rejects fractional row positions and page sizes instead of rounding them", () => {
   const act = primaryTools.find((tool) => tool.name === "macuse_act");

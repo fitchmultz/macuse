@@ -214,9 +214,13 @@ async function orderedActions(session, { target }, fixture) {
 }
 /** @param {MacuseSession} session @param {Pinned} pinned @param {Fixture} fixture */
 async function inactiveTab(session, pinned, fixture) {
+  // Quitting the capture fixture's keyboard owner need not make Window A key again.
   await checked(session, "macuse_act", {
     ...pinned.windowA,
-    action: { type: "select_menu", path: ["Fixture", "Group Windows"] },
+    actions: [
+      { type: "window_focus" },
+      { type: "select_menu", path: ["Fixture", "Group Windows"] },
+    ],
   });
   const grouped = await waitState(
     fixture,
@@ -674,8 +678,55 @@ function assertOcrMatch(match, label) {
   assert.equal(center.y, y + height / 2);
 }
 
-/** @param {MacuseSession} session @param {Fixture} fixture @param {number} windowId */
-async function checkOcrClick(session, fixture, windowId) {
+/** @param {MacuseSession} session @param {Fixture} fixture @param {Pinned["windowA"]} windowA */
+async function checkOcrDrag(session, fixture, windowA) {
+  const before = (await fixture.readState()).windowA;
+  assert.equal(before.isKey, false);
+  assert.equal(before.cardMoved, false);
+  const input = { ...windowA, allowFocus: false };
+  const source = { sameRowAs: "Staging", sameColumnAs: "Queue" };
+  const destination = { sameRowAs: "Staging", sameColumnAs: "Ready" };
+  const toRef = { ocr: "Drop", ...destination };
+  // Testing and Staging both have a Card in Queue. A column alone cannot identify it.
+  const ambiguous = await session.callTool("macuse_act", {
+    ...input,
+    action: { type: "drag", fromRef: { ocr: "Card", sameColumnAs: "Queue" }, toRef },
+  });
+  assertRefused(ambiguous, "ambiguous_target");
+  assert.equal(ambiguous.details.macuse.dispatched, false);
+  assert.deepEqual((await fixture.readState()).windowA, before);
+  const result = await checked(session, "macuse_act", {
+    ...input,
+    actions: [
+      { type: "drag", fromRef: { ocr: "Card", ...source }, toRef },
+      { type: "wait", condition: { kind: "ocr_present", text: "Card", ...destination } },
+    ],
+  });
+  const [drag, wait] = records(result.steps);
+  // The inactive app can move AX focus from B to A without taking keyboard focus.
+  assert.equal(result.userFocusChanged, false);
+  assert.equal(drag?.delivery, "background");
+  assert.equal(drag.dispatched, true);
+  assertOcrMatch(drag.fromOcrMatch, "Card");
+  assertOcrMatch(drag.toOcrMatch, "Drop");
+  assert.equal(wait?.matched, true);
+  assert.ok(isObject(wait.observation));
+  assert.equal(wait.observation.ocrMatchCount, 1);
+  assertOcrMatch(wait.observation.ocrMatch, "Card");
+  // A Card remains in the same row and another in the same column, but not at their intersection.
+  const absent = await checked(session, "macuse_wait", {
+    ...windowA,
+    condition: { kind: "ocr_absent", text: "Card", ...source },
+  });
+  assert.equal(absent.matched, true);
+  assert.ok(isObject(absent.observation));
+  assert.equal(absent.observation.ocrMatchCount, 0);
+  assert.equal(absent.observation.ocrMatch, undefined);
+  assert.deepEqual((await fixture.readState()).windowA, { ...before, cardMoved: true });
+}
+
+/** @param {MacuseSession} session @param {Fixture} fixture @param {Pinned} pinned */
+async function checkOcrActions(session, fixture, pinned) {
   // A click in another window of the frontmost app can take key focus.
   const foreground = await startTwoWindowFixture({ titlePrefix: "OCR Keyboard Owner" });
   try {
@@ -683,7 +734,7 @@ async function checkOcrClick(session, fixture, windowId) {
     const target = await waitState(fixture, (s) => !s.windowA.isKey && !s.windowB.isKey);
     const label = "Increment";
     const result = await checked(session, "macuse_act", {
-      windowId,
+      windowId: pinned.target.windowId,
       allowFocus: false,
       action: { type: "click", ref: { ocr: label } },
     });
@@ -697,6 +748,7 @@ async function checkOcrClick(session, fixture, windowId) {
       (s) => s.windowB.pressCount === target.windowB.pressCount + 1,
     );
     assert.equal(after.windowB.isKey, false);
+    await checkOcrDrag(session, fixture, pinned.windowA);
     assert.deepEqual((await foreground.readState()).windowA, before.windowA);
   } finally {
     await foreground.stop();
@@ -704,15 +756,15 @@ async function checkOcrClick(session, fixture, windowId) {
   }
 }
 
-/** @param {MacuseSession} session @param {NativeClient} client @param {{ windowId: number }} target @param {Fixture} fixture */
-async function checkCaptureAndOcr(session, client, target, fixture) {
+/** @param {MacuseSession} session @param {NativeClient} client @param {Pinned} pinned @param {Fixture} fixture */
+async function checkCaptureAndOcr(session, client, pinned, fixture) {
   const access = await client.call("permissions");
   assert.ok(isObject(access));
   if (access.screenCapture !== true) {
     return "not granted";
   }
   const result = await session.callTool("macuse_observe", {
-    ...target,
+    ...pinned.target,
     screenshot: true,
     ocr: true,
   });
@@ -722,14 +774,14 @@ async function checkCaptureAndOcr(session, client, target, fixture) {
     result.content.some((p) => p.type === "text" && /OCR:[\s\S]*Count/i.test(p.text)),
     "Expected counter in OCR from Window B",
   );
-  await checkOcrClick(session, fixture, target.windowId);
+  await checkOcrActions(session, fixture, pinned);
   return "passed";
 }
 
 export async function liveFixture({ withCapture = false } = {}) {
   const nativeClient = new NativeClient();
   const session = new MacuseSession({ nativeClient });
-  const fixture = await startTwoWindowFixture();
+  const fixture = await startTwoWindowFixture({ paintedBoard: withCapture });
   try {
     const ping = await nativeClient.call("ping");
     assert.ok(isObject(ping) && typeof ping.pid === "number");
@@ -771,7 +823,7 @@ export async function liveFixture({ withCapture = false } = {}) {
     const openMenu = await validateOpenMenuSurface(session, pinned, fixture);
     const systemSurfaces = await validateReadOnlySystemSurfaces(session);
     const captureAndOcr = withCapture
-      ? await checkCaptureAndOcr(session, nativeClient, pinned.target, fixture)
+      ? await checkCaptureAndOcr(session, nativeClient, pinned, fixture)
       : "skipped (pass --with-capture to opt in)";
     await inactiveTab(session, pinned, fixture);
     await session.stop();

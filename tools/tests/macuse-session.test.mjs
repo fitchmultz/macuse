@@ -92,6 +92,18 @@ nodeTest("strict input validation agrees with the MCP validator on the published
         { windowId: 7, action: { type: "click", ref: { ocr: "Continue" } } },
         { windowId: 7, actions: [{ type: "hover", ref: { ocr: "Go", matchMode: "prefix" } }] },
         { windowId: 7, action: { type: "click", ref: { ocr: "Go", text: "Go" } } },
+        {
+          windowId: 7,
+          action: {
+            type: "drag",
+            fromRef: { ocr: "Card", sameRowAs: "Staging" },
+            toRef: { text: "Drop" },
+          },
+        },
+        {
+          pid: 7,
+          action: { type: "drag", fromX: 0, fromY: 1, toRef: { ocr: "Go", sameRowAs: "" } },
+        },
         { windowId: 7, action: { type: "press", ref: { ocr: "Continue" } } },
         { windowId: 7, action: { type: "read_text", ref: { role: "AXTextArea" } } },
         { windowId: 7, action: { type: "read_text", ref: { ocr: "Continue" } } },
@@ -121,7 +133,16 @@ nodeTest("strict input validation agrees with the MCP validator on the published
         { ...pressRequest, observeOptions: { screenshot: true } },
       ],
     ],
-    ["macuse_wait", [{ condition }, { condition, intervalMs: 50.5 }, { condition: {} }]],
+    [
+      "macuse_wait",
+      [
+        { condition },
+        { condition, intervalMs: 50.5 },
+        { condition: {} },
+        { pid: 7, condition: { kind: "ocr_present", text: "Card", sameColumnAs: "Queue" } },
+        { pid: 7, condition: { kind: "ocr_absent", text: "Card", sameColumnAs: 3 } },
+      ],
+    ],
     ["macuse_reset", [{ restart: false }, { restart: null }]],
     ["macuse_record_start", [{ maxDurationSec: 86_400 }, { maxDurationSec: 86_401 }]],
     ["macuse_record_status", [{}, { extra: true }]],
@@ -214,7 +235,7 @@ nodeTest(
 nodeTest(
   "live OCR supports window pointer actions and returns the matched span with delivery evidence",
   async () => {
-    const ref = { ocr: "Continue" };
+    const ref = { ocr: "Continue", sameRowAs: "Staging", sameColumnAs: "Queue" };
     const action = { type: "click", ref };
     const ocrMatch = {
       text: "Continue",
@@ -433,7 +454,9 @@ nodeTest("malformed and unsupported OCR refs refuse the entire batch before disp
     { type: "press", ref },
     { type: "key", ref, key: "return" },
     { type: "replace_text", ref, oldText: "a", newText: "b" },
-    { type: "drag", fromRef: ref, toX: 4, toY: 5 },
+    { ...click, ref: { ...ref, sameRowAs: "" } },
+    { ...click, ref: { ...ref, sameColumnAs: false } },
+    { ...click, ref: { text: "Continue", sameRowAs: "Staging" } },
   ]) {
     const result = assertStructured(
       await session.callTool("macuse_act", {
@@ -485,22 +508,34 @@ nodeTest(
   },
 );
 
-nodeTest("drag endpoints and wait refs stay snapshot-based", () => {
-  const ref = { role: "AXRow" };
-  for (const action of [
-    { type: "drag", fromRef: ref, toRef: "e2" },
-    { type: "drag", fromRef: "e2", toRef: ref },
+nodeTest("drag endpoints mix live refs, snapshot refs and coordinates independently", () => {
+  const ref = { role: "AXRow", within: { role: "AXGroup", text: "Queue" } };
+  const label = { ocr: "Drop", matchMode: "prefix", childRole: "AXPopover" };
+  const drag = { type: "drag", fromRef: ref, toRef: label };
+  const actions = [
+    drag,
+    { ...drag, fromRef: label, toRef: ref },
+    { ...drag, toRef: "e2", toWindowId: 8, toSnapshotId: "dest" },
+    { ...drag, toWindowId: 8 },
+    { type: "drag", fromX: 0, fromY: 1, toRef: ref, toSnapshotId: "dest" },
+    { type: "drag", fromRef: label, toX: 3, toY: 4 },
+  ];
+  const pinned = { type: "wait", condition: { kind: "window_present", snapshotId: "s" } };
+  for (const input of [
+    { windowId: 7, actions },
+    { pid: 42, actions },
+    { app: "Fixture", windowTitle: "Report", actions },
+    { actions: [pinned, ...actions] },
+    {
+      snapshotId: "s",
+      actions: [
+        { ...drag, toRef: "e2" },
+        { ...drag, fromRef: "e2" },
+      ],
+    },
   ]) {
-    assert.throws(
-      () => validatedInput("macuse_act", { snapshotId: "s", action }),
-      /expected string/u,
-    );
+    assert.deepEqual(validatedInput("macuse_act", input), { ...input, allowFocus: true });
   }
-  const condition = { kind: "element_present", ref };
-  assert.throws(
-    () => validatedInput("macuse_wait", { snapshotId: "s", condition }),
-    /expected string/u,
-  );
 });
 
 nodeTest("within scopes AX refs and waits independently of the control match mode", () => {
@@ -520,6 +555,10 @@ nodeTest("within scopes AX refs and waits independently of the control match mod
   ]) {
     assert.deepEqual(validatedInput("macuse_wait", input), input);
   }
+  assert.throws(
+    () => validatedInput("macuse_wait", { snapshotId: "s", condition: { ...condition, ref } }),
+    /expected string/u,
+  );
   const actions = [
     { type: "wait", condition: composite },
     { type: "press", ref },
@@ -596,15 +635,57 @@ nodeTest("missing drag snapshots refuse the batch before a live press can dispat
   assert.deepEqual(calls, []);
 });
 
+nodeTest("invalid live drag endpoints refuse the entire batch before dispatch", async () => {
+  const { session, calls } = fixture({});
+  const first = { type: "app_activate", app: "Fixture" };
+  const fromRef = { ocr: "Card" };
+  const toRef = { text: "Drop" };
+  const drag = { type: "drag", fromRef, toRef };
+  for (const step of [
+    { ...drag, fromX: 0 },
+    { ...drag, fromY: 0 },
+    { ...drag, toX: 0 },
+    { ...drag, toY: 0 },
+    { ...drag, toRef: { ocr: "Drop", sameColumnAs: "" } },
+    { ...drag, fromRef: { ...fromRef, within: { role: "AXRow", text: "Staging" } } },
+    { ...drag, fromRef: { role: "AXRow", matchMode: "contains" } },
+    { ...drag, toRef: {} },
+    { ...drag, toSnapshotId: "" },
+    { ...drag, toRef: "e2" },
+    { ...drag, fromRef: "e2", toSnapshotId: "dest" },
+    { type: "drag", fromRef, toX: 0 },
+    { type: "drag", toRef },
+  ]) {
+    const result = await session.callTool("macuse_act", { windowId: 7, actions: [first, step] });
+    assert.equal(result.structuredContent.outcome, "not_dispatched", JSON.stringify(step));
+    assert.match(result.structuredContent.error?.message ?? "", /actions(?:\/1|\[1\])/u);
+  }
+  const open = { type: "open_url", windowId: 7, url: "https://example.com" };
+  for (const step of [drag, { type: "drag", fromX: 1, fromY: 2, toRef, toWindowId: 8 }]) {
+    for (const target of [{}, { displayId: 1 }, { snapshotId: "" }]) {
+      const actions = [first, step, open];
+      const result = await session.callTool("macuse_act", { ...target, actions });
+      assert.equal(result.structuredContent.outcome, "not_dispatched");
+      assert.match(result.structuredContent.error?.message ?? "", /windowId/u);
+    }
+    const actions = [open, step];
+    assert.deepEqual(validatedInput("macuse_act", { actions }), { actions, allowFocus: true });
+  }
+  assert.deepEqual(calls, []);
+});
+
 nodeTest(
-  "drag endpoints can share a window or surface snapshot or use a destination snapshot",
+  "explicit drag endpoints still accept screen coordinates and shared or destination snapshots",
   async () => {
     const { session, calls } = fixture({});
     const drag = { type: "drag", fromRef: "e1", toRef: "e2" };
+    const points = { type: "drag", fromX: 0, fromY: 0, toX: 3, toY: 4 };
     const destination = { toWindowId: 8, toSnapshotId: "dest" };
     for (const params of [
+      { actions: [points] },
       { windowId: 7, snapshotId: "source", actions: [drag] },
       { snapshotId: "surface", actions: [drag] },
+      { snapshotId: "menu", actions: [{ ...points, ...drag }] },
       { windowId: 7, snapshotId: "source", actions: [{ ...drag, ...destination }] },
       { windowId: 7, actions: [{ type: "drag", fromX: 1, fromY: 2, toRef: "e2", ...destination }] },
     ]) {
@@ -614,6 +695,126 @@ nodeTest(
     }
   },
 );
+
+nodeTest("drag and wait report OCR evidence at the endpoint and observation", async () => {
+  const fromRef = { ocr: "Card", sameRowAs: "Staging", sameColumnAs: "Queue" };
+  const toRef = { ocr: "Drop", sameRowAs: "Staging", sameColumnAs: "Ready" };
+  const condition = {
+    kind: "ocr_present",
+    text: "Card",
+    sameRowAs: "Staging",
+    sameColumnAs: "Ready",
+  };
+  const actions = [
+    { type: "drag", fromRef, toRef },
+    { type: "wait", condition },
+  ];
+  const input = { app: "Fixture", windowTitle: "Board", actions };
+  const fromOcrMatch = {
+    text: "Card",
+    confidence: 1,
+    frame: { x: 20, y: 30, width: 40, height: 20 },
+    center: { x: 40, y: 40 },
+  };
+  const toOcrMatch = {
+    ...fromOcrMatch,
+    text: "Drop",
+    frame: { ...fromOcrMatch.frame, x: 120 },
+    center: { x: 140, y: 40 },
+  };
+  const observation = { ocrMatchCount: 1, ocrMatch: { ...toOcrMatch, text: "Card" } };
+  const steps = [
+    { type: "drag", fromOcrMatch, toOcrMatch },
+    { type: "wait", matched: true, observation },
+  ];
+  const { session, calls } = fixture({ steps });
+  const result = assertStructured(await session.callTool("macuse_act", input));
+  assert.equal(result.isError, false);
+  assert.deepEqual(result.steps, steps);
+  assert.deepEqual(calls, [{ method: "act", params: { ...actionDefaults, ...input } }]);
+  const wait = fixture({ matched: true, observation });
+  const standalone = assertStructured(
+    await wait.session.callTool("macuse_wait", { windowId: 7, condition }),
+  );
+  assert.deepEqual(standalone.observation, observation);
+  assert.deepEqual(wait.calls, [{ method: "wait", params: { windowId: 7, condition } }]);
+  const actSpec = toolByName.get("macuse_act");
+  const waitSpec = toolByName.get("macuse_wait");
+  assert.ok(actSpec && waitSpec);
+  const validate = validator.getValidator(actSpec.outputSchema);
+  const invalid = { ocrMatchCount: -1 };
+  for (const step of [{ fromOcrMatch: {} }, { toOcrMatch: {} }, { observation: invalid }]) {
+    assert.equal(validate({ ...result, steps: [step] }).valid, false);
+  }
+  const validateWait = validator.getValidator(waitSpec.outputSchema);
+  assert.equal(validateWait({ ...standalone, observation: invalid }).valid, false);
+});
+
+nodeTest("OCR waits share window pins and preserve anyOf order", () => {
+  const present = { kind: "ocr_present", text: "Card", sameRowAs: "Staging", matchMode: "prefix" };
+  const absent = { kind: "ocr_absent", text: "Drop", sameColumnAs: "Ready", matchMode: "contains" };
+  const element = { kind: "element_present", text: "Done" };
+  const composite = { kind: "anyOf", conditions: [present, element, absent] };
+  const pinned = { kind: "anyOf", conditions: [{ ...element, snapshotId: "s" }, present] };
+  for (const input of [
+    { app: "Fixture", condition: present },
+    { pid: 42, condition: absent },
+    { windowId: 7, condition: composite },
+    { snapshotId: "s", condition: composite, includeAx: true, ocr: true },
+    { condition: pinned },
+  ]) {
+    assert.deepEqual(validatedInput("macuse_wait", input), input);
+  }
+  const actions = [pinned, composite, absent].map((condition) => ({ type: "wait", condition }));
+  assert.deepEqual(validatedInput("macuse_act", { actions }), { actions, allowFocus: true });
+});
+
+nodeTest("OCR waits require a window and reject mixed AX and visual filters", async () => {
+  const { session, calls } = fixture({});
+  const valid = { kind: "ocr_absent", text: "Drop" };
+  const element = { kind: "element_present", text: "Done" };
+  const composite = { kind: "anyOf", conditions: [element, valid] };
+  const invalid = [
+    { kind: "ocr_present" },
+    { ...valid, text: "" },
+    { ...valid, matchMode: "regex" },
+    { ...valid, sameRowAs: "" },
+    { ...valid, sameColumnAs: "" },
+    { ...valid, role: "AXButton" },
+    { ...valid, title: "Drop" },
+    { ...valid, value: false },
+    { ...valid, within: { role: "AXGroup", text: "Queue" } },
+    { ...valid, childRole: "AXSheet" },
+    { ...valid, snapshotId: "s" },
+    { ...valid, ref: "e1" },
+    { ...element, sameColumnAs: "Ready" },
+    { kind: "window_present", sameRowAs: "Ready" },
+  ];
+  const first = { type: "app_activate", app: "Fixture" };
+  for (const condition of [
+    ...invalid,
+    ...invalid.map((leaf) => ({ kind: "anyOf", conditions: [element, leaf] })),
+    { ...composite, sameRowAs: "Queue" },
+    { ...composite, sameColumnAs: "Ready" },
+  ]) {
+    const wait = await session.callTool("macuse_wait", { windowId: 7, condition });
+    const actions = [first, { type: "wait", condition }];
+    const batch = await session.callTool("macuse_act", { windowId: 7, actions });
+    for (const result of [wait, batch]) {
+      assert.equal(result.structuredContent.outcome, "not_dispatched", JSON.stringify(condition));
+    }
+  }
+  for (const condition of [valid, composite]) {
+    for (const scope of ["dock", "menus", "notifications", "extras", "window"]) {
+      const result = await session.callTool("macuse_wait", { scope, condition });
+      assert.equal(result.structuredContent.outcome, "not_dispatched", scope);
+    }
+    const actions = [first, { type: "wait", condition }];
+    const batch = await session.callTool("macuse_act", { displayId: 1, actions });
+    assert.equal(batch.structuredContent.outcome, "not_dispatched");
+  }
+  assert.deepEqual(calls, []);
+});
 
 nodeTest("validation snapshots nested input before a queued call can be changed", async () => {
   const { session, calls } = fixture({});
@@ -2030,14 +2231,17 @@ nodeTest(
   "screen-coordinate actions forward the display for screenshot and OCR follow-ups",
   async () => {
     const { session, calls } = fixture({});
-    const action = { type: "click", x: 42, y: 12 };
+    const actions = [
+      { type: "click", x: 42, y: 12 },
+      { type: "drag", fromX: 0, fromY: 0, toX: 42, toY: 12 },
+    ];
     for (const followUp of [{ screenshotAfter: true }, { ocrAfter: true }]) {
       const target = { displayId: 3, ...followUp };
-      const result = await session.callTool("macuse_act", { action, ...target });
+      const result = await session.callTool("macuse_act", { actions, ...target });
       assert.equal(result.isError, false, JSON.stringify(result.content));
       assert.deepEqual(calls.at(-1), {
         method: "act",
-        params: { ...actionDefaults, actions: [action], scope: "display", ...target },
+        params: { ...actionDefaults, actions, scope: "display", ...target },
       });
     }
   },

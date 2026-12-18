@@ -228,12 +228,12 @@ private let actionChanges =
   if (surface != nil || priorWindow?.menuBar != nil), liveRefs.contains(where: { $0 != nil }) {
     throw RPCError(.invalidArgument, "Live refs require a window snapshot.")
   }
-  let (preflightTarget, waits) = try GlobalAction.preflightTarget(
+  let (preflightTarget, waits, drags) = try GlobalAction.preflightTarget(
     for: typedActions, baseTarget: target, store: store, priorWindow: priorWindow)
   if surface != nil, preflightTarget["windowId"] != nil || target["displayId"] != nil {
     throw RPCError(.invalidArgument, "Surface actions cannot target a window or display.")
   }
-  if let priorWindow, !launchBeforeWindow, needsLiveWindow, liveRefs[0] == nil,
+  if let priorWindow, !launchBeforeWindow, needsLiveWindow, liveRefs[0] == nil, drags[0] == nil,
     typedActions[0].0 != "wait"
   {
     let live = try Discovery().resolveWindow(target)
@@ -310,7 +310,14 @@ private let actionChanges =
       } else {
         var w: NativeWindow?
         var liveMatch: LiveActionRef.Match?
-        if let liveRef {
+        var liveDrag: ResolvedDrag?
+        if let drag = drags[steps.count] {
+          let deadline = dispatch.beginLiveLookup(kind, requestDeadline: requestDeadline)
+          let found = try await drag.resolve(target: target, pinned: pinned, deadline: deadline)
+          pinned = found.from.parent
+          w = found.from.window
+          liveDrag = found
+        } else if let liveRef {
           let deadline = dispatch.beginLiveLookup(kind, requestDeadline: requestDeadline)
           let found = try await liveRef.resolve(
             target: target, pinned: pinned, prior: priorWindow, deadline: deadline)
@@ -346,7 +353,8 @@ private let actionChanges =
         }
         before = focusState(pid)
         details = try await dispatchAction(
-          kind, action, w, store, dispatch, liveMatch: liveMatch, keyboardChild: keyboardChild,
+          kind, action, w, store, dispatch, liveMatch: liveMatch, liveDrag: liveDrag,
+          keyboardChild: keyboardChild,
           requestDeadline: requestDeadline
         ) { el in
           if let w, wake != nil { arm(w.pid, [el]) }
