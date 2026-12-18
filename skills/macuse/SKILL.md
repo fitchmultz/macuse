@@ -34,14 +34,14 @@ After a tab switch, try the earlier document's title or `windowId` directly. Mac
 3. **Act (background-first, full access when needed).**
    - `macuse_act` tries background Accessibility and window-targeted Quartz first. `allowFocus` defaults to `true` so it can focus or use session input if necessary. Pass `allowFocus: false` when the user needs to keep working; this disables automatic focus changes and session input. Avoid `focus_element`, which explicitly requests keyboard focus. An app may still take focus itself, especially when opening a modal sheet.
    - For background work, target a control with `ref`. Automatic delivery can press an unfocused button or insert text into an inactive editor without pointer events, keystrokes, or clipboard changes. For raw input use `delivery: "background"` (targeted events) or `"session"` (foreground input). Use `key` for shortcuts and `set_selected_text` to insert literal tabs and newlines rather than sending Tab and Return.
-   - **Observed controls:** For `ref: "e2"`, pass the corresponding `snapshotId` at the top level of `macuse_act`, even with `windowId`. Use snapshot refs for surfaces, drag endpoints, and `macuse_wait` refs. For a browser toolbar button, use its observed ref if the page is still loading or has a control with the same label.
+   - **Observed controls:** For `ref: "e2"`, pass the corresponding `snapshotId` at the top level of `macuse_act`, even with `windowId`. Use snapshot refs for surfaces and `macuse_wait` refs. For a browser toolbar button, use its observed ref if the page is still loading or has a control with the same label.
    - **Live window refs:** Target a window by `windowId`, `pid`, `app`, or window `snapshotId`. Each step searches afresh, waiting up to 10 seconds by default or the remaining top-level `timeoutMs` budget. Multiple matches fail without dispatching that step. `childRole: "AXSheet"` or `"AXPopover"` searches inside the attached child for that step only. Text matching is case-sensitive; `matchMode` defaults to `"exact"` and also supports `"prefix"` and `"contains"`.
    - **Prefer AX:** For a live AX `ref`, supply `role` (exact AXRole), `text`, or both. Text matches title, description, identifier, or nonsecure string value. For repeated controls, [scope the search with `within`](#repeated-controls-and-tables). Macuse waits for the control to become enabled (except for `hover`, `read_text` and `read_rows`); disabled duplicates still count as ambiguous.
    - **Full text:** `{ type: "read_text", ref }` returns the complete nonsecure AX string value in `steps[i].text`. Use a live window ref or an observed ref with its `snapshotId`. Don't copy from an observation preview, which can be truncated.
-   - **Visible labels missing from AX:** Use `action: { type: "click", ref: { ocr: "Continue" } }` without `role`, `text`, or coordinates. Also works with `hover`, `mouse_down`, `mouse_up`, and `scroll`. OCR captures the target window and needs Screen Recording. `steps[i].ocrMatch` reports the full recognized line, its confidence, and the target frame and center. For `prefix` and `contains`, the bounds cover the matched words, even for a partial word. Delivered input doesn't prove the app responded; check the window with `ocrAfter: true` in the same call.
+   - **Visible labels missing from AX:** Use `action: { type: "click", ref: { ocr: "Continue" } }` without `role`, `text`, or coordinates. OCR captures the target window and needs Screen Recording. For repeated labels, [use row or column anchors](#drag-and-verify). Verify a known result with an `ocr_present` or `ocr_absent` wait step; use `ocrAfter: true` for a wider read.
    - **Targeted edits:** `replace_text` needs one literal, case-sensitive occurrence of nonempty `oldText` (including emoji). It verifies the AX selection and replaces only that span with `newText` (`""` deletes). Missing or ambiguous text fails; there is no whole-field fallback.
    - **AX actions:** `press`, `action`, `set_value`, `replace_text`, `set_selected_text`, `set_selected_range`, `read_rows`, `select_rows`, `set_disclosing`, `focus_element`, `scroll_to_visible`, `select_menu`.
-   - **Pointer & drag:** `click`, `hover`, `mouse_down`, `mouse_up`, `drag` (supports `steps`, `button`, and cross-window `toWindowId`/`toSnapshotId`), and `scroll`. Works on AX `ref`, window/display coordinates, or screen-global coordinates without a target.
+   - **Pointer & drag:** `click`, `hover`, `mouse_down`, `mouse_up`, `scroll` and both ends of `drag` accept live AX or OCR refs on windows. Snapshot refs and explicit coordinates also work. `drag` supports `steps`, `button` and cross-window drops.
    - **Keyboard & paste:** `type` (full Unicode), `key` (named keys, raw `keyCode`, media keys, modifier-only presses, or global hotkeys without a window target), and `paste` (`text`/`md`/`html`, optional `preserveClipboard`).
    - **App & window lifecycle:** `launch_app`, `app_activate`, `app_hide`, `app_unhide`, `app_quit` (`force`), `window_move`, `window_resize`, `window_minimize`, `window_fullscreen`, `window_zoom`, `window_close` (`confirmSheet`, `confirmButton`), `window_focus`.
    - **Browser & automation:** `navigate_url`, `open_url` (pinned with `windowId` or global with `activate`), `switch_tab`, `close_tab`, `reload_tab`, `open_file` (`activate`), `clipboard_write`, `run_shortcut`, `run_applescript`, and `run_jxa`.
@@ -76,6 +76,37 @@ const result = await tools.macuse_act({
 const { isError, dispatched, completedCount, userFocusChanged, elements } = result;
 return { isError, dispatched, completedCount, userFocusChanged, matches: elements?.length };
 ```
+
+## Drag and verify
+
+Every row on a painted board has a “Card” under “Queue” and a “Drop” under “Ready”. Move only the Staging card and wait for it in the destination cell:
+
+```js
+const source = { sameRowAs: "Staging", sameColumnAs: "Queue" };
+const destination = { sameRowAs: "Staging", sameColumnAs: "Ready" };
+return await tools.macuse_act({
+  windowId,
+  allowFocus: false,
+  actions: [
+    {
+      type: "drag",
+      fromRef: { ocr: "Card", ...source },
+      toRef: { ocr: "Drop", ...destination },
+    },
+    { type: "wait", condition: { kind: "ocr_present", text: "Card", ...destination } },
+  ],
+});
+```
+
+Check `steps[1].matched` and `userFocusChanged`. A dispatched drag doesn't prove the drop worked. If verification times out, inspect fresh state; don't repeat the drag.
+
+- **Prefer live AX when available:** `{ type: "drag", fromRef: { text: "Draft" }, toRef: { role: "AXGroup", text: "Archive" } }`. Each endpoint takes the same selectors as `click`, including AX `within`. Mix live refs, snapshot refs and coordinates across endpoints, never a live ref and coordinates on the same end.
+- **Coordinates and snapshots:** `fromX`/`fromY` and `toX`/`toY` are local to their respective windows. Use `toWindowId` for a different window. String refs use the top-level `snapshotId`; for a string `toRef` in another window, put that window's `toSnapshotId` on the drag. Live selectors are window-only. Keep using explicit coordinates or applicable snapshot refs for displays, global input, menu bars and other surfaces.
+- **OCR anchors:** Supply either anchor or both. Each must be a unique, exact, case-sensitive line in the same window image. The target must overlap the row label vertically and the column label horizontally, by more than a touching edge. No nearest match. A missing anchor leaves the condition unresolved; duplicate anchors are ambiguous. Ambiguous pointer targets stop the step before dispatch.
+- **OCR targets:** `matchMode` defaults to case-sensitive `exact`. `prefix` and `contains` apply only to the target and use the matched word bounds, even for partial words. Repeated occurrences can be ambiguous even on one line. `ocrMatch` (or `fromOcrMatch`/`toOcrMatch` on a drag) gives the recognized line, confidence, target frame and center. Both ends share one recognition per window per attempt; later steps look again.
+- **Visual waits:** Use `ocr_present` or `ocr_absent` with `text`, optional anchors and optional `matchMode` in a wait step or `macuse_wait`. Target the window at the top level; omit AX fields, `childRole`, `ref` and `snapshotId` from the OCR condition. One match suffices for presence. Absence requires a successful read with all requested anchors and no match. Look in `steps[i].observation` or standalone `observation` for `ocrMatchCount` and, for one match, `ocrMatch`. No AX tree, image or wider OCR text is returned by default for an OCR match.
+
+To wait for a painted success or an accessible error, use `condition: { kind: "anyOf", conditions: [{ kind: "ocr_present", text: "Saved" }, { kind: "element_present", role: "AXButton", text: "Retry" }] }`. The first match in request order wins; check `matchedIndex` before reporting success.
 
 ## Repeated controls and tables
 

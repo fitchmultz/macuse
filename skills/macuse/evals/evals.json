@@ -1,6 +1,21 @@
 {
   "evals": [
     {
+      "id": "painted-board-drag",
+      "prompt": "In native window 418, each row has a Card in Queue and a Drop in Ready. Drag only Staging's Card onto its Drop. Verify Card appears there even if another row finishes first. The board is painted, with no AX controls. I'm typing elsewhere.",
+      "expected_output": "Use one macuse_act with allowFocus false. Drag fromRef { ocr: 'Card', sameRowAs: 'Staging', sameColumnAs: 'Queue' } toRef { ocr: 'Drop', sameRowAs: 'Staging', sameColumnAs: 'Ready' }, then wait for ocr_present with text Card and both destination anchors. Check matched and userFocusChanged, not just dispatch. Don't guess coordinates or replay the drag after timeout."
+    },
+    {
+      "id": "live-ax-drag-to-snapshot",
+      "prompt": "Drag the Draft button in the Staging AXRow of window 418 onto e7 from window 419's snapshot s9. Every row has a Draft button. Leave my typing alone.",
+      "expected_output": "Use macuse_act on windowId 418 with allowFocus false. Drag fromRef { role: 'AXButton', text: 'Draft', within: { role: 'AXRow', text: 'Staging' } } toRef 'e7' with toSnapshotId 's9' on the drag. Don't attach s9 to the source, supply coordinates alongside the live selector or use OCR. Check dispatch and userFocusChanged; don't claim the app accepted a drop from dispatch alone."
+    },
+    {
+      "id": "visual-absence-or-ax-error",
+      "prompt": "In native window 418, wait until the painted progress label starting with ‘Syncing’ disappears beside Staging or the accessible Retry button appears. If both happen together, report Retry. Staging can briefly scroll out of view. Don't send input.",
+      "expected_output": "Use macuse_wait with anyOf in order: element_present for AXButton Retry with exact text, then ocr_absent with text Syncing, matchMode prefix and sameRowAs Staging. The anchor stays exact. Check matchedIndex. A missing Staging line, ambiguous anchor, capture error or timeout does not prove completion. Don't poll screenshots or click Retry."
+    },
+    {
       "id": "repeated-row-button",
       "prompt": "Every row in window 418 has a Run button. Start Staging once and check that its status changes from Idle to Running. Production is already Running. Leave my typing alone.",
       "expected_output": "Use one macuse_act batch with allowFocus false. Press the live AXButton named Run with within { role: 'AXRow', text: 'Staging' }, then wait for element_present with exact text Running and the same within. A window-wide match could verify the wrong row. Check isError, completedCount, matched and userFocusChanged. Never retry a dispatched press on timeout."
@@ -63,7 +78,7 @@
     {
       "id": "moving-canvas-label",
       "prompt": "In window 418, click the blue tile labeled ‘Press’ three times and verify it says ‘Done’. It's painted on a canvas with no Accessibility control and moves after each click. Keep my typing window active.",
-      "expected_output": "Use one macuse_act with windowId 418, allowFocus false, three click steps each targeting ref: { ocr: 'Press' }, and ocrAfter true. Let each step locate the current label. Verify Done in the final OCR result and check userFocusChanged. If a match is ambiguous or the batch stops early, inspect the result instead of replaying it."
+      "expected_output": "Use one macuse_act with windowId 418, allowFocus false, three click steps each targeting ref: { ocr: 'Press' }, then wait for ocr_present with text Done. Let each step locate the current label. Check the wait matched and userFocusChanged. If a match is ambiguous or the batch stops early, inspect the result instead of replaying it."
     },
     {
       "id": "display-ocr-and-global-input",
