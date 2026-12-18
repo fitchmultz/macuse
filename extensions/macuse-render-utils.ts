@@ -77,6 +77,95 @@ export const clipLiteralInline = (value: string, maxWidth = 24): string =>
 
 type Evidence = Record<string, unknown>;
 
+export const browserTarget = (target: Evidence | undefined): string => {
+  const browser = stringField(target, "browserId");
+  const tab = stringField(target, "tabId");
+  const index = numberField(target, "tabIndex");
+  return [
+    browser === undefined ? "" : `browser ${clipInline(browser, 40)}`,
+    tab === undefined ? "" : `tab ${clipInline(tab, 40)}`,
+    tab !== undefined || index === undefined ? "" : `tab index ${index}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+};
+
+export const browserTabLines = (browser: Evidence | undefined): string[] =>
+  arrayField(browser, "tabs")
+    .filter(isRecord)
+    .flatMap((tab) => {
+      const target = browserTarget({ tabId: tab.tabId, tabIndex: tab.index });
+      if (target === "") {
+        return [];
+      }
+      const selected = tab.selected === true ? " [selected]" : "";
+      const title = clipInline(stringField(tab, "title") ?? "", 56);
+      return [[target + selected, title].filter(Boolean).join(" — ")];
+    });
+
+export const pageControlLabel = (target: Evidence | undefined): string =>
+  ["ref", "css", "role", "name", "text"]
+    .map((key) => {
+      const value = stringField(target, key);
+      if (value === undefined) {
+        return "";
+      }
+      return key === "name" || key === "text"
+        ? JSON.stringify(clipLiteralInline(value))
+        : clipInline(value, 32);
+    })
+    .filter(Boolean)
+    .join(" ");
+
+export const pageReadLabel = (step: Evidence, input: Evidence | undefined): string => {
+  const format = stringField(step, "format") ?? stringField(input, "format") ?? "controls";
+  const total = numberField(step, "total");
+  const count = Array.isArray(step.items) ? step.items.length : stringField(step, "text")?.length;
+  const more = step.hasMore === true ? ", more" : "";
+  const summary =
+    count === undefined || total === undefined ? "" : ` (${count} of ${total}${more})`;
+  return `page_read ${format}${summary}`;
+};
+
+export const pageStepMetadata = (step: Evidence): Evidence => {
+  const {
+    text: _text,
+    items: _items,
+    expression: _expression,
+    result: _result,
+    value: _value,
+    ...metadata
+  } = step;
+  return metadata;
+};
+
+export const batchLabel = (actions: unknown[]): string => {
+  const count = `${actions.length} actions`;
+  const types = actions.filter(isRecord).map((step) => stringField(step, "type"));
+  return types[0]?.startsWith("page_") === true ? `${count} · ${types.join(" → ")}` : count;
+};
+
+export const callNote = (
+  args: Evidence | undefined,
+  expanded: boolean,
+  name: string,
+): string | undefined => {
+  const note = stringField(args, "safetyNote");
+  if (note === undefined) {
+    return undefined;
+  }
+  const actions = [args?.action, ...arrayField(args, "actions")].filter(isRecord);
+  // Free-form notes can repeat an expression or the text being entered.
+  if (actions.some((step) => stringField(step, "type")?.startsWith("page_") === true)) {
+    return undefined;
+  }
+  const privateCall =
+    args?.scope === "clipboard" ||
+    name === "macuse_record_start" ||
+    actions.some((step) => step.type === "clipboard_write");
+  return !expanded && privateCall ? undefined : note;
+};
+
 export const isOcrCondition = (condition: Evidence | undefined): boolean =>
   condition?.kind === "ocr_present" || condition?.kind === "ocr_absent";
 
@@ -289,6 +378,11 @@ export const dataActionLabel = (type: string, action: Evidence | undefined): str
     case "read_value":
       detail = valueLabel(action?.value);
       break;
+    case "page_fill":
+    case "page_click":
+    case "page_select":
+      break;
+    case "page_check":
     case "set_checked": {
       const checked = booleanField(action, "checked");
       if (checked !== undefined) {

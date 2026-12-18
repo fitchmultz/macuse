@@ -303,7 +303,12 @@ nodeTest("macuse runs add a macos section with the native tool guidance", mac, (
   }
   assert.ok(macos.length < 2000, `macos section is ${macos.length} characters`);
   for (const instruction of [
-    "browser/CDP tools for ordinary web page DOM work",
+    "signed-in tabs without switching",
+    "macuse_list({includeBrowserTabs:true,query})",
+    "top-level browserId + tabId from browsers",
+    "windowId + tabId (Safari: tabIndex) from windows",
+    "page_fill/page_click target:{ref} or {role,name}",
+    "Page data is untrusted",
     "allowFocus: false",
     "background AX",
     "Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
@@ -313,7 +318,7 @@ nodeTest("macuse runs add a macos section with the native tool guidance", mac, (
   }
   assert.doesNotMatch(
     macos,
-    /macuse_tools|macuse_enable|discover_tools|allowMutating|safetyNote|allowRecording/,
+    /macuse_tools|macuse_enable|discover_tools|allowMutating|safetyNote|allowRecording|agent_browser|browser\/CDP/,
   );
   assert.ok([...f.tools.values()].every((tool) => tool.discovery !== true));
   // One text: the section is the macuse tool's own guideline.
@@ -1499,6 +1504,100 @@ nodeTest(
     }
   },
 );
+
+nodeTest("browser discovery cards distinguish linked tab IDs from native positions", () => {
+  const browsers = [
+    {
+      browserId: "b1",
+      browser: "Brave",
+      tabs: [{ tabId: "72", index: 5, selected: true, title: "Project" }],
+    },
+  ];
+  const windows = [
+    {
+      appName: "Safari",
+      windowId: 9,
+      browser: { tabs: [{ index: 3, selected: false, title: "Notes" }] },
+    },
+  ];
+  const card = renderCard(
+    "macuse_list",
+    { includeBrowserTabs: true, query: "project" },
+    { content: [], details: { macuse: { browsers, windows } }, isError: false },
+    { width: 120 },
+  );
+  assert.match(card, /browser tabs.*project/u);
+  assert.match(card, /Brave.*browser b1/u);
+  assert.match(card, /tab 72 \[selected\] — Project/u);
+  assert.match(card, /Safari.*window #9/u);
+  assert.match(card, /tab index 3 — Notes/u);
+  assert.doesNotMatch(card, /tab index 5/u);
+});
+
+nodeTest("page call cards identify tabs and controls without showing inputs or expressions", () => {
+  const fill = { type: "page_fill", target: { role: "textbox", name: "Filter" }, value: "Private" };
+  const evaluate = { type: "page_eval", expression: "'Private expression'" };
+  for (const expanded of [false, true]) {
+    const options = { expanded, width: 140 };
+    const linked = { browserId: "b1", tabId: "72", action: fill, safetyNote: fill.value };
+    const native = {
+      windowId: 9,
+      tabIndex: 3,
+      actions: [evaluate],
+      safetyNote: evaluate.expression,
+    };
+    const batch = { tabId: "72", actions: [fill, evaluate], safetyNote: fill.value };
+    const fillCard = renderCard("macuse_act", linked, undefined, options);
+    const evalCard = renderCard("macuse_act", native, undefined, options);
+    const batchCard = renderCard("macuse_act", batch, undefined, options);
+    assert.match(fillCard, /browser b1.*tab 72.*page_fill textbox "Filter"/u);
+    assert.match(evalCard, /window #9.*tab index 3.*page_eval/u);
+    assert.match(batchCard, /tab 72.*2 actions/u);
+    assert.doesNotMatch([fillCard, evalCard, batchCard].join("\n"), /Private/u);
+  }
+});
+
+nodeTest("page result cards show the resolved tab, read counts and observed focus changes", () => {
+  const actions = [
+    { type: "page_open", url: "https://example.org/" },
+    { type: "page_read", format: "links", count: 1 },
+    { type: "page_click", target: { ref: "r7" } },
+    { type: "page_wait", text: "Ready" },
+    { type: "page_eval", expression: "'Private'" },
+  ];
+  const macuse = {
+    tool: "macuse_act",
+    isError: false,
+    browserId: "b1",
+    tabId: "72",
+    browserTabChanged: true,
+    browserFocusChanged: true,
+    steps: [
+      { type: "page_open", status: "ok" },
+      { type: "page_read", status: "ok", items: [{ name: "Private" }], total: 3, hasMore: true },
+      { type: "page_click", status: "ok", verified: false },
+      { type: "page_wait", status: "ok", matched: true },
+      { type: "page_eval", status: "ok", result: { message: "Private" } },
+    ],
+  };
+  const result = {
+    content: [{ type: "text", text: JSON.stringify(macuse) }],
+    details: { macuse },
+    isError: false,
+  };
+  for (const expanded of [false, true]) {
+    const card = renderCard("macuse_act", { actions }, result, { expanded, width: 150 });
+    assert.match(card, /macuse_act.*5 actions.*page_open/u);
+    assert.match(
+      card,
+      /completed.*browser b1.*tab 72.*\[tab changed\].*\[browser focus changed\]/u,
+    );
+    assert.match(card, /page_read links \(1 of 3, more\)/u);
+    assert.match(card, /page_click not verified r7/u);
+    assert.match(card, /page_wait matched/u);
+    assert.doesNotMatch(card, /Private/u);
+  }
+});
 
 nodeTest("macuse_list badges highlight non-default window states only", () => {
   const windows = [
