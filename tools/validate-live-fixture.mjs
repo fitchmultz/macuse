@@ -705,8 +705,9 @@ async function checkOcrDrag(session, fixture, windowA) {
   assertOcrMatch(drag.fromOcrMatch, "Card");
   assertOcrMatch(drag.toOcrMatch, "Drop");
   assert.equal(wait?.matched, true);
-  assert.equal(wait.ocrMatchCount, 1);
-  assertOcrMatch(wait.ocrMatch, "Card");
+  assert.ok(isObject(wait.observation));
+  assert.equal(wait.observation.ocrMatchCount, 1);
+  assertOcrMatch(wait.observation.ocrMatch, "Card");
   // A Card remains in the same row and another in the same column, but not at their intersection.
   const absent = await checked(session, "macuse_wait", {
     ...windowA,
