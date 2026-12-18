@@ -158,8 +158,10 @@ export function runPage(step) {
     }
   }
 
+  const links = "a:any-link,area:any-link";
+  const xlink = "http://www.w3.org/1999/xlink";
   const controls =
-    "a[href],button,input:not([type=hidden]),select,textarea,summary,[contenteditable]:not([contenteditable=false]),[tabindex],[onclick]," +
+    `${links},button,input:not([type=hidden]),select,textarea,summary,[contenteditable]:not([contenteditable=false]),[tabindex],[onclick],` +
     [
       "button",
       "checkbox",
@@ -235,7 +237,7 @@ export function runPage(step) {
     if (element instanceof view.HTMLSelectElement) {
       return element.multiple || element.size > 1 ? "listbox" : "combobox";
     }
-    if (element.matches("a[href]")) {
+    if (element.matches(links)) {
       return "link";
     }
     if (element.matches("h1,h2,h3,h4,h5,h6")) {
@@ -436,6 +438,29 @@ export function runPage(step) {
     return;
   }
 
+  /** @param {Element} link */
+  function svgAnchor(link) {
+    return typeof view.SVGAElement === "function" && link instanceof view.SVGAElement ? link : null;
+  }
+
+  /** @param {Element} link */
+  function linkHref(link) {
+    if (link instanceof view.HTMLAnchorElement || link instanceof view.HTMLAreaElement) {
+      return link.href;
+    }
+    // SVG reflects its current href (including xlink:href) as a relative animated string.
+    const raw =
+      svgAnchor(link)?.href.animVal ??
+      link.getAttribute("href") ??
+      link.getAttributeNS(xlink, "href") ??
+      "";
+    try {
+      return new URL(raw, link.baseURI).href;
+    } catch {
+      return raw;
+    }
+  }
+
   /** @param {Element} element @returns {Item} */
   function controlRecord(element) {
     /** @type {Item} */
@@ -460,19 +485,19 @@ export function runPage(step) {
     if (element.matches("[readonly],[aria-readonly=true]")) {
       item.readOnly = true;
     }
-    if (element instanceof view.HTMLAnchorElement) {
-      item.href = element.href;
+    if (element.matches(links)) {
+      item.href = linkHref(element);
     }
     return item;
   }
 
   /** @param {Element} element @param {ReadStep["format"]} format @returns {Item} */
   function record(element, format) {
-    if (format === "links" && element instanceof view.HTMLAnchorElement) {
+    if (format === "links") {
       return {
         role: role(element),
         name: name(element),
-        href: element.href,
+        href: linkHref(element),
         text: normalize(rendered(element)),
       };
     }
@@ -535,7 +560,7 @@ export function runPage(step) {
 
   /** @param {Element[]} roots @param {ReadStep["format"]} format */
   function* candidates(roots, format) {
-    const selector = { controls, links: "a[href]", rows: rowSelector, frames: "iframe", text: "" }[
+    const selector = { controls, links, rows: rowSelector, frames: "iframe", text: "" }[
       format ?? "controls"
     ];
     const seen = roots.length > 1 ? new Set() : null;
@@ -648,23 +673,39 @@ export function runPage(step) {
     return null;
   }
 
-  /** @param {HTMLElement} element */
+  /** @param {Element} link */
+  function linkTarget(link) {
+    const target = svgAnchor(link)?.target.animVal ?? link.getAttribute("target") ?? "";
+    return target === "" &&
+      link instanceof view.SVGElement &&
+      link.getAttributeNS(xlink, "show") === "new"
+      ? "_blank"
+      : target;
+  }
+
+  /** @param {Element} element */
+  function htmlControl(element) {
+    if (!(element instanceof view.HTMLElement)) {
+      throw new PageError("unsupported_action", "Target the containing HTML control.");
+    }
+    return element;
+  }
+
+  /** @param {Element} element */
   function click(element) {
-    const link = clickOwner(element, "a[href],area[href]");
-    if (
-      (link instanceof view.HTMLAnchorElement || link instanceof view.HTMLAreaElement) &&
-      targetsOtherContext(link)
-    ) {
+    const link = clickOwner(element, links);
+    if (link && targetsOtherContext(link, linkTarget(link))) {
       throw new PageError(
         "focus_required",
         "This link targets another tab or window. Use page_read with format:links, then page_open with the href to open it in an inactive tab.",
-        link.href,
+        linkHref(link),
       );
     }
     const control = clickOwner(element, "button,input,label");
     guardSubmit(control instanceof view.HTMLLabelElement ? control.control : control);
+    const html = htmlControl(element);
     dispatched = true;
-    element.click();
+    html.click();
   }
 
   /** @param {HTMLElement} element @param {boolean} wanted */
@@ -761,18 +802,17 @@ export function runPage(step) {
 
   /** @param {EditStep} request */
   function edit(request) {
-    const element = unique(locate(request.target), "visible element");
-    if (!(element instanceof view.HTMLElement)) {
-      throw new PageError("unsupported_action", "Target the containing HTML control.");
-    }
-    if (disabled(element)) {
+    const target = unique(locate(request.target), "visible element");
+    if (disabled(target)) {
       throw new PageError("action_failed", "The control is disabled.");
     }
+    if (request.type === "page_click") {
+      click(target);
+      return { dispatched, verified: false };
+    }
+    const element = htmlControl(target);
     let verified;
     switch (request.type) {
-      case "page_click":
-        click(element);
-        return { dispatched, verified: false };
       case "page_check":
         verified = check(element, request.checked);
         break;
