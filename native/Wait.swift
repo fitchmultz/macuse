@@ -99,6 +99,7 @@ enum WaitPostMatch {
   case surface(scope: SurfaceScope, params: Object, scan: SurfaceObservation?, element: AXUIElement?)
   case window(window: NativeWindow, target: Object, childRole: String?, element: AXUIElement?)
   case change(window: NativeWindow, pending: PendingObservation)
+  case visual(window: NativeWindow, page: OCRPage)
 }
 
 struct WaitProbe {
@@ -131,6 +132,8 @@ struct WaitProbe {
       postMatch = nil
       observation.removeValue(forKey: "url")
       observation.removeValue(forKey: "urlSource")
+      observation.removeValue(forKey: "ocrMatch")
+      observation.removeValue(forKey: "ocrMatchCount")
       if isAnyOf {
         observation.removeValue(forKey: "element")
       }
@@ -384,6 +387,43 @@ private struct WindowBranchWin {
   let match: WaitMatch?
   let urlResult: BrowserURLResult?
   var change: PendingObservation?
+  var ocrMatches: [OCRMatch]?
+}
+
+typealias WaitOCRReader = @MainActor (NativeWindow, Object) async throws -> OCRPage
+
+// A short wait must not inherit ScreenCaptureKit's ten-second timeout or wait for a
+// synchronous Vision request to finish processing pixels after cancellation.
+@MainActor private func readWaitOCR(
+  _ query: OCRQuery, in window: NativeWindow, target: Object, page: OCRPage?,
+  deadline: ContinuousClock.Instant?, readOCR: @escaping WaitOCRReader
+) async throws -> (page: OCRPage, matches: [OCRMatch]?)? {
+  typealias Reading = (page: OCRPage, matches: [OCRMatch]?)
+  func read() async throws -> Reading {
+    try Task.checkCancellation()
+    let current = if let page { page } else { try await readOCR(window, target) }
+    return (current, try await ScreenshotRaster.process { try current.matches(query) })
+  }
+  guard let deadline else { return try await read() }
+  let (readings, completion) = AsyncThrowingStream<Reading, Error>.makeStream()
+  let reader = Task {
+    do {
+      completion.yield(try await read())
+      completion.finish()
+    } catch { completion.finish(throwing: error) }
+  }
+  let timeout = Task {
+    try await Task.sleep(until: deadline, clock: .continuous)
+    completion.finish()
+  }
+  defer {
+    reader.cancel()
+    timeout.cancel()
+  }
+  var iterator = readings.makeAsyncIterator()
+  let reading = try await iterator.next()
+  try Task.checkCancellation()
+  return reading
 }
 
 struct WindowWaitState {
@@ -400,6 +440,7 @@ struct WindowWaitState {
   deadline: ContinuousClock.Instant?,
   now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
   resolveWindow: ((Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil,
+  readOCR: @escaping WaitOCRReader = ocrPage,
   pinnedWindow: @escaping (CGWindowID) -> CGEntry? = CGEntry.pinned,
   readRefAttributes: @escaping (AXUIElement, [String]) -> AXBatch = AXBatch.init,
   scanTree: (([IndexedWaitPredicate], NativeWindow, Int, ContinuousClock.Instant?) async throws -> MultiWaitResult)? = nil,
@@ -461,13 +502,42 @@ struct WindowWaitState {
   let initialSnapshot = state.initialSnapshot
   var candidates = [String: PendingObservation]()
 
-  var cheapWinner: WindowBranchWin?
+  var winner: WindowBranchWin?
   var childWindows = [Int: NativeWindow?]()
   var cachedBrowserURL: BrowserURLResult?
-  var treeBranches = [ResolvedWaitBranch]()
+  var page: OCRPage?
+  let hasOCR = branches.contains { $0.predicate.ocr != nil }
+  var pendingTree = false
+  var treeResult: MultiWaitResult?
+  var treeWin: WindowBranchWin?
   var lastRefBlocking: WaitMatch?
   var truncation = TruncationTracker()
   var inventoryUnreadable = false
+
+  func evaluateTree(in window: NativeWindow, before cap: Int) async throws {
+    let indexed = branches.compactMap { branch -> IndexedWaitPredicate? in
+      guard branch.index < cap, branch.predicate.isElementKind, branch.expected == nil
+      else { return nil }
+      return IndexedWaitPredicate(index: branch.index, predicate: branch.predicate)
+    }
+    guard !indexed.isEmpty else { return }
+    let multi: MultiWaitResult
+    if let scanTree {
+      multi = try await scanTree(indexed, window, cap, deadline)
+    } else {
+      multi = try await waitMatchAny(
+        indexed, in: window, indexCap: cap, deadline: deadline, now: now,
+        lazyWebWakeUntil: &state.lazyWebWakeUntil, retainPrefix: canReuseWindowScan(target))
+    }
+    treeResult = multi
+    if deadline != nil && multi.truncatedReasons.contains(.timeout) {
+      probe.timedOut = true
+    } else if let won = multi.winner(in: indexed),
+      let branch = branches.first(where: { $0.index == won.index })
+    {
+      treeWin = WindowBranchWin(branch: branch, window: window, match: won.match, urlResult: nil)
+    }
+  }
 
   for branch in branches {
     if let deadline, now() >= deadline {
@@ -513,7 +583,7 @@ struct WindowWaitState {
         childWindows[branch.index] = childWin
         let ok = kind == "window_present" ? childWin != nil : childWin == nil
         if ok {
-          cheapWinner = WindowBranchWin(branch: branch, window: childWin, match: nil, urlResult: nil)
+          winner = WindowBranchWin(branch: branch, window: childWin, match: nil, urlResult: nil)
         }
       }
     } catch let error as RPCError where error.isTransientAXReadFailure {
@@ -528,11 +598,11 @@ struct WindowWaitState {
       switch kind {
     case "window_present":
       if base != nil {
-        cheapWinner = WindowBranchWin(branch: branch, window: base, match: nil, urlResult: nil)
+        winner = WindowBranchWin(branch: branch, window: base, match: nil, urlResult: nil)
       }
     case "window_absent":
       if base == nil && !visiblePinnedWindow {
-        cheapWinner = WindowBranchWin(branch: branch, window: nil, match: nil, urlResult: nil)
+        winner = WindowBranchWin(branch: branch, window: nil, match: nil, urlResult: nil)
       }
     case "title_contains", "document_contains":
       guard let text = branch.predicate.text else {
@@ -540,11 +610,11 @@ struct WindowWaitState {
       }
       let candidate = kind == "title_contains" ? base?.title : base?.document
       if candidate?.contains(text) == true {
-        cheapWinner = WindowBranchWin(branch: branch, window: base, match: nil, urlResult: nil)
+        winner = WindowBranchWin(branch: branch, window: base, match: nil, urlResult: nil)
       }
     case "window_title":
       if branch.predicate.matchesWindowText(base?.title) {
-        cheapWinner = WindowBranchWin(branch: branch, window: base, match: nil, urlResult: nil)
+        winner = WindowBranchWin(branch: branch, window: base, match: nil, urlResult: nil)
       }
     case "window_url":
       if let w = base {
@@ -560,9 +630,38 @@ struct WindowWaitState {
         if deadline != nil, urlRes.timedOut {
           probe.timedOut = true
         } else if branch.predicate.matchesWindowText(urlRes.url) {
-          cheapWinner = WindowBranchWin(branch: branch, window: w, match: nil, urlResult: urlRes)
+          winner = WindowBranchWin(branch: branch, window: w, match: nil, urlResult: urlRes)
         }
       }
+    case "ocr_present", "ocr_absent":
+      guard let w = base, let query = branch.predicate.ocr else { break }
+      if let deadline, now() >= deadline {
+        probe.timedOut = true
+        break
+      }
+      guard let reading = try await readWaitOCR(
+        query, in: w, target: target, page: page, deadline: deadline, readOCR: readOCR)
+      else {
+        probe.timedOut = true
+        break
+      }
+      page = reading.page
+      if let deadline, now() >= deadline {
+        probe.timedOut = true
+        break
+      }
+      guard let hits = reading.matches, hits.isEmpty == (kind == "ocr_absent") else { break }
+      // A prior AX inventory predates capture and recognition. Resolve the pinned
+      // window afresh even for absence, which has no match frame to validate.
+      let live = try await AXWorker.run { [target] in
+        if let resolveWindow { return try resolveWindow(target, nil, nil) }
+        return try Discovery().resolveWindow(target)
+      }
+      guard sameOCRWindow(live, w) else {
+        throw RPCError(.targetChanged, "Window, document or bounds changed during OCR.")
+      }
+      winner = WindowBranchWin(
+        branch: branch, window: live, match: nil, urlResult: nil, ocrMatches: hits)
     case "ui_changed":
       guard let w = base else { break }
       guard let baseline = branch.baseline?.snapshot ?? initialSnapshot else {
@@ -600,7 +699,7 @@ struct WindowWaitState {
         candidate = pending
       }
       if branch.matchesChange(candidate, from: baseline) {
-        cheapWinner = WindowBranchWin(
+        winner = WindowBranchWin(
           branch: branch, window: w, match: nil, urlResult: nil, change: candidate)
       } else if branch.baseline == nil,
         hasTransientScanFailure(baseline.truncatedReasons),
@@ -620,12 +719,17 @@ struct WindowWaitState {
           let ok = match.satisfiesRef(branch.predicate)
           for reason in match.truncatedReasons { truncation.record(reason) }
           if ok {
-            cheapWinner = WindowBranchWin(branch: branch, window: w, match: match, urlResult: nil)
+            winner = WindowBranchWin(branch: branch, window: w, match: match, urlResult: nil)
           } else {
             lastRefBlocking = match
           }
+        } else if hasOCR {
+          // A winning AX branch must suppress later capture (including permission
+          // prompts), but a later AX hit must not preempt an earlier visual match.
+          if treeResult == nil { try await evaluateTree(in: w, before: Int.max) }
+          if treeWin?.branch.index == branch.index { winner = treeWin }
         } else {
-          treeBranches.append(branch)
+          pendingTree = true
         }
       }
     default:
@@ -633,57 +737,25 @@ struct WindowWaitState {
     }
     }
 
-    if probe.timedOut || cheapWinner != nil { break }
+    if probe.timedOut || winner != nil { break }
     if let deadline, now() >= deadline {
-      if branch.index + 1 < branches.count || !treeBranches.isEmpty {
+      if branch.index + 1 < branches.count || pendingTree || hasOCR {
         probe.timedOut = true
       }
       break
     }
   }
 
-  var treeResult: MultiWaitResult?
-  var treeWin: WindowBranchWin?
-  if !inventoryUnreadable, !probe.timedOut, let w = baseWindow {
-    let activeTreeBranches = treeBranches.filter { $0.index < (cheapWinner?.branch.index ?? Int.max) }
-    if !activeTreeBranches.isEmpty {
-      let indexed = activeTreeBranches.map {
-        IndexedWaitPredicate(index: $0.index, predicate: $0.predicate)
-      }
-      let cap = cheapWinner?.branch.index ?? Int.max
-      let multi: MultiWaitResult
-      if let scanTree {
-        multi = try await scanTree(indexed, w, cap, deadline)
-      } else {
-        multi = try await waitMatchAny(
-          indexed, in: w, indexCap: cap, deadline: deadline, now: now,
-          lazyWebWakeUntil: &state.lazyWebWakeUntil, retainPrefix: canReuseWindowScan(target))
-      }
-      treeResult = multi
-      if deadline != nil && multi.truncatedReasons.contains(.timeout) {
-        probe.timedOut = true
-      } else if let won = multi.winner(in: indexed),
-        let wonBranch = activeTreeBranches.first(where: { $0.index == won.index })
-      {
-        treeWin = WindowBranchWin(branch: wonBranch, window: w, match: won.match, urlResult: nil)
-      }
-    }
+  if pendingTree, !inventoryUnreadable, !probe.timedOut, let w = baseWindow {
+    try await evaluateTree(in: w, before: winner?.branch.index ?? Int.max)
+    if let treeWin { winner = treeWin }
   }
 
-  let finalWin: WindowBranchWin?
-  if probe.timedOut {
-    finalWin = nil
-  } else if let tw = treeWin, let cw = cheapWinner {
-    finalWin = tw.branch.index < cw.branch.index ? tw : cw
-  } else {
-    finalWin = treeWin ?? cheapWinner
-  }
-
-  if finalWin != nil, let deadline, now() >= deadline {
+  if winner != nil, let deadline, now() >= deadline {
     probe.timedOut = true
   }
 
-  if !probe.timedOut, let win = finalWin {
+  if !probe.timedOut, let win = winner {
     probe.matched = true
     probe.matchedIndex = win.branch.index
     probe.observation["window"] = nullable(win.window?.json)
@@ -699,10 +771,19 @@ struct WindowWaitState {
         probe.observation["visitedCount"] = visitedCount
       }
     }
+    if let hits = win.ocrMatches {
+      probe.observation["ocrMatchCount"] = hits.count
+      if hits.count == 1 { probe.observation["ocrMatch"] = hits[0].json }
+    }
+    let capture = try target.flag("screenshot") || target.flag("ocr")
+    // Only a visual winner proves what was in that frame. An AX winner after
+    // an OCR miss still needs its own fresh post-match observation.
     if let window = win.window, let pending = win.change {
       probe.postMatch = .change(window: window, pending: pending)
+    } else if capture, win.ocrMatches != nil, let window = win.window, let page {
+      probe.postMatch = .visual(window: window, page: page)
     } else if let window = win.window,
-      try target.flag("includeAx", true) || target.flag("screenshot") || target.flag("ocr")
+      try target.flag("includeAx", win.ocrMatches == nil) || capture
     {
       if win.branch.childRole == nil { probe.waitPrefix = treeResult?.prefix }
       probe.postMatch = .window(
@@ -852,7 +933,9 @@ func nextWaitPoll(
   hasAXWatches: Bool, branches: [ResolvedWaitBranch]
 ) -> ContinuousClock.Instant {
   let normal = min(deadline, now + interval)
-  guard !explicitInterval && hasAXWatches else { return normal }
+  // A canvas can repaint without changing any Accessibility attribute.
+  guard !explicitInterval, hasAXWatches, !branches.contains(where: { $0.predicate.ocr != nil })
+  else { return normal }
   // macOS has no AXEnabledChanged notification.
   let backoff: Duration = branches.contains { $0.predicate.kind == "element_enabled" }
     ? .milliseconds(300) : .seconds(1)
@@ -891,6 +974,13 @@ struct WaitPlan {
     } else if snapshots.scope != nil && snapshots.scope != "window" {
       throw RPCError(.invalidArgument, "Unknown wait scope.")
     }
+    if parsed.containsOCR {
+      guard snapshots.pinnedSnapshot?.menuBar == nil,
+        snapshots.pinnedSnapshot != nil || target["windowId"] != nil || target["pid"] != nil
+          || target["app"] != nil
+      else { throw RPCError(.invalidArgument, "OCR waits require a window target.") }
+      if batchTarget == nil { try snapshots.pinnedSnapshot?.validateExplicitTarget(target) }
+    }
     guard batchTarget != nil else { return }
     if let snapshot = snapshots.pinnedSnapshot {
       guard target["windowTitle"] == nil else {
@@ -914,6 +1004,7 @@ struct WaitPlan {
   }
 
   @MainActor func runStep(
+    readOCR: @escaping WaitOCRReader = ocrPage,
     target: Object, pinned: inout NativeWindow?, requestDeadline: DispatchTime?, details: inout Object,
     resolveWindow: ((Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil
   ) async throws {
@@ -927,7 +1018,8 @@ struct WaitPlan {
     let start = ContinuousClock.now
     let probe = try await waitForMatch(
       self, target: &params, state: &state, start: start, barrier: nil,
-      requestDeadline: browserScanDeadline(from: requestDeadline), resolveWindow: resolveWindow)
+      requestDeadline: browserScanDeadline(from: requestDeadline), readOCR: readOCR,
+      resolveWindow: resolveWindow)
     pinned = state.identity
     details = [
       "matched": probe.matched, "elapsedMs": elapsedMilliseconds(since: start),
@@ -950,7 +1042,10 @@ private extension WaitProbe {
       return clipped.truncated ? clipped.text + "…" : text
     }
     var result: Object = [:]
-    for key in ["scope", "url", "urlSource", "visitedCount", "truncated", "truncatedReasons"] {
+    for key in [
+      "scope", "url", "urlSource", "visitedCount", "truncated", "truncatedReasons",
+      "ocrMatchCount", "ocrMatch",
+    ] {
       result[key] = preview(observation[key])
     }
     for (key, fields) in [
@@ -986,6 +1081,7 @@ private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 
   _ plan: WaitPlan, target: inout Object, state: inout WindowWaitState,
   start: ContinuousClock.Instant, barrier: RPCQueue.Barrier?,
   requestDeadline: ContinuousClock.Instant? = nil,
+  readOCR: @escaping WaitOCRReader,
   resolveWindow: ((Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil
 ) async throws -> WaitProbe {
   if plan.surface != nil { try requireAX() }
@@ -1011,7 +1107,7 @@ private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 
     }
     return try await windowWaitProbe(
       target: &target, branches: resolvedBranches, state: &state, deadline: deadline,
-      resolveWindow: resolveWindow)
+      resolveWindow: resolveWindow, readOCR: readOCR)
   }
 
   var probe = WaitProbe()
@@ -1063,15 +1159,18 @@ private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 
 }
 
 @MainActor func waitFor(
-  _ p: Object, _ store: SnapshotStore, barrier: RPCQueue.Barrier
+  _ p: Object, _ store: SnapshotStore, barrier: RPCQueue.Barrier,
+  readOCR: @escaping WaitOCRReader = ocrPage,
+  resolveWindow: ((Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil
 ) async throws -> Object {
   let plan = try WaitPlan(p, store: store)
   var target = p
   if try plan.parsed.validateCaptureArgs(p) != nil { target["screenshot"] = true }
   let start = ContinuousClock.now
-  var state = WindowWaitState()
+  var state = WindowWaitState(expectedSnapshot: plan.parsed.containsOCR ? plan.snapshots.pinnedSnapshot : nil)
   var probe = try await waitForMatch(
-    plan, target: &target, state: &state, start: start, barrier: barrier)
+    plan, target: &target, state: &state, start: start, barrier: barrier,
+    readOCR: readOCR, resolveWindow: resolveWindow)
   if probe.matched, let postMatch = probe.postMatch {
     try await barrier.withSharedRead {
       try Task.checkCancellation()
@@ -1095,6 +1194,19 @@ private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 
           } catch { pending.fields["error"] = errorFor(error).json }
         }
         try probe.attachChange(pending, target: target, store: store)
+      case .visual(let window, let page):
+        do {
+          var pending = PendingObservation(fields: [:], snapshot: nil)
+          if try target.flag("includeAx") {
+            var params = target
+            params.removeValue(forKey: "timeoutMs")
+            pending = try await snapshot(params, window).withAXText()
+          }
+          pending.attachScreenshot(try await page.result(target))
+          try probe.attach(pending, element: nil, store: store)
+        } catch is CancellationError {
+          throw CancellationError()
+        } catch { probe.observation["error"] = errorFor(error).json }
       case .window(let window, let baseTarget, let childRole, let element):
         do {
           var observeTarget = baseTarget

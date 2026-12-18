@@ -960,16 +960,18 @@ struct WaitPredicate {
     "element_present", "element_absent", "element_value", "element_enabled",
   ]
   static let windowTextKinds: Set<String> = ["window_title", "window_url"]
+  static let ocrKinds: Set<String> = ["ocr_present", "ocr_absent"]
   static let legacyTextKinds: Set<String> = ["title_contains", "document_contains"]
   static let windowKinds: Set<String> = [
     "window_present", "window_absent", "title_contains", "document_contains",
     "window_title", "window_url", "ui_changed",
   ]
-  static let leafKinds: Set<String> = elementKinds.union(windowKinds)
+  static let leafKinds: Set<String> = elementKinds.union(windowKinds).union(ocrKinds)
 
   let kind: String, role: String?, title: String?, text: String?, matchMode: TextMatchMode,
     value: Any?
   let within: AXWithin?
+  let ocr: OCRQuery?
 
   var isElementKind: Bool { Self.elementKinds.contains(kind) }
 
@@ -990,6 +992,26 @@ struct WaitPredicate {
       }
     }
     self.kind = kind
+    if Self.ocrKinds.contains(kind) {
+      for field in condition.keys
+        where !["kind", "text", "matchMode", "sameRowAs", "sameColumnAs"].contains(field)
+      {
+        throw RPCError(.invalidArgument, "\(kind) does not support condition.\(field).")
+      }
+      let query = try OCRQuery(condition, textKey: "text")
+      ocr = query
+      text = query.text
+      matchMode = query.mode
+      role = nil
+      title = nil
+      value = nil
+      within = nil
+      return
+    }
+    ocr = nil
+    if condition["sameRowAs"] != nil || condition["sameColumnAs"] != nil {
+      throw RPCError(.invalidArgument, "sameRowAs and sameColumnAs require an OCR wait condition.")
+    }
     if condition["within"] != nil && !Self.elementKinds.contains(kind) {
       throw RPCError(.invalidArgument, "within is only supported for element_* conditions.")
     }
@@ -1011,7 +1033,7 @@ struct WaitPredicate {
       guard Self.elementKinds.contains(kind) || Self.windowTextKinds.contains(kind) else {
         throw RPCError(
           .invalidArgument,
-          "condition.matchMode is only supported for element_*, window_title, and window_url wait conditions."
+          "condition.matchMode is only supported for element_*, ocr_*, window_title, and window_url wait conditions."
         )
       }
       guard text != nil else {
@@ -1077,6 +1099,7 @@ struct ParsedWaitBranch {
 struct ParsedWaitCondition {
   private static let anyOfDisallowedFields = [
     "text", "matchMode", "role", "title", "value", "ref", "snapshotId", "within",
+    "sameRowAs", "sameColumnAs", "childRole",
   ]
 
   let isAnyOf: Bool
@@ -1084,6 +1107,10 @@ struct ParsedWaitCondition {
 
   var containsWindowAbsent: Bool {
     branches.contains { $0.predicate.kind == "window_absent" }
+  }
+
+  var containsOCR: Bool {
+    branches.contains { $0.predicate.ocr != nil }
   }
 
   var allElementKinds: Bool {
