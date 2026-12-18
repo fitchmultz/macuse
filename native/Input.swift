@@ -1919,7 +1919,7 @@ private func resolveSelectedRows(
       try Task.checkCancellation()
       if ref is Object { return nil }
       guard let key = ref as? String else {
-        throw RPCError(.invalidArgument, "Expected a row ref or text selector.")
+        throw RPCError(.invalidArgument, "Expected a row ref or row selector.")
       }
       return try snapshot.resolve(key, parent).el
     }
@@ -2180,6 +2180,11 @@ private func resolveSelectedRows(
       pid: w.pid, element: tableRef.el, waitForReadback: tableRef.inWebArea,
       notifications: [kAXSelectedRowsChangedNotification, kAXSelectedChildrenChangedNotification],
       write: {
+        // Window validation and fallback planning can outlive a table refresh.
+        // Confirm guarded columns before the first write, even a deselection.
+        if named.contains(where: \.hasCellGuard) {
+          try await AXWorker.run { try reader.recheck(named) }
+        }
         if let changes {
           try await toggleSelectedRows(changes, reader: reader, named: named, write: dispatch.setAX)
         } else {
@@ -2197,7 +2202,7 @@ private func resolveSelectedRows(
           + "(expected \(expectedSet.count), got \(actualSet.count)).")
     }
     if !named.isEmpty {
-      // Selection can sort the table. Verify the selected handles still name the intended rows.
+      // Selection can sort the table. The original handles must still satisfy their exact guards.
       try await AXWorker.run { try reader.recheck(named, verifyPosition: false) }
     }
     return ["selectedCount": actualSet.count]
