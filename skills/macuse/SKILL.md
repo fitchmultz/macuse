@@ -99,9 +99,10 @@ return await tools.macuse_act({
 **Omit `ref` on `read_rows` and `select_rows` when the window has one outermost table or outline.** Macuse stops at each `AXTable` or `AXOutline` instead of searching its rows for nested tables. Multiple outer matches are ambiguous. To choose among them or target a nested table, pass a unique live `ref` or a snapshot ref. Both actions use Accessibility without scrolling; offscreen rows are available only if the app exposes them.
 
 - `{ type: "read_rows", start: 20, count: 10 }` reads up to ten rows starting at zero-based index 20. Omit `start` to begin at 0 and `count` to read through the end. `steps[i].rowCount` is the total, `columns` gives headers when available, and each entry in `rows` has `index`, full `cells` strings across all columns and `selected` when available.
-- `{ type: "select_rows", rowRefs: [{ text: "Staging" }] }` finds a row by one AX string on the row or in a cell. Each name must identify exactly one row. If several match, inspect them and use a specific snapshot row ref with its top-level `snapshotId`. Strings in `rowRefs` are snapshot refs, not names. `[]` clears the selection.
+- If the fourth row on that page says “Staging”, reuse its returned `index`: `{ type: "select_rows", rowRefs: [{ index: 23, text: "Staging" }] }`. Macuse checks only that position, so another “Staging” elsewhere is fine. If the text no longer matches, `target_changed` stops selection before dispatch. An out-of-range index returns `target_not_found`.
+- Use `{ index: 23 }` alone to select whatever occupies that zero-based position. Use `{ text: "Staging" }` alone to find a unique row by one AX string on the row or in a cell. Duplicate rows are ambiguous. Mix these objects and snapshot refs in `rowRefs` in the requested order. Strings are snapshot refs, not names, and require the top-level `snapshotId`. `[]` clears the selection.
 
-Both `within` and row names use case-sensitive `exact` (default), `prefix` or `contains` matching.
+For `within` and row names, use `matchMode` only with nonempty `text`. Matching is case-sensitive: `exact` (default), `prefix` or `contains`.
 
 ## Link actions across apps in Pi
 
