@@ -132,7 +132,30 @@ enum SetValueTest {
       let missing = try query("find_text", ["text": needle])
       precondition(missing["matchCount"] as? Int == 0 && (missing["ranges"] as? [Object])?.isEmpty == true)
     }
+    let selection = TextSelection(value: "🦊 🦊", range: NSRange(location: 3, length: 2))
+    func verify(_ selected: String?, moveDuringRead: Bool = false) throws {
+      var range = CFRange(location: 3, length: 2)
+      try selection.verifySelection(ref) { _, key in
+        switch key {
+        case kAXValueAttribute:
+          if moveDuringRead { range.location = 0 }
+          return selection.value as CFString
+        case kAXSelectedTextAttribute: return selected.map { $0 as CFString }
+        case kAXSelectedTextRangeAttribute: return AXValueCreate(.cfRange, &range)
+        default: return try attrs.checked(key)
+        }
+      }
+    }
+    try verify("🦊")
+    try verify(nil)
+    await expectError(.targetChanged, "selection moved to an identical occurrence during value read") {
+      try verify("🦊", moveDuringRead: true)
+    }
+    await expectError(.verificationFailed, "stale selected text at the requested range") {
+      try verify("🦉")
+    }
     attrs.merge([kAXSubroleAttribute], ["AXSecureTextArea" as CFString])
+    await expectError(.permissionDenied, "secure selection readback") { try verify("🦊") }
     await expectError(.permissionDenied, "live secure subrole before value access") { _ = try read() }
     await expectError(.permissionDenied, "secure selection") {
       _ = try query("read_text", ["selectionOnly": true])

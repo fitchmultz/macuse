@@ -649,7 +649,8 @@ func secureSetValueVerificationError(
   }
 }
 @MainActor private func setSelectedRange(
-  location: Int, length: Int, pid: pid_t, ref: StoredElement, dispatch: ActionDispatch
+  location: Int, length: Int, pid: pid_t, ref: StoredElement, dispatch: ActionDispatch,
+  outOfBounds: ErrorCode = .invalidArgument
 ) async throws {
   let el = ref.el
   guard location >= 0, length >= 0 else {
@@ -665,7 +666,7 @@ func secureSetValueVerificationError(
   if let count = axInt(el, kAXNumberOfCharactersAttribute) {
     guard location <= count && end <= count else {
       throw RPCError(
-        .invalidArgument,
+        outOfBounds,
         "Selected range \(location)..<\(end) is out of bounds for characterCount \(count).")
     }
   }
@@ -719,11 +720,14 @@ private func performElementRead(
     }
     try await setSelectedRange(
       location: selection.range.location, length: selection.range.length,
-      pid: pid, ref: ref, dispatch: dispatch)
+      pid: pid, ref: ref, dispatch: dispatch, outOfBounds: .targetChanged)
+    guard let replacement = edit.replacement else {
+      try selection.verifySelection(ref)
+      return selection.value
+    }
     guard sameValue(try readTextValue(ref), selection.value) else {
       throw RPCError(.targetChanged, "The field changed while selecting text.")
     }
-    guard let replacement = edit.replacement else { return selection.value }
     return try await writeTextSelection(
       replacement, selection: selection, pid: pid, ref: ref, dispatch: dispatch)
   }
@@ -750,6 +754,18 @@ struct TextSelection {
     guard sameValue(value, self.value), range?.location == self.range.location,
       range?.length == self.range.length
     else { throw RPCError(.targetChanged, "Field value or selection changed before editing.") }
+  }
+
+  func verifySelection(
+    _ ref: StoredElement, readAttribute: (AXUIElement, String) throws -> CFTypeRef? = readAX
+  ) throws {
+    let current = try readTextValue(ref, readAttribute: readAttribute)
+    let selected = try readAttribute(ref.el, kAXSelectedTextAttribute)
+    // Reading the text can outlast the selection verified by the range write.
+    try checkUnchanged(value: current, range: axRange(readAttribute(ref.el, kAXSelectedTextRangeAttribute)))
+    if let selected, !sameValue(selected, (value as NSString).substring(with: range)) {
+      throw RPCError(.verificationFailed, "AXSelectedText did not match the requested text.")
+    }
   }
 }
 
