@@ -491,8 +491,8 @@ async function namedRows(session, { target, observe }, fixture) {
   const selected = await checked(session, "macuse_act", {
     ...input,
     actions: [
-      { type: "select_rows", ref, rowRefs: [{ text: last }] },
-      { type: "read_rows", ref, start: 11, count: 1 },
+      { type: "select_rows", rowRefs: [{ text: last }] },
+      { type: "read_rows", start: 11, count: 1 },
     ],
   });
   assert.equal(selected.focusChanged, false);
