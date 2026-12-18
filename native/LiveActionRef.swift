@@ -160,6 +160,40 @@ struct LiveActionRef {
     return match
   }
 
+  struct Lookup {
+    private var scannedDocuments: (String?, String?)?
+    var error = RPCError(.targetNotFound, "Window not ready.") {
+      didSet { scannedDocuments = nil }
+    }
+
+    mutating func candidate(
+      for ref: LiveActionRef, in tree: Tree, parentDocument: String?, document: String?
+    ) throws -> StoredElement? {
+      if let match = try ref.uniqueMatch(in: tree) {
+        // Revalidation can finish after the deadline, superseding any earlier miss.
+        error = RPCError(.targetNotFound, "Matching element was not verified in time.")
+        return match
+      }
+      if tree.truncated || tree.lazyWebPending {
+        // A deadline can interrupt the last refresh before it even reaches the root.
+        // Keep only an uncontradicted diagnostic, never a candidate for dispatch.
+        if tree.truncatedReasons == [.timeout], !tree.lazyWebPending,
+          let scannedDocuments, scannedDocuments == (parentDocument, document),
+          tree.liveMatches.isEmpty
+            || (error.code == .unsupportedAction && tree.liveMatches.first?.enabled == false)
+        { return nil }
+        error = RPCError(.actionFailed, "Incomplete AX tree; cannot verify a unique match.",
+          ["truncatedReasons": tree.truncation.rawValues, "visitedCount": tree.visitedCount])
+      } else {
+        error = tree.liveMatches.isEmpty
+          ? RPCError(.targetNotFound, "No matching element.")
+          : RPCError(.unsupportedAction, "Matching element is disabled.")
+        scannedDocuments = (parentDocument, document)
+      }
+      return nil
+    }
+  }
+
   @MainActor func resolve(
     target: Object, pinned: NativeWindow?, prior: WindowSnapshot?, deadline: ContinuousClock.Instant
   ) async throws -> (parent: NativeWindow, window: NativeWindow, match: Match) {
@@ -170,7 +204,7 @@ struct LiveActionRef {
     var child: NativeWindow?
     var pinDocument = false
     var lazyWebWakeUntil: ContinuousClock.Instant?
-    var lastError = RPCError(.targetNotFound, "Window not ready.")
+    var lookup = Lookup()
     let projection = try AXProjection([:], defaultFilteredDepth: true)
     while ContinuousClock.now < deadline {
       try Task.checkCancellation()
@@ -198,13 +232,13 @@ struct LiveActionRef {
         }
         if case .ocr(let text, let mode) = query {
           pinDocument = true
-          lastError = RPCError(.targetNotFound, "The window image lookup did not finish in time.")
+          lookup.error = RPCError(.targetNotFound, "The window image lookup did not finish in time.")
           try Task.checkCancellation()
           guard ContinuousClock.now < deadline else { break }
           let match = try await ocrMatch(in: window, text: text, mode: mode)
           try Task.checkCancellation()
           guard let match else {
-            lastError = RPCError(.targetNotFound, "No matching text in the window image.")
+            lookup.error = RPCError(.targetNotFound, "No matching text in the window image.")
             continue  // Pixel changes don't require an AX notification.
           }
           guard ContinuousClock.now < deadline else { break }
@@ -216,7 +250,9 @@ struct LiveActionRef {
           hostPid: window.pid, liveRef: self, deadline: deadline
         ).collect(root: window.el, window: window, web: false, manual: false,
           lazyWebWakeUntil: &lazyWebWakeUntil)
-        if let match = try uniqueMatch(in: tree) {
+        if let match = try lookup.candidate(
+          for: self, in: tree, parentDocument: base.document, document: window.document)
+        {
           pinDocument = true
           // Reads may suspend for AX IPC. Check the current window and the actual
           // element again: virtualized rows can reuse a handle with a new label.
@@ -233,16 +269,8 @@ struct LiveActionRef {
           guard ContinuousClock.now < deadline else { break }
           return (childRole == nil ? live : base, live, .element(match))
         }
-        if tree.truncated || tree.lazyWebPending {
-          lastError = RPCError(.actionFailed, "Incomplete AX tree; cannot verify a unique match.",
-            ["truncatedReasons": tree.truncation.rawValues, "visitedCount": tree.visitedCount])
-        } else {
-          lastError = tree.liveMatches.isEmpty
-            ? RPCError(.targetNotFound, "No matching element.")
-            : RPCError(.unsupportedAction, "Matching element is disabled.")
-        }
       } catch let error as RPCError where error.code == .targetNotFound || error.isTransientAXReadFailure {
-        lastError = error
+        lookup.error = error
       }
       try Task.checkCancellation()
       guard ContinuousClock.now < deadline else { break }
@@ -266,6 +294,7 @@ struct LiveActionRef {
       try await wake.wait(after: revision, until: min(deadline, .now + .milliseconds(150)))
     }
     try Task.checkCancellation()
+    let lastError = lookup.error
     throw RPCError(lastError.code, "Timed out resolving live ref. \(lastError.message)", lastError.details)
   }
 }

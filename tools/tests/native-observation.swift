@@ -1791,8 +1791,51 @@ import Carbon.HIToolbox
     let disabled = try ref.uniqueMatch(in: tree)
     let hovered = try selector(["role": "AXButton"], kind: "hover").uniqueMatch(in: tree)
     precondition(disabled == nil && hovered?.enabled == false)
+    // The final retry may run out of budget before visiting even the root.
+    var empty = tree
+    empty.liveMatches = []
+    var timeout = empty
+    timeout.truncation.record(.timeout)
+    var lookup = LiveActionRef.Lookup()
+    func check(
+      _ scan: Tree, _ expected: ErrorCode, parent: String? = "parent", document: String? = nil
+    ) throws {
+      let candidate = try lookup.candidate(for: ref, in: scan, parentDocument: parent, document: document)
+      precondition(candidate == nil && lookup.error.code == expected,
+        "Expected \(expected), got \(lookup.error.message)")
+    }
+    try check(timeout, .actionFailed)
+    try check(tree, .unsupportedAction)
+    try check(timeout, .unsupportedAction)
+    try check(empty, .targetNotFound)
+    try check(timeout, .targetNotFound)
+    var interrupted = tree
+    interrupted.truncation.record(.timeout)
+    try check(interrupted, .actionFailed)
+    try check(tree, .unsupportedAction)
+    try check(interrupted, .unsupportedAction)
+    interrupted.liveMatches = [element(pid, enabled: true)]
+    try check(interrupted, .actionFailed)
+    try check(tree, .unsupportedAction)
+    try check(timeout, .actionFailed, parent: "other")
+    try check(tree, .unsupportedAction)
+    try check(timeout, .actionFailed, document: "new")
+    try check(tree, .unsupportedAction)
+    lookup.error = RPCError(.targetNotFound, "Window unavailable.")
+    try check(timeout, .actionFailed)
+    var pending = timeout
+    pending.lazyWebPending = true
+    var unreadableTree = timeout
+    unreadableTree.truncation.record(.axError)
+    for scan in [pending, unreadableTree] {
+      try check(tree, .unsupportedAction)
+      try check(scan, .actionFailed)
+      try check(timeout, .actionFailed)
+    }
+    try check(tree, .unsupportedAction)
     tree.liveMatches = [element(pid, enabled: true)]
-    let enabled = try ref.uniqueMatch(in: tree)
+    let enabled = try lookup.candidate(for: ref, in: tree, parentDocument: "parent", document: nil)
+    precondition(lookup.error.code == .targetNotFound, "Late validation must not report disabled")
     precondition(enabled?.enabled == true && !tree.stopped)
     var partial = tree
     partial.truncation.record(.axError)
@@ -1802,7 +1845,9 @@ import Carbon.HIToolbox
     expectRPCError(.actionFailed, "cannot prove unique") { _ = try ref.uniqueMatch(in: partial) }
     tree.liveMatches.append(element(getppid(), enabled: true))
     precondition(tree.stopped)
-    expectRPCError(.ambiguousTarget, "two live matches") { _ = try ref.uniqueMatch(in: tree) }
+    expectRPCError(.ambiguousTarget, "two live matches") {
+      _ = try lookup.candidate(for: ref, in: tree, parentDocument: "parent", document: nil)
+    }
 
     let dispatch = ActionDispatch()
     dispatch.liveDeadline = .now
