@@ -379,6 +379,84 @@ nodeTest(
   },
 );
 
+nodeTest("text reads and targeted edits preserve UTF-16 ranges and occurrences", async () => {
+  const ref = { role: "AXTextArea" };
+  const ranges = [
+    { location: 0, length: 2 },
+    { location: 4, length: 2 },
+  ];
+  const find = { type: "find_text", ref, text: "🦉" };
+  const select = { ...find, type: "select_text" };
+  const read = { type: "read_text", ref: "e2" };
+  const replace = { type: "replace_text", ref, oldText: "🦉", newText: "" };
+  const input = {
+    snapshotId: "s",
+    actions: [
+      find,
+      { ...read, range: ranges[0] },
+      { ...select, occurrence: 2 },
+      { ...read, selectionOnly: true },
+      { ...replace, occurrence: "all" },
+    ],
+  };
+  const steps = [
+    { type: "find_text", matchCount: 2, ranges },
+    { type: "read_text", text: "🦉" },
+    { type: "select_text", selectedRange: ranges[1], verified: true },
+    { type: "read_text", text: "🦉" },
+    { type: "replace_text", replacedCount: 2, verified: true },
+  ];
+  const { session, calls } = fixture({ steps });
+  const result = assertStructured(await session.callTool("macuse_act", input));
+  assert.equal(result.isError, false);
+  assert.deepEqual(result.steps, steps);
+  assert.deepEqual(calls, [{ method: "act", params: { ...actionDefaults, ...input } }]);
+  for (const action of [
+    { ...read, range: { location: 0, length: 0 } },
+    { ...select, text: " " },
+    { ...select, occurrence: "last" },
+    { ...replace, occurrence: 1 },
+    { ...replace, occurrence: "last" },
+  ]) {
+    assert.deepEqual(validatedInput("macuse_act", { snapshotId: "s", action }).actions, [action]);
+  }
+});
+
+nodeTest("invalid text reads and occurrences refuse the entire batch before dispatch", async () => {
+  const { session, calls } = fixture({});
+  const read = { type: "read_text", ref: "e2" };
+  const find = { type: "find_text", ref: "e2", text: "." };
+  const select = { ...find, type: "select_text" };
+  const replace = { type: "replace_text", ref: "e2", oldText: ".", newText: "!" };
+  for (const invalid of [
+    { ...read, selectionOnly: true, range: { location: 0, length: 1 } },
+    { ...read, selectionOnly: false },
+    { ...read, range: { length: 1 } },
+    { ...read, range: { location: -1, length: 2 } },
+    { ...read, range: { location: 1.5, length: 1 } },
+    { ...read, range: { location: 0, length: 1.5 } },
+    { ...read, range: { location: Number.MAX_SAFE_INTEGER + 1, length: 1 } },
+    { ...find, text: "" },
+    { ...find, occurrence: 1 },
+    { ...find, ref: { ocr: "Notes" } },
+    { ...select, text: "" },
+    { ...select, occurrence: "all" },
+    { ...select, occurrence: 0 },
+    { ...select, occurrence: 1.5 },
+    { ...replace, occurrence: -1 },
+    { ...replace, occurrence: 1.5 },
+    { ...replace, occurrence: Number.MAX_SAFE_INTEGER + 1 },
+    { ...replace, occurrence: "first" },
+    { ...replace, occurrence: "2" },
+  ]) {
+    const input = { snapshotId: "s", actions: [press, invalid] };
+    const result = assertStructured(await session.callTool("macuse_act", input));
+    assert.equal(result.outcome, "not_dispatched", JSON.stringify(invalid));
+    assert.match(result.error?.message ?? "", /actions(?:\/1|\[1\])/u);
+  }
+  assert.deepEqual(calls, []);
+});
+
 nodeTest("a wait snapshot targets later live refs without becoming a batch snapshot", () => {
   const pinned = { kind: "window_present", snapshotId: "first" };
   const present = { kind: "window_present" };
@@ -2302,8 +2380,8 @@ nodeTest(
     assert.deepEqual(observe.inputSchema.properties.textRange, {
       type: "object",
       properties: {
-        location: { type: "integer", minimum: 0 },
-        length: { type: "integer", minimum: 0 },
+        location: { type: "number", multipleOf: 1, minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+        length: { type: "number", multipleOf: 1, minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
       },
       required: ["location", "length"],
       additionalProperties: false,
