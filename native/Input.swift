@@ -684,9 +684,24 @@ func secureSetValueVerificationError(
   }
 }
 
-private func performTextRead(_ kind: String, _ p: Object, ref: StoredElement) async throws -> Object {
-  let request = try TextRead(kind, p)
-  return try await AXWorker.run { try request.read(ref) }
+private func checkReadDeadline(_ deadline: DispatchTime?) throws {
+  if let deadline, DispatchTime.now() >= deadline {
+    throw RPCError(.actionFailed, "The request timed out while reading the element.")
+  }
+}
+
+private func performElementRead(
+  _ kind: String, _ p: Object, ref: StoredElement, deadline: DispatchTime?
+) async throws -> Object {
+  try await AXWorker.run {
+    try checkReadDeadline(deadline)
+    switch kind {
+    case "read_value": return ["value": try readScalarValue(ref)]
+    case "read_rows": return try readRows(p, table: ref, deadline: deadline)
+    case "read_text", "find_text": return try TextRead(kind, p).read(ref)
+    default: throw RPCError(.unsupportedAction, "Unsupported element read \(kind).")
+    }
+  }
 }
 
 @MainActor func performTextEdit(
@@ -981,7 +996,7 @@ func remoteViewDescription(role: String?, pid: pid_t) -> String {
 }
 @MainActor func dispatchSurfaceAction(
   _ kind: String, _ p: Object, _ item: SurfaceItem, _ dispatch: ActionDispatch,
-  toItem: SurfaceItem? = nil
+  toItem: SurfaceItem? = nil, requestDeadline: DispatchTime? = nil
 ) async throws -> Object {
   let ref = item.stored
   let el = ref.el
@@ -1003,14 +1018,12 @@ func remoteViewDescription(role: String?, pid: pid_t) -> String {
   case "scroll_to_visible":
     try dispatch.performAX(el, "AXScrollToVisible")
     return [:]
-  case "read_value":
-    return ["value": try readScalarValue(ref)]
+  case "read_value", "read_text", "find_text":
+    return try await performElementRead(kind, p, ref: ref, deadline: requestDeadline)
   case "set_checked":
     return try await performSetChecked(p, pid: item.owner.pid, ref: ref, write: dispatch.changeChecked)
   case "set_selected_text":
     return try await setSelectedText(p.string("text"), pid: item.owner.pid, ref: ref, dispatch: dispatch)
-  case "read_text", "find_text":
-    return try await performTextRead(kind, p, ref: ref)
   case "select_text", "replace_text":
     return try await performTextEdit(kind, p, pid: item.owner.pid, ref: ref, dispatch: dispatch)
   case "set_value":
@@ -2014,14 +2027,17 @@ private func resolveSelectedRows(
     try liveMatch == nil || kind == "select_rows"
     ? (p["snapshotId"] as? String).map { try store.get($0).requireWindow() } : nil
   if let w, liveMatch == nil { try prior?.validate(w) }
+  let snapshotReference: @Sendable (String) throws -> StoredElement = { key in
+    guard let prior, let w else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }
+    return try prior.resolve(p.string(key), w, enabledRequired: requiresEnabledElement(kind))
+  }
   func reference(_ key: String) throws -> StoredElement {
     if case .element(let liveElement) = liveMatch {
       onElement(liveElement.el)
       try dispatch.checkBeforeInput()
       return liveElement
     }
-    guard let prior, let w else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }
-    let entry = try prior.resolve(p.string(key), w, enabledRequired: requiresEnabledElement(kind))
+    let entry = try snapshotReference(key)
     onElement(entry.el)
     return entry
   }
@@ -2063,6 +2079,21 @@ private func resolveSelectedRows(
   default: break
   }
   guard let w else { throw RPCError(.invalidArgument, "Action needs an exact window target.") }
+  if isReadAction(kind) {
+    let ref: StoredElement
+    if liveMatch == nil {
+      // Snapshot validation traverses live AX parents. Arm settle watches back on
+      // the main actor only after validation, before reading the element.
+      ref = try await AXWorker.run {
+        try checkReadDeadline(requestDeadline)
+        return try snapshotReference("ref")
+      }
+      onElement(ref.el)
+    } else {
+      ref = try reference("ref")
+    }
+    return try await performElementRead(kind, p, ref: ref, deadline: requestDeadline)
+  }
   switch kind {
   case "switch_tab", "close_tab", "reload_tab":
     let index: Int? = try p["tabIndex"].map { _ in try p.integer("tabIndex") }
@@ -2110,8 +2141,6 @@ private func resolveSelectedRows(
         "\(error.message) The web element did not advertise AXPress. Use a background browser/CDP tool for a DOM click, or click with allowFocus: true if a focus change is authorized.",
         ["actions": advertised])
     }
-  case "read_value":
-    return ["value": try readScalarValue(reference("ref"))]
   case "set_checked":
     return try await performSetChecked(
       p, pid: w.pid, ref: reference("ref"), write: dispatch.changeChecked)
@@ -2126,8 +2155,6 @@ private func resolveSelectedRows(
     default:
       return try await performSetValue(p, pid: w.pid, ref: ref, dispatch: dispatch)
     }
-  case "read_text", "find_text":
-    return try await performTextRead(kind, p, ref: reference("ref"))
   case "select_text", "replace_text":
     return try await performTextEdit(kind, p, pid: w.pid, ref: reference("ref"), dispatch: dispatch)
   case "set_selected_range":
@@ -2137,9 +2164,6 @@ private func resolveSelectedRows(
     try await setSelectedRange(
       location: location, length: length, pid: w.pid, ref: ref, dispatch: dispatch)
     return ["selectedRange": ["location": location, "length": length]]
-  case "read_rows":
-    let tableRef = try reference("ref")
-    return try await AXWorker.run { try readRows(p, table: tableRef, deadline: requestDeadline) }
   case "select_rows":
     let tableRef = try reference("ref")
     guard let rowRefs = p["rowRefs"] as? [Any] else {
