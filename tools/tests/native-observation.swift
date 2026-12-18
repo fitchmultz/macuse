@@ -513,6 +513,7 @@ import Carbon.HIToolbox
     let snapB = store.retain(.window(windowB))
     let targetA: Object = ["windowId": 101, "pid": hostPid]
     let targetB: Object = ["windowId": 202, "pid": remotePid]
+    try checkRowActions(snapshot: windowA)
 
     // 1. Retained ref validation pre-dispatch: rootRef, cropRef, textRange.
     expectRPCError(.staleSnapshot, "missing rootRef") {
@@ -1512,7 +1513,6 @@ import Carbon.HIToolbox
     ] {
       expectInvalidArg({ _ = try selector(bad) }, "invalid live selector \(bad)")
     }
-    expectInvalidArg({ _ = try selector(["role": "AXTable"], kind: "select_rows") }, "row refs")
     let ref = try selector(["role": "AXButton", "text": "Save", "childRole": "AXSheet"])
     guard case .element(let exact) = ref.query else { preconditionFailure("Expected AX ref") }
     precondition(ref.childRole == kAXSheetRole && !exact.accepts(role: "AXStaticText"))
@@ -1627,6 +1627,56 @@ import Carbon.HIToolbox
     } catch is CancellationError {}
   }
 
+  private static func checkRowActions(snapshot: WindowSnapshot) throws {
+    let table = ["role": kAXTableRole]
+    let read: Object = ["type": "read_rows", "ref": table, "start": 0, "count": 1]
+    let select: Object = ["type": "select_rows", "ref": table, "rowRefs": [["text": "Staging"]]]
+    let reader = try LiveActionRef(read)!
+    let writer = try LiveActionRef(select)!
+    precondition(!reader.enabledRequired && writer.enabledRequired)
+    precondition(isPassiveStep("read_rows") && !isPassiveStep("select_rows"))
+    let next = ActionDispatch(following: [("read_rows", read), ("key", ["key": "return"])])
+    precondition(next.needsKeyboardRecipient)
+    let store = SnapshotStore()
+    func preflight(_ action: Object, prior: WindowSnapshot? = nil) throws {
+      let first: (String, Object) = ("click", ["x": 0, "y": 0])
+      _ = try GlobalAction.preflightTarget(
+        for: [first, (action.string("type"), action)], baseTarget: ["windowId": snapshot.windowId],
+        store: store, priorWindow: prior)
+    }
+    try preflight(read)
+    try preflight(select)
+    try preflight(["type": "select_rows", "ref": table, "rowRefs": []])
+    try preflight(["type": "read_rows", "ref": "e1"], prior: snapshot)
+    let mixed: [Any] = ["e2", ["text": "Prod", "matchMode": "prefix"]]
+    for ref: Any in ["e1", table] {
+      try preflight(["type": "select_rows", "ref": ref, "rowRefs": mixed], prior: snapshot)
+    }
+    for bad: Object in [
+      ["start": -1], ["count": 0], ["start": false], ["count": 1.5], ["ref": ""],
+      ["ref": 1], ["rowRefs": []], ["x": 0],
+    ] {
+      expectInvalidArg({ try preflight(read.merging(bad) { _, v in v }) }, "read_rows \(bad)")
+    }
+    for bad: Any in [
+      "e1", [false], [""], [Object()], [["text": ""]], [["text": 1]],
+      [["text": "A"], ["text": "B", "matchMode": "regex"]], [["text": "A", "role": kAXRowRole]],
+    ] {
+      var action = select
+      action["rowRefs"] = bad
+      expectInvalidArg({ try preflight(action) }, "select_rows \(bad)")
+    }
+    expectRPCError(.staleSnapshot, "mixed selectors still need a snapshot for row refs") {
+      try preflight(["type": "select_rows", "ref": table, "rowRefs": mixed])
+    }
+    expectRPCError(.staleSnapshot, "unknown row avoids earlier click") {
+      try preflight(["type": "select_rows", "ref": table, "rowRefs": ["e3"]], prior: snapshot)
+    }
+    for kind in ["read_rows", "select_rows"] {
+      expectInvalidArg({ _ = try LiveActionRef(["type": kind, "ref": ["ocr": "Staging"]]) }, kind)
+    }
+  }
+
   private static func checkVisualPointers() throws {
     let ocr = ["ocr": "Continue"]
     for kind in ["click", "hover", "mouse_down", "mouse_up", "scroll"] {
@@ -1691,6 +1741,24 @@ import Carbon.HIToolbox
       app: NativeApp(pid: pid), birth: try processBirthToken(pid: pid), el: el, id: 7, cg: nil,
       role: kAXWindowRole, title: "Browser", document: "about:blank", frame: nil,
       minimized: false, focused: false, main: true, parentWindowId: nil, parentEl: nil)
+    // A batch can expire between resolving the table and starting AXRows work.
+    var births = [pid_t: String?]()
+    let table = StoredElement(
+      el: el, role: kAXTableRole, enabled: true, secure: false, inWebArea: false,
+      hostPid: pid, remoteBirths: &births)
+    for kind in ["read_rows", "select_rows"] {
+      let dispatch = ActionDispatch()
+      var action: Object = ["type": kind, "ref": ["role": kAXTableRole], "allowFocus": false]
+      if kind == "select_rows" { action["rowRefs"] = [["text": "Staging"]] }
+      do {
+        _ = try await dispatchAction(
+          kind, action, window, SnapshotStore(), dispatch, liveMatch: .element(table),
+          requestDeadline: .now(), onElement: { _ in })
+        preconditionFailure("\(kind) ignored the expired request")
+      } catch let error as RPCError {
+        precondition(error.code == .actionFailed && error.axError == nil && !dispatch.sent)
+      }
+    }
     let ref = try LiveActionRef(["type": "press", "ref": ["text": "Reload"]])!
     var button = AXBatch(el, [])
     button.merge(AXBatch.identity + AXBatch.labels + [kAXValueAttribute, kAXChildrenAttribute], [

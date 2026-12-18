@@ -30,7 +30,7 @@ struct VisualPointer {
 }
 
 func requiresEnabledElement(_ kind: String) -> Bool {
-  kind != "hover" && kind != "read_text"
+  kind != "hover" && kind != "read_text" && kind != "read_rows"
 }
 
 /// A single window action can identify its element at execution time instead of
@@ -71,7 +71,7 @@ struct LiveActionRef {
       query = .ocr(text, try TextMatchMode(ref["matchMode"] ?? "exact"))
       return
     }
-    guard kind != "select_rows", kind != "drag",
+    guard kind != "drag",
       ref.keys.allSatisfy({ ["text", "role", "matchMode", "childRole"].contains($0) }),
       ref["role"] != nil || ref["text"] != nil
     else { throw RPCError(.invalidArgument, "A live ref needs role or text on a single-element action.") }

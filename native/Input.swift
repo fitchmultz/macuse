@@ -104,7 +104,7 @@ private func checkAX(_ rc: AXError, _ label: String) throws {
   throw RPCError(code, "\(label) returned AX error \(rc.rawValue).")
 }
 func isPassiveStep(_ kind: String) -> Bool {
-  kind == "sleep" || kind == "wait" || kind == "read_text"
+  kind == "sleep" || kind == "wait" || kind == "read_text" || kind == "read_rows"
 }
 
 private enum KeyboardStep {
@@ -1677,6 +1677,39 @@ enum GlobalAction: String {
     return false
   }
 
+  private static func preflightRows(
+    _ kind: String, _ action: Object, snapshot: WindowSnapshot?, flat: Bool
+  ) throws {
+    // Nested steps also carry batch fields injected by act. Legacy flat actions carry the target.
+    let common = ["type", "ref", "allowFocus", "snapshotId", "cwd", "displayId"]
+    let allowed = common + (kind == "read_rows" ? ["start", "count"] : ["rowRefs"])
+    guard flat || action.keys.allSatisfy(allowed.contains) else {
+      throw RPCError(.invalidArgument, "Unexpected field on \(kind).")
+    }
+    func checkSnapshotRef(_ raw: Any?) throws {
+      guard let ref = raw as? String, !ref.isEmpty else {
+        throw RPCError(.invalidArgument, "Expected a nonempty element ref.")
+      }
+      guard let snapshot else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }
+      _ = try snapshot.element(ref)
+    }
+    if !(action["ref"] is Object) { try checkSnapshotRef(action["ref"]) }
+    if kind == "read_rows" {
+      _ = try RowRange(action)
+      return
+    }
+    guard let refs = action["rowRefs"] as? [Any] else {
+      throw RPCError(.invalidArgument, "Expected an array of rowRefs.")
+    }
+    for ref in refs {
+      if let selector = ref as? Object {
+        _ = try RowSelector(selector)
+      } else {
+        try checkSnapshotRef(ref)
+      }
+    }
+  }
+
   static func preflightTarget(
     for actions: [(String, Object)], baseTarget: Object, store: SnapshotStore,
     priorWindow: WindowSnapshot? = nil
@@ -1693,6 +1726,9 @@ enum GlobalAction: String {
       }
       if action["ref"] is Object && !hasWindowTarget(result) {
         throw RPCError(.invalidArgument, "Live refs require a windowId, pid, app or window snapshot.")
+      }
+      if kind == "read_rows" || kind == "select_rows" {
+        try preflightRows(kind, action, snapshot: priorWindow, flat: baseTarget["action"] is String)
       }
       guard kind == Self.openURL.rawValue, action["windowId"] != nil else { return nil }
       let id: CGWindowID = try action.integer("windowId")
@@ -1785,6 +1821,36 @@ private func actionURL(_ p: Object) throws -> URL {
   return url
 }
 
+private func resolveSelectedRows(
+  _ refs: [Any], table: StoredElement, snapshot: WindowSnapshot?, window: NativeWindow,
+  deadline: DispatchTime?
+) throws -> [AXUIElement] {
+  let selectors = refs.compactMap { $0 as? Object }
+  let named = try resolveLiveRows(selectors, table: table, deadline: deadline)
+  if selectors.count == refs.count { return named }
+  guard let snapshot else { throw RPCError(.staleSnapshot, "Row refs require snapshotId.") }
+  // A live table in an attached sheet uses refs retained against its parent window.
+  let parent =
+    try window.parentEl == snapshot.windowElement
+    ? Discovery().resolveWindow(["windowId": snapshot.windowId, "pid": snapshot.pid]) : window
+  let members = (try readAX(table.el, kAXRowsAttribute) as? [AXUIElement]).map { Set($0) }
+  var matches = named.makeIterator()
+  return try refs.map { ref in
+    try Task.checkCancellation()
+    if let key = ref as? String {
+      let row = try snapshot.resolve(key, parent).el
+      guard members?.contains(row) ?? (row != table.el && isDescendant(row, of: table.el)) else {
+        throw RPCError(.targetChanged, "Row \(key) does not belong to the target table.")
+      }
+      return row
+    }
+    guard ref is Object, let row = matches.next() else {
+      throw RPCError(.invalidArgument, "Expected a row ref or text selector.")
+    }
+    return row
+  }
+}
+
 @MainActor func dispatchAction(
   _ kind: String, _ p: Object, _ w: NativeWindow?, _ store: SnapshotStore, _ dispatch: ActionDispatch,
   liveMatch: LiveActionRef.Match? = nil, keyboardChild: NativeWindow? = nil,
@@ -1812,9 +1878,10 @@ private func actionURL(_ p: Object) throws -> URL {
     result["ocrMatch"] = visual.match.json
     return result
   }
-  let prior = try liveMatch == nil
+  let prior =
+    try liveMatch == nil || kind == "select_rows"
     ? (p["snapshotId"] as? String).map { try store.get($0).requireWindow() } : nil
-  if let w { try prior?.validate(w) }
+  if let w, liveMatch == nil { try prior?.validate(w) }
   func reference(_ key: String) throws -> StoredElement {
     if case .element(let liveElement) = liveMatch {
       onElement(liveElement.el)
@@ -1936,19 +2003,20 @@ private func actionURL(_ p: Object) throws -> URL {
     try await setSelectedRange(
       location: location, length: length, pid: w.pid, ref: ref, dispatch: dispatch)
     return ["selectedRange": ["location": location, "length": length]]
+  case "read_rows":
+    let tableRef = try reference("ref")
+    return try await AXWorker.run { try readRows(p, table: tableRef, deadline: requestDeadline) }
   case "select_rows":
     let tableRef = try reference("ref")
-    guard let prior else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }
-    guard let rowRefs = p["rowRefs"] as? [String], rowRefs.allSatisfy({ !$0.isEmpty }) else {
-      throw RPCError(.invalidArgument, "Expected rowRefs array of non-empty element refs.")
+    guard let rowRefs = p["rowRefs"] as? [Any] else {
+      throw RPCError(.invalidArgument, "Expected an array of rowRefs.")
     }
-    var rows = [AXUIElement]()
-    rows.reserveCapacity(rowRefs.count)
-    for rowRef in rowRefs {
-      let entry = try prior.resolve(rowRef, w)
-      onElement(entry.el)
-      rows.append(entry.el)
+    // Resolve the entire replacement before either the container write or any per-row toggle.
+    let rows = try await AXWorker.run {
+      try resolveSelectedRows(
+        rowRefs, table: tableRef, snapshot: prior, window: w, deadline: requestDeadline)
     }
+    for row in rows { onElement(row) }
     let expectedSet = Set(rows)
     let rowNotifications = [
       kAXSelectedRowsChangedNotification, kAXSelectedChildrenChangedNotification,
