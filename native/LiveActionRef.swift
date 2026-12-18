@@ -67,7 +67,7 @@ struct VisualPointer {
 }
 
 func requiresEnabledElement(_ kind: String) -> Bool {
-  kind != "hover" && kind != "read_text" && kind != "read_rows"
+  kind != "hover" && !isReadAction(kind)
 }
 
 func isAXTableRole(_ role: String) -> Bool {

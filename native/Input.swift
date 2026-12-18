@@ -104,7 +104,7 @@ private func checkAX(_ rc: AXError, _ label: String) throws {
   throw RPCError(code, "\(label) returned AX error \(rc.rawValue).")
 }
 func isPassiveStep(_ kind: String) -> Bool {
-  kind == "sleep" || kind == "wait" || kind == "read_text" || kind == "read_rows"
+  kind == "sleep" || kind == "wait" || isReadAction(kind)
 }
 
 private enum KeyboardStep {
@@ -180,6 +180,15 @@ final class ActionDispatch {
     try checkAX(AXUIElementPerformAction(el, name as CFString), name)
   }
 
+  func changeChecked(_ el: AXUIElement, _ checked: Bool) throws {
+    // Standard checkboxes own their state and send their action on AXPress.
+    if actionNames(el).contains(kAXPressAction) {
+      try performAX(el, kAXPressAction)
+    } else {
+      try setAX(el, kAXValueAttribute, checked ? kCFBooleanTrue : kCFBooleanFalse)
+    }
+  }
+
   let needsKeyboardRecipient: Bool
 
   init(following actions: ArraySlice<(String, Object)> = []) {
@@ -188,6 +197,71 @@ final class ActionDispatch {
     needsKeyboardRecipient = next == .dependent
   }
 }
+
+func nonsecureRole(
+  _ ref: StoredElement, readAttribute: (AXUIElement, String) throws -> CFTypeRef? = readAX
+) throws -> (role: String, subrole: String?) {
+  guard !ref.secure, let role = try readAttribute(ref.el, kAXRoleAttribute) as? String else {
+    throw RPCError(.permissionDenied, "Cannot confirm the field is nonsecure.")
+  }
+  let subrole = try readAttribute(ref.el, kAXSubroleAttribute) as? String
+  guard !isSecureAXRole(role, subrole) else {
+    throw RPCError(.permissionDenied, "Cannot confirm the field is nonsecure.")
+  }
+  return (role, subrole)
+}
+
+func readScalarValue(
+  _ ref: StoredElement, readAttribute: (AXUIElement, String) throws -> CFTypeRef? = readAX
+) throws -> Any {
+  _ = try nonsecureRole(ref, readAttribute: readAttribute)
+  let raw = try readAttribute(ref.el, kAXValueAttribute)
+  if let text = raw as? String { return text }
+  if let number = raw as? NSNumber, number.doubleValue.isFinite { return number }
+  throw RPCError(.unsupportedAction, "AXValue is not a string, boolean or finite number.")
+}
+
+@MainActor func performSetChecked(
+  _ p: Object, pid: pid_t, ref: StoredElement,
+  readAttribute: (AXUIElement, String) throws -> CFTypeRef? = readAX,
+  write: (AXUIElement, Bool) throws -> Void
+) async throws -> Object {
+  guard p["checked"] != nil else {
+    throw RPCError(.invalidArgument, "Expected a boolean for checked.")
+  }
+  let requested = try p.flag("checked")
+  func current() throws -> Bool {
+    let (role, subrole) = try nonsecureRole(ref, readAttribute: readAttribute)
+    guard role == kAXCheckBoxRole || role == kAXSwitchSubrole
+      || subrole == kAXSwitchSubrole || subrole == kAXToggleSubrole
+    else { throw RPCError(.unsupportedAction, "Expected a checkbox or switch.") }
+    let raw = try readAttribute(ref.el, kAXValueAttribute)
+    if let number = raw as? NSNumber {
+      if number == 0 { return false }
+      if number == 1 { return true }
+    }
+    // NSAccessibilitySwitch also permits string values; never treat mixed as off.
+    switch (raw as? String)?.lowercased() {
+    case "0", "false", "off": return false
+    case "1", "true", "on": return true
+    default: throw RPCError(.unsupportedAction, "AXValue does not expose an on/off state.")
+    }
+  }
+  let result: Object = ["checked": requested, "verified": true]
+  if try current() == requested { return result }
+  let verified = try await writeAndVerifyAX(
+    pid: pid, element: ref.el, waitForReadback: true, notifications: [kAXValueChangedNotification],
+    write: {
+      // Recheck after installing the observer: a stale press would undo the requested state.
+      if try current() != requested { try write(ref.el, requested) }
+    },
+    matches: { (try? current()) == requested })
+  guard verified else {
+    throw RPCError(.verificationFailed, "Could not verify checked: \(requested).")
+  }
+  return result
+}
+
 func sameValue(_ a: Any?, _ b: Any?) -> Bool {
   if let x = a as? String, let y = b as? String { return x.utf16.elementsEqual(y.utf16) }
   if let x = a as? NSNumber, let y = b as? NSNumber {
@@ -959,6 +1033,10 @@ func remoteViewDescription(role: String?, pid: pid_t) -> String {
   case "scroll_to_visible":
     try dispatch.performAX(el, "AXScrollToVisible")
     return [:]
+  case "read_value":
+    return ["value": try readScalarValue(ref)]
+  case "set_checked":
+    return try await performSetChecked(p, pid: item.owner.pid, ref: ref, write: dispatch.changeChecked)
   case "set_selected_text":
     return try await setSelectedText(p.string("text"), pid: item.owner.pid, ref: ref, dispatch: dispatch)
   case "read_text":
@@ -2043,6 +2121,11 @@ private func resolveSelectedRows(
         "\(error.message) The web element did not advertise AXPress. Use a background browser/CDP tool for a DOM click, or click with allowFocus: true if a focus change is authorized.",
         ["actions": advertised])
     }
+  case "read_value":
+    return ["value": try readScalarValue(reference("ref"))]
+  case "set_checked":
+    return try await performSetChecked(
+      p, pid: w.pid, ref: reference("ref"), write: dispatch.changeChecked)
   case "set_value", "set_selected_text", "focus_element", "scroll_to_visible":
     let ref = try reference("ref")
     let el = ref.el

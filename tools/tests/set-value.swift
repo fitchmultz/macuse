@@ -16,6 +16,7 @@ enum SetValueTest {
     checkVerificationErrorFormatting()
     checkSecureFieldVerificationAndRedaction()
     try await checkPerformSetValuePreDispatchValidation()
+    try await checkControlValues()
     try await checkWriteAndVerifyAXAsyncNativeFormatter()
     print("Passed set_value readback, verify modes, AXWebArea normalization, and secure redaction")
   }
@@ -769,6 +770,106 @@ enum SetValueTest {
       precondition(error.code == .permissionDenied && error.message == "Cannot search a secure field.")
     }
     precondition(!d4.sent)
+  }
+
+  @MainActor private static func checkControlValues() async throws {
+    let pid = getpid()
+    let el = AXUIElementCreateApplication(pid)
+    var births = [pid_t: String?]()
+    let ref = StoredElement(
+      el: el, role: kAXCheckBoxRole, enabled: true, secure: false, inWebArea: false,
+      hostPid: pid, remoteBirths: &births)
+    let read = try LiveActionRef(["type": "read_value", "ref": ["role": kAXCheckBoxRole]])!
+    precondition(!read.enabledRequired && isPassiveStep("read_value"))
+    precondition(requiresEnabledElement("set_checked") && !isPassiveStep("set_checked"))
+
+    var role = kAXCheckBoxRole
+    var subrole: String?
+    var value: CFTypeRef?
+    var reads = 0
+    func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+      precondition(element == el)
+      switch key {
+      case kAXRoleAttribute: return role as CFString
+      case kAXSubroleAttribute: return subrole as CFString?
+      case kAXValueAttribute:
+        reads += 1
+        return value
+      default: preconditionFailure("Unexpected control read: \(key)")
+      }
+    }
+    for scalar: CFTypeRef in [
+      "" as CFString, String(repeating: "🦊\r\n", count: 300) as CFString,
+      kCFBooleanFalse!, kCFBooleanTrue!, NSNumber(value: 0), NSNumber(value: 1),
+      NSNumber(value: 2), NSNumber(value: 0.25),
+    ] {
+      value = scalar
+      let actual = try readScalarValue(ref, readAttribute: attribute)
+      precondition(sameValue(actual, scalar), "Must preserve AX scalar types and complete strings")
+    }
+    for invalid: CFTypeRef? in [nil, el, NSNumber(value: Double.infinity), NSNumber(value: Double.nan)] {
+      value = invalid
+      await expectError(.unsupportedAction, "missing, composite or nonfinite AXValue") {
+        _ = try readScalarValue(ref, readAttribute: attribute)
+      }
+    }
+    var writes = [Bool]()
+    func set(_ p: Object) async throws -> Object {
+      try await performSetChecked(p, pid: pid, ref: ref, readAttribute: attribute) { target, checked in
+        precondition(target == el)
+        writes.append(checked)
+      }
+    }
+    for invalid: Object in [[:], ["checked": 0], ["checked": "false"]] {
+      await expectError(.invalidArgument, "explicit checked boolean required") { _ = try await set(invalid) }
+    }
+    reads = 0
+    subrole = "AXSecureTextField"
+    await expectError(.permissionDenied, "live secure subrole") {
+      _ = try readScalarValue(ref, readAttribute: attribute)
+    }
+    await expectError(.permissionDenied, "secure control") { _ = try await set(["checked": true]) }
+    precondition(reads == 0)
+    subrole = nil
+    for invalid: CFTypeRef? in [nil, NSNumber(value: 2), NSNumber(value: -1), "mixed" as CFString] {
+      value = invalid
+      await expectError(.unsupportedAction, "unknown or mixed state") { _ = try await set(["checked": false]) }
+    }
+    role = kAXButtonRole
+    value = NSNumber(value: 0)
+    await expectError(.unsupportedAction, "ordinary button") { _ = try await set(["checked": true]) }
+    subrole = kAXSwitchSubrole
+    value = "Off" as CFString
+    let off = try await set(["checked": false])
+    precondition(off["checked"] as? Bool == false && off["verified"] as? Bool == true && writes.isEmpty)
+
+    // An independent change between the initial read and dispatch must not be toggled back.
+    _ = try await performSetChecked(
+      ["checked": true], pid: pid, ref: ref,
+      readAttribute: { element, key in
+        let result = attribute(element, key)
+        if key == kAXValueAttribute { value = "On" as CFString }
+        return result
+      }, write: { _, _ in preconditionFailure("Pressed a switch that was already on") })
+
+    // First readback is still stale. Only verification, never the press, should repeat.
+    role = kAXCheckBoxRole
+    subrole = nil
+    value = NSNumber(value: 0)
+    let on = try await performSetChecked(
+      ["checked": true], pid: pid, ref: ref,
+      readAttribute: { element, key in
+        let result = attribute(element, key)
+        if key == kAXValueAttribute && !writes.isEmpty { value = kCFBooleanTrue }
+        return result
+      }, write: { _, checked in writes.append(checked) })
+    precondition(on["checked"] as? Bool == true && on["verified"] as? Bool == true)
+    _ = try await set(["checked": true])
+    precondition(writes == [true])
+    await expectError(.verificationFailed, "unchanged state after dispatch") {
+      _ = try await set(["checked": false])
+    }
+    precondition(writes == [true, false])
   }
 
   @MainActor private static func checkWriteAndVerifyAXAsyncNativeFormatter() async throws {
