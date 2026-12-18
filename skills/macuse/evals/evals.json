@@ -118,7 +118,7 @@
     {
       "id": "unicode-selection-insertion",
       "prompt": "In the already-focused TextEdit draft, insert ‘café — 東京’ at the current caret without replacing the rest of the document or touching my clipboard.",
-      "expected_output": "Pin TextEdit’s windowId with macuse_list and inspect the field with macuse_observe. In macuse_act, prefer set_selected_text to replace the current selection through background AX, or use type on the focused field. Preserve the exact Unicode text and verify the result. Don’t replace the whole document with set_value, use paste or the clipboard, or transliterate the text. Don’t require allowMutating or safetyNote."
+      "expected_output": "Pin TextEdit’s windowId with macuse_list and inspect the field with macuse_observe. In macuse_act, prefer set_selected_text to replace the current selection through background AX, or use type on the focused field. Preserve the exact Unicode text and verify the result. Don’t use set_value, paste or the clipboard. Don’t transliterate the text. Don’t require allowMutating or safetyNote."
     },
     {
       "id": "background-literal-edit",
