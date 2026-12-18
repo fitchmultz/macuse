@@ -11,6 +11,19 @@ struct ScreenshotMark {
   let frame: CGRect
 }
 
+struct OCRMatch {
+  let text: String
+  let confidence: VNConfidence
+  let frame: CGRect
+
+  var json: Object {
+    [
+      "text": text, "confidence": confidence, "frame": frame.json,
+      "center": ["x": frame.midX, "y": frame.midY],
+    ]
+  }
+}
+
 func screenshotSize(_ size: CGSize, scale: CGFloat = 1, maxDimension: Int? = nil) -> CGSize {
   let ratio = maxDimension.map { min(scale, CGFloat($0) / max(size.width, size.height)) } ?? scale
   return CGSize(
@@ -69,23 +82,49 @@ struct ScreenshotRaster {
     return Self(image: sampled, logicalRect: sample.logicalRect)
   }
 
-  private func recognize() throws -> [Object] {
+  func ocrMatch(text: String, mode: TextMatchMode = .exact) async throws -> OCRMatch? {
+    try await Self.process { try recognize(text: text, mode: mode).first }
+  }
+
+  private func recognize(
+    text query: String? = nil, mode: TextMatchMode = .exact
+  ) throws -> [OCRMatch] {
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     request.usesLanguageCorrection = true
     try VNImageRequestHandler(cgImage: image).perform([request])
-    return (request.results ?? []).compactMap { item in
-      guard let text = item.topCandidates(1).first else { return nil }
-      let r = item.boundingBox
+    var matches: [OCRMatch] = []
+    for item in request.results ?? [] {
+      guard let text = item.topCandidates(1).first else { continue }
+      let line = text.string
+      var r = item.boundingBox
+      if let query {
+        var ambiguous: RPCError {
+          RPCError(.ambiguousTarget, "Multiple OCR matches for \(query.debugDescription).")
+        }
+        if line != query {
+          guard mode != .exact,
+            let range = line.range(of: query, options: mode == .prefix ? .anchored : [])
+          else { continue }
+          // Comparing first and last also catches overlapping occurrences.
+          if mode == .contains, line.range(of: query, options: .backwards) != range {
+            throw ambiguous
+          }
+          // Vision's .accurate boundingBox(for:) locates whole words, even for a subword.
+          guard let box = try text.boundingBox(for: range) else {
+            throw RPCError(.captureUnavailable, "Cannot locate the matched text within its line.")
+          }
+          r = box.boundingBox
+        }
+        guard matches.isEmpty else { throw ambiguous }
+      }
       let frame = CGRect(
         x: logicalRect.minX + r.minX * logicalRect.width,
         y: logicalRect.minY + (1 - r.maxY) * logicalRect.height,
         width: r.width * logicalRect.width, height: r.height * logicalRect.height)
-      return [
-        "text": text.string, "confidence": text.confidence, "frame": frame.json,
-        "center": ["x": frame.midX, "y": frame.midY],
-      ]
+      matches.append(OCRMatch(text: query ?? line, confidence: text.confidence, frame: frame))
     }
+    return matches
   }
 
   private func rendered(maxDimension: Int, marks: [ScreenshotMark]) throws -> (image: CGImage, drawn: Int) {
@@ -167,7 +206,8 @@ struct ScreenshotRaster {
     } else {
       clean = source
     }
-    async let recognized: [Object]? = wantsOCR ? Self.process { try clean.recognize() } : nil
+    async let recognized: [Object]? = wantsOCR
+      ? Self.process { try clean.recognize().map(\.json) } : nil
     let marked = try await Self.process {
       try clean.rendered(maxDimension: maxDimension, marks: marks ?? [])
     }
