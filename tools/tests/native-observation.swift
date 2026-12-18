@@ -2227,7 +2227,8 @@ import Carbon.HIToolbox
   private static func checkLiveCrops() throws {
     let store = SnapshotStore()
     let ref: Object = [
-      "text": "Show", "within": ["role": kAXRowRole, "text": "Berlin", "matchMode": "prefix"],
+      "role": kAXButtonRole, "text": "Show",
+      "within": ["role": kAXRowRole, "text": "Berlin", "matchMode": "prefix"],
     ]
     let target: Object = ["windowId": 7]
     let p: Object = ["observeOptions": ["cropRef": ref], "observeAfter": false]
@@ -2240,11 +2241,39 @@ import Carbon.HIToolbox
       topParams: ["snapshotId": "action-only"], target: target, surface: nil, priorWindow: nil)
     let prior = try windowReferenceSnapshot(obs, store, baseline: nil)
     precondition(prior == nil && obs["snapshotId"] == nil && obs["includeAx"] as? Bool == false)
-    guard case .live(let selector) = try ObserveGeometry(obs).cropRef,
+    guard case .live(let selector, false) = try ObserveGeometry(obs).cropRef,
       case .element(let predicate) = selector.query
     else { preconditionFailure("Expected live AX crop") }
     precondition(!selector.enabledRequired && predicate.matchMode == .exact)
     precondition(selector.within?.text == "Berlin" && selector.within?.matchMode == .prefix)
+    var manual = obs
+    manual["enableManualAX"] = true
+    guard case .live(_, true) = try ObserveGeometry(manual).cropRef else {
+      preconditionFailure("Crop-only observations must honor manual AX")
+    }
+    manual["includeAx"] = true
+    guard case .live(_, false) = try ObserveGeometry(manual).cropRef else {
+      preconditionFailure("The AX projection already requested manual accessibility")
+    }
+
+    // A completed miss is final, unlike an action lookup that can wait for the next AX event.
+    var tree = try Tree(
+      projection: AXProjection([:]), focused: nil, menu: false, renderLines: false,
+      markWindow: nil, hostPid: getpid(), liveRef: selector)
+    let root = AXUIElementCreateApplication(getpid())
+    var attrs = AXBatch(root, [])
+    attrs.merge(AXBatch.identity + [kAXChildrenAttribute], [
+      kAXWindowRole as CFString, kCFNull!, [] as CFArray,
+    ])
+    tree.cachedPrefix[root] = attrs
+    tree.walk(root, depth: 0, indent: 0, web: false)
+    precondition(tree.visitedCount == 1 && !tree.truncated)
+    expectRPCError(.targetNotFound, "completed crop miss") { _ = try selector.cropMatch(in: tree) }
+    tree.lazyWebPending = true
+    expectRPCError(.actionFailed, "unloaded web area") { _ = try selector.cropMatch(in: tree) }
+    tree.lazyWebPending = false
+    tree.truncation.record(.timeout)
+    expectRPCError(.actionFailed, "incomplete crop scan") { _ = try selector.cropMatch(in: tree) }
     for bad: Object in [
       [:], ["text": ""], ["role": kAXButtonRole, "matchMode": "prefix"],
       ["ocr": "Show"], ["text": "Show", "childRole": kAXSheetRole],

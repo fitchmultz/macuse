@@ -3136,15 +3136,40 @@ func resolveWindowReferences(
 }
 
 extension LiveActionRef {
-  @MainActor func cropBounds(in w: NativeWindow, requestDeadline: DispatchTime?) async throws -> CGRect {
+  // A crop observes the current tree. Never hold a read lease waiting for the
+  // element to appear; incomplete scans still cannot prove absence or uniqueness.
+  func cropMatch(in tree: Tree) throws -> StoredElement {
+    var lookup = Lookup()
+    guard let match = try lookup.candidate(for: self, in: tree, parentDocument: nil, document: nil)
+    else { throw lookup.error }
+    return match
+  }
+
+  @MainActor func cropBounds(
+    in w: NativeWindow, manual: Bool, requestDeadline: DispatchTime?
+  ) async throws -> CGRect {
     guard let id = w.id else { throw RPCError(.targetChanged, "No verified window ID.") }
     let deadline = try browserScanDeadline(from: requestDeadline) ?? observeScanDeadline([:])
-    let found = try await resolve(
-      target: ["windowId": id, "pid": w.pid], pinned: w, prior: nil, deadline: deadline)
-    guard sameOCRWindow(found.window, w), case .element(let entry) = found.match else {
-      throw RPCError(.targetChanged, "Window, document or bounds changed while resolving cropRef.")
+    var lazyWebWakeUntil: ContinuousClock.Instant?
+    var scan = try await Tree(
+      projection: AXProjection([:], defaultFilteredDepth: true), focused: nil, menu: false,
+      renderLines: false, markWindow: nil, hostPid: w.pid, liveRef: self, deadline: deadline
+    ).collect(root: w.el, window: w, web: false, manual: manual, lazyWebWakeUntil: &lazyWebWakeUntil)
+    if ContinuousClock.now >= deadline { scan.truncation.record(.timeout) }
+    let entry = try cropMatch(in: scan)
+    return try await AXWorker.run {
+      let live = try Discovery().resolveWindow(["windowId": id, "pid": w.pid])
+      guard sameOCRWindow(live, w) else {
+        throw RPCError(.targetChanged, "Window, document or bounds changed while resolving cropRef.")
+      }
+      try WindowSnapshot.validateElement(
+        entry, live, enabledRequired: false, selector: self, deadline: deadline)
+      let bounds = try entry.cropBounds(in: live)
+      guard ContinuousClock.now < deadline else {
+        throw RPCError(.actionFailed, "Timed out verifying cropRef bounds.")
+      }
+      return bounds
     }
-    return try await AXWorker.run { try entry.cropBounds(in: w) }
   }
 }
 
@@ -3225,7 +3250,7 @@ func readTextSlice(
 struct ObserveGeometry {
   enum CropRef {
     case retained(String)
-    case live(LiveActionRef)
+    case live(LiveActionRef, manual: Bool)
   }
   let cropRef: CropRef?, cropRect: CGRect?, annotate: Bool
   var retainedCropRef: String? {
@@ -3235,7 +3260,11 @@ struct ObserveGeometry {
 
   init(_ p: Object) throws {
     cropRef = try p["cropRef"].map { raw in
-      if let selector = raw as? Object { return .live(try LiveActionRef(cropRef: selector)) }
+      if let selector = raw as? Object {
+        // A requested AX projection already enables manual AX before capture.
+        let manual = try !p.flag("includeAx", true) && p.flag("enableManualAX")
+        return .live(try LiveActionRef(cropRef: selector), manual: manual)
+      }
       return .retained(try p.string("cropRef"))
     }
     cropRect = try p["cropRect"].map { raw in

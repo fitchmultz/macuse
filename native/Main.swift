@@ -88,8 +88,8 @@ import Darwin
     if wantScreenshot {
       // Measure live elements after the batch and any AX projection, right before capture.
       let bounds: CGRect?
-      if case .live(let selector) = geometry?.cropRef {
-        bounds = try await selector.cropBounds(in: w, requestDeadline: requestDeadline)
+      if case .live(let selector, let manual) = geometry?.cropRef {
+        bounds = try await selector.cropBounds(in: w, manual: manual, requestDeadline: requestDeadline)
       } else {
         bounds = crop
       }
