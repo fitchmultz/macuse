@@ -432,8 +432,11 @@ async function checkDiscovery(dir, results, prefix) {
     .map((line) => line.slice(`tools.${prefix}`.length));
   const declarations = `${[...types].join("\n")}\ndeclare const tools: {\n${signatures.join("\n")}\n};`;
   // Unknown inputs accept every example below. Catch exhausted $ref expansions
-  // separately; set_value and wait intentionally accept an untyped value.
-  assert.deepEqual(declarations.match(/\b(?!value\b)\w+\??: (?:Array<)?unknown\b/gu), null);
+  // separately; set_value and wait accept arbitrary values, page_eval returns arbitrary JSON.
+  assert.deepEqual(
+    declarations.match(/\b(?!(?:value|result)\b)\w+\??: (?:Array<)?unknown\b/gu),
+    null,
+  );
   const data = prefix === "" ? "" : ".structuredContent!";
   const source = `
     ${declarations}
@@ -499,6 +502,14 @@ async function checkDiscovery(dir, results, prefix) {
     step.observation?.ocrMatchCount satisfies number | undefined;
     step.matchedIndex satisfies number | undefined;
     step.timedOut satisfies boolean | undefined;
+    const page = (await tools.macuse_act({
+      browserId: "profile", tabId: "175", actions: [
+        { type: "page_fill", target: { role: "textbox", name: "Filter" }, value: "Active" },
+        { type: "page_wait", text: "Ready" },
+        { type: "page_eval", expression: "({ title: document.title })" },
+      ]
+    }))${data};
+    ({ title: "Fixture" }) satisfies typeof page.steps[number]["result"];
     tools.macuse_list({ query: "Fixture", matchMode: "contains" });
     const observed = (await tools.macuse_observe({ ...target, cropRef: ref, ocr: "text" }))${data};
     tools.macuse_wait({ ...target, condition: painted, ocr: "text", intervalMs: 100 });
