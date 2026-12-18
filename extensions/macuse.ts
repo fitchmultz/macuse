@@ -15,7 +15,14 @@ import {
 } from "../lib/pi-images.mjs";
 import type { MacuseResult, MacuseSession } from "../lib/macuse-session.mjs";
 import { renderersForTool } from "./macuse-renderers.ts";
-import { isRecord, sanitizeInlineText, sanitizeMultilineText } from "./macuse-render-utils.ts";
+import {
+  arrayField,
+  booleanField,
+  isRecord,
+  recordField,
+  sanitizeInlineText,
+  stringField,
+} from "./macuse-render-utils.ts";
 
 type AgentMessage = MessageEndEvent["message"];
 
@@ -361,50 +368,181 @@ const createRuntime = (): MacuseRuntime => {
   };
 };
 
+const accessRequests = {
+  "Mac apps": { promptAccessibility: true },
+  "Screenshots and OCR": { promptScreenCapture: true },
+  Safari: { app: "com.apple.Safari", promptAutomation: true },
+};
+
+const setupSafari = (
+  ui: ExtensionContext["ui"],
+  permissions: Record<string, unknown> | undefined,
+): void => {
+  const safari = arrayField(permissions, "automation")
+    .filter(isRecord)
+    .find((entry) => entry.bundleId === accessRequests.Safari.app);
+  const status = safari?.status;
+  const failure = stringField(recordField(permissions, "automationError"), "message");
+  let state = "unavailable";
+  if (status === "granted" || status === "denied") {
+    state = status;
+  } else if (status === "not_determined") {
+    state = "awaiting permission";
+  }
+  const lines = [`Safari Automation: ${state}`];
+  if (failure !== undefined) {
+    lines.push(sanitizeInlineText(failure));
+  }
+  if (status !== "granted") {
+    lines.push(
+      "Enable Safari in System Settings → Privacy & Security → Automation → Macuse Helper.",
+    );
+  }
+  lines.push(
+    "In Safari → Settings → Advanced, turn on Show features for web developers.",
+    "Then in Settings → Developer, turn on Allow JavaScript from Apple Events.",
+  );
+  ui.notify(lines.join("\n"), status === "granted" ? "info" : "warning");
+};
+
+const setupAccess = async (
+  session: MacuseSession,
+  ui: ExtensionContext["ui"],
+  choice: keyof typeof accessRequests,
+): Promise<void> => {
+  const { structuredContent } = await session.callTool("macuse_list", {
+    includeWindows: false,
+    includeApps: false,
+    ...accessRequests[choice],
+  });
+  const { error } = structuredContent;
+  if (error !== null) {
+    if (choice === "Safari" && error.code === "target_not_found") {
+      ui.notify("Open Safari, then choose Safari in /macuse-setup.", "warning");
+    } else {
+      ui.notify(sanitizeInlineText(error.message), "error");
+    }
+    return;
+  }
+  const permissions = recordField(structuredContent, "permissions");
+  if (choice === "Safari") {
+    setupSafari(ui, permissions);
+    return;
+  }
+  const apps = choice === "Mac apps";
+  const name = apps ? "Accessibility" : "Screen Recording";
+  if (booleanField(permissions, apps ? "accessibility" : "screenCapture") === true) {
+    ui.notify(`${name}: granted`, "info");
+    return;
+  }
+  const pane = apps ? name : "Screen & System Audio Recording";
+  ui.notify(`Enable Macuse Helper in System Settings → Privacy & Security → ${pane}.`, "warning");
+};
+
+const setup = async (runtime: MacuseRuntime, ctx: ExtensionContext): Promise<void> => {
+  if (!ctx.hasUI) {
+    return;
+  }
+  const { ui } = ctx;
+  const choice = await ui.select("What would you like to set up in Macuse?", [
+    "Mac apps",
+    "Screenshots and OCR",
+    "Chrome",
+    "Brave",
+    "Safari",
+  ]);
+  if (choice === undefined) {
+    return;
+  }
+  try {
+    if (choice === "Chrome" || choice === "Brave") {
+      const { installBrowserHost } = await import("../lib/browser-install.mjs");
+      const directory = await installBrowserHost();
+      ui.notify(
+        `Once per ${choice} profile, open ${choice.toLowerCase()}://extensions.\n` +
+          "Turn on Developer mode and choose Load unpacked.\n" +
+          "Press Cmd-Shift-G, paste this path, press Return and select the folder:\n" +
+          sanitizeInlineText(directory),
+        "info",
+      );
+    } else if (choice === "Mac apps" || choice === "Screenshots and OCR" || choice === "Safari") {
+      await setupAccess(await runtime.getSession(), ui, choice);
+    }
+  } catch (error) {
+    ui.notify(sanitizeInlineText(error instanceof Error ? error.message : String(error)), "error");
+  }
+};
+
+const connectionStatus = (status: ReturnType<MacuseRuntime["status"]>): string => {
+  if (status === undefined) {
+    return "Macuse is idle. Pi connects to Macuse Helper on first use.";
+  }
+  const { running, activeRequests, transport, sharedDaemon, pid, signingMode, bundlePath } =
+    status.native;
+  const details = [];
+  if (transport !== undefined) {
+    details.push(`${sharedDaemon === true ? "shared" : "isolated"} ${transport}`);
+  }
+  if (pid !== undefined) {
+    details.push(`PID ${pid}`);
+  }
+  const connection = details.length === 0 ? "" : ` (${details.join(", ")})`;
+  const lines = [
+    `Macuse Helper: ${running ? "connected" : "disconnected"}${connection} · Active requests: ${activeRequests}`,
+  ];
+  if (signingMode !== undefined) {
+    lines.push(`Signing: ${sanitizeInlineText(signingMode)}`);
+  }
+  if (bundlePath !== undefined) {
+    lines.push(sanitizeInlineText(bundlePath));
+  }
+  return lines.join("\n");
+};
+
 const registerCommands = (pi: ExtensionAPI, runtime: MacuseRuntime): void => {
+  pi.registerCommand("macuse-setup", {
+    description: "Set up Mac apps, screenshots or browser access",
+    handler: (_args, ctx) => setup(runtime, ctx),
+  });
   pi.registerCommand("macuse-status", {
-    description: "Show the Macuse Helper status without starting it",
+    description: "Check this session’s connection to Macuse Helper without starting it",
     handler: async (_args, ctx) => {
       if (ctx.hasUI) {
-        const status = runtime.status();
-        const text =
-          status === undefined
-            ? "macuse is stopped; starts on first tool call."
-            : sanitizeInlineText(JSON.stringify(status));
-        ctx.ui.notify(text, "info");
+        ctx.ui.notify(connectionStatus(runtime.status()), "info");
       }
     },
   });
   pi.registerCommand("macuse-stop", {
-    description: "Stop this session’s Macuse Helper; application state is unchanged",
+    description: "Disconnect this Pi session from Macuse Helper",
     handler: async (_args, ctx) => {
       await runtime.stop();
       if (ctx.hasUI) {
-        ctx.ui.notify("macuse stopped. The next tool call starts a fresh helper.", "info");
+        ctx.ui.notify("Pi is disconnected from Macuse Helper. It reconnects as needed.", "info");
       }
     },
   });
   pi.registerCommand("macuse-reset", {
-    description: "Clear held snapshots without undoing GUI actions",
+    description: "Clear this session’s snapshots without undoing app changes",
     handler: async (_args, ctx) => {
       const current = await runtime.getExistingSession();
       if (current === undefined) {
         if (ctx.hasUI) {
-          ctx.ui.notify("macuse is stopped; no snapshots to clear.", "info");
+          ctx.ui.notify("No snapshots to clear", "info");
         }
         return;
       }
-      const result = await current.reset();
+      const {
+        structuredContent: { error, cleared },
+      } = await current.reset();
       if (ctx.hasUI) {
-        ctx.ui.notify(
-          sanitizeMultilineText(
-            result.content
-              .filter((part) => part.type === "text")
-              .map((part) => part.text)
-              .join("\n"),
-          ),
-          result.isError ? "error" : "info",
-        );
+        if (error !== null) {
+          ctx.ui.notify(sanitizeInlineText(error.message), "error");
+        } else {
+          ctx.ui.notify(
+            typeof cleared === "number" ? `Snapshots cleared: ${cleared}` : "Snapshots cleared",
+            "info",
+          );
+        }
       }
     },
   });
