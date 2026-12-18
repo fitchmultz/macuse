@@ -18,6 +18,7 @@ const monitor = `<script>
 </script>`;
 
 const longText = "Report".repeat(1100);
+const secondText = "Second".repeat(1100);
 const pages = new Map([
   [
     "/",
@@ -43,7 +44,10 @@ const pages = new Map([
       <button id="refresh">Refresh</button>
       <button onclick="record('wrong-frame!')">Apply</button>
     </main>
-    <table><tr><td>${longText}</td><td>Final</td></tr></table>
+    <table>
+      <tr><td>${longText}</td><td>Final</td></tr>
+      <tr><td>${secondText}</td><td>Final</td></tr>
+    </table>
     <aside>
       <a id="blank" href="#destination" target="_blank"><span>${longText}</span></a>
       <svg width="300" height="80"><a href="#destination" target="_blank">
@@ -170,11 +174,21 @@ async function checkReads(act) {
 
 /** @param {ReturnType<typeof inTab>} act @param {string} url */
 async function checkLinksAndRows(act, url) {
-  const rows = await act({ type: "page_read", format: "rows", css: "table" });
-  assert.deepEqual(
-    items(rows.items).map((row) => row.cells),
-    [[longText, "Final"]],
-  );
+  const first = [longText, "Final"];
+  const second = [secondText, "Final"];
+  for (const { page, expected, hasMore } of [
+    { page: {}, expected: [first], hasMore: true },
+    { page: { start: 1 }, expected: [second], hasMore: false },
+    { page: { count: 2 }, expected: [first, second], hasMore: false },
+  ]) {
+    const rows = await act({ type: "page_read", format: "rows", css: "table", ...page });
+    assert.equal(rows.total, 2);
+    assert.equal(rows.hasMore, hasMore);
+    assert.deepEqual(
+      items(rows.items).map((row) => row.cells),
+      expected,
+    );
+  }
   const links = await act({ type: "page_read", format: "links", css: "aside" });
   assert.equal(items(links.items)[0]?.href, `${url}#destination`);
   for (const css of ["#blank", "#blank span", "#svg-child"]) {
