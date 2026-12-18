@@ -374,7 +374,16 @@ func sameWindow(_ live: NativeWindow, _ pinned: NativeWindow) -> Bool {
 // AppKit can drop an inactive tab from AXWindows while its original AXWindow
 // remains usable. Never retain document contents, titles, frames or child refs.
 struct WindowHandles {
-  enum Lookup { case listing, title }
+  enum Lookup: Equatable {
+    case listing, title, parent(CGWindowID)
+
+    static func target(id: CGWindowID?, hasTitle: Bool, includeChildren: Bool) -> Self? {
+      // A child inventory cannot use the single-window fast path, but its
+      // parent is still pinned even after an initial title lookup.
+      if let id { return includeChildren ? .parent(id) : nil }
+      return hasTitle ? .title : nil
+    }
+  }
 
   let pid: pid_t, birth: String
   private(set) var elements = [CGWindowID: AXUIElement]()
@@ -405,6 +414,7 @@ struct WindowHandles {
     guard self.birth == birth else { return [] }
     let seen = Set(current.compactMap(\.id)), active = Set(current.map(\.el))
     return try entries.compactMap { entry in
+      if case .parent(let id) = lookup, entry.id != id { return nil }
       guard entry.pid == pid, !seen.contains(entry.id), let el = elements[entry.id], !active.contains(el)
       else { return nil }
       do {
@@ -1225,7 +1235,7 @@ final class Discovery {
     let inventories = targets.count == 1
       ? [Result {
         try windows(targets[0], pinned: includeChildren ? nil : pinned,
-          retained: p["windowTitle"] != nil ? .title : nil,
+          retained: .target(id: id, hasTitle: p["windowTitle"] != nil, includeChildren: includeChildren),
           targeted: pinned != nil || p["pid"] != nil || p["app"] != nil)
       }]
       : windows(for: targets)

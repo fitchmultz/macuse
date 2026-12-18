@@ -150,6 +150,15 @@ import Carbon.HIToolbox
       return (pid, 2, kAXWindowRole)
     }
     precondition(listed.count == 1 && listed[0].0 == b)
+    let parentLookup = WindowHandles.Lookup.target(id: 1, hasTitle: false, includeChildren: true)
+    precondition(parentLookup == .parent(1))
+    precondition(WindowHandles.Lookup.target(id: 1, hasTitle: true, includeChildren: true) == parentLookup)
+    precondition(WindowHandles.Lookup.target(id: nil, hasTitle: false, includeChildren: true) == nil)
+    let parents = handles.missing(from: [], entries: [entry(1), entry(2)], birth: birth, lookup: parentLookup) { el in
+      precondition(el == a, "A sibling must not participate in a pinned child inventory")
+      return (pid, 1, kAXWindowRole)
+    }
+    precondition(parents.count == 1 && parents[0].1.id == 1)
     do {
       _ = try handles.missing(from: [visible], entries: [entry(1)], birth: birth, lookup: .title) { _ in
         throw unavailable
