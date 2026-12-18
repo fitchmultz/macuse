@@ -214,9 +214,13 @@ async function orderedActions(session, { target }, fixture) {
 }
 /** @param {MacuseSession} session @param {Pinned} pinned @param {Fixture} fixture */
 async function inactiveTab(session, pinned, fixture) {
+  // Quitting the capture fixture's keyboard owner need not make Window A key again.
   await checked(session, "macuse_act", {
     ...pinned.windowA,
-    action: { type: "select_menu", path: ["Fixture", "Group Windows"] },
+    actions: [
+      { type: "window_focus" },
+      { type: "select_menu", path: ["Fixture", "Group Windows"] },
+    ],
   });
   const grouped = await waitState(
     fixture,
