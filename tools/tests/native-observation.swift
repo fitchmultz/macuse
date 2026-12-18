@@ -21,6 +21,7 @@ import Carbon.HIToolbox
     try checkTextMatchingAndFilters()
     try checkWaitPredicates()
     try await checkLiveActionRefs()
+    try checkVisualPointers()
     try await checkLiveLookupTransitions()
     try printObserveOptionKeys()
     try await checkWalkBudgetsAndTruncation()
@@ -1353,11 +1354,13 @@ import Carbon.HIToolbox
     }
     expectInvalidArg({ _ = try selector(["role": "AXTable"], kind: "select_rows") }, "row refs")
     let ref = try selector(["role": "AXButton", "text": "Save", "childRole": "AXSheet"])
-    precondition(ref.childRole == kAXSheetRole && !ref.predicate.accepts(role: "AXStaticText"))
-    precondition(ref.predicate.matches(title: nil, desc: nil, id: "Save", value: nil, enabled: true))
-    precondition(!ref.predicate.matches(title: "Save As", desc: "save", id: nil, value: nil, enabled: true))
+    guard case .element(let exact) = ref.query else { preconditionFailure("Expected AX ref") }
+    precondition(ref.childRole == kAXSheetRole && !exact.accepts(role: "AXStaticText"))
+    precondition(exact.matches(title: nil, desc: nil, id: "Save", value: nil, enabled: true))
+    precondition(!exact.matches(title: "Save As", desc: "save", id: nil, value: nil, enabled: true))
     let prefix = try selector(["text": "Save", "matchMode": "prefix"])
-    precondition(prefix.predicate.matches(title: "Save As", desc: nil, id: nil, value: nil, enabled: true))
+    guard case .element(let startsWith) = prefix.query else { preconditionFailure("Expected AX ref") }
+    precondition(startsWith.matches(title: "Save As", desc: nil, id: nil, value: nil, enabled: true))
 
     let pid = getpid()
     // AppKit text areas can advertise AXDescription but report kAXErrorFailure
@@ -1462,6 +1465,63 @@ import Carbon.HIToolbox
       try await cancelled.value
       preconditionFailure("cancelled lookup allowed dispatch")
     } catch is CancellationError {}
+  }
+
+  private static func checkVisualPointers() throws {
+    let ocr = ["ocr": "Continue"]
+    for kind in ["click", "hover", "mouse_down", "mouse_up", "scroll"] {
+      guard case .ocr("Continue", .exact) = try LiveActionRef(["type": kind, "ref": ocr])?.query
+      else { preconditionFailure("Expected exact visual lookup for \(kind)") }
+    }
+    let params: Object = [
+      "type": "click", "delivery": "background",
+      "ref": ["ocr": "Next", "matchMode": "prefix", "childRole": "AXSheet"],
+    ]
+    let ref = try LiveActionRef(params)!
+    guard case .ocr("Next", .prefix) = ref.query, ref.childRole == kAXSheetRole else {
+      preconditionFailure("Expected prefixed visual lookup in a sheet")
+    }
+    for action: Object in [
+      ["type": "press", "ref": ocr], ["type": "type", "ref": ocr], ["type": "drag", "ref": ocr],
+      ["type": "drag", "fromRef": ocr], ["type": "drag", "toRef": ocr],
+      ["type": "click", "ref": ocr, "x": 0], ["type": "hover", "ref": ocr, "y": 0],
+      ["type": "click", "ref": ["ocr": "Continue", "role": "AXButton"]],
+      ["type": "click", "ref": ["ocr": "Continue", "text": "Continue"]],
+      ["type": "click", "ref": ["ocr": ""]], ["type": "click", "ref": ["ocr": 1]],
+      ["type": "click", "ref": ["ocr": "Continue", "matchMode": "regex"]],
+    ] {
+      expectInvalidArg({ _ = try LiveActionRef(action) }, "invalid visual ref: \(action)")
+    }
+    let pid = getpid()
+    let root = AXUIElementCreateApplication(pid)
+    let child = AXUIElementCreateApplication(Int32.max)
+    func window(sheet: Bool, x: CGFloat = 300, doc: String = "initial") -> NativeWindow {
+      NativeWindow(
+        app: NativeApp(pid: pid), birth: "fixture", el: sheet ? child : root, id: sheet ? 8 : 7,
+        cg: nil, role: sheet ? kAXSheetRole : kAXWindowRole, title: nil, document: doc,
+        frame: CGRect(x: x, y: 200, width: 500, height: 400), minimized: false,
+        focused: false, main: !sheet, parentWindowId: sheet ? 7 : nil, parentEl: sheet ? root : nil)
+    }
+    let hit = OCRMatch(text: "Next step", confidence: 0.93, frame: CGRect(x: 12, y: 50, width: 71, height: 18))
+    let parent = window(sheet: false), sheet = window(sheet: true)
+    let visual = VisualPointer(match: hit, parent: parent, window: sheet, childRole: ref.childRole)
+    let coordinates = visual.coordinates(params)
+    let x = try coordinates.number("x"), y = try coordinates.number("y")
+    precondition(x == 47.5 && y == 59 && coordinates["ref"] == nil)
+    precondition(coordinates["delivery"] as? String == "background")
+    try visual.validate { target, role in
+      precondition(target["windowId"] as? CGWindowID == 7 && target["pid"] as? pid_t == pid)
+      return role == kAXSheetRole ? sheet : parent
+    }
+    expectRPCError(.targetChanged, "OCR sheet moved") {
+      try visual.validate { _, role in role == nil ? parent : window(sheet: true, x: 305) }
+    }
+    expectRPCError(.targetChanged, "OCR parent navigated") {
+      try visual.validate { _, role in role == nil ? window(sheet: false, doc: "new") : sheet }
+    }
+    expectRPCError(.targetChanged, "OCR sheet replaced") {
+      try visual.validate { _, _ in parent }
+    }
   }
 
   @MainActor private static func checkLiveLookupTransitions() async throws {

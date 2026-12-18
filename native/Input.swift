@@ -1358,7 +1358,8 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
 
 @MainActor private func pointer(
   _ action: String, _ p: Object, _ dispatch: ActionDispatch, window: NativeWindow?,
-  fromRef: StoredElement?, toRef: StoredElement?, toWindow: NativeWindow? = nil, menuBar: Bool = false
+  fromRef: StoredElement?, toRef: StoredElement?, toWindow: NativeWindow? = nil, menuBar: Bool = false,
+  visual: VisualPointer? = nil
 ) async throws -> Object {
   let dragging = action == "drag"
   let from = try pointerPoint(
@@ -1418,13 +1419,20 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
   }
 
   let destination = toWindow ?? (window?.frame?.contains(to) == true ? window : nil)
-  func prepareSessionPointer() async throws {
+  func preparePointer() async throws {
+    // OCR resolved a point against an earlier frame. Recheck the pinned surface
+    // before posting, including after a session delivery that had to raise it.
+    if let visual {
+      try dispatch.checkBeforeInput()
+      try await AXWorker.run { try visual.validate() }
+    }
     guard session, window != nil || destination != nil else { return }
     var windows = CGEntry.inventory(onlyOnScreen: true)
     func ensureVisible(_ point: CGPoint, _ w: NativeWindow) async throws {
       if sessionPointVisible(point, in: w, windows: windows) { return }
       guard allow else { throw RPCError(.focusRequired, "Target window is obscured.") }
       try await focusWindow(w, dispatch, raise: true)
+      if let visual { try await AXWorker.run { try visual.validate() } }
       windows = CGEntry.inventory(onlyOnScreen: true)
       guard sessionPointVisible(point, in: w, windows: windows), axFrame(w.el) == w.frame else {
         throw RPCError(.targetChanged, "Target window moved or is still obscured at the pointer point.")
@@ -1454,7 +1462,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     return event
   }
   if action == "hover" {
-    try await prepareSessionPointer()
+    try await preparePointer()
     try dispatch.checkBeforeInput()
     send(try mouse(.mouseMoved, from, 0), at: from)
     return result
@@ -1471,7 +1479,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
       scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: vertical,
       wheel2: horizontal, wheel3: 0)
     else { throw RPCError(.actionFailed, "Cannot construct scroll event.") }
-    try await prepareSessionPointer()
+    try await preparePointer()
     try dispatch.checkBeforeInput()
     send(try mouse(.mouseMoved, from, 0), at: from)
     try dispatch.checkBeforeInput()
@@ -1483,13 +1491,13 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     throw RPCError(.invalidArgument, "Invalid click count, steps or duration.")
   }
   if action == "mouse_down" || action == "mouse_up" {
-    try await prepareSessionPointer()
-    if action == "mouse_down" { try dispatch.checkBeforeInput() }
+    try await preparePointer()
+    if action == "mouse_down" || visual != nil { try dispatch.checkBeforeInput() }
     send(try mouse(action == "mouse_down" ? down : up, from, count), at: from)
     return result
   }
   for n in 1...count {
-    try await prepareSessionPointer()
+    try await preparePointer()
     let start = try mouse(down, from, n)
     let end = try mouse(up, to, n)
     var last = from
@@ -1744,7 +1752,7 @@ private func actionURL(_ p: Object) throws -> URL {
 
 @MainActor func dispatchAction(
   _ kind: String, _ p: Object, _ w: NativeWindow?, _ store: SnapshotStore, _ dispatch: ActionDispatch,
-  liveElement: StoredElement? = nil, keyboardChild: NativeWindow? = nil,
+  liveMatch: LiveActionRef.Match? = nil, keyboardChild: NativeWindow? = nil,
   requestDeadline: DispatchTime? = nil, onElement: (AXUIElement) -> Void
 ) async throws -> Object {
   let allow = try p.flag("allowFocus", true)
@@ -1762,11 +1770,18 @@ private func actionURL(_ p: Object) throws -> URL {
   if let global = GlobalAction.match(kind, p) {
     return try await global.dispatch(p, dispatch, requestDeadline: requestDeadline)
   }
-  let prior = try liveElement == nil
+  if case .visual(let visual) = liveMatch {
+    var result = try await pointer(
+      kind, visual.coordinates(p), dispatch, window: visual.window, fromRef: nil, toRef: nil,
+      visual: visual)
+    result["ocrMatch"] = visual.match.json
+    return result
+  }
+  let prior = try liveMatch == nil
     ? (p["snapshotId"] as? String).map { try store.get($0).requireWindow() } : nil
   if let w { try prior?.validate(w) }
   func reference(_ key: String) throws -> StoredElement {
-    if let liveElement {
+    if case .element(let liveElement) = liveMatch {
       onElement(liveElement.el)
       try dispatch.checkBeforeInput()
       return liveElement

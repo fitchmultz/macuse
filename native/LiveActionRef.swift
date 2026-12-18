@@ -1,15 +1,72 @@
 import AppKit
 
+struct VisualPointer {
+  let match: OCRMatch
+  let parent: NativeWindow, window: NativeWindow, childRole: String?
+
+  func coordinates(_ action: Object) -> Object {
+    var result = action
+    result.removeValue(forKey: "ref")
+    result["x"] = match.frame.midX
+    result["y"] = match.frame.midY
+    return result
+  }
+
+  func validate(
+    resolve: (Object, String?) throws -> NativeWindow = { try Discovery().resolveWindow($0, childRole: $1) }
+  ) throws {
+    guard let id = parent.id else { throw RPCError(.targetChanged, "Missing OCR window identity.") }
+    let target: Object = ["pid": parent.pid, "windowId": id]
+    let base = try resolve(target, nil)
+    guard sameWindow(base, parent), base.document == parent.document else {
+      throw RPCError(.targetChanged, "Parent window or document changed during OCR.")
+    }
+    let current = try childRole == nil ? base : resolve(target, childRole)
+    guard sameWindow(current, window), current.document == window.document,
+      current.parentEl == window.parentEl, current.frame == window.frame,
+      current.cg?.frame == window.cg?.frame
+    else { throw RPCError(.targetChanged, "OCR target or window bounds changed before input.") }
+  }
+}
+
 /// A single window action can identify its element at execution time instead of
 /// using an earlier observation. The batch stays pinned to the parent window.
 struct LiveActionRef {
-  let predicate: WaitPredicate
+  enum Query {
+    case element(WaitPredicate)
+    case ocr(String, TextMatchMode)
+  }
+  enum Match {
+    case element(StoredElement)
+    indirect case visual(VisualPointer)
+  }
+  let query: Query
   let childRole: String?
   let enabledRequired: Bool
 
   init?(_ action: Object) throws {
+    if action["fromRef"] is Object || action["toRef"] is Object {
+      throw RPCError(.invalidArgument, "Drag endpoints require snapshot refs or coordinates.")
+    }
     guard var ref = action["ref"] as? Object else { return nil }
     let kind = try action.string("type")
+    childRole = try ref["childRole"].map { _ in try ref.string("childRole") }
+    if let childRole, childRole != kAXSheetRole && childRole != kAXPopoverRole {
+      throw RPCError(.invalidArgument, "ref.childRole must be AXSheet or AXPopover.")
+    }
+    enabledRequired = kind != "hover"
+    if ref["ocr"] != nil {
+      guard ["click", "hover", "mouse_down", "mouse_up", "scroll"].contains(kind),
+        action["x"] == nil, action["y"] == nil,
+        ref.keys.allSatisfy({ ["ocr", "matchMode", "childRole"].contains($0) }),
+        let text = ref["ocr"] as? String, !text.isEmpty
+      else {
+        throw RPCError(.invalidArgument,
+          "Use a nonempty ref.ocr instead of AX labels or coordinates on a window click, hover, mouse_down, mouse_up or scroll.")
+      }
+      query = .ocr(text, try TextMatchMode(ref["matchMode"] ?? "exact"))
+      return
+    }
     guard kind != "select_rows", kind != "drag",
       ref.keys.allSatisfy({ ["text", "role", "matchMode", "childRole"].contains($0) }),
       ref["role"] != nil || ref["text"] != nil
@@ -19,17 +76,18 @@ struct LiveActionRef {
         throw RPCError(.invalidArgument, "ref.\(key) must not be empty.")
       }
     }
-    childRole = try ref["childRole"].map { _ in try ref.string("childRole") }
-    if let childRole, childRole != kAXSheetRole && childRole != kAXPopoverRole {
-      throw RPCError(.invalidArgument, "ref.childRole must be AXSheet or AXPopover.")
-    }
     if ref["text"] != nil && ref["matchMode"] == nil { ref["matchMode"] = "exact" }
-    predicate = try WaitPredicate(ref, kind: "element_present")
-    enabledRequired = kind != "hover"
+    query = .element(try WaitPredicate(ref, kind: "element_present"))
+  }
+
+  private func sameDocument(_ current: NativeWindow, _ original: NativeWindow) -> Bool {
+    if case .element = query, original.document == nil { return true }
+    return current.document == original.document
   }
 
   func matches(_ attrs: inout AXBatch) throws -> Bool {
-    guard let role = try attrs.checked(kAXRoleAttribute) as? String, predicate.accepts(role: role)
+    guard case .element(let predicate) = query,
+      let role = try attrs.checked(kAXRoleAttribute) as? String, predicate.accepts(role: role)
     else { return false }
     try attrs.checkSelectorMetadata(kAXSubroleAttribute)
     if predicate.text != nil {
@@ -77,13 +135,13 @@ struct LiveActionRef {
 
   @MainActor func resolve(
     target: Object, pinned: NativeWindow?, prior: WindowSnapshot?, deadline: ContinuousClock.Instant
-  ) async throws -> (parent: NativeWindow, window: NativeWindow, element: StoredElement) {
+  ) async throws -> (parent: NativeWindow, window: NativeWindow, match: Match) {
     let wake = AXWake()
     defer { wake.invalidate() }
     var params = target
     var parent = pinned
     var child: NativeWindow?
-    var matchedDocument: String?
+    var pinDocument = false
     var lazyWebWakeUntil: ContinuousClock.Instant?
     var lastError = RPCError(.targetNotFound, "Window not ready.")
     let projection = try AXProjection([:], defaultFilteredDepth: true)
@@ -92,9 +150,7 @@ struct LiveActionRef {
       let revision = wake.revision
       do {
         let base = try await AXWorker.run { [params] in try Discovery().resolveWindow(params) }
-        if let parent, !sameWindow(base, parent)
-          || (matchedDocument != nil && base.document != matchedDocument)
-        {
+        if let parent, !sameWindow(base, parent) || (pinDocument && !sameDocument(base, parent)) {
           throw RPCError(.targetChanged, "Target window changed while resolving the live ref.")
         }
         try prior?.validate(base)
@@ -107,12 +163,26 @@ struct LiveActionRef {
             try Discovery().resolveWindow(params, childRole: childRole)
           }
           guard window.parentEl == base.el, window.birth == base.birth,
-            child.map({ sameWindow($0, window) && ($0.document == nil || $0.document == window.document) })
-              ?? true
+            child.map({ sameWindow($0, window) && sameDocument(window, $0) }) ?? true
           else { throw RPCError(.targetChanged, "Attached \(childRole) changed.") }
           child = window
         } else {
           window = base
+        }
+        if case .ocr(let text, let mode) = query {
+          pinDocument = true
+          lastError = RPCError(.targetNotFound, "The window image lookup did not finish in time.")
+          try Task.checkCancellation()
+          guard ContinuousClock.now < deadline else { break }
+          let match = try await ocrMatch(in: window, text: text, mode: mode)
+          try Task.checkCancellation()
+          guard let match else {
+            lastError = RPCError(.targetNotFound, "No matching text in the window image.")
+            continue  // Pixel changes don't require an AX notification.
+          }
+          guard ContinuousClock.now < deadline else { break }
+          let visual = VisualPointer(match: match, parent: base, window: window, childRole: childRole)
+          return (base, window, .visual(visual))
         }
         let tree = try await Tree(
           projection: projection, focused: nil, menu: false, renderLines: false, markWindow: nil,
@@ -120,13 +190,12 @@ struct LiveActionRef {
         ).collect(root: window.el, window: window, web: false, manual: false,
           lazyWebWakeUntil: &lazyWebWakeUntil)
         if let match = try uniqueMatch(in: tree) {
-          matchedDocument = base.document
+          pinDocument = true
           // Reads may suspend for AX IPC. Check the current window and the actual
           // element again: virtualized rows can reuse a handle with a new label.
           let live = try await AXWorker.run { [params] in
             let current = try Discovery().resolveWindow(params, childRole: childRole)
-            guard sameWindow(current, window),
-              window.document == nil || current.document == window.document,
+            guard sameWindow(current, window), sameDocument(current, window),
               childRole == nil || current.parentEl == base.el
             else { throw RPCError(.targetChanged, "Window changed during live ref lookup.") }
             try WindowSnapshot.validateElement(
@@ -135,7 +204,7 @@ struct LiveActionRef {
           }
           try Task.checkCancellation()
           guard ContinuousClock.now < deadline else { break }
-          return (childRole == nil ? live : base, live, match)
+          return (childRole == nil ? live : base, live, .element(match))
         }
         if tree.truncated || tree.lazyWebPending {
           lastError = RPCError(.actionFailed, "Incomplete AX tree; cannot verify a unique match.",
