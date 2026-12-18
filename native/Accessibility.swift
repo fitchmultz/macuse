@@ -1287,12 +1287,13 @@ struct Tree {
     guard !stopped else { return }
     if checkBudget() { return }
     guard seen.insert(el).inserted else { return }
-    let base: AXBatch
+    let outerTablesOnly = if case .outerTable = liveRef?.query { true } else { false }
+    var base: AXBatch
     if let cached = cachedPrefix[el] {
       base = cached
     } else {
       AXUIElementSetMessagingTimeout(el, 2)
-      base = AXBatch(el, AXBatch.identity + [kAXChildrenAttribute])
+      base = AXBatch(el, outerTablesOnly ? AXBatch.identity : AXBatch.identity + [kAXChildrenAttribute])
     }
     guard !expired() else { return }
     guard let role = base.role else {
@@ -1300,7 +1301,14 @@ struct Tree {
       truncation.record(.axError)
       return
     }
-    var children = base.children(truncation: &truncation)
+    // Asking for AXChildren on a table can materialize thousands of rows.
+    // Only implicit row targets stop at the table itself; sibling branches still count.
+    let isTableOrOutline = isAXTableRole(role)
+    if outerTablesOnly && !isTableOrOutline {
+      base.read([kAXChildrenAttribute])
+      guard !expired() else { return }
+    }
+    var children = outerTablesOnly && isTableOrOutline ? [] : base.children(truncation: &truncation)
     let inWeb = web || role == "AXWebArea"
     if role == "AXTabGroup" || role == "AXTab" || role == "AXTabButton"
       || (!inWeb && role == kAXToolbarRole)
@@ -1324,7 +1332,6 @@ struct Tree {
         sawPopulatedWebArea = true
       }
     }
-    let isTableOrOutline = role == kAXTableRole || role == kAXOutlineRole
     let tableSelectable = liveRef == nil && isTableOrOutline && isSettable(el, kAXSelectedRowsAttribute)
     let childSelectableRows = isTableOrOutline ? tableSelectable : selectableRows
     let visible = project(

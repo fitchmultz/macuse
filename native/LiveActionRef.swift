@@ -33,11 +33,16 @@ func requiresEnabledElement(_ kind: String) -> Bool {
   kind != "hover" && kind != "read_text" && kind != "read_rows"
 }
 
+func isAXTableRole(_ role: String) -> Bool {
+  role == kAXTableRole || role == kAXOutlineRole
+}
+
 /// A single window action can identify its element at execution time instead of
 /// using an earlier observation. The batch stays pinned to the parent window.
 struct LiveActionRef {
   enum Query {
     case element(WaitPredicate)
+    case outerTable
     case ocr(String, TextMatchMode)
   }
   enum Match {
@@ -52,13 +57,18 @@ struct LiveActionRef {
     if action["fromRef"] is Object || action["toRef"] is Object {
       throw RPCError(.invalidArgument, "Drag endpoints require snapshot refs or coordinates.")
     }
-    guard var ref = action["ref"] as? Object else { return nil }
     let kind = try action.string("type")
+    enabledRequired = requiresEnabledElement(kind)
+    if action["ref"] == nil, kind == "read_rows" || kind == "select_rows" {
+      query = .outerTable
+      childRole = nil
+      return
+    }
+    guard var ref = action["ref"] as? Object else { return nil }
     childRole = try ref["childRole"].map { _ in try ref.string("childRole") }
     if let childRole, childRole != kAXSheetRole && childRole != kAXPopoverRole {
       throw RPCError(.invalidArgument, "ref.childRole must be AXSheet or AXPopover.")
     }
-    enabledRequired = requiresEnabledElement(kind)
     if ref["ocr"] != nil {
       guard ["click", "hover", "mouse_down", "mouse_up", "scroll"].contains(kind),
         action["x"] == nil, action["y"] == nil,
@@ -85,16 +95,19 @@ struct LiveActionRef {
   }
 
   private func sameDocument(_ current: NativeWindow, _ original: NativeWindow) -> Bool {
-    if case .element = query, original.document == nil { return true }
-    return current.document == original.document
+    if case .ocr = query { return current.document == original.document }
+    return original.document == nil || current.document == original.document
   }
 
   func matches(_ attrs: inout AXBatch) throws -> Bool {
-    guard case .element(let predicate) = query,
-      let role = try attrs.checked(kAXRoleAttribute) as? String, predicate.accepts(role: role)
-    else { return false }
+    guard let role = try attrs.checked(kAXRoleAttribute) as? String else { return false }
+    switch query {
+    case .element(let predicate): guard predicate.accepts(role: role) else { return false }
+    case .outerTable: guard isAXTableRole(role) else { return false }
+    case .ocr: return false
+    }
     try attrs.checkSelectorMetadata(kAXSubroleAttribute)
-    if predicate.text != nil {
+    if case .element(let predicate) = query, predicate.text != nil {
       let readValue = attrs.canReadValue
       var keys = AXBatch.textLabels
       if readValue { keys.append(kAXValueAttribute) }

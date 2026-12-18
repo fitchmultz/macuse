@@ -25,6 +25,7 @@ import Carbon.HIToolbox
     try await checkLiveActionRefs()
     try checkVisualPointers()
     try await checkLiveLookupTransitions()
+    try checkOuterTableLookup()
     try printObserveOptionKeys()
     try await checkWalkBudgetsAndTruncation()
     try await checkTimedOutDiff()
@@ -1848,6 +1849,62 @@ import Carbon.HIToolbox
     precondition(permission == .permissionDenied)
     precondition([recycled, relabeled, disabled].allSatisfy { $0 == .targetNotFound },
       "Expected a fresh lookup for stale, relabeled and disabled controls: \([recycled, relabeled, disabled])")
+  }
+
+  private static func checkOuterTableLookup() throws {
+    guard let read = try LiveActionRef(["type": "read_rows"]),
+      let select = try LiveActionRef(["type": "select_rows", "rowRefs": []])
+    else { preconditionFailure("Row actions without refs must resolve the outer table") }
+    let snapshot = try LiveActionRef(["type": "read_rows", "ref": "e1"])
+    let unrelated = try LiveActionRef(["type": "click", "x": 1, "y": 2])
+    precondition(snapshot == nil && unrelated == nil)
+
+    let window = AXUIElementCreateApplication(getpid())
+    let table = AXUIElementCreateApplication(Int32.max)
+    let nested = AXUIElementCreateApplication(Int32.max - 1)
+    let outline = AXUIElementCreateApplication(Int32.max - 2)
+    func node(_ el: AXUIElement, _ role: String, _ children: [AXUIElement], enabled: Bool = true)
+      -> AXBatch
+    {
+      var attrs = AXBatch(el, [])
+      attrs.merge(AXBatch.identity + [kAXEnabledAttribute, kAXChildrenAttribute], [
+        role as CFString, kCFNull!, enabled as CFBoolean, children as CFArray,
+      ])
+      return attrs
+    }
+    func scan(_ ref: LiveActionRef, _ children: [AXUIElement], limit: Int? = nil) throws -> Tree {
+      var tree = try Tree(
+        projection: AXProjection([:]), focused: nil, menu: false, renderLines: false,
+        markWindow: nil, hostPid: getpid(), liveRef: ref, visitLimit: limit)
+      tree.cachedPrefix = [
+        window: node(window, kAXWindowRole, children),
+        table: node(table, kAXTableRole, [nested]),
+        nested: node(nested, kAXTableRole, []),
+        outline: node(outline, kAXOutlineRole, [], enabled: false),
+      ]
+      tree.cachedPrefix[outline]?.merge([kAXChildrenAttribute], nil, status: .cannotComplete)
+      tree.walk(window, depth: 0, indent: 0, web: false)
+      return tree
+    }
+
+    let single = try scan(read, [table])
+    let match = try read.uniqueMatch(in: single)
+    precondition(single.visitedCount == 2 && match?.el == table)
+    let explicit = try LiveActionRef(["type": "read_rows", "ref": ["role": kAXTableRole]])!
+    expectRPCError(.ambiguousTarget, "explicit refs include nested tables") {
+      _ = try explicit.uniqueMatch(in: scan(explicit, [table]))
+    }
+    let disabled = try scan(select, [outline])
+    let unavailable = try select.uniqueMatch(in: disabled)
+    precondition(!disabled.truncated && disabled.liveMatches.first?.el == outline && unavailable == nil)
+    expectRPCError(.ambiguousTarget, "disabled sibling outlines still count") {
+      _ = try select.uniqueMatch(in: scan(select, [table, outline]))
+    }
+    expectRPCError(.actionFailed, "incomplete sibling scan cannot prove uniqueness") {
+      _ = try select.uniqueMatch(in: scan(select, [table, outline], limit: 2))
+    }
+    var recycled = node(table, kAXGroupRole, [])
+    expectRPCError(.targetNotFound, "table changed before dispatch") { try read.recheck(&recycled) }
   }
 
   @MainActor private static func checkWalkBudgetsAndTruncation() async throws {
