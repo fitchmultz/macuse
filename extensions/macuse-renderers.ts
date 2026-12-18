@@ -68,6 +68,65 @@ const selectRowsLabel = (action: Evidence | undefined): string => {
     : `select_rows (${count} ${count === 1 ? "row" : "rows"})`;
 };
 
+const readRowsLabel = (action: Evidence | undefined): string => {
+  const total = numberField(action, "rowCount");
+  if (total === undefined || !Array.isArray(action?.rows)) {
+    return "read_rows";
+  }
+  const columns = Array.isArray(action.columns) ? action.columns.length : undefined;
+  const width = columns === undefined ? "" : `, ${columns} column${columns === 1 ? "" : "s"}`;
+  return `read_rows (${action.rows.length} of ${total} row${total === 1 ? "" : "s"}${width})`;
+};
+
+const selectorLabel = (selector: Evidence | undefined): string => {
+  const text = stringField(selector, "text");
+  const mode = stringField(selector, "matchMode") ?? "exact";
+  return [
+    clipInline(stringField(selector, "role") ?? "", 24),
+    text === undefined ? "" : `${mode}:${JSON.stringify(clipLiteralInline(text))}`,
+  ]
+    .filter(Boolean)
+    .join(" ");
+};
+
+const withinLabel = (selector: Evidence | undefined): string => {
+  const scope = selectorLabel(recordField(selector, "within"));
+  return scope === "" ? "" : `in ${scope}`;
+};
+
+const namedRowLabel = (rows: unknown[]): string => {
+  const named = rows.find(isRecord);
+  if (named === undefined) {
+    return "";
+  }
+  const others = rows.length > 1 ? ` +${rows.length - 1}` : "";
+  return `${selectorLabel(named)}${others}`;
+};
+
+const actionContext = (action: Evidence | undefined): string => {
+  const type = action?.type;
+  const ref = recordField(action, "ref");
+  const scope = withinLabel(ref);
+  if (type !== "read_rows" && type !== "select_rows") {
+    return scope === "" ? "" : `${selectorLabel(ref)} ${scope}`;
+  }
+  const target = stringField(action, "ref") ?? selectorLabel(ref);
+  if (type === "read_rows") {
+    const start = numberField(action, "start");
+    const count = numberField(action, "count");
+    return [
+      target,
+      scope,
+      start === undefined ? "" : `start ${start}`,
+      count === undefined ? "" : `count ${count}`,
+    ]
+      .filter(Boolean)
+      .join(" ");
+  }
+  const row = namedRowLabel(arrayField(action, "rowRefs"));
+  return [row, target === "" ? "" : `on ${target}`, scope].filter(Boolean).join(" ");
+};
+
 const waitActionLabel = (action: Evidence | undefined): string => {
   const condition = recordField(action, "condition");
   if (condition !== undefined) {
@@ -102,6 +161,9 @@ const richActionLabel = (type: string, action: Evidence | undefined): string => 
   if (type === "select_rows") {
     return selectRowsLabel(action);
   }
+  if (type === "read_rows") {
+    return readRowsLabel(action);
+  }
   if (type === "set_disclosing") {
     const disclosing = booleanField(action, "disclosing");
     return disclosing === undefined ? type : `${type} ${disclosing ? "expand" : "collapse"}`;
@@ -118,7 +180,8 @@ const actionLabel = (
     return undefined;
   }
   if (type !== "select_menu") {
-    return richActionLabel(type, action);
+    const label = richActionLabel(type, action);
+    return pathKey === "path" ? [label, actionContext(action)].filter(Boolean).join(" ") : label;
   }
   const path = arrayField(action, pathKey)
     .filter((segment) => typeof segment === "string")
@@ -210,6 +273,7 @@ const waitCallLabel = (args: Evidence | undefined, condition: Evidence): string 
     kind,
     stringField(condition, "role"),
     queryCallLabel(stringField(condition, "text"), stringField(condition, "matchMode")),
+    withinLabel(condition),
   ]
     .filter(Boolean)
     .join(" ");
@@ -241,7 +305,7 @@ const formatCall = (name: string, args: Evidence | undefined, theme: Theme): str
   return [
     theme.fg("toolTitle", theme.bold(name)),
     targetText === "" ? "" : theme.fg("accent", targetText),
-    operation === "" ? "" : theme.fg("muted", clipInline(operation, 48)),
+    operation === "" ? "" : theme.fg("muted", clipInline(operation, 128)),
     ...callBadges(args, theme),
   ]
     .filter(Boolean)
@@ -413,14 +477,20 @@ const resultHeader = (
     .join(" ");
 };
 
-const stepLine = (step: Evidence, theme: Theme, expanded: boolean): string => {
+const stepLine = (step: Evidence, theme: Theme, expanded: boolean, request: unknown): string => {
   const status = stringField(step, "status") ?? "status unavailable";
   const colors = { ok: "success", unknown: "warning" } as const;
   const color = status === "ok" || status === "unknown" ? colors[status] : "error";
-  const action = clipInline(actionLabel(step, "matchedPath") ?? "action", expanded ? 200 : 72);
+  const action = actionLabel(step, "matchedPath") ?? "action";
+  const input = isRecord(request) ? request : undefined;
+  const target =
+    step.type === "wait" ? withinLabel(recordField(input, "condition")) : actionContext(input);
   const error = stringField(recordField(step, "error"), "message");
   return [
-    theme.fg("toolTitle", action),
+    theme.fg(
+      "toolTitle",
+      clipInline([action, target].filter(Boolean).join(" "), expanded ? 200 : 128),
+    ),
     theme.fg(color, clipInline(status, 24)),
     focusBadge(step, theme),
     error === undefined ? "" : theme.fg("error", clipInline(error, expanded ? 200 : 72)),
@@ -433,10 +503,17 @@ const stepPreview = (
   steps: Evidence[],
   theme: Theme,
   expanded: boolean,
+  args: unknown,
 ): { text: string; omitted: number } => {
   const visible = expanded ? steps : steps.slice(-previewLines);
-  const text = visible.map((step) => stepLine(step, theme, expanded)).join("\n");
-  return { text, omitted: steps.length - visible.length };
+  const omitted = steps.length - visible.length;
+  const batch = isRecord(args) ? arrayField(args, "actions") : [];
+  const text = visible
+    .map((step, index) =>
+      stepLine(step, theme, expanded, batch.length > 1 ? batch[omitted + index] : undefined),
+    )
+    .join("\n");
+  return { text, omitted };
 };
 
 const surfaceRoleTag = (entry: Evidence): string => {
@@ -511,6 +588,20 @@ const compactDiff = (record: Evidence): Evidence => {
 
 const expandedFooter = (evidence: Evidence): string => {
   const preview = { ...compactDiff(evidence) };
+  const matched = recordField(evidence, "matchedCondition");
+  const within = recordField(matched, "within");
+  if (within !== undefined) {
+    preview.matchedCondition = { ...matched, within: selectorLabel(within) };
+  }
+  if (Array.isArray(evidence.steps)) {
+    preview.steps = evidence.steps.map((step: unknown) => {
+      if (!isRecord(step) || step.type !== "read_rows") {
+        return step;
+      }
+      const { rows: _rows, columns: _columns, ...metadata } = step;
+      return metadata;
+    });
+  }
   for (const key of ["observationAfter", "observation"]) {
     const observation = recordField(evidence, key);
     if (observation !== undefined) {
@@ -667,7 +758,7 @@ export const renderersForTool = (name: ToolSpec["name"]): ToolRenderers => ({
     if (meta !== undefined && !name.startsWith("macuse_record_")) {
       component.addChild(new Text(resultHeader(meta, theme, context, imageCount), 0, 0));
       if (steps.length > 0) {
-        const { text, omitted } = stepPreview(steps, theme, options.expanded);
+        const { text, omitted } = stepPreview(steps, theme, options.expanded, context.args);
         addPreviewText(component, text, {
           ...preview,
           omitted,
