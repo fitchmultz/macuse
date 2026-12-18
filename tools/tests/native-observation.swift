@@ -144,6 +144,24 @@ import Carbon.HIToolbox
     precondition(!handles.remember(window(a, entry(3, owner: pid + 1), "Foreign")))
     precondition(handles.remember(original) && !handles.remember(original))
     precondition(handles.remember(visible))
+    let unavailable = RPCError(.actionFailed, "Window unavailable", axError: .cannotComplete)
+    let listed = try handles.missing(from: [], entries: [entry(1), entry(2)], birth: birth, lookup: .listing) { el in
+      if el == a { throw unavailable }
+      return (pid, 2, kAXWindowRole)
+    }
+    precondition(listed.count == 1 && listed[0].0 == b)
+    do {
+      _ = try handles.missing(from: [visible], entries: [entry(1)], birth: birth, lookup: .title) { _ in
+        throw unavailable
+      }
+      preconditionFailure("Unreadable is neither absent nor proof of a unique match")
+    } catch let error as RPCError { precondition(error.isTransientAXReadFailure) }
+    do {
+      _ = try handles.missing(from: [visible], entries: [entry(1)], birth: birth, lookup: .listing) { _ in
+        throw CancellationError()
+      }
+      preconditionFailure("Off-Space inventory swallowed cancellation")
+    } catch is CancellationError {}
     func absent(_ entries: [CGEntry], process: String, current: [NativeWindow] = [visible]) -> Bool {
       handles.missing(from: current, entries: entries, birth: process) { _ in
         preconditionFailure("Must not query a live, absent, or recycled window")

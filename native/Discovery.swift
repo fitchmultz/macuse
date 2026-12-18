@@ -67,9 +67,12 @@ private typealias WindowLookup =
 private let windowLookup = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow")
   .map { unsafeBitCast($0, to: WindowLookup.self) }
 func axWindowId(for el: AXUIElement) -> CGWindowID? {
+  axWindowLookup(el).id
+}
+private func axWindowLookup(_ el: AXUIElement) -> (status: AXError?, id: CGWindowID?) {
   var id: CGWindowID = 0
-  guard windowLookup?(el, &id) == .success, id != 0 else { return nil }
-  return id
+  let status = windowLookup?(el, &id)
+  return (status, status == .success && id != 0 ? id : nil)
 }
 func appAX(_ pid: pid_t) -> AXUIElement {
   let app = AXUIElementCreateApplication(pid)
@@ -371,6 +374,8 @@ func sameWindow(_ live: NativeWindow, _ pinned: NativeWindow) -> Bool {
 // AppKit can drop an inactive tab from AXWindows while its original AXWindow
 // remains usable. Never retain document contents, titles, frames or child refs.
 struct WindowHandles {
+  enum Lookup { case listing, title }
+
   let pid: pid_t, birth: String
   private(set) var elements = [CGWindowID: AXUIElement]()
 
@@ -394,7 +399,7 @@ struct WindowHandles {
   }
 
   func missing(
-    from current: [NativeWindow], entries: [CGEntry], birth: String,
+    from current: [NativeWindow], entries: [CGEntry], birth: String, lookup: Lookup? = nil,
     identify: (AXUIElement) throws -> (pid_t?, CGWindowID?, String?)
   ) rethrows -> [(AXUIElement, CGEntry)] {
     guard self.birth == birth else { return [] }
@@ -402,9 +407,14 @@ struct WindowHandles {
     return try entries.compactMap { entry in
       guard entry.pid == pid, !seen.contains(entry.id), let el = elements[entry.id], !active.contains(el)
       else { return nil }
-      let (owner, id, role) = try identify(el)
-      guard owner == pid, id == entry.id, role == kAXWindowRole else { return nil }
-      return (el, entry)
+      do {
+        let (owner, id, role) = try identify(el)
+        guard owner == pid, id == entry.id, role == kAXWindowRole else { return nil }
+        return (el, entry)
+      } catch let error as RPCError where lookup == .listing && error.isTransientAXReadFailure {
+        // An optional off-Space candidate must not discard the app's visible AX windows.
+        return nil
+      }
     }
   }
 }
@@ -531,7 +541,11 @@ private final class RetainedWindows: @unchecked Sendable {
   func identify(_ el: AXUIElement, in handles: WindowHandles) throws -> (pid_t?, CGWindowID?, String?) {
     do {
       let role = try readAX(el, kAXRoleAttribute) as? String
-      return (axPid(el), axWindowId(for: el), role)
+      let lookup = axWindowLookup(el)
+      if lookup.status == .cannotComplete {
+        throw RPCError(.actionFailed, "Could not read AX window ID.", axError: .cannotComplete)
+      }
+      return (axPid(el), lookup.id, role)
     } catch let error as RPCError where error.axError == .invalidUIElement {
       lock.withLock {
         if let process = processes[handles.pid], process.handles.birth == handles.birth {
@@ -722,7 +736,7 @@ final class Discovery {
     -> [Result<[NativeWindow], Error>]
   {
     func inventory(_ app: NativeApp) -> Result<[NativeWindow], Error> {
-      Result { try windows(app, includeRetained: includeOffSpace, targeted: targeted) }
+      Result { try windows(app, retained: includeOffSpace ? .listing : nil, targeted: targeted) }
     }
     guard targets.count > 1 else { return targets.map(inventory) }
     let cgPids = Set(cg.map(\.pid))
@@ -741,7 +755,7 @@ final class Discovery {
   }
 
   func windows(
-    _ app: NativeApp, pinned: CGEntry? = nil, includeRetained: Bool = false, targeted: Bool = true,
+    _ app: NativeApp, pinned: CGEntry? = nil, retained: WindowHandles.Lookup? = nil, targeted: Bool = true,
     check: () throws -> Void = Task.checkCancellation
   ) throws
     -> [NativeWindow]
@@ -939,6 +953,9 @@ final class Discovery {
         kAXMinimizedAttribute, kAXMainAttribute, "AXFullScreen"]
       if frame == nil { keys += [kAXPositionAttribute, kAXSizeAttribute] }
       let values = AXBatch(cand.el, keys)
+      if retained == .title, cand.role == kAXWindowRole {
+        try values.checkSelectorMetadata(kAXTitleAttribute)
+      }
       let resolvedFrame = frame ?? values.frame
       let placement = displayPlacement(for: resolvedFrame ?? entry?.frame, displays: cachedDisplays)
       return NativeWindow(
@@ -993,11 +1010,11 @@ final class Discovery {
     }
     // A frame-only match cannot establish the identity of overlapping tabs.
     if !fallback { results.forEach(RetainedWindows.shared.remember) }
-    if (includeRetained || (pinned != nil && results.isEmpty)),
+    if (retained != nil || (pinned != nil && results.isEmpty)),
       let handles = RetainedWindows.shared.handles(pid)
     {
       let missing = try handles.missing(
-        from: results, entries: pinned.map { [$0] } ?? entries, birth: birth
+        from: results, entries: pinned.map { [$0] } ?? entries, birth: birth, lookup: retained
       ) { el in
         try check()
         return try RetainedWindows.shared.identify(el, in: handles)
@@ -1207,7 +1224,8 @@ final class Discovery {
     }
     let inventories = targets.count == 1
       ? [Result {
-        try windows(targets[0], pinned: includeChildren ? nil : pinned, includeRetained: p["windowTitle"] != nil,
+        try windows(targets[0], pinned: includeChildren ? nil : pinned,
+          retained: p["windowTitle"] != nil ? .title : nil,
           targeted: pinned != nil || p["pid"] != nil || p["app"] != nil)
       }]
       : windows(for: targets)
