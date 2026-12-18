@@ -2530,3 +2530,161 @@ for (const toolName of ["macuse_observe", "macuse_act", "macuse_wait"]) {
     );
   });
 }
+
+nodeTest("text cards identify slices, occurrences and verified edits without document data", () => {
+  const draft = "private draft";
+  const range = { location: 8, length: 13 };
+  const ref = "e2";
+  const cases = /** @type {const} */ ([
+    [
+      { type: "read_text", ref, range },
+      { text: draft },
+      /read_text e2 8\.\.21/u,
+      /read_text \(13 chars\)/u,
+    ],
+    [
+      { type: "read_text", ref, selectionOnly: true },
+      { text: draft },
+      /read_text e2 selection/u,
+      /read_text \(13 chars\)/u,
+    ],
+    [
+      { type: "find_text", ref, text: draft },
+      { matchCount: 0, ranges: [] },
+      /find_text/u,
+      /find_text \(0 matches\)/u,
+    ],
+    [
+      { type: "find_text", ref, text: draft },
+      { matchCount: 1, ranges: [range] },
+      /find_text/u,
+      /find_text \(1 match\)/u,
+    ],
+    [
+      { type: "select_text", ref, text: draft, occurrence: 2 },
+      { selectedRange: range, verified: true },
+      /select_text #2/u,
+      /select_text 8\.\.21 verified/u,
+    ],
+    [
+      { type: "replace_text", ref, oldText: draft, newText: "", occurrence: "last" },
+      { replacedRange: range, verified: true },
+      /replace_text last/u,
+      /replace_text \(1 replaced\) verified/u,
+    ],
+    [
+      { type: "replace_text", ref, oldText: draft, newText: "", occurrence: "all" },
+      { replacedCount: 3, verified: true },
+      /replace_text all/u,
+      /replace_text \(3 replaced\) verified/u,
+    ],
+    [{ type: "read_value", ref }, { value: draft }, /read_value/u, /read_value \(13 chars\)/u],
+  ]);
+  for (const [action, receipt, call, outcome] of cases) {
+    const steps = [{ type: action.type, status: "ok", ...receipt }];
+    const macuse = { tool: "macuse_act", isError: false, steps };
+    const result = {
+      content: [{ type: "text", text: JSON.stringify(macuse) }],
+      details: { macuse },
+      isError: false,
+    };
+    for (const expanded of [false, true]) {
+      const card = renderCard("macuse_act", { action }, result, { expanded });
+      assert.match(card, call);
+      assert.match(card, outcome);
+      assert.doesNotMatch(card, /private draft|"ranges"/u);
+    }
+  }
+});
+
+nodeTest("partial replace cards report verified progress alongside the failure", () => {
+  const action = {
+    type: "replace_text",
+    ref: "e2",
+    oldText: "red",
+    newText: "blue",
+    occurrence: "all",
+  };
+  const error = { message: "Selection changed", details: { matchCount: 4, replacedCount: 2 } };
+  const steps = [{ type: action.type, status: "failed", error }];
+  const card = renderCard(
+    "macuse_act",
+    { action },
+    {
+      content: [],
+      details: { macuse: { steps, error } },
+      isError: true,
+    },
+  );
+  assert.match(card, /replace_text \(2 of 4 replaced\)/u);
+  assert.match(card, /Selection changed/u);
+  assert.doesNotMatch(card, /verified|completed/u);
+});
+
+nodeTest("control and tile cards distinguish requested state from verified results", () => {
+  const actions = [
+    { type: "read_value", ref: "e4" },
+    { type: "set_checked", ref: "e5", checked: false },
+    { type: "window_tile", position: "top_left", displayId: 5 },
+  ];
+  const steps = [
+    { type: "read_value", status: "ok", value: 0 },
+    { type: "set_checked", status: "ok", checked: false, verified: true, dispatched: false },
+    {
+      type: "window_tile",
+      status: "ok",
+      frame: { x: 0, y: 0, width: 720, height: 450 },
+      displayId: 5,
+      verified: true,
+    },
+  ];
+  const card = renderCard(
+    "macuse_act",
+    { actions },
+    {
+      content: [],
+      details: { macuse: { steps } },
+      isError: false,
+    },
+  );
+  assert.match(card, /read_value 0/u);
+  assert.match(card, /set_checked unchecked verified/u);
+  assert.match(card, /window_tile display #5 720×450 verified/u);
+  assert.match(
+    renderCard("macuse_act", { action: actions[1] }, undefined),
+    /set_checked unchecked e5/u,
+  );
+  assert.match(
+    renderCard("macuse_act", { action: actions[2] }, undefined),
+    /window_tile top left display #5/u,
+  );
+});
+
+nodeTest("discovery and OCR cards show the query, live crop and text-only line count", () => {
+  const list = renderCard("macuse_list", { query: "Doc", matchMode: "prefix" }, undefined);
+  assert.match(list, /prefix:"Doc"/u);
+  const cropRef = { role: "AXGroup", within: { text: "Draft" } };
+  const ocr = [{ text: "document body" }];
+  for (const [tool, args] of /** @type {const} */ ([
+    ["macuse_observe", { cropRef, ocr: "text" }],
+    [
+      "macuse_act",
+      { action: { type: "press", ref: "e1" }, observeOptions: { cropRef }, ocrAfter: "text" },
+    ],
+    ["macuse_wait", { condition: { kind: "window_present" }, ocr: "text" }],
+  ])) {
+    const result = {
+      content: [{ type: "text", text: "OCR:\ndocument body" }],
+      details: { macuse: { ocr } },
+      isError: false,
+    };
+    const card = renderCard(tool, args, result, { width: 120 });
+    assert.match(card, /OCR text/u);
+    if (tool !== "macuse_wait") {
+      assert.match(card, /crop AXGroup in exact:"Draft"/u);
+    }
+    assert.match(card, /\[OCR: 1 line\]/u);
+    assert.doesNotMatch(card, /screenshot|document body/u);
+    assert.match(renderCard(tool, args, result, { expanded: true }), /document body/u);
+  }
+});

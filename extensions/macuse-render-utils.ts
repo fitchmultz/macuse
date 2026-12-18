@@ -191,6 +191,107 @@ export const rowContext = (action: Evidence, target: string, scope: string): str
   return [row, target === "" ? "" : `on ${target}`, scope].filter(Boolean).join(" ");
 };
 
+export const wantsOcrText = (args: Evidence | undefined): boolean =>
+  args?.ocr === "text" || args?.ocrAfter === "text";
+
+export const captureLabel = (args: Evidence | undefined): string => {
+  const crop = recordField(recordField(args, "observeOptions") ?? args, "cropRef");
+  const region = [selectorLabel(crop), withinLabel(crop)].filter(Boolean).join(" ");
+  return [wantsOcrText(args) ? "OCR text" : "", region === "" ? "" : `crop ${region}`]
+    .filter(Boolean)
+    .join(" · ");
+};
+
+export const rangeLabel = (range: Evidence | undefined): string | undefined => {
+  const loc = numberField(range, "location");
+  const len = numberField(range, "length");
+  return loc === undefined || len === undefined ? undefined : `${loc}..${loc + len}`;
+};
+
+const verification = (action: Evidence | undefined): string => {
+  const verified = booleanField(action, "verified");
+  if (verified === undefined) {
+    return "";
+  }
+  return verified ? "verified" : "not verified";
+};
+
+const valueLabel = (value: unknown): string | undefined => {
+  if (typeof value === "string") {
+    return `(${value.length} chars)`;
+  }
+  return typeof value === "number" || typeof value === "boolean" ? String(value) : undefined;
+};
+
+const editLabel = (action: Evidence | undefined): string => {
+  const details = recordField(recordField(action, "error"), "details");
+  const count = numberField(action, "replacedCount") ?? numberField(details, "replacedCount");
+  if (count !== undefined) {
+    const total = numberField(details, "matchCount");
+    return total === undefined ? `(${count} replaced)` : `(${count} of ${total} replaced)`;
+  }
+  if (recordField(action, "replacedRange") !== undefined) {
+    return "(1 replaced)";
+  }
+  const occurrence = numberField(action, "occurrence") ?? stringField(action, "occurrence");
+  return typeof occurrence === "number" ? `#${occurrence}` : (occurrence ?? "");
+};
+
+const tileLabel = (action: Evidence | undefined): string => {
+  const frame = recordField(action, "frame");
+  const width = numberField(frame, "width");
+  const height = numberField(frame, "height");
+  const display = numberField(action, "displayId");
+  return [
+    stringField(action, "position")?.replaceAll("_", " "),
+    display === undefined ? "" : `display #${display}`,
+    width === undefined || height === undefined ? "" : `${width}×${height}`,
+  ]
+    .filter(Boolean)
+    .join(" ");
+};
+
+const readTextLabel = (action: Evidence | undefined): string =>
+  [
+    "read_text",
+    valueLabel(action?.text) ?? stringField(action, "ref"),
+    action?.selectionOnly === true ? "selection" : rangeLabel(recordField(action, "range")),
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+export const dataActionLabel = (type: string, action: Evidence | undefined): string => {
+  let detail: string | undefined;
+  switch (type) {
+    case "read_text":
+      return readTextLabel(action);
+    case "find_text": {
+      const count = numberField(action, "matchCount");
+      return count === undefined ? type : `${type} (${count} ${count === 1 ? "match" : "matches"})`;
+    }
+    case "select_text":
+    case "replace_text":
+      detail = rangeLabel(recordField(action, "selectedRange")) ?? editLabel(action);
+      break;
+    case "read_value":
+      detail = valueLabel(action?.value);
+      break;
+    case "set_checked": {
+      const checked = booleanField(action, "checked");
+      if (checked !== undefined) {
+        detail = checked ? "checked" : "unchecked";
+      }
+      break;
+    }
+    case "window_tile":
+      detail = tileLabel(action);
+      break;
+    default:
+      return type;
+  }
+  return [type, detail, verification(action)].filter(Boolean).join(" ");
+};
+
 const dragEndpoint = (action: Evidence, side: "from" | "to"): string => {
   const ref = recordField(action, `${side}Ref`);
   const x = numberField(action, `${side}X`);
