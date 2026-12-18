@@ -1918,7 +1918,7 @@ private func resolveSelectedRows(
       try window.parentEl == snapshot.windowElement
       ? Discovery().resolveWindow(["windowId": snapshot.windowId, "pid": snapshot.pid]) : window
     retained = try refs.map { ref in
-      try Task.checkCancellation()
+      try reader.check()
       if ref is Object { return nil }
       guard let key = ref as? String else {
         throw RPCError(.invalidArgument, "Expected a row ref or row selector.")
@@ -1941,11 +1941,21 @@ private func resolveSelectedRows(
   return (rows, named)
 }
 
-@MainActor func toggleSelectedRows(
-  _ changes: [(AXUIElement, Bool)], reader: AXTableRows, named: [LiveRowMatch],
+@MainActor func writeSelectedRows(
+  _ rows: [AXUIElement], changes: [(AXUIElement, Bool)]?, reader: AXTableRows, named: [LiveRowMatch],
   write: (AXUIElement, String, CFTypeRef) throws -> Void
 ) async throws {
-  let matchesByRow = Dictionary(grouping: named, by: \.el)
+  let matchesByRow = changes == nil ? [:] : Dictionary(grouping: named, by: \.el)
+  // Window validation, fallback planning and observer setup can all outlive a
+  // table refresh. Check every guard before the first write, even a deselection.
+  if !named.isEmpty {
+    try await AXWorker.run { try reader.recheck(named) }
+  }
+  try reader.check()
+  guard let changes else {
+    try write(reader.table, kAXSelectedRowsAttribute, rows as CFArray)
+    return
+  }
   for (index, (row, selected)) in changes.enumerated() {
     // A previous toggle can recycle this handle. Recheck all selectors for this write only.
     if index > 0, let matches = matchesByRow[row] {
@@ -2137,6 +2147,8 @@ private func resolveSelectedRows(
     }
     // Resolve the entire replacement before either the container write or any per-row toggle.
     let reader = AXTableRows(table: tableRef.el, deadline: requestDeadline)
+    // Snapshot refs skip live lookup. Keep the caller's deadline through setAX's settable check.
+    if liveMatch == nil { dispatch.liveDeadline = browserScanDeadline(from: requestDeadline) }
     let (rows, named) = try await AXWorker.run {
       let selection = try resolveSelectedRows(rowRefs, reader: reader, snapshot: prior, window: w)
       if liveMatch != nil || !selection.named.isEmpty {
@@ -2182,16 +2194,7 @@ private func resolveSelectedRows(
       pid: w.pid, element: tableRef.el, waitForReadback: tableRef.inWebArea,
       notifications: [kAXSelectedRowsChangedNotification, kAXSelectedChildrenChangedNotification],
       write: {
-        // Window validation and fallback planning can outlive a table refresh.
-        // Confirm guarded columns before the first write, even a deselection.
-        if named.contains(where: \.hasCellGuard) {
-          try await AXWorker.run { try reader.recheck(named) }
-        }
-        if let changes {
-          try await toggleSelectedRows(changes, reader: reader, named: named, write: dispatch.setAX)
-        } else {
-          try dispatch.setAX(tableRef.el, kAXSelectedRowsAttribute, rows as CFArray)
-        }
+        try await writeSelectedRows(rows, changes: changes, reader: reader, named: named, write: dispatch.setAX)
       },
       matches: {
         actualSet = Set((ax(tableRef.el, kAXSelectedRowsAttribute) as? [AXUIElement]) ?? [])

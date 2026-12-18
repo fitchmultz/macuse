@@ -158,8 +158,8 @@ struct AXTableRows {
 
   func resolve(_ selectors: [Object]) throws -> [LiveRowMatch] {
     let queries = try selectors.map(RowSelector.init)
-    guard !queries.isEmpty else { return [] }
     try check()
+    guard !queries.isEmpty else { return [] }
     let total = try count(table)
     var positions = [Int: [Int]](), searches = [Int]()
     for (i, query) in queries.enumerated() {
@@ -219,7 +219,7 @@ struct AXTableRows {
     } else {
       for (index, el) in try rows(0..<total).enumerated() { try visit(el, index: index) }
     }
-    let result = try zip(queries, matches).map { query, match in
+    return try zip(queries, matches).map { query, match in
       try check()
       guard let match else {
         throw RPCError(.targetNotFound, "No row matches \(query.text?.debugDescription ?? "the selector").")
@@ -227,8 +227,6 @@ struct AXTableRows {
       guard match.enabled else { throw RPCError(.unsupportedAction, "The matching row is disabled.") }
       return match.row
     }
-    try recheck(result)
-    return result
   }
 
   // AppKit can reuse row objects after a sort. Before writing, require the

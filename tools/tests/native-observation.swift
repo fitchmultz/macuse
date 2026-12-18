@@ -256,7 +256,7 @@ import Carbon.HIToolbox
       nodes[state]?[kAXTitleAttribute] = "State"
       onLastRow = { nodes[live]?[kAXValueAttribute] = "Staging 2" }
       expectRPCError(.targetChanged, "row recycled mid-scan still matches both predicates") {
-        _ = try reader.resolve([match])
+        try reader.recheck(reader.resolve([match]))
       }
       onLastRow = nil
       nodes[live]?[kAXValueAttribute] = "Staging"
@@ -329,8 +329,9 @@ import Carbon.HIToolbox
       ["index": 2, "text": standalone[0]],
     ])
     let pass = [b, composite, live, secret, region, numeric, c]
-    precondition(guards.map(\.el) == [b, b, c] && visits == pass + pass)
+    precondition(guards.map(\.el) == [b, b, c] && visits == pass)
     try reader.recheck(guards)
+    precondition(visits == pass + pass)
     let individual = try reader.resolve([["text": "UK"], ["text": labels[0]], ["text": labels[1]]])
     precondition(individual.map(\.el) == [b, b, b])
     for invalid in ["Staging UK 42", "Staging classified UK"] {
@@ -364,6 +365,7 @@ import Carbon.HIToolbox
       ["text": "日本語", "matchMode": "prefix"],
     ])
     precondition(found.map(\.el) == [c, a, b, b])
+    try reader.recheck(found)
     precondition(ranges == [0..<3, 2..<3, 0..<1, 1..<2])
     exposed.swapAt(0, 1)
     expectRPCError(.targetChanged, "prior toggle moved a pending named row") {
@@ -379,17 +381,18 @@ import Carbon.HIToolbox
     nodes[c]?[kAXTitleAttribute] = "QA"
     onLastRow = { nodes[live]?[kAXValueAttribute] = "Staging 2" }
     expectRPCError(.targetChanged, "reused row still matches prefix") {
-      _ = try reader.resolve([["text": "Stag", "matchMode": "prefix"], ["text": "row-b"]])
+      let matches = try reader.resolve([["text": "Stag", "matchMode": "prefix"], ["text": "row-b"]])
+      try reader.recheck(matches)
     }
     nodes[live]?[kAXValueAttribute] = "Staging"
     onLastRow = { nodes[a]?[kAXEnabledAttribute] = false }
     expectRPCError(.targetChanged, "row disabled during scan") {
-      _ = try reader.resolve([["text": "Staging"]])
+      try reader.recheck(reader.resolve([["text": "Staging"]]))
     }
     nodes[a]?[kAXEnabledAttribute] = true
     onLastRow = { exposed.swapAt(0, 1) }
     expectRPCError(.targetChanged, "row moved during scan") {
-      _ = try reader.resolve([["text": "Staging"]])
+      try reader.recheck(reader.resolve([["text": "Staging"]]))
     }
     exposed = [a, b, c]
     onLastRow = nil
@@ -486,6 +489,7 @@ import Carbon.HIToolbox
       ["index": 9_999], ["index": 0], ["index": 9_999, "text": "Stag", "matchMode": "prefix"],
     ])
     precondition(indexed.map(\.el) == [last, first, last])
+    try reader.recheck(indexed)
     precondition(ranges.count == 4 && ranges.filter { $0.lowerBound == 0 }.count == 2)
     precondition(visited.count == 6 && visited.filter { $0 == label }.count == 2)
     lastLabel = "Staging East"
@@ -536,6 +540,7 @@ import Carbon.HIToolbox
       ["index": 1, "text": "Deploy"], ["text": "A"], ["index": 0], ["text": "B"],
     ])
     precondition(mixed.map(\.el) == [last, first, first, last])
+    try reader.recheck(mixed)
     precondition(ranges == [0..<2, 1..<2, 0..<1])
   }
 
@@ -2706,11 +2711,12 @@ import Carbon.HIToolbox
     let rows = (1001...1010).map { AXUIElementCreateApplication(pid_t($0)) }
     let old = rows[0]
     let target = rows[1]
+    var slots = rows
     var title = "Staging West"
     var reads = [AXUIElement]()
     let reader = AXTableRows(
       table: AXUIElementCreateSystemWide(), count: { _ in rows.count },
-      slice: { _, range in Array(rows[range]) },
+      slice: { _, range in Array(slots[range]) },
       batch: { row, keys in
         reads.append(row)
         let fields: Object = [
@@ -2721,15 +2727,43 @@ import Carbon.HIToolbox
         attrs.merge(all, all.map { fields[$0] as CFTypeRef? ?? kCFNull! })
         return attrs
       })
-    // The first toggle follows initial validation. The final handle is a snapshot ref.
+    // Validate all guards once before writing, then only pending guards after earlier toggles.
+    // The final handle is a snapshot ref.
     let indexed = try reader.resolve(rows.indices.dropLast().map { ["index": $0] })
+    precondition(reads == Array(rows.dropLast()))
     reads.removeAll()
     var writes = [AXUIElement]()
-    try await toggleSelectedRows(rows.map { ($0, true) }, reader: reader, named: indexed) {
+    try await writeSelectedRows(rows, changes: rows.map { ($0, true) }, reader: reader, named: indexed) {
       row, _, _ in writes.append(row)
     }
     precondition(writes == rows)
-    precondition(reads == Array(rows.dropFirst().dropLast()), "Row reads: \(reads.count)")
+    let pending = Array(rows.dropFirst().dropLast())
+    precondition(reads == Array(rows.dropLast()) + pending, "Row reads: \(reads.count)")
+
+    func expectNoWrite(
+      _ expected: ErrorCode, _ requested: [AXUIElement], _ named: [LiveRowMatch], reader: AXTableRows
+    ) async throws {
+      let toggles = [(old, false)] + requested.map { ($0, true) }
+      for changes: [(AXUIElement, Bool)]? in [nil, toggles] {
+        writes.removeAll()
+        do {
+          try await writeSelectedRows(requested, changes: changes, reader: reader, named: named) {
+            row, _, _ in writes.append(row)
+          }
+          preconditionFailure("Dispatched an expired or stale row selection")
+        } catch let error as RPCError {
+          precondition(error.code == expected && writes.isEmpty)
+        }
+      }
+    }
+    var expired = reader
+    expired.deadline = .now()
+    expectRPCError(.actionFailed, "expired clear must not skip the deadline") { _ = try expired.resolve([]) }
+    try await expectNoWrite(.actionFailed, [], [], reader: expired)
+    try await expectNoWrite(.actionFailed, [target], [], reader: expired)
+    slots.swapAt(0, 1)
+    try await expectNoWrite(.targetChanged, [target], [indexed[1]], reader: reader)
+    slots = rows
 
     // The index still matches after recycling, but the label on the same handle must also match.
     let prefix: Object = ["text": "Staging", "matchMode": "prefix"]
@@ -2737,10 +2771,14 @@ import Carbon.HIToolbox
     for selector in [prefix, cell] {
       title = "Staging West"
       let named = try reader.resolve([["index": 1], selector])
+      title = "Staging East"  // Recycled during setup, before even the first deselection.
+      try await expectNoWrite(.targetChanged, [target], named, reader: reader)
+      title = "Staging West"
       writes.removeAll()
       do {
-        try await toggleSelectedRows([(old, false), (target, true)], reader: reader, named: named) {
-          row, _, _ in
+        try await writeSelectedRows(
+          [target], changes: [(old, false), (target, true)], reader: reader, named: named
+        ) { row, _, _ in
           writes.append(row)
           title = "Staging East"  // Deselecting recycles the same handle and slot.
         }
