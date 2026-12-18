@@ -61,7 +61,9 @@ extension AXTableRows {
       try check()
       let attrs = batch(el, [kAXIndexAttribute])
       try check()
-      guard let index = asAXInt(try attrs.optional(kAXIndexAttribute)), index != NSNotFound else {
+      // A missing index permits a handle lookup; a failed row read does not.
+      try attrs.checkSelectorMetadata(kAXIndexAttribute)
+      guard let index = asAXInt(attrs[kAXIndexAttribute]), index != NSNotFound else {
         return nil
       }
       guard (0..<total).contains(index), positions.updateValue(el, forKey: index) == nil else {

@@ -137,6 +137,11 @@ import Carbon.HIToolbox
       expectRPCError(.targetChanged, "stale AXIndex must not substitute another row with Pin") {
         _ = try reader.read(["rowScope": "selected", "where": [pin]])
       }
+      for var missing in [AXError.attributeUnsupported, .noValue, .failure] {
+        nodes[b]?[kAXIndexAttribute] = AXValueCreate(.axError, &missing)
+        let fallback = try reader.read(["rowScope": "selected", "count": 2])
+        precondition((fallback["rows"] as! [Object]).map { $0["index"] as! Int } == [1])
+      }
       nodes[b]?[kAXIndexAttribute] = nil
 
       // With no AXIndex, use AXRows identity and order, not the order of AXVisibleRows.
@@ -151,6 +156,12 @@ import Carbon.HIToolbox
       nodes[table]?[kAXVisibleRowsAttribute] = [detached]
       expectRPCError(.targetChanged, "a detached visible row has no source index") {
         _ = try reader.read(["rowScope": "visible"])
+      }
+      for var failure in [AXError.invalidUIElement, .cannotComplete] {
+        nodes[detached]?[kAXIndexAttribute] = AXValueCreate(.axError, &failure)
+        expectRPCError(.actionFailed, "a failed AXIndex read cannot prove a partial page empty") {
+          _ = try reader.read(["rowScope": "visible", "count": 2])
+        }
       }
       scopeKey = nil
     }
