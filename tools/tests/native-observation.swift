@@ -10,6 +10,7 @@ import Carbon.HIToolbox
     try await checkShortcutCancellation()
     checkDisplayRects()
     checkWindowVisibility()
+    try checkInactiveWindowHandles()
     checkFocusSampling()
     checkAXLines()
     try checkElementProcessPins()
@@ -118,6 +119,68 @@ import Carbon.HIToolbox
     let combined = discovery.cgOnlyWindows(
       apps: [app], existingWindowIds: [8, 17], includeOffSpace: true, unavailablePids: [pid])
     precondition(combined.map { $0["windowId"] as? CGWindowID } == [1, 2, 12])
+  }
+
+  private static func checkInactiveWindowHandles() throws {
+    let pid = getpid(), app = NativeApp(pid: pid)
+    let birth = try processBirthToken(pid: pid)
+    let a = AXUIElementCreateApplication(pid), b = AXUIElementCreateSystemWide()
+    let frame = CGRect(x: 0, y: 0, width: 300, height: 180)
+    func entry(_ id: CGWindowID, owner: pid_t = getpid()) -> CGEntry {
+      CGEntry(id: id, pid: owner, frame: frame, layer: 0, zOrder: nil, onScreen: id == 2, name: nil)
+    }
+    func window(_ el: AXUIElement, _ cg: CGEntry, _ title: String, role: String = kAXWindowRole)
+      -> NativeWindow
+    {
+      NativeWindow(
+        app: app, birth: birth, el: el, id: cg.id, cg: cg, role: role, title: title, document: nil,
+        frame: frame, minimized: false, focused: cg.onScreen, main: cg.onScreen,
+        parentWindowId: nil, parentEl: nil, isOnDisplay: true)
+    }
+    let original = window(a, entry(1), "Original"), visible = window(b, entry(2), "Visible")
+    var handles = WindowHandles(pid: pid, birth: birth)
+    precondition(!handles.remember(window(a, entry(3), "Dialog", role: kAXSheetRole)))
+    precondition(!handles.remember(window(a, entry(3, owner: pid + 1), "Foreign")))
+    precondition(handles.remember(original) && !handles.remember(original))
+    precondition(handles.remember(visible))
+    func absent(_ entries: [CGEntry], process: String, current: [NativeWindow] = [visible]) -> Bool {
+      handles.missing(from: current, entries: entries, birth: process) { _ in
+        preconditionFailure("Must not query a live, absent, or recycled window")
+      }.isEmpty
+    }
+    precondition(absent([entry(1), entry(2)], process: birth, current: [original, visible]))
+    precondition(absent([entry(2), entry(3)], process: birth))
+    precondition(absent([entry(1, owner: pid + 1)], process: birth))
+    precondition(absent([entry(1)], process: "new process"))
+    for invalid in [(pid + 1, CGWindowID(1), kAXWindowRole), (pid, 3, kAXWindowRole), (pid, 1, kAXSheetRole)] {
+      precondition(handles.missing(from: [visible], entries: [entry(1)], birth: birth) { _ in invalid }.isEmpty)
+    }
+
+    let recovered = handles.missing(from: [visible], entries: [entry(1), entry(2)], birth: birth) { el in
+      precondition(el == a)
+      return (pid, 1, kAXWindowRole)
+    }.map { window($0, $1, "Renamed") }
+    precondition(recovered.count == 1 && sameWindow(recovered[0], original))
+    precondition(recovered[0].visibility == .offSpace && recovered[0].json["axAccessible"] as? Bool == true)
+    let discovery = Discovery(inventory: [], displays: [])
+    func select(_ target: Object, sibling: NativeWindow) throws -> NativeWindow {
+      try discovery.resolveWindow(target, inventory: .init(
+        targets: [app], windows: [.success([sibling] + recovered)], pinned: nil))
+    }
+    let named: Object = ["pid": pid, "windowTitle": "Renamed"]
+    let byTitle = try select(named, sibling: visible)
+    let byID = try select(["windowId": 1], sibling: visible)
+    precondition(sameWindow(byTitle, original) && sameWindow(byID, original))
+    do {
+      _ = try select(named, sibling: window(b, entry(2), "Renamed"))
+      preconditionFailure("A matching inactive tab must count toward ambiguity")
+    } catch let error as RPCError { precondition(error.code == .ambiguousTarget) }
+    handles.forget(a)
+    precondition(absent([entry(1), entry(2)], process: birth))
+    precondition(handles.elements.count == 1 && handles.elements[2] == b)
+    precondition(handles.remember(window(b, entry(1), "Moved")))
+    handles.forget(a)  // A late close for A must not drop B at A's old ID.
+    precondition(handles.elements.count == 1 && handles.elements[1] == b)
   }
 
   private static func checkFocusSampling() {

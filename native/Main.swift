@@ -456,10 +456,10 @@ private let actionChanges =
 }
 
 // Run the blocking AX fan-out on the generic executor, preserving task cancellation.
-private func windowInventory(_ discovery: Discovery, _ apps: [NativeApp]) async
+private func windowInventory(_ discovery: Discovery, _ apps: [NativeApp], includeOffSpace: Bool) async
   -> [Result<[NativeWindow], Error>]
 {
-  discovery.windows(for: apps)
+  discovery.windows(for: apps, includeOffSpace: includeOffSpace)
 }
 
 @MainActor func list(_ p: Object) async throws -> Object {
@@ -491,7 +491,7 @@ private func windowInventory(_ discovery: Discovery, _ apps: [NativeApp]) async
     var allAxWindowIds = Set<CGWindowID>()
     var unavailable = [(pid: pid_t, error: RPCError)]()
     var browserApps = [(pid: pid_t, windows: [NativeWindow])]()
-    let inventories = await windowInventory(discovery, apps)
+    let inventories = await windowInventory(discovery, apps, includeOffSpace: includeOffSpace)
     for (app, inventory) in zip(apps, inventories) {
       try Task.checkCancellation()
       do {

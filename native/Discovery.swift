@@ -368,6 +368,126 @@ func sameWindow(_ live: NativeWindow, _ pinned: NativeWindow) -> Bool {
     && CFEqual(live.el, pinned.el)
 }
 
+// AppKit can drop an inactive tab from AXWindows while its original AXWindow
+// remains usable. Never retain document contents, titles, frames or child refs.
+struct WindowHandles {
+  let pid: pid_t, birth: String
+  private(set) var elements = [CGWindowID: AXUIElement]()
+
+  mutating func remember(_ window: NativeWindow) -> Bool {
+    guard window.pid == pid, window.birth == birth, window.role == kAXWindowRole,
+      window.parentEl == nil, let id = window.id, window.cg?.pid == pid, window.cg?.id == id,
+      elements[id] != window.el
+    else { return false }
+    // A window can acquire a new WindowServer ID when moving between tab groups.
+    forget(window.el)
+    elements[id] = window.el
+    return true
+  }
+
+  mutating func forget(_ element: AXUIElement) {
+    if let id = elements.first(where: { $0.value == element })?.key { elements[id] = nil }
+  }
+
+  func missing(
+    from current: [NativeWindow], entries: [CGEntry], birth: String,
+    identify: (AXUIElement) throws -> (pid_t?, CGWindowID?, String?)
+  ) rethrows -> [(AXUIElement, CGEntry)] {
+    guard self.birth == birth else { return [] }
+    let seen = Set(current.compactMap(\.id)), active = Set(current.map(\.el))
+    return try entries.compactMap { entry in
+      guard entry.pid == pid, !seen.contains(entry.id), let el = elements[entry.id], !active.contains(el)
+      else { return nil }
+      let (owner, id, role) = try identify(el)
+      guard owner == pid, id == entry.id, role == kAXWindowRole else { return nil }
+      return (el, entry)
+    }
+  }
+}
+
+private final class RetainedWindows: @unchecked Sendable {
+  static let shared = RetainedWindows()
+  private let lock = NSLock()
+  private var processes = [pid_t: Process]()
+
+  private final class Process {
+    let observer: AXObserver, exit: DispatchSourceProcess
+    var handles: WindowHandles
+
+    init?(pid: pid_t, birth: String) {
+      var observer: AXObserver?
+      guard AXObserverCreate(pid, { observer, el, _, _ in
+        RetainedWindows.shared.destroyed(observer, el)
+      }, &observer) == .success, let observer else { return nil }
+      self.observer = observer
+      handles = WindowHandles(pid: pid, birth: birth)
+      exit = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit)
+      exit.setEventHandler { [weak self] in
+        if let self { RetainedWindows.shared.exited(pid, self) }
+      }
+      exit.activate()
+      CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+    }
+
+    deinit {
+      exit.cancel()
+      CFRunLoopSourceInvalidate(AXObserverGetRunLoopSource(observer))
+    }
+  }
+
+  private func exited(_ pid: pid_t, _ process: Process) {
+    lock.withLock {
+      if processes[pid] === process { processes[pid] = nil }
+    }
+  }
+
+  private func destroyed(_ observer: AXObserver, _ element: AXUIElement) {
+    // A destroyed element supports CFEqual but no AX queries, including its PID.
+    lock.withLock {
+      guard let (pid, process) = processes.first(where: { $0.value.observer === observer }) else { return }
+      process.handles.forget(element)
+      if process.handles.elements.isEmpty { processes[pid] = nil }
+    }
+  }
+
+  func remember(_ window: NativeWindow) {
+    guard window.role == kAXWindowRole, window.parentEl == nil, window.cg != nil else { return }
+    let pid = window.pid
+    let observer: AXObserver? = lock.withLock {
+      if processes[pid]?.handles.birth != window.birth {
+        guard (try? processBirthToken(pid: pid)) == window.birth else { return nil }
+        processes[pid] = Process(pid: pid, birth: window.birth)
+      }
+      guard let process = processes[pid], process.handles.remember(window) else { return nil }
+      return process.observer
+    }
+    guard let observer else { return }
+    let result = AXObserverAddNotification(
+      observer, window.el, kAXUIElementDestroyedNotification as CFString, nil)
+    if result != .success && result != .notificationAlreadyRegistered {
+      destroyed(observer, window.el)
+    }
+  }
+
+  func handles(_ pid: pid_t) -> WindowHandles? {
+    lock.withLock { processes[pid]?.handles }
+  }
+
+  func identify(_ el: AXUIElement, in handles: WindowHandles) throws -> (pid_t?, CGWindowID?, String?) {
+    do {
+      let role = try readAX(el, kAXRoleAttribute) as? String
+      return (axPid(el), axWindowId(for: el), role)
+    } catch let error as RPCError where error.axError == .invalidUIElement {
+      lock.withLock {
+        if let process = processes[handles.pid], process.handles.birth == handles.birth {
+          process.handles.forget(el)
+        }
+      }
+      return (nil, nil, nil)
+    }
+  }
+}
+
 /// An image target never grants an AX action or reference. A WindowServer-only
 /// target takes its geometry from the current lookup, not a prior observation.
 struct CaptureWindow {
@@ -543,8 +663,11 @@ final class Discovery {
     }
     return matches[0]
   }
-  func windows(for targets: [NativeApp]) -> [Result<[NativeWindow], Error>] {
-    guard targets.count > 1 else { return targets.map { app in Result { try windows(app) } } }
+  func windows(for targets: [NativeApp], includeOffSpace: Bool = false) -> [Result<[NativeWindow], Error>] {
+    func inventory(_ app: NativeApp) -> Result<[NativeWindow], Error> {
+      Result { try windows(app, includeRetained: includeOffSpace) }
+    }
+    guard targets.count > 1 else { return targets.map(inventory) }
     let cgPids = Set(cg.map(\.pid))
     // A worker can finish in any order. Keep failures alongside their original PID.
     let resultLock = NSLock()
@@ -554,14 +677,15 @@ final class Discovery {
       if app.running?.activationPolicy != .regular && !cgPids.contains(app.processIdentifier) {
         return
       }
-      let result = Result { try windows(app) }
+      let result = inventory(app)
       resultLock.withLock { results[i] = result }
     }
     return results
   }
 
   func windows(
-    _ app: NativeApp, pinned: CGEntry? = nil, check: () throws -> Void = Task.checkCancellation
+    _ app: NativeApp, pinned: CGEntry? = nil, includeRetained: Bool = false,
+    check: () throws -> Void = Task.checkCancellation
   ) throws
     -> [NativeWindow]
   {
@@ -626,7 +750,9 @@ final class Discovery {
         try addCandidate(el)
         if let i = indices[el], candidates[i].role == kAXWindowRole {
           let focused = try checked(axElement(a, kAXFocusedWindowAttribute))
-          return [try makeWindow(candidates[i], pinned.id, pinned, nil, focused)]
+          let window = try makeWindow(candidates[i], pinned.id, pinned, nil, focused)
+          RetainedWindows.shared.remember(window)
+          return [window]
         }
       }
     }
@@ -806,6 +932,25 @@ final class Discovery {
       results.append(
         try makeWindow(cand, id, entries.first { $0.id == id }, parentWindowId, focused,
           frame: frames[index]))
+    }
+    // A frame-only match cannot establish the identity of overlapping tabs.
+    if !fallback { results.forEach(RetainedWindows.shared.remember) }
+    if (includeRetained || (pinned != nil && results.isEmpty)),
+      let handles = RetainedWindows.shared.handles(pid)
+    {
+      let missing = try handles.missing(
+        from: results, entries: pinned.map { [$0] } ?? entries, birth: birth
+      ) { el in
+        try check()
+        return try RetainedWindows.shared.identify(el, in: handles)
+      }
+      for (el, entry) in missing {
+        let cand = Candidate(el: el, role: kAXWindowRole, id: entry.id)
+        let window = try makeWindow(cand, entry.id, entry, nil, focused)
+        guard RetainedWindows.shared.handles(pid)?.elements[entry.id] == el,
+          try processBirthToken(pid: pid) == birth else { continue }
+        results.append(window)
+      }
     }
     return results
   }
@@ -1003,7 +1148,9 @@ final class Discovery {
       throw RPCError(.invalidArgument, "Specify windowId, pid, or app.")
     }
     let inventories = targets.count == 1
-      ? [Result { try windows(targets[0], pinned: includeChildren ? nil : pinned) }]
+      ? [Result {
+        try windows(targets[0], pinned: includeChildren ? nil : pinned, includeRetained: p["windowTitle"] != nil)
+      }]
       : windows(for: targets)
     return WindowInventory(targets: targets, windows: inventories, pinned: pinned)
   }
