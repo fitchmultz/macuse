@@ -115,10 +115,10 @@ async function checkPermissions(native, prompt, checks) {
     const granted = "Granted to Macuse Helper.";
     const accessibilityHelp = prompt
       ? "Not granted. Approve Macuse Helper in System Settings > Privacy & Security > Accessibility."
-      : "Not granted. Run macuse-doctor --prompt to request Accessibility for Macuse Helper.";
+      : "Not granted. To inspect or control windows, allow Macuse Helper when asked for Accessibility.";
     const screenHelp = prompt
       ? "Not granted. Approve Macuse Helper in System Settings > Privacy & Security > Screen & System Audio Recording."
-      : "Not granted. Run macuse-doctor --prompt to request Screen Recording for Macuse Helper.";
+      : "Not granted. For screenshots or text recognition, allow Macuse Helper when asked for Screen Recording.";
     checks.push(
       check(
         "Accessibility permission",
@@ -245,7 +245,24 @@ async function main() {
   });
   if (values.help === true) {
     process.stdout.write(
-      `macuse doctor ${VERSION}\n\nUsage: macuse-doctor [--out <dir>] [--json] [--prompt]\n\nInstalls or updates MacuseHelper.app if needed, then checks signing and permissions without prompting.\n--prompt requests macOS Accessibility, Screen Recording, and Automation permissions for running supported browsers.\n`,
+      `Macuse diagnostics ${VERSION}
+
+Usage:
+  node tools/macuse-doctor.mjs [--out <dir>] [--json] [--prompt]
+
+If macuse-doctor is on your PATH, use it in place of node tools/macuse-doctor.mjs.
+
+Macuse installs or updates the helper if needed, then checks its signature
+and permissions. By default, it won’t ask for access. You only need the
+permissions for the features you use.
+
+Options:
+  --out <dir>   Save doctor.md and doctor.json in this directory.
+  --json        Print JSON instead of Markdown.
+  --prompt      Request both Accessibility and Screen Recording, plus
+                Automation for each running browser Macuse can script.
+  -h, --help    Show this help.
+`,
     );
     return;
   }
