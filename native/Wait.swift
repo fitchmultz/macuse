@@ -647,6 +647,9 @@ struct WindowWaitState {
           break
         }
         page = reading.page
+        // Returning the AX tree is optional. If requested, don't seed it with
+        // attributes from a scan that preceded this visual read.
+        treeResult?.prefix = nil
         if let deadline, now() >= deadline {
           probe.timedOut = true
           break
@@ -661,6 +664,15 @@ struct WindowWaitState {
         try validateOCRFrame(live, w)
         winner = WindowBranchWin(
           branch: branch, window: live, match: nil, urlResult: nil, ocrMatches: hits)
+      } catch let error as RPCError where error.code == .targetNotFound || error.isTransientAXReadFailure {
+        // Both acquisition and final validation can re-read the window. Only
+        // a new inventory can establish window_absent after an interrupted read.
+        if error.isTransientAXReadFailure {
+          guard deadline != nil else { throw error }
+          inventoryUnreadable = true
+        }
+        if let deadline { probe.timedOut = now() >= deadline }
+        break probeBranches
       } catch is OCRFrameChanged {
         // No trustworthy result for this branch. Don't let a later anyOf leaf win
         // or recapture here: the next normal probe starts over under the same deadline.

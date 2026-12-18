@@ -12,6 +12,7 @@ enum WaitConditionsTest {
     try checkBrowserActiveURL()
     try checkAnyOfParsingAndValidation()
     try checkOCRConditions()
+    try await checkOCRWindowRecheck()
     try await checkOCRWaits()
     try await checkMixedOCRWaits()
     try checkScopedElements()
@@ -138,6 +139,50 @@ enum WaitConditionsTest {
       id: 7, cg: cg, role: kAXWindowRole, title: "Board", document: document,
       frame: CGRect(x: 20, y: 30, width: width, height: 300), minimized: false, focused: false,
       main: true, parentWindowId: nil, parentEl: nil)
+  }
+
+  @MainActor private static func checkOCRWindowRecheck() async throws {
+    let window = boardWindow()
+    let parsed = try ParsedWaitCondition(["kind": "anyOf", "conditions": [
+      ["kind": "ocr_absent", "text": "Saving"], ["kind": "window_absent"],
+    ]])
+    let branches = parsed.branches.map { ResolvedWaitBranch(parsed: $0, expected: nil) }
+    let missing = RPCError(.targetNotFound, "Window closed")
+    let busy = RPCError(.actionFailed, "Window busy", axError: .cannotComplete)
+    for (failure, duringRead, shouldRetry) in [
+      (missing, false, true), (busy, false, true), (missing, true, true), (busy, true, true),
+      (RPCError(.permissionDenied, "No access"), false, false),
+      (RPCError(.actionFailed, "Permanent read failure"), false, false),
+      (RPCError(.targetChanged, "Replaced"), false, false),
+    ] {
+      var target: Object = ["windowId": 7], state = WindowWaitState()
+      var resolutions = 0, reads = 0
+      let firstProbeResolutions = duringRead ? 1 : 2
+      let deadline = ContinuousClock.now + .seconds(2)
+      func probe() async throws -> WaitProbe {
+        try await windowWaitProbe(
+          target: &target, branches: branches, state: &state, deadline: deadline,
+          resolveWindow: { _, _, _ in
+            resolutions += 1
+            if resolutions == 1 { return window }
+            throw resolutions == firstProbeResolutions ? failure : missing
+          }, readOCR: { _, _ in
+            reads += 1
+            if duringRead { throw failure }
+            return OCRPage(lines: [])
+          }, pinnedWindow: { _ in nil })
+      }
+      do {
+        let invalid = try await probe()
+        precondition(shouldRetry && !invalid.matched && !invalid.timedOut)
+        precondition(invalid.observation["ocrMatchCount"] == nil && resolutions == firstProbeResolutions)
+        let closed = try await probe()
+        precondition(closed.matchedIndex == 1 && reads == 1 && resolutions == firstProbeResolutions + 1)
+      } catch let error as RPCError {
+        if shouldRetry { throw error }
+        precondition(error.code == failure.code && resolutions == firstProbeResolutions && reads == 1)
+      }
+    }
   }
 
   @MainActor private static func checkOCRWaits() async throws {
@@ -337,7 +382,8 @@ enum WaitConditionsTest {
             hits[axHit] = WaitMatch(fields: ["role": "AXButton"], el: window.el)
           }
           return MultiWaitResult(
-            matches: hits, eliminated: [], truncated: false, truncatedReasons: [], visitedCount: 3)
+            matches: hits, eliminated: [], truncated: false, truncatedReasons: [], visitedCount: 3,
+            prefix: [window.el: AXBatch(window.el, [])])
         })
     }
     let axFirst = try await probe([ax, visual], axHit: 0)
@@ -345,6 +391,14 @@ enum WaitConditionsTest {
     let visualFirst = try await probe([visual, ax], axHit: nil)
     precondition(visualFirst.matchedIndex == 0 && scans == 0 && reads == 1)
     let miss: Object = ["kind": "ocr_absent", "text": "Card"]
+    target["includeAx"] = true
+    let axAfterOCR = try await probe([miss, ax], axHit: 1)
+    precondition(axAfterOCR.matchedIndex == 1 && axAfterOCR.waitPrefix?[window.el] != nil)
+    let ocrAfterAX = try await probe([ax, visual], axHit: nil)
+    guard case .window = ocrAfterAX.postMatch, ocrAfterAX.matchedIndex == 1, ocrAfterAX.waitPrefix == nil else {
+      throw RPCError(.actionFailed, "A visual winner must not return AX attributes from before recognition")
+    }
+    target["includeAx"] = false
     let interleaved = try await probe([miss, ax, visual, ax], axHit: 3)
     precondition(interleaved.matchedIndex == 2 && scans == 1 && reads == 1)
     precondition(interleaved.observation["element"] == nil && interleaved.observation["ocrMatch"] != nil)
