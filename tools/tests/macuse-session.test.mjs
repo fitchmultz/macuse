@@ -95,6 +95,16 @@ nodeTest("strict input validation agrees with the MCP validator on the published
         { windowId: 7, action: { type: "press", ref: { ocr: "Continue" } } },
         { windowId: 7, action: { type: "read_text", ref: { role: "AXTextArea" } } },
         { windowId: 7, action: { type: "read_text", ref: { ocr: "Continue" } } },
+        { windowId: 7, action: { type: "read_rows", ref: { role: "AXTable" }, start: 0 } },
+        { windowId: 7, action: { type: "read_rows", ref: { role: "AXTable" }, count: 0 } },
+        {
+          snapshotId: "s",
+          action: { type: "select_rows", ref: "e1", rowRefs: ["e2", { text: "A" }] },
+        },
+        {
+          snapshotId: "s",
+          action: { type: "select_rows", ref: "e1", rowRefs: [{ role: "AXRow" }] },
+        },
         { windowId: 7, action: { type: "wait", condition, intervalMs: 50 } },
         { windowId: 7, action: { type: "wait", condition, intervalMs: 49 } },
         { windowId: 7, action: { type: "wait", condition, timeoutMs: 0 } },
@@ -475,11 +485,9 @@ nodeTest(
   },
 );
 
-nodeTest("row selection, drag endpoints and waits stay snapshot-based", () => {
+nodeTest("drag endpoints and wait refs stay snapshot-based", () => {
   const ref = { role: "AXRow" };
   for (const action of [
-    { type: "select_rows", ref, rowRefs: [] },
-    { type: "select_rows", ref: "e1", rowRefs: [ref] },
     { type: "drag", fromRef: ref, toRef: "e2" },
     { type: "drag", fromRef: "e2", toRef: ref },
   ]) {
@@ -493,6 +501,76 @@ nodeTest("row selection, drag endpoints and waits stay snapshot-based", () => {
     () => validatedInput("macuse_wait", { snapshotId: "s", condition }),
     /expected string/u,
   );
+});
+
+nodeTest("within scopes AX refs and waits independently of the control match mode", () => {
+  const within = { role: "AXRow", text: "Staging" };
+  const ref = { text: "Edit", matchMode: "prefix", within };
+  const condition = { kind: "element_enabled", ...ref };
+  const branch = {
+    kind: "element_absent",
+    ref: "e3",
+    within: { ...within, matchMode: "contains" },
+  };
+  const composite = { kind: "anyOf", conditions: [condition, branch] };
+  for (const input of [
+    { windowId: 7, condition },
+    { scope: "menus", pid: 42, condition },
+    { snapshotId: "s", condition: composite },
+  ]) {
+    assert.deepEqual(validatedInput("macuse_wait", input), input);
+  }
+  const actions = [
+    { type: "wait", condition: composite },
+    { type: "press", ref },
+    { type: "click", ref: { role: "AXButton", within: { ...within, role: "AXGroup" } } },
+  ];
+  const input = { snapshotId: "s", actions };
+  assert.deepEqual(validatedInput("macuse_act", input), { ...input, allowFocus: true });
+});
+
+nodeTest("invalid scopes refuse standalone waits and whole batches before dispatch", async () => {
+  const { session, calls } = fixture({});
+  const within = { role: "AXRow", text: "Staging" };
+  const leaf = { kind: "element_present", text: "Edit" };
+  const conditions = [leaf, { kind: "window_present" }];
+  const invalid = [
+    null,
+    {},
+    { role: "AXRow" },
+    { text: "Staging" },
+    { ...within, role: "" },
+    { ...within, text: "" },
+    { ...within, matchMode: "regex" },
+    { ...within, within },
+  ];
+  const badConditions = [
+    ...invalid.map((scope) => ({ ...leaf, within: scope })),
+    { kind: "window_present", within },
+    { kind: "ui_changed", within },
+    { kind: "anyOf", conditions, within },
+    { kind: "anyOf", conditions: [leaf, { ...leaf, within: { role: "AXRow" } }] },
+    { kind: "anyOf", conditions: [leaf, { kind: "window_absent", within }] },
+  ];
+  for (const condition of badConditions) {
+    const result = await session.callTool("macuse_wait", { windowId: 7, condition });
+    assert.equal(result.structuredContent.outcome, "not_dispatched", JSON.stringify(condition));
+  }
+  for (const step of [
+    ...badConditions.map((condition) => ({ type: "wait", condition })),
+    ...invalid.map((scope) => ({ type: "press", ref: { text: "Edit", within: scope } })),
+    { type: "click", ref: { ocr: "Edit", within } },
+    { type: "click", ref: { text: "Edit", within }, x: 10 },
+    { type: "hover", ref: { text: "Edit", within }, y: 10 },
+    { type: "press", ref: { within } },
+  ]) {
+    const result = await session.callTool("macuse_act", {
+      snapshotId: "s",
+      actions: [press, step],
+    });
+    assert.equal(result.structuredContent.outcome, "not_dispatched", JSON.stringify(step));
+  }
+  assert.deepEqual(calls, []);
 });
 
 nodeTest("missing drag snapshots refuse the batch before a live press can dispatch", async () => {
@@ -1999,7 +2077,7 @@ nodeTest(
         actionTypes.add(typeProp.const);
       }
     }
-    for (const expected of ["set_selected_range", "select_rows", "set_disclosing"]) {
+    for (const expected of ["set_selected_range", "read_rows", "select_rows", "set_disclosing"]) {
       assert.ok(actionTypes.has(expected), `missing action ${expected}`);
     }
   },
@@ -2100,6 +2178,108 @@ nodeTest(
         },
       },
     ]);
+  },
+);
+
+nodeTest(
+  "row reads preserve all cells and selection accepts live, mixed and empty lists",
+  async () => {
+    const ref = { role: "AXTable", within: { role: "AXGroup", text: "Deployments" } };
+    const read = { type: "read_rows", ref, start: 1, count: 2 };
+    const rows = [
+      { index: 1, cells: ["Staging", "🦉".repeat(3000)], selected: false },
+      { index: 2, cells: ["Production", ""] },
+    ];
+    const steps = [
+      { type: "read_rows", rows, rowCount: 25, columns: ["Name", "Notes"], dispatched: false },
+    ];
+    const { session, calls } = fixture({ steps, dispatched: false });
+    const result = assertStructured(
+      await session.callTool("macuse_act", { windowId: 7, action: read }),
+    );
+    assert.equal(result.dispatched, false);
+    assert.deepEqual(result.steps, steps);
+    assert.deepEqual(calls, [
+      { method: "act", params: { ...actionDefaults, windowId: 7, actions: [read] } },
+    ]);
+
+    const select = {
+      type: "select_rows",
+      ref,
+      rowRefs: [{ text: "Staging" }, { text: "Prod", matchMode: "prefix" }],
+    };
+    for (const input of [
+      {
+        pid: 42,
+        actions: [{ type: "read_rows" }, { type: "select_rows", rowRefs: select.rowRefs }],
+      },
+      { snapshotId: "s", actions: [{ type: "select_rows", rowRefs: ["e1"] }] },
+      { windowId: 7, actions: [select, { ...select, rowRefs: [] }] },
+      {
+        snapshotId: "s",
+        actions: [
+          { type: "read_rows", ref: "e1" },
+          { ...select, rowRefs: ["e2", { text: "aging", matchMode: "contains" }] },
+          { ...select, ref: "e1" },
+        ],
+      },
+    ]) {
+      assert.deepEqual(validatedInput("macuse_act", input), { ...input, allowFocus: true });
+    }
+  },
+);
+
+nodeTest(
+  "invalid table reads and row selectors refuse the batch before the first mutation",
+  async () => {
+    const { session, calls } = fixture({});
+    const ref = { role: "AXTable" };
+    const read = { type: "read_rows", ref };
+    const select = { type: "select_rows", ref, rowRefs: [{ text: "Staging" }] };
+    for (const step of [
+      { ...read, ref: null },
+      { type: "select_rows" },
+      { ...read, ref: "" },
+      { ...read, ref: { ocr: "Users" } },
+      { ...read, start: -1 },
+      { ...read, start: 1.5 },
+      { ...read, count: 0 },
+      { ...read, count: 1.5 },
+      { ...select, ref: {} },
+      { ...select, ref: { ocr: "Users" } },
+      ...[
+        null,
+        {},
+        { role: "AXRow" },
+        { text: "" },
+        { text: "A", role: "AXRow" },
+        { text: "A", matchMode: "regex" },
+      ].map((row) => ({ type: "select_rows", ref: "e1", rowRefs: ["e2", row] })),
+    ]) {
+      const result = await session.callTool("macuse_act", {
+        snapshotId: "s",
+        actions: [press, step],
+      });
+      assert.equal(result.structuredContent.outcome, "not_dispatched", JSON.stringify(step));
+    }
+    const first = { type: "press", ref: { text: "Save" } };
+    for (const step of [
+      { ...read, ref: "e1" },
+      { ...select, ref: "e1" },
+      { type: "select_rows", rowRefs: ["e2"] },
+      { ...select, rowRefs: [...select.rowRefs, "e2"] },
+    ]) {
+      const result = await session.callTool("macuse_act", { windowId: 7, actions: [first, step] });
+      assert.equal(result.structuredContent.outcome, "not_dispatched");
+      assert.match(result.structuredContent.error?.message ?? "", /snapshotId/u);
+    }
+    for (const step of [{ type: "read_rows" }, { type: "select_rows", rowRefs: [] }]) {
+      const actions = [{ type: "app_activate", app: "Fixture" }, step];
+      const result = await session.callTool("macuse_act", { displayId: 1, actions });
+      assert.equal(result.structuredContent.outcome, "not_dispatched");
+      assert.match(result.structuredContent.error?.message ?? "", /windowId/u);
+    }
+    assert.deepEqual(calls, []);
   },
 );
 
