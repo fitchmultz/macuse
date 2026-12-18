@@ -211,6 +211,17 @@ nodeTest(
   },
 );
 
+nodeTest("page_eval returns JSON null for an expression that evaluates to undefined", async () => {
+  const { session, document } = fixture();
+  const { structuredContent: result } = await session.callTool("macuse_act", {
+    ...pinned,
+    action: { type: "page_eval", expression: "void ++document.marks" },
+  });
+  assert.equal(result.isError, false, result.error?.message);
+  assert.equal(document.marks, 1);
+  assert.equal(result.steps[0]?.result, null);
+});
+
 nodeTest("a page wait repeats only its predicate on the same pinned tab", async () => {
   const { session, document, nativeClient, calls } = fixture();
   const execute = nativeClient.call;
