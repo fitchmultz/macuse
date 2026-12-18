@@ -491,7 +491,7 @@ async function namedRows(session, { target, observe }, fixture) {
   const selected = await checked(session, "macuse_act", {
     ...input,
     actions: [
-      { type: "select_rows", rowRefs: [{ text: last }] },
+      { type: "select_rows", rowRefs: [{ text: "Item B7" }] },
       { type: "read_rows", start: 11, count: 1 },
     ],
   });
@@ -499,25 +499,36 @@ async function namedRows(session, { target, observe }, fixture) {
   const [selection, page] = records(selected.steps);
   assert.equal(selection?.selectedCount, 1);
   assert.equal(page?.rowCount, 12);
-  assert.deepEqual(
-    records(page.rows).map(({ index, cells }) => [index, cells]),
-    [[11, [last, "Pin"]]],
-  );
+  assert.deepEqual((await fixture.readState()).windowB.outlineSelectedTitles, ["Item B7"]);
+  const rows = records(page.rows);
+  assert.equal(rows.length, 1);
+  const [row] = rows;
+  assert.equal(row?.index, 11);
+  assert.deepEqual(row.cells, [last, "Pin"]);
+  const indexed = await checked(session, "macuse_act", {
+    ...input,
+    action: { type: "select_rows", rowRefs: [{ index: row.index, text: row.cells[0] }] },
+  });
+  assert.equal(indexed.focusChanged, false);
   const after = await fixture.readState();
   assert.deepEqual(after.windowB.outlineSelectedTitles, [last]);
   assert.deepEqual(after.windowB.outlineVisibleTitles, viewport);
   assert.equal(after.windowB.isKey, false);
   assert.deepEqual(after.windowA, before.windowA);
 
-  // The first valid selector must not change selection if the second is ambiguous.
-  const rowRefs = [{ text: "Item A2" }, { text: "Item A", matchMode: "prefix" }];
-  const ambiguous = await session.callTool("macuse_act", {
-    ...input,
-    action: { type: "select_rows", ref, rowRefs },
-  });
-  assertRefused(ambiguous, "ambiguous_target");
-  assert.equal(ambiguous.details.macuse.dispatched, false);
-  assert.deepEqual(await fixture.readState(), after);
+  // Neither partial selection nor falling back to the right label at the wrong index is safe.
+  for (const [code, rowRefs] of /** @type {const} */ ([
+    ["ambiguous_target", [{ text: "Item A2" }, { text: "Item A", matchMode: "prefix" }]],
+    ["target_changed", [{ index: row.index - 1, text: "Item A2" }]],
+  ])) {
+    const result = await session.callTool("macuse_act", {
+      ...input,
+      action: { type: "select_rows", ref, rowRefs },
+    });
+    assertRefused(result, code);
+    assert.equal(result.details.macuse.dispatched, false);
+    assert.deepEqual(await fixture.readState(), after);
+  }
 }
 /** @param {MacuseSession} session @param {Pinned} pinned @param {Fixture} fixture */
 async function menuCommands(session, pinned, fixture) {
