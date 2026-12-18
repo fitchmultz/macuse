@@ -6,6 +6,21 @@
       "expected_output": "Use macuse_act with app TextEdit, windowTitle Budget.txt, allowFocus false, a replace_text action on the live AXTextArea and observeAfter true. Verify the intended document and edit and check userFocusChanged. If more than one window has that title, inspect the candidates rather than choosing the frontmost window."
     },
     {
+      "id": "linked-background-edit",
+      "prompt": "In Pi, take the whole list in TextEdit’s Guests.txt, sort its lines alphabetically and replace just the [GUESTS] placeholder in the other app's draft in window 418. Each window has one editor. Keep duplicates, verify it, and don't show any names here or disturb my typing or clipboard.",
+      "expected_output": "Use one codemode script with allowFocus false on each macuse_act. Read the live AXTextArea in TextEdit by app and windowTitle with read_text. Check isError and completedCount, then sort all lines from steps[0].text in JavaScript, preserving duplicates. Never use an observation preview, keys, paste or clipboard. Read window 418 to calculate the expected full draft, replace_text on the unique placeholder and read_text again to verify exact equality. Return status and userFocusChanged for each call, not the contents. Stop on failure or ambiguity; don't replay a partial edit."
+    },
+    {
+      "id": "ordered-wait-timeout",
+      "prompt": "In window 418, press Refresh once, wait up to five seconds for the status label to say Ready, then read the whole report in the only text area. If it doesn't become ready, don't read the old report. Leave my typing window active.",
+      "expected_output": "Use one macuse_act batch with allowFocus false: press the Refresh button, wait with timeoutMs 5000 and an exact element_present condition for Ready on AXStaticText, then read_text on AXTextArea. Check isError, completedCount, the wait step's matched flag and userFocusChanged. On verification_failed with timedOut true, report that Refresh was already dispatched and the read skipped if confirmed by the steps; do not retry Refresh."
+    },
+    {
+      "id": "previously-seen-tab",
+      "prompt": "You just inspected TextEdit's Draft.txt. I've switched to a different tab. Without switching back or taking focus, check whether Draft.txt still ends with ‘Approved’.",
+      "expected_output": "Use macuse_act with allowFocus false and read_text on the earlier document's windowId or app and windowTitle. Check the full returned string, not a preview. Macuse rechecks the previously seen window's identity. If it is no longer accessible, say so rather than switching tabs, assuming arbitrary hidden tabs can be read or inspecting the active document instead."
+    },
+    {
       "id": "native-app-inspection",
       "prompt": "Use macuse to inspect Activity Monitor and tell me whether it preserved focus.",
       "expected_output": "Call macuse_list to discover and pin Activity Monitor's exact windowId, then call macuse_observe on that windowId without mutating state. Report observed focus behavior and coverage honestly without asserting universal focus isolation."
@@ -28,7 +43,7 @@
     {
       "id": "async-wait-and-paste",
       "prompt": "In Notes, open the pinned note window, wait for the editor field to become enabled, set the title field to ‘Q3 — résumé’ in the background, and paste formatted Markdown into the body while preserving my clipboard.",
-      "expected_output": "Pin the target Notes windowId with macuse_list and use macuse_wait (element_enabled or element_present) rather than blind sleep loops. Use macuse_act with set_value for the Unicode title field and paste with format md (which snapshots and restores NSPasteboard.general when preserveClipboard is enabled and reports pasteboardRestored), allowing automatic focus fallback when needed (default allowFocus: true) unless strict background-only execution was requested."
+      "expected_output": "Pin the target Notes windowId with macuse_list and use a wait step with an element_enabled condition before set_value for the Unicode title field, rather than blind sleep loops. For the requested formatted paste use format md (which snapshots and restores NSPasteboard.general when preserveClipboard is enabled and reports pasteboardRestored), allowing automatic focus fallback when needed (default allowFocus: true) unless strict background-only execution was requested."
     },
     {
       "id": "background-ocr-and-targeting",

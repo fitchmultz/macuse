@@ -25,6 +25,11 @@
     "reason": "Native app Unicode text input via set_selected_text, type, or clipboard-restoring paste."
   },
   {
+    "query": "Sort the list in the open TextEdit document and put it into my Notes draft without touching the clipboard or interrupting my typing.",
+    "should_trigger": true,
+    "reason": "Linked background Accessibility reads and edits across two native Mac apps."
+  },
+  {
     "query": "Open this website and fill the signup form in the browser DOM.",
     "should_trigger": false,
     "reason": "Ordinary web-page automation belongs to browser/CDP tooling."
