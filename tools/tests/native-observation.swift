@@ -6,6 +6,7 @@ import Carbon.HIToolbox
     try await SetValueTest.run()
     try await WaitConditionsTest.run()
     try await checkPermissionPrompts()
+    try checkApplicationURLs()
     try await checkInputRouting()
     try await checkShortcutCancellation()
     checkDisplayRects()
@@ -329,6 +330,20 @@ import Carbon.HIToolbox
       }
     }
     print("Passed offline first-use permission checks")
+  }
+
+  private static func checkApplicationURLs() throws {
+    // Exercise the nonrunning lookup directly, even when Calculator happens to be open.
+    let id = "com.apple.calculator"
+    guard let expected = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
+      preconditionFailure("Missing system Calculator")
+    }
+    for selector in [id, "Calculator", "calculator.app"] {
+      precondition(installedApplicationURL(selector) == expected, selector)
+    }
+    let path = try applicationURL(expected.path)
+    precondition(path == expected)
+    precondition(installedApplicationURL("Calculat*r") == nil)
   }
 
   @MainActor private static func checkInputRouting() async throws {

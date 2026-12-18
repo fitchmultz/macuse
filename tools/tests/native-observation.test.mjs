@@ -22,6 +22,7 @@ nodeTest(
     const binary = join(dir, "native-observation-test");
     await exec("xcrun", [
       "swiftc",
+      "-warnings-as-errors",
       "-parse-as-library",
       "-target",
       "arm64-apple-macosx14.0",

@@ -73,6 +73,7 @@ async function buildFixture(dir) {
   );
   await exec("/usr/bin/xcrun", [
     "swiftc",
+    "-warnings-as-errors",
     "-parse-as-library",
     "-target",
     "arm64-apple-macosx14.0",

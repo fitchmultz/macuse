@@ -205,6 +205,7 @@ function compileFixture(binary) {
       "/usr/bin/xcrun",
       [
         "swiftc",
+        "-warnings-as-errors",
         fileURLToPath(new URL("./fixtures/actuator-app.swift", import.meta.url)),
         "-o",
         binary,
