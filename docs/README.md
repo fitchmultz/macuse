@@ -1,8 +1,20 @@
-# macuse documentation
+# Macuse documentation
 
-- [Install and quickstart](../README.md)
-- [Agent usage skill](../skills/macuse/SKILL.md): operational rules for coding agents across Pi, Google Antigravity, MCP, and the CLI.
-- [Local installation and permissions](reference/local-install.md): macOS 14+ setup, code signing, Accessibility and Screen Recording permissions, Pi SDK tool selection, and troubleshooting.
-- [MCP and Antigravity setup](reference/cursor-mcp-setup.md): Google Antigravity (`agy`), Cursor, Claude Desktop, and standard MCP clients.
-- [Engineering standard records](reference/engineering-standard-records.md): Oxlint and Oxfmt adoption and quality exception records.
-- [Changelog](../CHANGELOG.md)
+## Use Macuse
+
+- [Start with Pi](../README.md#install-and-start) and try a first task in Finder. Already installed? [Update Macuse](../README.md#update-macuse).
+- [Connect a browser](reference/local-install.md#browser-setup) to work in signed-in tabs in Chrome, Brave or Safari.
+- [Install from a checkout](reference/local-install.md#install-and-reload) to run the CLI or [set up Antigravity, Cursor, Claude Desktop or another MCP client](reference/cursor-mcp-setup.md).
+- [Check permissions and troubleshoot](reference/local-install.md) if a Mac app, screenshot or browser tab is out of reach.
+- [See what changed](../CHANGELOG.md) in each release.
+
+## Guide an agent
+
+The [Macuse skill](../skills/macuse/SKILL.md) explains how to target an app or a [signed-in browser tab](../skills/macuse/SKILL.md#signed-in-browser-tabs), keep working in the background and verify the result.
+
+## Develop and release Macuse
+
+- [Find the code and checks for a change](../AGENTS.md).
+- [Build the native helper from source](reference/local-install.md#building-from-source-developers-only).
+- [Review the lint and formatting standards and exceptions](reference/engineering-standard-records.md).
+- [Sign, notarize and publish a helper release](reference/releasing.md).
