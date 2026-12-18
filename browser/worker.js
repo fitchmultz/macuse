@@ -280,9 +280,10 @@ async function inject(tab, tabId, step) {
   return frame.result;
 }
 
-/** @param {Action} step */
+/** @param {unknown} step */
 function missingReply(step) {
-  return step.type === "page_read" || step.type === "page_wait"
+  return record(step) &&
+    (step.type === "page_tabs" || step.type === "page_read" || step.type === "page_wait")
     ? failure("action_failed", "Browser did not return a page result.")
     : failure(
         "unknown_outcome",
@@ -349,10 +350,7 @@ function connect(reconnecting = false) {
       })
       .catch(() => {
         if (connection === port) {
-          port.postMessage({
-            ...failure("unknown_outcome", "Browser reply failed."),
-            id: message.id,
-          });
+          port.postMessage({ ...missingReply(message.step), id: message.id });
         }
       });
   }

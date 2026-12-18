@@ -40,7 +40,7 @@ nodeTest(
     const url = "https://example.org/new";
     const update = t.mock.fn(() => ({ ...old, pendingUrl: url }));
     const create = t.mock.fn(() => ({ id: 9 }));
-    const executeScript = t.mock.fn(() => []);
+    const executeScript = t.mock.fn(/** @returns {unknown[]} */ () => []);
     // Exercise the worker's generated expression with only fixture data and a JSON round trip.
     const execute = t.mock.fn(
       /** @param {{js:[{code:string}]}} injection */
@@ -237,6 +237,32 @@ nodeTest(
     });
     assert.partialDeepStrictEqual(lost, [{ error: { code: "unknown_outcome" }, dispatched: true }]);
     assert.equal(executeScript.mock.callCount(), 1);
+    const target = { css: "button" };
+    for (const step of [
+      { type: "page_tabs" },
+      { type: "page_read" },
+      { type: "page_wait", target },
+      { type: "page_click", target },
+    ]) {
+      const { type } = step;
+      const sent = postMessage.mock.callCount();
+      const scripts = executeScript.mock.callCount();
+      if (type !== "page_tabs") {
+        executeScript.mock.mockImplementationOnce(() => [{ result: { matched: true, items: [] } }]);
+      }
+      postMessage.mock.mockImplementationOnce(() => {
+        throw new Error("Reply too large");
+      });
+      onMessage.fire({ id: type, tabId: type === "page_tabs" ? undefined : "8", step });
+      await nextTurn();
+      assert.equal(postMessage.mock.callCount(), sent + 2);
+      const dispatched = type === "page_click";
+      const code = dispatched ? "unknown_outcome" : "action_failed";
+      assert.partialDeepStrictEqual(postMessage.mock.calls[sent + 1]?.arguments, [
+        { id: type, dispatched, error: { code } },
+      ]);
+      assert.equal(executeScript.mock.callCount(), scripts + (type === "page_tabs" ? 0 : 1));
+    }
     onDisconnect.fire();
     assert.equal(connectNative.mock.callCount(), 2);
     reconnect.fire();
