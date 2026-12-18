@@ -81,6 +81,8 @@ import Carbon.HIToolbox
     var visits = [AXUIElement]()
     var exposed = [a, b, c]
     var onLastRow: (() -> Void)?
+    var scopeKey: String?
+    var omittedCell: AXUIElement?
     var selecting = false
     var reader = AXTableRows(table: table, count: { _ in 3 }, slice: { _, range in
       ranges.append(range)
@@ -88,6 +90,12 @@ import Carbon.HIToolbox
     }, batch: { el, keys in
       visits.append(el)
       if el == c { onLastRow?() }
+      for key in [kAXSelectedRowsAttribute, kAXVisibleRowsAttribute] where keys.contains(key) {
+        precondition(el == table && scopeKey == key, "Unrequested row scope")
+      }
+      if el == omittedCell {
+        precondition(Set(keys).isDisjoint(with: AXBatch.textLabels + [kAXValueAttribute]))
+      }
       if selecting {
         precondition(el != table && !keys.contains(kAXColumnIndexRangeAttribute))
         precondition(!keys.contains(kAXSelectedAttribute) && !keys.contains(kAXHeaderAttribute))
@@ -107,6 +115,127 @@ import Carbon.HIToolbox
     precondition(rows[0]["selected"] as? Bool == true)
     let empty = try reader.read(["start": 4])
     precondition((empty["rows"] as? [Object])?.isEmpty == true && ranges == [1..<2])
+
+    func checkScopes() throws {
+      let pin: Object = ["column": "State", "text": "Pin"]
+      scopeKey = kAXSelectedRowsAttribute
+      expectRPCError(.unsupportedAction, "missing AXSelectedRows is not an empty selection") {
+        _ = try reader.read(["rowScope": "selected"])
+      }
+      nodes[table]?[kAXSelectedRowsAttribute] = [AXUIElement]()
+      let none = try reader.read(["rowScope": "selected"])
+      precondition((none["rows"] as? [Object])?.isEmpty == true && none["rowCount"] as? Int == 3)
+      nodes[table]?[kAXSelectedRowsAttribute] = [b]
+      nodes[b]?[kAXIndexAttribute] = 1
+      visits.removeAll()
+      let selection = try reader.read(["rowScope": "selected", "where": [pin], "columns": [0]])
+      let selected = selection["rows"] as! [Object]
+      precondition(selection["rowCount"] as? Int == 3 && selected.count == 1)
+      precondition(selected[0]["index"] as? Int == 1 && selected[0]["cells"] as? [String] == [long])
+      precondition(!visits.contains(live) && !visits.contains(secret))
+      nodes[b]?[kAXIndexAttribute] = 0
+      expectRPCError(.targetChanged, "stale AXIndex must not substitute another row with Pin") {
+        _ = try reader.read(["rowScope": "selected", "where": [pin]])
+      }
+      nodes[b]?[kAXIndexAttribute] = nil
+
+      // With no AXIndex, use AXRows identity and order, not the order of AXVisibleRows.
+      scopeKey = kAXVisibleRowsAttribute
+      nodes[table]?[kAXVisibleRowsAttribute] = [c, a]
+      visits.removeAll()
+      let visible = try reader.read(["rowScope": "visible"])["rows"] as! [Object]
+      precondition(visible.map { $0["index"] as! Int } == [0, 2] && !visits.contains(first))
+      let filtered = try reader.read(["start": 1, "count": 1, "rowScope": "visible"])
+      precondition((filtered["rows"] as? [Object])?.isEmpty == true)
+      let detached = node(kAXRowRole, [kAXTitleAttribute: "Staging UK"])
+      nodes[table]?[kAXVisibleRowsAttribute] = [detached]
+      expectRPCError(.targetChanged, "a detached visible row has no source index") {
+        _ = try reader.read(["rowScope": "visible"])
+      }
+      scopeKey = nil
+    }
+    try checkScopes()
+
+    func checkQueries() throws {
+      let stage: Object = ["column": "Name", "text": "Stag", "matchMode": "prefix"]
+      let pin: Object = ["column": "State", "text": "in", "matchMode": "contains"]
+      let match: Object = ["where": [stage, pin]]
+      let projected = try reader.read([
+        "rowScope": "all", "columns": ["State", 1, "Name", 2], "where": [stage, pin],
+      ])
+      let hits = projected["rows"] as! [Object]
+      precondition(projected["columns"] as? [String] == ["State", "", "Name", "State"])
+      precondition(projected["rowCount"] as? Int == 3 && hits.count == 1)
+      precondition(hits[0]["index"] as? Int == 0 && hits[0]["selected"] as? Bool == false)
+      precondition(hits[0]["cells"] as? [String] == ["Pin", "", "Staging", "Pin"])
+      // Row 0 and row 2 match, but count limits the source range, not the number of hits.
+      let middle = try reader.read(["start": 1, "count": 1, "where": [stage]])
+      precondition((middle["rows"] as? [Object])?.isEmpty == true)
+
+      // Inspect positions, but skip unrelated values and subtrees even on rejected rows.
+      omittedCell = first
+      var failure = AXError.cannotComplete
+      nodes[first]?[kAXValueAttribute] = AXValueCreate(.axError, &failure)
+      visits.removeAll()
+      let sparsePage = try reader.read(["start": 1, "count": 1, "columns": [2, 1]])
+      precondition(sparsePage["columns"] as? [String] == ["State", ""])
+      precondition((sparsePage["rows"] as! [Object])[0]["cells"] as? [String] == ["Pin", ""])
+      let rejected = try reader.read(["start": 1, "count": 1, "where": [["column": 2, "text": "pin"]]])
+      precondition((rejected["rows"] as? [Object])?.isEmpty == true && !visits.contains(text))
+      ranges.removeAll()
+      let indexed = try reader.resolve([["index": 1, "where": [pin]]])
+      precondition(indexed.map(\.el) == [b] && !visits.contains(text))
+      precondition(!ranges.isEmpty && ranges.allSatisfy { $0 == 1..<2 })
+      nodes[first]?[kAXValueAttribute] = nil
+      omittedCell = nil
+
+      for key: Any in ["name", 3] {
+        expectRPCError(.targetNotFound, "unknown column \(key)") {
+          _ = try reader.read(["columns": [key]])
+        }
+      }
+      nodes[blank]?[kAXTitleAttribute] = "Name"
+      expectRPCError(.ambiguousTarget, "duplicate header") { _ = try reader.resolve([match]) }
+      nodes[blank]?[kAXTitleAttribute] = "0"
+      let numericHeader = try reader.read(["count": 1, "columns": ["0", 0]])
+      precondition((numericHeader["rows"] as! [Object])[0]["cells"] as? [String] == ["", "Staging"])
+      nodes[blank]?[kAXTitleAttribute] = nil
+
+      for (key, value) in [(1, "classified"), (0, "row-b"), (0, "Stag"), (0, "staging")] {
+        expectRPCError(.targetNotFound, "exact displayed text only: \(value)") {
+          _ = try reader.resolve([["where": [["column": key, "text": value]]]])
+        }
+      }
+      expectRPCError(.targetChanged, "index guards must not drift to a different matching row") {
+        _ = try reader.resolve([["index": 1, "where": [stage, pin]]])
+      }
+      nodes[a]?[kAXEnabledAttribute] = false
+      expectRPCError(.unsupportedAction, "disabled unique match") { _ = try reader.resolve([match]) }
+      expectRPCError(.ambiguousTarget, "disabled matches count towards ambiguity") {
+        _ = try reader.resolve([["where": [stage]]])
+      }
+      nodes[a]?[kAXEnabledAttribute] = true
+      let guarded = try reader.resolve([["text": "row-b"], match, ["index": 0]])
+      precondition(guarded.map(\.el) == [b, a, a])
+      nodes[button]?[kAXTitleAttribute] = "Pinned"
+      expectRPCError(.targetChanged, "post-selection contains guard needs the full displayed value") {
+        try reader.recheck(guarded, verifyPosition: false)
+      }
+      nodes[button]?[kAXTitleAttribute] = "Pin"
+      nodes[state]?[kAXTitleAttribute] = "Action"
+      expectRPCError(.targetChanged, "predicate header changed before write") {
+        try reader.recheck(guarded)
+      }
+      nodes[state]?[kAXTitleAttribute] = "State"
+      onLastRow = { nodes[live]?[kAXValueAttribute] = "Staging 2" }
+      expectRPCError(.targetChanged, "row recycled mid-scan still matches both predicates") {
+        _ = try reader.resolve([match])
+      }
+      onLastRow = nil
+      nodes[live]?[kAXValueAttribute] = "Staging"
+    }
+    try checkQueries()
+
     nodes[table]?[kAXColumnsAttribute] = nil
     nodes[table]?[kAXColumnCountAttribute] = 3
     nodes[table]?[kAXColumnHeaderUIElementsAttribute] = [header]
@@ -123,6 +252,12 @@ import Carbon.HIToolbox
     let tail = withSpacer["rows"] as! [Object]
     precondition(tail[0]["cells"] as? [String] == ["A", "", "Pin"])
     precondition(tail[1]["cells"] as? [String] == ["", "", ""])
+    let spanning = try reader.read([
+      "start": 1, "columns": [1, "Name"], "where": [["column": 2, "text": "Pin"]],
+    ])
+    let afterSpan = spanning["rows"] as! [Object]
+    precondition(afterSpan.count == 1 && afterSpan[0]["index"] as? Int == 1)
+    precondition(afterSpan[0]["cells"] as? [String] == ["", "A"])
     nodes[b]?["AXCells"] = [live, secret, button, text]
     expectRPCError(.targetChanged, "extra cells must not silently widen an exposed table") {
       _ = try reader.read(["start": 1, "count": 1])
@@ -151,6 +286,16 @@ import Carbon.HIToolbox
     let labels = displayed[0]["cells"] as! [String]
     let standalone = displayed[1]["cells"] as! [String]
     precondition(labels == ["Staging UK", "42"] && standalone == ["7"])
+    let criteria: [Object] = [["column": 0, "text": labels[0]], ["column": 1, "text": labels[1]]]
+    let projected = try reader.read(["columns": [1, Int.max, 0], "where": criteria])
+    let matching = projected["rows"] as! [Object]
+    precondition(projected["columns"] == nil && matching.count == 1)
+    precondition(matching[0]["cells"] as? [String] == ["42", "", "Staging UK"])
+    let byCell = try reader.resolve([["where": criteria], ["where": [["column": 0, "text": "7"]]]])
+    precondition(byCell.map(\.el) == [b, c])
+    expectRPCError(.targetNotFound, "individual descendants are not displayed cell values") {
+      _ = try reader.resolve([["where": [["column": 0, "text": "UK"]]]])
+    }
     visits.removeAll()
     let guards = try reader.resolve([
       ["index": 1, "text": labels[0]], ["index": 1, "text": labels[1]],
@@ -246,6 +391,13 @@ import Carbon.HIToolbox
     nodes[c]?[kAXTitleAttribute] = nil
     expectRPCError(.actionFailed, "an inaccessible row is not a spacer") {
       _ = try reader.read(["start": 2])
+    }
+    let predicate: Object = ["column": 0, "text": "Staging"]
+    expectRPCError(.actionFailed, "do not return a partial filtered page after a later AX failure") {
+      _ = try reader.read(["where": [predicate], "columns": [0]])
+    }
+    expectRPCError(.actionFailed, "a failed predicate read cannot prove uniqueness") {
+      _ = try reader.resolve([["where": [predicate]]])
     }
     for invalid: Object in [["start": -1], ["count": 0], ["count": 1.5], ["start": true]] {
       expectInvalidArg({ _ = try reader.read(invalid) }, "invalid row slice")
@@ -2447,8 +2599,13 @@ import Carbon.HIToolbox
     }
     try preflight(["type": "select_rows", "ref": table, "rowRefs": []])
     try preflight(["type": "read_rows", "ref": "e1"], prior: snapshot)
+    let criteria: [Object] = [
+      ["column": "Name", "text": "Prod", "matchMode": "prefix"], ["column": 1, "text": "QA"],
+    ]
+    try preflight(["type": "read_rows", "columns": [1, "Name"], "rowScope": "visible", "where": criteria])
     let mixed: [Any] = [
       "e2", ["text": "Prod", "matchMode": "prefix"], ["index": 0], ["index": 2, "text": "QA"],
+      ["where": criteria], ["index": 3, "where": criteria],
     ]
     try preflight(["type": "select_rows", "rowRefs": mixed], prior: snapshot)
     for ref: Any in ["e1", table] {
@@ -2456,13 +2613,27 @@ import Carbon.HIToolbox
     }
     for bad: Object in [
       ["start": -1], ["count": 0], ["start": false], ["count": 1.5], ["ref": ""],
-      ["ref": 1], ["ref": NSNull()],
+      ["ref": 1], ["ref": NSNull()], ["rowScope": "active"], ["rowScope": false],
+      ["columns": []], ["columns": "Name"], ["columns": [0, ""]], ["columns": [true]],
+      ["columns": [-1]], ["columns": [0.5]], ["columns": [NSDecimalNumber(string: "1.000000000000000001")]],
     ] {
       expectInvalidArg({ try preflight(read.merging(bad) { _, v in v }) }, "read_rows \(bad)")
     }
     for bad: Any in [
+      [], criteria[0], [["column": "Name"]], [["text": "Prod"]], [["column": true, "text": "x"]],
+      [["column": -1, "text": "x"]], [["column": "", "text": "x"]], [["column": 0, "text": ""]],
+      [["column": 1, "text": "x", "matchMode": "regex"]],
+      [criteria[0], ["column": 0, "text": "x", "role": "AXCell"]],
+    ] {
+      expectInvalidArg({ try preflight(["type": "read_rows", "where": bad]) }, "read_rows where \(bad)")
+      expectInvalidArg({
+        try preflight(["type": "select_rows", "rowRefs": [["index": 0, "where": bad]]])
+      }, "select_rows where \(bad)")
+    }
+    for bad: Any in [
       "e1", [false], [""], [Object()], [["text": ""]], [["text": 1]],
       [["text": "A"], ["text": "B", "matchMode": "regex"]], [["text": "A", "role": kAXRowRole]],
+      [["text": "Prod", "where": criteria]], [["where": criteria, "matchMode": "contains"]],
     ] {
       var action = select
       action["rowRefs"] = bad
@@ -2494,7 +2665,7 @@ import Carbon.HIToolbox
           kAXRoleAttribute: kAXRowRole, kAXTitleAttribute: row == target ? title : "Other",
         ]
         var attrs = AXBatch(row, [])
-        let all = keys + [kAXValueAttribute]
+        let all = keys + AXBatch.textLabels + [kAXValueAttribute]
         attrs.merge(all, all.map { fields[$0] as CFTypeRef? ?? kCFNull! })
         return attrs
       })
@@ -2509,17 +2680,22 @@ import Carbon.HIToolbox
     precondition(reads == Array(rows.dropFirst().dropLast()), "Row reads: \(reads.count)")
 
     // The index still matches after recycling, but the label on the same handle must also match.
-    let named = try reader.resolve([["index": 1], ["text": "Staging", "matchMode": "prefix"]])
-    writes.removeAll()
-    do {
-      try await toggleSelectedRows([(old, false), (target, true)], reader: reader, named: named) {
-        row, _, _ in
-        writes.append(row)
-        title = "Staging East"  // Deselecting recycles the same handle and slot.
+    let prefix: Object = ["text": "Staging", "matchMode": "prefix"]
+    let cell: Object = ["where": [["column": 0, "text": "Staging", "matchMode": "prefix"]]]
+    for selector in [prefix, cell] {
+      title = "Staging West"
+      let named = try reader.resolve([["index": 1], selector])
+      writes.removeAll()
+      do {
+        try await toggleSelectedRows([(old, false), (target, true)], reader: reader, named: named) {
+          row, _, _ in
+          writes.append(row)
+          title = "Staging East"  // Deselecting recycles the same handle and slot.
+        }
+        preconditionFailure("Selected the replacement row")
+      } catch let error as RPCError {
+        precondition(error.code == .targetChanged && writes == [old])
       }
-      preconditionFailure("Selected the replacement row")
-    } catch let error as RPCError {
-      precondition(error.code == .targetChanged && writes == [old])
     }
   }
 

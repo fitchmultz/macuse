@@ -31,6 +31,8 @@ nodeTest(
       repoPath("../../native/Protocol.swift"),
       repoPath("../../native/Discovery.swift"),
       repoPath("../../native/Accessibility.swift"),
+      repoPath("../../native/RowQuery.swift"),
+      repoPath("../../native/RowScope.swift"),
       repoPath("../../native/Rows.swift"),
       repoPath("../../native/LiveActionRef.swift"),
       repoPath("../../native/Drag.swift"),
