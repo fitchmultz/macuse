@@ -1794,7 +1794,7 @@ enum WaitConditionsTest {
     var released = false
     var nextWriterRan = false
     await withCheckedContinuation { started in
-      writer.enqueue(id: "batch", method: "act") {
+      writer.enqueue(id: "batch", request: RPCRequest("act", ["action": "sleep"])) {
         started.resume()
         // Keep the exclusive lease until both waits return. Bound a broken implementation.
         try? await gate.wait(after: gate.revision, until: .now + .seconds(2))
@@ -1803,7 +1803,7 @@ enum WaitConditionsTest {
     }
     for cancel in [false, true] {
       await withCheckedContinuation { done in
-        reader.enqueue(id: "probe", method: "wait") {
+        reader.enqueue(id: "probe", request: RPCRequest("wait")) {
           // Run after the probe suspends. The next writer captures its pending read lease.
           Task { @MainActor in
             if cancel {

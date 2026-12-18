@@ -6,6 +6,60 @@ import os
 
 typealias Object = [String: Any]
 
+func isReadAction(_ kind: String) -> Bool {
+  switch kind {
+  case "read_rows", "read_text", "read_value", "find_text": return true
+  default: return false
+  }
+}
+
+struct RPCRequest {
+  let method: String
+  let params: Object
+  let actions: Result<[(String, Object)], Error>
+
+  init(_ method: String, _ params: Object = [:]) {
+    self.method = method
+    self.params = params
+    // Schedule and dispatch the same parsed steps. Report invalid batches in queue order.
+    actions = Result {
+      guard method == "act" else { return [] }
+      let steps: [Object]
+      if let batch = params["actions"] as? [Object] {
+        steps = batch
+      } else if let single = params["action"] as? Object {
+        steps = [single]
+      } else if let flat = params["action"] as? String {
+        var single = params
+        single["type"] = flat
+        // A flat open_url's windowId selects post-action observation, not a URL destination.
+        if flat == "open_url" { single.removeValue(forKey: "windowId") }
+        steps = [single]
+      } else {
+        throw RPCError(.invalidArgument, "Expected actions.")
+      }
+      guard (1...200).contains(steps.count) else {
+        throw RPCError(.invalidArgument, "Expected 1...200 actions.")
+      }
+      return try steps.map { step in
+        let kind = try step.string("type")
+        if kind == "sleep" { try step.validateInteger("ms", in: 0...60_000) }
+        return (kind, step)
+      }
+    }
+  }
+
+  var isRead: Bool {
+    switch method {
+    case "ping", "list", "observe", "snapshot", "screenshot", "record_status": return true
+    case "act":
+      guard case .success(let steps) = actions else { return false }
+      return steps.allSatisfy { isReadAction($0.0) }
+    default: return false
+    }
+  }
+}
+
 enum AXWorker {
   private static let queue = DispatchQueue(
     label: "com.fitchmultz.macuse.ax-worker", qos: .userInitiated, attributes: .concurrent)
@@ -125,7 +179,7 @@ final class RPCQueue: @unchecked Sendable {
 
   let barrier: Barrier
   private var pending = [String: Task<Void, Never>]()
-  private var sessionWaits = [UUID: Task<Void, Never>]()
+  private var sessionReads = [UUID: Task<Void, Never>]()
   private var sessionWriter: Task<Void, Never>?
 
   init(barrier: Barrier = Barrier()) { self.barrier = barrier }
@@ -141,19 +195,21 @@ final class RPCQueue: @unchecked Sendable {
     return tasks
   }
 
-  func enqueue(id: String, method: String, run: @escaping @MainActor () async -> Void) {
-    let isWait = method == "wait"
-    let read = ["ping", "list", "observe", "snapshot", "screenshot", "record_status"]
-      .contains(method)
+  func enqueue(id: String, request: RPCRequest, run: @escaping @MainActor () async -> Void) {
+    let isWait = request.method == "wait"
+    let read = request.isRead
+    let exclusive = !read && !isWait
     barrier.lock.withLock {
       let token = UUID()
       let localWriter = sessionWriter
-      let localWaits = (read || isWait) ? [] : Array(sessionWaits.values)
-      let request = Task { @MainActor in
+      // A read queued behind localWriter has no barrier lease yet. Swift can wake
+      // the next writer first, so it must also wait for those earlier reads.
+      let localReads = exclusive ? Array(sessionReads.values) : []
+      let task = Task { @MainActor in
         defer {
           barrier.lock.withLock {
             pending[id] = nil
-            if isWait { sessionWaits[token] = nil }
+            if !exclusive { sessionReads[token] = nil }
           }
         }
         await localWriter?.value
@@ -162,16 +218,16 @@ final class RPCQueue: @unchecked Sendable {
         } else if read {
           await barrier.withSharedRead { await run() }
         } else {
-          for wait in localWaits { await wait.value }
+          for prior in localReads { await prior.value }
           await barrier.withExclusiveWrite { await run() }
         }
       }
-      pending[id] = request
-      if isWait {
-        sessionWaits[token] = request
-      } else if !read {
-        sessionWriter = request
-        sessionWaits.removeAll()
+      pending[id] = task
+      if exclusive {
+        sessionWriter = task
+        sessionReads.removeAll()
+      } else {
+        sessionReads[token] = task
       }
     }
   }

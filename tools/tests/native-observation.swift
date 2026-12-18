@@ -1015,6 +1015,30 @@ import Carbon.HIToolbox
     }
   }
 
+  private static func checkReadActionSnapshots(_ window: WindowSnapshot) throws {
+    let store = SnapshotStore()
+    let source = store.retain(.window(window))
+    let root = store.retain(.window(window))
+    let baseline = store.retain(.window(window))
+    let unrelated = store.retain(.window(window))
+    let params: Object = [
+      "snapshotId": source, "actions": [["type": "read_text", "ref": "e1"], ["type": "read_rows"]],
+      "observeOptions": ["snapshotId": root, "rootRef": "e1", "diffFromSnapshotId": baseline],
+    ]
+    let plan = try ActObservePlan(params)
+    let inputs = store.actionInputs(for: RPCRequest("act", params), observeOptions: plan.options)
+    let write = RPCRequest("act", ["action": "press", "snapshotId": source])
+    precondition(store.actionInputs(for: write, observeOptions: [:]) === store)
+    // Simulate the next page of observations arriving while the batch is suspended.
+    for _ in 0..<64 { _ = store.retain(.window(window)) }
+    expectRPCError(.staleSnapshot, "evicted session input") { _ = try store.get(source) }
+    expectRPCError(.staleSnapshot, "unrelated input") { _ = try inputs.get(unrelated) }
+    _ = try inputs.get(source).requireWindow().element("e1")
+    _ = try inputs.get(root).requireWindow().element("e1")
+    let diff = try diffBaseline(plan.options, inputs)
+    precondition(diff?.id == baseline)
+  }
+
   private static func checkPreDispatchActValidation() throws {
     let hostPid = getpid()
     let remotePid = getppid()
@@ -1065,6 +1089,7 @@ import Carbon.HIToolbox
     let snapB = store.retain(.window(windowB))
     let targetA: Object = ["windowId": 101, "pid": hostPid]
     let targetB: Object = ["windowId": 202, "pid": remotePid]
+    try checkReadActionSnapshots(windowA)
     try checkRowActions(snapshot: windowA)
     try checkDragActions(snapshot: windowA, menu: windowAMenuBar, other: windowB)
 

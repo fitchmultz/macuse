@@ -812,6 +812,20 @@ struct PendingObservation {
 final class SnapshotStore: @unchecked Sendable {
   private let lock = NSLock()
   private var snapshots: [(id: String, target: Snapshot)] = []
+
+  // A parallel observation can evict a source between read steps or before observeAfter.
+  // Hold just the batch's inputs locally without extending their session lifetime.
+  func actionInputs(for request: RPCRequest, observeOptions: Object) -> SnapshotStore {
+    guard request.isRead else { return self }
+    let ids = [
+      request.params["snapshotId"], observeOptions["snapshotId"], observeOptions["diffFromSnapshotId"],
+    ].compactMap { $0 as? String }
+    guard !ids.isEmpty else { return self }
+    let inputs = SnapshotStore()
+    inputs.snapshots = lock.withLock { snapshots.filter { ids.contains($0.id) } }
+    return inputs
+  }
+
   func get(_ id: String) throws -> Snapshot {
     lock.lock()
     defer { lock.unlock() }

@@ -134,7 +134,8 @@ private let actionChanges =
     kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification,
   ]
 
-@MainActor private func act(_ p: Object, _ store: SnapshotStore) async throws -> Object {
+@MainActor private func act(_ request: RPCRequest, _ sessionStore: SnapshotStore) async throws -> Object {
+  let p = request.params
   let allowFocus = try p.flag("allowFocus", true)
   let settleMs = try p.int("settleMs", 0)
   guard (0...30_000).contains(settleMs) else {
@@ -159,26 +160,9 @@ private let actionChanges =
   func arm(_ pid: pid_t, _ elements: [AXUIElement]) { arm([(pid: pid, elements: elements)]) }
   var surfaceOwners = [pid_t: String]()
   var lastLaunch: (pid: pid_t, birth: String?)?
-  let actions: [Object]
-  if let batch = p["actions"] as? [Object] {
-    actions = batch
-  } else if let single = p["action"] as? Object {
-    actions = [single]
-  } else if let flat = p["action"] as? String {
-    var single = p
-    single["type"] = flat
-    // The legacy flat form's windowId selects post-action observation for global open_url.
-    if flat == GlobalAction.openURL.rawValue { single.removeValue(forKey: "windowId") }
-    actions = [single]
-  } else {
-    throw RPCError(.invalidArgument, "Expected actions.")
-  }
-  guard (1...200).contains(actions.count) else {
-    throw RPCError(.invalidArgument, "Expected 1...200 actions.")
-  }
-  let typedActions = try actions.map { action -> (String, Object) in
-    let kind = try action.string("type")
-    if kind == "sleep" { try action.validateInteger("ms", in: 0...60_000) }
+  let actions = try request.actions.get()
+  let store = sessionStore.actionInputs(for: request, observeOptions: observePlan.options)
+  let typedActions = actions.map { kind, action -> (String, Object) in
     var args = action
     args["allowFocus"] = allowFocus
     args["snapshotId"] = p["snapshotId"]
@@ -451,7 +435,7 @@ private let actionChanges =
         let geometry = try ObserveGeometry(observeParams)
         let observation = try await observe(
           observeParams, store, geometry: geometry, pinned: pinned,
-          requestDeadline: requestDeadline).retain(in: store)
+          requestDeadline: requestDeadline).retain(in: sessionStore)
         result.merge(observation) { a, _ in a }
         var metadata = observation.filter {
           ["snapshotId", "scope", "truncated", "truncatedReasons", "visitedCount"].contains($0.key)
@@ -582,8 +566,10 @@ private func windowInventory(
 }
 
 @MainActor private func dispatch(
-  _ method: String, _ params: Object, _ session: RPCSession
+  _ request: RPCRequest, _ session: RPCSession
 ) async throws -> Object {
+  let method = request.method
+  let params = request.params
   let store = session.store
   // Reject invalid options before any AX lookup, capture or action dispatch.
   if ["observe", "snapshot", "screenshot", "act", "wait"].contains(method) {
@@ -621,7 +607,7 @@ private func windowInventory(
     return try await screenshot(params, w)
   case "act":
     return try await WorkflowRecorder.shared.withHelperAction {
-      try await act(params, store)
+      try await act(request, store)
     }
   case "wait":
     return try await waitFor(params, store, barrier: session.barrier)
@@ -727,11 +713,12 @@ private final class RPCSession: @unchecked Sendable {
       guard let params = request["params"] as? Object else {
         throw RPCError(.invalidArgument, "Expected params object.")
       }
-      requests.enqueue(id: id, method: method) { [self, id] in
+      let rpc = RPCRequest(method, params)
+      requests.enqueue(id: id, request: rpc) { [self, id] in
         do {
           try Task.checkCancellation()
           let result = try await PermissionPrompt.$request.withValue(PermissionPrompt.override(params)) {
-            try await dispatch(method, params, self)
+            try await dispatch(rpc, self)
           }
           let response: Object = ["id": id, "ok": true, "result": result]
           if method == "shutdown" {

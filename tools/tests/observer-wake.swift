@@ -3,16 +3,50 @@ import Foundation
 @main struct ObserverWakeTests {
   @TaskLocal private static var request: String?
 
+  private static func checkActions() throws {
+    let reads = ["read_rows", "read_text", "read_value", "find_text"].map { ["type": $0] }
+    for step in reads {
+      precondition(RPCRequest("act", ["action": step]).isRead)
+      let flat = RPCRequest("act", ["action": step["type"]!, "type": "click", "ref": "e1"])
+      let parsed = try flat.actions.get()
+      precondition(flat.isRead && parsed.count == 1 && parsed[0].0 == step["type"])
+      precondition(parsed[0].1["type"] as? String == parsed[0].0 && parsed[0].1["ref"] as? String == "e1")
+    }
+    for kind in ["wait", "sleep", "click", "select_text", "set_checked", "unknown"] {
+      let params: Object = [
+        "actions": reads + [["type": kind]], "action": reads[0], "readOnly": true,
+      ]
+      precondition(!RPCRequest("act", params).isRead)
+    }
+    let invalidBatches: [Object] = [
+      [:], ["actions": [], "action": reads[0]], ["actions": [[:]]],
+      ["actions": Array(repeating: reads[0], count: 201)],
+    ]
+    for invalid in invalidBatches {
+      let rpc = RPCRequest("act", invalid)
+      precondition(!rpc.isRead)
+      do {
+        _ = try rpc.actions.get()
+        preconditionFailure("Invalid action batch accepted")
+      } catch let error as RPCError { precondition(error.code == .invalidArgument) }
+    }
+    let flat = RPCRequest("act", ["action": "open_url", "windowId": 7])
+    let parsed = try flat.actions.get()
+    precondition(flat.params["windowId"] as? Int == 7 && parsed[0].1["windowId"] == nil)
+    precondition(!RPCRequest("reset_snapshots", ["action": reads[0]]).isRead)
+  }
+
   @MainActor private static func checkParallelReads() async {
     let barrier = RPCQueue.Barrier()
     let queue = RPCQueue(barrier: barrier)
+    let batch = RPCRequest("act", ["actions": [["type": "read_rows"], ["type": "find_text"]]])
     let gates = [DispatchSemaphore(value: 0), DispatchSemaphore(value: 0)]
     var finished = [String]()
     for i in gates.indices {
       let id = "read-\(i)"
       // Neither reader can leave until both have entered their blocking AX work.
       await withCheckedContinuation { started in
-        queue.enqueue(id: id, method: "observe") {
+        queue.enqueue(id: id, request: i == 0 ? batch : RPCRequest("observe")) {
           do {
             try await $request.withValue(id) {
               try await AXWorker.run {
@@ -56,8 +90,29 @@ import Foundation
     }
   }
 
+  @MainActor private static func checkQueuedReadOrder() async {
+    let queue = RPCQueue()
+    var order = [String]()
+    await withCheckedContinuation { done in
+      queue.enqueue(id: "first", request: RPCRequest("act", ["action": "press"])) {
+        order.append("first")
+        await Task.yield()
+      }
+      queue.enqueue(id: "read", request: RPCRequest("act", ["action": "read_text"])) {
+        order.append("read")
+      }
+      queue.enqueue(id: "clear", request: RPCRequest("reset_snapshots")) {
+        order.append("clear")
+        done.resume()
+      }
+    }
+    precondition(order == ["first", "read", "clear"], "Reset overtook a queued read")
+  }
+
   @MainActor static func main() async throws {
+    try checkActions()
     await checkParallelReads()
+    await checkQueuedReadOrder()
     let clock = ContinuousClock()
     let barrier = RPCQueue.Barrier()
     let queue = RPCQueue(barrier: barrier)
@@ -66,7 +121,7 @@ import Foundation
     defer { blocked.invalidate() }
     var order = [String]()
     await withCheckedContinuation { started in
-      queue.enqueue(id: "1", method: "wait") {
+      queue.enqueue(id: "1", request: RPCRequest("wait")) {
         order.append("wait")
         started.resume()
         do {
@@ -77,26 +132,33 @@ import Foundation
         } catch { preconditionFailure("Unexpected wait error") }
       }
     }
+    await withCheckedContinuation { read in
+      queue.enqueue(id: "read", request: RPCRequest("act", ["action": ["type": "read_value"]])) {
+        order.append("read")
+        read.resume()
+      }
+    }
     // A second wait must run concurrently, even with the same ID on another connection.
     // Same-session mutations wait for local waits before entering the shared barrier,
     // while same-session reads follow that mutation.
     await withCheckedContinuation { done in
-      other.enqueue(id: "1", method: "wait") {
+      other.enqueue(id: "1", request: RPCRequest("wait")) {
         order.append("other")
         queue.cancel("1")
         precondition(!Task.isCancelled)
       }
-      queue.enqueue(id: "2", method: "act") {
-        precondition(order == ["wait", "other", "cancelled"])
+      let mixed = RPCRequest("act", ["actions": [["type": "read_value"], ["type": "press"]]])
+      queue.enqueue(id: "2", request: mixed) {
+        precondition(order == ["wait", "read", "other", "cancelled"])
         await Task.yield()
         order.append("act")
       }
-      queue.enqueue(id: "3", method: "ping") {
-        order.append("ping")
+      queue.enqueue(id: "3", request: RPCRequest("act", ["action": "read_text"])) {
+        order.append("read_text")
         done.resume()
       }
     }
-    precondition(order == ["wait", "other", "cancelled", "act", "ping"])
+    precondition(order == ["wait", "read", "other", "cancelled", "act", "read_text"])
 
     let wake = AXWake()
     defer { wake.invalidate() }
