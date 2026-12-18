@@ -44,8 +44,8 @@ import Carbon.HIToolbox
       nodes[el]?[kAXRoleAttribute] = role
       return el
     }
-    func column(_ index: Int) -> AXValue {
-      var range = CFRange(location: index, length: 1)
+    func column(_ index: Int, span: Int = 1) -> AXValue {
+      var range = CFRange(location: index, length: span)
       return AXValueCreate(.cfRange, &range)!
     }
     let header = node(kAXButtonRole, [kAXTitleAttribute: "Name"])
@@ -74,11 +74,16 @@ import Carbon.HIToolbox
     var ranges = [Range<Int>]()
     var exposed = [a, b, c]
     var onLastRow: (() -> Void)?
+    var selecting = false
     var reader = AXTableRows(table: table, count: { _ in 3 }, slice: { _, range in
       ranges.append(range)
       return Array(exposed[range])
     }, batch: { el, keys in
       if el == c { onLastRow?() }
+      if selecting {
+        precondition(el != table && !keys.contains(kAXColumnIndexRangeAttribute))
+        precondition(!keys.contains(kAXSelectedAttribute) && !keys.contains(kAXHeaderAttribute))
+      }
       precondition(el != secret || !keys.contains(kAXValueAttribute))
       var attrs = AXBatch(el, [])
       let all = keys + AXBatch.textLabels + [kAXValueAttribute]
@@ -95,19 +100,65 @@ import Carbon.HIToolbox
     let empty = try reader.read(["start": 4])
     precondition((empty["rows"] as? [Object])?.isEmpty == true && ranges == [1..<2])
     nodes[table]?[kAXColumnsAttribute] = nil
+    nodes[table]?[kAXColumnCountAttribute] = 3
+    nodes[table]?[kAXColumnHeaderUIElementsAttribute] = [header]
+    nodes[b]?["AXCells"] = [last]
+    let sparse = try reader.read(["start": 1, "count": 1])
+    precondition(sparse["columns"] as? [String] == ["Name", "", ""])
+    precondition((sparse["rows"] as! [Object])[0]["cells"] as? [String] == ["", "", "Pin"])
+    let merged = node(kAXCellRole, [
+      kAXColumnIndexRangeAttribute: column(0, span: 2), kAXValueAttribute: "A",
+    ])
+    nodes[b]?["AXCells"] = [merged, button]
+    nodes[c]?[kAXTitleAttribute] = nil
+    let withSpacer = try reader.read(["start": 1])
+    let tail = withSpacer["rows"] as! [Object]
+    precondition(tail[0]["cells"] as? [String] == ["A", "", "Pin"])
+    precondition(tail[1]["cells"] as? [String] == ["", "", ""])
+    nodes[b]?["AXCells"] = [live, secret, button, text]
+    expectRPCError(.targetChanged, "extra cells must not silently widen an exposed table") {
+      _ = try reader.read(["start": 1, "count": 1])
+    }
+    nodes[table]?[kAXColumnCountAttribute] = nil
+    let onlyHeaders = try reader.read(["start": 0, "count": 1])
+    precondition(onlyHeaders["columns"] as? [String] == ["Name", "", ""])
+    precondition((onlyHeaders["rows"] as! [Object])[0]["cells"] as? [String] == ["Staging", "", "Pin"])
+    nodes[table]?[kAXColumnHeaderUIElementsAttribute] = nil
+    let invalidPosition = node(kAXCellRole, [
+      kAXColumnIndexRangeAttribute: column(Int.max - 1), kAXValueAttribute: "B",
+    ])
+    nodes[b]?["AXCells"] = [invalidPosition]
+    let noLayout = try reader.read(["start": 1])
+    let unknown = noLayout["rows"] as! [Object]
+    precondition(unknown[0]["cells"] as? [String] == ["B"])
+    precondition(unknown[1]["cells"] as? [String] == [])
+    nodes[b]?["AXCells"] = [last, first]
+    nodes[c]?[kAXTitleAttribute] = "Staging UK"
     let full = try reader.read([:])
     let all = full["rows"] as! [Object]
     precondition(full["columns"] == nil && all.count == 3)
     precondition(all[0]["cells"] as? [String] == ["Staging", "", "Pin"])
+    precondition(all[1]["cells"] as? [String] == ["Pin", long])
     precondition(all[0]["selected"] as? Bool == false && all[2]["selected"] == nil)
     precondition(all[2]["cells"] as? [String] == ["Staging UK"])
     ranges.removeAll()
+    selecting = true
     let found = try reader.resolve([
       ["text": "UK", "matchMode": "contains"], ["text": "Staging"], ["text": "row-b"],
       ["text": "日本語", "matchMode": "prefix"],
     ])
-    precondition(found == [c, a, b, b])
+    precondition(found.map(\.el) == [c, a, b, b])
     precondition(ranges == [0..<3, 2..<3, 0..<1, 1..<2])
+    exposed.swapAt(0, 1)
+    expectRPCError(.targetChanged, "prior toggle moved a pending named row") {
+      try reader.recheck([found[1]])
+    }
+    try reader.recheck(found, verifyPosition: false)
+    nodes[c]?[kAXTitleAttribute] = "Production UK"
+    expectRPCError(.targetChanged, "post-selection verification still requires the original label") {
+      try reader.recheck(found, verifyPosition: false)
+    }
+    exposed.swapAt(0, 1)
     // The table may sort or reuse the same AX element while we scan later rows.
     nodes[c]?[kAXTitleAttribute] = "QA"
     onLastRow = { nodes[live]?[kAXValueAttribute] = "Staging 2" }
@@ -146,6 +197,11 @@ import Carbon.HIToolbox
     nodes[c]?[kAXChildrenAttribute] = AXValueCreate(.axError, &failed)
     expectRPCError(.actionFailed, "failed read could hide a duplicate") {
       _ = try reader.resolve([["text": "Staging"]])
+    }
+    selecting = false
+    nodes[c]?[kAXTitleAttribute] = nil
+    expectRPCError(.actionFailed, "an inaccessible row is not a spacer") {
+      _ = try reader.read(["start": 2])
     }
     for invalid: Object in [["start": -1], ["count": 0], ["count": 1.5], ["start": true]] {
       expectInvalidArg({ _ = try reader.read(invalid) }, "invalid row slice")

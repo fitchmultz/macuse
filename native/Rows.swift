@@ -39,10 +39,8 @@ func readRows(_ action: Object, table: StoredElement, deadline: DispatchTime? = 
   try AXTableRows(table: table.el, deadline: deadline).read(action)
 }
 
-func resolveLiveRows(
-  _ selectors: [Object], table: StoredElement, deadline: DispatchTime? = nil
-) throws -> [AXUIElement] {
-  try AXTableRows(table: table.el, deadline: deadline).resolve(selectors)
+struct LiveRowMatch {
+  let el: AXUIElement, index: Int, text: String
 }
 
 private func checkRowsStatus(_ status: AXError) throws {
@@ -116,61 +114,70 @@ struct AXTableRows {
   func read(_ action: Object) throws -> Object {
     let range = try RowRange(action)
     let (total, elements) = try rows(range)
-    let columns = try columnNames()
+    let columns = try columnLayout()
+    var width = columns.names.count
     let result: [Object] = try elements.enumerated().map { offset, el in
-      let row = try readRow(el, width: columns.count, selecting: false)
+      let row = try readRow(el, columns: columns)
       var entry: Object = ["index": range.start + offset, "cells": row.cells]
       entry["selected"] = row.selected
+      width = max(width, row.cells.count)
       return entry
     }
     try check()
     var page: Object = ["rowCount": total, "rows": result]
-    if columns.contains(where: { !$0.isEmpty }) { page["columns"] = columns }
+    if columns.names.contains(where: { !$0.isEmpty }) {
+      page["columns"] = columns.names + [String](repeating: "", count: width - columns.names.count)
+    }
     return page
   }
 
-  func resolve(_ selectors: [Object]) throws -> [AXUIElement] {
+  func resolve(_ selectors: [Object]) throws -> [LiveRowMatch] {
     let queries = try selectors.map(RowSelector.init)
     guard !queries.isEmpty else { return [] }
     let (_, elements) = try rows(RowRange([:]))
-    var matches = [(index: Int, text: String, enabled: Bool)?](repeating: nil, count: queries.count)
+    var matches = [(row: LiveRowMatch, enabled: Bool)?](repeating: nil, count: queries.count)
     for (index, el) in elements.enumerated() {
-      let row = try readRow(el, width: 0, selecting: true)
+      let row = try readRow(el)
       for (i, query) in queries.enumerated() {
         guard let text = query.match(in: row.strings) else { continue }
         guard matches[i] == nil else {
           throw RPCError(.ambiguousTarget, "Multiple rows match \(query.text.debugDescription).")
         }
-        matches[i] = (index, text, row.enabled)
+        matches[i] = (LiveRowMatch(el: el, index: index, text: text), row.enabled)
       }
     }
-
-    // AppKit can reuse a row object after a sort. Recheck both its place in
-    // AXRows and the original full string, even for prefix/contains queries.
-    var verified = [Int: [String?]]()
     let result = try zip(queries, matches).map { query, match in
       try check()
       guard let match else {
         throw RPCError(.targetNotFound, "No row matches \(query.text.debugDescription).")
       }
       guard match.enabled else { throw RPCError(.unsupportedAction, "The matching row is disabled.") }
+      return match.row
+    }
+    try recheck(result)
+    return result
+  }
+
+  // AppKit can reuse row objects after a sort. Before writing, require the
+  // original slot and full string. A successful selection may itself reorder rows.
+  func recheck(_ matches: [LiveRowMatch], verifyPosition: Bool = true) throws {
+    var verified = [Int: [String?]]()
+    for match in matches {
+      try check()
       let index = match.index
-      let el = elements[index]
       if verified[index] == nil {
-        guard try slice(table, index..<(index + 1)) == [el] else {
+        if verifyPosition, try slice(table, index..<(index + 1)) != [match.el] {
           throw RPCError(.targetChanged, "The matching AXRow moved or disappeared.")
         }
-        let current = try readRow(el, width: 0, selecting: true)
+        let current = try readRow(match.el)
         guard current.enabled else { throw RPCError(.targetChanged, "The matching row was disabled.") }
         verified[index] = current.strings
       }
       guard verified[index]?.contains(match.text) == true else {
         throw RPCError(.targetChanged, "The matching row's text changed.")
       }
-      return el
     }
     try check()
-    return result
   }
 
   private func attributes(_ el: AXUIElement, _ keys: [String]) throws -> AXBatch {
@@ -183,16 +190,50 @@ struct AXTableRows {
     return attrs
   }
 
-  private func columnNames() throws -> [String] {
+  private struct Columns {
+    let count: Int?, names: [String]
+
+    func arrange(_ cells: [(text: String, span: CFRange?)]) throws -> [String] {
+      // Header labels alone don't establish a width. If positions aren't backed
+      // by the exposed shape, preserve AX order rather than expanding to a bogus index.
+      let extent = max(names.count, cells.count)
+      if count == nil, cells.contains(where: { cell in
+        guard let span = cell.span else { return false }
+        return span.location >= extent || span.length > extent - span.location
+      }) {
+        return cells.map(\.text) + [String](repeating: "", count: extent - cells.count)
+      }
+      var values = [String](repeating: "", count: names.count)
+      var next = 0
+      for (text, span) in cells {
+        let index = span?.location ?? next
+        let length = span?.length ?? 1
+        if let count, index >= count || length > count - index {
+          throw RPCError(.targetChanged, "The cell is outside the table's columns.")
+        }
+        next = index + length
+        if next > values.count { values += [String](repeating: "", count: next - values.count) }
+        values[index] = text
+      }
+      return values
+    }
+  }
+
+  private func columnLayout() throws -> Columns {
     try check()
-    let attrs = batch(table, [kAXColumnsAttribute, kAXColumnHeaderUIElementsAttribute, kAXHeaderAttribute])
+    let attrs = batch(table, [
+      kAXColumnCountAttribute, kAXColumnsAttribute, kAXColumnHeaderUIElementsAttribute, kAXHeaderAttribute,
+    ])
     let columns = try attrs.elements(kAXColumnsAttribute)
+    let reported = asAXInt(try attrs.checked(kAXColumnCountAttribute))
+    let count = reported.flatMap { $0 > 0 && $0 != NSNotFound ? $0 : nil }
+      ?? (columns.isEmpty ? nil : columns.count)
     var headers = try attrs.elements(kAXColumnHeaderUIElementsAttribute)
     if headers.isEmpty, let header = try attrs.header() {
       try check()
       headers = try batch(header, [kAXChildrenAttribute]).elements(kAXChildrenAttribute)
     }
-    var names = [String](repeating: "", count: columns.isEmpty ? headers.count : columns.count)
+    var names = [String](repeating: "", count: count ?? headers.count)
     for offset in names.indices {
       var index = offset
       var header: AXUIElement?
@@ -211,7 +252,7 @@ struct AXTableRows {
         names[index] = display(label) ?? names[index]
       }
     }
-    return names
+    return Columns(count: count, names: names)
   }
 
   private func display(_ attrs: AXBatch) -> String? {
@@ -221,47 +262,36 @@ struct AXTableRows {
       ?? (attrs.scalar as? NSNumber)?.stringValue ?? attrs.scalar as? String
   }
 
-  private func readRow(_ el: AXUIElement, width: Int, selecting: Bool) throws -> (
+  private func readRow(_ el: AXUIElement, columns: Columns? = nil) throws -> (
     cells: [String], strings: [String?], selected: Bool?, enabled: Bool
   ) {
+    let selecting = columns == nil
     let state = selecting ? kAXEnabledAttribute : kAXSelectedAttribute
     var attrs = try attributes(el, ["AXCells", kAXChildrenAttribute, state])
     var children = try attrs.elements("AXCells")
     if children.isEmpty { children = try attrs.elements(kAXChildrenAttribute) }
     var strings = try selecting || children.isEmpty ? attrs.selectorText() : []
-    var cells = [String](repeating: "", count: width)
-    var next = 0
-    if children.isEmpty {
-      let identifier = selecting ? attrs[kAXIdentifierAttribute] as? String : nil
-      guard let own = display(attrs) ?? identifier else {
-        throw RPCError(.unsupportedAction, "An AXRow exposes neither cells nor a readable label.")
-      }
-      if cells.isEmpty { cells.append(own) } else { cells[0] = own }
+    var cells = [(text: String, span: CFRange?)]()
+    if !selecting, children.isEmpty, let own = display(attrs), !own.isEmpty {
+      cells.append((own, nil))
     }
+    let keys = selecting ? [kAXChildrenAttribute] : [kAXChildrenAttribute, kAXColumnIndexRangeAttribute]
     for child in children {
-      var cell = try attributes(child, [kAXColumnIndexRangeAttribute, kAXChildrenAttribute])
+      var cell = try attributes(child, keys)
       if cell.role == kAXDisclosureTriangleRole { continue }
-      let text = try cellText(&cell, strings: &strings)
+      let text = try cellText(&cell, strings: &strings, selecting: selecting)
       if selecting { continue }
-      // AXCell order can differ from column order. Missing columns stay blank.
       let span = axRange(try cell.checked(kAXColumnIndexRangeAttribute))
-      let index = span.flatMap { $0.length > 0 && $0.location != NSNotFound ? $0.location : nil } ?? next
-      guard width == 0 || index < max(width, children.count) else {
-        throw RPCError(.targetChanged, "The cell is outside the table's columns.")
-      }
-      if index >= cells.count { cells += [String](repeating: "", count: index - cells.count + 1) }
-      cells[index] = text
-      next = index + 1
+      cells.append((text, span.flatMap { $0.location != NSNotFound && $0.length > 0 ? $0 : nil }))
     }
     let selected = try attrs.checked(kAXSelectedAttribute) as? Bool
     let enabled = try attrs.checked(kAXEnabledAttribute) as? Bool
-    return (cells, strings, selected, enabled != false)
+    return (try columns?.arrange(cells) ?? [], strings, selected, enabled != false)
   }
 
-  private func cellText(_ cell: inout AXBatch, strings: inout [String?]) throws -> String {
+  private func cellText(_ cell: inout AXBatch, strings: inout [String?], selecting: Bool) throws -> String {
     strings += try cell.selectorText()
     if cell.secure { return "" }
-    let own = display(cell)
     var parts = [String]()
     var seen: Set<AXUIElement> = [cell.el]
     var pending = try Array(cell.elements(kAXChildrenAttribute).reversed())
@@ -270,10 +300,11 @@ struct AXTableRows {
       var attrs = try attributes(el, [kAXChildrenAttribute])
       strings += try attrs.selectorText()
       if attrs.secure || attrs.role == kAXDisclosureTriangleRole { continue }
-      if let value = display(attrs), !value.isEmpty { parts.append(value) }
+      if !selecting, let value = display(attrs), !value.isEmpty { parts.append(value) }
       pending += try attrs.elements(kAXChildrenAttribute).reversed()
     }
+    if selecting { return "" }
     if cell.role == kAXCellRole && !parts.isEmpty { return parts.joined(separator: " ") }
-    return own ?? parts.joined(separator: " ")
+    return display(cell) ?? parts.joined(separator: " ")
   }
 }
