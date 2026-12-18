@@ -17,6 +17,7 @@ const monitor = `<script>
   document.addEventListener("focusin", () => record("focusin!"));
 </script>`;
 
+const longText = "Report".repeat(1100);
 const pages = new Map([
   [
     "/",
@@ -38,8 +39,18 @@ const pages = new Map([
       <button id="refresh">Refresh</button>
       <button onclick="record('wrong-frame!')">Apply</button>
     </main>
+    <table><tr><td>${longText}</td><td>Final</td></tr></table>
+    <aside>
+      <a id="blank" href="#destination" target="_blank"><span>${longText}</span></a>
+      <a id="same" href="#same-tab" target="_self">Continue</a>
+    </aside>
     <script>
       record("loaded");
+      // A regression must register as a click without actually stealing the active tab.
+      document.getElementById("blank").addEventListener("click", (event) => {
+        event.preventDefault();
+        record("unexpected-click!");
+      });
       const field = document.getElementById("filter");
       // Like a controlled input, ignore events if a direct assignment already updated the tracker.
       const native = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
@@ -79,17 +90,21 @@ function unchanged(result) {
 
 /** @param {MacuseSession} session @param {string} browserId @param {string} tabId */
 function inTab(session, browserId, tabId) {
-  /** @param {Record<string, unknown>} action @param {RegExp} [failure] */
+  /** @param {Record<string, unknown>} action @param {RegExp | string} [failure] */
   return async (action, failure) => {
     const { structuredContent: result } = await session.callTool("macuse_act", {
       browserId,
       tabId,
       action,
     });
-    if (failure) {
+    if (failure !== undefined) {
       assert.equal(result.isError, true);
       assert.equal(result.dispatched, false);
-      assert.match(JSON.stringify(result.error), failure);
+      if (typeof failure === "string") {
+        assert.equal(result.error?.code, failure);
+      } else {
+        assert.match(JSON.stringify(result.error), failure);
+      }
     } else {
       assert.equal(result.isError, false, result.error?.message);
     }
@@ -132,8 +147,21 @@ async function checkReads(act) {
   return ref;
 }
 
-/** @param {ReturnType<typeof inTab>} act */
-async function checkControls(act) {
+/** @param {ReturnType<typeof inTab>} act @param {string} url */
+async function checkLinksAndRows(act, url) {
+  const rows = await act({ type: "page_read", format: "rows", css: "table" });
+  assert.deepEqual(items(rows.items).map((row) => row.cells), [[longText, "Final"]]);
+  const links = await act({ type: "page_read", format: "links", css: "aside" });
+  assert.equal(items(links.items)[0]?.href, `${url}#destination`);
+  for (const css of ["#blank", "#blank span"]) {
+    await act({ type: "page_click", target: { css } }, "focus_required");
+  }
+  await act({ type: "page_click", target: { css: "#same" } });
+  await act({ type: "page_wait", url: "#same-tab" });
+}
+
+/** @param {ReturnType<typeof inTab>} act @param {string} url */
+async function checkControls(act, url) {
   const ref = await checkReads(act);
   const fill = await act({
     type: "page_fill",
@@ -158,6 +186,7 @@ async function checkControls(act) {
   const apply = { role: "button", name: "Apply" };
   await act({ type: "page_wait", frame, target: apply });
   await act({ type: "page_click", frame, target: apply });
+  await checkLinksAndRows(act, url);
   const log = await act({ type: "page_read", format: "text", css: "#events" });
   assert.equal(
     log.text,
@@ -177,7 +206,7 @@ async function validate(session, browserId, url) {
   const act = inTab(session, browserId, tabId);
   try {
     unchanged(opened);
-    await checkControls(act);
+    await checkControls(act, url);
   } finally {
     await act({ type: "page_close" });
   }
