@@ -15,7 +15,7 @@ Native macOS desktop automation through `MacuseHelper.app` for Pi, Google Antigr
 
 ## Signed-in browser tabs
 
-Find the right tab with `macuse_list({ includeBrowserTabs: true, query: "Jobs" })`. Match the title and URL, not the first result or the selected tab. Check both `browsers[]` and top-level `unavailable[]` before opening a duplicate: one profile's link can fail while others return tabs. The same tab can appear in two inventories. Use identifiers from **one**:
+Find the right tab with `macuse_list({ includeBrowserTabs: true, query: "Jobs" })`. Match the title and URL, not the first result or the selected tab. Successful profiles appear in `browsers[]`. Check top-level `unavailable[]` for a failed profile's `browserId` and `error` before opening a duplicate. The same tab can appear in two inventories. Use identifiers from **one**:
 
 - **Linked Chrome or Brave:** use `browserId` from `browsers[]` and the string `tabId` from its `tabs[]`. Omit `browserId` only if exactly one link is online. For linked discovery alone, add `includeWindows: false, includeApps: false`. Relist after a reconnect. Never use `browserWindowId` as a native `windowId`.
 - **Apple Events:** use `windowId` from `windows[]` and the scripted `tabId` (Chromium) or `tabIndex` from `window.browser.tabs[].index` (Safari or Chromium, one-based). Use the reported index, not a filtered array position. Recheck after tabs move. No `browserId` here.
