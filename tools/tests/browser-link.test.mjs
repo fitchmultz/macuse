@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { lstat, mkdtemp, readdir, rm } from "node:fs/promises";
+import { lstat, mkdtemp, readdir, rm, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import { listBrowsers, sendBrowserStep } from "../../lib/browser-link.mjs";
-import { fromBrowser } from "../../lib/browser-wire.mjs";
+import { fromBrowser, linkDirectory } from "../../lib/browser-wire.mjs";
 import { isObject } from "../../lib/guards.mjs";
 
 const host = fileURLToPath(new URL("../macuse-browser-host.mjs", import.meta.url));
@@ -60,12 +60,14 @@ async function* requests(output) {
   }
 }
 
-/** @param {import('node:test').TestContext} t */
-async function fixture(t) {
+/** @param {import('node:test').TestContext} t @param {boolean} [longHome] */
+async function fixture(t, longHome = false) {
   const previous = process.env.HOME;
-  const home = await mkdtemp("/tmp/macuse-link-");
+  const home = await mkdtemp(longHome ? `/tmp/macuse-link-${"界".repeat(8)}` : "/tmp/macuse-link-");
   process.env.HOME = home;
-  const dir = join(home, "Library", "Application Support", "macuse", "links");
+  const dir = longHome
+    ? await linkDirectory(true)
+    : join(home, "Library", "Application Support", "macuse", "links");
   /** @type {import('node:child_process').ChildProcessWithoutNullStreams[]} */
   const children = [];
   t.after(async () => {
@@ -81,10 +83,16 @@ async function fixture(t) {
       }
     }
     await rm(home, { recursive: true, force: true });
+    if (longHome && !dir.startsWith(`${home}/`)) {
+      await rmdir(dir);
+    }
   });
   const launch = async () => {
     const names = new Set(await readdir(dir).catch(() => []));
-    const child = spawn(process.execPath, [host]);
+    const child = spawn(process.execPath, [host], {
+      cwd: home,
+      env: { ...process.env, TMPDIR: home },
+    });
     children.push(child);
     const socket = await t.waitFor(async () => {
       const entry = (await readdir(dir)).find((name) => !names.has(name));
@@ -101,6 +109,24 @@ async function fixture(t) {
   };
   return { launch, dir };
 }
+
+nodeTest(
+  "long UTF-8 homes link a real host across different working and temporary directories",
+  { timeout: 10_000 },
+  async (t) => {
+    const { launch, dir } = await fixture(t, true);
+    const { child, browserId, next } = await launch();
+    const info = await lstat(dir);
+    assert.equal(info.uid, process.getuid?.());
+    assert.equal(info.mode & 0o777, 0o700);
+    const listing = listBrowsers({}, signal());
+    child.stdin.write(frame({ id: (await next()).id, browser: "Chrome", tabs: [tab] }));
+    assert.deepEqual(await listing, {
+      browsers: [{ browserId, browser: "Chrome", tabs: [tab] }],
+      unavailable: [],
+    });
+  },
+);
 
 nodeTest(
   "native messaging multiplexes clients and matches tab inventory without trusting routing fields",

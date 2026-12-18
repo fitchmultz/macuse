@@ -73,8 +73,8 @@ Use a linked Chrome or Brave profile to work in existing tabs or open an inactiv
 
 ### Link Chrome or Brave
 
-1. From a stable Macuse package directory with dependencies installed, run `node tools/macuse.mjs browser install`. This registers a local native messaging host for your macOS account and prints the extension directory. It doesn't load the extension or change browser settings.
-2. In **each profile you want to link**, open `chrome://extensions` or `brave://extensions`. Turn on **Developer mode**, choose **Load unpacked** and select the printed `browser/` directory. Leave Macuse enabled with site access for the pages you want to use. See [Chrome's instructions](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked).
+1. From the Macuse package directory with dependencies installed, run `node tools/macuse.mjs browser install`. This installs the extension files and native messaging host under `~/Library/Application Support/macuse/` for your macOS account. It doesn't load the extension or change browser settings.
+2. Once in **each profile you want to link**, open `chrome://extensions` or `brave://extensions`. Turn on **Developer mode**, choose **Load unpacked** and select the printed folder: `~/Library/Application Support/macuse/browser`. If you previously loaded Macuse from the package directory, load this folder instead. Leave Macuse enabled with site access for the pages you want to use. See [Chrome's instructions](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked).
 3. Only for custom `page_eval` expressions, open **Macuse → Details → Allow User Scripts**. [Chrome 138 and later use this per-extension switch](https://developer.chrome.com/docs/extensions/reference/api/userScripts); earlier versions use Developer mode and need Chrome 135+ for `userScripts.execute`. Built-in reads, waits and form actions don't need this switch or JavaScript from Apple Events.
 4. With the profile running, check the link from the package directory:
 
@@ -84,7 +84,9 @@ Use a linked Chrome or Brave profile to work in existing tabs or open an inactiv
 
    Replace `example.org` with part of an open tab's title or URL. Look in `browsers[]` for `browserId` and `tabs[].tabId`. Remove `query` to list all linked tabs. Omitting native windows avoids asking for Automation just to find a linked tab.
 
-Keep the package directory in place. Reload Macuse on the extensions page after updates; rerun `browser install` if Macuse or Node moves. Refresh the inventory after a reconnect: `browserId` identifies the connection, not a permanent profile name. If the link is missing, check that the intended profile is open and the extension is enabled, then reload the extension.
+After updating Macuse or moving Node, rerun `node tools/macuse.mjs browser install` from the current package directory, then reload Macuse on the extensions page in each linked profile. You don't need to keep the original package directory.
+
+Refresh the inventory after a reconnect: `browserId` identifies the connection, not a permanent profile name. If the link is missing, check that the intended profile is open and the extension is enabled, then reload the extension.
 
 ### Use Apple Events without an extension
 
