@@ -1,0 +1,209 @@
+// Opt-in only: node tools/validate-browser-live.mjs --browser-id <dedicated test link>
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { parseArgs } from "node:util";
+import { isObject, isUnknownArray } from "../lib/guards.mjs";
+import { MacuseSession } from "../lib/macuse-session.mjs";
+
+// Observe the page's own events, independently of the extension's isolated world.
+const monitor = `<script>
+  function record(event) {
+    const log = top.document.getElementById("events");
+    if (!document.hidden || document.activeElement !== document.body) log.append(" focus!");
+    log.append(" " + event);
+  }
+  document.addEventListener("visibilitychange", () => record("visibility!"));
+  document.addEventListener("focusin", () => record("focusin!"));
+</script>`;
+
+const pages = new Map([
+  [
+    "/",
+    `<!doctype html><title>Macuse controls</title>
+    <pre id="events">ready</pre>
+    ${monitor}
+    <nav>
+      <a href="/first">First report</a>
+      <a href="/settings">Settings</a>
+      <a hidden href="/hidden">Hidden report</a>
+      <a href="/second">Second report</a>
+    </nav>
+    <main>
+      <label for="filter">Report filter</label><input id="filter">
+      <label><input type="checkbox" id="archive"> Include archived</label>
+      <select aria-label="Order"><option>Recent</option><option value="az">Alphabetical</option></select>
+      <button disabled>Publish</button>
+      <button style="display:none">Refresh</button>
+      <button id="refresh">Refresh</button>
+      <button onclick="record('wrong-frame!')">Apply</button>
+    </main>
+    <script>
+      record("loaded");
+      const field = document.getElementById("filter");
+      // Like a controlled input, ignore events if a direct assignment already updated the tracker.
+      const native = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+      let tracked = field.value;
+      Object.defineProperty(field, "value", {
+        get: native.get,
+        set(value) { tracked = value; native.set.call(this, value); }
+      });
+      document.addEventListener("input", ({target}) => {
+        if (target === field && tracked !== field.value) {
+          tracked = field.value;
+          record("input:" + tracked);
+        }
+      });
+      document.addEventListener("change", ({target}) => {
+        record("change:" + (target.type === "checkbox" ? target.checked : target.value));
+      });
+      document.querySelector("main").addEventListener("click", ({target}) => {
+        if (target.id === "refresh") {
+          record("refresh");
+          target.replaceWith(target.cloneNode(true));
+        }
+      });
+    </script>
+    <iframe id="outer" src="/outer"></iframe>`,
+  ],
+  ["/outer", `<!doctype html><body>${monitor}<iframe id="inner" src="/inner"></iframe>`],
+  ["/inner", `<!doctype html><body>${monitor}<button onclick="record('nested')">Apply</button>`],
+]);
+
+/** @typedef {import("../lib/macuse-session.mjs").MacuseStructuredContent} Result */
+/** @param {Result} result */
+function unchanged(result) {
+  assert.equal(result.browserTabChanged, false, "Selected tab changed or could not be checked");
+  assert.equal(result.browserFocusChanged, false, "Window focus changed or could not be checked");
+}
+
+/** @param {MacuseSession} session @param {string} browserId @param {string} tabId */
+function inTab(session, browserId, tabId) {
+  /** @param {Record<string, unknown>} action @param {RegExp} [failure] */
+  return async (action, failure) => {
+    const { structuredContent: result } = await session.callTool("macuse_act", {
+      browserId,
+      tabId,
+      action,
+    });
+    if (failure) {
+      assert.equal(result.isError, true);
+      assert.equal(result.dispatched, false);
+      assert.match(JSON.stringify(result.error), failure);
+    } else {
+      assert.equal(result.isError, false, result.error?.message);
+    }
+    unchanged(result);
+    const [step] = result.steps;
+    assert.ok(step);
+    return step;
+  };
+}
+
+/** @param {unknown} value */
+function items(value) {
+  assert.ok(isUnknownArray(value) && value.every(isObject));
+  return value;
+}
+
+/** @param {ReturnType<typeof inTab>} act */
+async function checkReads(act) {
+  const links = { type: "page_read", format: "links", css: "nav", query: "REPORT", count: 1 };
+  for (const [start, title] of ["First report", "Second report"].entries()) {
+    const page = await act({ ...links, start });
+    assert.equal(page.total, 2);
+    assert.equal(page.hasMore, start === 0);
+    const rows = items(page.items);
+    assert.equal(rows.length, 1);
+    const [row] = rows;
+    assert.ok(row && Object.values(row).includes(title));
+    const path = start === 0 ? "/first" : "/second";
+    assert.ok(
+      Object.values(row).some((value) => typeof value === "string" && value.endsWith(path)),
+    );
+  }
+  const controls = items((await act({ type: "page_read", css: "main" })).items);
+  assert.ok(controls.some((item) => item.role === "textbox" && item.name === "Report filter"));
+  assert.ok(controls.some((item) => item.role === "checkbox" && item.name === "Include archived"));
+  const refresh = controls.filter((item) => item.role === "button" && item.name === "Refresh");
+  assert.equal(refresh.length, 1);
+  const ref = refresh[0]?.ref;
+  assert.ok(typeof ref === "string" && ref.length > 0);
+  return ref;
+}
+
+/** @param {ReturnType<typeof inTab>} act */
+async function checkControls(act) {
+  const ref = await checkReads(act);
+  const fill = await act({
+    type: "page_fill",
+    target: { role: "textbox", name: "Report filter" },
+    value: "Résumé",
+  });
+  assert.equal(fill.verified, true);
+  const target = { role: "checkbox", name: "Include archived" };
+  const check = { type: "page_check", target, checked: true };
+  assert.equal((await act(check)).verified, true);
+  assert.equal((await act(check)).dispatched, false);
+  const order = await act({
+    type: "page_select",
+    target: { name: "Order" },
+    value: "Alphabetical",
+  });
+  assert.equal(order.verified, true);
+  await act({ type: "page_click", target: { role: "button", name: "Publish" } }, /disabled/i);
+  await act({ type: "page_click", target: { ref } });
+  await act({ type: "page_click", target: { ref } }, /stale|expired|detached/i);
+  const frame = ["#outer", "#inner"];
+  const apply = { role: "button", name: "Apply" };
+  await act({ type: "page_wait", frame, target: apply });
+  await act({ type: "page_click", frame, target: apply });
+  const log = await act({ type: "page_read", format: "text", css: "#events" });
+  assert.equal(
+    log.text,
+    "ready loaded input:Résumé change:Résumé change:true change:az refresh nested",
+  );
+}
+
+/** @param {MacuseSession} session @param {string} browserId @param {string} url */
+async function validate(session, browserId, url) {
+  const { structuredContent: opened } = await session.callTool("macuse_act", {
+    browserId,
+    action: { type: "page_open", url },
+  });
+  assert.equal(opened.isError, false, opened.error?.message);
+  const { tabId } = opened;
+  assert.ok(typeof tabId === "string" && tabId.length > 0);
+  const act = inTab(session, browserId, tabId);
+  try {
+    unchanged(opened);
+    await checkControls(act);
+  } finally {
+    await act({ type: "page_close" });
+  }
+}
+
+const { values } = parseArgs({ options: { "browser-id": { type: "string" } } });
+const browserId = values["browser-id"]?.trim();
+assert.ok(
+  browserId !== undefined && browserId !== "",
+  "Pass --browser-id from a dedicated test browser",
+);
+await using server = createServer((request, response) => {
+  const html = pages.get(request.url ?? "");
+  response.writeHead(html === undefined ? 404 : 200, {
+    "Content-Type": "text/html; charset=utf-8",
+  });
+  response.end(html);
+});
+server.listen(0, "127.0.0.1");
+await once(server, "listening");
+const address = server.address();
+assert.ok(address !== null && typeof address !== "string");
+const session = new MacuseSession();
+try {
+  await validate(session, browserId, `http://127.0.0.1:${address.port}/`);
+  console.log("Macuse inactive browser controls, events, pagination, refs and frames passed.");
+} finally {
+  await session.stop();
+}
