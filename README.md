@@ -1,10 +1,14 @@
 # Macuse
 
-Ask your coding agent to check a build in a browser tab where you’re already signed in, edit a phrase in a Mac app or read an error from a covered window. You can keep typing while the agent works in another tab.
+Macuse lets your coding agent work in Mac apps and browser tabs where you’re already signed in. You can keep typing while the agent checks a build in another tab or reads an error from a window behind yours.
 
 ## Install and start
 
-You’ll need an Apple Silicon Mac running macOS 14.0+ and arm64 Node.js `24.22.3+` (24.x) or `26.13.1+`. With [Pi](https://github.com/earendil-works/pi) 1.9.0+ or [Fitch Pi](https://github.com/fitchmultz/pi), run:
+You’ll need an Apple Silicon Mac running macOS 14.0+ and arm64 Node.js `24.22.3+` (24.x) or `26.13.1+`.
+
+Using [Antigravity, Cursor, Claude Desktop or another MCP client](https://github.com/fitchmultz/macuse/blob/main/docs/reference/cursor-mcp-setup.md)? You can skip Pi and connect your client directly.
+
+For [Pi](https://github.com/earendil-works/pi) or [Fitch Pi](https://github.com/fitchmultz/pi) 1.9.0 or later, run these commands in Terminal:
 
 ```bash
 pi install git:github.com/fitchmultz/macuse
@@ -54,7 +58,14 @@ In Pi, `/macuse-reset` clears old observations and `/macuse-stop` disconnects Pi
 
 ## Update Macuse
 
-Run `pi update git:github.com/fitchmultz/macuse` in your terminal, then start a fresh Pi session with `pi`. Macuse updates the helper the next time it’s needed and refreshes installed extension files the next time you use a linked browser. To apply an extension change to an open profile right away, click **Reload** for Macuse on that profile’s extensions page after the files refresh.
+If you installed with Pi, run this in Terminal:
+
+```bash
+pi update git:github.com/fitchmultz/macuse
+pi
+```
+
+Macuse updates the helper when it’s next needed. It also refreshes the extension files the next time you use a linked browser. You don’t need to link your profiles again. To use a changed extension right away, click **Reload** for Macuse on the profile’s extensions page after the files refresh.
 
 ## More docs
 
