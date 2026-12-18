@@ -29,6 +29,21 @@ function frame(message) {
   return Buffer.concat([header, body]);
 }
 
+/** @param {Record<string, unknown>} request @param {string} tabId @param {string} text */
+function pageReply(request, tabId, text) {
+  const page = { title: tab.title, url: tab.url, text };
+  const reply = frame({
+    ...page,
+    tabId,
+    browserTabChanged: false,
+    browserFocusChanged: false,
+    id: request.id,
+  });
+  const envelopeBytes = reply.length - frame(page).length;
+  assert.deepEqual(request.step, { type: "page_read", replyBytes: fromBrowser - envelopeBytes });
+  return reply;
+}
+
 /** @param {import('node:stream').Readable} output */
 async function* requests(output) {
   let bytes = Buffer.alloc(0);
@@ -213,19 +228,9 @@ nodeTest(
     await once(other.child, "exit");
     const tabId = "137123456";
     const result = sendBrowserStep(undefined, tabId, { type: "page_read" }, signal());
-    const request = await first.next();
-    const page = { title: tab.title, url: tab.url, text: "x".repeat(1_048_577) };
-    const reply = frame({
-      ...page,
-      tabId,
-      browserTabChanged: false,
-      browserFocusChanged: false,
-      id: request.id,
-    });
-    const envelopeBytes = reply.length - frame(page).length;
-    assert.deepEqual(request.step, { type: "page_read", replyBytes: fromBrowser - envelopeBytes });
-    first.child.stdin.write(reply);
-    assert.equal((await result).text, page.text);
+    const text = "x".repeat(1_048_577);
+    first.child.stdin.write(pageReply(await first.next(), tabId, text));
+    assert.equal((await result).text, text);
     const list = listBrowsers({}, signal());
     first.child.stdin.write(frame({ id: (await first.next()).id, browser: "Chrome", tabs: [] }));
     assert.deepEqual(await list, {
@@ -255,8 +260,7 @@ nodeTest(
     child.stdin.write(frame({ id: late.id, tabId: tab.tabId, dispatched: true }));
     child.stdin.write(frame({ id: request.id, tabId: "wrong", dispatched: false }));
     const read = sendBrowserStep(browserId, tab.tabId, { type: "page_read" }, signal());
-    const { step } = await next();
-    assert.ok(isObject(step) && step.type === "page_read");
+    pageReply(await next(), tab.tabId, "not delivered");
     const lost = sendBrowserStep(
       browserId,
       tab.tabId,
@@ -265,7 +269,7 @@ nodeTest(
     );
     assert.deepEqual((await next()).step, { type: "page_eval", expression: "1" });
     const header = Buffer.alloc(4);
-    header.writeUInt32LE(64 * 1024 * 1024 + 1);
+    header.writeUInt32LE(fromBrowser + 1);
     child.stdin.end(header);
     assert.equal((await read).dispatched, false);
     for (const result of [await cancelled, await invalid, await lost]) {
