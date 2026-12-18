@@ -239,12 +239,8 @@ private let actionChanges =
       target["scope"] = snapshot.scope.rawValue
     }
   }
-  if liveRefs.contains(where: { $0 != nil }) {
-    guard surface == nil, priorWindow?.menuBar == nil,
-      preflightTarget["windowId"] != nil || target["pid"] != nil || target["app"] != nil
-    else {
-      throw RPCError(.invalidArgument, "Live refs require a windowId, pid, app or window snapshot.")
-    }
+  if (surface != nil || priorWindow?.menuBar != nil), liveRefs.contains(where: { $0 != nil }) {
+    throw RPCError(.invalidArgument, "Live refs require a window snapshot.")
   }
   try observePlan.preflightLiveWindow(
     topParams: p, actions: typedActions, preflightTarget: preflightTarget, target: &target,

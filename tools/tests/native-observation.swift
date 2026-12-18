@@ -710,6 +710,21 @@ import Carbon.HIToolbox
     ]
     let foldedTarget = try GlobalAction.preflightTarget(for: mixedActions, baseTarget: dispatchTarget)
     precondition(foldedTarget["windowId"] as? CGWindowID == 202)
+    let down: (String, Object) = ("mouse_down", ["x": 10, "y": 20])
+    let pinnedURL = mixedActions[1]
+    for ref in [["ocr": "Drop"], ["text": "Drop"]] {
+      let up: (String, Object) = ("mouse_up", ["ref": ref])
+      expectRPCError(.invalidArgument, "a later open_url cannot target an earlier live ref") {
+        _ = try GlobalAction.preflightTarget(for: [down, up, pinnedURL], baseTarget: [:])
+      }
+      let earlier = try GlobalAction.preflightTarget(for: [pinnedURL, up], baseTarget: [:])
+      precondition(earlier["windowId"] as? CGWindowID == 202)
+      for target: Object in [["windowId": 202], ["pid": remotePid], ["app": "Test"], ["snapshotId": snapB]] {
+        _ = try GlobalAction.preflightTarget(for: [up], baseTarget: target)
+      }
+    }
+    _ = try GlobalAction.preflightTarget(
+      for: [down, ("mouse_up", ["x": 10, "y": 20]), ("key", ["key": "escape"])], baseTarget: [:])
     let matchingBaselineParams: Object = [
       "pid": remotePid, "observeOptions": ["diffFromSnapshotId": snapB],
     ]

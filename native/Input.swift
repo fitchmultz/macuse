@@ -1626,12 +1626,15 @@ enum GlobalAction: String {
   case appUnhide = "app_unhide"
   case appQuit = "app_quit"
 
+  private static func hasWindowTarget(_ target: Object) -> Bool {
+    ["windowId", "pid", "app", "snapshotId"].contains { target[$0] != nil }
+  }
+
   static func needsWindow(_ kind: String, _ action: Object, target: Object) -> Bool {
     if match(kind, action) != nil { return false }
     switch kind {
     case "click", "hover", "mouse_down", "mouse_up", "drag", "scroll", "key", "type", "paste":
-      return action["ref"] is Object
-        || ["windowId", "pid", "app", "snapshotId"].contains { target[$0] != nil }
+      return action["ref"] is Object || hasWindowTarget(target)
     default: return true
     }
   }
@@ -1653,19 +1656,16 @@ enum GlobalAction: String {
     for actions: [(String, Object)], baseTarget: Object
   ) throws -> Object {
     var result = baseTarget
-    var explicitWindow: CGWindowID?
-    for (kind, action) in actions where kind == Self.openURL.rawValue && action["windowId"] != nil {
-      let id: CGWindowID = try action.integer("windowId")
-      if let existing = explicitWindow, existing != id {
-        throw RPCError(.invalidArgument, "open_url.windowId must match the action batch's windowId.")
+    for (kind, action) in actions {
+      if action["ref"] is Object && !hasWindowTarget(result) {
+        throw RPCError(.invalidArgument, "Live refs require a windowId, pid, app or window snapshot.")
       }
+      guard kind == Self.openURL.rawValue, action["windowId"] != nil else { continue }
+      let id: CGWindowID = try action.integer("windowId")
       if result["windowId"] != nil, try result.integer("windowId", as: CGWindowID.self) != id {
         throw RPCError(.invalidArgument, "open_url.windowId must match the action batch's windowId.")
       }
-      explicitWindow = id
-    }
-    if let explicitWindow {
-      result["windowId"] = explicitWindow
+      result["windowId"] = id
     }
     return result
   }
