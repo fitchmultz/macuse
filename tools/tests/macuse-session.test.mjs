@@ -162,6 +162,45 @@ nodeTest("strict input validation agrees with the MCP validator on the published
   }
 });
 
+nodeTest("list search accepts nonempty queries and requires one for matchMode", () => {
+  const search = { query: "Notes", pid: 7, includeBrowserTabs: true };
+  assert.deepEqual(validatedInput("macuse_list", search), search);
+  for (const matchMode of ["contains", "exact", "prefix"]) {
+    const input = { ...search, matchMode };
+    assert.deepEqual(validatedInput("macuse_list", input), input);
+  }
+  assert.throws(() => validatedInput("macuse_list", { query: "" }), /query/u);
+  assert.throws(
+    () => validatedInput("macuse_list", { ...search, matchMode: "regex" }),
+    /matchMode/u,
+  );
+  assert.throws(() => validatedInput("macuse_list", { matchMode: "exact" }), /requires query/u);
+});
+
+nodeTest("window_tile keeps the destination display separate from the window target", () => {
+  const { displayId } = actionBranch("window_tile").properties;
+  assert.ok(isObject(displayId));
+  assert.equal(displayId.type, "number", "Pi truncates fractional integer inputs");
+  const tile = { type: "window_tile", position: "top_left", displayId: 4_000_000_000 };
+  const centered = { type: "window_tile", position: "center" };
+  const actions = [tile, centered];
+  assert.deepEqual(validatedInput("macuse_act", { windowId: 7, actions }).actions, actions);
+  assert.deepEqual(validatedInput("macuse_act", { snapshotId: "s", action: tile }).actions, [tile]);
+  assert.throws(() => validatedInput("macuse_act", { displayId: 1, action: tile }), /windowId/u);
+  for (const action of [
+    { type: "window_tile" },
+    { ...tile, position: "corner" },
+    { ...tile, displayId: -1 },
+    { ...tile, displayId: 1.5 },
+    { ...tile, displayId: 2 ** 32 },
+  ]) {
+    assert.throws(
+      () => validatedInput("macuse_act", { windowId: 7, action }),
+      /position|displayId/u,
+    );
+  }
+});
+
 nodeTest(
   "action errors name the offending field and its path without unrelated alternatives",
   async () => {
@@ -339,6 +378,94 @@ nodeTest(
     assert.deepEqual(calls, [{ method: "act", params: { ...actionDefaults, ...input } }]);
   },
 );
+
+nodeTest("text reads and targeted edits preserve UTF-16 ranges and occurrences", async () => {
+  const ref = { role: "AXTextArea" };
+  const ranges = [
+    { location: 0, length: 2 },
+    { location: 4, length: 2 },
+  ];
+  const find = { type: "find_text", ref, text: "🦉" };
+  const select = { ...find, type: "select_text" };
+  const read = { type: "read_text", ref: "e2" };
+  const replace = { type: "replace_text", ref, oldText: "🦉", newText: "" };
+  const input = {
+    snapshotId: "s",
+    actions: [
+      { ...find, count: 1 },
+      { ...read, range: ranges[0] },
+      { ...select, occurrence: 2 },
+      { ...read, selectionOnly: true },
+      { ...replace, occurrence: "all" },
+    ],
+  };
+  const steps = [
+    { type: "find_text", matchCount: 2, ranges: ranges.slice(0, 1), hasMore: true },
+    { type: "read_text", text: "🦉" },
+    { type: "select_text", selectedRange: ranges[1], verified: true },
+    { type: "read_text", text: "🦉" },
+    { type: "replace_text", replacedCount: 2, verified: true },
+  ];
+  const { session, calls } = fixture({ steps });
+  const result = assertStructured(await session.callTool("macuse_act", input));
+  assert.equal(result.isError, false);
+  assert.deepEqual(result.steps, steps);
+  assert.deepEqual(calls, [{ method: "act", params: { ...actionDefaults, ...input } }]);
+  for (const action of [
+    find,
+    { ...find, start: 1 },
+    { ...find, start: 0, count: 0 },
+    { ...read, range: { location: 0, length: 0 } },
+    { ...read, selectionOnly: false },
+    { ...read, selectionOnly: false, range: ranges[0] },
+    { ...select, text: " " },
+    { ...select, occurrence: "last" },
+    { ...replace, occurrence: 1 },
+    { ...replace, occurrence: "last" },
+  ]) {
+    assert.deepEqual(validatedInput("macuse_act", { snapshotId: "s", action }).actions, [action]);
+  }
+});
+
+nodeTest("invalid text reads and occurrences refuse the entire batch before dispatch", async () => {
+  const { session, calls } = fixture({});
+  const read = { type: "read_text", ref: "e2" };
+  const find = { type: "find_text", ref: "e2", text: "." };
+  const select = { ...find, type: "select_text" };
+  const replace = { type: "replace_text", ref: "e2", oldText: ".", newText: "!" };
+  for (const invalid of [
+    { ...read, selectionOnly: true, range: { location: 0, length: 1 } },
+    { ...read, selectionOnly: "false" },
+    { ...read, range: { length: 1 } },
+    { ...read, range: { location: -1, length: 2 } },
+    { ...read, range: { location: 1.5, length: 1 } },
+    { ...read, range: { location: 0, length: 1.5 } },
+    { ...read, range: { location: Number.MAX_SAFE_INTEGER + 1, length: 1 } },
+    { ...find, text: "" },
+    { ...find, start: -1 },
+    { ...find, start: 0.5 },
+    { ...find, count: -1 },
+    { ...find, count: 1.5 },
+    { ...find, count: Number.MAX_SAFE_INTEGER + 1 },
+    { ...find, occurrence: 1 },
+    { ...find, ref: { ocr: "Notes" } },
+    { ...select, text: "" },
+    { ...select, occurrence: "all" },
+    { ...select, occurrence: 0 },
+    { ...select, occurrence: 1.5 },
+    { ...replace, occurrence: -1 },
+    { ...replace, occurrence: 1.5 },
+    { ...replace, occurrence: Number.MAX_SAFE_INTEGER + 1 },
+    { ...replace, occurrence: "first" },
+    { ...replace, occurrence: "2" },
+  ]) {
+    const input = { snapshotId: "s", actions: [press, invalid] };
+    const result = assertStructured(await session.callTool("macuse_act", input));
+    assert.equal(result.outcome, "not_dispatched", JSON.stringify(invalid));
+    assert.match(result.error?.message ?? "", /actions(?:\/1|\[1\])/u);
+  }
+  assert.deepEqual(calls, []);
+});
 
 nodeTest("a wait snapshot targets later live refs without becoming a batch snapshot", () => {
   const pinned = { kind: "window_present", snapshotId: "first" };
@@ -860,6 +987,41 @@ nodeTest("reads overlap, then an exclusive action fences all later reads", async
   assert.deepEqual(started, ["list", "observe", "act", "list"]);
 });
 
+nodeTest("read actions overlap until a mixed batch queues, then resume on abort", async () => {
+  const gate = Promise.withResolvers();
+  const { session, calls } = fixture(gate.promise);
+  const read = { type: "read_text", ref: "e2" };
+  const batch = [{ type: "read_rows" }, read];
+  const first = session.callTool("macuse_wait", {
+    windowId: 7,
+    condition: { kind: "window_present" },
+  });
+  const second = session.callTool("macuse_act", { snapshotId: "s", actions: batch });
+  const list = session.callTool("macuse_list");
+  const controller = new AbortController();
+  const mixed = session.callTool(
+    "macuse_act",
+    { snapshotId: "s", actions: [read, press] },
+    { signal: controller.signal },
+  );
+  const last = session.callTool("macuse_act", { snapshotId: "s", action: read });
+  read.type = "press";
+  assert.deepEqual(
+    calls.map(({ method }) => method),
+    ["wait", "act", "list"],
+  );
+  controller.abort();
+  const cancelled = await mixed;
+  assert.equal(cancelled.structuredContent.outcome, "not_dispatched");
+  assert.equal(cancelled.structuredContent.totalCount, 2);
+  assert.equal(calls.length, 4);
+  assert.deepEqual(calls[3]?.params.actions, [{ type: "read_text", ref: "e2" }]);
+  gate.resolve({});
+  for (const result of await Promise.all([first, second, list, last])) {
+    assert.equal(result.isError, false);
+  }
+});
+
 nodeTest("a queued read aborts before the active mutation finishes", async () => {
   const gate = Promise.withResolvers();
   const { session, calls } = fixture(gate.promise);
@@ -973,6 +1135,66 @@ nodeTest("clipboard types, base64 and inline PNG need no note or output file", a
     result.content.find((part) => part.type === "image"),
     { type: "image", data: screenshotData, mimeType: "image/png" },
   );
+});
+
+nodeTest("text-only OCR returns coordinates without an image", async () => {
+  const frame = { x: 5, y: 10, width: 30, height: 20 };
+  const ocr = [{ text: "Ready", frame, center: { x: 20, y: 20 }, confidence: 1 }];
+  const condition = { kind: "ocr_present", text: "Ready" };
+  for (const [tool, input, reply] of /** @type {const} */ ([
+    ["macuse_observe", { displayId: 2, cropRect: frame, ocr: "text" }, { ocr }],
+    [
+      "macuse_wait",
+      { windowId: 7, condition, ocr: "text" },
+      { matched: true, observation: { ocr, ocrMatchCount: 1 } },
+    ],
+    [
+      "macuse_act",
+      { ...pressRequest, observeOptions: { cropRef: "e2" }, ocrAfter: "text" },
+      { ocr, observationAfter: { scope: "window" } },
+    ],
+  ])) {
+    const { session, calls } = fixture(reply);
+    const result = await session.callTool(tool, input);
+    const structured = assertStructured(result);
+    assert.equal(result.isError, false, JSON.stringify(result.content));
+    const params = calls[0]?.params;
+    assert.ok(params);
+    assert.equal(params[tool === "macuse_act" ? "ocrAfter" : "ocr"], "text");
+    assert.equal(params[tool === "macuse_act" ? "screenshotAfter" : "screenshot"], undefined);
+    assert.deepEqual(structured.ocr, ocr);
+    assert.equal(structured.screenshot, undefined);
+    assert.equal(structured.savedImage, null);
+    assert.ok(result.content.every((part) => part.type === "text"));
+    assert.ok(result.content.some((part) => part.text === "OCR:\nReady @ (20, 20)"));
+    if (tool === "macuse_wait") {
+      assert.deepEqual(structured.observation, { ocrMatchCount: 1 });
+    }
+  }
+});
+
+nodeTest("text-only OCR respects explicit images and does not turn a crop into one", () => {
+  const act = { ...pressRequest, ocrAfter: "text", observeOptions: { cropRect } };
+  assert.equal(validatedInput("macuse_act", act).screenshotAfter, undefined);
+  for (const options of [
+    { screenshotAfter: true },
+    { saveImagePath: "after.png" },
+    { observeOptions: { annotate: true } },
+  ]) {
+    const params = validatedInput("macuse_act", { ...act, ...options });
+    assert.equal(params.ocrAfter, "text");
+    assert.equal(params.screenshotAfter, true);
+  }
+  for (const [tool, target] of /** @type {const} */ ([
+    ["macuse_observe", { windowId: 7 }],
+    ["macuse_wait", { windowId: 7, condition: { kind: "window_present" } }],
+  ])) {
+    for (const options of [{ screenshot: true }, { saveImagePath: "image.png" }]) {
+      const params = validatedInput(tool, { ...target, ocr: "text", ...options });
+      assert.equal(params.ocr, "text");
+      assert.equal(params.screenshot, true);
+    }
+  }
 });
 
 nodeTest("OCR, AX and screenshot data occur only once per output channel", async () => {
@@ -1311,6 +1533,7 @@ nodeTest(
       { action, screenshotAfter: true },
       { action, saveImagePath: "after.png" },
       { action, ocrAfter: true },
+      { action, ocrAfter: "text" },
       { action, settleMs: 100 },
       { action: { type: "sleep", ms: 10 }, settleMs: 100 },
       { action: { type: "run_shortcut", shortcut: "Fixture" }, settleMs: 100 },
@@ -1377,6 +1600,60 @@ nodeTest(
 );
 
 const cropRect = { x: -0.5, y: 8, width: 20.5, height: 10 };
+
+nodeTest("live AX crops need no snapshot or returned AX tree", async () => {
+  const { session, calls } = fixture({});
+  const cropRef = {
+    role: "AXButton",
+    text: "Show",
+    matchMode: "prefix",
+    within: { role: "AXRow", text: "Berlin" },
+  };
+  const observe = { windowId: 7, cropRef, includeAx: false };
+  const action = { type: "press", ref: { text: "Expand" } };
+  const act = { windowId: 7, action, observeOptions: { cropRef }, observeAfter: false };
+  assert.equal((await session.callTool("macuse_observe", observe)).isError, false);
+  assert.equal((await session.callTool("macuse_act", act)).isError, false);
+  assert.deepEqual(calls[0]?.params, observe);
+  assert.deepEqual(calls[1]?.params.observeOptions, act.observeOptions);
+  assert.equal(calls[1].params.observeAfter, false);
+  assert.equal(calls[1].params.screenshotAfter, true);
+});
+
+nodeTest("live crops reject non-window targets and invalid AX selectors", async () => {
+  const { session, calls } = fixture({});
+  const action = { type: "sleep", ms: 0 };
+  const valid = { role: "AXButton" };
+  for (const options of [
+    { cropRef: {} },
+    { cropRef: { ...valid, text: "" } },
+    { cropRef: { ...valid, matchMode: "exact" } },
+    { cropRef: { ...valid, within: { role: "AXRow" } } },
+    { cropRef: { ...valid, childRole: "AXSheet" } },
+    { cropRef: { ocr: "Show" } },
+    { cropRef: valid, cropRect },
+  ]) {
+    const observe = await session.callTool("macuse_observe", { windowId: 7, ...options });
+    const act = await session.callTool("macuse_act", {
+      windowId: 7,
+      action,
+      observeOptions: options,
+    });
+    assert.equal(observe.details.macuse.outcome, "not_dispatched", JSON.stringify(options));
+    assert.equal(act.details.macuse.outcome, "not_dispatched", JSON.stringify(options));
+  }
+  for (const target of [{ displayId: 1 }, { scope: "menubar", pid: 7 }, { scope: "dock" }]) {
+    const result = await session.callTool("macuse_observe", { ...target, cropRef: valid });
+    assert.equal(result.details.macuse.outcome, "not_dispatched");
+  }
+  const result = await session.callTool("macuse_act", {
+    displayId: 1,
+    action,
+    observeOptions: { cropRef: valid },
+  });
+  assert.equal(result.details.macuse.outcome, "not_dispatched");
+  assert.deepEqual(calls, []);
+});
 
 nodeTest("observe forwards window and display image geometry to the helper", async () => {
   const { session, calls } = fixture({});
@@ -1947,6 +2224,8 @@ nodeTest(
       { pid: 42, condition: { kind: "window_absent" }, saveImagePath: "absent.png" },
       { pid: 42, condition: { kind: "window_absent" }, screenshot: true },
       { pid: 42, condition: { kind: "window_absent" }, ocr: true },
+      { pid: 42, condition: { kind: "window_absent" }, ocr: "text" },
+      { pid: 42, condition: { kind: "window_present" }, ocr: "invalid" },
       { windowId: 7, condition: { kind: "window_present" }, screenshotFormat: "webp" },
       { windowId: 7, condition: { kind: "window_present" }, screenshotQuality: 0 },
       { windowId: 7, condition: { kind: "window_present" }, screenshotQuality: 1.1 },
@@ -2061,8 +2340,7 @@ nodeTest(
     assert.ok(wait !== undefined && observe !== undefined);
     assert.deepEqual(wait.inputSchema.properties.scope, {
       type: "string",
-      enum: ["window", "extras", "dock", "notifications", "menus"],
-      default: "window",
+      enum: ["window", "extras", "dock", "notifications", "menus", "clipboard"],
     });
     assert.deepEqual(wait.inputSchema.properties.snapshotId, { type: "string" });
     assert.deepEqual(
@@ -2098,6 +2376,74 @@ nodeTest(
     });
   },
 );
+
+nodeTest("clipboard waits take an optional count without targeting a window", async () => {
+  const condition = { kind: "clipboard_changed" };
+  const previous = { ...condition, changeCount: 0 };
+  const observation = { scope: "clipboard", changeCount: 1 };
+  const { session, calls } = fixture({ matched: true, observation });
+  for (const input of [
+    { condition },
+    { scope: "clipboard", condition: previous, timeoutMs: 500 },
+  ]) {
+    const result = assertStructured(await session.callTool("macuse_wait", input));
+    assert.deepEqual(result.observation, observation);
+    assert.deepEqual(calls.at(-1), { method: "wait", params: input });
+  }
+  const wait = { type: "wait", condition: previous };
+  const sleep = { type: "sleep", ms: 0 };
+  const pin = { type: "wait", condition: { kind: "window_present", snapshotId: "s" } };
+  const read = { type: "read_text", ref: { role: "AXTextArea" } };
+  for (const input of [
+    { actions: [sleep, wait] },
+    { app: "Fixture", windowTitle: "Draft", actions: [wait, read] },
+    { actions: [pin, wait, read] },
+  ]) {
+    assert.deepEqual(validatedInput("macuse_act", input), { ...input, allowFocus: true });
+  }
+  for (const input of [
+    { actions: [wait, read] },
+    { actions: [wait, { type: "wait", condition: { kind: "window_present" } }] },
+    { action: wait, observeAfter: true },
+  ]) {
+    assert.throws(() => validatedInput("macuse_act", input), /windowId/u);
+  }
+});
+
+nodeTest("clipboard waits reject mixed scopes and content options before dispatch", async () => {
+  const { session, calls } = fixture({});
+  const condition = { kind: "clipboard_changed" };
+  const present = { kind: "window_present" };
+  for (const invalid of [
+    { ...condition, changeCount: 1.5 },
+    { ...condition, ref: "e1" },
+    { ...condition, text: "secret" },
+    { ...present, changeCount: 0 },
+    { kind: "anyOf", conditions: [present, condition] },
+  ]) {
+    const actions = [
+      { type: "sleep", ms: 0 },
+      { type: "wait", condition: invalid },
+    ];
+    const result = await session.callTool("macuse_act", { windowId: 7, actions });
+    assert.equal(result.details.macuse.outcome, "not_dispatched");
+  }
+  for (const invalid of [
+    { scope: "clipboard", condition: present },
+    { scope: "window" },
+    { windowId: 7 },
+    { app: "Fixture" },
+    { snapshotId: "s" },
+    { includeAx: true },
+    { screenshot: true },
+    { ocr: true },
+    { saveImagePath: "unused.png" },
+  ]) {
+    const result = await session.callTool("macuse_wait", { condition, ...invalid });
+    assert.equal(result.details.macuse.outcome, "not_dispatched");
+  }
+  assert.deepEqual(calls, []);
+});
 
 nodeTest("wait forwards child-window selectors and surface element conditions", async () => {
   const { session, calls } = fixture({ matched: true });
@@ -2263,8 +2609,8 @@ nodeTest(
     assert.deepEqual(observe.inputSchema.properties.textRange, {
       type: "object",
       properties: {
-        location: { type: "integer", minimum: 0 },
-        length: { type: "integer", minimum: 0 },
+        location: { type: "number", multipleOf: 1, minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
+        length: { type: "number", multipleOf: 1, minimum: 0, maximum: Number.MAX_SAFE_INTEGER },
       },
       required: ["location", "length"],
       additionalProperties: false,
@@ -2468,6 +2814,72 @@ nodeTest(
   },
 );
 
+nodeTest("table queries preserve source positions, column order and cell guards", async () => {
+  const spec = toolByName.get("macuse_act");
+  assert.ok(spec);
+  const validate = validator.getValidator(spec.inputSchema);
+  const { session, calls } = fixture({});
+  const where = [
+    { column: "Name", text: "Prod", matchMode: "prefix" },
+    { column: 0, text: "West" },
+    { column: "1", text: "Live", matchMode: "contains" },
+  ];
+  const actions = [
+    ...["all", "selected", "visible"].map((rowScope) => ({
+      type: "read_rows",
+      rowScope,
+      start: 20,
+      count: 10,
+      columns: ["1", 1, "Name", 0],
+      where,
+    })),
+    { type: "select_rows", rowRefs: [{ where }, { index: 23, where }] },
+  ];
+  const input = { windowId: 7, actions };
+  const expected = structuredClone(input);
+  assert.equal(validate(input).valid, true);
+  const result = await session.callTool("macuse_act", input);
+  assert.equal(result.isError, false);
+  assert.deepEqual(calls, [{ method: "act", params: { ...actionDefaults, ...expected } }]);
+});
+
+nodeTest("invalid column queries refuse the whole batch before dispatch", async () => {
+  const { session, calls } = fixture({});
+  const cell = { column: 0, text: "Staging" };
+  const invalidColumns = ["", -1, 1.5, null, false, {}];
+  const invalidFilters = [
+    [],
+    cell,
+    [cell, { text: "Dev" }],
+    [{ column: 0 }],
+    [{ ...cell, text: "" }],
+    [{ ...cell, matchMode: "regex" }],
+    ...invalidColumns.map((column) => [{ column, text: cell.text }]),
+  ];
+  for (const step of [
+    { type: "read_rows", rowScope: "filtered" },
+    ...[[], "Name", ...invalidColumns.map((column) => ["Name", column])].map((columns) => ({
+      type: "read_rows",
+      columns,
+    })),
+    ...invalidFilters.flatMap((where) => [
+      { type: "read_rows", where },
+      { type: "select_rows", rowRefs: [{ index: 0, where }] },
+    ]),
+    ...[{ text: "Dev" }, { matchMode: "exact" }, { index: 1.5 }].map((row) => ({
+      type: "select_rows",
+      rowRefs: [{ ...row, where: [cell] }],
+    })),
+  ]) {
+    const result = await session.callTool("macuse_act", {
+      snapshotId: "s",
+      actions: [press, step],
+    });
+    assert.equal(result.structuredContent.outcome, "not_dispatched", JSON.stringify(step));
+  }
+  assert.deepEqual(calls, []);
+});
+
 nodeTest(
   "invalid table reads and row selectors refuse the batch before the first mutation",
   async () => {
@@ -2560,6 +2972,67 @@ nodeTest(
     assert.deepEqual(calls, []);
   },
 );
+nodeTest("read_value and set_checked preserve scalar values and explicit false", async () => {
+  const ref = { role: "AXCheckBox", text: "Alerts", within: { role: "AXGroup", text: "Mail" } };
+  const actions = [
+    { type: "read_value", ref: "e1" },
+    { type: "read_value", ref: "e2" },
+    { type: "set_checked", ref, checked: false },
+    { type: "read_value", ref },
+    { type: "set_checked", ref: "e3", checked: true },
+  ];
+  const steps = [
+    { type: "read_value", value: "", dispatched: false },
+    { type: "read_value", value: 0, dispatched: false },
+    { type: "set_checked", checked: false, verified: true, dispatched: false },
+    { type: "read_value", value: false, dispatched: false },
+    { type: "set_checked", checked: true, verified: true, dispatched: true },
+  ];
+  const { session, calls } = fixture({ steps, dispatched: true });
+  const input = { snapshotId: "s", actions };
+  const result = assertStructured(await session.callTool("macuse_act", input));
+  assert.deepEqual(calls, [{ method: "act", params: { ...actionDefaults, ...input } }]);
+  assert.deepEqual(result.steps, steps);
+  const spec = toolByName.get("macuse_act");
+  assert.ok(spec);
+  const validate = validator.getValidator(spec.outputSchema);
+  assert.equal(validate({ ...result, steps: [{ type: "read_value", value: {} }] }).valid, false);
+});
+
+nodeTest("invalid read_value and set_checked steps stop the batch before dispatch", async () => {
+  const { session, calls } = fixture({});
+  const read = { type: "read_value" };
+  const set = { type: "set_checked", checked: false };
+  for (const step of [
+    read,
+    set,
+    { ...read, ref: "" },
+    { ...read, ref: { ocr: "Alerts" } },
+    { ...set, ref: {} },
+    { ...set, ref: { ocr: "Alerts" } },
+    { ...read, ref: "e1", checked: true },
+    { type: "set_checked", ref: "e1" },
+    ...[0, "false", null, undefined].map((checked) => ({ type: set.type, ref: "e1", checked })),
+  ]) {
+    const result = await session.callTool("macuse_act", {
+      snapshotId: "s",
+      actions: [press, step],
+    });
+    assert.equal(result.structuredContent.outcome, "not_dispatched", JSON.stringify(step));
+  }
+  for (const step of [read, set]) {
+    assert.throws(
+      () => validatedInput("macuse_act", { windowId: 7, action: { ...step, ref: "e1" } }),
+      /snapshotId/u,
+    );
+    assert.throws(
+      () => validatedInput("macuse_act", { action: { ...step, ref: { text: "Alerts" } } }),
+      /windowId/u,
+    );
+  }
+  assert.deepEqual(calls, []);
+});
+
 nodeTest(
   "set_value schema exposes optional verify modes and preserves readback evidence",
   async () => {

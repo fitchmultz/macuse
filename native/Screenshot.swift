@@ -271,7 +271,7 @@ func screenshot(
 @MainActor func ocrPage(in window: NativeWindow, options: Object = [:]) async throws -> OCRPage {
   // A small exported thumbnail must not lower recognition quality or prove a false absence.
   let dimension = max(Screenshot.defaultMaxDimension, try options.int("maxImageDimension", 0))
-  let keepImage = try options.flag("screenshot") || options.flag("ocr")
+  let keepImage = try CaptureRequest(options).image
   let raster: ScreenshotRaster
   do {
     (raster, _) = try await captureRaster(["maxImageDimension": dimension], CaptureWindow(window))

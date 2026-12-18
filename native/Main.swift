@@ -43,11 +43,10 @@ import Darwin
   let prior = try windowReferenceSnapshot(p, store, baseline: baseline)
   let includeAx = try p.flag("includeAx", true)
   let annotate = geometry?.annotate == true
-  let wantScreenshot = try geometry?.cropRect != nil || geometry?.cropRef != nil || annotate
-    || p.flag("screenshot") || p.flag("ocr")
+  let wantScreenshot = try CaptureRequest(p).requested
   if scope == "window", p["windowId"] != nil, !includeAx, wantScreenshot,
     !includeBrowserMetadata, !annotate, pinned == nil, prior == nil, baseline == nil,
-    textRange == nil, p["snapshotId"] == nil
+    textRange == nil, p["snapshotId"] == nil, geometry?.cropRef == nil
   {
     let capture = try await AXWorker.run { try Discovery().resolveCaptureWindow(p) }
     var result = PendingObservation(fields: ["window": capture.json], snapshot: nil)
@@ -73,7 +72,7 @@ import Darwin
     browser = nil
   }
   var result: PendingObservation
-  if includeAx && wantScreenshot && !annotate && crop == nil {
+  if includeAx && wantScreenshot && !annotate && crop == nil && geometry?.cropRef == nil {
     async let ax = snapshot(p, w, prior: prior, baseline: baseline)
     async let image = screenshot(p, w)
     result = try await ax.withAXText()
@@ -87,7 +86,14 @@ import Darwin
       result = PendingObservation(fields: ["window": w.json], snapshot: nil)
     }
     if wantScreenshot {
-      let image = try await screenshot(p, w, crop: crop, marks: marks)
+      // Measure live elements after the batch and any AX projection, right before capture.
+      let bounds: CGRect?
+      if case .live(let selector, let manual) = geometry?.cropRef {
+        bounds = try await selector.cropBounds(in: w, manual: manual, requestDeadline: requestDeadline)
+      } else {
+        bounds = crop
+      }
+      let image = try await screenshot(p, w, crop: bounds, marks: marks)
       if geometry?.cropRef != nil {
         try await AXWorker.run {
           guard axFrame(w.el) == w.frame else {
@@ -112,13 +118,6 @@ import Darwin
   }
   return result
 }
-private func failedStep(_ error: RPCError) -> String {
-  switch error.code {
-  case .unknownOutcome: return "unknown"
-  case .actionFailed, .verificationFailed: return "failed"
-  default: return "refused"
-  }
-}
 private let actionChanges =
   treeChanges + [
     kAXWindowCreatedNotification, kAXWindowMovedNotification,
@@ -128,7 +127,8 @@ private let actionChanges =
     kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification,
   ]
 
-@MainActor private func act(_ p: Object, _ store: SnapshotStore) async throws -> Object {
+@MainActor private func act(_ request: RPCRequest, _ sessionStore: SnapshotStore) async throws -> Object {
+  let p = request.params
   let allowFocus = try p.flag("allowFocus", true)
   let settleMs = try p.int("settleMs", 0)
   guard (0...30_000).contains(settleMs) else {
@@ -153,30 +153,28 @@ private let actionChanges =
   func arm(_ pid: pid_t, _ elements: [AXUIElement]) { arm([(pid: pid, elements: elements)]) }
   var surfaceOwners = [pid_t: String]()
   var lastLaunch: (pid: pid_t, birth: String?)?
-  let actions: [Object]
-  if let batch = p["actions"] as? [Object] {
-    actions = batch
-  } else if let single = p["action"] as? Object {
-    actions = [single]
-  } else if let flat = p["action"] as? String {
-    var single = p
-    single["type"] = flat
-    // The legacy flat form's windowId selects post-action observation for global open_url.
-    if flat == GlobalAction.openURL.rawValue { single.removeValue(forKey: "windowId") }
-    actions = [single]
-  } else {
-    throw RPCError(.invalidArgument, "Expected actions.")
+  let actions = try request.actions.get()
+  let store = sessionStore.actionInputs(for: request, observeOptions: observePlan.options)
+  let sharedRead = request.isRead
+  @MainActor func lookup<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+    guard sharedRead else { return try work() }
+    let result = try await AXWorker.run(work)
+    try Task.checkCancellation()
+    return result
   }
-  guard (1...200).contains(actions.count) else {
-    throw RPCError(.invalidArgument, "Expected 1...200 actions.")
+  @MainActor func resolveActionWindow(_ target: Object) async throws -> NativeWindow {
+    try await lookup { try Discovery().resolveWindow(target) }
   }
-  let typedActions = try actions.map { action -> (String, Object) in
-    let kind = try action.string("type")
-    if kind == "sleep" { try action.validateInteger("ms", in: 0...60_000) }
+  @MainActor func sampleFocus(_ pid: pid_t?) async throws -> FocusState {
+    try await lookup { focusState(pid) }
+  }
+  let typedActions = actions.map { kind, action -> (String, Object) in
     var args = action
     args["allowFocus"] = allowFocus
     args["snapshotId"] = p["snapshotId"]
-    for key in ["cwd", "displayId"] where p[key] != nil { args[key] = p[key] }
+    if let cwd = p["cwd"] { args["cwd"] = cwd }
+    // A tile's destination belongs to that step, not the batch's pointer coordinate space.
+    if kind != "window_tile", let display = p["displayId"] { args["displayId"] = display }
     if ["app_activate", "app_hide", "app_unhide", "app_quit"].contains(kind),
       args["app"] == nil, args["pid"] == nil
     {
@@ -236,7 +234,7 @@ private let actionChanges =
   if let priorWindow, !launchBeforeWindow, needsLiveWindow, liveRefs[0] == nil, drags[0] == nil,
     typedActions[0].0 != "wait"
   {
-    let live = try Discovery().resolveWindow(target)
+    let live = try await resolveActionWindow(target)
     try priorWindow.validate(live)
     pinned = live
   }
@@ -289,10 +287,12 @@ private let actionChanges =
         } else {
           let ref = try action.string(kind == "drag" ? "fromRef" : "ref")
           pid = surface.elements[ref]?.owner.pid
-          before = focusState(pid)
+          before = try await sampleFocus(pid)
           let filter: pid_t? = try p["pid"] == nil ? nil : p.integer("pid")
-          func resolve(_ ref: String) throws -> SurfaceItem {
-            let item = try surface.resolve(ref, pidFilter: filter, enabledRequired: requiresEnabledElement(kind))
+          @MainActor func resolve(_ ref: String) async throws -> SurfaceItem {
+            let item = try await lookup {
+              try surface.resolve(ref, pidFilter: filter, enabledRequired: requiresEnabledElement(kind))
+            }
             if let app = p["app"] {
               _ = try Discovery().resolveApp(["app": app, "pid": item.owner.pid])
             }
@@ -302,10 +302,11 @@ private let actionChanges =
             }
             return item
           }
-          let item = try resolve(ref)
-          let toItem = try kind == "drag" && action["toRef"] != nil
+          let item = try await resolve(ref)
+          let toItem = try await kind == "drag" && action["toRef"] != nil
             ? resolve(action.string("toRef")) : nil
-          details = try await dispatchSurfaceAction(kind, action, item, dispatch, toItem: toItem)
+          details = try await dispatchSurfaceAction(
+            kind, action, item, dispatch, toItem: toItem, requestDeadline: requestDeadline)
         }
       } else {
         var w: NativeWindow?
@@ -332,7 +333,7 @@ private let actionChanges =
             }
             target["windowId"] = explicit
           }
-          let live = try Discovery().resolveWindow(target)
+          let live = try await resolveActionWindow(target)
           if let pinned, !sameWindow(live, pinned) {
             throw RPCError(.targetChanged, "Target window changed during batch.")
           }
@@ -351,7 +352,7 @@ private let actionChanges =
           target["windowId"] = pinned.id
           if wake != nil { arm(w.pid, [w.el, appAX(w.pid)]) }
         }
-        before = focusState(pid)
+        before = try await sampleFocus(pid)
         details = try await dispatchAction(
           kind, action, w, store, dispatch, liveMatch: liveMatch, liveDrag: liveDrag,
           keyboardChild: keyboardChild,
@@ -370,7 +371,7 @@ private let actionChanges =
           }
         }
       }
-      let after = focusState(pid)
+      let after = try await sampleFocus(pid)
       let change = focus.record(before, after)
       let sent = dispatch.sent || details["dispatched"] as? Bool == true
       dispatched = dispatched || sent
@@ -382,17 +383,17 @@ private let actionChanges =
         ]) { a, _ in a })
     } catch {
       let e = errorFor(error)
-      let after = focusState(pid)
-      let change = focus.record(before, after)
+      let step = e.stepFailure(sent: dispatch.sent || details["dispatched"] as? Bool == true)
+      // A cancelled focus lookup must not replace the action's error or dispatch evidence.
+      let after = try? await sampleFocus(pid)
+      let change = after.flatMap { focus.record(before, $0) }
       var failure: Object = [
-        "type": kind, "status": failedStep(e), "error": e.json, "focusBefore": nullable(before?.json),
-        "focusAfter": after.json,
+        "type": kind, "status": step.status, "dispatched": step.dispatched, "error": e.json,
+        "focusBefore": nullable(before?.json), "focusAfter": nullable(after?.json),
         "focusChanged": nullable(change?.any), "userFocusChanged": nullable(change?.user),
       ]
       failure.merge(details) { existing, _ in existing }
-      let sent = dispatch.sent || (e.details as? Object)?["dispatched"] as? Bool == true
-      failure["dispatched"] = sent
-      dispatched = dispatched || sent
+      dispatched = dispatched || step.dispatched
       steps.append(failure)
       var result = report(completed: steps.count - 1).merging([
         "isError": true, "error": e.json, "summary": e.message,
@@ -443,7 +444,7 @@ private let actionChanges =
         let geometry = try ObserveGeometry(observeParams)
         let observation = try await observe(
           observeParams, store, geometry: geometry, pinned: pinned,
-          requestDeadline: requestDeadline).retain(in: store)
+          requestDeadline: requestDeadline).retain(in: sessionStore)
         result.merge(observation) { a, _ in a }
         var metadata = observation.filter {
           ["snapshotId", "scope", "truncated", "truncatedReasons", "visitedCount"].contains($0.key)
@@ -462,7 +463,9 @@ private let actionChanges =
       result["summary"] = e.message
     }
     // The app may take focus after dispatch, even if the follow-up observation failed.
-    _ = focus.record(nil, focusState(focus.last?.target))
+    if let after = try? await sampleFocus(focus.last?.target) {
+      _ = focus.record(nil, after)
+    }
   }
   return report(completed: steps.count).merging(result) { a, _ in a }
 }
@@ -478,6 +481,7 @@ private func windowInventory(
 
 @MainActor func list(_ p: Object) async throws -> Object {
   let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(p))
+  let query = try ListQuery(p)
   let discovery = Discovery()
   let kind = p["kind"] as? String
   let singleTarget = p["app"] != nil || p["pid"] != nil
@@ -568,12 +572,15 @@ private func windowInventory(
     }
   }
   if try p.flag("includeDisplays", kind == "displays") { result["displays"] = listDisplays() }
+  query?.apply(to: &result)
   return result
 }
 
 @MainActor private func dispatch(
-  _ method: String, _ params: Object, _ session: RPCSession
+  _ request: RPCRequest, _ session: RPCSession
 ) async throws -> Object {
+  let method = request.method
+  let params = request.params
   let store = session.store
   // Reject invalid options before any AX lookup, capture or action dispatch.
   if ["observe", "snapshot", "screenshot", "act", "wait"].contains(method) {
@@ -610,8 +617,9 @@ private func windowInventory(
     let w = try await display ? nil : AXWorker.run { try Discovery().resolveCaptureWindow(params).window }
     return try await screenshot(params, w)
   case "act":
+    if request.isRead { return try await act(request, store) }
     return try await WorkflowRecorder.shared.withHelperAction {
-      try await act(params, store)
+      try await act(request, store)
     }
   case "wait":
     return try await waitFor(params, store, barrier: session.barrier)
@@ -717,11 +725,12 @@ private final class RPCSession: @unchecked Sendable {
       guard let params = request["params"] as? Object else {
         throw RPCError(.invalidArgument, "Expected params object.")
       }
-      requests.enqueue(id: id, method: method) { [self, id] in
+      let rpc = RPCRequest(method, params)
+      requests.enqueue(id: id, request: rpc) { [self, id] in
         do {
           try Task.checkCancellation()
           let result = try await PermissionPrompt.$request.withValue(PermissionPrompt.override(params)) {
-            try await dispatch(method, params, self)
+            try await dispatch(rpc, self)
           }
           let response: Object = ["id": id, "ok": true, "result": result]
           if method == "shutdown" {

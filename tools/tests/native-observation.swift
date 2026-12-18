@@ -10,7 +10,9 @@ import Carbon.HIToolbox
     try await checkInputRouting()
     try await checkShortcutCancellation()
     checkDisplayRects()
+    try checkWindowTiles()
     checkWindowVisibility()
+    try checkListQuery()
     try checkInactiveWindowHandles()
     checkFocusSampling()
     checkAXLines()
@@ -24,6 +26,7 @@ import Carbon.HIToolbox
     try checkTextMatchingAndFilters()
     try checkWaitPredicates()
     try await checkLiveActionRefs()
+    try checkLiveCrops()
     try await checkRecycledRows()
     try await checkVisualDrags()
     try checkVisualPointers()
@@ -78,6 +81,8 @@ import Carbon.HIToolbox
     var visits = [AXUIElement]()
     var exposed = [a, b, c]
     var onLastRow: (() -> Void)?
+    var scopeKey: String?
+    var omittedCell: AXUIElement?
     var selecting = false
     var reader = AXTableRows(table: table, count: { _ in 3 }, slice: { _, range in
       ranges.append(range)
@@ -85,13 +90,20 @@ import Carbon.HIToolbox
     }, batch: { el, keys in
       visits.append(el)
       if el == c { onLastRow?() }
+      for key in [kAXSelectedRowsAttribute, kAXVisibleRowsAttribute] where keys.contains(key) {
+        precondition(el == table && scopeKey == key, "Unrequested row scope")
+      }
+      if el == omittedCell {
+        precondition(Set(keys).isDisjoint(with: AXBatch.textLabels + [kAXValueAttribute, kAXChildrenAttribute]))
+      }
       if selecting {
         precondition(el != table && !keys.contains(kAXColumnIndexRangeAttribute))
         precondition(!keys.contains(kAXSelectedAttribute) && !keys.contains(kAXHeaderAttribute))
       }
       precondition(el != secret || !keys.contains(kAXValueAttribute))
       var attrs = AXBatch(el, [])
-      let all = keys + AXBatch.textLabels + [kAXValueAttribute]
+      // Supply deferred slots offline too; the checks above inspect the actual positioning request.
+      let all = keys + AXBatch.textLabels + [kAXValueAttribute, kAXChildrenAttribute]
       attrs.merge(all, all.map { nodes[el]?[$0] as CFTypeRef? ?? kCFNull! })
       return attrs
     })
@@ -104,6 +116,153 @@ import Carbon.HIToolbox
     precondition(rows[0]["selected"] as? Bool == true)
     let empty = try reader.read(["start": 4])
     precondition((empty["rows"] as? [Object])?.isEmpty == true && ranges == [1..<2])
+
+    func checkScopes() throws {
+      let pin: Object = ["column": "State", "text": "Pin"]
+      scopeKey = kAXSelectedRowsAttribute
+      expectRPCError(.unsupportedAction, "missing AXSelectedRows is not an empty selection") {
+        _ = try reader.read(["rowScope": "selected"])
+      }
+      nodes[table]?[kAXSelectedRowsAttribute] = [AXUIElement]()
+      let none = try reader.read(["rowScope": "selected"])
+      precondition((none["rows"] as? [Object])?.isEmpty == true && none["rowCount"] as? Int == 3)
+      nodes[table]?[kAXSelectedRowsAttribute] = [b]
+      nodes[b]?[kAXIndexAttribute] = 1
+      visits.removeAll()
+      let selection = try reader.read(["rowScope": "selected", "where": [pin], "columns": [0]])
+      let selected = selection["rows"] as! [Object]
+      precondition(selection["rowCount"] as? Int == 3 && selected.count == 1)
+      precondition(selected[0]["index"] as? Int == 1 && selected[0]["cells"] as? [String] == [long])
+      precondition(!visits.contains(live) && !visits.contains(secret))
+      nodes[b]?[kAXIndexAttribute] = 0
+      expectRPCError(.targetChanged, "stale AXIndex must not substitute another row with Pin") {
+        _ = try reader.read(["rowScope": "selected", "where": [pin]])
+      }
+      for var missing in [AXError.attributeUnsupported, .noValue, .failure] {
+        nodes[b]?[kAXIndexAttribute] = AXValueCreate(.axError, &missing)
+        let fallback = try reader.read(["rowScope": "selected", "count": 2])
+        precondition((fallback["rows"] as! [Object]).map { $0["index"] as! Int } == [1])
+      }
+      nodes[b]?[kAXIndexAttribute] = nil
+
+      // With no AXIndex, use AXRows identity and order, not the order of AXVisibleRows.
+      scopeKey = kAXVisibleRowsAttribute
+      nodes[table]?[kAXVisibleRowsAttribute] = [c, a]
+      visits.removeAll()
+      let visible = try reader.read(["rowScope": "visible"])["rows"] as! [Object]
+      precondition(visible.map { $0["index"] as! Int } == [0, 2] && !visits.contains(first))
+      let filtered = try reader.read(["start": 1, "count": 1, "rowScope": "visible"])
+      precondition((filtered["rows"] as? [Object])?.isEmpty == true)
+      let detached = node(kAXRowRole, [kAXTitleAttribute: "Staging UK"])
+      nodes[table]?[kAXVisibleRowsAttribute] = [detached]
+      expectRPCError(.targetChanged, "a detached visible row has no source index") {
+        _ = try reader.read(["rowScope": "visible"])
+      }
+      for var failure in [AXError.invalidUIElement, .cannotComplete] {
+        nodes[detached]?[kAXIndexAttribute] = AXValueCreate(.axError, &failure)
+        expectRPCError(.actionFailed, "a failed AXIndex read cannot prove a partial page empty") {
+          _ = try reader.read(["rowScope": "visible", "count": 2])
+        }
+      }
+      scopeKey = nil
+    }
+    try checkScopes()
+
+    func checkQueries() throws {
+      let stage: Object = ["column": "Name", "text": "Stag", "matchMode": "prefix"]
+      let pin: Object = ["column": "State", "text": "in", "matchMode": "contains"]
+      let match: Object = ["where": [stage, pin]]
+      let projected = try reader.read([
+        "rowScope": "all", "columns": ["State", 1, "Name", 2], "where": [stage, pin],
+      ])
+      let hits = projected["rows"] as! [Object]
+      precondition(projected["columns"] as? [String] == ["State", "", "Name", "State"])
+      precondition(projected["rowCount"] as? Int == 3 && hits.count == 1)
+      precondition(hits[0]["index"] as? Int == 0 && hits[0]["selected"] as? Bool == false)
+      precondition(hits[0]["cells"] as? [String] == ["Pin", "", "Staging", "Pin"])
+      // Row 0 and row 2 match, but count limits the source range, not the number of hits.
+      let middle = try reader.read(["start": 1, "count": 1, "where": [stage]])
+      precondition((middle["rows"] as? [Object])?.isEmpty == true)
+
+      // Inspect positions, but skip unrelated values and subtrees even on rejected rows.
+      omittedCell = first
+      var failure = AXError.cannotComplete
+      nodes[first]?[kAXValueAttribute] = AXValueCreate(.axError, &failure)
+      visits.removeAll()
+      let sparsePage = try reader.read(["start": 1, "count": 1, "columns": [2, 1]])
+      precondition(sparsePage["columns"] as? [String] == ["State", ""])
+      precondition((sparsePage["rows"] as! [Object])[0]["cells"] as? [String] == ["Pin", ""])
+      let wrongCase: Object = ["column": 2, "text": "pin"]
+      let rejected = try reader.read(["start": 1, "count": 1, "where": [wrongCase]])
+      precondition((rejected["rows"] as? [Object])?.isEmpty == true && !visits.contains(text))
+      let shortCircuit = try reader.read(["start": 1, "count": 1, "where": [wrongCase, stage]])
+      precondition((shortCircuit["rows"] as? [Object])?.isEmpty == true && !visits.contains(text))
+      expectRPCError(.targetChanged, "a failed first guard skips the unreadable second cell") {
+        _ = try reader.resolve([["index": 1, "where": [wrongCase, stage]]])
+      }
+      visits.removeAll()
+      let repeated = try reader.read(["start": 1, "count": 1, "where": [pin, pin], "columns": [2, 2]])
+      precondition((repeated["rows"] as! [Object])[0]["cells"] as? [String] == ["Pin", "Pin"])
+      precondition(visits.filter { $0 == button }.count == 1, "A guard and projection share one cell read")
+      ranges.removeAll()
+      let indexed = try reader.resolve([["index": 1, "where": [pin]]])
+      precondition(indexed.map(\.el) == [b] && !visits.contains(text))
+      precondition(!ranges.isEmpty && ranges.allSatisfy { $0 == 1..<2 })
+      nodes[first]?[kAXValueAttribute] = nil
+      omittedCell = nil
+
+      ranges.removeAll()
+      for key: Any in ["name", 3] {
+        expectRPCError(.targetNotFound, "unknown column \(key)") {
+          _ = try reader.read(["columns": [key]])
+        }
+        expectRPCError(.targetNotFound, "unknown predicate column \(key)") {
+          _ = try reader.read(["where": [["column": key, "text": "Pin"]]])
+        }
+      }
+      precondition(ranges.isEmpty, "Resolve columns before fetching AXRows")
+      nodes[blank]?[kAXTitleAttribute] = "Name"
+      expectRPCError(.ambiguousTarget, "duplicate header") { _ = try reader.resolve([match]) }
+      nodes[blank]?[kAXTitleAttribute] = "0"
+      let numericHeader = try reader.read(["count": 1, "columns": ["0", 0]])
+      precondition((numericHeader["rows"] as! [Object])[0]["cells"] as? [String] == ["", "Staging"])
+      nodes[blank]?[kAXTitleAttribute] = nil
+
+      for (key, value) in [(1, "classified"), (0, "row-b"), (0, "Stag"), (0, "staging")] {
+        expectRPCError(.targetNotFound, "exact displayed text only: \(value)") {
+          _ = try reader.resolve([["where": [["column": key, "text": value]]]])
+        }
+      }
+      expectRPCError(.targetChanged, "index guards must not drift to a different matching row") {
+        _ = try reader.resolve([["index": 1, "where": [stage, pin]]])
+      }
+      nodes[a]?[kAXEnabledAttribute] = false
+      expectRPCError(.unsupportedAction, "disabled unique match") { _ = try reader.resolve([match]) }
+      expectRPCError(.ambiguousTarget, "disabled matches count towards ambiguity") {
+        _ = try reader.resolve([["where": [stage]]])
+      }
+      nodes[a]?[kAXEnabledAttribute] = true
+      let guarded = try reader.resolve([["text": "row-b"], match, ["index": 0]])
+      precondition(guarded.map(\.el) == [b, a, a])
+      nodes[button]?[kAXTitleAttribute] = "Pinned"
+      expectRPCError(.targetChanged, "post-selection contains guard needs the full displayed value") {
+        try reader.recheck(guarded, verifyPosition: false)
+      }
+      nodes[button]?[kAXTitleAttribute] = "Pin"
+      nodes[state]?[kAXTitleAttribute] = "Action"
+      expectRPCError(.targetChanged, "predicate header changed before write") {
+        try reader.recheck(guarded)
+      }
+      nodes[state]?[kAXTitleAttribute] = "State"
+      onLastRow = { nodes[live]?[kAXValueAttribute] = "Staging 2" }
+      expectRPCError(.targetChanged, "row recycled mid-scan still matches both predicates") {
+        try reader.recheck(reader.resolve([match]))
+      }
+      onLastRow = nil
+      nodes[live]?[kAXValueAttribute] = "Staging"
+    }
+    try checkQueries()
+
     nodes[table]?[kAXColumnsAttribute] = nil
     nodes[table]?[kAXColumnCountAttribute] = 3
     nodes[table]?[kAXColumnHeaderUIElementsAttribute] = [header]
@@ -120,6 +279,12 @@ import Carbon.HIToolbox
     let tail = withSpacer["rows"] as! [Object]
     precondition(tail[0]["cells"] as? [String] == ["A", "", "Pin"])
     precondition(tail[1]["cells"] as? [String] == ["", "", ""])
+    let spanning = try reader.read([
+      "start": 1, "columns": [1, "Name"], "where": [["column": 2, "text": "Pin"]],
+    ])
+    let afterSpan = spanning["rows"] as! [Object]
+    precondition(afterSpan.count == 1 && afterSpan[0]["index"] as? Int == 1)
+    precondition(afterSpan[0]["cells"] as? [String] == ["", "A"])
     nodes[b]?["AXCells"] = [live, secret, button, text]
     expectRPCError(.targetChanged, "extra cells must not silently widen an exposed table") {
       _ = try reader.read(["start": 1, "count": 1])
@@ -148,14 +313,25 @@ import Carbon.HIToolbox
     let labels = displayed[0]["cells"] as! [String]
     let standalone = displayed[1]["cells"] as! [String]
     precondition(labels == ["Staging UK", "42"] && standalone == ["7"])
+    let criteria: [Object] = [["column": 0, "text": labels[0]], ["column": 1, "text": labels[1]]]
+    let projected = try reader.read(["columns": [1, Int.max, 0], "where": criteria])
+    let matching = projected["rows"] as! [Object]
+    precondition(projected["columns"] == nil && matching.count == 1)
+    precondition(matching[0]["cells"] as? [String] == ["42", "", "Staging UK"])
+    let byCell = try reader.resolve([["where": criteria], ["where": [["column": 0, "text": "7"]]]])
+    precondition(byCell.map(\.el) == [b, c])
+    expectRPCError(.targetNotFound, "individual descendants are not displayed cell values") {
+      _ = try reader.resolve([["where": [["column": 0, "text": "UK"]]]])
+    }
     visits.removeAll()
     let guards = try reader.resolve([
       ["index": 1, "text": labels[0]], ["index": 1, "text": labels[1]],
       ["index": 2, "text": standalone[0]],
     ])
     let pass = [b, composite, live, secret, region, numeric, c]
-    precondition(guards.map(\.el) == [b, b, c] && visits == pass + pass)
+    precondition(guards.map(\.el) == [b, b, c] && visits == pass)
     try reader.recheck(guards)
+    precondition(visits == pass + pass)
     let individual = try reader.resolve([["text": "UK"], ["text": labels[0]], ["text": labels[1]]])
     precondition(individual.map(\.el) == [b, b, b])
     for invalid in ["Staging UK 42", "Staging classified UK"] {
@@ -189,6 +365,7 @@ import Carbon.HIToolbox
       ["text": "日本語", "matchMode": "prefix"],
     ])
     precondition(found.map(\.el) == [c, a, b, b])
+    try reader.recheck(found)
     precondition(ranges == [0..<3, 2..<3, 0..<1, 1..<2])
     exposed.swapAt(0, 1)
     expectRPCError(.targetChanged, "prior toggle moved a pending named row") {
@@ -204,17 +381,18 @@ import Carbon.HIToolbox
     nodes[c]?[kAXTitleAttribute] = "QA"
     onLastRow = { nodes[live]?[kAXValueAttribute] = "Staging 2" }
     expectRPCError(.targetChanged, "reused row still matches prefix") {
-      _ = try reader.resolve([["text": "Stag", "matchMode": "prefix"], ["text": "row-b"]])
+      let matches = try reader.resolve([["text": "Stag", "matchMode": "prefix"], ["text": "row-b"]])
+      try reader.recheck(matches)
     }
     nodes[live]?[kAXValueAttribute] = "Staging"
     onLastRow = { nodes[a]?[kAXEnabledAttribute] = false }
     expectRPCError(.targetChanged, "row disabled during scan") {
-      _ = try reader.resolve([["text": "Staging"]])
+      try reader.recheck(reader.resolve([["text": "Staging"]]))
     }
     nodes[a]?[kAXEnabledAttribute] = true
     onLastRow = { exposed.swapAt(0, 1) }
     expectRPCError(.targetChanged, "row moved during scan") {
-      _ = try reader.resolve([["text": "Staging"]])
+      try reader.recheck(reader.resolve([["text": "Staging"]]))
     }
     exposed = [a, b, c]
     onLastRow = nil
@@ -243,6 +421,13 @@ import Carbon.HIToolbox
     nodes[c]?[kAXTitleAttribute] = nil
     expectRPCError(.actionFailed, "an inaccessible row is not a spacer") {
       _ = try reader.read(["start": 2])
+    }
+    let predicate: Object = ["column": 0, "text": "Staging"]
+    expectRPCError(.actionFailed, "do not return a partial filtered page after a later AX failure") {
+      _ = try reader.read(["where": [predicate], "columns": [0]])
+    }
+    expectRPCError(.actionFailed, "a failed predicate read cannot prove uniqueness") {
+      _ = try reader.resolve([["where": [predicate]]])
     }
     for invalid: Object in [["start": -1], ["count": 0], ["count": 1.5], ["start": true]] {
       expectInvalidArg({ _ = try reader.read(invalid) }, "invalid row slice")
@@ -304,6 +489,7 @@ import Carbon.HIToolbox
       ["index": 9_999], ["index": 0], ["index": 9_999, "text": "Stag", "matchMode": "prefix"],
     ])
     precondition(indexed.map(\.el) == [last, first, last])
+    try reader.recheck(indexed)
     precondition(ranges.count == 4 && ranges.filter { $0.lowerBound == 0 }.count == 2)
     precondition(visited.count == 6 && visited.filter { $0 == label }.count == 2)
     lastLabel = "Staging East"
@@ -354,6 +540,7 @@ import Carbon.HIToolbox
       ["index": 1, "text": "Deploy"], ["text": "A"], ["index": 0], ["text": "B"],
     ])
     precondition(mixed.map(\.el) == [last, first, first, last])
+    try reader.recheck(mixed)
     precondition(ranges == [0..<2, 1..<2, 0..<1])
   }
 
@@ -444,6 +631,68 @@ import Carbon.HIToolbox
     let combined = discovery.cgOnlyWindows(
       apps: [app], existingWindowIds: [8, 17], includeOffSpace: true, unavailablePids: [pid])
     precondition(combined.map { $0["windowId"] as? CGWindowID } == [1, 2, 12])
+  }
+
+  private static func checkListQuery() throws {
+    let app: Object = ["name": "Navigator", "bundleId": "com.example.Web"]
+    let other: Object = ["name": "Editor", "path": "/Navigator/Editor.app"]
+    let first: Object = ["index": 1, "title": "News", "url": "https://news.test", "selected": true]
+    let second: Object = [
+      "index": 2, "tabId": "52", "title": "Release Notes", "url": "https://docs.test",
+      "selected": false,
+    ]
+    func browserWindow(_ tabs: [Object]) -> Object {
+      [
+        "windowId": 14, "appName": "Navigator", "bundleId": "com.example.Web", "title": "Home",
+        "browser": [
+          "source": "applescript", "tabs": tabs, "url": "https://news.test", "mode": "normal",
+        ] as Object,
+      ]
+    }
+    let web = browserWindow([first, second])
+    let doc: Object = ["appName": "Editor", "title": NSNull(), "document": "file:///Plan.txt"]
+    let cg: Object = ["appName": "Editor", "title": "Home Office", "axAccessible": false]
+    let apps = [app, other], windows = [web, doc, cg]
+    let diagnostics: Object = [
+      "permissions": ["accessibility": true], "unavailable": [["pid": 12]], "displays": [["id": 6]],
+    ]
+    func check(_ params: Object, _ expectedApps: [Object], _ expectedWindows: [Object]) throws {
+      var result = diagnostics, expected = diagnostics
+      result["apps"] = apps
+      result["windows"] = windows
+      expected["apps"] = expectedApps
+      expected["windows"] = expectedWindows
+      try ListQuery(params)?.apply(to: &result)
+      precondition(NSDictionary(dictionary: result).isEqual(to: expected))
+    }
+    try check([:], apps, windows)
+    try check(["query": "VIGat"], [app], [web])
+    try check(["query": "com.example.web", "matchMode": "exact"], [app], [web])
+    try check(["query": "HOME", "matchMode": "prefix"], [], [web, cg])
+    try check(["query": "home", "matchMode": "exact"], [], [web])
+    try check(["query": "plan.txt"], [], [doc])
+    try check(["query": "release", "matchMode": "prefix"], [], [browserWindow([second])])
+    try check(["query": "docs.test"], [], [browserWindow([second])])
+    try check(["query": "https://news.test", "matchMode": "exact"], [], [browserWindow([first])])
+    try check(["query": "notes", "matchMode": "prefix"], [], [])
+    try check(["query": "normal"], [], [])
+
+    // A partial AX scan may lack tab URLs and indices. Don't invent either or claim completeness.
+    let selected: Object = ["title": "Start", "selected": true, "url": NSNull()]
+    func fallback(_ tabs: [Object]) -> Object {
+      ["windows": [["browser": [
+        "source": "ax", "automationPermission": "denied", "truncated": true,
+        "url": "https://start.test", "tabs": tabs,
+      ] as Object] as Object]]
+    }
+    var result = fallback([selected, ["title": "Other"]])
+    try ListQuery(["query": "START.test"])?.apply(to: &result)
+    precondition(NSDictionary(dictionary: result).isEqual(to: fallback([selected])))
+    for invalid: Object in [
+      ["query": ""], ["query": 1], ["matchMode": "exact"], ["query": "a", "matchMode": "regex"],
+    ] {
+      expectInvalidArg({ _ = try ListQuery(invalid) }, "invalid list query")
+    }
   }
 
   private static func checkInactiveWindowHandles() throws {
@@ -739,6 +988,17 @@ import Carbon.HIToolbox
         topParams: p, target: ["displayId": 42, "windowId": 1], surface: nil, priorWindow: nil)
       precondition(pinned["scope"] as? String == "window" && pinned["displayId"] == nil)
     }
+    let crop = ["cropRect": ["x": 10, "y": 20, "width": 300, "height": 100]]
+    for screenshot in [false, true] {
+      let p: Object = [
+        "displayId": 42, "ocrAfter": "text", "observeOptions": crop, "screenshotAfter": screenshot,
+      ]
+      let plan = try ActObservePlan(p)
+      let obs = plan.buildObserveParams(topParams: p, target: p, surface: nil, priorWindow: nil)
+      precondition(plan.captureAfter && obs["scope"] as? String == "display")
+      precondition(obs["ocr"] as? String == "text" && obs["screenshot"] as? Bool == screenshot)
+      precondition(obs["includeAx"] as? Bool == false && obs["cropRect"] != nil)
+    }
   }
 
   private static func checkShortcutCancellation() async throws {
@@ -785,6 +1045,30 @@ import Carbon.HIToolbox
     } catch {
       preconditionFailure("\(label): unexpected error \(error)")
     }
+  }
+
+  private static func checkReadActionSnapshots(_ window: WindowSnapshot) throws {
+    let store = SnapshotStore()
+    let source = store.retain(.window(window))
+    let root = store.retain(.window(window))
+    let baseline = store.retain(.window(window))
+    let unrelated = store.retain(.window(window))
+    let params: Object = [
+      "snapshotId": source, "actions": [["type": "read_text", "ref": "e1"], ["type": "read_rows"]],
+      "observeOptions": ["snapshotId": root, "rootRef": "e1", "diffFromSnapshotId": baseline],
+    ]
+    let plan = try ActObservePlan(params)
+    let inputs = store.actionInputs(for: RPCRequest("act", params), observeOptions: plan.options)
+    let write = RPCRequest("act", ["action": "press", "snapshotId": source])
+    precondition(store.actionInputs(for: write, observeOptions: [:]) === store)
+    // Simulate the next page of observations arriving while the batch is suspended.
+    for _ in 0..<64 { _ = store.retain(.window(window)) }
+    expectRPCError(.staleSnapshot, "evicted session input") { _ = try store.get(source) }
+    expectRPCError(.staleSnapshot, "unrelated input") { _ = try inputs.get(unrelated) }
+    _ = try inputs.get(source).requireWindow().element("e1")
+    _ = try inputs.get(root).requireWindow().element("e1")
+    let diff = try diffBaseline(plan.options, inputs)
+    precondition(diff?.id == baseline)
   }
 
   private static func checkPreDispatchActValidation() throws {
@@ -837,6 +1121,7 @@ import Carbon.HIToolbox
     let snapB = store.retain(.window(windowB))
     let targetA: Object = ["windowId": 101, "pid": hostPid]
     let targetB: Object = ["windowId": 202, "pid": remotePid]
+    try checkReadActionSnapshots(windowA)
     try checkRowActions(snapshot: windowA)
     try checkDragActions(snapshot: windowA, menu: windowAMenuBar, other: windowB)
 
@@ -1619,6 +1904,122 @@ import Carbon.HIToolbox
     }
   }
 
+  private static func checkWindowTiles() throws {
+    let visible = topLeftDisplayRect(
+      CGRect(x: -1280.5, y: 925.75, width: 1251.5, height: 751.5), primaryHeight: 900)
+    let size = CGSize(width: 400.5, height: 250.25)
+    let cases: [(String, CGRect)] = [
+      ("left", CGRect(x: -1280.5, y: -777.25, width: 625, height: 751.5)),
+      ("right", CGRect(x: -655.5, y: -777.25, width: 626.5, height: 751.5)),
+      ("top", CGRect(x: -1280.5, y: -777.25, width: 1251.5, height: 375)),
+      ("bottom", CGRect(x: -1280.5, y: -402.25, width: 1251.5, height: 376.5)),
+      ("top_left", CGRect(x: -1280.5, y: -777.25, width: 625, height: 375)),
+      ("top_right", CGRect(x: -655.5, y: -777.25, width: 626.5, height: 375)),
+      ("bottom_left", CGRect(x: -1280.5, y: -402.25, width: 625, height: 376.5)),
+      ("bottom_right", CGRect(x: -655.5, y: -402.25, width: 626.5, height: 376.5)),
+      ("center", CGRect(x: -855, y: -527, width: 400.5, height: 250.25)),
+      ("fill", visible),
+    ]
+    for (position, expected) in cases {
+      let tile = try WindowTile(["position": position])
+      precondition(tile.frame(in: visible, currentSize: size) == expected, position)
+    }
+    let primary = DisplayArea(
+      display: ActiveDisplay(id: 1, bounds: CGRect(x: 0, y: 0, width: 1440, height: 900)),
+      visibleFrame: CGRect(x: 0, y: 24, width: 1440, height: 828), scaleFactor: 2, isMain: true)
+    let secondary = DisplayArea(
+      display: ActiveDisplay(id: 2, bounds: CGRect(x: -1280, y: 0, width: 1280, height: 800)),
+      visibleFrame: CGRect(x: -1280, y: 25, width: 1280, height: 751), scaleFactor: 1, isMain: false)
+    let screens = [primary, secondary]
+    var current = CGRect(x: -500, y: 50, width: 700, height: 500)
+    var writes = [String]()
+    func write(_ key: String, _ value: AXValue) {
+      writes.append(key)
+      switch key {
+      case kAXPositionAttribute: precondition(AXValueGetValue(value, .cgPoint, &current.origin))
+      case kAXSizeAttribute: precondition(AXValueGetValue(value, .cgSize, &current.size))
+      default: preconditionFailure("Unexpected layout attribute \(key)")
+      }
+    }
+    let fill = try WindowTile(["position": "fill"])
+    let result = try fill.apply(on: screens, readFrame: { current }, canSet: { _ in true }, write: write)
+    precondition(current == secondary.visibleFrame && result["displayId"] as? UInt32 == 2)
+    precondition(result["verified"] as? Bool == true && writes.count == 2)
+    writes.removeAll()
+    _ = try fill.apply(on: screens, readFrame: { current }, canSet: { _ in false }, write: write)
+    precondition(writes.isEmpty, "An already tiled window needs no writable attributes")
+    let center = try WindowTile(["position": "center", "displayId": 1])
+    _ = try center.apply(
+      on: screens, readFrame: { current }, canSet: { $0 == kAXPositionAttribute }, write: write)
+    precondition(writes == [kAXPositionAttribute] && current.size == secondary.visibleFrame.size)
+    precondition(current.origin == CGPoint(x: 80, y: 63))
+    let wide = center.frame(in: primary.visibleFrame, currentSize: CGSize(width: 1600, height: 600))
+    precondition(wide == CGRect(x: 0, y: 138, width: 1440, height: 600))
+    let tall = center.frame(in: primary.visibleFrame, currentSize: CGSize(width: 900, height: 1000))
+    precondition(tall == CGRect(x: 270, y: 24, width: 900, height: 828))
+    let larger = DisplayArea(
+      display: ActiveDisplay(id: 3, bounds: CGRect(x: 1440, y: 0, width: 1920, height: 1200)),
+      visibleFrame: CGRect(x: 1440, y: 24, width: 1920, height: 1176), scaleFactor: 1, isMain: false)
+    current = CGRect(x: 1600, y: 100, width: 1600, height: 1000)
+    precondition(center.frame(in: visible, currentSize: current.size) == visible)
+    writes.removeAll()
+    let fitted = try center.apply(
+      on: [primary, larger], readFrame: { current }, canSet: { _ in true }, write: write)
+    precondition(current == primary.visibleFrame && fitted["verified"] as? Bool == true)
+    precondition(writes == [kAXSizeAttribute, kAXPositionAttribute])
+    writes.removeAll()
+    expectRPCError(.targetNotFound, "off-display window needs an explicit destination") {
+      _ = try fill.apply(
+        on: screens, readFrame: { visible }, canSet: { _ in true }, write: write)
+    }
+    expectRPCError(.targetNotFound, "an unavailable display must not fall back to the window's display") {
+      _ = try center.apply(
+        on: [secondary], readFrame: { secondary.visibleFrame }, canSet: { _ in true }, write: write)
+    }
+    expectRPCError(.invalidArgument, "unrecognized tile") { _ = try WindowTile(["position": "full"]) }
+    expectRPCError(.invalidArgument, "fractional display ID") {
+      _ = try WindowTile(["position": "left", "displayId": 1.5])
+    }
+    let corner = try WindowTile(["position": "bottom_right"])
+    expectRPCError(.unsupportedAction, "avoid a known partial resize") {
+      _ = try corner.apply(
+        on: screens, readFrame: { current }, canSet: { $0 != kAXPositionAttribute }, write: write)
+    }
+    precondition(writes.isEmpty)
+    for partial in [false, true] {
+      current = primary.visibleFrame
+      writes.removeAll()
+      do {
+        _ = try corner.apply(on: screens, readFrame: { current }, canSet: { _ in true }) { key, value in
+          if partial && key == kAXPositionAttribute {
+            throw RPCError(.unknownOutcome, "AXPosition timed out.")
+          }
+          write(key, value)
+          if key == kAXSizeAttribute { current.size.width = 800 }
+        }
+        preconditionFailure("Expected a constrained or partially applied tile")
+      } catch let error as RPCError {
+        precondition(error.code == (partial ? .unknownOutcome : .verificationFailed))
+        let details = error.details as? Object
+        precondition(details?["verified"] as? Bool == false && details?["displayId"] as? UInt32 == 1)
+        precondition((details?["frame"] as? Object)?["width"] as? CGFloat == 800)
+        precondition((details?["requestedFrame"] as? Object)?["width"] as? CGFloat == 720)
+        precondition(writes == (partial ? [kAXSizeAttribute] : [kAXSizeAttribute, kAXPositionAttribute]))
+      }
+    }
+    var readable: CGRect? = secondary.visibleFrame
+    do {
+      _ = try center.apply(on: screens, readFrame: { readable }, canSet: { _ in true }) { _, _ in
+        readable = nil
+      }
+      preconditionFailure("A missing readback must not reuse the old or requested frame")
+    } catch let error as RPCError {
+      let details = error.details as? Object
+      precondition(error.code == .verificationFailed && details?["verified"] as? Bool == false)
+      precondition(details?["frame"] is NSNull && details?["displayId"] is NSNull)
+    }
+  }
+
   private static func checkAXLines() {
     func check(_ fields: Object, role: String = "AXButton", equals expected: String) {
       let line = AXText.treeLine(
@@ -1821,6 +2222,76 @@ import Carbon.HIToolbox
         "matchMode on \(nonElementKind)")
     }
     print("Passed offline WaitPredicate matchMode and strict validation checks")
+  }
+
+  private static func checkLiveCrops() throws {
+    let store = SnapshotStore()
+    let ref: Object = [
+      "role": kAXButtonRole, "text": "Show",
+      "within": ["role": kAXRowRole, "text": "Berlin", "matchMode": "prefix"],
+    ]
+    let target: Object = ["windowId": 7]
+    let p: Object = ["observeOptions": ["cropRef": ref], "observeAfter": false]
+    let plan = try ActObservePlan(p)
+    // A step can create the control. Only validate the selector before dispatch.
+    try plan.validatePreDispatch(
+      topParams: p, target: target, surface: nil, priorWindow: nil, store: store)
+    precondition(plan.captureAfter && !plan.referencesRetainedSnapshot)
+    let obs = plan.buildObserveParams(
+      topParams: ["snapshotId": "action-only"], target: target, surface: nil, priorWindow: nil)
+    let prior = try windowReferenceSnapshot(obs, store, baseline: nil)
+    precondition(prior == nil && obs["snapshotId"] == nil && obs["includeAx"] as? Bool == false)
+    guard case .live(let selector, false) = try ObserveGeometry(obs).cropRef,
+      case .element(let predicate) = selector.query
+    else { preconditionFailure("Expected live AX crop") }
+    precondition(!selector.enabledRequired && predicate.matchMode == .exact)
+    precondition(selector.within?.text == "Berlin" && selector.within?.matchMode == .prefix)
+    var manual = obs
+    manual["enableManualAX"] = true
+    guard case .live(_, true) = try ObserveGeometry(manual).cropRef else {
+      preconditionFailure("Crop-only observations must honor manual AX")
+    }
+    manual["includeAx"] = true
+    guard case .live(_, false) = try ObserveGeometry(manual).cropRef else {
+      preconditionFailure("The AX projection already requested manual accessibility")
+    }
+
+    // A completed miss is final, unlike an action lookup that can wait for the next AX event.
+    var tree = try Tree(
+      projection: AXProjection([:]), focused: nil, menu: false, renderLines: false,
+      markWindow: nil, hostPid: getpid(), liveRef: selector)
+    let root = AXUIElementCreateApplication(getpid())
+    var attrs = AXBatch(root, [])
+    attrs.merge(AXBatch.identity + [kAXChildrenAttribute], [
+      kAXWindowRole as CFString, kCFNull!, [] as CFArray,
+    ])
+    tree.cachedPrefix[root] = attrs
+    tree.walk(root, depth: 0, indent: 0, web: false)
+    precondition(tree.visitedCount == 1 && !tree.truncated)
+    expectRPCError(.targetNotFound, "completed crop miss") { _ = try selector.cropMatch(in: tree) }
+    tree.lazyWebPending = true
+    expectRPCError(.actionFailed, "unloaded web area") { _ = try selector.cropMatch(in: tree) }
+    tree.lazyWebPending = false
+    tree.truncation.record(.timeout)
+    expectRPCError(.actionFailed, "incomplete crop scan") { _ = try selector.cropMatch(in: tree) }
+    for bad: Object in [
+      [:], ["text": ""], ["role": kAXButtonRole, "matchMode": "prefix"],
+      ["ocr": "Show"], ["text": "Show", "childRole": kAXSheetRole],
+      ["text": "Show", "within": ["text": "Berlin"]],
+    ] {
+      expectInvalidArg({
+        let invalid: Object = ["observeOptions": ["cropRef": bad]]
+        try ActObservePlan(invalid).validatePreDispatch(
+          topParams: invalid, target: target, surface: nil, priorWindow: nil, store: store)
+      }, "invalid post-action crop \(bad)")
+    }
+    for conflict: Object in [
+      ["displayId": 2], ["scope": "menubar"], ["scope": "dock"],
+      ["cropRect": ["x": 0, "y": 0, "width": 10, "height": 10]],
+    ] {
+      expectInvalidArg({ _ = try ObserveGeometry(conflict.merging(["cropRef": ref]) { _, v in v }) },
+        "incompatible crop options \(conflict)")
+    }
   }
 
   private static func checkLiveActionRefs() async throws {
@@ -2228,8 +2699,13 @@ import Carbon.HIToolbox
     }
     try preflight(["type": "select_rows", "ref": table, "rowRefs": []])
     try preflight(["type": "read_rows", "ref": "e1"], prior: snapshot)
+    let criteria: [Object] = [
+      ["column": "Name", "text": "Prod", "matchMode": "prefix"], ["column": 1, "text": "QA"],
+    ]
+    try preflight(["type": "read_rows", "columns": [1, "Name"], "rowScope": "visible", "where": criteria])
     let mixed: [Any] = [
       "e2", ["text": "Prod", "matchMode": "prefix"], ["index": 0], ["index": 2, "text": "QA"],
+      ["where": criteria], ["index": 3, "where": criteria],
     ]
     try preflight(["type": "select_rows", "rowRefs": mixed], prior: snapshot)
     for ref: Any in ["e1", table] {
@@ -2237,13 +2713,27 @@ import Carbon.HIToolbox
     }
     for bad: Object in [
       ["start": -1], ["count": 0], ["start": false], ["count": 1.5], ["ref": ""],
-      ["ref": 1], ["ref": NSNull()],
+      ["ref": 1], ["ref": NSNull()], ["rowScope": "active"], ["rowScope": false],
+      ["columns": []], ["columns": "Name"], ["columns": [0, ""]], ["columns": [true]],
+      ["columns": [-1]], ["columns": [0.5]], ["columns": [NSDecimalNumber(string: "1.000000000000000001")]],
     ] {
       expectInvalidArg({ try preflight(read.merging(bad) { _, v in v }) }, "read_rows \(bad)")
     }
     for bad: Any in [
+      [], criteria[0], [["column": "Name"]], [["text": "Prod"]], [["column": true, "text": "x"]],
+      [["column": -1, "text": "x"]], [["column": "", "text": "x"]], [["column": 0, "text": ""]],
+      [["column": 1, "text": "x", "matchMode": "regex"]],
+      [criteria[0], ["column": 0, "text": "x", "role": "AXCell"]],
+    ] {
+      expectInvalidArg({ try preflight(["type": "read_rows", "where": bad]) }, "read_rows where \(bad)")
+      expectInvalidArg({
+        try preflight(["type": "select_rows", "rowRefs": [["index": 0, "where": bad]]])
+      }, "select_rows where \(bad)")
+    }
+    for bad: Any in [
       "e1", [false], [""], [Object()], [["text": ""]], [["text": 1]],
       [["text": "A"], ["text": "B", "matchMode": "regex"]], [["text": "A", "role": kAXRowRole]],
+      [["text": "Prod", "where": criteria]], [["where": criteria, "matchMode": "contains"]],
     ] {
       var action = select
       action["rowRefs"] = bad
@@ -2264,43 +2754,81 @@ import Carbon.HIToolbox
     let rows = (1001...1010).map { AXUIElementCreateApplication(pid_t($0)) }
     let old = rows[0]
     let target = rows[1]
+    var slots = rows
     var title = "Staging West"
     var reads = [AXUIElement]()
     let reader = AXTableRows(
       table: AXUIElementCreateSystemWide(), count: { _ in rows.count },
-      slice: { _, range in Array(rows[range]) },
+      slice: { _, range in Array(slots[range]) },
       batch: { row, keys in
         reads.append(row)
         let fields: Object = [
           kAXRoleAttribute: kAXRowRole, kAXTitleAttribute: row == target ? title : "Other",
         ]
         var attrs = AXBatch(row, [])
-        let all = keys + [kAXValueAttribute]
+        let all = keys + AXBatch.textLabels + [kAXValueAttribute]
         attrs.merge(all, all.map { fields[$0] as CFTypeRef? ?? kCFNull! })
         return attrs
       })
-    // The first toggle follows initial validation. The final handle is a snapshot ref.
+    // Validate all guards once before writing, then only pending guards after earlier toggles.
+    // The final handle is a snapshot ref.
     let indexed = try reader.resolve(rows.indices.dropLast().map { ["index": $0] })
+    precondition(reads == Array(rows.dropLast()))
     reads.removeAll()
     var writes = [AXUIElement]()
-    try await toggleSelectedRows(rows.map { ($0, true) }, reader: reader, named: indexed) {
+    try await writeSelectedRows(rows, changes: rows.map { ($0, true) }, reader: reader, named: indexed) {
       row, _, _ in writes.append(row)
     }
     precondition(writes == rows)
-    precondition(reads == Array(rows.dropFirst().dropLast()), "Row reads: \(reads.count)")
+    let pending = Array(rows.dropFirst().dropLast())
+    precondition(reads == Array(rows.dropLast()) + pending, "Row reads: \(reads.count)")
+
+    func expectNoWrite(
+      _ expected: ErrorCode, _ requested: [AXUIElement], _ named: [LiveRowMatch], reader: AXTableRows
+    ) async throws {
+      let toggles = [(old, false)] + requested.map { ($0, true) }
+      for changes: [(AXUIElement, Bool)]? in [nil, toggles] {
+        writes.removeAll()
+        do {
+          try await writeSelectedRows(requested, changes: changes, reader: reader, named: named) {
+            row, _, _ in writes.append(row)
+          }
+          preconditionFailure("Dispatched an expired or stale row selection")
+        } catch let error as RPCError {
+          precondition(error.code == expected && writes.isEmpty)
+        }
+      }
+    }
+    var expired = reader
+    expired.deadline = .now()
+    expectRPCError(.actionFailed, "expired clear must not skip the deadline") { _ = try expired.resolve([]) }
+    try await expectNoWrite(.actionFailed, [], [], reader: expired)
+    try await expectNoWrite(.actionFailed, [target], [], reader: expired)
+    slots.swapAt(0, 1)
+    try await expectNoWrite(.targetChanged, [target], [indexed[1]], reader: reader)
+    slots = rows
 
     // The index still matches after recycling, but the label on the same handle must also match.
-    let named = try reader.resolve([["index": 1], ["text": "Staging", "matchMode": "prefix"]])
-    writes.removeAll()
-    do {
-      try await toggleSelectedRows([(old, false), (target, true)], reader: reader, named: named) {
-        row, _, _ in
-        writes.append(row)
-        title = "Staging East"  // Deselecting recycles the same handle and slot.
+    let prefix: Object = ["text": "Staging", "matchMode": "prefix"]
+    let cell: Object = ["where": [["column": 0, "text": "Staging", "matchMode": "prefix"]]]
+    for selector in [prefix, cell] {
+      title = "Staging West"
+      let named = try reader.resolve([["index": 1], selector])
+      title = "Staging East"  // Recycled during setup, before even the first deselection.
+      try await expectNoWrite(.targetChanged, [target], named, reader: reader)
+      title = "Staging West"
+      writes.removeAll()
+      do {
+        try await writeSelectedRows(
+          [target], changes: [(old, false), (target, true)], reader: reader, named: named
+        ) { row, _, _ in
+          writes.append(row)
+          title = "Staging East"  // Deselecting recycles the same handle and slot.
+        }
+        preconditionFailure("Selected the replacement row")
+      } catch let error as RPCError {
+        precondition(error.code == .targetChanged && writes == [old])
       }
-      preconditionFailure("Selected the replacement row")
-    } catch let error as RPCError {
-      precondition(error.code == .targetChanged && writes == [old])
     }
   }
 

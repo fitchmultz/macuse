@@ -67,7 +67,7 @@ struct VisualPointer {
 }
 
 func requiresEnabledElement(_ kind: String) -> Bool {
-  kind != "hover" && kind != "read_text" && kind != "read_rows"
+  kind != "hover" && !isReadAction(kind)
 }
 
 func isAXTableRole(_ role: String) -> Bool {
@@ -124,17 +124,31 @@ struct LiveActionRef {
     if ref["within"] != nil && (action["x"] != nil || action["y"] != nil) {
       throw RPCError(.invalidArgument, "Use a scoped ref instead of coordinates.")
     }
-    guard kind != "drag",
-      ref.keys.allSatisfy({ ["text", "role", "matchMode", "childRole", "within"].contains($0) }),
+    guard kind != "drag" else {
+      throw RPCError(.invalidArgument, "A live ref needs role or text on a single-element action.")
+    }
+    ref.removeValue(forKey: "childRole")
+    query = .element(try Self.axPredicate(ref))
+  }
+
+  init(cropRef: Object) throws {
+    childRole = nil
+    enabledRequired = false
+    query = .element(try Self.axPredicate(cropRef))
+  }
+
+  private static func axPredicate(_ fields: Object) throws -> WaitPredicate {
+    var ref = fields
+    guard ref.keys.allSatisfy({ ["text", "role", "matchMode", "within"].contains($0) }),
       ref["role"] != nil || ref["text"] != nil
-    else { throw RPCError(.invalidArgument, "A live ref needs role or text on a single-element action.") }
+    else { throw RPCError(.invalidArgument, "A live AX ref needs role or text, with optional matchMode and within.") }
     for key in ["role", "text"] where ref[key] != nil {
       guard try !ref.string(key).isEmpty else {
         throw RPCError(.invalidArgument, "ref.\(key) must not be empty.")
       }
     }
     if ref["text"] != nil && ref["matchMode"] == nil { ref["matchMode"] = "exact" }
-    query = .element(try WaitPredicate(ref, kind: "element_present"))
+    return try WaitPredicate(ref, kind: "element_present")
   }
 
   private func sameDocument(_ current: NativeWindow, _ original: NativeWindow) -> Bool {

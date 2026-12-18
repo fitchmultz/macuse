@@ -102,6 +102,209 @@ export const withinLabel = (selector: Evidence | undefined): string => {
   return scope === "" ? "" : `in ${scope}`;
 };
 
+const columnLabel = (column: unknown): string => {
+  if (typeof column === "string") {
+    return JSON.stringify(clipLiteralInline(column));
+  }
+  return typeof column === "number" ? String(column) : "";
+};
+
+const rowPreview = (
+  values: unknown[],
+  label: (value: unknown) => string,
+  separator: string,
+): string => {
+  const shown = values.slice(0, 2);
+  const remaining = values.length - shown.length;
+  return shown.map(label).join(separator) + (remaining > 0 ? ` +${remaining}` : "");
+};
+
+const whereLabel = (query: Evidence): string | undefined => {
+  const filters = arrayField(query, "where");
+  const condition = (value: unknown): string =>
+    isRecord(value) ? `${columnLabel(value.column)} ${selectorLabel(value)}` : "";
+  return filters.length === 0 ? undefined : `where ${rowPreview(filters, condition, " and ")}`;
+};
+
+const rowScope = (input: Evidence | undefined): string => {
+  const scope = stringField(input, "rowScope");
+  return scope === "visible" || scope === "selected" ? scope : "";
+};
+
+export const readRowsLabel = (action: Evidence, input: Evidence | undefined): string => {
+  const total = numberField(action, "rowCount");
+  if (total === undefined || !Array.isArray(action.rows)) {
+    return "read_rows";
+  }
+  const columns = Array.isArray(action.columns) ? action.columns.length : undefined;
+  const width = columns === undefined ? "" : `, ${columns} column${columns === 1 ? "" : "s"}`;
+  const filtered = rowScope(input) !== "" || arrayField(input, "where").length > 0;
+  const counts = filtered
+    ? `${action.rows.length} matched, ${total} total`
+    : `${action.rows.length} of ${total}`;
+  return `read_rows (${counts} row${total === 1 ? "" : "s"}${width})`;
+};
+
+const rowSelectionLabel = (rows: unknown[]): string => {
+  const shown: Evidence[] = [];
+  for (const row of rows) {
+    if (
+      isRecord(row) &&
+      (shown.length === 0 || row.index !== undefined || row.where !== undefined)
+    ) {
+      shown.push(row);
+    }
+    if (shown.length === 2) {
+      break;
+    }
+  }
+  if (shown.length === 0) {
+    return "";
+  }
+  const labels = shown.map((row) => {
+    const index = numberField(row, "index");
+    const guard = whereLabel(row) ?? selectorLabel(row);
+    return index === undefined ? guard : [`index ${index}`, guard].filter(Boolean).join(" ");
+  });
+  const others = rows.length > shown.length ? ` +${rows.length - shown.length}` : "";
+  return `${labels.join(", ")}${others}`;
+};
+
+export const pageLabel = (action: Evidence | undefined): string => {
+  const start = numberField(action, "start");
+  const count = numberField(action, "count");
+  return [start === undefined ? "" : `start ${start}`, count === undefined ? "" : `count ${count}`]
+    .filter(Boolean)
+    .join(" ");
+};
+
+export const findTextLabel = (step: Evidence, input: Evidence | undefined): string => {
+  const total = numberField(step, "matchCount");
+  if (total === undefined) {
+    return "find_text";
+  }
+  const returned = Array.isArray(step.ranges) ? step.ranges.length : undefined;
+  const paged = returned !== undefined && (returned !== total || pageLabel(input) !== "");
+  const count = paged ? `${returned} of ${total}` : String(total);
+  const more = step.hasMore === true ? ", more" : "";
+  return `find_text (${count} ${total === 1 ? "match" : "matches"}${more})`;
+};
+
+export const rowContext = (action: Evidence, target: string, scope: string): string => {
+  if (action.type === "read_rows") {
+    const columns = arrayField(action, "columns");
+    return [
+      target,
+      scope,
+      rowScope(action),
+      pageLabel(action),
+      columns.length === 0 ? "" : `columns ${rowPreview(columns, columnLabel, ", ")}`,
+      whereLabel(action),
+    ]
+      .filter(Boolean)
+      .join(" ");
+  }
+  const row = rowSelectionLabel(arrayField(action, "rowRefs"));
+  return [row, target === "" ? "" : `on ${target}`, scope].filter(Boolean).join(" ");
+};
+
+export const wantsOcrText = (args: Evidence | undefined): boolean =>
+  args?.ocr === "text" || args?.ocrAfter === "text";
+
+export const captureLabel = (args: Evidence | undefined): string => {
+  const crop = recordField(recordField(args, "observeOptions") ?? args, "cropRef");
+  const region = [selectorLabel(crop), withinLabel(crop)].filter(Boolean).join(" ");
+  return [wantsOcrText(args) ? "OCR text" : "", region === "" ? "" : `crop ${region}`]
+    .filter(Boolean)
+    .join(" · ");
+};
+
+export const rangeLabel = (range: Evidence | undefined): string | undefined => {
+  const loc = numberField(range, "location");
+  const len = numberField(range, "length");
+  return loc === undefined || len === undefined ? undefined : `${loc}..${loc + len}`;
+};
+
+const verification = (action: Evidence | undefined): string => {
+  const verified = booleanField(action, "verified");
+  if (verified === undefined) {
+    return "";
+  }
+  return verified ? "verified" : "not verified";
+};
+
+const valueLabel = (value: unknown): string | undefined => {
+  if (typeof value === "string") {
+    return `(${value.length} chars)`;
+  }
+  return typeof value === "number" || typeof value === "boolean" ? String(value) : undefined;
+};
+
+const editLabel = (action: Evidence | undefined): string => {
+  const details = recordField(recordField(action, "error"), "details");
+  const count = numberField(action, "replacedCount") ?? numberField(details, "replacedCount");
+  if (count !== undefined) {
+    const total = numberField(details, "matchCount");
+    return total === undefined ? `(${count} replaced)` : `(${count} of ${total} replaced)`;
+  }
+  if (recordField(action, "replacedRange") !== undefined) {
+    return "(1 replaced)";
+  }
+  const occurrence = numberField(action, "occurrence") ?? stringField(action, "occurrence");
+  return typeof occurrence === "number" ? `#${occurrence}` : (occurrence ?? "");
+};
+
+const tileLabel = (action: Evidence | undefined): string => {
+  const frame = recordField(action, "frame");
+  const width = numberField(frame, "width");
+  const height = numberField(frame, "height");
+  const display = numberField(action, "displayId");
+  return [
+    stringField(action, "position")?.replaceAll("_", " "),
+    display === undefined ? "" : `display #${display}`,
+    width === undefined || height === undefined ? "" : `${width}×${height}`,
+  ]
+    .filter(Boolean)
+    .join(" ");
+};
+
+const readTextLabel = (action: Evidence | undefined): string =>
+  [
+    "read_text",
+    valueLabel(action?.text) ?? stringField(action, "ref"),
+    action?.selectionOnly === true ? "selection" : rangeLabel(recordField(action, "range")),
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+export const dataActionLabel = (type: string, action: Evidence | undefined): string => {
+  let detail: string | undefined;
+  switch (type) {
+    case "read_text":
+      return readTextLabel(action);
+    case "select_text":
+    case "replace_text":
+      detail = rangeLabel(recordField(action, "selectedRange")) ?? editLabel(action);
+      break;
+    case "read_value":
+      detail = valueLabel(action?.value);
+      break;
+    case "set_checked": {
+      const checked = booleanField(action, "checked");
+      if (checked !== undefined) {
+        detail = checked ? "checked" : "unchecked";
+      }
+      break;
+    }
+    case "window_tile":
+      detail = tileLabel(action);
+      break;
+    default:
+      return type;
+  }
+  return [type, detail, verification(action)].filter(Boolean).join(" ");
+};
+
 const dragEndpoint = (action: Evidence, side: "from" | "to"): string => {
   const ref = recordField(action, `${side}Ref`);
   const x = numberField(action, `${side}X`);

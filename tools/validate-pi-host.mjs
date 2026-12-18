@@ -107,6 +107,11 @@ function checkRegisteredTools(registeredTools) {
     const spec = [...primaryTools, ...recordingTools].find(({ name }) => name === tool.name);
     assert.ok(spec, tool.name);
     assert.deepEqual(tool.parameters, spec.inputSchema, tool.name);
+    assert.deepEqual(
+      tool.constrainedSampling,
+      { type: "json_schema", strict: "prefer" },
+      tool.name,
+    );
   }
   assert.deepEqual(
     registeredTools
@@ -141,13 +146,15 @@ function checkResponsesTools(payload, api, usesAdditionalTools) {
     toolsPayload = initial.tools;
   }
   assert.ok(isUnknownArray(toolsPayload) && toolsPayload.every(isRecord));
-  // Pi's strict:prefer keeps unsupported union/condition schemas intact instead of narrowing them.
+  // @earendil-works/pi-ai/dist/api/constrained-sampling.js:66–70 (both 1.10.0 hosts)
+  // rejects cropRef's string/object anyOf for strict sampling, not ocr's scalar union.
+  // With strict: "prefer", observe must retain its full schema just like act and wait.
   assert.equal(toolsPayload.length, primaryTools.length);
   for (const spec of primaryTools) {
     /** @type {Record<string, unknown> | undefined} */
     const wire = toolsPayload.find((t) => t.name === spec.name);
     assert.ok(wire !== undefined, `Missing Responses definition for ${spec.name}`);
-    const strict = ["macuse_list", "macuse_observe", "macuse_reset"].includes(spec.name);
+    const strict = ["macuse_list", "macuse_reset"].includes(spec.name);
     const nonStrict = api === "openai-codex-responses" ? null : false;
     assert.equal(wire.strict, strict ? true : nonStrict, spec.name);
     if (!strict) {

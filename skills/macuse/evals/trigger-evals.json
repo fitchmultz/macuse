@@ -1,5 +1,20 @@
 [
   {
+    "query": "From the selected jobs in the open Mac app, show just the owners of failed Staging jobs. Don't scroll or change the selection.",
+    "should_trigger": true,
+    "reason": "Native Accessibility table inspection by selection and cell values."
+  },
+  {
+    "query": "Move the open Preview window to the left half of my second display and center TextEdit on my MacBook screen.",
+    "should_trigger": true,
+    "reason": "Native window placement across displays."
+  },
+  {
+    "query": "In this CSV in the repo, select rows where Status starts with Failed and return just the Owner column.",
+    "should_trigger": false,
+    "reason": "Filtering a local file doesn't require operating a Mac app."
+  },
+  {
     "query": "In the native Mac board app, drag the Staging card from Queue to Ready and check it landed. The board is drawn on a canvas and I'm typing in another app.",
     "should_trigger": true,
     "reason": "Background native window drag and verification by visible row and column labels."

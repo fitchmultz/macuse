@@ -589,9 +589,13 @@ struct WindowSnapshot {
   }
   func cropBounds(_ ref: String, _ w: NativeWindow) throws -> CGRect {
     try validateCropRefPreDispatch(ref, w)
-    let entry = try element(ref)
+    return try element(ref).cropBounds(in: w)
+  }
+}
+extension StoredElement {
+  fileprivate func cropBounds(in w: NativeWindow) throws -> CGRect {
     guard let frame = w.frame, frame.isMeasurable,
-      let crop = axFrame(entry.el)?.measuredRelative(to: frame.origin)
+      let crop = axFrame(el)?.measuredRelative(to: frame.origin)
     else { throw RPCError(.captureUnavailable, "Window or cropRef has no measurable bounds.") }
     return crop
   }
@@ -794,7 +798,7 @@ struct PendingObservation {
   mutating func attachScreenshot(_ image: Object) {
     var screenshot = image
     fields["ocr"] = screenshot.removeValue(forKey: "ocr")
-    fields["screenshot"] = screenshot
+    fields["screenshot"] = screenshot.isEmpty ? nil : screenshot
   }
 
   func retain(in store: SnapshotStore) throws -> Object {
@@ -808,6 +812,20 @@ struct PendingObservation {
 final class SnapshotStore: @unchecked Sendable {
   private let lock = NSLock()
   private var snapshots: [(id: String, target: Snapshot)] = []
+
+  // A parallel observation can evict a source between read steps or before observeAfter.
+  // Hold just the batch's inputs locally without extending their session lifetime.
+  func actionInputs(for request: RPCRequest, observeOptions: Object) -> SnapshotStore {
+    guard request.isRead else { return self }
+    let ids = [
+      request.params["snapshotId"], observeOptions["snapshotId"], observeOptions["diffFromSnapshotId"],
+    ].compactMap { $0 as? String }
+    guard !ids.isEmpty else { return self }
+    let inputs = SnapshotStore()
+    inputs.snapshots = lock.withLock { snapshots.filter { ids.contains($0.id) } }
+    return inputs
+  }
+
   func get(_ id: String) throws -> Snapshot {
     lock.lock()
     defer { lock.unlock() }
@@ -985,6 +1003,9 @@ struct WaitPredicate {
     guard condition["conditions"] == nil else {
       throw RPCError(.invalidArgument, "conditions is only supported when kind is \"anyOf\".")
     }
+    guard condition["changeCount"] == nil else {
+      throw RPCError(.invalidArgument, "changeCount requires a clipboard_changed wait.")
+    }
     if kind == "ui_changed" {
       for field in ["text", "title", "value", "matchMode"] where condition[field] != nil {
         throw RPCError(
@@ -1099,11 +1120,12 @@ struct ParsedWaitBranch {
 struct ParsedWaitCondition {
   private static let anyOfDisallowedFields = [
     "text", "matchMode", "role", "title", "value", "ref", "snapshotId", "within",
-    "sameRowAs", "sameColumnAs", "childRole",
+    "sameRowAs", "sameColumnAs", "childRole", "changeCount",
   ]
 
   let isAnyOf: Bool
   let branches: [ParsedWaitBranch]
+  let clipboard: ClipboardWait?
 
   var containsWindowAbsent: Bool {
     branches.contains { $0.predicate.kind == "window_absent" }
@@ -1119,7 +1141,11 @@ struct ParsedWaitCondition {
 
   init(_ condition: Object) throws {
     let kind = try condition.string("kind")
-    if kind == "anyOf" {
+    clipboard = try ClipboardWait(condition)
+    if clipboard != nil {
+      isAnyOf = false
+      branches = []
+    } else if kind == "anyOf" {
       for field in Self.anyOfDisallowedFields where condition[field] != nil {
         throw RPCError(
           .invalidArgument,
@@ -1162,13 +1188,15 @@ struct ParsedWaitCondition {
   }
 
   func validateCaptureArgs(_ p: Object) throws -> String? {
+    guard p["cropRect"] == nil, p["cropRef"] == nil, p["annotate"] == nil else {
+      throw RPCError(.invalidArgument, "Wait does not support cropRect, cropRef, or annotate.")
+    }
     let savePath = try p["saveImagePath"].map { _ in try p.string("saveImagePath") }
     if let savePath, savePath.isEmpty {
       throw RPCError(.invalidArgument, "saveImagePath must be non-empty.")
     }
-    if containsWindowAbsent,
-      try p.flag("screenshot") || p.flag("ocr") || savePath != nil
-    {
+    let capture = try CaptureRequest(p)
+    if containsWindowAbsent && capture.requested {
       let subject =
         isAnyOf
         ? "condition.kind: \"anyOf\" containing \"window_absent\""
@@ -2167,7 +2195,7 @@ struct SurfaceObservation {
   func observationWithCapture(_ p: Object) async throws -> PendingObservation {
     var result = try p.flag("includeAx", true) ? observation.withAXText()
       : PendingObservation(fields: ["scope": snapshot.scope.rawValue], snapshot: nil)
-    if try p.flag("screenshot") || p.flag("ocr") || p["saveImagePath"] != nil {
+    if try CaptureRequest(p).requested {
       let frame = try await AXWorker.run {
         guard let frame = screenFrame else {
           try Task.checkCancellation()
@@ -2922,11 +2950,15 @@ private enum WindowRoot {
   case retained(StoredElement?)
 }
 
+private func usesWindowReferences(_ p: Object) -> Bool {
+  p["rootRef"] != nil || p["cropRef"] is String || p["textRange"] != nil
+}
+
 // Pin the shared root/text/crop source before window discovery can suspend and evict it.
 func windowReferenceSnapshot(
   _ p: Object, _ store: SnapshotStore, baseline: (id: String, snapshot: WindowSnapshot)?
 ) throws -> WindowSnapshot? {
-  guard p["rootRef"] != nil || p["cropRef"] != nil || p["textRange"] != nil else { return nil }
+  guard usesWindowReferences(p) else { return nil }
   let id = try p.string("snapshotId")
   if let baseline, baseline.id == id { return baseline.snapshot }
   return try store.get(id).requireWindow()
@@ -3091,15 +3123,53 @@ func resolveWindowReferences(
   _ w: NativeWindow, prior: WindowSnapshot?,
   textRange: TextRangeRequest?, geometry: ObserveGeometry?
 ) async throws -> (textSlice: TextSlice?, crop: CGRect?) {
-  guard textRange != nil || geometry?.cropRef != nil else { return (nil, geometry?.cropRect) }
+  guard textRange != nil || geometry?.retainedCropRef != nil else { return (nil, geometry?.cropRect) }
   guard let prior else { throw RPCError(.invalidArgument, "Window references require a snapshotId.") }
   return try await AXWorker.run {
     let slice = try textRange.map {
       try readTextSlice(
         $0.rootRef, range: CFRange(location: $0.location, length: $0.length), from: prior, in: w)
     }
-    let crop = try geometry?.cropRef.map { try prior.cropBounds($0, w) } ?? geometry?.cropRect
+    let crop = try geometry?.retainedCropRef.map { try prior.cropBounds($0, w) } ?? geometry?.cropRect
     return (slice, crop)
+  }
+}
+
+extension LiveActionRef {
+  // A crop observes the current tree. Never hold a read lease waiting for the
+  // element to appear; incomplete scans still cannot prove absence or uniqueness.
+  func cropMatch(in tree: Tree) throws -> StoredElement {
+    var lookup = Lookup()
+    guard let match = try lookup.candidate(for: self, in: tree, parentDocument: nil, document: nil)
+    else { throw lookup.error }
+    return match
+  }
+
+  @MainActor func cropBounds(
+    in w: NativeWindow, manual: Bool, requestDeadline: DispatchTime?
+  ) async throws -> CGRect {
+    guard let id = w.id else { throw RPCError(.targetChanged, "No verified window ID.") }
+    let deadline = try browserScanDeadline(from: requestDeadline) ?? observeScanDeadline([:])
+    var lazyWebWakeUntil: ContinuousClock.Instant?
+    var scan = try await Tree(
+      projection: AXProjection([:], defaultFilteredDepth: true), focused: nil, menu: false,
+      renderLines: false, markWindow: nil, hostPid: w.pid, liveRef: self, deadline: deadline
+    ).collect(root: w.el, window: w, web: false, manual: manual, lazyWebWakeUntil: &lazyWebWakeUntil)
+    if ContinuousClock.now >= deadline { scan.truncation.record(.timeout) }
+    let entry = try cropMatch(in: scan)
+    return try await AXWorker.run {
+      let live = try Discovery().resolveWindow(["windowId": id, "pid": w.pid])
+      guard sameOCRWindow(live, w) else {
+        throw RPCError(.targetChanged, "Window, document or bounds changed while resolving cropRef.")
+      }
+      try WindowSnapshot.validateElement(
+        entry, live, enabledRequired: false, selector: self, deadline: deadline)
+      let bounds = try entry.cropBounds(in: live)
+      guard ContinuousClock.now < deadline else {
+        throw RPCError(.actionFailed, "Timed out verifying cropRef bounds.")
+      }
+      return bounds
+    }
   }
 }
 
@@ -3178,10 +3248,25 @@ func readTextSlice(
 }
 
 struct ObserveGeometry {
-  let cropRef: String?, cropRect: CGRect?, annotate: Bool
+  enum CropRef {
+    case retained(String)
+    case live(LiveActionRef, manual: Bool)
+  }
+  let cropRef: CropRef?, cropRect: CGRect?, annotate: Bool
+  var retainedCropRef: String? {
+    if case .retained(let ref) = cropRef { return ref }
+    return nil
+  }
 
   init(_ p: Object) throws {
-    cropRef = try p["cropRef"].map { _ in try p.string("cropRef") }
+    cropRef = try p["cropRef"].map { raw in
+      if let selector = raw as? Object {
+        // A requested AX projection already enables manual AX before capture.
+        let manual = try !p.flag("includeAx", true) && p.flag("enableManualAX")
+        return .live(try LiveActionRef(cropRef: selector), manual: manual)
+      }
+      return .retained(try p.string("cropRef"))
+    }
     cropRect = try p["cropRect"].map { raw in
       guard let rect = raw as? Object, rect.count == 4 else {
         throw RPCError(.invalidArgument, "cropRect requires x, y, width and height.")
@@ -3208,7 +3293,7 @@ struct ObserveGeometry {
     if scope == "display" || p["displayId"] != nil, cropRef != nil || annotate {
       throw RPCError(.invalidArgument, "cropRef and annotate: true require a window target.")
     }
-    if let cropRef {
+    if let cropRef = retainedCropRef {
       guard !cropRef.isEmpty, let id = p["snapshotId"] as? String, !id.isEmpty else {
         throw RPCError(
           .invalidArgument, "cropRef and a previous window snapshotId must be nonempty.")
@@ -3288,15 +3373,13 @@ private let topLevelScreenshotKeys = [
 struct ActObservePlan {
   let options: Object
   let observeAfter: Bool
-  let screenshotAfter: Bool
-  let ocrAfter: Bool
+  let capture: CaptureRequest
   let includeBrowserMetadata: Bool
   let enableManualAX: Bool
   let annotate: Bool
-  var captureAfter: Bool { observeAfter || screenshotAfter || ocrAfter || includeBrowserMetadata }
+  var captureAfter: Bool { observeAfter || capture.requested || includeBrowserMetadata }
   var referencesRetainedSnapshot: Bool {
-    options["diffFromSnapshotId"] != nil || options["rootRef"] != nil
-      || options["cropRef"] != nil || options["textRange"] != nil
+    options["diffFromSnapshotId"] != nil || usesWindowReferences(options)
   }
 
   init(_ p: Object) throws {
@@ -3318,8 +3401,6 @@ struct ActObservePlan {
     let browserOpt = try parsedOptions.flag("includeBrowserMetadata")
     let manualAXOpt = try parsedOptions.flag("enableManualAX")
     let hasAx = axObserveOptionKeys.contains(where: { parsedOptions[$0] != nil }) || annotateOpt
-    let hasImage =
-      parsedOptions["cropRef"] != nil || parsedOptions["cropRect"] != nil || annotateOpt
     let explicitObserveAfter = p["observeAfter"] != nil ? try p.flag("observeAfter") : nil
     if hasAx && explicitObserveAfter == false {
       throw RPCError(
@@ -3331,8 +3412,7 @@ struct ActObservePlan {
     includeBrowserMetadata = browserOpt
     enableManualAX = manualAXOpt
     observeAfter = explicitObserveAfter ?? hasAx
-    screenshotAfter = try p.flag("screenshotAfter") || hasImage
-    ocrAfter = try p.flag("ocrAfter")
+    capture = try CaptureRequest(p, afterAction: parsedOptions)
   }
 
   func targetsDisplay(_ target: Object) -> Bool {
@@ -3344,8 +3424,7 @@ struct ActObservePlan {
     topParams p: Object, target: Object, surface: SurfaceSnapshot?, priorWindow: WindowSnapshot?
   ) -> Object {
     var obs = options
-    if obs["snapshotId"] == nil,
-      obs["rootRef"] != nil || obs["cropRef"] != nil || obs["textRange"] != nil,
+    if obs["snapshotId"] == nil, usesWindowReferences(obs),
       let topSnapshotId = p["snapshotId"]
     {
       obs["snapshotId"] = topSnapshotId
@@ -3372,8 +3451,8 @@ struct ActObservePlan {
       if let value = p[key] { obs[key] = value }
     }
     obs["includeAx"] = observeAfter && obs["displayId"] == nil
-    obs["screenshot"] = screenshotAfter
-    obs["ocr"] = ocrAfter
+    obs["screenshot"] = capture.image
+    obs["ocr"] = p["ocrAfter"] ?? false
     return obs
   }
 
@@ -3463,7 +3542,7 @@ struct ActObservePlan {
         rootEntry = try prior.element(rootRef)
       }
     }
-    if let cropRef = geometry.cropRef {
+    if let cropRef = geometry.retainedCropRef {
       let prior = try store.get(obs.string("snapshotId")).requireWindow()
       guard prior.menuBar == nil else {
         throw RPCError(.invalidArgument, "cropRef cannot use a menu bar snapshot.")

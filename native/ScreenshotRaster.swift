@@ -11,6 +11,25 @@ struct ScreenshotMark {
   let frame: CGRect
 }
 
+/// A crop limits the pixels Vision reads. Only legacy boolean OCR makes the
+/// image itself an implicit output alongside the recognized lines.
+struct CaptureRequest {
+  let ocr: Bool
+  let image: Bool
+  var requested: Bool { ocr || image }
+  var textOnly: Bool { ocr && !image }
+
+  init(_ p: Object, afterAction options: Object? = nil) throws {
+    let key = options == nil ? "ocr" : "ocrAfter"
+    let text = p[key] as? String == "text"
+    ocr = try text || p.flag(key)
+    let geometry = options ?? p
+    image = try p.flag(options == nil ? "screenshot" : "screenshotAfter")
+      || geometry.flag("annotate") || p["saveImagePath"] != nil
+      || (!text && (ocr || geometry["cropRect"] != nil || geometry["cropRef"] != nil))
+  }
+}
+
 struct OCRQuery {
   let text: String
   let mode: TextMatchMode
@@ -127,6 +146,7 @@ struct OCRPage {
   }
 
   func result(_ p: Object) async throws -> Object {
+    if try CaptureRequest(p).textOnly { return ["ocr": lines.map(\.json)] }
     guard let raster else { throw RPCError(.captureUnavailable, "Missing OCR image.") }
     return try await raster.result(
       p, crop: nil, maxDimension: p.int("maxImageDimension", max(raster.image.width, raster.image.height)),
@@ -274,7 +294,7 @@ struct ScreenshotRaster {
     guard (0...1).contains(quality) else {
       throw RPCError(.invalidArgument, "screenshotQuality must be 0...1.")
     }
-    let wantsOCR = try p.flag("ocr")
+    let request = try CaptureRequest(p)
     let source: Self
     if let crop, crop != logicalRect {
       source = try await Self.process { try cropped(to: crop) }
@@ -284,7 +304,7 @@ struct ScreenshotRaster {
 
     // Only Vision requires a separate, clean snapshot of a resized image.
     let clean: Self
-    if wantsOCR && recognizedLines == nil && max(source.image.width, source.image.height) > maxDimension {
+    if request.ocr && recognizedLines == nil && max(source.image.width, source.image.height) > maxDimension {
       let resized = try await Self.process {
         try source.rendered(maxDimension: maxDimension, marks: []).image
       }
@@ -292,8 +312,9 @@ struct ScreenshotRaster {
     } else {
       clean = source
     }
-    async let recognized: [Object]? = wantsOCR
-      ? Self.process { try (recognizedLines ?? clean.recognize()).map(\.json) } : nil
+    async let recognized: [Object] = request.ocr
+      ? Self.process { try (recognizedLines ?? clean.recognize()).map(\.json) } : []
+    if request.textOnly { return ["ocr": try await recognized] }
     let marked = try await Self.process {
       try clean.rendered(maxDimension: maxDimension, marks: marks ?? [])
     }
@@ -314,7 +335,7 @@ struct ScreenshotRaster {
       result["marksOmitted"] = marks.count - marked.drawn
     }
     result["base64"] = try await Self.process { bytes.base64EncodedString() }
-    result["ocr"] = try await recognized
+    if request.ocr { result["ocr"] = try await recognized }
     return result
   }
 }

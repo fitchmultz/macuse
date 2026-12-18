@@ -233,12 +233,13 @@ function beforeAgentStart(f, prompt) {
 
 /** The guidance for the macuse tool, exactly as the model reads it. */
 const guidance = [
-  "Use macuse for native macOS UI, desktop and browser chrome; prefer browser/CDP tools for ordinary web page DOM work. Batch known dependent steps and final checks per target in one macuse_act actions array. Don't split at waits: {type:'wait',condition} uses macuse_wait conditions; timeout skips the rest.",
-  "Documents: app + windowTitle, no ID lookup. Live ref:{role:'AXButton',text:'Save'} or replace_text on a unique phrase. Verify via observeAfter.",
-  "Painted labels: batch click ref:{ocr:'Go'} or drag live AX/OCR fromRef/toRef. Fresh per step; no guessed coordinates. Unique exact anchors: {ocr:'Job',sameRowAs:'QA',sameColumnAs:'New'}. Verify by wait alone: {kind:'ocr_present',text:'Job',sameRowAs:'QA',sameColumnAs:'Done'} or ocr_absent. ocrAfter only for full-board reads.",
-  "Repeated AX controls: add within:{role:'AXRow',text:'Dev'} to live refs and element_* waits. read_rows/select_rows: omit ref for one outer table/outline; set for multiple or nested. Add read_rows index to rowRefs:[{text:'Dev'}].",
-  "Cross-app text: one codemode script, allowFocus: false per macuse_act. read_text by ref, check success, transform full steps[i].text in JS, replace_text or set_value, verify by readback. No keys or clipboard. Check isError, completedCount, userFocusChanged. Return only needed data.",
-  "Unknown target? macuse_list then macuse_observe for AX trees, diffs, screenshots, OCR, surfaces or clipboard. String refs need top-level snapshotId. Reuse AX windows by title or ID; identity rechecked without switching tabs. macuse_act: apps, windows, input, browser tabs, files, URLs, clipboard, AppleScript/JXA, Shortcuts. Uses background AX/window events first; allowFocus: false blocks focus and session fallback. Codemode AX: act → result.elements, wait → observation.elements. Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
+  "Use macuse for native macOS UI, desktop and browser chrome; prefer browser/CDP tools for ordinary web page DOM work. Per target, batch steps and checks in one macuse_act actions array, including {type:'wait',condition} (macuse_wait; timeout stops batch).",
+  "Target app + windowTitle; title/ID rechecked without tab switches. Unknown? macuse_list query then macuse_observe. String refs require top-level snapshotId. Live ref:{role:'AXButton',text:'Save'}; scope refs and element_* waits with within:{role:'AXRow',text:'Dev'}. Verify via observeAfter.",
+  "read_rows/select_rows: omit ref for one outer table/outline; set for multiple or nested. read_rows rowScope (selected/visible), columns:['ID'], where:[{column:'Env',text:'Dev'}]. Select via rowRefs:[{where}] or [{text:'Dev'}]; add known index.",
+  "Read batches can overlap: read_rows, read_value, read_text (range or selectionOnly), find_text (ranges). select_text/replace_text: unique by default; occurrence 1-based or 'last', 'all' for replace only. set_checked checked:true/false; window_tile by position.",
+  "Painted labels: click ref:{ocr:'Go'} or drag live AX/OCR fromRef/toRef; fresh per step, never guess coordinates. Unique exact anchors: {ocr:'Job',sameRowAs:'QA',sameColumnAs:'New'}. Verify by wait alone: {kind:'ocr_present',text:'Job',sameRowAs:'QA',sameColumnAs:'Done'} or ocr_absent. No PNG: ocr:'text'; ocrAfter:'text' only for broad reads. Live AX cropRef.",
+  "Cross-app text: one codemode script, allowFocus: false per act blocks focus and session fallback (background AX/window only). Check isError, completedCount, userFocusChanged. Transform read_text steps[i].text in JS, replace_text or set_value, read back. No keys/clipboard. AX: act → result.elements, wait → observation.elements. Return only needed data.",
+  "Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
   "Local AX recording (no video; passwords redacted): tool_search or codemode for macuse_record_start, macuse_record_status, macuse_record_stop.",
 ].join("\n\n");
 const macosSection = `<macos>\n${guidance}\n</macos>`;
@@ -420,8 +421,114 @@ nodeTest(
   },
 );
 
-// MCP's JSON round trip loses object identity, which affects how Pi renders
-// repeated selectors and whether references fit its discovery budget.
+// Pi can name or inline repeated objects, especially after MCP's JSON round trip.
+// Compile examples against the declarations the model received, without running them.
+/** @param {string} dir @param {string} results @param {string} prefix */
+async function checkDiscovery(dir, results, prefix) {
+  const lines = results.split("\n");
+  const types = new Set(lines.filter((line) => line.startsWith("type ")));
+  const signatures = lines
+    .filter((line) => line.startsWith(`tools.${prefix}macuse_`))
+    .map((line) => line.slice(`tools.${prefix}`.length));
+  const declarations = `${[...types].join("\n")}\ndeclare const tools: {\n${signatures.join("\n")}\n};`;
+  // Unknown inputs accept every example below. Catch exhausted $ref expansions
+  // separately; set_value and wait intentionally accept an untyped value.
+  assert.deepEqual(declarations.match(/\b(?!value\b)\w+\??: (?:Array<)?unknown\b/gu), null);
+  const data = prefix === "" ? "" : ".structuredContent!";
+  const source = `
+    ${declarations}
+    type Act = Parameters<typeof tools.macuse_act>[0];
+    type Action = NonNullable<Act["action"]>;
+    const target = { app: "Fixture", windowTitle: "Staging" } satisfies Act;
+    const within = { role: "AXRow", text: "Ada", matchMode: "exact" } as const;
+    const ref = { role: "AXTextField", text: "Name", matchMode: "prefix", within } satisfies
+      Extract<Action, { type: "read_text" }>["ref"];
+    const where = [
+      { column: "Owner", text: "Ada" }, { column: 1, text: "QA", matchMode: "contains" }
+    ] satisfies Extract<Action, { type: "read_rows" }>["where"];
+    const card = { ocr: "Job", sameRowAs: "QA", sameColumnAs: "Ready" } satisfies
+      Extract<Action, { type: "click" }>["ref"];
+    type Condition = Parameters<typeof tools.macuse_wait>[0]["condition"];
+    const painted = {
+      kind: "ocr_present", text: "Job", sameRowAs: "QA", sameColumnAs: "Ready"
+    } satisfies Condition;
+    const missing = { ...painted, kind: "ocr_absent" } as const;
+    const element = { kind: "element_present", role: "AXButton", within } satisfies Condition;
+    const actions = [
+      { type: "click", ref: { ...ref, childRole: "AXSheet" } },
+      { type: "drag", fromRef: card, toRef: ref },
+      { type: "drag", fromRef: ref, toRef: card },
+      { type: "read_text", ref, range: { location: 0, length: 3 } },
+      { type: "read_text", ref, selectionOnly: true },
+      { type: "find_text", ref, text: "Ada" },
+      { type: "find_text", ref, text: "Ada", start: 1, count: 2 },
+      { type: "select_text", ref, text: "Ada", occurrence: 2 },
+      { type: "select_text", ref, text: "Ada", occurrence: "last" },
+      { type: "replace_text", ref, oldText: "Ada", newText: "Eve", occurrence: "all" },
+      { type: "read_value", ref },
+      { type: "set_checked", ref: { role: "AXCheckBox" }, checked: true },
+      { type: "read_rows", start: 0, count: 2, rowScope: "visible", columns: ["Name", 1], where },
+      { type: "select_rows", rowRefs: ["r1", { index: 1 }, { index: 2, text: "Ada" }, { where }] },
+      { type: "window_tile", position: "top_left", displayId: 2 },
+      { type: "wait", condition: painted },
+      { type: "wait", condition: element },
+      { type: "wait", condition: { kind: "anyOf", conditions: [missing, element] } },
+    ] satisfies NonNullable<Act["actions"]>;
+    for (const action of actions) tools.macuse_act({ ...target, action });
+    const act = (await tools.macuse_act({
+      ...target, actions, ocrAfter: "text", observeOptions: { cropRef: ref }
+    }))${data};
+    const step = act.steps[0];
+    step.text satisfies string | undefined;
+    step.ranges?.[0] satisfies { location: number; length: number } | undefined;
+    step.matchCount satisfies number | undefined;
+    step.hasMore satisfies boolean | undefined;
+    step.selectedRange?.location satisfies number | undefined;
+    step.replacedCount satisfies number | undefined;
+    step.value satisfies string | number | boolean | undefined;
+    step.checked satisfies boolean | undefined;
+    step.verified satisfies boolean | undefined;
+    step.frame?.width satisfies number | undefined;
+    step.displayId satisfies number | undefined;
+    step.rowCount satisfies number | undefined;
+    step.columns satisfies string[] | undefined;
+    step.rows?.[0] satisfies { index: number; cells: string[]; selected?: boolean } | undefined;
+    step.ocrMatch?.confidence satisfies number | undefined;
+    step.fromOcrMatch?.center.x satisfies number | undefined;
+    step.toOcrMatch?.frame.y satisfies number | undefined;
+    step.observation?.ocrMatchCount satisfies number | undefined;
+    step.matchedIndex satisfies number | undefined;
+    step.timedOut satisfies boolean | undefined;
+    tools.macuse_list({ query: "Fixture", matchMode: "contains" });
+    const observed = (await tools.macuse_observe({ ...target, cropRef: ref, ocr: "text" }))${data};
+    tools.macuse_wait({ ...target, condition: painted, ocr: "text", intervalMs: 100 });
+    tools.macuse_wait({ ...target, condition: element });
+    tools.macuse_wait({ ...target, condition: { kind: "anyOf", conditions: [missing, element] } });
+    tools.macuse_wait({ condition: { kind: "clipboard_changed" } });
+    const waited = (await tools.macuse_wait({
+      scope: "clipboard", condition: { kind: "clipboard_changed", changeCount: observed.changeCount }
+    }))${data};
+    waited.matched satisfies boolean | undefined;
+    waited.elapsedMs satisfies number | undefined;
+    waited.observation?.changeCount satisfies number | undefined;
+    waited.observation?.ocrMatch?.text satisfies string | undefined;
+    const batch = (await tools.macuse_act({
+      actions: [{ type: "wait", condition: { kind: "clipboard_changed", changeCount: step.changeCount } }]
+    }))${data};
+    batch.steps[0].observation?.changeCount satisfies number | undefined;
+  `;
+  const file = join(dir, "discovery.mts");
+  await writeFile(file, source);
+  const { spawnSync } = await import("node:child_process");
+  const tsc = fileURLToPath(new URL("../../node_modules/.bin/tsc", import.meta.url));
+  const result = spawnSync(
+    tsc,
+    ["--ignoreConfig", "--noEmit", "--strict", "--lib", "es2024", file],
+    { encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
+}
+
 for (const prefix of ["", "mcp__fixture__"]) {
   nodeTest(`codemode discovers ${prefix}macuse signatures`, mac, async (t) => {
     const extensions = [createCodemodeExtension({ mode: "only", models: false })];
@@ -443,7 +550,7 @@ for (const prefix of ["", "mcp__fixture__"]) {
       [
         fauxToolCall("codemode", { code: `return await api("${prefix}macuse_act")` }),
         fauxToolCall("codemode", {
-          code: `return await api("${prefix}macuse_observe", "${prefix}macuse_wait")`,
+          code: `return await api("${prefix}macuse_observe", "${prefix}macuse_wait", "${prefix}macuse_list")`,
         }),
         undefined,
       ],
@@ -462,63 +569,12 @@ for (const prefix of ["", "mcp__fixture__"]) {
     assert.ok(typeof codemodeSection === "string", "missing codemode section");
     assert.match(codemodeSection, /macuse_observe/u);
     assert.equal(guidanceCount(first.prompt), guidanceCount(codemodeSection));
-    assert.match(afterLookup.results, /windowTitle\?: string/u);
-    const scope = '{ role: string; text: string; matchMode?: "exact" | "prefix" | "contains" }';
-    const selector =
-      '{ role?: string; text?: string; matchMode?: "exact" | "prefix" | "contains"; childRole?: "AXSheet" | "AXPopover"; within?: AXScope }';
-    const match =
-      "{ text: string; confidence: number; frame: { x: number; y: number; width: number; height: number }; center: { x: number; y: number } }";
-    // Pi may inline repeated objects after serialization. Fold only exact copies
-    // of the types whose declarations we also require below.
-    const results = afterLookup.results
-      .replaceAll(`within?: ${scope}`, "within?: AXScope")
-      .replaceAll(`string | ${selector}`, "string | AXSelector")
-      .replaceAll(`Match?: ${match}`, "Match?: OCRMatch");
-    for (const signature of [
-      `${prefix}macuse_observe(args:`,
-      `${prefix}macuse_act(args:`,
-      `${prefix}macuse_wait(args:`,
-      `type AXScope = ${scope}`,
-      `type AXSelector = ${selector}`,
-      'type OCRSelector = { ocr: string; sameRowAs?: string; sameColumnAs?: string; matchMode?: "exact" | "prefix" | "contains"; childRole?: "AXSheet" | "AXPopover" }',
-      'type: "click"; ref?: string | AXSelector | OCRSelector',
-      'type: "drag"; fromRef?: string | AXSelector | OCRSelector',
-      "toRef?: string | AXSelector | OCRSelector",
-      'type: "read_text"; ref: string | AXSelector',
-      'type: "replace_text"; ref: string | AXSelector; oldText: string; newText: string',
-      'type: "read_rows"; ref?: string | AXSelector; start?: number; count?: number',
-      'type: "select_rows"; ref?: string | AXSelector; rowRefs: (string | { index: number } | { index?: number; text: string; matchMode?: "exact" | "prefix" | "contains" })[]',
-      "action?: Macuse_wait | Macuse_read_text",
-      "actions?: (Macuse_wait | Macuse_read_text",
-      "ref?: string; snapshotId?: string; within?: AXScope; conditions?:",
-      "ref?: string; snapshotId?: string; within?: AXScope }[]",
-      "intervalMs?: number",
-      `type OCRMatch = ${match}`,
-      "ocrMatchCount?: number; ocrMatch?: OCRMatch",
-      "steps: { ocrMatch?: OCRMatch; fromOcrMatch?: OCRMatch; toOcrMatch?: OCRMatch",
-      "text?: string; rowCount?: number; columns?: string[]; rows?: { index: number; cells: string[]; selected?: boolean }[]",
-      "matched?: boolean; elapsedMs?: number; matchedIndex?: number; timedOut?: boolean",
-    ]) {
-      assert.ok(results.includes(signature), `Missing codemode signature: ${signature}`);
-    }
-    assert.equal(results.match(/Macuse_read_rows \| Macuse_select_rows/gu)?.length, 2);
-    // Both wait entry points expose the same leaf directly and inside anyOf.
-    assert.equal(
-      results.match(
-        /kind: [^;]+"ocr_present" \| "ocr_absent"[^{}]+sameRowAs\?: string; sameColumnAs\?: string/gu,
-      )?.length,
-      4,
-    );
-    assert.match(results, /type: "wait"; condition: \{ kind: [^;]+"anyOf"/u);
-    assert.doesNotMatch(
-      results,
-      /\b(?:ref|within|rowRefs|action|actions)\??: (?:Array<)?unknown\b/u,
-    );
+    await checkDiscovery(f.dir, afterLookup.results, prefix);
     assert.deepEqual(f.errors, []);
   });
 }
 
-nodeTest("Pi rejects fractional row positions and page sizes instead of rounding them", () => {
+nodeTest("Pi rejects fractional row and text match positions and page sizes", () => {
   const act = primaryTools.find((tool) => tool.name === "macuse_act");
   assert.ok(act);
   const tool = { ...act, parameters: act.inputSchema };
@@ -534,6 +590,13 @@ nodeTest("Pi rejects fractional row positions and page sizes instead of rounding
   }
   const input = { windowId: 7, action: { type: "read_rows", start: 0, count: 1 } };
   assert.deepEqual(validateToolArguments(tool, fauxToolCall(tool.name, input)), input);
+  const find = { type: "find_text", ref: { role: "AXTextArea" }, text: "Ada" };
+  for (const page of [{ start: 0.5 }, { count: 1.5 }]) {
+    const call = fauxToolCall(tool.name, { windowId: 7, action: { ...find, ...page } });
+    assert.throws(() => validateToolArguments(tool, call), /action\.(?:start|count)/u);
+  }
+  const countOnly = { windowId: 7, action: { ...find, count: 0 } };
+  assert.deepEqual(validateToolArguments(tool, fauxToolCall(tool.name, countOnly)), countOnly);
 });
 
 nodeTest("Pi codemode displays macuse images and receives structured errors", mac, async (t) => {

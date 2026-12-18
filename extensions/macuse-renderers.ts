@@ -10,23 +10,31 @@ import {
   addPreviewText,
   arrayField,
   booleanField,
+  captureLabel,
   clipInline,
   clipLiteralInline,
   countImageBlocks,
+  dataActionLabel,
   dragLabel,
   extractMacuseMeta,
   extractTextBlocks,
+  findTextLabel,
   isOcrCondition,
   isRecord,
   numberField,
   ocrReceipt,
+  pageLabel,
+  rangeLabel,
+  readRowsLabel,
   recordField,
   resetContainer,
+  rowContext,
   sanitizeInlineText,
   selectorLabel,
   stringField,
   styleOutputBlocks,
   type RenderContext,
+  wantsOcrText,
   withinLabel,
 } from "./macuse-render-utils.ts";
 
@@ -55,15 +63,6 @@ const targetLabel = (target: Evidence | undefined): string => {
 const callBadges = (args: Evidence | undefined, theme: Theme): string[] =>
   booleanField(args, "restart") === true ? [theme.fg("warning", "[restart helper]")] : [];
 
-const selectedRangeLabel = (action: Evidence | undefined): string => {
-  const range = recordField(action, "selectedRange") ?? action;
-  const loc = numberField(range, "location");
-  const len = numberField(range, "length");
-  return loc !== undefined && len !== undefined
-    ? `set_selected_range ${loc}..${loc + len}`
-    : "set_selected_range";
-};
-
 const selectRowsLabel = (action: Evidence | undefined): string => {
   const count =
     numberField(action, "selectedCount") ??
@@ -71,38 +70,6 @@ const selectRowsLabel = (action: Evidence | undefined): string => {
   return count === undefined
     ? "select_rows"
     : `select_rows (${count} ${count === 1 ? "row" : "rows"})`;
-};
-
-const readRowsLabel = (action: Evidence | undefined): string => {
-  const total = numberField(action, "rowCount");
-  if (total === undefined || !Array.isArray(action?.rows)) {
-    return "read_rows";
-  }
-  const columns = Array.isArray(action.columns) ? action.columns.length : undefined;
-  const width = columns === undefined ? "" : `, ${columns} column${columns === 1 ? "" : "s"}`;
-  return `read_rows (${action.rows.length} of ${total} row${total === 1 ? "" : "s"}${width})`;
-};
-
-const rowSelectionLabel = (rows: unknown[]): string => {
-  const shown: Evidence[] = [];
-  for (const row of rows) {
-    if (isRecord(row) && (shown.length === 0 || row.index !== undefined)) {
-      shown.push(row);
-    }
-    if (shown.length === 2) {
-      break;
-    }
-  }
-  if (shown.length === 0) {
-    return "";
-  }
-  const labels = shown.map((row) => {
-    const index = numberField(row, "index");
-    const guard = selectorLabel(row);
-    return index === undefined ? guard : [`index ${index}`, guard].filter(Boolean).join(" ");
-  });
-  const others = rows.length > shown.length ? ` +${rows.length - shown.length}` : "";
-  return `${labels.join(", ")}${others}`;
 };
 
 const actionContext = (action: Evidence | undefined): string => {
@@ -117,28 +84,20 @@ const actionContext = (action: Evidence | undefined): string => {
     return selectorLabel(ref);
   }
   const scope = withinLabel(ref);
+  const target = stringField(action, "ref") ?? selectorLabel(ref);
+  switch (action.type) {
+    case "find_text":
+      return [target, scope, pageLabel(action)].filter(Boolean).join(" ");
+    case "select_text":
+    case "replace_text":
+    case "read_value":
+    case "set_checked":
+      return [target, scope].filter(Boolean).join(" ");
+  }
   if (action.type !== "read_rows" && action.type !== "select_rows") {
     return scope === "" ? "" : `${selectorLabel(ref)} ${scope}`;
   }
-  const target = stringField(action, "ref") ?? selectorLabel(ref);
   return rowContext(action, target, scope);
-};
-
-const rowContext = (action: Evidence, target: string, scope: string): string => {
-  if (action.type === "read_rows") {
-    const start = numberField(action, "start");
-    const count = numberField(action, "count");
-    return [
-      target,
-      scope,
-      start === undefined ? "" : `start ${start}`,
-      count === undefined ? "" : `count ${count}`,
-    ]
-      .filter(Boolean)
-      .join(" ");
-  }
-  const row = rowSelectionLabel(arrayField(action, "rowRefs"));
-  return [row, target === "" ? "" : `on ${target}`, scope].filter(Boolean).join(" ");
 };
 
 const waitActionLabel = (action: Evidence | undefined): string => {
@@ -163,26 +122,19 @@ const richActionLabel = (type: string, action: Evidence | undefined): string => 
   if (type === "wait") {
     return waitActionLabel(action);
   }
-  if (type === "read_text") {
-    const text = stringField(action, "text");
-    return text === undefined
-      ? [type, stringField(action, "ref")].filter(Boolean).join(" ")
-      : `${type} (${text.length} chars)`;
-  }
   if (type === "set_selected_range") {
-    return selectedRangeLabel(action);
+    return [type, rangeLabel(recordField(action, "selectedRange") ?? action)]
+      .filter(Boolean)
+      .join(" ");
   }
   if (type === "select_rows") {
     return selectRowsLabel(action);
-  }
-  if (type === "read_rows") {
-    return readRowsLabel(action);
   }
   if (type === "set_disclosing") {
     const disclosing = booleanField(action, "disclosing");
     return disclosing === undefined ? type : `${type} ${disclosing ? "expand" : "collapse"}`;
   }
-  return type;
+  return dataActionLabel(type, action);
 };
 
 const actionLabel = (
@@ -219,9 +171,7 @@ const textRangeCallLabel = (args: Evidence | undefined): string | undefined => {
   if (range === undefined) {
     return undefined;
   }
-  const loc = numberField(range, "location");
-  const len = numberField(range, "length");
-  const slice = loc !== undefined && len !== undefined ? `${loc}..${loc + len}` : "slice";
+  const slice = rangeLabel(range) ?? "slice";
   const ref = stringField(args, "rootRef");
   return ref === undefined ? `text ${slice}` : `text ${ref} ${slice}`;
 };
@@ -316,9 +266,12 @@ const callOperation = (args: Evidence | undefined, action: Evidence | undefined)
 const formatCall = (name: string, args: Evidence | undefined, theme: Theme): string => {
   const action = recordField(args, "action");
   const target = targetLabel(args);
-  const targetText = target !== "" ? target : targetLabel(action);
+  const targetText = target !== "" || action?.type === "window_tile" ? target : targetLabel(action);
   const duration = name === "macuse_record_start" ? numberField(args, "maxDurationSec") : undefined;
-  const operation = duration === undefined ? callOperation(args, action) : `up to ${duration}s`;
+  const operation =
+    duration === undefined
+      ? [callOperation(args, action), captureLabel(args)].filter(Boolean).join(" · ")
+      : `up to ${duration}s`;
   return [
     theme.fg("toolTitle", theme.bold(name)),
     targetText === "" ? "" : theme.fg("accent", targetText),
@@ -404,7 +357,7 @@ const mediaSummary = (meta: Evidence, imageCount: number): string[] => {
   return [
     image === "" ? "" : `[${image}]`,
     ocrReceipt(meta),
-    Array.isArray(ocr) ? `[OCR: ${ocr.length} lines]` : "",
+    Array.isArray(ocr) ? `[OCR: ${ocr.length} line${ocr.length === 1 ? "" : "s"}]` : "",
     savedPath === undefined ? "" : `saved: ${clipInline(savedPath, 48)}`,
   ].filter(Boolean);
 };
@@ -513,18 +466,14 @@ const stepTarget = (step: Evidence, input: Evidence | undefined, batch: boolean)
   return isOcrCondition(condition) ? waitCallLabel(input, condition) : withinLabel(condition);
 };
 
-const stepLine = (step: Evidence, theme: Theme, expanded: boolean, target: string): string => {
+const stepLine = (step: Evidence, theme: Theme, expanded: boolean, label: string): string => {
   const status = stringField(step, "status") ?? "status unavailable";
   const colors = { ok: "success", unknown: "warning" } as const;
   const color = status === "ok" || status === "unknown" ? colors[status] : "error";
-  const action = actionLabel(step, "matchedPath") ?? "action";
   const error = stringField(recordField(step, "error"), "message");
   const receipt = ocrReceipt(step);
   return [
-    theme.fg(
-      "toolTitle",
-      clipInline([action, target].filter(Boolean).join(" "), expanded ? 200 : 128),
-    ),
+    theme.fg("toolTitle", clipInline(label, expanded ? 200 : 128)),
     theme.fg(color, clipInline(status, 24)),
     receipt === "" ? "" : theme.fg("muted", receipt),
     focusBadge(step, theme),
@@ -532,6 +481,17 @@ const stepLine = (step: Evidence, theme: Theme, expanded: boolean, target: strin
   ]
     .filter(Boolean)
     .join(" ");
+};
+
+const stepLabel = (step: Evidence, input: Evidence | undefined): string => {
+  switch (step.type) {
+    case "read_rows":
+      return readRowsLabel(step, input);
+    case "find_text":
+      return findTextLabel(step, input);
+    default:
+      return actionLabel(step, "matchedPath") ?? "action";
+  }
 };
 
 const stepPreview = (
@@ -547,8 +507,10 @@ const stepPreview = (
   const text = visible
     .map((step, index) => {
       const action = batch[omitted + index] ?? recordField(request, "action");
-      const target = stepTarget(step, isRecord(action) ? action : undefined, batch.length > 1);
-      return stepLine(step, theme, expanded, target);
+      const input = isRecord(action) ? action : undefined;
+      const target = stepTarget(step, input, batch.length > 1);
+      const label = stepLabel(step, input);
+      return stepLine(step, theme, expanded, [label, target].filter(Boolean).join(" "));
     })
     .join("\n");
   return { text, omitted };
@@ -635,7 +597,14 @@ const expandedFooter = (evidence: Evidence): string => {
   }
   if (Array.isArray(evidence.steps)) {
     preview.steps = evidence.steps.map((step: unknown) => {
-      if (!isRecord(step) || step.type !== "read_rows") {
+      if (!isRecord(step)) {
+        return step;
+      }
+      if (step.type === "read_text" || step.type === "read_value" || step.type === "find_text") {
+        const { text: _text, value: _value, ranges: _ranges, ...metadata } = step;
+        return metadata;
+      }
+      if (step.type !== "read_rows") {
         return step;
       }
       const { rows: _rows, columns: _columns, ...metadata } = step;
@@ -743,6 +712,9 @@ const resultText = (
       blocks[index] = expandedFooter(evidence);
       break;
     }
+  }
+  if (!options.expanded && isRecord(options.args) && wantsOcrText(options.args)) {
+    return blocks.filter((block) => !block.startsWith("OCR:\n"));
   }
   return blocks;
 };

@@ -22,6 +22,7 @@ enum WaitConditionsTest {
     try checkScopedMenuRefAbsence()
     try await checkWindowTitleSelection()
     try await checkWaitSteps()
+    try await checkClipboardWaits()
     await checkQueuedWait()
     try await checkWindowAbsent()
     try checkMultiPredicateSurfaceEvaluation()
@@ -92,6 +93,10 @@ enum WaitConditionsTest {
     let query = parsed.branches[0].predicate.ocr
     precondition(query?.text == "Card" && query?.mode == .exact)
     precondition(query?.sameRowAs == "Staging" && query?.sameColumnAs == "Ready")
+    for value: Any in ["true", "Text", 1] {
+      expectInvalidArg({ _ = try parsed.validateCaptureArgs(["ocr": value]) }, "Invalid ocr mode")
+      expectInvalidArg({ _ = try ActObservePlan(["ocrAfter": value]) }, "Invalid ocrAfter mode")
+    }
     let prefix = try ParsedWaitCondition(["kind": "ocr_absent", "text": "Ca", "matchMode": "prefix"])
     precondition(prefix.branches[0].predicate.ocr?.mode == .prefix)
     for field in ["snapshotId", "ref", "role", "title", "value", "within", "childRole", "ocr"] {
@@ -203,6 +208,18 @@ enum WaitConditionsTest {
     absent["kind"] = "ocr_absent"
     let either: Object = ["kind": "anyOf", "conditions": [absent, present]]
     let args = selected.merging(["condition": either]) { _, new in new }
+    for geometry: Object in [
+      ["cropRect": ["x": 10, "y": 20, "width": 100, "height": 60]],
+      ["cropRef": ["role": "AXButton"]], ["annotate": true],
+    ] {
+      do {
+        _ = try await waitFor(
+          args.merging(geometry) { _, new in new }, store, barrier: RPCQueue.Barrier(),
+          readOCR: { _, _ in preconditionFailure("Wait captured before rejecting geometry") },
+          resolveWindow: { _, _, _ in window })
+        preconditionFailure("Wait accepted unsupported geometry")
+      } catch let error as RPCError { precondition(error.code == .invalidArgument) }
+    }
     var captures = 0
     let result = try await waitFor(
       args, store, barrier: RPCQueue.Barrier(),
@@ -276,6 +293,25 @@ enum WaitConditionsTest {
       store, barrier: RPCQueue.Barrier(), readOCR: { _, _ in OCRPage(lines: after) },
       resolveWindow: { _, _, _ in window })
     checkEvidence(duplicate, count: 3)
+
+    // The visual winner has already released its pixels. Deliver every line
+    // from that same probe, even when the matching branch established absence.
+    for (index, lines) in [before, after].enumerated() {
+      var reads = 0
+      let text = try await waitFor(
+        ["windowId": 7, "condition": either, "ocr": "text"],
+        store, barrier: RPCQueue.Barrier(), readOCR: { _, options in
+          let request = try CaptureRequest(options)
+          precondition(!request.image)
+          reads += 1
+          return OCRPage(lines: lines)
+        }, resolveWindow: { _, _, _ in window })
+      let evidence = text["observation"] as! Object
+      precondition(reads == 1 && text["matchedIndex"] as? Int == index)
+      precondition(text["screenshot"] == nil && evidence["screenshot"] == nil)
+      precondition(evidence["ocrMatchCount"] as? Int == index)
+      precondition(CFEqual(evidence["ocr"] as! CFArray, lines.map(\.json) as CFArray))
+    }
 
     let bitmap = CGContext(
       data: nil, width: 400, height: 300, bitsPerComponent: 8, bytesPerRow: 0,
@@ -1012,6 +1048,9 @@ enum WaitConditionsTest {
     expectInvalidArg(
       { _ = try absentAnyOf.validateCaptureArgs(["ocr": true]) },
       "anyOf containing window_absent with ocr")
+    expectInvalidArg(
+      { _ = try absentAnyOf.validateCaptureArgs(["ocr": "text"]) },
+      "anyOf containing window_absent with text-only OCR")
     expectInvalidArg(
       { _ = try absentAnyOf.validateCaptureArgs(["saveImagePath": "out.png"]) },
       "anyOf containing window_absent with saveImagePath")
@@ -1759,6 +1798,88 @@ enum WaitConditionsTest {
     } catch let error as RPCError { precondition(error.code == .verificationFailed) }
   }
 
+  @MainActor private static func checkClipboardWaits() async throws {
+    let board = NSPasteboard(name: .init("macuse-wait-\(UUID().uuidString)"))
+    defer { board.releaseGlobally() }
+    let store = SnapshotStore()
+    let barrier = RPCQueue.Barrier()
+    let next: Object = ["kind": "clipboard_changed"]
+    let step: Object = ["type": "wait", "condition": next, "timeoutMs": 100]
+    let preflight = try GlobalAction.preflightTarget(
+      for: [("wait", step)], baseTarget: [:], store: store)
+    precondition(preflight.target.isEmpty && !GlobalAction.needsWindow("wait", step, target: [:]))
+    let previous = board.clearContents()
+    let written = try writeClipboard(["items": [["text": "not evidence"]]], to: board)
+    let current = board.changeCount
+    precondition(current != previous && written["changeCount"] as? Int == current)
+    var pinned: NativeWindow?
+    var details: Object = [:]
+    do {
+      // A change after preflight but before the step begins is not the next change.
+      try await preflight.waits[0]!.runStep(
+        pasteboard: board, target: [:], pinned: &pinned, requestDeadline: nil, details: &details)
+      preconditionFailure("Unchanged clipboard should stop the batch")
+    } catch let error as RPCError { precondition(error.code == .verificationFailed) }
+    precondition(details["matched"] as? Bool == false && details["timedOut"] as? Bool == true)
+    precondition((details["observation"] as? Object)?["changeCount"] as? Int == current)
+
+    func checkMatch(_ result: Object, _ expected: Int) {
+      precondition(result["matched"] as? Bool == true && result["matchedIndex"] == nil)
+      let observation = result["observation"] as! Object
+      precondition(Set(observation.keys) == ["scope", "changeCount"])
+      precondition(observation["scope"] as? String == "clipboard")
+      precondition(observation["changeCount"] as? Int == expected)
+    }
+    let changed: Object = ["kind": "clipboard_changed", "changeCount": previous]
+    let target: Object = ["app": "Fixture", "windowTitle": "Draft"]
+    let wait = try WaitPlan(["condition": changed], store: store, batchTarget: target)
+    try await wait.runStep(
+      pasteboard: board, target: target, pinned: &pinned, requestDeadline: nil, details: &details)
+    precondition(pinned == nil && store.clear() == 0)
+    checkMatch(details, current)
+    // A prior count can also be higher than the current one.
+    let different: Object = ["kind": "clipboard_changed", "changeCount": current + 1]
+    let immediate = try await waitFor(
+      ["condition": different, "scope": "clipboard", "intervalMs": 5000, "timeoutMs": 500],
+      store, barrier: barrier, pasteboard: board)
+    checkMatch(immediate, current)
+
+    // A standalone wait must give another client a chance to write between probes.
+    let writer = Task { @MainActor in
+      await barrier.withExclusiveWrite { board.clearContents() }
+    }
+    let result = try await waitFor(
+      ["condition": next, "intervalMs": 50, "timeoutMs": 2000], store,
+      barrier: barrier, pasteboard: board)
+    await writer.value
+    precondition(board.changeCount != current)
+    checkMatch(result, board.changeCount)
+
+    let unchanged: Object = ["kind": "clipboard_changed", "changeCount": board.changeCount]
+    let listener = Task { @MainActor in
+      _ = try await waitFor(["condition": unchanged], store, barrier: barrier, pasteboard: board)
+    }
+    await Task.yield()
+    listener.cancel()
+    do {
+      try await listener.value
+      preconditionFailure("Cancelled clipboard wait returned a result")
+    } catch is CancellationError {}
+
+    let present: Object = ["kind": "window_present"]
+    for invalid: Object in [
+      ["condition": next, "windowId": 7], ["condition": next, "scope": "window"],
+      ["condition": next, "screenshot": true], ["condition": next, "includeAx": true],
+      ["condition": present, "scope": "clipboard"],
+      ["condition": ["kind": "anyOf", "conditions": [present, next]]],
+      ["condition": ["kind": "clipboard_changed", "changeCount": true]],
+      ["condition": ["kind": "clipboard_changed", "ref": "e1"]],
+      ["condition": ["kind": "window_present", "changeCount": current]],
+    ] {
+      expectInvalidArg({ _ = try WaitPlan(invalid, store: store) }, "Invalid clipboard wait")
+    }
+  }
+
   @MainActor private static func checkQueuedWait() async {
     let barrier = RPCQueue.Barrier()
     let writer = RPCQueue(barrier: barrier)
@@ -1768,7 +1889,7 @@ enum WaitConditionsTest {
     var released = false
     var nextWriterRan = false
     await withCheckedContinuation { started in
-      writer.enqueue(id: "batch", method: "act") {
+      writer.enqueue(id: "batch", request: RPCRequest("act", ["action": "sleep"])) {
         started.resume()
         // Keep the exclusive lease until both waits return. Bound a broken implementation.
         try? await gate.wait(after: gate.revision, until: .now + .seconds(2))
@@ -1777,7 +1898,7 @@ enum WaitConditionsTest {
     }
     for cancel in [false, true] {
       await withCheckedContinuation { done in
-        reader.enqueue(id: "probe", method: "wait") {
+        reader.enqueue(id: "probe", request: RPCRequest("wait")) {
           // Run after the probe suspends. The next writer captures its pending read lease.
           Task { @MainActor in
             if cancel {

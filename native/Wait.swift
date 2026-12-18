@@ -299,7 +299,7 @@ func surfaceWaitProbe(
     if let visitedCount = winner.match.visitedCount {
       probe.observation["visitedCount"] = visitedCount
     }
-    if try scanParams.flag("includeAx", true) || scanParams.flag("screenshot") || scanParams.flag("ocr") {
+    if try scanParams.flag("includeAx", true) || CaptureRequest(scanParams).requested {
       var observeParams = scanParams
       var reuseScan = scan
       if let ownerPid = winner.refOwnerPid, (scope == .extras || scope == .menus),
@@ -792,7 +792,7 @@ struct WindowWaitState {
       probe.observation["ocrMatchCount"] = hits.count
       if hits.count == 1 { probe.observation["ocrMatch"] = hits[0].json }
     }
-    let capture = try target.flag("screenshot") || target.flag("ocr")
+    let capture = try CaptureRequest(target).requested
     // Only a visual winner proves what was in that frame. An AX winner after
     // an OCR miss still needs its own fresh post-match observation.
     if let window = win.window, let pending = win.change {
@@ -963,6 +963,35 @@ func nextWaitPoll(
   return next
 }
 
+struct ClipboardWait {
+  let changeCount: Int?
+
+  static func matches(_ condition: Any?) -> Bool {
+    (condition as? Object)?["kind"] as? String == "clipboard_changed"
+  }
+
+  init?(_ condition: Object) throws {
+    guard Self.matches(condition) else { return nil }
+    guard Set(condition.keys).isSubset(of: ["kind", "changeCount"]) else {
+      throw RPCError(.invalidArgument, "clipboard_changed accepts only an optional changeCount.")
+    }
+    changeCount = try condition["changeCount"].map { _ in try condition.integer("changeCount") }
+  }
+
+  static func validateTarget(_ p: Object) throws {
+    let allowed = [
+      "scope", "condition", "timeoutMs", "intervalMs", "promptOnFirstUse", "includeAx", "screenshot", "ocr",
+    ]
+    guard p["scope"] == nil || p["scope"] as? String == "clipboard",
+      Set(p.keys).isSubset(of: allowed),
+      try !p.flag("includeAx"), try !p.flag("screenshot"), try !p.flag("ocr")
+    else {
+      throw RPCError(
+        .invalidArgument, "clipboard_changed requires clipboard scope without window or image parameters.")
+    }
+  }
+}
+
 struct WaitPlan {
   let parsed: ParsedWaitCondition
   let snapshots: ResolvedWaitSnapshots
@@ -983,6 +1012,12 @@ struct WaitPlan {
       throw RPCError(.invalidArgument, "Expected condition object.")
     }
     parsed = try ParsedWaitCondition(condition)
+    if parsed.clipboard != nil {
+      if batchTarget == nil { try ClipboardWait.validateTarget(p) }
+      snapshots = ResolvedWaitSnapshots(scope: "clipboard", pinnedSnapshot: nil, branches: [])
+      surface = nil
+      return
+    }
     let target = batchTarget ?? p
     snapshots = try resolveWaitSnapshots(target, parsed: parsed, store: store)
     surface = snapshots.scope.flatMap(SurfaceScope.init(rawValue:))
@@ -1015,12 +1050,14 @@ struct WaitPlan {
   // An absence match may have no live window. Keep its snapshot's identity for later steps
   // instead of falling back to whichever document is now the only one in the app.
   func advanceTarget(_ target: inout Object, pinned: NativeWindow? = nil) {
+    guard parsed.clipboard == nil else { return }
     guard let id = pinned?.id ?? snapshots.pinnedSnapshot?.windowId else { return }
     target["windowId"] = id
     target["pid"] = pinned?.pid ?? snapshots.pinnedSnapshot?.pid
   }
 
   @MainActor func runStep(
+    pasteboard: NSPasteboard? = nil,
     readOCR: @escaping WaitOCRReader = ocrPage,
     target: Object, pinned: inout NativeWindow?, requestDeadline: DispatchTime?, details: inout Object,
     resolveWindow: ((Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil
@@ -1035,7 +1072,7 @@ struct WaitPlan {
     let start = ContinuousClock.now
     let probe = try await waitForMatch(
       self, target: &params, state: &state, start: start, barrier: nil,
-      requestDeadline: browserScanDeadline(from: requestDeadline), readOCR: readOCR,
+      requestDeadline: browserScanDeadline(from: requestDeadline), pasteboard: pasteboard, readOCR: readOCR,
       resolveWindow: resolveWindow)
     pinned = state.identity
     details = [
@@ -1060,7 +1097,7 @@ private extension WaitProbe {
     }
     var result: Object = [:]
     for key in [
-      "scope", "url", "urlSource", "visitedCount", "truncated", "truncatedReasons",
+      "scope", "changeCount", "url", "urlSource", "visitedCount", "truncated", "truncatedReasons",
       "ocrMatchCount", "ocrMatch",
     ] {
       result[key] = preview(observation[key])
@@ -1098,6 +1135,7 @@ private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 
   _ plan: WaitPlan, target: inout Object, state: inout WindowWaitState,
   start: ContinuousClock.Instant, barrier: RPCQueue.Barrier?,
   requestDeadline: ContinuousClock.Instant? = nil,
+  pasteboard: NSPasteboard?,
   readOCR: @escaping WaitOCRReader,
   resolveWindow: ((Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil
 ) async throws -> WaitProbe {
@@ -1114,9 +1152,17 @@ private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 
   defer { wake.invalidate() }
   var nextEventProbe: ContinuousClock.Instant?
   var idleSince = start
+  var baseline = plan.parsed.clipboard?.changeCount
 
   func readProbe() async throws -> WaitProbe {
     try Task.checkCancellation()
+    if plan.parsed.clipboard != nil {
+      // Establish an omitted baseline at the first probe, not during batch preflight.
+      let count = (pasteboard ?? .general).changeCount
+      if baseline == nil { baseline = count }
+      return WaitProbe(
+        observation: ["scope": "clipboard", "changeCount": count], matched: count != baseline)
+    }
     if let surface = plan.surface {
       return try await AXWorker.run { [target] in
         try surfaceWaitProbe(surface, target: target, branches: resolvedBranches, deadline: deadline)
@@ -1177,6 +1223,7 @@ private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 
 
 @MainActor func waitFor(
   _ p: Object, _ store: SnapshotStore, barrier: RPCQueue.Barrier,
+  pasteboard: NSPasteboard? = nil,
   readOCR: @escaping WaitOCRReader = ocrPage,
   resolveWindow: ((Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil
 ) async throws -> Object {
@@ -1187,7 +1234,7 @@ private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 
   var state = WindowWaitState(expectedSnapshot: plan.parsed.containsOCR ? plan.snapshots.pinnedSnapshot : nil)
   var probe = try await waitForMatch(
     plan, target: &target, state: &state, start: start, barrier: barrier,
-    readOCR: readOCR, resolveWindow: resolveWindow)
+    pasteboard: pasteboard, readOCR: readOCR, resolveWindow: resolveWindow)
   if probe.matched, let postMatch = probe.postMatch {
     try await barrier.withSharedRead {
       try Task.checkCancellation()
@@ -1203,7 +1250,7 @@ private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 
           throw CancellationError()
         } catch { probe.observation["error"] = errorFor(error).json }
       case .change(let window, var pending):
-        if try target.flag("screenshot") || target.flag("ocr") {
+        if try CaptureRequest(target).requested {
           do {
             pending.attachScreenshot(try await screenshot(target, window))
           } catch is CancellationError {

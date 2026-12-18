@@ -10,7 +10,7 @@ import {
   validateReadOnlySystemSurfaces,
   validateSheetSurface,
 } from "./validate-desktop-surfaces.mjs";
-import { validateRichTextAndOutline } from "./validate-rich-text-outline.mjs";
+import { validateRichTextAndOutline, validateRowQueries } from "./validate-rich-text-outline.mjs";
 
 /** @typedef {Awaited<ReturnType<typeof startTwoWindowFixture>>} Fixture */
 /** @param {unknown} value */
@@ -479,6 +479,7 @@ async function namedRows(session, { target, observe }, fixture) {
     condition: { kind: "element_absent", ...pin, matchMode: "exact", within },
   });
   assert.equal(absent.matched, true);
+  await validateRowQueries(session, target, fixture);
 
   const snapshot = await observe();
   const groupB = records(snapshot.elements).findLast((el) => el.role === "AXRow");
@@ -763,17 +764,24 @@ async function checkCaptureAndOcr(session, client, pinned, fixture) {
   if (access.screenCapture !== true) {
     return "not granted";
   }
-  const result = await session.callTool("macuse_observe", {
-    ...pinned.target,
-    screenshot: true,
-    ocr: true,
-  });
-  assert.equal(result.isError, false, JSON.stringify(result.details.macuse.error));
-  assert.ok(result.content.some((p) => p.type === "image"));
-  assert.ok(
-    result.content.some((p) => p.type === "text" && /OCR:[\s\S]*Count/i.test(p.text)),
-    "Expected counter in OCR from Window B",
-  );
+  /** @param {Record<string, unknown>} options */
+  const observe = async (options) => {
+    const result = await session.callTool("macuse_observe", { ...pinned.target, ...options });
+    assert.equal(result.isError, false, JSON.stringify(result.details.macuse.error));
+    assert.ok(
+      result.content.some((p) => p.type === "text" && /OCR:[\s\S]*Count/i.test(p.text)),
+      "Expected counter in OCR from Window B",
+    );
+    return result;
+  };
+  const full = await observe({ screenshot: true, ocr: true });
+  assert.ok(full.content.some((p) => p.type === "image"));
+  assert.ok(records(full.details.macuse.ocr).some((line) => line.text === "Increment"));
+  const cropRef = { text: "agent-status" };
+  const cropped = await observe({ cropRef, includeAx: false, ocr: "text" });
+  assert.equal(cropped.details.macuse.screenshot, undefined);
+  assert.ok(cropped.content.every((p) => p.type !== "image"));
+  assert.ok(!records(cropped.details.macuse.ocr).some((line) => line.text === "Increment"));
   await checkOcrActions(session, fixture, pinned);
   return "passed";
 }
