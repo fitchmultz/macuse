@@ -154,6 +154,12 @@ import Carbon.HIToolbox
     precondition(parentLookup == .parent(1))
     precondition(WindowHandles.Lookup.target(id: 1, hasTitle: true, includeChildren: true) == parentLookup)
     precondition(WindowHandles.Lookup.target(id: nil, hasTitle: false, includeChildren: true) == nil)
+    // A standalone window_title wait supplies a predicate, not a windowTitle selector.
+    let matcher: WindowTitleMatch = { $0 == "Original" }
+    precondition(WindowHandles.Lookup.target(
+      id: nil, hasTitle: false, includeChildren: false, parentMatcher: matcher) == .title)
+    precondition(WindowHandles.Lookup.target(
+      id: 1, hasTitle: false, includeChildren: true, parentMatcher: matcher) == parentLookup)
     let parents = handles.missing(from: [], entries: [entry(1), entry(2)], birth: birth, lookup: parentLookup) { el in
       precondition(el == a, "A sibling must not participate in a pinned child inventory")
       return (pid, 1, kAXWindowRole)

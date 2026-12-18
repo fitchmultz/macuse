@@ -377,11 +377,13 @@ struct WindowHandles {
   enum Lookup: Equatable {
     case listing, title, parent(CGWindowID)
 
-    static func target(id: CGWindowID?, hasTitle: Bool, includeChildren: Bool) -> Self? {
+    static func target(
+      id: CGWindowID?, hasTitle: Bool, includeChildren: Bool, parentMatcher: WindowTitleMatch? = nil
+    ) -> Self? {
       // A child inventory cannot use the single-window fast path, but its
       // parent is still pinned even after an initial title lookup.
       if let id { return includeChildren ? .parent(id) : nil }
-      return hasTitle ? .title : nil
+      return hasTitle || parentMatcher != nil ? .title : nil
     }
   }
 
@@ -1019,7 +1021,12 @@ final class Discovery {
           frame: frames[index]))
     }
     // A frame-only match cannot establish the identity of overlapping tabs.
-    if !fallback { results.forEach(RetainedWindows.shared.remember) }
+    if !fallback {
+      for window in results {
+        try check()
+        RetainedWindows.shared.remember(window)
+      }
+    }
     if (retained != nil || (pinned != nil && results.isEmpty)),
       let handles = RetainedWindows.shared.handles(pid)
     {
@@ -1215,7 +1222,7 @@ final class Discovery {
     let pinned: CGEntry?
   }
 
-  func windowInventory(_ p: Object, includeChildren: Bool) throws -> WindowInventory {
+  func windowInventory(_ p: Object, includeChildren: Bool, parentMatcher: WindowTitleMatch?) throws -> WindowInventory {
     try requireAX()
     let id: CGWindowID? = try p["windowId"] == nil ? nil : p.integer("windowId")
     let targets: [NativeApp]
@@ -1235,7 +1242,8 @@ final class Discovery {
     let inventories = targets.count == 1
       ? [Result {
         try windows(targets[0], pinned: includeChildren ? nil : pinned,
-          retained: .target(id: id, hasTitle: p["windowTitle"] != nil, includeChildren: includeChildren),
+          retained: .target(id: id, hasTitle: p["windowTitle"] != nil, includeChildren: includeChildren,
+            parentMatcher: parentMatcher),
           targeted: pinned != nil || p["pid"] != nil || p["app"] != nil)
       }]
       : windows(for: targets)
@@ -1246,7 +1254,8 @@ final class Discovery {
     _ p: Object, childRole: String? = nil, matchingTitle: WindowTitleMatch? = nil,
     inventory: WindowInventory? = nil
   ) throws -> NativeWindow {
-    let found = try inventory ?? windowInventory(p, includeChildren: childRole != nil)
+    let found = try inventory ?? windowInventory(
+      p, includeChildren: childRole != nil, parentMatcher: childRole == nil ? matchingTitle : nil)
     let id: CGWindowID? = try p["windowId"] == nil ? nil : p.integer("windowId")
     return try selectWindow(
       found.windows, for: found.targets, id: id, pinned: found.pinned, childRole: childRole,

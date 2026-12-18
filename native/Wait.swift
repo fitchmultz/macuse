@@ -416,7 +416,8 @@ struct WindowWaitState {
       // Resolve a selected parent and all its attached branches from one AX inventory per probe.
       if includeChildren, inventory == nil, resolveWindow == nil {
         inventory = try await AXWorker.run {
-          try discovery.windowInventory(p, includeChildren: true)
+          try discovery.windowInventory(
+            p, includeChildren: true, parentMatcher: childRole == nil ? matchingTitle : nil)
         }
       }
       return try await AXWorker.run { [inventory] in
