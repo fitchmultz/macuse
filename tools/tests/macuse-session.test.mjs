@@ -1092,6 +1092,66 @@ nodeTest("clipboard types, base64 and inline PNG need no note or output file", a
   );
 });
 
+nodeTest("text-only OCR returns coordinates without an image", async () => {
+  const frame = { x: 5, y: 10, width: 30, height: 20 };
+  const ocr = [{ text: "Ready", frame, center: { x: 20, y: 20 }, confidence: 1 }];
+  const condition = { kind: "ocr_present", text: "Ready" };
+  for (const [tool, input, reply] of /** @type {const} */ ([
+    ["macuse_observe", { displayId: 2, cropRect: frame, ocr: "text" }, { ocr }],
+    [
+      "macuse_wait",
+      { windowId: 7, condition, ocr: "text" },
+      { matched: true, observation: { ocr, ocrMatchCount: 1 } },
+    ],
+    [
+      "macuse_act",
+      { ...pressRequest, observeOptions: { cropRef: "e2" }, ocrAfter: "text" },
+      { ocr, observationAfter: { scope: "window" } },
+    ],
+  ])) {
+    const { session, calls } = fixture(reply);
+    const result = await session.callTool(tool, input);
+    const structured = assertStructured(result);
+    assert.equal(result.isError, false, JSON.stringify(result.content));
+    const params = calls[0]?.params;
+    assert.ok(params);
+    assert.equal(params[tool === "macuse_act" ? "ocrAfter" : "ocr"], "text");
+    assert.equal(params[tool === "macuse_act" ? "screenshotAfter" : "screenshot"], undefined);
+    assert.deepEqual(structured.ocr, ocr);
+    assert.equal(structured.screenshot, undefined);
+    assert.equal(structured.savedImage, null);
+    assert.ok(result.content.every((part) => part.type === "text"));
+    assert.ok(result.content.some((part) => part.text === "OCR:\nReady @ (20, 20)"));
+    if (tool === "macuse_wait") {
+      assert.deepEqual(structured.observation, { ocrMatchCount: 1 });
+    }
+  }
+});
+
+nodeTest("text-only OCR respects explicit images and does not turn a crop into one", () => {
+  const act = { ...pressRequest, ocrAfter: "text", observeOptions: { cropRect } };
+  assert.equal(validatedInput("macuse_act", act).screenshotAfter, undefined);
+  for (const options of [
+    { screenshotAfter: true },
+    { saveImagePath: "after.png" },
+    { observeOptions: { annotate: true } },
+  ]) {
+    const params = validatedInput("macuse_act", { ...act, ...options });
+    assert.equal(params.ocrAfter, "text");
+    assert.equal(params.screenshotAfter, true);
+  }
+  for (const [tool, target] of /** @type {const} */ ([
+    ["macuse_observe", { windowId: 7 }],
+    ["macuse_wait", { windowId: 7, condition: { kind: "window_present" } }],
+  ])) {
+    for (const options of [{ screenshot: true }, { saveImagePath: "image.png" }]) {
+      const params = validatedInput(tool, { ...target, ocr: "text", ...options });
+      assert.equal(params.ocr, "text");
+      assert.equal(params.screenshot, true);
+    }
+  }
+});
+
 nodeTest("OCR, AX and screenshot data occur only once per output channel", async () => {
   const ocr = [{ text: "unique-ocr" }];
   const elements = [{ ref: "e1", title: "unique-element" }];
@@ -1428,6 +1488,7 @@ nodeTest(
       { action, screenshotAfter: true },
       { action, saveImagePath: "after.png" },
       { action, ocrAfter: true },
+      { action, ocrAfter: "text" },
       { action, settleMs: 100 },
       { action: { type: "sleep", ms: 10 }, settleMs: 100 },
       { action: { type: "run_shortcut", shortcut: "Fixture" }, settleMs: 100 },
@@ -2064,6 +2125,8 @@ nodeTest(
       { pid: 42, condition: { kind: "window_absent" }, saveImagePath: "absent.png" },
       { pid: 42, condition: { kind: "window_absent" }, screenshot: true },
       { pid: 42, condition: { kind: "window_absent" }, ocr: true },
+      { pid: 42, condition: { kind: "window_absent" }, ocr: "text" },
+      { pid: 42, condition: { kind: "window_present" }, ocr: "invalid" },
       { windowId: 7, condition: { kind: "window_present" }, screenshotFormat: "webp" },
       { windowId: 7, condition: { kind: "window_present" }, screenshotQuality: 0 },
       { windowId: 7, condition: { kind: "window_present" }, screenshotQuality: 1.1 },
