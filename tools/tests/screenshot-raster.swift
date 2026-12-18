@@ -81,19 +81,65 @@ import ImageIO
     }
   }
 
-  static func testMarksAndOCR() async throws {
-    let context = canvas(760, 480)
-    context.setFillColor(CGColor.white)
-    context.fill(CGRect(x: 0, y: 0, width: 760, height: 480))
+  static func draw(_ string: String, in context: CGContext, x: CGFloat, y: CGFloat) {
     let text = NSAttributedString(
-      string: "Window Sample",
+      string: string,
       attributes: [
         NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateWithName(
           "Helvetica" as CFString, 36, nil),
         NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor.black,
       ])
-    context.textPosition = CGPoint(x: 230, y: 210)
+    context.textPosition = CGPoint(x: x, y: y)
     CTLineDraw(CTLineCreateWithAttributedString(text), context)
+  }
+
+  static func testOCRMatching() async throws {
+    let context = canvas(840, 450)
+    context.setFillColor(CGColor.white)
+    context.fill(CGRect(x: 0, y: 0, width: 840, height: 450))
+    draw("Launch Review Archive", in: context, x: 40, y: 370)
+    draw("Window Sample", in: context, x: 40, y: 270)
+    draw("Window Sample", in: context, x: 40, y: 170)
+    draw("Save Save", in: context, x: 40, y: 70)
+    let raster = ScreenshotRaster(
+      image: context.makeImage()!, logicalRect: CGRect(x: 100, y: 200, width: 420, height: 225))
+
+    let line = try await raster.ocrMatch(text: "Launch Review Archive")!
+    let json = line.json
+    precondition(json["text"] as? String == "Launch Review Archive" && json["confidence"] is Float)
+    precondition(json["frame"] as! [String: CGFloat] == line.frame.json as! [String: CGFloat])
+    precondition(json["center"] as! [String: CGFloat] == ["x": line.frame.midX, "y": line.frame.midY])
+    precondition((115...125).contains(line.frame.minX) && (228...238).contains(line.frame.midY))
+    // Subword matches must hit the first and last words, never "Review" in the middle.
+    let launch = try await raster.ocrMatch(text: "Laun", mode: .prefix)!
+    let archive = try await raster.ocrMatch(text: "chive", mode: .contains)!
+    precondition(launch.text == "Launch Review Archive" && archive.text == "Launch Review Archive")
+    precondition((120...180).contains(launch.frame.midX) && (245...310).contains(archive.frame.midX))
+    precondition((228...238).contains(launch.frame.midY) && (228...238).contains(archive.frame.midY))
+    for (text, mode) in [
+      ("Launch", TextMatchMode.exact), ("Archive", .prefix), ("launch", .contains),
+      ("Missing", .exact),
+    ] {
+      let match = try await raster.ocrMatch(text: text, mode: mode)
+      precondition(match == nil)
+    }
+    let repeated = try await raster.ocrMatch(text: "Save Save")
+    precondition(repeated != nil, "The repeated words must be recognized as a single line.")
+    for (text, mode) in [("Window Sample", TextMatchMode.exact), ("Save", .contains)] {
+      do {
+        _ = try await raster.ocrMatch(text: text, mode: mode)
+        preconditionFailure("A duplicate label was not rejected.")
+      } catch let error as RPCError {
+        precondition(error.code == .ambiguousTarget)
+      }
+    }
+  }
+
+  static func testMarksAndOCR() async throws {
+    let context = canvas(760, 480)
+    context.setFillColor(CGColor.white)
+    context.fill(CGRect(x: 0, y: 0, width: 760, height: 480))
+    draw("Window Sample", in: context, x: 230, y: 210)
     let raster = ScreenshotRaster(
       image: context.makeImage()!, logicalRect: CGRect(x: 0, y: 0, width: 380, height: 240))
     let crop = CGRect(x: 100, y: 100, width: 210, height: 100)
@@ -155,6 +201,7 @@ import ImageIO
   static func main() async throws {
     try await testSampling()
     try await testMarksAndOCR()
+    try await testOCRMatching()
     print(
       "Passed crop sampling, PNG/JPEG encoding, mark placement, and Vision OCR on generated images."
     )

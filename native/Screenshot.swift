@@ -248,10 +248,30 @@ func screenshot(
   try await screenshot(p, CaptureWindow(window), crop: crop, marks: marks)
 }
 
+@MainActor func ocrMatch(
+  in window: NativeWindow, text: String, mode: TextMatchMode
+) async throws -> OCRMatch? {
+  let (raster, _) = try await captureRaster([:], CaptureWindow(window))
+  return try await raster.ocrMatch(text: text, mode: mode)
+}
+
 func screenshot(
   _ p: Object, _ window: CaptureWindow?, crop: CGRect? = nil, marks: [ScreenshotMark]? = nil,
   showsCursor: Bool = false, screenRegion: CGRect? = nil
 ) async throws -> Object {
+  let (raster, maxSize) = try await captureRaster(
+    p, window, crop: crop, showsCursor: showsCursor, screenRegion: screenRegion)
+  if marks != nil, let window, let element = window.element, axFrame(element) != window.frame {
+    throw RPCError(.captureUnavailable, "Window frame changed while capturing AX marks.")
+  }
+  return try await raster.result(
+    p, crop: raster.requestedCrop, maxDimension: maxSize, marks: marks)
+}
+
+private func captureRaster(
+  _ p: Object, _ window: CaptureWindow?, crop: CGRect? = nil, showsCursor: Bool = false,
+  screenRegion: CGRect? = nil
+) async throws -> (ScreenshotRaster, Int) {
   let maxSize = try p.int("maxImageDimension", 1920)
   guard (1...8192).contains(maxSize) else {
     throw RPCError(.invalidArgument, "maxImageDimension must be 1...8192.")
@@ -321,9 +341,5 @@ func screenshot(
     }
   }
   try Task.checkCancellation()
-  if marks != nil, let window, let element = window.element, axFrame(element) != window.frame {
-    throw RPCError(.captureUnavailable, "Window frame changed while capturing AX marks.")
-  }
-  return try await raster.result(
-    p, crop: raster.requestedCrop, maxDimension: maxSize, marks: marks)
+  return (raster, maxSize)
 }

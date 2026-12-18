@@ -440,8 +440,53 @@ export function assertExited(pid) {
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, `PID ${pid} did not exit`);
 }
 
-/** @param {MacuseSession} session @param {NativeClient} client @param {{ windowId: number }} target */
-async function checkCaptureAndOcr(session, client, target) {
+/** @param {unknown} match @param {string} label */
+function assertOcrMatch(match, label) {
+  assert.ok(isObject(match));
+  assert.equal(match.text, label);
+  const { confidence, frame, center } = match;
+  assert.ok(typeof confidence === "number" && confidence >= 0 && confidence <= 1);
+  assert.ok(isObject(frame) && isObject(center));
+  const { x, y, width, height } = frame;
+  assert.ok(typeof x === "number" && typeof y === "number");
+  assert.ok(typeof width === "number" && width > 0);
+  assert.ok(typeof height === "number" && height > 0);
+  assert.equal(center.x, x + width / 2);
+  assert.equal(center.y, y + height / 2);
+}
+
+/** @param {MacuseSession} session @param {Fixture} fixture @param {number} windowId */
+async function checkOcrClick(session, fixture, windowId) {
+  // A click in another window of the frontmost app can take key focus.
+  const foreground = await startTwoWindowFixture({ titlePrefix: "OCR Keyboard Owner" });
+  try {
+    const before = await waitState(foreground, (s) => s.windowA.isKey);
+    const target = await waitState(fixture, (s) => !s.windowA.isKey && !s.windowB.isKey);
+    const label = "Increment";
+    const result = await checked(session, "macuse_act", {
+      windowId,
+      allowFocus: false,
+      action: { type: "click", ref: { ocr: label } },
+    });
+    const step = records(result.steps)[0];
+    assert.equal(step?.delivery, "background");
+    assert.equal(step.dispatched, true);
+    assert.equal(step.focusChanged, false);
+    assertOcrMatch(step.ocrMatch, label);
+    const after = await waitState(
+      fixture,
+      (s) => s.windowB.pressCount === target.windowB.pressCount + 1,
+    );
+    assert.equal(after.windowB.isKey, false);
+    assert.deepEqual((await foreground.readState()).windowA, before.windowA);
+  } finally {
+    await foreground.stop();
+    assertExited(foreground.pid);
+  }
+}
+
+/** @param {MacuseSession} session @param {NativeClient} client @param {{ windowId: number }} target @param {Fixture} fixture */
+async function checkCaptureAndOcr(session, client, target, fixture) {
   const access = await client.call("permissions");
   assert.ok(isObject(access));
   if (access.screenCapture !== true) {
@@ -458,6 +503,7 @@ async function checkCaptureAndOcr(session, client, target) {
     result.content.some((p) => p.type === "text" && /OCR:[\s\S]*Count/i.test(p.text)),
     "Expected counter in OCR from Window B",
   );
+  await checkOcrClick(session, fixture, target.windowId);
   return "passed";
 }
 
@@ -494,9 +540,6 @@ export async function liveFixture({ withCapture = false } = {}) {
       (el) => el.ref === waitedRef,
     );
     assert.equal(waitedSnapMatch?.identifier, "agent-button");
-    const captureAndOcr = withCapture
-      ? await checkCaptureAndOcr(session, nativeClient, pinned.target)
-      : "skipped (pass --with-capture to opt in)";
     const state = await fixture.readState();
     assert.equal(state.windowA.isKey, true, JSON.stringify(state));
     await menuCommands(session, pinned, fixture);
@@ -505,6 +548,9 @@ export async function liveFixture({ withCapture = false } = {}) {
     const popover = await validatePopoverSurface(session, pinned, fixture);
     const openMenu = await validateOpenMenuSurface(session, pinned, fixture);
     const systemSurfaces = await validateReadOnlySystemSurfaces(session);
+    const captureAndOcr = withCapture
+      ? await checkCaptureAndOcr(session, nativeClient, pinned.target, fixture)
+      : "skipped (pass --with-capture to opt in)";
     await session.stop();
     assert.equal(nativeClient.status().running, false);
     return {

@@ -239,12 +239,8 @@ private let actionChanges =
       target["scope"] = snapshot.scope.rawValue
     }
   }
-  if liveRefs.contains(where: { $0 != nil }) {
-    guard surface == nil, priorWindow?.menuBar == nil,
-      preflightTarget["windowId"] != nil || target["pid"] != nil || target["app"] != nil
-    else {
-      throw RPCError(.invalidArgument, "Live refs require a windowId, pid, app or window snapshot.")
-    }
+  if (surface != nil || priorWindow?.menuBar != nil), liveRefs.contains(where: { $0 != nil }) {
+    throw RPCError(.invalidArgument, "Live refs require a window snapshot.")
   }
   try observePlan.preflightLiveWindow(
     topParams: p, actions: typedActions, preflightTarget: preflightTarget, target: &target,
@@ -309,7 +305,7 @@ private let actionChanges =
         }
       } else {
         var w: NativeWindow?
-        var liveElement: StoredElement?
+        var liveMatch: LiveActionRef.Match?
         if let liveRef {
           let deadline = browserScanDeadline(from: requestDeadline) ?? .now + .seconds(10)
           dispatch.liveDeadline = deadline
@@ -317,7 +313,7 @@ private let actionChanges =
             target: target, pinned: pinned, prior: priorWindow, deadline: deadline)
           pinned = found.parent
           w = found.window
-          liveElement = found.element
+          liveMatch = found.match
         } else if GlobalAction.needsWindow(kind, action, target: target) {
           if kind == GlobalAction.openURL.rawValue {
             let explicit: CGWindowID = try action.integer("windowId")
@@ -347,7 +343,7 @@ private let actionChanges =
         }
         before = focusState(pid)
         details = try await dispatchAction(
-          kind, action, w, store, dispatch, liveElement: liveElement, keyboardChild: keyboardChild,
+          kind, action, w, store, dispatch, liveMatch: liveMatch, keyboardChild: keyboardChild,
           requestDeadline: requestDeadline
         ) { el in
           if let w, wake != nil { arm(w.pid, [el]) }

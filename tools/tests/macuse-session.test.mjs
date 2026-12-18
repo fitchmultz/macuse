@@ -67,6 +67,10 @@ nodeTest("strict input validation agrees with the MCP validator on the published
         { snapshotId: "s", actions: [press, { type: "click", x: "0.5", y: 0 }] },
         { windowId: 7, actions: [{ type: "press", ref: { text: "Save" } }] },
         { windowId: 7, actions: [{ type: "press", ref: { text: "Save", matchMode: "regex" } }] },
+        { windowId: 7, action: { type: "click", ref: { ocr: "Continue" } } },
+        { windowId: 7, actions: [{ type: "hover", ref: { ocr: "Go", matchMode: "prefix" } }] },
+        { windowId: 7, action: { type: "click", ref: { ocr: "Go", text: "Go" } } },
+        { windowId: 7, action: { type: "press", ref: { ocr: "Continue" } } },
         {
           windowId: 7,
           action: { type: "replace_text", ref: { role: "AXTextArea" }, oldText: "🦊", newText: "" },
@@ -167,6 +171,102 @@ nodeTest(
     assert.deepEqual(calls[2]?.params, { ...actionDefaults, ...mixed });
   },
 );
+
+nodeTest(
+  "live OCR supports window pointer actions and returns the matched span with delivery evidence",
+  async () => {
+    const ref = { ocr: "Continue" };
+    const action = { type: "click", ref };
+    const ocrMatch = {
+      text: "Continue",
+      confidence: 0.42,
+      frame: { x: 12, y: 20, width: 80, height: 14 },
+      center: { x: 52, y: 27 },
+    };
+    const steps = [
+      { type: "click", dispatched: true, delivery: "background", focusChanged: false, ocrMatch },
+    ];
+    const { session, calls } = fixture({ steps, userFocusChanged: false });
+    for (const target of [{ windowId: 7 }, { pid: 42 }, { app: "Fixture" }, { snapshotId: "s" }]) {
+      const result = assertStructured(await session.callTool("macuse_act", { ...target, action }));
+      assert.equal(result.isError, false, result.error?.message);
+      assert.deepEqual(result.steps, steps);
+      assert.equal(result.userFocusChanged, false);
+      assert.deepEqual(calls.at(-1)?.params, { ...actionDefaults, ...target, actions: [action] });
+    }
+    const actions = [
+      { type: "press", ref: { role: "AXButton", text: "Next" } },
+      { type: "hover", ref: { ...ref, matchMode: "prefix", childRole: "AXPopover" } },
+      { type: "mouse_down", ref: { ...ref, matchMode: "exact" } },
+      { type: "mouse_up", ref, delivery: "session" },
+      {
+        type: "scroll",
+        ref: { ...ref, matchMode: "contains", childRole: "AXSheet" },
+        direction: "down",
+      },
+    ];
+    const batch = { windowId: 7, actions, timeoutMs: 1200 };
+    assert.deepEqual(validatedInput("macuse_act", batch), { ...batch, allowFocus: true });
+  },
+);
+
+nodeTest("a pinned URL supplies a window only to later live refs", async () => {
+  const { session, calls } = fixture({});
+  const down = { type: "mouse_down", x: 12, y: 9 };
+  const open = { type: "open_url", windowId: 42, url: "https://example.com" };
+  for (const ref of [{ ocr: "Drop" }, { text: "Drop" }]) {
+    const up = { type: "mouse_up", ref };
+    const actions = [down, up, open];
+    const result = assertStructured(await session.callTool("macuse_act", { actions }));
+    assert.equal(result.outcome, "not_dispatched");
+    assert.match(result.error?.message ?? "", /actions\[1\]\.ref.*windowId/u);
+    for (const target of [{ windowId: 42 }, { pid: 7 }, { app: "Fixture" }, { snapshotId: "s" }]) {
+      const input = { ...target, actions };
+      assert.deepEqual(validatedInput("macuse_act", input), { ...input, allowFocus: true });
+    }
+    const ordered = [down, open, up];
+    assert.deepEqual(validatedInput("macuse_act", { actions: ordered }), {
+      actions: ordered,
+      allowFocus: true,
+    });
+  }
+  assert.deepEqual(calls, []);
+});
+
+nodeTest("malformed and unsupported OCR refs refuse the entire batch before dispatch", async () => {
+  const { session, calls } = fixture({});
+  const ref = { ocr: "Continue" };
+  const click = { type: "click", ref };
+  for (const invalid of [
+    { type: "click", ref: { ocr: "" } },
+    { type: "click", ref: { ocr: true } },
+    { type: "click", ref: { ...ref, role: "AXButton" } },
+    { type: "click", ref: { ...ref, text: "Continue" } },
+    { type: "click", ref: { ...ref, matchMode: "regex" } },
+    { type: "click", ref: { ...ref, childRole: "AXWindow" } },
+    { ...click, x: 0 },
+    { ...click, y: 0 },
+    { type: "press", ref },
+    { type: "key", ref, key: "return" },
+    { type: "replace_text", ref, oldText: "a", newText: "b" },
+    { type: "drag", fromRef: ref, toX: 4, toY: 5 },
+  ]) {
+    const result = assertStructured(
+      await session.callTool("macuse_act", {
+        windowId: 7,
+        actions: [click, invalid],
+      }),
+    );
+    assert.equal(result.outcome, "not_dispatched", JSON.stringify(invalid));
+    assert.match(result.error?.message ?? "", /actions(?:\/1|\[1\])/u);
+  }
+  for (const params of [{ action: click }, { displayId: 1, action: click }]) {
+    const result = assertStructured(await session.callTool("macuse_act", params));
+    assert.equal(result.outcome, "not_dispatched");
+    assert.match(result.error?.message ?? "", /windowId/u);
+  }
+  assert.deepEqual(calls, []);
+});
 
 nodeTest(
   "invalid selectors, missing snapshots and malformed edits fail before any step",

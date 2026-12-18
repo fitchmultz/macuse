@@ -274,20 +274,6 @@ extension CGRect {
     return local.isMeasurable ? local : nil
   }
 }
-enum TextMatchMode: String {
-  case contains, exact, prefix
-
-  init(_ raw: Any?) throws {
-    guard let raw else {
-      self = .contains
-      return
-    }
-    guard let value = raw as? String, let mode = Self(rawValue: value) else {
-      throw RPCError(.invalidArgument, "matchMode must be contains, exact, or prefix.")
-    }
-    self = mode
-  }
-}
 
 func matchesText(
   _ candidates: [String?], query: String, mode: TextMatchMode, caseSensitive: Bool = false

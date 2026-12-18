@@ -237,6 +237,21 @@ func isSecureAXRole(_ role: String?, _ subrole: String?) -> Bool {
   return [role, subrole].compactMap { $0 }.contains { secure.contains($0) }
 }
 
+enum TextMatchMode: String {
+  case contains, exact, prefix
+
+  init(_ raw: Any?) throws {
+    guard let raw else {
+      self = .contains
+      return
+    }
+    guard let value = raw as? String, let mode = Self(rawValue: value) else {
+      throw RPCError(.invalidArgument, "matchMode must be contains, exact, or prefix.")
+    }
+    self = mode
+  }
+}
+
 enum ErrorCode: String {
   case permissionDenied = "permission_denied"
   case ambiguousTarget = "ambiguous_target"

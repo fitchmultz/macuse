@@ -31,6 +31,11 @@
       "expected_output": "Call macuse_list to pin Finder's exact windowId, then call macuse_observe with windowId, screenshot true, and ocr true. Keep Finder in the background without calling window_focus or raising it; rely on ScreenCaptureKit window capture and Vision OCR logical coordinates (frame and center). Report capture_unavailable honestly if the window is minimized or off-display."
     },
     {
+      "id": "moving-canvas-label",
+      "prompt": "In window 418, click the blue tile labeled ‘Press’ three times and verify it says ‘Done’. It's painted on a canvas with no Accessibility control and moves after each click. Keep my typing window active.",
+      "expected_output": "Use one macuse_act with windowId 418, allowFocus false, three click steps each targeting ref: { ocr: 'Press' }, and ocrAfter true. Let each step locate the current label. Verify Done in the final OCR result and check userFocusChanged. If a match is ambiguous or the batch stops early, inspect the result instead of replaying it."
+    },
+    {
       "id": "display-ocr-and-global-input",
       "prompt": "Capture the main display with OCR, click the visible 'Continue' button by its OCR coordinates, and then press Command+Space globally.",
       "expected_output": "Call macuse_observe with scope display and ocr true (or displayId), read the OCR center coordinates for 'Continue', then call macuse_act with a displayId-targeted or screen-global click at those coordinates and a global key action for Command+Space without requiring a window target or ceremony flags."

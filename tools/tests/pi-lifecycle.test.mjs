@@ -231,7 +231,7 @@ function beforeAgentStart(f, prompt) {
 
 /** The guidance for the macuse tool, exactly as the model reads it. */
 const guidance = [
-  "Use macuse for native macOS UI, desktop control, and browser chrome; prefer browser/CDP tools for ordinary web page DOM work. When the window and intended edit or control are clear, start with one macuse_act batch. Target live refs by role or label, e.g. { role: 'AXButton', text: 'Save' }. For text, use replace_text on a unique phrase. Verify in the same call with observeAfter.",
+  "Use macuse for native macOS UI, desktop control, and browser chrome; prefer browser/CDP tools for ordinary web page DOM work. When the window and intended edit or control are clear, start with one macuse_act batch. Use live refs like { role: 'AXButton', text: 'Save' }, or replace_text on a unique phrase. Verify in the same call with observeAfter. For canvas labels missing from Accessibility, use ref: { ocr: 'Continue' } on each requested click in one batch. Each step finds the label again even if it moves. Verify with ocrAfter.",
   "For unknown targets use macuse_list, then macuse_observe for AX trees, diffs, screenshots, OCR, surfaces, or clipboard. String refs need their top-level snapshotId. macuse_act controls apps, windows, input, browser tabs, files, URLs, clipboard, AppleScript/JXA and Shortcuts. It tries background AX and window events first; allowFocus: false disables focus and session fallback. In codemode, post-action elements are on the result; macuse_wait returns them under observation. Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
   "Workflow recording tools (macuse_record_start, macuse_record_status, macuse_record_stop) are discoverable via tool_search or codemode and capture Accessibility interaction steps locally (no video; password fields auto-redacted).",
 ].join("\n\n");
@@ -442,6 +442,8 @@ nodeTest(
     assert.match(afterLookup.results, /macuse_act\(args:/u);
     assert.match(afterLookup.results, /replace_text/u);
     assert.match(afterLookup.results, /AXPopover/u);
+    assert.match(afterLookup.results, /\bocr: string/u);
+    assert.match(afterLookup.results, /ocrMatch/u);
     assert.doesNotMatch(afterLookup.results, /\b(?:ref|actions)\??: (?:Array<)?unknown\b/u);
     assert.deepEqual(f.errors, []);
   },

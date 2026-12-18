@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Click a visible label even when the app exposes no Accessibility control. Use `ref: { ocr: "Continue" }` on a window pointer action. Macuse waits for a unique match and looks again for each step, so a moving target needs no saved coordinates. This uses Screen Recording.
 - Find a control by role or label as each action runs, including controls in sheets and popovers opened by earlier steps. Use `replace_text` to change a unique phrase in place without computing offsets.
 - Let automatic clicks and text input use Accessibility on inactive controls where supported. `userFocusChanged` reports whether the foreground app, window or keyboard target changed, separately from background window changes.
 - Wait for a launching app to respond and find the requested window by title even when another document is open.
