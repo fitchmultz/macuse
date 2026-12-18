@@ -2055,10 +2055,13 @@ import Carbon.HIToolbox
   }
 
   @MainActor private static func checkVisualDrags() async throws {
-    func window(_ id: CGWindowID) -> NativeWindow {
-      NativeWindow(
+    func window(_ id: CGWindowID, width: CGFloat = 500) -> NativeWindow {
+      let cg = CGEntry(
+        id: id, pid: getpid(), frame: CGRect(x: 300, y: 200, width: width, height: 400),
+        layer: 0, zOrder: nil, onScreen: true, name: nil)
+      return NativeWindow(
         app: NativeApp(pid: getpid()), birth: "fixture", el: AXUIElementCreateApplication(getpid()),
-        id: id, cg: nil, role: kAXWindowRole, title: nil, document: nil,
+        id: id, cg: cg, role: kAXWindowRole, title: nil, document: nil,
         frame: CGRect(x: 300, y: 200, width: 500, height: 400), minimized: false,
         focused: false, main: true, parentWindowId: nil, parentEl: nil)
     }
@@ -2070,9 +2073,11 @@ import Carbon.HIToolbox
     let drop = OCRQuery(text: "Drop", sameRowAs: "Staging", sameColumnAs: "Ready")
     let deadline = ContinuousClock.now + .seconds(10)
     var frames = [CGWindowID]()
+    var current = source
     func attempt(_ destination: NativeWindow, _ lines: [OCRMatch]) async throws -> (OCRMatch, OCRMatch)? {
       try await LiveDrag.visualPair(
-        from: source, query: card, to: destination, destination: drop, deadline: deadline
+        from: source, query: card, to: destination, destination: drop, deadline: deadline,
+        checkPresentation: { try validateOCRFrame(current, $0) }
       ) { window in
         frames.append(window.id!)
         return OCRPage(lines: lines)
@@ -2086,6 +2091,16 @@ import Carbon.HIToolbox
     precondition(pair.0.frame.minX == 113 && pair.1.frame.minX == 201 && frames == [7, 7])
     _ = try await attempt(other, next)
     precondition(frames == [7, 7, 7, 8])
+    current = window(7, width: 497)
+    do {
+      _ = try await attempt(other, next)
+      preconditionFailure("Used a source that moved while capturing the destination")
+    } catch is OCRFrameChanged {}
+    current = source
+    let moved = headers + [line("Card", 105), line("Drop", 217)]
+    let fresh = try await attempt(other, moved)!
+    precondition(frames.suffix(4) == [7, 8, 7, 8])
+    precondition(fresh.0.frame.minX == 105 && fresh.1.frame.minX == 217)
     let late = try await LiveDrag.visualPair(
       from: source, query: card, to: other, destination: drop, deadline: .now
     ) { window in

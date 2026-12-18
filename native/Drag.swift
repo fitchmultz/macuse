@@ -72,6 +72,7 @@ struct LiveDrag {
   @MainActor static func visualPair(
     from: NativeWindow, query: OCRQuery, to: NativeWindow, destination: OCRQuery,
     deadline: ContinuousClock.Instant,
+    checkPresentation: @MainActor (NativeWindow) async throws -> Void = { try await checkOCRPresentation($0) },
     capture: @MainActor (NativeWindow) async throws -> OCRPage = { try await ocrPage(in: $0) }
   ) async throws -> (from: OCRMatch, to: OCRMatch)? {
     let page = try await capture(from)
@@ -79,12 +80,12 @@ struct LiveDrag {
     guard ContinuousClock.now < deadline else { return nil }
     let other: OCRPage
     if sameWindow(from, to) {
-      guard sameOCRWindow(from, to) else {
-        throw RPCError(.targetChanged, "Drag window changed between OCR targets.")
-      }
+      try validateOCRFrame(to, from)
       other = page
     } else {
       other = try await capture(to)
+      // The source can animate while Vision reads the other window.
+      try await checkPresentation(from)
     }
     return try await ScreenshotRaster.process {
       let first = try page.uniqueMatch(query)
@@ -128,6 +129,7 @@ struct LiveDrag {
       let other = to.selector, case .ocr(let second) = other.query
     {
       var paired: ResolvedDrag.Endpoint?
+      var destinationPin: OCRPin?
       let hit = try await ref.resolve(target: target, pinned: pinned, prior: prior, deadline: deadline) {
         base, window, query in
         if (id == nil || id == base.id), ref.childRole == other.childRole {
@@ -140,10 +142,17 @@ struct LiveDrag {
           return pair.from
         }
         var first: OCRMatch?
+        // Only the outer lookup retries presentation changes. Otherwise the
+        // nested loop would keep recapturing against the old source frame.
         let result = try await other.resolve(
-          target: params(base, destination: true), pinned: id == nil ? base : nil,
-          prior: otherSnapshot, deadline: deadline
-        ) { _, otherWindow, second in
+          target: params(base, destination: true), pinned: destinationPin?.parent ?? (id == nil ? base : nil),
+          prior: otherSnapshot, deadline: deadline, retryOCRFrame: false
+        ) { parent, otherWindow, second in
+          if let pin = destinationPin {
+            try pin.validate(parent: parent, window: otherWindow)
+          } else {
+            destinationPin = OCRPin(parent: parent, window: otherWindow)
+          }
           let pair = try await Self.visualPair(
             from: window, query: query, to: otherWindow, destination: second, deadline: deadline)
           first = pair?.from
