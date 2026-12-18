@@ -122,7 +122,7 @@ struct ScreenshotRaster {
         x: logicalRect.minX + r.minX * logicalRect.width,
         y: logicalRect.minY + (1 - r.maxY) * logicalRect.height,
         width: r.width * logicalRect.width, height: r.height * logicalRect.height)
-      matches.append(OCRMatch(text: query ?? line, confidence: text.confidence, frame: frame))
+      matches.append(OCRMatch(text: line, confidence: text.confidence, frame: frame))
     }
     return matches
   }

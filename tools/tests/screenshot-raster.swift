@@ -113,6 +113,7 @@ import ImageIO
     // Subword matches must hit the first and last words, never "Review" in the middle.
     let launch = try await raster.ocrMatch(text: "Laun", mode: .prefix)!
     let archive = try await raster.ocrMatch(text: "chive", mode: .contains)!
+    precondition(launch.text == "Launch Review Archive" && archive.text == "Launch Review Archive")
     precondition((120...180).contains(launch.frame.midX) && (245...310).contains(archive.frame.midX))
     precondition((228...238).contains(launch.frame.midY) && (228...238).contains(archive.frame.midY))
     for (text, mode) in [
