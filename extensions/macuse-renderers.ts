@@ -13,16 +13,21 @@ import {
   clipInline,
   clipLiteralInline,
   countImageBlocks,
+  dragLabel,
   extractMacuseMeta,
   extractTextBlocks,
+  isOcrCondition,
   isRecord,
   numberField,
+  ocrReceipt,
   recordField,
   resetContainer,
   sanitizeInlineText,
+  selectorLabel,
   stringField,
   styleOutputBlocks,
   type RenderContext,
+  withinLabel,
 } from "./macuse-render-utils.ts";
 
 type Evidence = Record<string, unknown>;
@@ -78,22 +83,6 @@ const readRowsLabel = (action: Evidence | undefined): string => {
   return `read_rows (${action.rows.length} of ${total} row${total === 1 ? "" : "s"}${width})`;
 };
 
-const selectorLabel = (selector: Evidence | undefined): string => {
-  const text = stringField(selector, "text");
-  const mode = stringField(selector, "matchMode") ?? "exact";
-  return [
-    clipInline(stringField(selector, "role") ?? "", 24),
-    text === undefined ? "" : `${mode}:${JSON.stringify(clipLiteralInline(text))}`,
-  ]
-    .filter(Boolean)
-    .join(" ");
-};
-
-const withinLabel = (selector: Evidence | undefined): string => {
-  const scope = selectorLabel(recordField(selector, "within"));
-  return scope === "" ? "" : `in ${scope}`;
-};
-
 const rowSelectionLabel = (rows: unknown[]): string => {
   const shown: Evidence[] = [];
   for (const row of rows) {
@@ -117,14 +106,26 @@ const rowSelectionLabel = (rows: unknown[]): string => {
 };
 
 const actionContext = (action: Evidence | undefined): string => {
-  const type = action?.type;
+  if (action === undefined) {
+    return "";
+  }
+  if (action.type === "drag") {
+    return dragLabel(action);
+  }
   const ref = recordField(action, "ref");
+  if (ref?.ocr !== undefined) {
+    return selectorLabel(ref);
+  }
   const scope = withinLabel(ref);
-  if (type !== "read_rows" && type !== "select_rows") {
+  if (action.type !== "read_rows" && action.type !== "select_rows") {
     return scope === "" ? "" : `${selectorLabel(ref)} ${scope}`;
   }
   const target = stringField(action, "ref") ?? selectorLabel(ref);
-  if (type === "read_rows") {
+  return rowContext(action, target, scope);
+};
+
+const rowContext = (action: Evidence, target: string, scope: string): string => {
+  if (action.type === "read_rows") {
     const start = numberField(action, "start");
     const count = numberField(action, "count");
     return [
@@ -143,7 +144,7 @@ const actionContext = (action: Evidence | undefined): string => {
 const waitActionLabel = (action: Evidence | undefined): string => {
   const condition = recordField(action, "condition");
   if (condition !== undefined) {
-    return `wait ${waitCallLabel(action, { ...condition, text: undefined })}`;
+    return `wait ${waitCallLabel(action, condition, true)}`;
   }
   const elapsed = numberField(action, "elapsedMs");
   let label = "wait";
@@ -262,9 +263,12 @@ const observeOperation = (args: Evidence | undefined): string => {
   return [surfaceCallLabel(args), filter].filter(Boolean).join(" ");
 };
 
-const waitCallLabel = (args: Evidence | undefined, condition: Evidence): string => {
+const waitCallLabel = (args: Evidence | undefined, condition: Evidence, step = false): string => {
   const surface = surfaceCallLabel(args);
   const kind = stringField(condition, "kind");
+  if (isOcrCondition(condition)) {
+    return [kind, selectorLabel(condition)].join(" ");
+  }
   if (kind === "anyOf") {
     const count = arrayField(condition, "conditions").length;
     const summary = count > 0 ? `anyOf (${count} conditions)` : "anyOf";
@@ -285,7 +289,7 @@ const waitCallLabel = (args: Evidence | undefined, condition: Evidence): string 
     surface,
     kind,
     stringField(condition, "role"),
-    queryCallLabel(stringField(condition, "text"), stringField(condition, "matchMode")),
+    step ? "" : queryCallLabel(stringField(condition, "text"), stringField(condition, "matchMode")),
     withinLabel(condition),
   ]
     .filter(Boolean)
@@ -341,10 +345,12 @@ const matchedConditionLabel = (meta: Evidence): string => {
   if (matchedIndex === undefined) {
     return "✓ condition met";
   }
-  const kind = stringField(recordField(meta, "matchedCondition"), "kind");
+  const condition = recordField(meta, "matchedCondition");
+  const kind = stringField(condition, "kind");
+  const target = isOcrCondition(condition) ? ` ${clipInline(selectorLabel(condition), 128)}` : "";
   return kind === undefined
     ? `✓ condition met · matched #${matchedIndex}`
-    : `✓ condition met · matched #${matchedIndex} (${kind})`;
+    : `✓ condition met · matched #${matchedIndex} (${kind})${target}`;
 };
 
 const failureLabel = (meta: Evidence, notDispatched: boolean): string => {
@@ -397,6 +403,7 @@ const mediaSummary = (meta: Evidence, imageCount: number): string[] => {
   const savedPath = stringField(recordField(meta, "savedImage"), "path");
   return [
     image === "" ? "" : `[${image}]`,
+    ocrReceipt(meta),
     Array.isArray(ocr) ? `[OCR: ${ocr.length} lines]` : "",
     savedPath === undefined ? "" : `saved: ${clipInline(savedPath, 48)}`,
   ].filter(Boolean);
@@ -490,21 +497,36 @@ const resultHeader = (
     .join(" ");
 };
 
-const stepLine = (step: Evidence, theme: Theme, expanded: boolean, request: unknown): string => {
+const stepTarget = (step: Evidence, input: Evidence | undefined, batch: boolean): string => {
+  if (step.type !== "wait") {
+    return batch ? actionContext(input) : "";
+  }
+  const condition = recordField(input, "condition");
+  const index = numberField(step, "matchedIndex");
+  const branch = index === undefined ? undefined : arrayField(condition, "conditions")[index];
+  if (isRecord(branch) && isOcrCondition(branch)) {
+    return waitCallLabel(input, branch);
+  }
+  if (!batch || condition === undefined) {
+    return "";
+  }
+  return isOcrCondition(condition) ? waitCallLabel(input, condition) : withinLabel(condition);
+};
+
+const stepLine = (step: Evidence, theme: Theme, expanded: boolean, target: string): string => {
   const status = stringField(step, "status") ?? "status unavailable";
   const colors = { ok: "success", unknown: "warning" } as const;
   const color = status === "ok" || status === "unknown" ? colors[status] : "error";
   const action = actionLabel(step, "matchedPath") ?? "action";
-  const input = isRecord(request) ? request : undefined;
-  const target =
-    step.type === "wait" ? withinLabel(recordField(input, "condition")) : actionContext(input);
   const error = stringField(recordField(step, "error"), "message");
+  const receipt = ocrReceipt(step);
   return [
     theme.fg(
       "toolTitle",
       clipInline([action, target].filter(Boolean).join(" "), expanded ? 200 : 128),
     ),
     theme.fg(color, clipInline(status, 24)),
+    receipt === "" ? "" : theme.fg("muted", receipt),
     focusBadge(step, theme),
     error === undefined ? "" : theme.fg("error", clipInline(error, expanded ? 200 : 72)),
   ]
@@ -520,11 +542,14 @@ const stepPreview = (
 ): { text: string; omitted: number } => {
   const visible = expanded ? steps : steps.slice(-previewLines);
   const omitted = steps.length - visible.length;
-  const batch = isRecord(args) ? arrayField(args, "actions") : [];
+  const request = isRecord(args) ? args : undefined;
+  const batch = arrayField(request, "actions");
   const text = visible
-    .map((step, index) =>
-      stepLine(step, theme, expanded, batch.length > 1 ? batch[omitted + index] : undefined),
-    )
+    .map((step, index) => {
+      const action = batch[omitted + index] ?? recordField(request, "action");
+      const target = stepTarget(step, isRecord(action) ? action : undefined, batch.length > 1);
+      return stepLine(step, theme, expanded, target);
+    })
     .join("\n");
   return { text, omitted };
 };
@@ -605,6 +630,8 @@ const expandedFooter = (evidence: Evidence): string => {
   const within = recordField(matched, "within");
   if (within !== undefined) {
     preview.matchedCondition = { ...matched, within: selectorLabel(within) };
+  } else if (matched !== undefined && isOcrCondition(matched)) {
+    preview.matchedCondition = waitCallLabel(undefined, matched);
   }
   if (Array.isArray(evidence.steps)) {
     preview.steps = evidence.steps.map((step: unknown) => {
