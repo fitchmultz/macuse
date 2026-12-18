@@ -179,7 +179,7 @@ struct WaitProbe {
 func surfaceWaitProbe(
   _ scope: SurfaceScope, target: Object, branches: [ResolvedWaitBranch],
   deadline: ContinuousClock.Instant?,
-  now: () -> ContinuousClock.Instant = { ContinuousClock.now },
+  now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
   scanSurface: (SurfaceScope, Object, ContinuousClock.Instant?) throws -> SurfaceObservation =
     scanSurface
 ) throws -> WaitProbe {
@@ -206,7 +206,8 @@ func surfaceWaitProbe(
         }
       }
       if refWinner == nil {
-        let match = try expected.evaluate(branch.predicate, pidFilter: pidFilter)
+        let match = try expected.evaluate(
+          branch.predicate, pidFilter: pidFilter, deadline: deadline, now: now)
         let ok = match.satisfiesRef(branch.predicate)
         for reason in match.truncatedReasons { probe.recordTruncation(reason) }
         if let deadline, now() >= deadline {
@@ -613,7 +614,8 @@ struct WindowWaitState {
       if let w = base {
         if let expected = branch.expected {
           let match = try await AXWorker.run {
-            try expected.evaluate(branch.predicate, window: w, readAttributes: readRefAttributes)
+            try expected.evaluate(
+              branch.predicate, window: w, deadline: deadline, now: now, readAttributes: readRefAttributes)
           }
           let ok = match.satisfiesRef(branch.predicate)
           for reason in match.truncatedReasons { truncation.record(reason) }

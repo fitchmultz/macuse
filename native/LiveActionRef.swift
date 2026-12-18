@@ -52,6 +52,10 @@ struct LiveActionRef {
   let query: Query
   let childRole: String?
   let enabledRequired: Bool
+  var within: AXWithin? {
+    if case .element(let predicate) = query { return predicate.within }
+    return nil
+  }
 
   init?(_ action: Object) throws {
     if action["fromRef"] is Object || action["toRef"] is Object {
@@ -81,8 +85,11 @@ struct LiveActionRef {
       query = .ocr(text, try TextMatchMode(ref["matchMode"] ?? "exact"))
       return
     }
+    if ref["within"] != nil && (action["x"] != nil || action["y"] != nil) {
+      throw RPCError(.invalidArgument, "Use a scoped ref instead of coordinates.")
+    }
     guard kind != "drag",
-      ref.keys.allSatisfy({ ["text", "role", "matchMode", "childRole"].contains($0) }),
+      ref.keys.allSatisfy({ ["text", "role", "matchMode", "childRole", "within"].contains($0) }),
       ref["role"] != nil || ref["text"] != nil
     else { throw RPCError(.invalidArgument, "A live ref needs role or text on a single-element action.") }
     for key in ["role", "text"] where ref[key] != nil {
@@ -106,30 +113,33 @@ struct LiveActionRef {
     case .outerTable: guard isAXTableRole(role) else { return false }
     case .ocr: return false
     }
-    try attrs.checkSelectorMetadata(kAXSubroleAttribute)
-    if case .element(let predicate) = query, predicate.text != nil {
-      let readValue = attrs.canReadValue
-      var keys = AXBatch.textLabels
-      if readValue { keys.append(kAXValueAttribute) }
-      attrs.read(keys)
-      for key in AXBatch.textLabels { try attrs.checkSelectorMetadata(key) }
-      if readValue { _ = try attrs.checked(kAXValueAttribute) }
-      guard predicate.matches(
-        title: attrs[kAXTitleAttribute] as? String, desc: attrs.description,
-        id: attrs[kAXIdentifierAttribute] as? String, value: readValue ? attrs.scalar : nil,
-        enabled: nil)
+    if case .element(let predicate) = query, let text = predicate.text {
+      guard try matchesText(
+        attrs.selectorText(), query: text, mode: predicate.matchMode, caseSensitive: true)
       else { return false }
+    } else {
+      try attrs.checkSelectorMetadata(kAXSubroleAttribute)
     }
     attrs.read([kAXEnabledAttribute])
     _ = try attrs.checked(kAXEnabledAttribute)
     return true
   }
 
-  func recheck(_ attrs: inout AXBatch) throws {
+  func recheck(
+    _ attrs: inout AXBatch, root: AXUIElement? = nil, deadline: ContinuousClock.Instant? = nil,
+    readAttributes: @escaping (AXUIElement, [String]) -> AXBatch = AXBatch.init
+  ) throws {
     // Only the candidate is replaceable. Let the existing lookup loop repeat
     // the entire uniqueness scan; window and snapshot checks remain terminal.
     do {
       if try matches(&attrs), !enabledRequired || attrs[kAXEnabledAttribute] as? Bool != false {
+        if let within {
+          guard let root else { throw RPCError(.targetChanged, "Missing scope root.") }
+          var scan = AXScopeScan(root: root, deadline: deadline, readAttributes: readAttributes)
+          guard try scan.matches(within, element: attrs.el) else {
+            throw RPCError(.targetNotFound, "Enclosing element changed during lookup.")
+          }
+        }
         return
       }
     } catch let error as RPCError where error.axError == .invalidUIElement {}
@@ -216,7 +226,7 @@ struct LiveActionRef {
               childRole == nil || current.parentEl == base.el
             else { throw RPCError(.targetChanged, "Window changed during live ref lookup.") }
             try WindowSnapshot.validateElement(
-              match, current, enabledRequired: enabledRequired, selector: self)
+              match, current, enabledRequired: enabledRequired, selector: self, deadline: deadline)
             return current
           }
           try Task.checkCancellation()
