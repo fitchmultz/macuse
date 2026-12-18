@@ -478,6 +478,7 @@ private func windowInventory(
 
 @MainActor func list(_ p: Object) async throws -> Object {
   let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(p))
+  let query = try ListQuery(p)
   let discovery = Discovery()
   let kind = p["kind"] as? String
   let singleTarget = p["app"] != nil || p["pid"] != nil
@@ -568,6 +569,7 @@ private func windowInventory(
     }
   }
   if try p.flag("includeDisplays", kind == "displays") { result["displays"] = listDisplays() }
+  query?.apply(to: &result)
   return result
 }
 

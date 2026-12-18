@@ -650,6 +650,50 @@ func windowTitleSelector(_ target: Object) throws -> WindowTitleMatch? {
   return { matchesText([$0], query: title, mode: mode, caseSensitive: true) }
 }
 
+struct ListQuery {
+  private let query: String, mode: TextMatchMode
+
+  init?(_ p: Object) throws {
+    guard p["query"] != nil else {
+      if p["matchMode"] != nil { throw RPCError(.invalidArgument, "matchMode requires query.") }
+      return nil
+    }
+    query = try p.string("query")
+    guard !query.isEmpty else { throw RPCError(.invalidArgument, "query must not be empty.") }
+    mode = try TextMatchMode(p["matchMode"])
+  }
+
+  private func matches(_ record: Object, _ fields: String...) -> Bool {
+    matchesText(fields.map { record[$0] as? String }, query: query, mode: mode)
+  }
+
+  // Filter the completed inventory, never the apps used for AX discovery or permission checks.
+  func apply(to result: inout Object) {
+    if let apps = result["apps"] as? [Object] {
+      result["apps"] = apps.filter { matches($0, "name", "bundleId") }
+    }
+    if let windows = result["windows"] as? [Object] {
+      result["windows"] = windows.compactMap(matchingWindow)
+    }
+  }
+
+  private func matchingWindow(_ window: Object) -> Object? {
+    if matches(window, "appName", "bundleId", "title", "document") { return window }
+    guard var browser = window["browser"] as? Object, let tabs = browser["tabs"] as? [Object]
+    else { return nil }
+    // AX can expose the active URL through the web area but not on the tab itself.
+    let activeMatch = matches(browser, "url")
+    let matching = tabs.filter {
+      matches($0, "title", "url") || (activeMatch && $0["selected"] as? Bool == true)
+    }
+    guard activeMatch || !matching.isEmpty else { return nil }
+    browser["tabs"] = matching
+    var record = window
+    record["browser"] = browser
+    return record
+  }
+}
+
 /// Per-request inventory. AX work never runs while the inventory lock is held.
 final class Discovery {
   private let lock = NSLock()

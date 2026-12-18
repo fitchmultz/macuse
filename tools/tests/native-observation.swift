@@ -11,6 +11,7 @@ import Carbon.HIToolbox
     try await checkShortcutCancellation()
     checkDisplayRects()
     checkWindowVisibility()
+    try checkListQuery()
     try checkInactiveWindowHandles()
     checkFocusSampling()
     checkAXLines()
@@ -444,6 +445,68 @@ import Carbon.HIToolbox
     let combined = discovery.cgOnlyWindows(
       apps: [app], existingWindowIds: [8, 17], includeOffSpace: true, unavailablePids: [pid])
     precondition(combined.map { $0["windowId"] as? CGWindowID } == [1, 2, 12])
+  }
+
+  private static func checkListQuery() throws {
+    let app: Object = ["name": "Navigator", "bundleId": "com.example.Web"]
+    let other: Object = ["name": "Editor", "path": "/Navigator/Editor.app"]
+    let first: Object = ["index": 1, "title": "News", "url": "https://news.test", "selected": true]
+    let second: Object = [
+      "index": 2, "tabId": "52", "title": "Release Notes", "url": "https://docs.test",
+      "selected": false,
+    ]
+    func browserWindow(_ tabs: [Object]) -> Object {
+      [
+        "windowId": 14, "appName": "Navigator", "bundleId": "com.example.Web", "title": "Home",
+        "browser": [
+          "source": "applescript", "tabs": tabs, "url": "https://news.test", "mode": "normal",
+        ] as Object,
+      ]
+    }
+    let web = browserWindow([first, second])
+    let doc: Object = ["appName": "Editor", "title": NSNull(), "document": "file:///Plan.txt"]
+    let cg: Object = ["appName": "Editor", "title": "Home Office", "axAccessible": false]
+    let apps = [app, other], windows = [web, doc, cg]
+    let diagnostics: Object = [
+      "permissions": ["accessibility": true], "unavailable": [["pid": 12]], "displays": [["id": 6]],
+    ]
+    func check(_ params: Object, _ expectedApps: [Object], _ expectedWindows: [Object]) throws {
+      var result = diagnostics, expected = diagnostics
+      result["apps"] = apps
+      result["windows"] = windows
+      expected["apps"] = expectedApps
+      expected["windows"] = expectedWindows
+      try ListQuery(params)?.apply(to: &result)
+      precondition(NSDictionary(dictionary: result).isEqual(to: expected))
+    }
+    try check([:], apps, windows)
+    try check(["query": "VIGat"], [app], [web])
+    try check(["query": "com.example.web", "matchMode": "exact"], [app], [web])
+    try check(["query": "HOME", "matchMode": "prefix"], [], [web, cg])
+    try check(["query": "home", "matchMode": "exact"], [], [web])
+    try check(["query": "plan.txt"], [], [doc])
+    try check(["query": "release", "matchMode": "prefix"], [], [browserWindow([second])])
+    try check(["query": "docs.test"], [], [browserWindow([second])])
+    try check(["query": "https://news.test", "matchMode": "exact"], [], [browserWindow([first])])
+    try check(["query": "notes", "matchMode": "prefix"], [], [])
+    try check(["query": "normal"], [], [])
+
+    // A partial AX scan may lack tab URLs and indices. Don't invent either or claim completeness.
+    let selected: Object = ["title": "Start", "selected": true, "url": NSNull()]
+    func fallback(_ tabs: [Object]) -> Object {
+      ["windows": [["browser": [
+        "source": "ax", "automationPermission": "denied", "truncated": true,
+        "url": "https://start.test", "tabs": tabs,
+      ] as Object] as Object]]
+    }
+    var result = fallback([selected, ["title": "Other"]])
+    try ListQuery(["query": "START.test"])?.apply(to: &result)
+    precondition(NSDictionary(dictionary: result).isEqual(to: fallback([selected])))
+    for invalid: Object in [
+      ["query": ""], ["query": 1], ["matchMode": "exact"], ["query": "a", "matchMode": "regex"],
+    ] {
+      expectInvalidArg({ _ = try ListQuery(invalid) }, "invalid list query")
+    }
   }
 
   private static func checkInactiveWindowHandles() throws {
