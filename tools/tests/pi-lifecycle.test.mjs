@@ -442,6 +442,8 @@ nodeTest(
     assert.match(afterLookup.results, /macuse_act\(args:/u);
     assert.match(afterLookup.results, /replace_text/u);
     assert.match(afterLookup.results, /AXPopover/u);
+    assert.match(afterLookup.results, /\bocr: string/u);
+    assert.match(afterLookup.results, /ocrMatch/u);
     assert.doesNotMatch(afterLookup.results, /\b(?:ref|actions)\??: (?:Array<)?unknown\b/u);
     assert.deepEqual(f.errors, []);
   },

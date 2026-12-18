@@ -89,7 +89,7 @@ To keep snapshots or an active recording across multiple CLI calls, run `node to
 
 Window observations with Accessibility enabled return `window.windowId` and a `snapshotId`. With a string reference like `ref: "e2"`, pass that `snapshotId` at the top level of `macuse_act`. Stale or mismatched references fail before dispatch. Image-only observations (`includeAx: false`) return no `snapshotId` or AX element references.
 
-For controls that appear during a batch, a live window selector such as `ref: { role: "AXButton", text: "Save" }` waits for the control at that step. See the [action example](../../skills/macuse/SKILL.md#core-loop).
+For controls that appear during a batch, prefer a live Accessibility selector such as `ref: { role: "AXButton", text: "Save" }`. If a label is visible only on screen, use `action: { type: "click", ref: { ocr: "Continue" } }`. This captures the target window and requires Screen Recording. Verify the result with `ocrAfter: true` or another observation; delivered input alone doesn't confirm the app responded. See the [action example](../../skills/macuse/SKILL.md#core-loop).
 
 By default, clients connect to a shared `MacuseHelper.app` Unix-socket daemon (set `MACUSE_ISOLATED_HELPER=1` for an isolated per-client process). After 5 minutes of client inactivity with no active recording, the client closes its socket cleanly and reconnects automatically on the next tool call (set `MACUSE_IDLE_TIMEOUT_MS` to customize, or `0` to disable). Call `macuse_reset({ restart: true })` to explicitly shut down and relaunch the helper.
 
