@@ -24,6 +24,7 @@ import Carbon.HIToolbox
     try checkTextMatchingAndFilters()
     try checkWaitPredicates()
     try await checkLiveActionRefs()
+    try await checkRecycledRows()
     try checkVisualPointers()
     try await checkLiveLookupTransitions()
     try checkOuterTableLookup()
@@ -1877,6 +1878,36 @@ import Carbon.HIToolbox
     }
     for kind in ["read_rows", "select_rows"] {
       expectInvalidArg({ _ = try LiveActionRef(["type": kind, "ref": ["ocr": "Staging"]]) }, kind)
+    }
+  }
+
+  @MainActor private static func checkRecycledRows() async throws {
+    let old = AXUIElementCreateApplication(1001)
+    let target = AXUIElementCreateApplication(1002)
+    var title = "Staging West"
+    let reader = AXTableRows(
+      table: AXUIElementCreateSystemWide(), count: { _ in 2 },
+      slice: { _, range in Array([old, target][range]) },
+      batch: { row, keys in
+        let fields: Object = [
+          kAXRoleAttribute: kAXRowRole, kAXTitleAttribute: row == old ? "Old" : title,
+        ]
+        var attrs = AXBatch(row, [])
+        let all = keys + [kAXValueAttribute]
+        attrs.merge(all, all.map { fields[$0] as CFTypeRef? ?? kCFNull! })
+        return attrs
+      })
+    let named = try reader.resolve([["text": "Staging", "matchMode": "prefix"]])
+    var writes = [AXUIElement]()
+    do {
+      try await toggleSelectedRows([(old, false), (target, true)], reader: reader, named: named) {
+        row, _, _ in
+        writes.append(row)
+        title = "Staging East"  // Deselecting recycles the same handle and slot.
+      }
+      preconditionFailure("Selected the replacement row")
+    } catch let error as RPCError {
+      precondition(error.code == .targetChanged && writes == [old])
     }
   }
 
