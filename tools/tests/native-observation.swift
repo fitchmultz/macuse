@@ -2319,15 +2319,19 @@ import Carbon.HIToolbox
     let moved = window(bounds, ax: bounds.offsetBy(dx: 5, dy: 0))
     let selector = try LiveActionRef(["type": "click", "ref": ["ocr": "Card"]])!
     var captures = 0
-    func lookup(during: NativeWindow, next: NativeWindow) async throws -> VisualPointer {
+    func lookup(
+      during: NativeWindow, next: NativeWindow, afterMiss: NativeWindow? = nil
+    ) async throws -> VisualPointer {
       captures = 0
+      var windows = [opening, next]
+      if let afterMiss { windows.append(afterMiss) }
       let result = try await selector.resolve(
         target: ["windowId": 7], pinned: nil, prior: nil, deadline: .now + .seconds(2),
-        resolveWindow: { params, _ in params["pid"] == nil ? opening : next }
+        resolveWindow: { _, _ in windows.removeFirst() }
       ) { _, window, query in
         captures += 1
         let hit = OCRMatch(text: "Card", confidence: 1, frame: CGRect(x: captures * 10, y: 0, width: 5, height: 5))
-        let page = OCRPage(lines: [hit])
+        let page = OCRPage(lines: captures == 2 && afterMiss != nil ? [] : [hit])
         try await checkOCRPresentation(window, current: { _ in during.cg }) { target in
           precondition(target["windowId"] as? CGWindowID == 7 && target["pid"] as? pid_t == pid)
           precondition(window.cg?.frame == opening.cg?.frame, "Stable frames need no extra AX lookup")
@@ -2343,6 +2347,9 @@ import Carbon.HIToolbox
     expectRPCError(.targetChanged, "Presentation changed after lookup") {
       try result.validate { _, _ in opening }
     }
+    // An ordinary miss leaves no point to protect. The next frame must use the new AX bounds.
+    let later = try await lookup(during: stable, next: stable, afterMiss: moved)
+    precondition(captures == 3 && later.match.frame.minX == 30 && sameOCRWindow(later.window, moved))
     for (during, next) in [(moved, stable), (stable, moved), (window(bounds, doc: "new"), stable)] {
       do {
         _ = try await lookup(during: during, next: next)

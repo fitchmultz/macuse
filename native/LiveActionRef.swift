@@ -1,8 +1,11 @@
 import AppKit
 
-func sameOCRTarget(_ live: NativeWindow, _ pinned: NativeWindow) -> Bool {
+private func sameOCRIdentity(_ live: NativeWindow, _ pinned: NativeWindow) -> Bool {
   sameWindow(live, pinned) && live.document == pinned.document && live.parentEl == pinned.parentEl
-    && live.frame == pinned.frame
+}
+
+private func sameOCRTarget(_ live: NativeWindow, _ pinned: NativeWindow) -> Bool {
+  sameOCRIdentity(live, pinned) && live.frame == pinned.frame
 }
 
 func sameOCRWindow(_ live: NativeWindow, _ pinned: NativeWindow) -> Bool {
@@ -27,8 +30,9 @@ func validateOCRFrame(_ live: NativeWindow, _ pinned: NativeWindow) throws {
 struct OCRPin {
   let parent, window: NativeWindow
 
-  func validate(parent: NativeWindow, window: NativeWindow) throws {
-    guard sameOCRTarget(parent, self.parent), sameOCRTarget(window, self.window) else {
+  func validate(parent: NativeWindow, window: NativeWindow, allowMovement: Bool = false) throws {
+    let matches = allowMovement ? sameOCRIdentity : sameOCRTarget
+    guard matches(parent, self.parent), matches(window, self.window) else {
       throw RPCError(.targetChanged, "Window, document or bounds changed between OCR attempts.")
     }
   }
@@ -231,7 +235,6 @@ struct LiveActionRef {
     resolveWindow: @escaping (Object, String?) throws -> NativeWindow = {
       try Discovery().resolveWindow($0, childRole: $1)
     },
-    retryOCRFrame: Bool = true,
     ocrLookup: (@MainActor (NativeWindow, NativeWindow, OCRQuery) async throws -> OCRMatch?)? = nil
   ) async throws -> (parent: NativeWindow, window: NativeWindow, match: Match) {
     let wake = AXWake()
@@ -280,14 +283,14 @@ struct LiveActionRef {
               let page = try await ocrPage(in: window)
               match = try await ScreenshotRaster.process { try page.uniqueMatch(query) }
             }
-          } catch is OCRFrameChanged where retryOCRFrame {
-            // For a pair, only the outer lookup can retry: both images must be discarded.
+          } catch is OCRFrameChanged {
             retryPin = OCRPin(parent: base, window: window)
             lookup.error = RPCError(.targetChanged, "Window bounds did not settle during OCR.")
             continue
           }
           try Task.checkCancellation()
           guard let match else {
+            retryPin = nil  // The frame was valid but unmatched. The next lookup can follow movement.
             lookup.error = RPCError(.targetNotFound, "No matching text in the window image.")
             continue  // Pixel changes don't require an AX notification.
           }
