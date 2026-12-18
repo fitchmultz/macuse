@@ -542,6 +542,7 @@ nodeTest("invalid scopes refuse standalone waits and whole batches before dispat
     { ...within, role: "" },
     { ...within, text: "" },
     { ...within, matchMode: "regex" },
+    { ...within, index: 0 },
     { ...within, within },
   ];
   const badConditions = [
@@ -2230,6 +2231,40 @@ nodeTest(
 );
 
 nodeTest(
+  "row selection forwards positions, checked labels and snapshot refs in request order",
+  async () => {
+    const { session, calls } = fixture({ dispatched: true });
+    const spec = toolByName.get("macuse_act");
+    assert.ok(spec);
+    const validate = validator.getValidator(spec.inputSchema);
+    const rowRefs = [{ index: 7, text: "Staging" }, { index: 0 }];
+    for (const input of [
+      { pid: 42, actions: [{ type: "select_rows", rowRefs }] },
+      {
+        snapshotId: "s",
+        actions: [
+          {
+            type: "select_rows",
+            ref: "e1",
+            rowRefs: [
+              "e4",
+              ...rowRefs,
+              { text: "Prod" },
+              { index: 3, text: "Dev", matchMode: "prefix" },
+            ],
+          },
+        ],
+      },
+    ]) {
+      assert.equal(validate(input).valid, true);
+      const result = await session.callTool("macuse_act", input);
+      assert.equal(result.isError, false);
+      assert.deepEqual(calls.at(-1), { method: "act", params: { ...actionDefaults, ...input } });
+    }
+  },
+);
+
+nodeTest(
   "invalid table reads and row selectors refuse the batch before the first mutation",
   async () => {
     const { session, calls } = fixture({});
@@ -2250,6 +2285,13 @@ nodeTest(
       ...[
         null,
         {},
+        { index: -1 },
+        { index: 1.5 },
+        { index: "0" },
+        { index: 0, matchMode: "exact" },
+        { index: 0, text: "" },
+        { index: 0, text: "Staging", matchMode: "regex" },
+        { index: -1, text: "Staging" },
         { role: "AXRow" },
         { text: "" },
         { text: "A", role: "AXRow" },
@@ -2267,6 +2309,7 @@ nodeTest(
       { ...read, ref: "e1" },
       { ...select, ref: "e1" },
       { type: "select_rows", rowRefs: ["e2"] },
+      { type: "select_rows", rowRefs: [{ index: 0 }, "e2"] },
       { ...select, rowRefs: [...select.rowRefs, "e2"] },
     ]) {
       const result = await session.callTool("macuse_act", { windowId: 7, actions: [first, step] });

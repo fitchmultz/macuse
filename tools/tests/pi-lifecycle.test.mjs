@@ -99,6 +99,7 @@ const {
   fauxToolCall,
   getCurrentSystemMessage,
   getCurrentSystemPrompt,
+  validateToolArguments,
 } = await loadAi();
 /** @typedef {ReturnType<typeof fauxProvider>} ScriptedProvider */
 /** @type {string[]} */
@@ -460,7 +461,7 @@ nodeTest(
       'type: "read_text"; ref: string | AXSelector',
       'type: "replace_text"; ref: string | AXSelector; oldText: string; newText: string',
       'type: "read_rows"; ref?: string | AXSelector; start?: number; count?: number',
-      'type: "select_rows"; ref?: string | AXSelector; rowRefs: (string | { text: string; matchMode?: "exact" | "prefix" | "contains" })[]',
+      'type: "select_rows"; ref?: string | AXSelector; rowRefs: (string | { index: number } | { index?: number; text: string; matchMode?: "exact" | "prefix" | "contains" })[]',
       "action?: Macuse_wait | Macuse_read_text",
       "actions?: (Macuse_wait | Macuse_read_text",
       "ref?: string; snapshotId?: string; within?: AXScope; conditions?:",
@@ -481,6 +482,17 @@ nodeTest(
     assert.deepEqual(f.errors, []);
   },
 );
+
+nodeTest("Pi must not round a fractional row index into a different selection", () => {
+  const act = primaryTools.find((tool) => tool.name === "macuse_act");
+  assert.ok(act);
+  const tool = { ...act, parameters: act.inputSchema };
+  for (const row of [{ index: 1.5 }, { index: -0.5, text: "Staging" }]) {
+    const action = { type: "select_rows", rowRefs: [row] };
+    const call = fauxToolCall(tool.name, { windowId: 7, action });
+    assert.throws(() => validateToolArguments(tool, call), /rowRefs/u);
+  }
+});
 
 nodeTest("Pi codemode displays macuse images and receives structured errors", mac, async (t) => {
   const start = methods.length;
