@@ -150,7 +150,7 @@ nodeTest(
       frame({
         id: (await malformed.next()).id,
         browser: "Brave",
-        tabs: [{ ...tab, tabId: null }],
+        tabs: [{ ...tab, index: 0 }],
       }),
     );
     await lost.next();
@@ -171,6 +171,12 @@ nodeTest(
     assert.equal(failures.get(malformed.browserId)?.code, "action_failed");
     assert.equal(failures.get(lost.browserId)?.code, "action_failed");
     assert.equal(failures.get(stalled.browserId)?.code, "timeout");
+
+    const caller = new AbortController();
+    const cancelled = listBrowsers({}, caller.signal);
+    await stalled.next();
+    caller.abort(new DOMException("Caller deadline", "TimeoutError"));
+    await assert.rejects(cancelled, { name: "TimeoutError", message: "Caller deadline" });
   },
 );
 
