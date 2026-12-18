@@ -1,7 +1,8 @@
 /**
  * @typedef {{ref?:string, css?:string, role?:string, name?:string, text?:string}} Target
  * @typedef {{type:"page_read", format?:"controls"|"links"|"rows"|"frames"|"text", css?:string,
- *   query?:string, start?:number, count?:number}} ReadStep
+ *   query?:string, start?:number, count?:number, replyBytes?:number}} ReadStep
+ * @typedef {{url:string, title:string}} Page
  * @typedef {{type:"page_wait", target?:Target, text?:string, url?:string, state?:"present"|"absent",
  *   timeoutMs?:number}} WaitStep
  * @typedef {{type:"page_click", target:Target} | {type:"page_check", target:Target, checked:boolean}
@@ -536,15 +537,17 @@ export function runPage(step) {
     return parts.join("\n");
   }
 
-  /** @param {ReadStep} request */
-  function read(request) {
+  const defaultUnits = 12_000;
+
+  /** @param {ReadStep} request @param {Page} page */
+  function read(request, page) {
     const roots =
       request.css === undefined
         ? [doc.querySelector("body") ?? doc.documentElement]
         : Array.from(select(doc, request.css)).filter(visible);
-    const start = request.start ?? 0;
     const query = normalize(request.query ?? "").toLowerCase();
     if (request.format === "text") {
+      const start = request.start ?? 0;
       let text = textOf(roots);
       if (query !== "") {
         text = text
@@ -552,10 +555,25 @@ export function runPage(step) {
           .filter((line) => normalize(line).toLowerCase().includes(query))
           .join("\n");
       }
-      const end = start + (request.count ?? 12_000);
-      return { text: text.slice(start, end), total: text.length, hasMore: end < text.length };
+      const end = start + (request.count ?? defaultUnits);
+      const result = {
+        ...page,
+        text: text.slice(start, end),
+        total: text.length,
+        hasMore: end < text.length,
+      };
+      if (
+        request.replyBytes !== undefined &&
+        new TextEncoder().encode(JSON.stringify(result)).byteLength > request.replyBytes
+      ) {
+        throw new PageError(
+          "action_failed",
+          "Text exceeds the browser reply limit. Request a smaller count and advance start.",
+        );
+      }
+      return result;
     }
-    return readItems(roots, request, query, start);
+    return readItems(roots, request, query, page);
   }
 
   /** @param {Element[]} roots @param {ReadStep["format"]} format */
@@ -581,26 +599,80 @@ export function runPage(step) {
       .some((part) => typeof part === "string" && normalize(part).toLowerCase().includes(query));
   }
 
-  /** @param {Element[]} roots @param {ReadStep} request @param {string} query @param {number} start */
-  function readItems(roots, request, query, start) {
-    const count = request.count ?? 50;
+  /**
+   * Measure the empty page once, then each complete JSON record once. The wire
+   * limit is UTF-8 bytes; the default reading size is UTF-16 units.
+   * @param {ReadStep} request
+   * @param {Page & {items: Item[], total:number, hasMore:boolean}} result
+   * @returns {(item: Item, last: boolean) => boolean}
+   */
+  function itemBudget(request, result) {
+    if (request.replyBytes === undefined && request.count !== undefined) {
+      return () => true;
+    }
+    const header = JSON.stringify(result);
+    const encoder = request.replyBytes === undefined ? null : new TextEncoder();
+    let bytes = (request.replyBytes ?? Infinity) - (encoder?.encode(header).byteLength ?? 0);
+    let units = request.count === undefined ? defaultUnits - header.length : Infinity;
+    if (bytes < 0) {
+      throw new PageError("action_failed", "Page title and URL exceed the browser reply limit.");
+    }
+    return (item, last) => {
+      const json = JSON.stringify(item);
+      // Subsequent records need a comma; changing hasMore from true to false adds one byte.
+      const extra = Number(result.items.length > 0) + Number(last);
+      units -= json.length + extra;
+      if (units < 0 && result.items.length > 0) {
+        return false;
+      }
+      bytes -= (encoder?.encode(json).byteLength ?? 0) + extra;
+      if (bytes < 0 && result.items.length === 0) {
+        throw new PageError(
+          "action_failed",
+          "One full record exceeds the browser reply limit. Narrow the query or read paged text with format:text.",
+        );
+      }
+      return bytes >= 0;
+    };
+  }
+
+  /** @param {Element[]} roots @param {ReadStep} request @param {string} query */
+  function pageNodes(roots, request, query) {
+    const { start = 0, count = 50 } = request;
     let total = 0;
-    const items = [];
+    // Count all matches before sizing the envelope. Retain nodes, not large field
+    // values, and materialize only the requested page.
+    const nodes = [];
     for (const element of candidates(roots, request.format)) {
-      const match = query === "" ? null : record(element, request.format);
-      if (match && !includesQuery(match, query)) {
+      if (query !== "" && !includesQuery(record(element, request.format), query)) {
         continue;
       }
-      if (total++ < start || items.length >= count) {
-        continue;
+      if (total++ >= start && nodes.length < count) {
+        nodes.push(element);
       }
-      const item = match ?? record(element, request.format);
+    }
+    return { nodes, start, total };
+  }
+
+  /** @param {Element[]} roots @param {ReadStep} request @param {string} query @param {Page} page */
+  function readItems(roots, request, query, page) {
+    const { nodes, start, total } = pageNodes(roots, request, query);
+    /** @type {Item[]} */
+    const items = [];
+    const result = { ...page, items, total, hasMore: start < total };
+    const fits = itemBudget(request, result);
+    for (const element of nodes) {
+      const item = record(element, request.format);
       if (item.role !== undefined) {
         item.ref = reference(element);
       }
+      if (!fits(item, start + items.length + 1 === total)) {
+        break;
+      }
       items.push(item);
     }
-    return { items, total, hasMore: start + items.length < total };
+    result.hasMore = start + items.length < total;
+    return result;
   }
 
   /** @param {WaitStep} request */
@@ -847,7 +919,7 @@ export function runPage(step) {
     view = doc.defaultView ?? window;
     const page = { url: doc.URL, title: doc.title };
     if (step.type === "page_read") {
-      return { ...page, ...read(step) };
+      return read(step, page);
     }
     if (step.type === "page_wait") {
       return { ...page, matched: wait(step) !== (step.state === "absent") };
