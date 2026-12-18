@@ -11,7 +11,7 @@ import { tools } from "../lib/tools.mjs";
 async function printUsage() {
   const { VERSION } = await import("./macuse-utils.mjs");
   process.stdout.write(
-    `macuse ${VERSION}\n\nUsage:\n  macuse tools [--pretty]\n  macuse call <tool> [json] [--file path]\n  macuse session\n  macuse --help\n\nUse inline JSON or --file for the argument object. Omit both for {}.\nSession input: one {"tool":"macuse_list","input":{}} per line, with one JSON result per request. Snapshots persist within the session.\n`,
+    `macuse ${VERSION}\n\nUsage:\n  macuse tools [--pretty]\n  macuse call <tool> [json] [--file path]\n  macuse session\n  macuse browser install\n  macuse --help\n\nUse inline JSON or --file for the argument object. Omit both for {}.\nSession input: one {"tool":"macuse_list","input":{}} per line, with one JSON result per request. Snapshots persist within the session.\n`,
   );
 }
 
@@ -98,6 +98,23 @@ async function runCall(args, file) {
   });
 }
 
+/** @param {string} command @param {string[]} args @param {{ file?: string, pretty?: boolean }} values */
+function checkArguments(command, args, values) {
+  if (values.file !== undefined && command !== "call") {
+    throw new Error("--file is only valid with call.");
+  }
+  if (values.pretty === true && command !== "tools") {
+    throw new Error("--pretty is only valid with tools.");
+  }
+  if (command === "browser") {
+    if (args.length !== 1 || args[0] !== "install") {
+      throw new Error("Usage: macuse browser install");
+    }
+  } else if (args.length > 0 && command !== "call") {
+    throw new Error(`${command} does not take positional arguments.`);
+  }
+}
+
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
@@ -112,16 +129,16 @@ async function main() {
     await printUsage();
     return;
   }
-  if (values.file !== undefined && command !== "call") {
-    throw new Error("--file is only valid with call.");
-  }
-  if (values.pretty === true && command !== "tools") {
-    throw new Error("--pretty is only valid with tools.");
-  }
-  if (args.length > 0 && command !== "call") {
-    throw new Error(`${command} does not take positional arguments.`);
-  }
+  checkArguments(command, args, values);
   switch (command) {
+    case "browser": {
+      const { installBrowserHost } = await import("../lib/browser-install.mjs");
+      const directory = await installBrowserHost();
+      process.stdout.write(
+        `Registered the Macuse host for Chrome and Brave on macOS.\nOnce per profile, open chrome://extensions or brave://extensions, turn on Developer mode and choose Load unpacked.\nPress Command-Shift-G and paste this folder path:\n${directory}\n`,
+      );
+      break;
+    }
     case "tools":
       print(tools, values.pretty === true);
       break;

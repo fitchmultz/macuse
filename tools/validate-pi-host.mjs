@@ -184,7 +184,7 @@ const collectHostTools = (extensions) => {
 
 /**
  * @param {unknown} value
- * @returns {value is string | ArrayBuffer | ArrayBufferView}
+ * @returns {value is string | ArrayBuffer | NodeJS.ArrayBufferView}
  */
 const isRequestBody = (value) =>
   typeof value === "string" || value instanceof ArrayBuffer || ArrayBuffer.isView(value);
