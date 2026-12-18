@@ -6,6 +6,7 @@ enum SetValueTest {
     try checkVerifyModeParsing()
     try await checkReadText()
     try checkLiteralReplacement()
+    try await checkTextOccurrences()
     try checkAutomaticSelectionText()
     try checkSelectionWrite()
     checkKeyboardRecipient()
@@ -99,8 +100,42 @@ enum SetValueTest {
     }
     attrs.merge([kAXValueAttribute], nil, status: .cannotComplete)
     await expectError(.actionFailed, "unavailable AXValue") { _ = try read() }
+    func query(_ kind: String, _ action: Object) throws -> Object {
+      try TextRead(kind, action).read(ref) { _, key in try attrs.checked(key) }
+    }
+    attrs.merge([kAXSelectedTextAttribute], ["only this" as CFString])
+    let selected = try query("read_text", ["selectionOnly": true])
+    precondition(selected["text"] as? String == "only this")
+    attrs.merge([kAXValueAttribute], ["a🦊e\u{301}👨‍👧\r\nababa" as CFString])
+    let part = try query("read_text", ["range": ["location": 1, "length": 4]])
+    precondition(sameValue(part["text"], "🦊e\u{301}"))
+    let empty = try query("read_text", ["range": ["location": 17, "length": 0]])
+    precondition(empty["text"] as? String == "")
+    for (location, length) in [(0, 2), (4, 0), (5, 2), (11, 1), (17, 1)] {
+      await expectError(.invalidArgument, "split or out of bounds") {
+        _ = try query("read_text", ["range": ["location": location, "length": length]])
+      }
+    }
+    let found = try query("find_text", ["text": "aba"])
+    precondition(found.count == 2 && found["matchCount"] as? Int == 1)
+    precondition(found["ranges"] as? [[String: Int]] == [["location": 12, "length": 3]])
+    let repeated = try query("find_text", ["text": "a"])
+    precondition(repeated["matchCount"] as? Int == 4)
+    precondition(repeated["ranges"] as? [[String: Int]] == [0, 12, 14, 16].map {
+      ["location": $0, "length": 1]
+    })
+    for needle in ["A", "e", "👧", "é", "\n"] {
+      let missing = try query("find_text", ["text": needle])
+      precondition(missing["matchCount"] as? Int == 0 && (missing["ranges"] as? [Object])?.isEmpty == true)
+    }
     attrs.merge([kAXSubroleAttribute], ["AXSecureTextArea" as CFString])
     await expectError(.permissionDenied, "live secure subrole before value access") { _ = try read() }
+    await expectError(.permissionDenied, "secure selection") {
+      _ = try query("read_text", ["selectionOnly": true])
+    }
+    await expectError(.permissionDenied, "secure search") {
+      _ = try query("find_text", ["text": "aba"])
+    }
     attrs.merge([kAXSubroleAttribute], nil, status: .apiDisabled)
     await expectError(.permissionDenied, "unavailable security metadata") { _ = try read() }
 
@@ -123,6 +158,9 @@ enum SetValueTest {
   }
 
   private static func checkLiteralReplacement() throws {
+    func uniqueLiteralRange(of needle: String, in text: String) throws -> NSRange {
+      try LiteralTextEdit("replace_text", ["oldText": needle, "newText": ""]).ranges(in: text)[0]
+    }
     let text = "🦊 é e\u{301}\r\nΩ🎉\tEND"
     let match = try uniqueLiteralRange(of: "e\u{301}\r\nΩ🎉", in: text)
     precondition(match == NSRange(location: 5, length: 7))
@@ -135,6 +173,7 @@ enum SetValueTest {
       ("abc", "", ErrorCode.invalidArgument),
       ("abc", "ABC", .targetNotFound),
       ("é", "e\u{301}", .targetNotFound),
+      ("e\u{301}", "e", .targetNotFound),
       ("secret secret", "secret", .ambiguousTarget),
       ("ababa", "aba", .ambiguousTarget),
       ("🦊🦊🦊", "🦊🦊", .ambiguousTarget),
@@ -145,6 +184,68 @@ enum SetValueTest {
       } catch let error as RPCError {
         precondition(error.code == code)
         precondition(!error.message.contains("secret") && error.details == nil)
+      }
+    }
+  }
+
+  @MainActor private static func checkTextOccurrences() async throws {
+    let invalid: [(String, Object)] = [
+      ("read_text", ["selectionOnly": true, "range": ["location": 0, "length": 1]]),
+      ("read_text", ["selectionOnly": false]),
+      ("read_text", ["range": ["location": -1, "length": 1]]),
+      ("read_text", ["range": ["location": 1, "length": Int.max]]),
+      ("find_text", ["text": ""]),
+      ("select_text", ["text": "x", "occurrence": "all"]),
+      ("select_text", ["text": "x", "occurrence": true]),
+      ("select_text", ["text": "x", "occurrence": 1.5]),
+      ("replace_text", ["oldText": "x", "newText": "", "occurrence": 0]),
+    ]
+    for (kind, args) in invalid {
+      await expectError(.invalidArgument, "preflight \(kind)") {
+        var action = args
+        action["ref"] = ["role": kAXTextAreaRole]
+        _ = try GlobalAction.preflightTarget(
+          for: [("press", [:]), (kind, action)], baseTarget: ["pid": getpid()], store: SnapshotStore())
+      }
+    }
+    let text = "🦊aaaaa"
+    let select = try LiteralTextEdit("select_text", ["text": "aa", "occurrence": 2])
+    let result = try await select.apply(to: text) { $0.value }
+    precondition(result["selectedRange"] as? [String: Int] == ["location": 4, "length": 2])
+    precondition(result["verified"] as? Bool == true)
+    func replace(_ occurrence: Any, with newText: String = "") throws -> LiteralTextEdit {
+      try LiteralTextEdit("replace_text", ["oldText": "aa", "newText": newText, "occurrence": occurrence])
+    }
+    let last = try replace("last").ranges(in: text)
+    precondition(last == [NSRange(location: 4, length: 2)])
+    await expectError(.targetNotFound, "missing occurrence") {
+      _ = try replace(3).ranges(in: text)
+    }
+    let edit = try replace("all", with: "aa🦊")
+    var value = text, locations = [Int]()
+    let all = try await edit.apply(to: text) { selection in
+      precondition(sameValue(value, selection.value))
+      locations.append(selection.range.location)
+      value = (value as NSString).replacingCharacters(in: selection.range, with: edit.replacement!)
+      return value
+    }
+    precondition(locations == [4, 2] && value == "🦊aa🦊aa🦊a")
+    precondition(all["replacedCount"] as? Int == 2 && all["newLength"] as? Int == 4)
+    locations.removeAll()
+    do {
+      _ = try await replace("all").apply(to: "aaaaaa") { selection in
+        locations.append(selection.range.location)
+        if locations.count == 2 { throw RPCError(.unknownOutcome, "AX timeout") }
+        return (selection.value as NSString).replacingCharacters(in: selection.range, with: "")
+      }
+      preconditionFailure("Expected the second replacement to stop the edit")
+    } catch let error as RPCError {
+      precondition(error.code == .unknownOutcome && locations == [4, 2])
+      precondition(error.details as? [String: Int] == ["replacedCount": 1, "matchCount": 3])
+    }
+    await expectError(.targetChanged, "a replacement joined the previous grapheme") {
+      _ = try await replace("all", with: "\u{301}").apply(to: "aaaa") { selection in
+        (selection.value as NSString).replacingCharacters(in: selection.range, with: "\u{301}")
       }
     }
   }
@@ -763,11 +864,11 @@ enum SetValueTest {
 
     let d4 = ActionDispatch()
     do {
-      _ = try await performReplaceText(
-        ["oldText": "secret", "newText": ""], pid: pid, ref: secureRef, dispatch: d4)
+      _ = try await performTextEdit(
+        "replace_text", ["oldText": "secret", "newText": ""], pid: pid, ref: secureRef, dispatch: d4)
       preconditionFailure("Expected secure literal replacement to be rejected")
     } catch let error as RPCError {
-      precondition(error.code == .permissionDenied && error.message == "Cannot search a secure field.")
+      precondition(error.code == .permissionDenied && !error.message.contains("secret") && error.details == nil)
     }
     precondition(!d4.sent)
   }

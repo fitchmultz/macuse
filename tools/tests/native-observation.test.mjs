@@ -41,6 +41,7 @@ nodeTest(
       repoPath("../../native/Observer.swift"),
       repoPath("../../native/ClipboardWorkspace.swift"),
       repoPath("../../native/Input.swift"),
+      repoPath("../../native/TextEditing.swift"),
       repoPath("../../native/WindowLayout.swift"),
       repoPath("../../native/ScreenshotRaster.swift"),
       repoPath("../../native/Shortcut.swift"),

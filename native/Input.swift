@@ -684,61 +684,30 @@ func secureSetValueVerificationError(
   }
 }
 
-func uniqueLiteralRange(of oldText: String, in text: String) throws -> NSRange {
-  guard !oldText.isEmpty else { throw RPCError(.invalidArgument, "oldText must not be empty.") }
-  // NSString uses AX's UTF-16 offsets. Comparing first and last also catches overlapping matches.
-  let source = text as NSString
-  let first = source.range(of: oldText, options: .literal)
-  guard first.location != NSNotFound else {
-    throw RPCError(.targetNotFound, "oldText was not found in the field.")
-  }
-  guard first == source.range(of: oldText, options: [.literal, .backwards]) else {
-    throw RPCError(.ambiguousTarget, "oldText matches more than once. Include more surrounding text.")
-  }
-  return first
+private func performTextRead(_ kind: String, _ p: Object, ref: StoredElement) async throws -> Object {
+  let request = try TextRead(kind, p)
+  return try await AXWorker.run { try request.read(ref) }
 }
 
-private func requireTextValue(_ value: CFTypeRef?) throws -> String {
-  guard let text = value as? String else {
-    throw RPCError(.unsupportedAction, "The field does not expose a text value.")
-  }
-  return text
-}
-
-func readTextValue(
-  _ ref: StoredElement, readAttribute: (AXUIElement, String) throws -> CFTypeRef? = readAX
-) throws -> String {
-  guard !ref.secure, let role = try readAttribute(ref.el, kAXRoleAttribute) as? String,
-    try !isSecureAXRole(role, readAttribute(ref.el, kAXSubroleAttribute) as? String)
-  else {
-    throw RPCError(.permissionDenied, "Cannot confirm the field is nonsecure.")
-  }
-  return try requireTextValue(readAttribute(ref.el, kAXValueAttribute))
-}
-
-@MainActor func performReplaceText(
-  _ p: Object, pid: pid_t, ref: StoredElement, dispatch: ActionDispatch
+@MainActor func performTextEdit(
+  _ kind: String, _ p: Object, pid: pid_t, ref: StoredElement, dispatch: ActionDispatch
 ) async throws -> Object {
-  let oldText = try p.string("oldText")
-  let newText = try p.string("newText")
-  let el = ref.el
-  guard !ref.secure, !isSecure(el) else {
-    throw RPCError(.permissionDenied, "Cannot search a secure field.")
+  let edit = try LiteralTextEdit(kind, p)
+  let text = try readTextValue(ref)
+  return try await edit.apply(to: text) { selection in
+    if edit.replacement != nil, !isSettable(ref.el, kAXSelectedTextAttribute) {
+      throw RPCError(.unsupportedAction, "AXSelectedText is not settable.")
+    }
+    try await setSelectedRange(
+      location: selection.range.location, length: selection.range.length,
+      pid: pid, ref: ref, dispatch: dispatch)
+    guard sameValue(try readTextValue(ref), selection.value) else {
+      throw RPCError(.targetChanged, "The field changed while selecting text.")
+    }
+    guard let replacement = edit.replacement else { return selection.value }
+    return try await writeTextSelection(
+      replacement, selection: selection, pid: pid, ref: ref, dispatch: dispatch)
   }
-  let text = try requireTextValue(readAX(el, kAXValueAttribute))
-  let match = try uniqueLiteralRange(of: oldText, in: text)
-  guard isSettable(el, kAXSelectedTextAttribute) else {
-    throw RPCError(.unsupportedAction, "AXSelectedText is not settable.")
-  }
-  try await setSelectedRange(
-    location: match.location, length: match.length, pid: pid, ref: ref, dispatch: dispatch)
-  try await writeTextSelection(
-    newText, selection: TextSelection(value: text, range: match),
-    pid: pid, ref: ref, dispatch: dispatch)
-  return [
-    "verified": true, "replacedRange": ["location": match.location, "length": match.length],
-    "newLength": newText.utf16.count,
-  ]
 }
 
 struct TextSelection {
@@ -774,10 +743,10 @@ private func currentTextSelection(_ ref: StoredElement) -> TextSelection? {
   return TextSelection(value: value, range: NSRange(location: range.location, length: range.length))
 }
 
-@MainActor private func writeTextSelection(
+@discardableResult @MainActor private func writeTextSelection(
   _ newText: String, selection: TextSelection, attribute: String = kAXSelectedTextAttribute,
   pid: pid_t, ref: StoredElement, dispatch: ActionDispatch
-) async throws {
+) async throws -> String {
   let el = ref.el
   let source = selection.value as NSString
   let range = selection.range
@@ -808,6 +777,7 @@ private func currentTextSelection(_ ref: StoredElement) -> TextSelection? {
   guard verified else {
     throw RPCError(.verificationFailed, "The field did not match the expected replacement.")
   }
+  return expected
 }
 
 @MainActor private func writeCurrentSelection(
@@ -1039,8 +1009,10 @@ func remoteViewDescription(role: String?, pid: pid_t) -> String {
     return try await performSetChecked(p, pid: item.owner.pid, ref: ref, write: dispatch.changeChecked)
   case "set_selected_text":
     return try await setSelectedText(p.string("text"), pid: item.owner.pid, ref: ref, dispatch: dispatch)
-  case "read_text":
-    return ["text": try readTextValue(ref)]
+  case "read_text", "find_text":
+    return try await performTextRead(kind, p, ref: ref)
+  case "select_text", "replace_text":
+    return try await performTextEdit(kind, p, pid: item.owner.pid, ref: ref, dispatch: dispatch)
   case "set_value":
     return try await performSetValue(p, pid: item.owner.pid, ref: ref, dispatch: dispatch)
   default:
@@ -1816,7 +1788,12 @@ enum GlobalAction: String {
     // Advance only the validation target. Dispatch acquires each pin at its own step.
     let waits = try actions.enumerated().map { index, step -> WaitPlan? in
       let (kind, action) = step
-      if kind == "window_tile" { _ = try WindowTile(action) }
+      switch kind {
+      case "read_text", "find_text": _ = try TextRead(kind, action)
+      case "select_text", "replace_text": _ = try LiteralTextEdit(kind, action)
+      case "window_tile": _ = try WindowTile(action)
+      default: break
+      }
       if kind == "wait" {
         let wait = try WaitPlan(action, store: store, batchTarget: result, priorWindow: expected)
         expected = wait.snapshots.pinnedSnapshot ?? expected
@@ -2137,10 +2114,10 @@ private func resolveSelectedRows(
     default:
       return try await performSetValue(p, pid: w.pid, ref: ref, dispatch: dispatch)
     }
-  case "read_text":
-    return ["text": try readTextValue(reference("ref"))]
-  case "replace_text":
-    return try await performReplaceText(p, pid: w.pid, ref: reference("ref"), dispatch: dispatch)
+  case "read_text", "find_text":
+    return try await performTextRead(kind, p, ref: reference("ref"))
+  case "select_text", "replace_text":
+    return try await performTextEdit(kind, p, pid: w.pid, ref: reference("ref"), dispatch: dispatch)
   case "set_selected_range":
     let ref = try reference("ref")
     let location: Int = try p.integer("location")
