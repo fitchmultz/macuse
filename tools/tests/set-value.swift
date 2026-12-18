@@ -61,7 +61,7 @@ enum SetValueTest {
       "type": "read_text", "ref": ["role": kAXTextAreaRole, "childRole": kAXSheetRole],
     ]
     let live = try LiveActionRef(action)!
-    precondition(!live.enabledRequired && live.childRole == kAXSheetRole)
+    precondition(live.childRole == kAXSheetRole)
     let next = ActionDispatch(following: [("read_text", action), ("key", ["key": "return"])])
     precondition(next.needsKeyboardRecipient)
 
@@ -73,6 +73,13 @@ enum SetValueTest {
         inWebArea: false, hostPid: pid, remoteBirths: &births)
     }
     let ref = field(secure: false)
+    var tree = try Tree(
+      projection: AXProjection([:], defaultFilteredDepth: true), focused: nil, menu: false,
+      renderLines: false, markWindow: nil, hostPid: pid, liveRef: live)
+    tree.liveMatches = [ref]
+    let disabled = try live.uniqueMatch(in: tree)
+    precondition(disabled?.enabled == false)
+
     var attrs = AXBatch(el, [])
     attrs.merge(AXBatch.identity + [kAXTitleAttribute], [
       kAXTextAreaRole as CFString, kCFNull!, "Not the value" as CFString,
@@ -105,6 +112,11 @@ enum SetValueTest {
       _ = try await dispatchAction(
         "read_text", action, window, SnapshotStore(), dispatch,
         liveMatch: .element(field(secure: true)), onElement: { _ in })
+    }
+    let owner = SurfaceOwner(pid: pid, birth: "fixture", bundleId: nil, appName: nil, root: el)
+    let item = SurfaceItem(owner: owner, stored: field(secure: true), subrole: "AXSecureTextArea")
+    await expectError(.permissionDenied, "secure surface read_text step") {
+      _ = try await dispatchSurfaceAction("read_text", ["ref": "e1"], item, dispatch)
     }
     precondition(!dispatch.sent)
   }
