@@ -1,5 +1,10 @@
 import AppKit
 
+func sameOCRWindow(_ live: NativeWindow, _ pinned: NativeWindow) -> Bool {
+  sameWindow(live, pinned) && live.document == pinned.document && live.parentEl == pinned.parentEl
+    && live.frame == pinned.frame && live.cg?.frame == pinned.cg?.frame
+}
+
 struct VisualPointer {
   let match: OCRMatch
   let parent: NativeWindow, window: NativeWindow, childRole: String?
@@ -22,10 +27,9 @@ struct VisualPointer {
       throw RPCError(.targetChanged, "Parent window or document changed during OCR.")
     }
     let current = try childRole == nil ? base : resolve(target, childRole)
-    guard sameWindow(current, window), current.document == window.document,
-      current.parentEl == window.parentEl, current.frame == window.frame,
-      current.cg?.frame == window.cg?.frame
-    else { throw RPCError(.targetChanged, "OCR target or window bounds changed before input.") }
+    guard sameOCRWindow(current, window) else {
+      throw RPCError(.targetChanged, "OCR target or window bounds changed before input.")
+    }
   }
 }
 
@@ -43,7 +47,7 @@ struct LiveActionRef {
   enum Query {
     case element(WaitPredicate)
     case outerTable
-    case ocr(String, TextMatchMode)
+    case ocr(OCRQuery)
   }
   enum Match {
     case element(StoredElement)
@@ -58,10 +62,10 @@ struct LiveActionRef {
   }
 
   init?(_ action: Object) throws {
-    if action["fromRef"] is Object || action["toRef"] is Object {
-      throw RPCError(.invalidArgument, "Drag endpoints require snapshot refs or coordinates.")
-    }
     let kind = try action.string("type")
+    if kind != "drag", action["fromRef"] is Object || action["toRef"] is Object {
+      throw RPCError(.invalidArgument, "fromRef and toRef are only supported for drag.")
+    }
     enabledRequired = requiresEnabledElement(kind)
     if action["ref"] == nil, kind == "read_rows" || kind == "select_rows" {
       query = .outerTable
@@ -76,13 +80,12 @@ struct LiveActionRef {
     if ref["ocr"] != nil {
       guard ["click", "hover", "mouse_down", "mouse_up", "scroll"].contains(kind),
         action["x"] == nil, action["y"] == nil,
-        ref.keys.allSatisfy({ ["ocr", "matchMode", "childRole"].contains($0) }),
-        let text = ref["ocr"] as? String, !text.isEmpty
+        ref.keys.allSatisfy({ ["ocr", "matchMode", "childRole", "sameRowAs", "sameColumnAs"].contains($0) })
       else {
         throw RPCError(.invalidArgument,
           "Use a nonempty ref.ocr instead of AX labels or coordinates on a window click, hover, mouse_down, mouse_up or scroll.")
       }
-      query = .ocr(text, try TextMatchMode(ref["matchMode"] ?? "exact"))
+      query = .ocr(try OCRQuery(ref))
       return
     }
     if ref["within"] != nil && (action["x"] != nil || action["y"] != nil) {
@@ -195,7 +198,8 @@ struct LiveActionRef {
   }
 
   @MainActor func resolve(
-    target: Object, pinned: NativeWindow?, prior: WindowSnapshot?, deadline: ContinuousClock.Instant
+    target: Object, pinned: NativeWindow?, prior: WindowSnapshot?, deadline: ContinuousClock.Instant,
+    ocrLookup: (@MainActor (NativeWindow, NativeWindow, OCRQuery) async throws -> OCRMatch?)? = nil
   ) async throws -> (parent: NativeWindow, window: NativeWindow, match: Match) {
     let wake = AXWake()
     defer { wake.invalidate() }
@@ -230,12 +234,18 @@ struct LiveActionRef {
         } else {
           window = base
         }
-        if case .ocr(let text, let mode) = query {
+        if case .ocr(let query) = query {
           pinDocument = true
           lookup.error = RPCError(.targetNotFound, "The window image lookup did not finish in time.")
           try Task.checkCancellation()
           guard ContinuousClock.now < deadline else { break }
-          let match = try await ocrMatch(in: window, text: text, mode: mode)
+          let match: OCRMatch?
+          if let ocrLookup {
+            match = try await ocrLookup(base, window, query)
+          } else {
+            let page = try await ocrPage(in: window)
+            match = try await ScreenshotRaster.process { try page.uniqueMatch(query) }
+          }
           try Task.checkCancellation()
           guard let match else {
             lookup.error = RPCError(.targetNotFound, "No matching text in the window image.")

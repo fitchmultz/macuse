@@ -11,16 +11,126 @@ struct ScreenshotMark {
   let frame: CGRect
 }
 
+struct OCRQuery {
+  let text: String
+  let mode: TextMatchMode
+  let sameRowAs: String?, sameColumnAs: String?
+
+  init(
+    text: String, mode: TextMatchMode = .exact, sameRowAs: String? = nil, sameColumnAs: String? = nil
+  ) {
+    self.text = text
+    self.mode = mode
+    self.sameRowAs = sameRowAs
+    self.sameColumnAs = sameColumnAs
+  }
+
+  init(_ value: Object, textKey: String = "ocr") throws {
+    func label(_ key: String) throws -> String {
+      let text = try value.string(key)
+      guard !text.isEmpty else { throw RPCError(.invalidArgument, "\(key) must not be empty.") }
+      return text
+    }
+    try self.init(
+      text: label(textKey), mode: TextMatchMode(value["matchMode"] ?? "exact"),
+      sameRowAs: value["sameRowAs"].map { _ in try label("sameRowAs") },
+      sameColumnAs: value["sameColumnAs"].map { _ in try label("sameColumnAs") })
+  }
+}
+
 struct OCRMatch {
   let text: String
   let confidence: VNConfidence
   let frame: CGRect
+  // Keep range geometry for future word lookups without holding the image.
+  var source: (candidate: VNRecognizedText, logicalRect: CGRect)?
 
   var json: Object {
     [
       "text": text, "confidence": confidence, "frame": frame.json,
       "center": ["x": frame.midX, "y": frame.midY],
     ]
+  }
+}
+
+private extension CGRect {
+  func logicalOCRFrame(_ r: CGRect) -> CGRect {
+    CGRect(
+      x: minX + r.minX * width, y: minY + (1 - r.maxY) * height,
+      width: r.width * width, height: r.height * height)
+  }
+}
+
+/// Recognize once per lookup. Keep pixels only for an explicitly requested image.
+struct OCRPage {
+  let lines: [OCRMatch]
+  var raster: ScreenshotRaster?
+
+  private func anchor(_ text: String?) throws -> CGRect? {
+    guard let text else { return nil }
+    var frame: CGRect?
+    for line in lines where line.text == text {
+      guard frame == nil else {
+        throw RPCError(.ambiguousTarget, "Multiple OCR anchors for \(text.debugDescription).")
+      }
+      frame = line.frame
+    }
+    return frame
+  }
+
+  /// A missing anchor cannot prove presence or absence. Only an established scope can be empty.
+  func matches(_ query: OCRQuery) throws -> [OCRMatch]? {
+    let row = try anchor(query.sameRowAs)
+    let column = try anchor(query.sameColumnAs)
+    guard query.sameRowAs == nil || row != nil, query.sameColumnAs == nil || column != nil
+    else { return nil }
+
+    var hits: [OCRMatch] = []
+    func include(_ match: OCRMatch) {
+      let frame = match.frame
+      if let row, min(row.maxY, frame.maxY) <= max(row.minY, frame.minY) { return }
+      if let column, min(column.maxX, frame.maxX) <= max(column.minX, frame.minX) { return }
+      hits.append(match)
+    }
+    for line in lines {
+      if line.text == query.text {
+        include(line)
+        continue
+      }
+      guard query.mode != .exact else { continue }
+      let text = line.text
+      var start = text.startIndex
+      while let range = text.range(
+        of: query.text, options: query.mode == .prefix ? .anchored : [], range: start..<text.endIndex)
+      {
+        // Vision's accurate mode locates whole words even for a subword. Apply the
+        // column test to these bounds, not to the entire recognized line.
+        guard let source = line.source, let box = try source.candidate.boundingBox(for: range) else {
+          throw RPCError(.captureUnavailable, "Cannot locate the matched text within its line.")
+        }
+        include(OCRMatch(
+          text: text, confidence: line.confidence, frame: source.logicalRect.logicalOCRFrame(box.boundingBox)))
+        if query.mode == .prefix { break }
+        // A second occurrence can overlap the first (e.g. "ana" in "banana").
+        start = text.index(after: range.lowerBound)
+      }
+    }
+    return hits
+  }
+
+  func uniqueMatch(_ query: OCRQuery) throws -> OCRMatch? {
+    guard let hits = try matches(query) else { return nil }
+    guard hits.count < 2 else {
+      throw RPCError(.ambiguousTarget, "Multiple OCR matches for \(query.text.debugDescription).")
+    }
+    return hits.first
+  }
+
+  func result(_ p: Object) async throws -> Object {
+    guard let raster else { throw RPCError(.captureUnavailable, "Missing OCR image.") }
+    return try await raster.result(
+      p, crop: nil, maxDimension: p.int("maxImageDimension", max(raster.image.width, raster.image.height)),
+      marks: nil, recognizedLines: lines)
   }
 }
 
@@ -64,7 +174,7 @@ struct ScreenshotRaster {
     autoreleaseFrequency: .workItem)
 
   // Check cancellation on the calling task; a GCD work item has no Swift task context.
-  private static func process<T>(_ body: @escaping () throws -> T) async throws -> T {
+  static func process<T>(_ body: @escaping () throws -> T) async throws -> T {
     try Task.checkCancellation()
     let result: T = try await withCheckedThrowingContinuation { continuation in
       queue.async { continuation.resume(with: Result(catching: body)) }
@@ -82,49 +192,24 @@ struct ScreenshotRaster {
     return Self(image: sampled, logicalRect: sample.logicalRect)
   }
 
-  func ocrMatch(text: String, mode: TextMatchMode = .exact) async throws -> OCRMatch? {
-    try await Self.process { try recognize(text: text, mode: mode).first }
+  func ocrPage(retainingImage: Bool) async throws -> OCRPage {
+    try await Self.process { try OCRPage(lines: recognize(), raster: retainingImage ? self : nil) }
   }
 
-  private func recognize(
-    text query: String? = nil, mode: TextMatchMode = .exact
-  ) throws -> [OCRMatch] {
+  private func recognize() throws -> [OCRMatch] {
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     request.usesLanguageCorrection = true
     try VNImageRequestHandler(cgImage: image).perform([request])
-    var matches: [OCRMatch] = []
-    for item in request.results ?? [] {
-      guard let text = item.topCandidates(1).first else { continue }
-      let line = text.string
-      var r = item.boundingBox
-      if let query {
-        var ambiguous: RPCError {
-          RPCError(.ambiguousTarget, "Multiple OCR matches for \(query.debugDescription).")
-        }
-        if line != query {
-          guard mode != .exact,
-            let range = line.range(of: query, options: mode == .prefix ? .anchored : [])
-          else { continue }
-          // Comparing first and last also catches overlapping occurrences.
-          if mode == .contains, line.range(of: query, options: .backwards) != range {
-            throw ambiguous
-          }
-          // Vision's .accurate boundingBox(for:) locates whole words, even for a subword.
-          guard let box = try text.boundingBox(for: range) else {
-            throw RPCError(.captureUnavailable, "Cannot locate the matched text within its line.")
-          }
-          r = box.boundingBox
-        }
-        guard matches.isEmpty else { throw ambiguous }
-      }
-      let frame = CGRect(
-        x: logicalRect.minX + r.minX * logicalRect.width,
-        y: logicalRect.minY + (1 - r.maxY) * logicalRect.height,
-        width: r.width * logicalRect.width, height: r.height * logicalRect.height)
-      matches.append(OCRMatch(text: line, confidence: text.confidence, frame: frame))
+    guard let results = request.results else {
+      throw RPCError(.captureUnavailable, "Vision did not return OCR results.")
     }
-    return matches
+    return results.compactMap { item in
+      guard let text = item.topCandidates(1).first else { return nil }
+      return OCRMatch(
+        text: text.string, confidence: text.confidence,
+        frame: logicalRect.logicalOCRFrame(item.boundingBox), source: (text, logicalRect))
+    }
   }
 
   private func rendered(maxDimension: Int, marks: [ScreenshotMark]) throws -> (image: CGImage, drawn: Int) {
@@ -178,7 +263,8 @@ struct ScreenshotRaster {
   }
 
   func result(
-    _ p: Object, crop: CGRect?, maxDimension: Int, marks: [ScreenshotMark]?
+    _ p: Object, crop: CGRect?, maxDimension: Int, marks: [ScreenshotMark]?,
+    recognizedLines: [OCRMatch]? = nil
   ) async throws -> Object {
     let format = (p["screenshotFormat"] ?? p["format"]) as? String ?? "jpeg"
     guard ["jpeg", "png"].contains(format) else {
@@ -198,7 +284,7 @@ struct ScreenshotRaster {
 
     // Only Vision requires a separate, clean snapshot of a resized image.
     let clean: Self
-    if wantsOCR && max(source.image.width, source.image.height) > maxDimension {
+    if wantsOCR && recognizedLines == nil && max(source.image.width, source.image.height) > maxDimension {
       let resized = try await Self.process {
         try source.rendered(maxDimension: maxDimension, marks: []).image
       }
@@ -207,7 +293,7 @@ struct ScreenshotRaster {
       clean = source
     }
     async let recognized: [Object]? = wantsOCR
-      ? Self.process { try clean.recognize().map(\.json) } : nil
+      ? Self.process { try (recognizedLines ?? clean.recognize()).map(\.json) } : nil
     let marked = try await Self.process {
       try clean.rendered(maxDimension: maxDimension, marks: marks ?? [])
     }

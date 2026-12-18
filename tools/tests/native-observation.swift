@@ -2119,23 +2119,34 @@ import Carbon.HIToolbox
   private static func checkVisualPointers() throws {
     let ocr = ["ocr": "Continue"]
     for kind in ["click", "hover", "mouse_down", "mouse_up", "scroll"] {
-      guard case .ocr("Continue", .exact) = try LiveActionRef(["type": kind, "ref": ocr])?.query
+      guard case .ocr(let query) = try LiveActionRef(["type": kind, "ref": ocr])?.query,
+        query.text == "Continue", query.mode == .exact,
+        query.sameRowAs == nil, query.sameColumnAs == nil
       else { preconditionFailure("Expected exact visual lookup for \(kind)") }
     }
     let params: Object = [
       "type": "click", "delivery": "background",
-      "ref": ["ocr": "Next", "matchMode": "prefix", "childRole": "AXSheet"],
+      "ref": [
+        "ocr": "Next", "matchMode": "prefix", "childRole": "AXSheet",
+        "sameRowAs": "Staging", "sameColumnAs": "Ready",
+      ],
     ]
     let ref = try LiveActionRef(params)!
-    guard case .ocr("Next", .prefix) = ref.query, ref.childRole == kAXSheetRole else {
-      preconditionFailure("Expected prefixed visual lookup in a sheet")
-    }
+    guard case .ocr(let query) = ref.query, query.text == "Next", query.mode == .prefix,
+      query.sameRowAs == "Staging", query.sameColumnAs == "Ready", ref.childRole == kAXSheetRole
+    else { preconditionFailure("Expected scoped visual lookup in a sheet") }
+    let drag = try LiveActionRef(["type": "drag", "fromRef": ocr, "toRef": ["text": "Drop"]])
+    precondition(drag == nil, "Drag endpoints must be resolved separately")
     for action: Object in [
       ["type": "press", "ref": ocr], ["type": "type", "ref": ocr], ["type": "drag", "ref": ocr],
-      ["type": "drag", "fromRef": ocr], ["type": "drag", "toRef": ocr],
+      ["type": "click", "fromRef": ocr], ["type": "hover", "toRef": ocr],
       ["type": "click", "ref": ocr, "x": 0], ["type": "hover", "ref": ocr, "y": 0],
       ["type": "click", "ref": ["ocr": "Continue", "role": "AXButton"]],
       ["type": "click", "ref": ["ocr": "Continue", "text": "Continue"]],
+      ["type": "click", "ref": ["ocr": "Continue", "sameRowAs": ""]],
+      ["type": "click", "ref": ["ocr": "Continue", "sameColumnAs": 1]],
+      ["type": "click", "ref": ["text": "Continue", "sameRowAs": "Staging"]],
+      ["type": "click", "ref": ["role": "AXButton", "sameColumnAs": "Ready"]],
       ["type": "click", "ref": ["ocr": ""]], ["type": "click", "ref": ["ocr": 1]],
       ["type": "click", "ref": ["ocr": "Continue", "matchMode": "regex"]],
     ] {

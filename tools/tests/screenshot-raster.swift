@@ -93,26 +93,75 @@ import ImageIO
     CTLineDraw(CTLineCreateWithAttributedString(text), context)
   }
 
-  static func testOCRMatching() async throws {
-    let context = canvas(840, 450)
-    context.setFillColor(CGColor.white)
-    context.fill(CGRect(x: 0, y: 0, width: 840, height: 450))
-    draw("Launch Review Archive", in: context, x: 40, y: 370)
-    draw("Window Sample", in: context, x: 40, y: 270)
-    draw("Window Sample", in: context, x: 40, y: 170)
-    draw("Save Save", in: context, x: 40, y: 70)
-    let raster = ScreenshotRaster(
-      image: context.makeImage()!, logicalRect: CGRect(x: 100, y: 200, width: 420, height: 225))
+  static func testOCRScope() throws {
+    func line(_ text: String, _ x: CGFloat, _ y: CGFloat) -> OCRMatch {
+      OCRMatch(text: text, confidence: 1, frame: CGRect(x: x, y: y, width: 40, height: 20))
+    }
+    let card = line("Card", 140, 119)
+    let page = OCRPage(lines: [
+      line("Staging", 20, 100), line("Queue", 101, 15), line("Ready", 250, 15),
+      card, line("Card", 250, 100), line("Card", 101, 160),
+      line("Touch", 141, 100), line("Touch", 101, 120),
+    ])
+    let target = OCRQuery(text: "Card", sameRowAs: "Staging", sameColumnAs: "Queue")
+    let match = try page.uniqueMatch(target)
+    precondition(match?.frame == card.frame, "Even one point of positive overlap counts on each axis.")
+    let touched = try page.matches(OCRQuery(text: "Touch", sameRowAs: "Staging", sameColumnAs: "Queue"))
+    precondition(touched?.isEmpty == true, "Edge contact must not count as overlap.")
+    let moved = try page.uniqueMatch(OCRQuery(text: "Card", sameRowAs: "Staging", sameColumnAs: "Ready"))
+    precondition(moved?.frame.minX == 250 && moved?.frame.minY == 100)
+    for query in [
+      OCRQuery(text: "Card", sameRowAs: "Staging"), OCRQuery(text: "Card", sameColumnAs: "Queue"),
+    ] {
+      let hits = try page.matches(query)
+      precondition(hits?.count == 2)
+      do {
+        _ = try page.uniqueMatch(query)
+        preconditionFailure("One axis did not uniquely identify a card.")
+      } catch let error as RPCError { precondition(error.code == .ambiguousTarget) }
+    }
+    for query in [
+      OCRQuery(text: "Card", sameRowAs: "staging"),
+      OCRQuery(text: "Car", mode: .prefix, sameColumnAs: "Que"),
+      OCRQuery(text: "Missing", mode: .contains, sameRowAs: "Staging", sameColumnAs: "ead"),
+    ] {
+      let hits = try page.matches(query)
+      precondition(hits == nil, "Anchor matching must be exact, regardless of target mode.")
+    }
+    for query in [
+      OCRQuery(text: "Missing", sameRowAs: "Card"), OCRQuery(text: "Queue", sameColumnAs: "Card"),
+    ] {
+      do {
+        _ = try page.matches(query)
+        preconditionFailure("An ambiguous anchor must not prove presence or absence.")
+      } catch let error as RPCError { precondition(error.code == .ambiguousTarget) }
+    }
+  }
 
-    let line = try await raster.ocrMatch(text: "Launch Review Archive")!
+  static func testOCRMatching() async throws {
+    let context = canvas(840, 650)
+    context.setFillColor(CGColor.white)
+    context.fill(CGRect(x: 0, y: 0, width: 840, height: 650))
+    draw("Launch Review Archive", in: context, x: 40, y: 570)
+    draw("Window Sample", in: context, x: 40, y: 470)
+    draw("Window Sample", in: context, x: 40, y: 370)
+    draw("Save Save", in: context, x: 40, y: 270)
+    draw("Keep", in: context, x: 150, y: 170)
+    draw("Banana", in: context, x: 40, y: 70)
+    let raster = ScreenshotRaster(
+      image: context.makeImage()!, logicalRect: CGRect(x: 100, y: 200, width: 420, height: 325))
+
+    let page = try await raster.ocrPage(retainingImage: true)
+    let labels = OCRPage(lines: page.lines)
+    let line = try page.uniqueMatch(OCRQuery(text: "Launch Review Archive"))!
     let json = line.json
     precondition(json["text"] as? String == "Launch Review Archive" && json["confidence"] is Float)
     precondition(json["frame"] as! [String: CGFloat] == line.frame.json as! [String: CGFloat])
     precondition(json["center"] as! [String: CGFloat] == ["x": line.frame.midX, "y": line.frame.midY])
     precondition((115...125).contains(line.frame.minX) && (228...238).contains(line.frame.midY))
     // Subword matches must hit the first and last words, never "Review" in the middle.
-    let launch = try await raster.ocrMatch(text: "Laun", mode: .prefix)!
-    let archive = try await raster.ocrMatch(text: "chive", mode: .contains)!
+    let launch = try labels.uniqueMatch(OCRQuery(text: "Laun", mode: .prefix))!
+    let archive = try labels.uniqueMatch(OCRQuery(text: "chive", mode: .contains))!
     precondition(launch.text == "Launch Review Archive" && archive.text == "Launch Review Archive")
     precondition((120...180).contains(launch.frame.midX) && (245...310).contains(archive.frame.midX))
     precondition((228...238).contains(launch.frame.midY) && (228...238).contains(archive.frame.midY))
@@ -120,19 +169,32 @@ import ImageIO
       ("Launch", TextMatchMode.exact), ("Archive", .prefix), ("launch", .contains),
       ("Missing", .exact),
     ] {
-      let match = try await raster.ocrMatch(text: text, mode: mode)
+      let match = try page.uniqueMatch(OCRQuery(text: text, mode: mode))
       precondition(match == nil)
     }
-    let repeated = try await raster.ocrMatch(text: "Save Save")
+    let repeated = try page.uniqueMatch(OCRQuery(text: "Save Save"))
     precondition(repeated != nil, "The repeated words must be recognized as a single line.")
-    for (text, mode) in [("Window Sample", TextMatchMode.exact), ("Save", .contains)] {
+    let second = try page.uniqueMatch(OCRQuery(text: "Save", mode: .contains, sameColumnAs: "Keep"))
+    precondition(second?.text == "Save Save" && (175...210).contains(second!.frame.midX))
+    for (text, mode) in [("Window Sample", TextMatchMode.exact), ("Save", .contains), ("ana", .contains)] {
+      let query = OCRQuery(text: text, mode: mode)
+      let hits = try page.matches(query)
+      precondition(hits?.count == 2, "Count both occurrences of \(text), even when they overlap.")
       do {
-        _ = try await raster.ocrMatch(text: text, mode: mode)
+        _ = try page.uniqueMatch(query)
         preconditionFailure("A duplicate label was not rejected.")
       } catch let error as RPCError {
         precondition(error.code == .ambiguousTarget)
       }
     }
+    // A thumbnail cannot be recognized at this size. Reuse the probe's original lines and bounds.
+    let thumbnail = try await page.result(["maxImageDimension": 32, "ocr": true])
+    precondition(decode(thumbnail).width == 32)
+    let lines = thumbnail["ocr"] as! [Object]
+    let exported = lines.first { $0["text"] as? String == line.text }!
+    precondition(exported["frame"] as! [String: CGFloat] == line.frame.json as! [String: CGFloat])
+    let imageOnly = try await page.result(["maxImageDimension": 32])
+    precondition(imageOnly["ocr"] == nil && imageOnly["sha256"] as! String == thumbnail["sha256"] as! String)
   }
 
   static func testMarksAndOCR() async throws {
@@ -201,6 +263,7 @@ import ImageIO
   static func main() async throws {
     try await testSampling()
     try await testMarksAndOCR()
+    try testOCRScope()
     try await testOCRMatching()
     print(
       "Passed crop sampling, PNG/JPEG encoding, mark placement, and Vision OCR on generated images."

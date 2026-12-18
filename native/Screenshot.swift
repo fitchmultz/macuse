@@ -49,6 +49,7 @@ final class CaptureCompletion: @unchecked Sendable {
   }
 }
 enum Screenshot {
+  static let defaultMaxDimension = 1920
   typealias Callback = (SCShareableContent?, Error?) -> Void
   fileprivate final class Flight { var callbacks = [ObjectIdentifier: Callback]() }
 
@@ -248,11 +249,12 @@ func screenshot(
   try await screenshot(p, CaptureWindow(window), crop: crop, marks: marks)
 }
 
-@MainActor func ocrMatch(
-  in window: NativeWindow, text: String, mode: TextMatchMode
-) async throws -> OCRMatch? {
-  let (raster, _) = try await captureRaster([:], CaptureWindow(window))
-  return try await raster.ocrMatch(text: text, mode: mode)
+@MainActor func ocrPage(in window: NativeWindow, options: Object = [:]) async throws -> OCRPage {
+  // A small exported thumbnail must not lower recognition quality or prove a false absence.
+  let dimension = max(Screenshot.defaultMaxDimension, try options.int("maxImageDimension", 0))
+  let keepImage = try options.flag("screenshot") || options.flag("ocr")
+  let (raster, _) = try await captureRaster(["maxImageDimension": dimension], CaptureWindow(window))
+  return try await raster.ocrPage(retainingImage: keepImage)
 }
 
 func screenshot(
@@ -272,7 +274,7 @@ private func captureRaster(
   _ p: Object, _ window: CaptureWindow?, crop: CGRect? = nil, showsCursor: Bool = false,
   screenRegion: CGRect? = nil
 ) async throws -> (ScreenshotRaster, Int) {
-  let maxSize = try p.int("maxImageDimension", 1920)
+  let maxSize = try p.int("maxImageDimension", Screenshot.defaultMaxDimension)
   guard (1...8192).contains(maxSize) else {
     throw RPCError(.invalidArgument, "maxImageDimension must be 1...8192.")
   }
