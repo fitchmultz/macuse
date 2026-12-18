@@ -1,6 +1,8 @@
 # MCP and Antigravity setup
 
-`tools/macuse-mcp.mjs` exposes all eight `macuse` tools directly over stdio MCP and shares `MacuseHelper.app`, which launches on the first tool call and stops active workflow recordings if the client disconnects. Complete [local installation and permissions](local-install.md) first.
+`tools/macuse-mcp.mjs` exposes all eight `macuse` tools directly over stdio MCP and shares `MacuseHelper.app`, which launches on the first native call and stops active workflow recordings if the client disconnects. Complete [local installation and permissions](local-install.md) first.
+
+To work in signed-in tabs, follow [browser setup](local-install.md#browser-setup) on the Mac running the server. Use `macuse_list` with `includeBrowserTabs: true` and `macuse_act` with [page actions](../../skills/macuse/SKILL.md#signed-in-browser-tabs). No extra MCP server is needed.
 
 ## Google Antigravity
 

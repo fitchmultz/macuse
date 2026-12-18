@@ -1,6 +1,21 @@
 {
   "evals": [
     {
+      "id": "linked-background-filter",
+      "prompt": "In the Jobs tab of my linked work Brave profile, filter by Staging, click Apply and tell me which builds failed. The heading should change to ‘Showing Staging’. Keep my active tab and typing as they are.",
+      "expected_output": "Use macuse_list with includeBrowserTabs true and query Jobs. Resolve one matching linked browserId and tabId, clarifying if needed. Inspect controls if unclear. Use macuse_act on those IDs with page_fill, page_click, page_wait for Showing Staging, then page_read rows. Verify completion and inspect available browser and focus evidence. Report failed builds only. No tab switch, native keyboard, profile copy or new browser."
+    },
+    {
+      "id": "safari-filtered-index",
+      "prompt": "In Safari window 418, the only matching scripted tab in your filtered results was at index 7. Count the articles on that page without switching tabs.",
+      "expected_output": "Use macuse_act with windowId 418, tabIndex 7 and page_eval with one synchronous expression such as document.querySelectorAll('article').length. Read steps[0].result. No browserId, guessed index 1, tabId or tab activation. If JavaScript from Apple Events is off, explain the Safari Developer setting; do not change it or target the visible page instead."
+    },
+    {
+      "id": "linked-inactive-tab-lifecycle",
+      "prompt": "Open https://example.org/ in my linked Chrome profile without selecting it, get its links and close only the tab you created. What if I've switched to it before you close it?",
+      "expected_output": "Use the linked browserId without a tab target, page_open first then page_read links. Use the returned tabId for any follow-up. Only page_close an inactive tab, last in its batch. Leave it open if selected and explain that closing it changes selection. Do not press New Tab, use native close_tab to bypass the restriction or replay an uncertain mutation."
+    },
+    {
       "id": "selected-projected-page",
       "prompt": "In window 418’s only table, look at original rows 21–30 counting from one. Of the selected jobs whose Environment is Staging and Status starts with Failed, show just Owner then Name. Give their original row numbers and the total size of the table. Don’t scroll or change the selection.",
       "expected_output": "One read_rows action without ref: start 20, count 10, rowScope selected, where [{ column: 'Environment', text: 'Staging' }, { column: 'Status', text: 'Failed', matchMode: 'prefix' }], columns ['Owner', 'Name'] if those headers are known. Use rows[].index + 1 for row numbers and rowCount for the unfiltered total. Don't repaginate matches, read all cells, infer selection from visibility or substitute all rows if AX selection is unavailable."

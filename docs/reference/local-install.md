@@ -4,7 +4,7 @@
 
 - Apple Silicon Mac on macOS 14.0+.
 - Node.js `24.22.3+` (24.x) or `26.13.1+`, and Pi `1.9.0+` from official Pi or `fitchmultz/pi` for the Pi package.
-- Permissions for `Macuse Helper` (`com.fitchmultz.macuse.helper`): Accessibility for listing, AX observation, actions, and workflow recording; Screen Recording for `screenshot`, `ocr`, and `scope: "display"`; and per-browser Automation for pinned browser navigation and scripted tab URLs.
+- Permissions for `Macuse Helper` (`com.fitchmultz.macuse.helper`): Accessibility for window listing, AX observation, native actions, and workflow recording; Screen Recording for `screenshot`, `ocr`, and `scope: "display"`; and per-browser Automation for Apple Events, including scripted tab URLs and page actions.
 
 ## Helper installation and updates
 
@@ -26,7 +26,7 @@ There are no install-time prompts. Pi, Antigravity, the CLI and MCP clients requ
 
 1. **Accessibility** is requested on the first window listing, UI inspection, targeted interaction, or workflow recording that needs it. The macOS prompt is asynchronous, so the first call can return `permission_denied`. After approving, check with `macuse_list({ includeWindows: false })` before continuing. Dismissing the request keeps subsequent calls quiet for that helper build.
 2. **Screen Recording** is requested when capturing a window, surface, or display, including OCR. Enable Macuse Helper under Screen & System Audio Recording, then call `macuse_reset({ restart: true })` if the running helper still lacks access.
-3. **Automation** is requested separately for each supported browser when reading scripted tabs or metadata or navigating a pinned browser window. Limit `includeBrowserTabs` to one browser with `app` or `pid`. If denied, enable the browser under Automation > Macuse Helper. Tab reads can still fall back to Accessibility; pinned navigation refuses.
+3. **Automation** is requested separately for each supported browser when reading scripted tabs or metadata, navigating a pinned browser window or sending page scripts via Apple Events. Limit native window discovery to one browser with `app` or `pid`. If denied, enable the browser under Automation > Macuse Helper. Tab inventory can still fall back to Accessibility; Apple Events page actions cannot.
 
 If a post-action observation fails, inspect the target again before deciding the next step. Never edit TCC databases.
 
@@ -66,6 +66,43 @@ const { session } = await createAgentSession({ ...options, tools: selected });
 await session.bindExtensions(bindings);
 session.setActiveToolsByName(selected);
 ```
+
+## Browser setup
+
+Use a linked Chrome or Brave profile to work in existing tabs or open an inactive tab. Use Apple Events for an existing Safari tab or a scriptable Chromium window without an extension. Both routes use the browser's own sign-in. Neither requires a debugging port, a separate browser executable or a copy of the profile.
+
+### Link Chrome or Brave
+
+1. From a stable Macuse package directory with dependencies installed, run `node tools/macuse.mjs browser install`. This registers a local native messaging host for your macOS account and prints the extension directory. It doesn't load the extension or change browser settings.
+2. In **each profile you want to link**, open `chrome://extensions` or `brave://extensions`. Turn on **Developer mode**, choose **Load unpacked** and select the printed `browser/` directory. Leave Macuse enabled with site access for the pages you want to use. See [Chrome's instructions](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked).
+3. Only for custom `page_eval` expressions, open **Macuse → Details → Allow User Scripts**. [Chrome 138 and later use this per-extension switch](https://developer.chrome.com/docs/extensions/reference/api/userScripts); earlier versions use Developer mode and need Chrome 135+ for `userScripts.execute`. Built-in reads, waits and form actions don't need this switch or JavaScript from Apple Events.
+4. With the profile running, check the link from the package directory:
+
+   ```bash
+   node tools/macuse.mjs call macuse_list '{"includeBrowserTabs":true,"includeWindows":false,"includeApps":false,"query":"example.org"}'
+   ```
+
+   Replace `example.org` with part of an open tab's title or URL. Look in `browsers[]` for `browserId` and `tabs[].tabId`. Remove `query` to list all linked tabs. Omitting native windows avoids asking for Automation just to find a linked tab.
+
+Keep the package directory in place. Reload Macuse on the extensions page after updates; rerun `browser install` if Macuse or Node moves. Refresh the inventory after a reconnect: `browserId` identifies the connection, not a permanent profile name. If the link is missing, check that the intended profile is open and the extension is enabled, then reload the extension.
+
+### Use Apple Events without an extension
+
+Allow **Macuse Helper** to control the browser under **System Settings → Privacy & Security → Automation** when prompted. For **all** `page_*` actions on this route, also enable the browser's JavaScript permission yourself:
+
+- **Safari:** Under **Safari → Settings → Advanced**, select **Show features for web developers**. In **Settings → Developer**, enable [Allow JavaScript from Apple Events](https://developer.apple.com/documentation/safari-developer-tools/developer-settings).
+- **Chrome and Chromium browsers that offer the option:** Choose **View → Developer → Allow JavaScript from Apple Events** in the [browser menu](https://support.google.com/chrome/?p=applescript).
+
+This lets apps with Automation access run JavaScript in the browser. It is separate from allowing a site's own JavaScript. Macuse does not change these settings. With the browser open, try:
+
+```bash
+node tools/macuse.mjs call macuse_list '{"app":"Safari","includeBrowserTabs":true,"query":"example.org"}'
+node tools/macuse.mjs call macuse_act '{"windowId":418,"tabIndex":3,"action":{"type":"page_read","format":"links"}}'
+```
+
+Replace the example domain and numbers with your target and the returned `windows[].windowId` and `browser.tabs[].index` (one-based). For Chromium prefer its scripted `tabId` instead of `tabIndex`. These are **not** the identifiers from `browsers[]`. Apple Events supports existing tabs only, synchronous expressions and no `page_open`, `page_navigate` or `page_close`.
+
+Complete setup before unattended work. Browser-internal pages, cross-origin frame contents, suspended tabs and actions requiring a trusted gesture may be unavailable. If page scripting isn't available, Accessibility can sometimes inspect the selected page of a background window, not arbitrary hidden tabs. See [page targeting, verification and fallback](../../skills/macuse/SKILL.md#signed-in-browser-tabs).
 
 ## CLI and session lifetime
 
@@ -109,7 +146,7 @@ Pi activates the five core tools by default and loads the three workflow-recordi
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
 | `macuse_list`          | List running apps, windows including sheets and popovers, browser tabs, displays, and permission state.                                    |
 | `macuse_observe`       | Inspect a pinned window, menu bar, Dock, notifications, extras, menus, display, or clipboard (AX, screenshots, OCR, diffs, and UTIs).      |
-| `macuse_act`           | Run one action or an ordered batch (up to 200 actions), background-first with automatic focus/session fallback unless `allowFocus: false`. |
+| `macuse_act`           | Run up to 200 ordered actions on a single page or use native actions with automatic focus and session fallback unless `allowFocus: false`. |
 | `macuse_wait`          | Wait for a window, title/URL, sheet/popover, element, or `anyOf` condition without polling loops (up to 10 minutes).                       |
 | `macuse_reset`         | Clear held snapshots, or stop recording and restart `MacuseHelper.app` with `restart: true`.                                               |
 | `macuse_record_start`  | Record a user demonstration via Accessibility (no video; optional `maxDurationSec` up to 86400, default 1800).                             |
