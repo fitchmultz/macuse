@@ -107,7 +107,7 @@ private enum KeyboardStep {
   case passthrough, targeted, dependent, other
 
   init(_ kind: String, _ action: Object) {
-    if kind == "sleep" || (kind == "key" && systemKeyCode(action) != nil) {
+    if kind == "sleep" || kind == "read_text" || (kind == "key" && systemKeyCode(action) != nil) {
       self = .passthrough
     } else if kind == "key" || kind == "type" || kind == "paste" {
       self = action["ref"] == nil ? .dependent : .targeted
@@ -610,18 +610,27 @@ func uniqueLiteralRange(of oldText: String, in text: String) throws -> NSRange {
   return first
 }
 
+func readTextValue(
+  _ ref: StoredElement, readAttribute: (AXUIElement, String) throws -> CFTypeRef? = readAX
+) throws -> String {
+  guard !ref.secure, let role = try readAttribute(ref.el, kAXRoleAttribute) as? String,
+    try !isSecureAXRole(role, readAttribute(ref.el, kAXSubroleAttribute) as? String)
+  else {
+    throw RPCError(.permissionDenied, "Cannot confirm the field is nonsecure.")
+  }
+  guard let text = try readAttribute(ref.el, kAXValueAttribute) as? String else {
+    throw RPCError(.unsupportedAction, "The field does not expose a text value.")
+  }
+  return text
+}
+
 @MainActor func performReplaceText(
   _ p: Object, pid: pid_t, ref: StoredElement, dispatch: ActionDispatch
 ) async throws -> Object {
   let oldText = try p.string("oldText")
   let newText = try p.string("newText")
   let el = ref.el
-  guard !ref.secure, !isSecure(el) else {
-    throw RPCError(.permissionDenied, "Cannot search a secure field.")
-  }
-  guard let text = try readAX(el, kAXValueAttribute) as? String else {
-    throw RPCError(.unsupportedAction, "The field does not expose a text value.")
-  }
+  let text = try readTextValue(ref)
   let match = try uniqueLiteralRange(of: oldText, in: text)
   guard isSettable(el, kAXSelectedTextAttribute) else {
     throw RPCError(.unsupportedAction, "AXSelectedText is not settable.")
@@ -931,6 +940,8 @@ func remoteViewDescription(role: String?, pid: pid_t) -> String {
     return [:]
   case "set_selected_text":
     return try await setSelectedText(p.string("text"), pid: item.owner.pid, ref: ref, dispatch: dispatch)
+  case "read_text":
+    return ["text": try readTextValue(ref)]
   case "set_value":
     return try await performSetValue(p, pid: item.owner.pid, ref: ref, dispatch: dispatch)
   default:
@@ -1787,7 +1798,7 @@ private func actionURL(_ p: Object) throws -> URL {
       return liveElement
     }
     guard let prior, let w else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }
-    let entry = try prior.resolve(p.string(key), w, enabledRequired: kind != "hover")
+    let entry = try prior.resolve(p.string(key), w, enabledRequired: requiresEnabledElement(kind))
     onElement(entry.el)
     return entry
   }
@@ -1890,6 +1901,8 @@ private func actionURL(_ p: Object) throws -> URL {
     default:
       return try await performSetValue(p, pid: w.pid, ref: ref, dispatch: dispatch)
     }
+  case "read_text":
+    return ["text": try readTextValue(reference("ref"))]
   case "replace_text":
     return try await performReplaceText(p, pid: w.pid, ref: reference("ref"), dispatch: dispatch)
   case "set_selected_range":

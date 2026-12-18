@@ -4,6 +4,7 @@ import Foundation
 enum SetValueTest {
   @MainActor static func run() async throws {
     try checkVerifyModeParsing()
+    try await checkReadText()
     try checkLiteralReplacement()
     try checkAutomaticSelectionText()
     try checkSelectionWrite()
@@ -53,6 +54,59 @@ enum SetValueTest {
         precondition(error.code == .invalidArgument)
       }
     }
+  }
+
+  @MainActor private static func checkReadText() async throws {
+    let action: Object = [
+      "type": "read_text", "ref": ["role": kAXTextAreaRole, "childRole": kAXSheetRole],
+    ]
+    let live = try LiveActionRef(action)!
+    precondition(!live.enabledRequired && live.childRole == kAXSheetRole)
+    let next = ActionDispatch(following: [("read_text", action), ("key", ["key": "return"])])
+    precondition(next.needsKeyboardRecipient)
+
+    let pid = getpid()
+    let el = AXUIElementCreateApplication(pid)
+    var births = [pid_t: String?]()
+    func field(secure: Bool) -> StoredElement {
+      StoredElement(el: el, role: kAXTextAreaRole, enabled: false, secure: secure,
+        inWebArea: false, hostPid: pid, remoteBirths: &births)
+    }
+    let ref = field(secure: false)
+    var attrs = AXBatch(el, [])
+    attrs.merge(AXBatch.identity + [kAXTitleAttribute], [
+      kAXTextAreaRole as CFString, kCFNull!, "Not the value" as CFString,
+    ])
+    func read() throws -> String {
+      try readTextValue(ref) { _, key in try attrs.checked(key) }
+    }
+    for expected in ["", String(repeating: "\t🦊 é e\u{301}\r\n", count: 200)] {
+      attrs.merge([kAXValueAttribute], [expected as CFString])
+      let text = try read()
+      precondition(text.utf16.elementsEqual(expected.utf16))
+    }
+    for value: CFTypeRef in [kCFNull!, NSNumber(value: 42)] {
+      attrs.merge([kAXValueAttribute], [value])
+      await expectError(.unsupportedAction, "no string AXValue") { _ = try read() }
+    }
+    attrs.merge([kAXValueAttribute], nil, status: .cannotComplete)
+    await expectError(.actionFailed, "unavailable AXValue") { _ = try read() }
+    attrs.merge([kAXSubroleAttribute], ["AXSecureTextArea" as CFString])
+    await expectError(.permissionDenied, "live secure subrole before value access") { _ = try read() }
+    attrs.merge([kAXSubroleAttribute], nil, status: .apiDisabled)
+    await expectError(.permissionDenied, "unavailable security metadata") { _ = try read() }
+
+    let window = NativeWindow(
+      app: NativeApp(pid: pid), birth: "fixture", el: el, id: 42, cg: nil,
+      role: kAXSheetRole, title: nil, document: nil, frame: nil, minimized: false, focused: false,
+      main: false, parentWindowId: 1, parentEl: AXUIElementCreateSystemWide())
+    let dispatch = ActionDispatch()
+    await expectError(.permissionDenied, "secure read_text step") {
+      _ = try await dispatchAction(
+        "read_text", action, window, SnapshotStore(), dispatch,
+        liveMatch: .element(field(secure: true)), onElement: { _ in })
+    }
+    precondition(!dispatch.sent)
   }
 
   private static func checkLiteralReplacement() throws {
