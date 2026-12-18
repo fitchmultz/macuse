@@ -103,11 +103,15 @@ private func checkAX(_ rc: AXError, _ label: String) throws {
   }
   throw RPCError(code, "\(label) returned AX error \(rc.rawValue).")
 }
+func isPassiveStep(_ kind: String) -> Bool {
+  kind == "sleep" || kind == "wait" || kind == "read_text"
+}
+
 private enum KeyboardStep {
   case passthrough, targeted, dependent, other
 
   init(_ kind: String, _ action: Object) {
-    if kind == "sleep" || kind == "read_text" || (kind == "key" && systemKeyCode(action) != nil) {
+    if isPassiveStep(kind) || (kind == "key" && systemKeyCode(action) != nil) {
       self = .passthrough
     } else if kind == "key" || kind == "type" || kind == "paste" {
       self = action["ref"] == nil ? .dependent : .targeted

@@ -216,11 +216,13 @@ enum SetValueTest {
   private static func checkKeyboardRecipient() {
     let enter: (String, Object) = ("key", ["key": "return"])
     let delay: (String, Object) = ("sleep", ["ms": 20])
+    let wait: (String, Object) = ("wait", ["condition": ["kind": "window_present"]])
     let media: (String, Object) = ("key", ["key": "volume_up"])
     for (kind, params) in [enter, ("type", ["text": "x"]), ("paste", ["text": "y"])] {
       precondition(ActionDispatch(following: [(kind, params)]).needsKeyboardRecipient)
       let delayed = ActionDispatch(following: [delay, delay, (kind, params)])
       precondition(delayed.needsKeyboardRecipient)
+      precondition(ActionDispatch(following: [wait, (kind, params)]).needsKeyboardRecipient)
       var targeted = params
       targeted["ref"] = "e2"
       precondition(!ActionDispatch(following: [(kind, targeted)]).needsKeyboardRecipient)
@@ -254,8 +256,9 @@ enum SetValueTest {
     }
     let first = try step("type", target, child: original)
     let sleep = try step("sleep", ["ms": 70])
+    let wait = try step("wait", ["condition": ["kind": "window_present"]])
     let media = try step("key", ["key": "volume_up"])
-    precondition(first == nil && sleep == nil && media == nil)
+    precondition(first == nil && sleep == nil && wait == nil && media == nil)
     for kind in ["type", "key", "paste"] {
       let next = try step(kind, [:])
       precondition(next.map { sameWindow($0, original) } == true)
