@@ -128,7 +128,7 @@ function inTab(session, browserId, tabId) {
       if (typeof failure === "string") {
         assert.equal(result.error?.code, failure);
       } else {
-        assert.match(JSON.stringify(result.error), failure);
+        assert.match(result.error?.message ?? "", failure);
       }
     } else {
       assert.equal(result.isError, false, result.error?.message);
@@ -189,7 +189,13 @@ async function checkLinksAndRows(act, url) {
       expected,
     );
   }
-  const links = await act({ type: "page_read", format: "links", css: "aside" });
+  const readLinks = { type: "page_read", format: "links", css: "aside" };
+  await act(readLinks, /\bcount\b/i);
+  const links = await act({ ...readLinks, count: 1 });
+  assert.deepEqual(
+    items(links.items).map((link) => link.name),
+    [longText],
+  );
   assert.equal(items(links.items)[0]?.href, `${url}#destination`);
   for (const css of ["#blank", "#blank span", "#svg-child"]) {
     const refusal = await act({ type: "page_click", target: { css } }, "focus_required");
