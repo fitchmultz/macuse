@@ -102,6 +102,95 @@ export const withinLabel = (selector: Evidence | undefined): string => {
   return scope === "" ? "" : `in ${scope}`;
 };
 
+const columnLabel = (column: unknown): string => {
+  if (typeof column === "string") {
+    return JSON.stringify(clipLiteralInline(column));
+  }
+  return typeof column === "number" ? String(column) : "";
+};
+
+const rowPreview = (
+  values: unknown[],
+  label: (value: unknown) => string,
+  separator: string,
+): string => {
+  const shown = values.slice(0, 2);
+  const remaining = values.length - shown.length;
+  return shown.map(label).join(separator) + (remaining > 0 ? ` +${remaining}` : "");
+};
+
+const whereLabel = (query: Evidence): string | undefined => {
+  const filters = arrayField(query, "where");
+  const condition = (value: unknown): string =>
+    isRecord(value) ? `${columnLabel(value.column)} ${selectorLabel(value)}` : "";
+  return filters.length === 0 ? undefined : `where ${rowPreview(filters, condition, " and ")}`;
+};
+
+const rowScope = (input: Evidence | undefined): string => {
+  const scope = stringField(input, "rowScope");
+  return scope === "visible" || scope === "selected" ? scope : "";
+};
+
+export const readRowsLabel = (action: Evidence, input: Evidence | undefined): string => {
+  const total = numberField(action, "rowCount");
+  if (total === undefined || !Array.isArray(action.rows)) {
+    return "read_rows";
+  }
+  const columns = Array.isArray(action.columns) ? action.columns.length : undefined;
+  const width = columns === undefined ? "" : `, ${columns} column${columns === 1 ? "" : "s"}`;
+  const filtered = rowScope(input) !== "" || arrayField(input, "where").length > 0;
+  const counts = filtered
+    ? `${action.rows.length} matched, ${total} total`
+    : `${action.rows.length} of ${total}`;
+  return `read_rows (${counts} row${total === 1 ? "" : "s"}${width})`;
+};
+
+const rowSelectionLabel = (rows: unknown[]): string => {
+  const shown: Evidence[] = [];
+  for (const row of rows) {
+    if (
+      isRecord(row) &&
+      (shown.length === 0 || row.index !== undefined || row.where !== undefined)
+    ) {
+      shown.push(row);
+    }
+    if (shown.length === 2) {
+      break;
+    }
+  }
+  if (shown.length === 0) {
+    return "";
+  }
+  const labels = shown.map((row) => {
+    const index = numberField(row, "index");
+    const guard = whereLabel(row) ?? selectorLabel(row);
+    return index === undefined ? guard : [`index ${index}`, guard].filter(Boolean).join(" ");
+  });
+  const others = rows.length > shown.length ? ` +${rows.length - shown.length}` : "";
+  return `${labels.join(", ")}${others}`;
+};
+
+export const rowContext = (action: Evidence, target: string, scope: string): string => {
+  if (action.type === "read_rows") {
+    const start = numberField(action, "start");
+    const count = numberField(action, "count");
+    const columns = arrayField(action, "columns");
+    return [
+      target,
+      scope,
+      rowScope(action),
+      start === undefined ? "" : `start ${start}`,
+      count === undefined ? "" : `count ${count}`,
+      columns.length === 0 ? "" : `columns ${rowPreview(columns, columnLabel, ", ")}`,
+      whereLabel(action),
+    ]
+      .filter(Boolean)
+      .join(" ");
+  }
+  const row = rowSelectionLabel(arrayField(action, "rowRefs"));
+  return [row, target === "" ? "" : `on ${target}`, scope].filter(Boolean).join(" ");
+};
+
 const dragEndpoint = (action: Evidence, side: "from" | "to"): string => {
   const ref = recordField(action, `${side}Ref`);
   const x = numberField(action, `${side}X`);

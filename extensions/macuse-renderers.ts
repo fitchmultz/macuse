@@ -20,8 +20,10 @@ import {
   isRecord,
   numberField,
   ocrReceipt,
+  readRowsLabel,
   recordField,
   resetContainer,
+  rowContext,
   sanitizeInlineText,
   selectorLabel,
   stringField,
@@ -73,38 +75,6 @@ const selectRowsLabel = (action: Evidence | undefined): string => {
     : `select_rows (${count} ${count === 1 ? "row" : "rows"})`;
 };
 
-const readRowsLabel = (action: Evidence | undefined): string => {
-  const total = numberField(action, "rowCount");
-  if (total === undefined || !Array.isArray(action?.rows)) {
-    return "read_rows";
-  }
-  const columns = Array.isArray(action.columns) ? action.columns.length : undefined;
-  const width = columns === undefined ? "" : `, ${columns} column${columns === 1 ? "" : "s"}`;
-  return `read_rows (${action.rows.length} of ${total} row${total === 1 ? "" : "s"}${width})`;
-};
-
-const rowSelectionLabel = (rows: unknown[]): string => {
-  const shown: Evidence[] = [];
-  for (const row of rows) {
-    if (isRecord(row) && (shown.length === 0 || row.index !== undefined)) {
-      shown.push(row);
-    }
-    if (shown.length === 2) {
-      break;
-    }
-  }
-  if (shown.length === 0) {
-    return "";
-  }
-  const labels = shown.map((row) => {
-    const index = numberField(row, "index");
-    const guard = selectorLabel(row);
-    return index === undefined ? guard : [`index ${index}`, guard].filter(Boolean).join(" ");
-  });
-  const others = rows.length > shown.length ? ` +${rows.length - shown.length}` : "";
-  return `${labels.join(", ")}${others}`;
-};
-
 const actionContext = (action: Evidence | undefined): string => {
   if (action === undefined) {
     return "";
@@ -122,23 +92,6 @@ const actionContext = (action: Evidence | undefined): string => {
   }
   const target = stringField(action, "ref") ?? selectorLabel(ref);
   return rowContext(action, target, scope);
-};
-
-const rowContext = (action: Evidence, target: string, scope: string): string => {
-  if (action.type === "read_rows") {
-    const start = numberField(action, "start");
-    const count = numberField(action, "count");
-    return [
-      target,
-      scope,
-      start === undefined ? "" : `start ${start}`,
-      count === undefined ? "" : `count ${count}`,
-    ]
-      .filter(Boolean)
-      .join(" ");
-  }
-  const row = rowSelectionLabel(arrayField(action, "rowRefs"));
-  return [row, target === "" ? "" : `on ${target}`, scope].filter(Boolean).join(" ");
 };
 
 const waitActionLabel = (action: Evidence | undefined): string => {
@@ -174,9 +127,6 @@ const richActionLabel = (type: string, action: Evidence | undefined): string => 
   }
   if (type === "select_rows") {
     return selectRowsLabel(action);
-  }
-  if (type === "read_rows") {
-    return readRowsLabel(action);
   }
   if (type === "set_disclosing") {
     const disclosing = booleanField(action, "disclosing");
@@ -513,18 +463,14 @@ const stepTarget = (step: Evidence, input: Evidence | undefined, batch: boolean)
   return isOcrCondition(condition) ? waitCallLabel(input, condition) : withinLabel(condition);
 };
 
-const stepLine = (step: Evidence, theme: Theme, expanded: boolean, target: string): string => {
+const stepLine = (step: Evidence, theme: Theme, expanded: boolean, label: string): string => {
   const status = stringField(step, "status") ?? "status unavailable";
   const colors = { ok: "success", unknown: "warning" } as const;
   const color = status === "ok" || status === "unknown" ? colors[status] : "error";
-  const action = actionLabel(step, "matchedPath") ?? "action";
   const error = stringField(recordField(step, "error"), "message");
   const receipt = ocrReceipt(step);
   return [
-    theme.fg(
-      "toolTitle",
-      clipInline([action, target].filter(Boolean).join(" "), expanded ? 200 : 128),
-    ),
+    theme.fg("toolTitle", clipInline(label, expanded ? 200 : 128)),
     theme.fg(color, clipInline(status, 24)),
     receipt === "" ? "" : theme.fg("muted", receipt),
     focusBadge(step, theme),
@@ -547,8 +493,13 @@ const stepPreview = (
   const text = visible
     .map((step, index) => {
       const action = batch[omitted + index] ?? recordField(request, "action");
-      const target = stepTarget(step, isRecord(action) ? action : undefined, batch.length > 1);
-      return stepLine(step, theme, expanded, target);
+      const input = isRecord(action) ? action : undefined;
+      const target = stepTarget(step, input, batch.length > 1);
+      const label =
+        step.type === "read_rows"
+          ? readRowsLabel(step, input)
+          : (actionLabel(step, "matchedPath") ?? "action");
+      return stepLine(step, theme, expanded, [label, target].filter(Boolean).join(" "));
     })
     .join("\n");
   return { text, omitted };

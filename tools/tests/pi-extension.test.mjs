@@ -729,6 +729,55 @@ nodeTest("row cards show the requested slice and actual counts without exposing 
   }
 });
 
+nodeTest(
+  "row cards distinguish page matches from the table total and preview column guards",
+  () => {
+    const where = [
+      { column: "State", text: "Ready" },
+      { column: 0, text: "Dev", matchMode: "prefix" },
+    ];
+    const action = {
+      type: "read_rows",
+      rowScope: "visible",
+      start: 4,
+      count: 2,
+      columns: [0, "0"],
+      where,
+    };
+    const step = {
+      type: "read_rows",
+      status: "ok",
+      rowCount: 95,
+      rows: [],
+      columns: ["Private header", "0"],
+    };
+    for (const expanded of [false, true]) {
+      const options = { expanded, width: 160 };
+      const result = { content: [], details: { macuse: { steps: [step] } }, isError: false };
+      const card = renderCard("macuse_act", { action }, result, options);
+      assert.match(card, /read_rows visible start 4 count 2 columns 0, "0"/u);
+      assert.match(card, /where "State" exact:"Ready" and 0 prefix:"Dev"/u);
+      assert.match(card, /read_rows \(0 matched, 95 total rows, 2 columns\)/u);
+      assert.doesNotMatch(card, /Private/u);
+      const select = { type: "select_rows", rowRefs: [{ index: 4, where }] };
+      const actions = [select, { type: "read_rows", rowScope: "selected" }];
+      const steps = [
+        { type: "select_rows", status: "ok", selectedCount: 1 },
+        { ...step, rows: [{ index: 4, cells: ["Private value", "0"] }] },
+      ];
+      const batch = renderCard(
+        "macuse_act",
+        { actions },
+        { ...result, details: { macuse: { steps } } },
+        options,
+      );
+      assert.match(batch, /index 4 where "State" exact:"Ready" and 0 prefix:"Dev"/u);
+      assert.match(batch, /read_rows \(1 matched, 95 total rows, 2 columns\) selected/u);
+      assert.doesNotMatch(batch, /Private/u);
+    }
+  },
+);
+
 nodeTest("scoped controls, waits and named rows distinguish target and enclosing matches", () => {
   const within = { role: "AXRow", text: "Staging" };
   const ref = { role: "AXButton", text: "Retry", matchMode: "prefix", within };
