@@ -831,23 +831,25 @@ import Carbon.HIToolbox
       ("scroll", ["type": "scroll", "x": 10, "y": 10, "deltaY": -20]),
       ("open_url", ["type": "open_url", "url": "https://example.com", "windowId": 202]),
     ]
-    let foldedTarget = try GlobalAction.preflightTarget(for: mixedActions, baseTarget: dispatchTarget)
+    let foldedTarget = try GlobalAction.preflightTarget(
+      for: mixedActions, baseTarget: dispatchTarget, store: store).target
     precondition(foldedTarget["windowId"] as? CGWindowID == 202)
     let down: (String, Object) = ("mouse_down", ["x": 10, "y": 20])
     let pinnedURL = mixedActions[1]
     for ref in [["ocr": "Drop"], ["text": "Drop"]] {
       let up: (String, Object) = ("mouse_up", ["ref": ref])
       expectRPCError(.invalidArgument, "a later open_url cannot target an earlier live ref") {
-        _ = try GlobalAction.preflightTarget(for: [down, up, pinnedURL], baseTarget: [:])
+        _ = try GlobalAction.preflightTarget(for: [down, up, pinnedURL], baseTarget: [:], store: store)
       }
-      let earlier = try GlobalAction.preflightTarget(for: [pinnedURL, up], baseTarget: [:])
+      let earlier = try GlobalAction.preflightTarget(for: [pinnedURL, up], baseTarget: [:], store: store).target
       precondition(earlier["windowId"] as? CGWindowID == 202)
       for target: Object in [["windowId": 202], ["pid": remotePid], ["app": "Test"], ["snapshotId": snapB]] {
-        _ = try GlobalAction.preflightTarget(for: [up], baseTarget: target)
+        _ = try GlobalAction.preflightTarget(for: [up], baseTarget: target, store: store)
       }
     }
     _ = try GlobalAction.preflightTarget(
-      for: [down, ("mouse_up", ["x": 10, "y": 20]), ("key", ["key": "escape"])], baseTarget: [:])
+      for: [down, ("mouse_up", ["x": 10, "y": 20]), ("key", ["key": "escape"])],
+      baseTarget: [:], store: store)
     let matchingBaselineParams: Object = [
       "pid": remotePid, "observeOptions": ["diffFromSnapshotId": snapB],
     ]
@@ -942,7 +944,7 @@ import Carbon.HIToolbox
     expectRPCError(.invalidArgument, "conflicting open_url.windowId vs batch windowId") {
       _ = try GlobalAction.preflightTarget(
         for: [("open_url", ["type": "open_url", "url": "https://example.com", "windowId": 202])],
-        baseTarget: ["windowId": 101])
+        baseTarget: ["windowId": 101], store: store)
     }
     print("Passed pre-dispatch act validation: refs, diff baseline identity, and snapshot target")
   }

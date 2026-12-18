@@ -902,6 +902,14 @@ struct WaitPlan {
     }
   }
 
+  // An absence match may have no live window. Keep its snapshot's identity for later steps
+  // instead of falling back to whichever document is now the only one in the app.
+  func advanceTarget(_ target: inout Object, pinned: NativeWindow? = nil) {
+    guard let id = pinned?.id ?? snapshots.pinnedSnapshot?.windowId else { return }
+    target["windowId"] = id
+    target["pid"] = pinned?.pid ?? snapshots.pinnedSnapshot?.pid
+  }
+
   @MainActor func runStep(
     target: Object, pinned: inout NativeWindow?, requestDeadline: DispatchTime?, details: inout Object,
     resolveWindow: ((Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil

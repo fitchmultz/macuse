@@ -1620,6 +1620,37 @@ enum WaitConditionsTest {
     precondition(resolvedSingle.pinnedSnapshot?.windowId == 202)
     precondition(resolvedSingle.branches.count == 1 && resolvedSingle.branches[0].expected != nil)
 
+    // Both windows belong to the same process. A later wait on B must not fail only
+    // after a live edit was already sent to A.
+    func wait(_ snapshotId: String) -> (String, Object) {
+      ("wait", ["condition": ["kind": "window_present", "snapshotId": snapshotId]])
+    }
+    let waitA = wait(snapIdA), waitB = wait(snapIdB)
+    let edit: (String, Object) = ("set_value", ["ref": ["role": "AXTextArea"], "value": "updated"])
+    let openB: (String, Object) = ("open_url", ["windowId": 202])
+    let unpinned: (String, Object) = ("wait", ["condition": ["kind": "window_present"]])
+    let sameWindow = wait(store.retain(try store.get(snapIdA)))
+    for target: Object in [[:], ["pid": getpid()]] {
+      for actions in [[waitA, edit, waitB], [openB, edit, waitA], [waitA, edit, openB]] {
+        do {
+          _ = try GlobalAction.preflightTarget(for: actions, baseTarget: target, store: store)
+          preconditionFailure("Preflight accepted conflicting window identities surrounding an edit")
+        } catch let error as RPCError {
+          precondition(error.code == (actions.last?.0 == "open_url" ? .invalidArgument : .targetChanged))
+        }
+      }
+      let valid = try GlobalAction.preflightTarget(
+        for: [waitA, edit, unpinned, sameWindow], baseTarget: target, store: store)
+      precondition(valid.target["windowId"] as? CGWindowID == 101 && valid.target["snapshotId"] == nil)
+      precondition(valid.waits.count == 4 && valid.waits[1] == nil && valid.waits[2] != nil)
+      _ = try GlobalAction.preflightTarget(for: [waitB, edit, openB], baseTarget: target, store: store)
+    }
+    for earlier in [edit, unpinned] {
+      expectInvalidArg({
+        _ = try GlobalAction.preflightTarget(for: [earlier, waitA], baseTarget: [:], store: store)
+      }, "A later wait must not authorize an earlier step")
+    }
+
     let compositeCrossWin = try ParsedWaitCondition([
       "kind": "anyOf",
       "conditions": [

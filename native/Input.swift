@@ -1678,21 +1678,31 @@ enum GlobalAction: String {
   }
 
   static func preflightTarget(
-    for actions: [(String, Object)], baseTarget: Object
-  ) throws -> Object {
+    for actions: [(String, Object)], baseTarget: Object, store: SnapshotStore,
+    priorWindow: WindowSnapshot? = nil
+  ) throws -> (target: Object, waits: [WaitPlan?]) {
     var result = baseTarget
-    for (kind, action) in actions {
+    var expected = priorWindow
+    // Advance only the validation target. Dispatch acquires each pin at its own step.
+    let waits = try actions.map { kind, action -> WaitPlan? in
+      if kind == "wait" {
+        let wait = try WaitPlan(action, store: store, batchTarget: result, priorWindow: expected)
+        expected = wait.snapshots.pinnedSnapshot ?? expected
+        wait.advanceTarget(&result)
+        return wait
+      }
       if action["ref"] is Object && !hasWindowTarget(result) {
         throw RPCError(.invalidArgument, "Live refs require a windowId, pid, app or window snapshot.")
       }
-      guard kind == Self.openURL.rawValue, action["windowId"] != nil else { continue }
+      guard kind == Self.openURL.rawValue, action["windowId"] != nil else { return nil }
       let id: CGWindowID = try action.integer("windowId")
       if result["windowId"] != nil, try result.integer("windowId", as: CGWindowID.self) != id {
         throw RPCError(.invalidArgument, "open_url.windowId must match the action batch's windowId.")
       }
       result["windowId"] = id
+      return nil
     }
-    return result
+    return (result, waits)
   }
 
   @MainActor func dispatch(

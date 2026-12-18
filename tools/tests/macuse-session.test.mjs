@@ -309,6 +309,26 @@ nodeTest(
   },
 );
 
+nodeTest("a wait snapshot targets later live refs without becoming a batch snapshot", () => {
+  const pinned = { kind: "window_present", snapshotId: "first" };
+  const present = { kind: "window_present" };
+  const wait = { type: "wait", condition: present };
+  const edit = { type: "set_value", ref: { role: "AXTextArea" }, value: "updated" };
+  for (const condition of [pinned, { kind: "anyOf", conditions: [present, pinned] }]) {
+    const first = { ...wait, condition };
+    const actions = [first, edit, wait];
+    assert.deepEqual(validatedInput("macuse_act", { actions }), { actions, allowFocus: true });
+    for (const invalid of [
+      [edit, first],
+      [wait, first],
+      [first, { ...edit, ref: "e1" }],
+      [first, { ...wait, condition: { kind: "element_present", ref: "e1" } }],
+    ]) {
+      assert.throws(() => validatedInput("macuse_act", { actions: invalid }), /snapshotId/iu);
+    }
+  }
+});
+
 nodeTest("invalid ordered reads and waits refuse the whole batch before dispatch", async () => {
   const { session, calls } = fixture({});
   const missingSnapshot = { kind: "element_present", ref: "e2" };

@@ -196,32 +196,18 @@ private let actionChanges =
   var pinned: NativeWindow?
   var priorWindow: WindowSnapshot?
   var surface: SurfaceSnapshot?
-  var preflightTarget = try GlobalAction.preflightTarget(for: typedActions, baseTarget: target)
   if p["snapshotId"] != nil {
     let id = try p.string("snapshotId")
     switch try store.get(id) {
     case .window(let prior):
       priorWindow = prior
-      try prior.validateExplicitTarget(preflightTarget)
+      try prior.validateExplicitTarget(target)
       target["windowId"] = prior.windowId
       target["pid"] = prior.pid
-      preflightTarget["windowId"] = prior.windowId
-      preflightTarget["pid"] = prior.pid
       if let app = target["app"] {
         _ = try Discovery().resolveApp(["app": app, "pid": prior.pid])
       }
-      if !launchBeforeWindow && needsLiveWindow && liveRefs[0] == nil && typedActions[0].0 != "wait" {
-        let live = try Discovery().resolveWindow(target)
-        try prior.validate(live)
-        pinned = live
-      }
     case .surface(let snapshot):
-      guard preflightTarget["windowId"] == nil, target["displayId"] == nil
-      else {
-        throw RPCError(
-          .invalidArgument,
-          "Surface actions cannot target a window or display.")
-      }
       if (snapshot.scope == .dock || snapshot.scope == .notifications)
         && (p["pid"] != nil || p["app"] != nil)
       {
@@ -242,12 +228,17 @@ private let actionChanges =
   if (surface != nil || priorWindow?.menuBar != nil), liveRefs.contains(where: { $0 != nil }) {
     throw RPCError(.invalidArgument, "Live refs require a window snapshot.")
   }
-  // Validate every condition and resolve its snapshot refs before sending any input.
-  var waitTarget = target
-  let waits = try typedActions.map { kind, action -> WaitPlan? in
-    if kind == "open_url", let id = action["windowId"] { waitTarget["windowId"] = id }
-    guard kind == "wait" else { return nil }
-    return try WaitPlan(action, store: store, batchTarget: waitTarget, priorWindow: priorWindow)
+  let (preflightTarget, waits) = try GlobalAction.preflightTarget(
+    for: typedActions, baseTarget: target, store: store, priorWindow: priorWindow)
+  if surface != nil, preflightTarget["windowId"] != nil || target["displayId"] != nil {
+    throw RPCError(.invalidArgument, "Surface actions cannot target a window or display.")
+  }
+  if let priorWindow, !launchBeforeWindow, needsLiveWindow, liveRefs[0] == nil,
+    typedActions[0].0 != "wait"
+  {
+    let live = try Discovery().resolveWindow(target)
+    try priorWindow.validate(live)
+    pinned = live
   }
   try observePlan.preflightLiveWindow(
     topParams: p, actions: typedActions, preflightTarget: preflightTarget, target: &target,
@@ -289,10 +280,7 @@ private let actionChanges =
         before = focusState(pid)
         try await wait.runStep(
           target: target, pinned: &pinned, requestDeadline: requestDeadline, details: &details)
-        if let pinned {
-          target["windowId"] = pinned.id
-          target["pid"] = pinned.pid
-        }
+        wait.advanceTarget(&target, pinned: pinned)
       } else if let surface {
         if kind == "sleep" {
           before = focusState(nil)
