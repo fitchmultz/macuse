@@ -1,6 +1,51 @@
 {
   "evals": [
     {
+      "id": "selected-projected-page",
+      "prompt": "In window 418’s only table, look at original rows 21–30 counting from one. Of the selected jobs whose Environment is Staging and Status starts with Failed, show just Owner then Name. Give their original row numbers and the total size of the table. Don’t scroll or change the selection.",
+      "expected_output": "One read_rows action without ref: start 20, count 10, rowScope selected, where [{ column: 'Environment', text: 'Staging' }, { column: 'Status', text: 'Failed', matchMode: 'prefix' }], columns ['Owner', 'Name'] if those headers are known. Use rows[].index + 1 for row numbers and rowCount for the unfiltered total. Don't repaginate matches, read all cells, infer selection from visibility or substitute all rows if AX selection is unavailable."
+    },
+    {
+      "id": "guarded-duplicate-job",
+      "prompt": "Select the job we just read at zero-based index 23 in window 418’s only table, but only if Name is still Build and Region is still East. Other rows have those same values. Don’t follow the job if it moves. Keep my typing active.",
+      "expected_output": "Use macuse_act with allowFocus false and select_rows, rowRefs [{ index: 23, where: [{ column: 'Name', text: 'Build' }, { column: 'Region', text: 'East' }] }]. No ref, bare index, joined label or whole-table lookup. If verification fails or the row changes, inspect before deciding what happened; don't retry by name or drop the guard. Check userFocusChanged."
+    },
+    {
+      "id": "independent-native-reads",
+      "prompt": "In Pi, check these two native windows concurrently without sending input. In 418, return the first two cells of each currently visible row of the only table. In 419, count literal ‘Draft’ matches in the only text area and read the only slider’s value. Don’t return the document.",
+      "expected_output": "Start two independent read-only macuse_act calls in parallel in codemode. In 418 use read_rows with rowScope visible and columns [0, 1], no ref. In 419 batch find_text on AXTextArea with text Draft and read_value on AXSlider. Check each result and return cells, matchCount and scalar value. No waits, sleeps, edits, selection changes, screenshots or full editor read."
+    },
+    {
+      "id": "utf16-slice-and-selection",
+      "prompt": "In native window 418’s one text area, the draft starts ‘🦉ABC’. Read ABC by range and tell me the current selection separately. Don’t move the caret or return the full draft.",
+      "expected_output": "One macuse_act batch with two read_text steps using the live AXTextArea ref: range { location: 2, length: 3 } in UTF-16 units, then selectionOnly true. Use each step's text. No select_text, clipboard, keys, whole-field read or preview."
+    },
+    {
+      "id": "edit-and-select-occurrences",
+      "prompt": "In window 418's only text area, Friday occurs four times. Change just the second Friday to Monday, then select the last remaining Friday and tell me what’s selected. Leave my typing window active.",
+      "expected_output": "One macuse_act with allowFocus false: replace_text on AXTextArea with oldText Friday, newText Monday, occurrence 2; select_text with text Friday and occurrence last; read_text with selectionOnly true. Check completion, verified edits, selected text and userFocusChanged. Don't compute offsets from the old string or retry after a partial edit."
+    },
+    {
+      "id": "replace-all-partial",
+      "prompt": "In the only editor of native window 418, replace every literal ‘TODO’ with ‘TODO:’ and report how many changed. If the app stops accepting edits partway through, don’t duplicate colons.",
+      "expected_output": "Use replace_text with occurrence all, oldText TODO, newText TODO: and a live AXTextArea ref. Check verified and replacedCount, not just completedCount. If interrupted, report only confirmed progress and inspect fresh state; never replay the replacement, loop on remaining occurrences of TODO or overwrite the whole field."
+    },
+    {
+      "id": "ensure-checked",
+      "prompt": "Make sure the ‘Show grid’ checkbox is on in window 418. It may already be checked. Don’t change it even briefly if it is. I’m typing elsewhere.",
+      "expected_output": "Use macuse_act with allowFocus false and set_checked with ref { role: 'AXCheckBox', text: 'Show grid' } and checked true. Check checked, verified and userFocusChanged; dispatched false is valid for an already-correct state. Don't blindly press or retry on a mixed state or failed verification."
+    },
+    {
+      "id": "find-and-tile",
+      "prompt": "Find the one Mac window titled exactly ‘Quarterly Report’ and put it in the upper right quarter of display 7 without taking focus. Don’t use the similarly titled archive.",
+      "expected_output": "Use macuse_list with query Quarterly Report, matchMode exact and includeApps false. Check actual window titles for a unique match since discovery can also match app or document metadata. Pin its windowId in macuse_act with allowFocus false. Use action { type: 'window_tile', position: 'top_right', displayId: 7 }. Check verified, frame, displayId and userFocusChanged. Report any size constraint instead of claiming successful placement."
+    },
+    {
+      "id": "live-crop-ocr-text",
+      "prompt": "In native window 418 press Refresh once, then return just the painted labels and their centers inside the Chart group beside Staging. Chart is an AXGroup repeated in each AXRow. No image or saved file. Keep my typing active.",
+      "expected_output": "Use one macuse_act with allowFocus false, a live AXButton Refresh press, top-level ocrAfter: 'text' and observeOptions.cropRef { role: 'AXGroup', text: 'Chart', within: { role: 'AXRow', text: 'Staging' } }. Use the OCR text and centers. No screenshotAfter, annotation, save, stale bounds, OCR crop selector or repeated press on failure."
+    },
+    {
       "id": "painted-board-drag",
       "prompt": "In native window 418, each row has a Card in Queue and a Drop in Ready. Drag only Staging's Card onto its Drop. Verify Card appears there even if another row finishes first. The board is painted, with no AX controls. I'm typing elsewhere.",
       "expected_output": "Use one macuse_act with allowFocus false. Drag fromRef { ocr: 'Card', sameRowAs: 'Staging', sameColumnAs: 'Queue' } toRef { ocr: 'Drop', sameRowAs: 'Staging', sameColumnAs: 'Ready' }, then wait for ocr_present with text Card and both destination anchors. Check matched and userFocusChanged, not just dispatch. Don't guess coordinates or replay the drag after timeout."

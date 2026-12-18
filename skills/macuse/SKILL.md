@@ -15,18 +15,21 @@ Native macOS desktop automation through `MacuseHelper.app` for Pi, Google Antigr
 
 ## Core loop
 
-When the window and intended edit or control are clear, start with one `macuse_act` batch using live refs. Use `replace_text` for each unique phrase and verify the batch with `observeAfter: true` in the same call.
+When the window and intended edit or control are clear, start with one `macuse_act` batch using live refs. Verify with a read or wait step, or `observeAfter: true` in the same call.
 
 For a known document, pass `app: "TextEdit", windowTitle: "Report.txt"` to `macuse_act`, `macuse_observe` or `macuse_wait` instead of looking up an ID. Use `app` or `pid`, without a window or snapshot ID. Matching is case-sensitive and exact by default. For a partial title, set `windowTitleMatchMode` to `"prefix"` or `"contains"`. Only one window may match, including minimized windows. The call stays on the selected window if its title changes. A `window_title` wait condition checks what its title becomes.
 
 After a tab switch, try the earlier document's title or `windowId` directly. Macuse retains accessible windows it has seen and rechecks their identity without switching tabs. An unseen inactive tab may not be exposed as a window.
 
 1. **Discover if the target is unknown or ambiguous.** Call `macuse_list` to find apps, windows (including sheets and popovers), browser tabs (`includeBrowserTabs: true`), displays (`includeDisplays: true`), and permission status. Pass `includeApps: false` for windows only.
+   - Narrow the inventory with `query: "report"` (case-insensitive `contains` by default; `matchMode` also accepts `prefix` or `exact`). Apps match name or bundle ID. Windows also match title, document and, when requested, tab titles or URLs. A tab-only hit returns just matching tabs; use their reported identifiers, not filtered array positions.
    - If an app’s Accessibility (AX) inventory fails, `unavailable` reports the error. Visible windows can still appear through Core Graphics with `axAccessible: false`, even without a title.
    - Pass `includeOffSpace: true` to also include off-Space AX windows and titled CG-only candidates that may be on another Space, hidden, or ordered out. Check `visibility` and `isLikelyCapturable` before requesting a screenshot; `captureBlockReason` explains likely failures.
 2. **Inspect if the control is unclear or you need a snapshot.** Call `macuse_observe` on a `windowId`, `pid`, `app`, `displayId`, or scope (`"window"`, `"menubar"`, `"display"`, `"extras"`, `"dock"`, `"notifications"`, `"menus"`, `"clipboard"`).
    - Start with AX inspection (`includeAx: true`, `maxDepth` up to 120, `maxElements` up to 10000); add `screenshot: true`, `ocr: true`, `annotate: true`, `showsCursor: true`, or `saveImagePath` (overwrites by default; pass `overwrite: false` to keep existing files) on windows, displays, and non-window surfaces (`dock`, `extras`, `menus`, `notifications`).
-   - For a visible window with `axAccessible: false`, pass its exact `windowId`, `includeAx: false`, and either `screenshot: true` or `ocr: true`. This returns no AX refs.
+   - For text and geometry without an image use `ocr: "text"` on `macuse_observe` or `macuse_wait`, or top-level `ocrAfter: "text"` on `macuse_act`. This still captures pixels and requires Screen Recording. `true` includes the image. An explicit screenshot, annotation or image save also requests image output.
+   - Crop a window by live AX bounds with `cropRef: { role: "AXGroup", text: "Chart" }` on `macuse_observe`, or put `cropRef` in `macuse_act.observeOptions` for the result after an action. Use `role`, `text` or both, optional `matchMode` and `within`, never `childRole` or OCR. A string `cropRef` requires a previous window `snapshotId`. Don't combine with `cropRect`.
+   - For a visible window with `axAccessible: false`, pass its exact `windowId`, `includeAx: false`, and `screenshot: true` or OCR. This returns no AX refs.
    - Coordinate spaces: `includeBounds: true` reports screen-global `frame`/`bounds`; window-targeted `click`/`hover`/`drag`/`scroll`/`cropRect`/`ocr` use window-local logical points from top-left `(0, 0)`; `displayId` uses display-local logical points; untargeted pointer actions use absolute screen points.
    - OCR results include clickable center coordinates (`@ (x, y)` in text and `center` in `structuredContent.ocr`) for direct clicking on canvas, games, or unlabeled controls.
    - Clipboard reads use `scope: "clipboard"` with `clipboard.format` (`"text"`, `"html"`, `"rtf"`, `"png"`, `"fileURLs"`, `"types"`, `"base64"`) and/or custom `clipboard.uti`. PNG returns inline as an image (or saves to `clipboard.outputPath`); RTF returns inline base64 or saves to `clipboard.outputPath`.
@@ -36,19 +39,18 @@ After a tab switch, try the earlier document's title or `windowId` directly. Mac
    - For background work, target a control with `ref`. Automatic delivery can press an unfocused button or insert text into an inactive editor without pointer events, keystrokes, or clipboard changes. For raw input use `delivery: "background"` (targeted events) or `"session"` (foreground input). Use `key` for shortcuts and `set_selected_text` to insert literal tabs and newlines rather than sending Tab and Return.
    - **Observed controls:** For `ref: "e2"`, pass the corresponding `snapshotId` at the top level of `macuse_act`, even with `windowId`. Use snapshot refs for surfaces and `macuse_wait` refs. For a browser toolbar button, use its observed ref if the page is still loading or has a control with the same label.
    - **Live window refs:** Target a window by `windowId`, `pid`, `app`, or window `snapshotId`. Each step searches afresh, waiting up to 10 seconds by default or the remaining top-level `timeoutMs` budget. Multiple matches fail without dispatching that step. `childRole: "AXSheet"` or `"AXPopover"` searches inside the attached child for that step only. Text matching is case-sensitive; `matchMode` defaults to `"exact"` and also supports `"prefix"` and `"contains"`.
-   - **Prefer AX:** For a live AX `ref`, supply `role` (exact AXRole), `text`, or both. Text matches title, description, identifier, or nonsecure string value. For repeated controls, [scope the search with `within`](#repeated-controls-and-tables). Macuse waits for the control to become enabled (except for `hover`, `read_text` and `read_rows`); disabled duplicates still count as ambiguous.
-   - **Full text:** `{ type: "read_text", ref }` returns the complete nonsecure AX string value in `steps[i].text`. Use a live window ref or an observed ref with its `snapshotId`. Don't copy from an observation preview, which can be truncated.
-   - **Visible labels missing from AX:** Use `action: { type: "click", ref: { ocr: "Continue" } }` without `role`, `text`, or coordinates. OCR captures the target window and needs Screen Recording. For repeated labels, [use row or column anchors](#drag-and-verify). Verify a known result with an `ocr_present` or `ocr_absent` wait step; use `ocrAfter: true` for a wider read.
-   - **Targeted edits:** `replace_text` needs one literal, case-sensitive occurrence of nonempty `oldText` (including emoji). It verifies the AX selection and replaces only that span with `newText` (`""` deletes). Missing or ambiguous text fails; there is no whole-field fallback.
-   - **AX actions:** `press`, `action`, `set_value`, `replace_text`, `set_selected_text`, `set_selected_range`, `read_rows`, `select_rows`, `set_disclosing`, `focus_element`, `scroll_to_visible`, `select_menu`.
+   - **Prefer AX:** For a live AX `ref`, supply `role` (exact AXRole), `text`, or both. Text matches title, description, identifier, or nonsecure string value. For repeated controls, [scope the search with `within`](#repeated-controls-and-tables). Macuse waits for the control to become enabled except for `hover` and read-only steps; disabled duplicates still count as ambiguous.
+   - **Visible labels missing from AX:** Use `action: { type: "click", ref: { ocr: "Continue" } }` without `role`, `text`, or coordinates. OCR captures the target window and needs Screen Recording. For repeated labels, [use row or column anchors](#drag-and-verify). Verify a known result with an `ocr_present` or `ocr_absent` wait step; use `ocrAfter: "text"` for a wider read.
+   - **AX actions:** [Read and edit text or control values](#text-and-control-values), [read or select rows](#repeated-controls-and-tables), or use `press`, `action`, `set_disclosing`, `focus_element`, `scroll_to_visible`, `select_menu`.
    - **Pointer & drag:** `click`, `hover`, `mouse_down`, `mouse_up`, `scroll` and both ends of `drag` accept live AX or OCR refs on windows. Snapshot refs and explicit coordinates also work. `drag` supports `steps`, `button` and cross-window drops.
    - **Keyboard & paste:** `type` (full Unicode), `key` (named keys, raw `keyCode`, media keys, modifier-only presses, or global hotkeys without a window target), and `paste` (`text`/`md`/`html`, optional `preserveClipboard`).
    - **App & window lifecycle:** `launch_app`, `app_activate`, `app_hide`, `app_unhide`, `app_quit` (`force`), `window_move`, `window_resize`, `window_minimize`, `window_fullscreen`, `window_zoom`, `window_close` (`confirmSheet`, `confirmButton`), `window_focus`.
+   - **Arrange windows:** On a window target, use `action: { type: "window_tile", position: "left", displayId }`. Omit the action’s `displayId` for the display with the most overlap. Use `left`, `right`, `top`, `bottom`, `top_left`, `top_right`, `bottom_left`, `bottom_right` or `fill` within the usable display area; `center` keeps the window size. Check the step’s `verified`, `displayId` and screen-global `frame`. Apps can constrain the result.
    - **Browser & automation:** `navigate_url`, `open_url` (pinned with `windowId` or global with `activate`), `switch_tab`, `close_tab`, `reload_tab`, `open_file` (`activate`), `clipboard_write`, `run_shortcut`, `run_applescript`, and `run_jxa`.
-   - Batch up to 200 ordered actions in `actions`. For a low-token follow-up, set `observeOptions.diffFromSnapshotId` on `macuse_act` to the pre-action snapshot ID.
+   - Batch up to 200 ordered actions in `actions`. Independent calls containing only `read_rows`, `read_text`, `find_text` or `read_value` can run alongside other reads. A mutation, wait step or sleep makes the batch exclusive. For a low-token follow-up, set `observeOptions.diffFromSnapshotId` to the pre-action snapshot ID.
 4. **Wait and verify.** Use `macuse_wait` (`timeoutMs` up to 600000 ms, supports `anyOf`), or `observeAfter: true`, `observeOptions`, `screenshotAfter`, `ocrAfter`, and `settleMs` (up to 30000 ms) on `macuse_act`. Pass `observeAfter`, `screenshotAfter`, and `ocrAfter` at the top level of `macuse_act`, not inside `observeOptions`.
    - Inside `actions`, use `{ type: "wait", condition }` on the batch target before a dependent step. It accepts the same conditions as `macuse_wait`, including `anyOf`, and optional `timeoutMs` and `intervalMs`. Check `steps[i].matched`, `elapsedMs`, `timedOut`, the compact `observation` and, for a match in `anyOf`, zero-based `matchedIndex`. If different matches need different actions, branch in JavaScript after the wait.
-   - `read_text`, `read_rows` and `wait` send no input (`dispatched: false`). A wait timeout stops the batch with `verification_failed`. Later steps are skipped; earlier edits still count. Check `isError`, `completedCount` and batch `dispatched` before continuing.
+   - Reads and `wait` send no input (`dispatched: false`). A wait timeout stops the batch with `verification_failed`. Later steps are skipped; earlier edits still count. Check `isError`, `completedCount` and batch `dispatched` before continuing.
    - Read post-action `elements` and `snapshotId` directly on the structured result. For `macuse_wait`, look under `observation` instead. A comparison with an earlier snapshot can return `diff` instead of `elements`.
    - With just `pid` or `app`, use `condition: { kind: "window_title", text: "Report", matchMode: "exact" }` to wait for one matching window.
    - For a window UI change, use `condition: { kind: "ui_changed" }`. This includes focus entering or leaving controls selected by the observation filters. Include the earlier `snapshotId` in the condition to catch changes that happened before the wait started.
@@ -76,6 +78,16 @@ const result = await tools.macuse_act({
 const { isError, dispatched, completedCount, userFocusChanged, elements } = result;
 return { isError, dispatched, completedCount, userFocusChanged, matches: elements?.length };
 ```
+
+## Text and control values
+
+Use a live AX `ref` or an observed ref with its `snapshotId`. Read `steps[i]`, not a possibly truncated observation preview.
+
+- `{ type: "read_text", ref }` returns the full nonsecure string in `text`. Add `selectionOnly: true` for the current selection or `range: { location: 0, length: 12 }` for a slice, never both. Ranges count UTF-16 units from zero; don't split a character.
+- `{ type: "find_text", ref, text: "Friday" }` returns `matchCount` and non-overlapping `ranges` without moving the selection. Searches use nonempty, literal, case-sensitive text. Reuse a range only while the text is unchanged.
+- `{ type: "select_text", ref, text: "Friday", occurrence: "last" }` selects the last match. `{ type: "replace_text", ref, oldText: "Friday", newText: "Monday", occurrence: 2 }` edits only the second. Omit `occurrence` to require a unique match, or specify a one-based number or `"last"`. Only replacement accepts `"all"`; check `replacedCount`. An empty `newText` deletes. Never replay a partial edit.
+- `set_selected_range` selects by offset; `set_selected_text` replaces the current selection. Use `set_value` only when replacing the entire value.
+- `{ type: "read_value", ref }` returns a nonsecure scalar AX `value` (string, number or boolean), even on a disabled control. For an enabled checkbox or switch use `{ type: "set_checked", ref, checked: true }` rather than a blind press. An already-correct state succeeds without dispatch; check `checked` and `verified`. Don't guess a mixed or unknown state.
 
 ## Drag and verify
 
@@ -129,8 +141,23 @@ return await tools.macuse_act({
 
 **Omit `ref` on `read_rows` and `select_rows` when the window has one outermost table or outline.** Macuse stops at each `AXTable` or `AXOutline` instead of searching its rows for nested tables. Multiple outer matches are ambiguous. To choose among them or target a nested table, pass a unique live `ref` or a snapshot ref. Both actions use Accessibility without scrolling; offscreen rows are available only if the app exposes them.
 
-- `{ type: "read_rows", start: 20, count: 10 }` reads up to ten rows starting at zero-based index 20. Omit `start` to begin at 0 and `count` to read through the end. `steps[i].rowCount` is the total, `columns` gives headers when available, and each entry in `rows` has `index`, full `cells` strings across all columns and `selected` when available.
-- If the fourth row on that page says “Staging”, reuse its returned `index`: `{ type: "select_rows", rowRefs: [{ index: 23, text: "Staging" }] }`. Macuse checks only that position, so another “Staging” elsewhere is fine. If the text no longer matches, `target_changed` stops selection before dispatch. An out-of-range index returns `target_not_found`.
+For selected jobs that failed in Staging, return just the name and owner:
+
+```js
+const where = [
+  { column: "Environment", text: "Staging" },
+  { column: "Status", text: "Failed", matchMode: "prefix" },
+];
+return await tools.macuse_act({
+  windowId,
+  action: { type: "read_rows", rowScope: "selected", where, columns: ["Name", "Owner"] },
+});
+```
+
+- `rowScope` defaults to `"all"`. `"selected"` and `"visible"` require the corresponding native AX row lists. `start: 20, count: 10` restricts the source to zero-based rows 20–29 **before** filtering, not ten matching rows. Omit both for the full range. `steps[i].rowCount` is the unfiltered total; `rows[].index` stays absolute.
+- `columns` and `where[].column` take exact headers or zero-based source column indices. Every `where` condition must match displayed cell text (case-sensitive `exact` by default, or `prefix`/`contains`). Each row has `cells` in requested order (all columns by default) and `selected` when available. Step `columns` gives headers where available.
+- Guard a known position with identifying cells: `{ type: "select_rows", rowRefs: [{ index: 23, where: [...where, { column: "Name", text: "Build" }] }] }`. Omit `index` to require one matching row across the table. Put `matchMode` inside each condition; don't mix `where` with a row-level `text` or `matchMode`. Macuse rechecks exact cell values even for prefix or substring matches. Inspect fresh data on drift.
+- For a single label, use `{ index: 23, text: "Staging" }`. Another “Staging” elsewhere is fine. If the text no longer matches, `target_changed` stops selection before dispatch. An out-of-range index returns `target_not_found`.
 - Use `{ index: 23 }` alone to select whatever occupies that zero-based position. Use `{ text: "Staging" }` alone to find a unique row by one AX string on the row or in a cell. Duplicate rows are ambiguous. Mix these objects and snapshot refs in `rowRefs` in the requested order. Strings are snapshot refs, not names, and require the top-level `snapshotId`. `[]` clears the selection.
 
 For `within` and row names, use `matchMode` only with nonempty `text`. Matching is case-sensitive: `exact` (default), `prefix` or `contains`.
