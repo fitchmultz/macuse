@@ -9,8 +9,7 @@
  * @typedef {(ReadStep|WaitStep|EditStep) & {frame?:string[]}} PageStep
  * @typedef {{ref?:string, role?:string, name?:string, text?:string, href?:string, src?:string,
  *   title?:string, sameOrigin?:boolean, cells?:string[], value?:string, disabled?:boolean,
- *   checked?:boolean, selected?:boolean, expanded?:boolean, required?:boolean, readOnly?:boolean,
- *   truncated?:boolean}} Item
+ *   checked?:boolean, selected?:boolean, expanded?:boolean, required?:boolean, readOnly?:boolean}} Item
  */
 
 /**
@@ -22,10 +21,11 @@ export function runPage(step) {
   let dispatched = false;
 
   class PageError extends Error {
-    /** @param {string} code @param {string} message */
-    constructor(code, message) {
+    /** @param {string} code @param {string} message @param {string} [href] */
+    constructor(code, message, href) {
       super(message);
       this.code = code;
+      this.href = href;
     }
   }
 
@@ -437,7 +437,7 @@ export function runPage(step) {
   }
 
   /** @param {Element} element @returns {Item} */
-  function control(element) {
+  function controlRecord(element) {
     /** @type {Item} */
     const item = { role: role(element), name: name(element) };
     const states = {
@@ -494,43 +494,7 @@ export function runPage(step) {
         .map((cell) => normalize(rendered(cell)));
       return { cells };
     }
-    return control(element);
-  }
-
-  // One enormous field or row must not crowd all other matches out of the reply.
-  /** @param {Item} item @param {Element} element */
-  function compact(item, element) {
-    let remaining = 4096;
-    const result = { ...item };
-    /** @param {string} value */
-    function clip(value) {
-      if (value.length > remaining) {
-        result.truncated = true;
-      }
-      const part = value.slice(0, remaining);
-      remaining -= part.length;
-      return part;
-    }
-    for (const [key, value] of Object.entries(item)) {
-      if (typeof value === "string") {
-        Object.assign(result, { [key]: clip(value) });
-      }
-    }
-    if (item.cells) {
-      result.cells = [];
-      for (const cell of item.cells) {
-        if (remaining === 0) {
-          result.truncated = true;
-          break;
-        }
-        remaining--;
-        result.cells.push(clip(cell));
-      }
-    }
-    if (item.role !== undefined) {
-      result.ref = reference(element);
-    }
-    return result;
+    return controlRecord(element);
   }
 
   /** @param {Element[]} roots */
@@ -563,7 +527,7 @@ export function runPage(step) {
           .filter((line) => normalize(line).toLowerCase().includes(query))
           .join("\n");
       }
-      const end = start + Math.min(request.count ?? 12_000, 100_000);
+      const end = start + (request.count ?? 12_000);
       return { text: text.slice(start, end), total: text.length, hasMore: end < text.length };
     }
     return readItems(roots, request, query, start);
@@ -596,19 +560,20 @@ export function runPage(step) {
   function readItems(roots, request, query, start) {
     const count = request.count ?? 50;
     let total = 0;
-    let length = 0;
     const items = [];
     for (const element of candidates(roots, request.format)) {
       const match = query === "" ? null : record(element, request.format);
       if (match && !includesQuery(match, query)) {
         continue;
       }
-      if (total++ < start || items.length >= count || length >= 100_000) {
+      if (total++ < start || items.length >= count) {
         continue;
       }
-      const item = compact(match ?? record(element, request.format), element);
+      const item = match ?? record(element, request.format);
+      if (item.role !== undefined) {
+        item.ref = reference(element);
+      }
       items.push(item);
-      length += JSON.stringify(item).length;
     }
     return { items, total, hasMore: start + items.length < total };
   }
@@ -626,8 +591,78 @@ export function runPage(step) {
     );
   }
 
+  /** @param {Element} owner @param {string | null} [override] */
+  function targetsOtherContext(owner, override) {
+    const explicit = override ?? owner.getAttribute("target");
+    // Blink falls back to the first base target for both omitted and empty targets.
+    const target =
+      explicit === null || explicit === ""
+        ? (doc.querySelector("base[target]")?.getAttribute("target") ?? "")
+        : explicit;
+    if (["", "_self", "_parent", "_top"].includes(target.toLowerCase())) {
+      return false;
+    }
+    return (
+      target !== view.name ||
+      target.toLowerCase() === "_blank" ||
+      owner.matches("[rel~=noopener i],[rel~=noreferrer i]")
+    );
+  }
+
+  /** @param {Element | null} control */
+  function guardSubmit(control) {
+    if (!(control instanceof view.HTMLButtonElement || control instanceof view.HTMLInputElement)) {
+      return;
+    }
+    const form = control.form;
+    if (!form || !["submit", "image"].includes(control.type)) {
+      return;
+    }
+    const method = control.getAttribute("formmethod") ?? form.getAttribute("method");
+    if (
+      method?.toLowerCase() !== "dialog" &&
+      targetsOtherContext(form, control.getAttribute("formtarget"))
+    ) {
+      throw new PageError(
+        "focus_required",
+        "This form targets another tab or window. Use a same-tab submit control instead.",
+      );
+    }
+  }
+
+  // Activation follows the composed click path, including slots and shadow hosts.
+  /** @param {Element} element @param {string} selector */
+  function clickOwner(element, selector) {
+    /** @type {Element | null} */
+    let node = element;
+    while (node) {
+      if (node.matches(selector)) {
+        return node;
+      }
+      const root = node.getRootNode();
+      node =
+        node.assignedSlot ??
+        node.parentElement ??
+        (root instanceof view.ShadowRoot ? root.host : null);
+    }
+    return null;
+  }
+
   /** @param {HTMLElement} element */
   function click(element) {
+    const link = clickOwner(element, "a[href],area[href]");
+    if (
+      (link instanceof view.HTMLAnchorElement || link instanceof view.HTMLAreaElement) &&
+      targetsOtherContext(link)
+    ) {
+      throw new PageError(
+        "focus_required",
+        "This link targets another tab or window. Use page_read with format:links, then page_open with the href to open it in an inactive tab.",
+        link.href,
+      );
+    }
+    const control = clickOwner(element, "button,input,label");
+    guardSubmit(control instanceof view.HTMLLabelElement ? control.control : control);
     dispatched = true;
     element.click();
   }
@@ -650,7 +685,7 @@ export function runPage(step) {
     return checked(element) === wanted;
   }
 
-  /** @param {HTMLElement} element @param {object} prototype @param {string} key @param {string | number} value */
+  /** @param {HTMLElement} element @param {object} prototype @param {string} key @param {string} value */
   function setField(element, prototype, key, value) {
     // Use the browser setter even when controlled fields install their own value tracker.
     const descriptor = Object.getOwnPropertyDescriptor(prototype, key);
@@ -659,6 +694,11 @@ export function runPage(step) {
     }
     dispatched = true;
     descriptor.set.call(element, value);
+    notify(element);
+  }
+
+  /** @param {HTMLElement} element */
+  function notify(element) {
     element.dispatchEvent(new view.Event("input", { bubbles: true, composed: true }));
     if (element.isConnected) {
       element.dispatchEvent(new view.Event("change", { bubbles: true }));
@@ -704,11 +744,19 @@ export function runPage(step) {
       ),
       "option",
     );
+    if (option.selected) {
+      return true;
+    }
     if (disabled(option)) {
       throw new PageError("action_failed", "The option is disabled.");
     }
-    setField(element, view.HTMLSelectElement.prototype, "selectedIndex", option.index);
-    return option.selected && option.closest("select") === element;
+    const previous = element.multiple ? Array.from(element.selectedOptions) : [];
+    dispatched = true;
+    option.selected = true;
+    notify(element);
+    return [option, ...previous].every(
+      (entry) => entry.selected && entry.closest("select") === element,
+    );
   }
 
   /** @param {EditStep} request */
@@ -767,7 +815,11 @@ export function runPage(step) {
     return { ...page, ...edit(step) };
   } catch (cause) {
     if (cause instanceof PageError) {
-      return { error: { code: cause.code, message: cause.message }, dispatched };
+      return {
+        error: { code: cause.code, message: cause.message },
+        dispatched,
+        ...(cause.href === undefined ? {} : { href: cause.href }),
+      };
     }
     return failure();
   }
