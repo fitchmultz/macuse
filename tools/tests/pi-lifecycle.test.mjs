@@ -483,7 +483,7 @@ nodeTest(
   },
 );
 
-nodeTest("Pi must not round a fractional row index into a different selection", () => {
+nodeTest("Pi rejects fractional row positions and page sizes instead of rounding them", () => {
   const act = primaryTools.find((tool) => tool.name === "macuse_act");
   assert.ok(act);
   const tool = { ...act, parameters: act.inputSchema };
@@ -492,6 +492,13 @@ nodeTest("Pi must not round a fractional row index into a different selection", 
     const call = fauxToolCall(tool.name, { windowId: 7, action });
     assert.throws(() => validateToolArguments(tool, call), /rowRefs/u);
   }
+  for (const page of [{ start: 1.5 }, { start: -0.5 }, { count: 1.5 }, { count: 0 }]) {
+    const action = { type: "read_rows", ...page };
+    const call = fauxToolCall(tool.name, { windowId: 7, action });
+    assert.throws(() => validateToolArguments(tool, call), /action\.(?:start|count)/u);
+  }
+  const input = { windowId: 7, action: { type: "read_rows", start: 0, count: 1 } };
+  assert.deepEqual(validateToolArguments(tool, fauxToolCall(tool.name, input)), input);
 });
 
 nodeTest("Pi codemode displays macuse images and receives structured errors", mac, async (t) => {
