@@ -1678,22 +1678,16 @@ enum GlobalAction: String {
   }
 
   private static func preflightRows(
-    _ kind: String, _ action: Object, snapshot: WindowSnapshot?, flat: Bool
+    _ kind: String, _ action: Object, snapshot: WindowSnapshot?
   ) throws {
-    // Nested steps also carry batch fields injected by act. Legacy flat actions carry the target.
-    let common = ["type", "ref", "allowFocus", "snapshotId", "cwd", "displayId"]
-    let allowed = common + (kind == "read_rows" ? ["start", "count"] : ["rowRefs"])
-    guard flat || action.keys.allSatisfy(allowed.contains) else {
-      throw RPCError(.invalidArgument, "Unexpected field on \(kind).")
-    }
-    func checkSnapshotRef(_ raw: Any?) throws {
+    func checkSnapshotRef(_ raw: Any) throws {
       guard let ref = raw as? String, !ref.isEmpty else {
         throw RPCError(.invalidArgument, "Expected a nonempty element ref.")
       }
       guard let snapshot else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }
       _ = try snapshot.element(ref)
     }
-    if !(action["ref"] is Object) { try checkSnapshotRef(action["ref"]) }
+    if let ref = action["ref"], !(ref is Object) { try checkSnapshotRef(ref) }
     if kind == "read_rows" {
       _ = try RowRange(action)
       return
@@ -1724,12 +1718,12 @@ enum GlobalAction: String {
         wait.advanceTarget(&result)
         return wait
       }
-      if action["ref"] is Object && !hasWindowTarget(result) {
+      let rowAction = kind == "read_rows" || kind == "select_rows"
+      let implicitTable = rowAction && action["ref"] == nil
+      if (implicitTable || action["ref"] is Object) && !hasWindowTarget(result) {
         throw RPCError(.invalidArgument, "Live refs require a windowId, pid, app or window snapshot.")
       }
-      if kind == "read_rows" || kind == "select_rows" {
-        try preflightRows(kind, action, snapshot: priorWindow, flat: baseTarget["action"] is String)
-      }
+      if rowAction { try preflightRows(kind, action, snapshot: priorWindow) }
       guard kind == Self.openURL.rawValue, action["windowId"] != nil else { return nil }
       let id: CGWindowID = try action.integer("windowId")
       if result["windowId"] != nil, try result.integer("windowId", as: CGWindowID.self) != id {

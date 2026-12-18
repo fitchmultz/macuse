@@ -1646,6 +1646,16 @@ import Carbon.HIToolbox
     }
     try preflight(read)
     try preflight(select)
+    for var action in [read, select] {
+      action.removeValue(forKey: "ref")
+      let kind = try action.string("type")
+      precondition(GlobalAction.needsWindow(kind, action, target: [:]))
+      try preflight(action)
+      expectRPCError(.invalidArgument, "\(kind) without a target") {
+        _ = try GlobalAction.preflightTarget(
+          for: [("click", ["x": 0, "y": 0]), (kind, action)], baseTarget: [:], store: store)
+      }
+    }
     try preflight(["type": "select_rows", "ref": table, "rowRefs": []])
     try preflight(["type": "read_rows", "ref": "e1"], prior: snapshot)
     let mixed: [Any] = ["e2", ["text": "Prod", "matchMode": "prefix"]]
@@ -1654,7 +1664,7 @@ import Carbon.HIToolbox
     }
     for bad: Object in [
       ["start": -1], ["count": 0], ["start": false], ["count": 1.5], ["ref": ""],
-      ["ref": 1], ["rowRefs": []], ["x": 0],
+      ["ref": 1], ["ref": NSNull()],
     ] {
       expectInvalidArg({ try preflight(read.merging(bad) { _, v in v }) }, "read_rows \(bad)")
     }
@@ -1748,7 +1758,7 @@ import Carbon.HIToolbox
       hostPid: pid, remoteBirths: &births)
     for kind in ["read_rows", "select_rows"] {
       let dispatch = ActionDispatch()
-      var action: Object = ["type": kind, "ref": ["role": kAXTableRole], "allowFocus": false]
+      var action: Object = ["type": kind, "allowFocus": false]
       if kind == "select_rows" { action["rowRefs"] = [["text": "Staging"]] }
       do {
         _ = try await dispatchAction(
