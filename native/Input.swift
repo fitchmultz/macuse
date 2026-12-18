@@ -1864,10 +1864,11 @@ private func resolveSelectedRows(
   _ changes: [(AXUIElement, Bool)], reader: AXTableRows, named: [LiveRowMatch],
   write: (AXUIElement, String, CFTypeRef) throws -> Void
 ) async throws {
+  let matchesByRow = Dictionary(grouping: named, by: \.el)
   for (index, (row, selected)) in changes.enumerated() {
-    // A previous toggle can recycle AXRow handles before the next write.
-    if index > 0 && !named.isEmpty {
-      try await AXWorker.run { try reader.recheck(named) }
+    // A previous toggle can recycle this handle. Recheck all selectors for this write only.
+    if index > 0, let matches = matchesByRow[row] {
+      try await AXWorker.run { try reader.recheck(matches) }
     }
     try write(row, kAXSelectedAttribute, selected ? kCFBooleanTrue : kCFBooleanFalse)
   }

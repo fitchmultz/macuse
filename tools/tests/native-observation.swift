@@ -2073,23 +2073,37 @@ import Carbon.HIToolbox
   }
 
   @MainActor private static func checkRecycledRows() async throws {
-    let old = AXUIElementCreateApplication(1001)
-    let target = AXUIElementCreateApplication(1002)
+    let rows = (1001...1010).map { AXUIElementCreateApplication(pid_t($0)) }
+    let old = rows[0]
+    let target = rows[1]
     var title = "Staging West"
+    var reads = [AXUIElement]()
     let reader = AXTableRows(
-      table: AXUIElementCreateSystemWide(), count: { _ in 2 },
-      slice: { _, range in Array([old, target][range]) },
+      table: AXUIElementCreateSystemWide(), count: { _ in rows.count },
+      slice: { _, range in Array(rows[range]) },
       batch: { row, keys in
+        reads.append(row)
         let fields: Object = [
-          kAXRoleAttribute: kAXRowRole, kAXTitleAttribute: row == old ? "Old" : title,
+          kAXRoleAttribute: kAXRowRole, kAXTitleAttribute: row == target ? title : "Other",
         ]
         var attrs = AXBatch(row, [])
         let all = keys + [kAXValueAttribute]
         attrs.merge(all, all.map { fields[$0] as CFTypeRef? ?? kCFNull! })
         return attrs
       })
-    let named = try reader.resolve([["text": "Staging", "matchMode": "prefix"]])
+    // The first toggle follows initial validation. The final handle is a snapshot ref.
+    let indexed = try reader.resolve(rows.indices.dropLast().map { ["index": $0] })
+    reads.removeAll()
     var writes = [AXUIElement]()
+    try await toggleSelectedRows(rows.map { ($0, true) }, reader: reader, named: indexed) {
+      row, _, _ in writes.append(row)
+    }
+    precondition(writes == rows)
+    precondition(reads == Array(rows.dropFirst().dropLast()), "Row reads: \(reads.count)")
+
+    // The index still matches after recycling, but the label on the same handle must also match.
+    let named = try reader.resolve([["index": 1], ["text": "Staging", "matchMode": "prefix"]])
+    writes.removeAll()
     do {
       try await toggleSelectedRows([(old, false), (target, true)], reader: reader, named: named) {
         row, _, _ in
