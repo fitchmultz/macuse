@@ -154,6 +154,64 @@ async function titleTargets(session, pinned, fixture) {
   assert.equal(a.windowA.userInputValue, "Document A");
   assert.equal(a.windowB.agentInputValue, "Document B");
 }
+/** @param {MacuseSession} session @param {Pinned} pinned @param {Fixture} fixture */
+async function orderedActions(session, { target }, fixture) {
+  const before = await fixture.readState();
+  const original = before.windowB.agentInputValue;
+  const field = { role: "AXTextField" };
+  const marker = "Verified Ω🦊";
+  assert.notEqual(original, marker);
+  const condition = { kind: "element_value", ...field, value: marker };
+  const input = { ...target, allowFocus: false };
+  /** @param {Awaited<ReturnType<typeof checked>>} batch @param {string[]} types @param {string} value */
+  const checkBatch = async (batch, types, value) => {
+    assert.equal(batch.dispatched, true);
+    assert.equal(batch.focusChanged, false);
+    const steps = records(batch.steps);
+    assert.deepEqual(
+      steps.map((step) => step.type),
+      types,
+    );
+    for (const step of steps) {
+      assert.equal(step.dispatched, step.type === "set_value");
+      assert.equal(step.focusChanged, false);
+    }
+    const after = await fixture.readState();
+    assert.equal(after.windowB.agentInputValue, value);
+    assert.deepEqual(after.windowA, before.windowA);
+    assert.equal(after.windowB.isKey, false);
+    return steps;
+  };
+  const success = await checked(session, "macuse_act", {
+    ...input,
+    actions: [
+      { type: "set_value", ref: field, value: marker },
+      { type: "wait", condition },
+      { type: "read_text", ref: field },
+    ],
+  });
+  assert.equal(success.completedCount, 3);
+  const steps = await checkBatch(success, ["set_value", "wait", "read_text"], marker);
+  assert.equal(steps[1]?.matched, true);
+  assert.equal(steps[2]?.text, marker);
+
+  // Restoring the original value makes the same predicate miss. The sentinel must never run.
+  const result = await session.callTool("macuse_act", {
+    ...input,
+    actions: [
+      { type: "set_value", ref: field, value: original },
+      { type: "wait", condition, timeoutMs: 150, intervalMs: 50 },
+      { type: "set_value", ref: field, value: "sentinel" },
+    ],
+  });
+  const failure = result.details.macuse;
+  assert.ok(result.isError && isObject(failure.error), JSON.stringify(failure));
+  assert.equal(failure.error.code, "verification_failed");
+  assert.equal(failure.completedCount, 1);
+  const stopped = await checkBatch(failure, ["set_value", "wait"], original);
+  assert.equal(stopped[1]?.matched, false);
+  assert.equal(stopped[1].timedOut, true);
+}
 /** @param {Awaited<ReturnType<typeof checked>>} observation */
 function diffOf({ diff }) {
   assert.ok(isObject(diff));
@@ -565,6 +623,7 @@ export async function liveFixture({ withCapture = false } = {}) {
     await observationDiffs(session, pinned, fixture);
     await observationDiffValidation(session, pinned);
     await titleTargets(session, pinned, fixture);
+    await orderedActions(session, pinned, fixture);
     const waited = await checked(session, "macuse_wait", {
       ...pinned.target,
       condition: { kind: "title_contains", text: fixture.windowB.title },
@@ -604,6 +663,7 @@ export async function liveFixture({ withCapture = false } = {}) {
       focusRefusals: 8,
       observationDiffs: true,
       titleTargets: true,
+      orderedActions: true,
       menuCommand: true,
       extras,
       sheet,
