@@ -302,9 +302,10 @@ struct AXTableRows {
 
   private func display(_ attrs: AXBatch) -> String? {
     guard !attrs.secure else { return nil }
-    let text = [attrs.scalar as? String, attrs[kAXTitleAttribute] as? String, attrs.description]
+    let scalar = attrs.canReadValue ? attrs.scalar : nil
+    let text = [scalar as? String, attrs[kAXTitleAttribute] as? String, attrs.description]
     return text.compactMap { $0 }.first { !$0.isEmpty }
-      ?? (attrs.scalar as? NSNumber)?.stringValue ?? attrs.scalar as? String
+      ?? (scalar as? NSNumber)?.stringValue ?? scalar as? String
   }
 
   private func readRow(_ el: AXUIElement, columns: Columns? = nil) throws -> (
@@ -317,24 +318,27 @@ struct AXTableRows {
     if children.isEmpty { children = try attrs.elements(kAXChildrenAttribute) }
     var strings = try selecting || children.isEmpty ? attrs.selectorText() : []
     var cells = [(text: String, span: CFRange?)]()
-    if !selecting, children.isEmpty, let own = display(attrs), !own.isEmpty {
+    if children.isEmpty, let own = display(attrs), !own.isEmpty {
       cells.append((own, nil))
     }
     let keys = selecting ? [kAXChildrenAttribute] : [kAXChildrenAttribute, kAXColumnIndexRangeAttribute]
     for child in children {
       var cell = try attributes(child, keys)
       if cell.role == kAXDisclosureTriangleRole { continue }
-      let text = try cellText(&cell, strings: &strings, selecting: selecting)
-      if selecting { continue }
-      let span = axRange(try cell.checked(kAXColumnIndexRangeAttribute))
+      let text = try cellText(&cell, strings: &strings)
+      let span = try selecting ? nil : axRange(cell.checked(kAXColumnIndexRangeAttribute))
       cells.append((text, span.flatMap { $0.location != NSNotFound && $0.length > 0 ? $0 : nil }))
+    }
+    // A displayed cell is also a valid guard, independently of its individual AX labels.
+    if selecting {
+      for cell in cells where !cell.text.isEmpty { strings.append(cell.text) }
     }
     let selected = try attrs.checked(kAXSelectedAttribute) as? Bool
     let enabled = try attrs.checked(kAXEnabledAttribute) as? Bool
     return (try columns?.arrange(cells) ?? [], strings, selected, enabled != false)
   }
 
-  private func cellText(_ cell: inout AXBatch, strings: inout [String?], selecting: Bool) throws -> String {
+  private func cellText(_ cell: inout AXBatch, strings: inout [String?]) throws -> String {
     strings += try cell.selectorText()
     if cell.secure { return "" }
     var parts = [String]()
@@ -345,10 +349,9 @@ struct AXTableRows {
       var attrs = try attributes(el, [kAXChildrenAttribute])
       strings += try attrs.selectorText()
       if attrs.secure || attrs.role == kAXDisclosureTriangleRole { continue }
-      if !selecting, let value = display(attrs), !value.isEmpty { parts.append(value) }
+      if let value = display(attrs), !value.isEmpty { parts.append(value) }
       pending += try attrs.elements(kAXChildrenAttribute).reversed()
     }
-    if selecting { return "" }
     if cell.role == kAXCellRole && !parts.isEmpty { return parts.joined(separator: " ") }
     return display(cell) ?? parts.joined(separator: " ")
   }

@@ -73,6 +73,7 @@ import Carbon.HIToolbox
     ])
     let c = node(kAXRowRole, [kAXTitleAttribute: "Staging UK"])
     var ranges = [Range<Int>]()
+    var visits = [AXUIElement]()
     var exposed = [a, b, c]
     var onLastRow: (() -> Void)?
     var selecting = false
@@ -80,6 +81,7 @@ import Carbon.HIToolbox
       ranges.append(range)
       return Array(exposed[range])
     }, batch: { el, keys in
+      visits.append(el)
       if el == c { onLastRow?() }
       if selecting {
         precondition(el != table && !keys.contains(kAXColumnIndexRangeAttribute))
@@ -133,6 +135,42 @@ import Carbon.HIToolbox
     let unknown = noLayout["rows"] as! [Object]
     precondition(unknown[0]["cells"] as? [String] == ["B"])
     precondition(unknown[1]["cells"] as? [String] == [])
+    // A page's cell strings should be usable verbatim as guards, even when
+    // their presentation is composed from more than one AX value.
+    let region = node(kAXStaticTextRole, [kAXValueAttribute: "UK"])
+    let composite = node(kAXCellRole, [kAXChildrenAttribute: [live, secret, region]])
+    let numeric = node(kAXCellRole, [kAXValueAttribute: 42])
+    nodes[b]?["AXCells"] = [composite, numeric]
+    nodes[c]?[kAXValueAttribute] = 7
+    let displayed = try reader.read(["start": 1])["rows"] as! [Object]
+    let labels = displayed[0]["cells"] as! [String]
+    let standalone = displayed[1]["cells"] as! [String]
+    precondition(labels == ["Staging UK", "42"] && standalone == ["7"])
+    visits.removeAll()
+    let guards = try reader.resolve([
+      ["index": 1, "text": labels[0]], ["index": 1, "text": labels[1]],
+      ["index": 2, "text": standalone[0]],
+    ])
+    let pass = [b, composite, live, secret, region, numeric, c]
+    precondition(guards.map(\.el) == [b, b, c] && visits == pass + pass)
+    try reader.recheck(guards)
+    let individual = try reader.resolve([["text": "UK"], ["text": labels[0]], ["text": labels[1]]])
+    precondition(individual.map(\.el) == [b, b, b])
+    for invalid in ["Staging UK 42", "Staging classified UK"] {
+      expectRPCError(.targetChanged, "do not join separate cells or expose secure values") {
+        _ = try reader.resolve([["index": 1, "text": invalid]])
+      }
+    }
+    nodes[region]?[kAXValueAttribute] = "CA"
+    expectRPCError(.targetChanged, "composite label changed before write") {
+      try reader.recheck(guards)
+    }
+    nodes[region]?[kAXValueAttribute] = "UK"
+    nodes[numeric]?[kAXValueAttribute] = 43
+    expectRPCError(.targetChanged, "numeric display changed before write") {
+      try reader.recheck(guards)
+    }
+    nodes[c]?[kAXValueAttribute] = nil
     nodes[b]?["AXCells"] = [last, first]
     nodes[c]?[kAXTitleAttribute] = "Staging UK"
     let full = try reader.read([:])
