@@ -18,10 +18,12 @@ import {
   dragLabel,
   extractMacuseMeta,
   extractTextBlocks,
+  findTextLabel,
   isOcrCondition,
   isRecord,
   numberField,
   ocrReceipt,
+  pageLabel,
   rangeLabel,
   readRowsLabel,
   recordField,
@@ -85,6 +87,7 @@ const actionContext = (action: Evidence | undefined): string => {
   const target = stringField(action, "ref") ?? selectorLabel(ref);
   switch (action.type) {
     case "find_text":
+      return [target, scope, pageLabel(action)].filter(Boolean).join(" ");
     case "select_text":
     case "replace_text":
     case "read_value":
@@ -480,6 +483,17 @@ const stepLine = (step: Evidence, theme: Theme, expanded: boolean, label: string
     .join(" ");
 };
 
+const stepLabel = (step: Evidence, input: Evidence | undefined): string => {
+  switch (step.type) {
+    case "read_rows":
+      return readRowsLabel(step, input);
+    case "find_text":
+      return findTextLabel(step, input);
+    default:
+      return actionLabel(step, "matchedPath") ?? "action";
+  }
+};
+
 const stepPreview = (
   steps: Evidence[],
   theme: Theme,
@@ -495,10 +509,7 @@ const stepPreview = (
       const action = batch[omitted + index] ?? recordField(request, "action");
       const input = isRecord(action) ? action : undefined;
       const target = stepTarget(step, input, batch.length > 1);
-      const label =
-        step.type === "read_rows"
-          ? readRowsLabel(step, input)
-          : (actionLabel(step, "matchedPath") ?? "action");
+      const label = stepLabel(step, input);
       return stepLine(step, theme, expanded, [label, target].filter(Boolean).join(" "));
     })
     .join("\n");

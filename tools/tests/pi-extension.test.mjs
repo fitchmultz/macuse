@@ -2597,6 +2597,38 @@ nodeTest("text cards identify slices, occurrences and verified edits without doc
   }
 });
 
+nodeTest("find cards distinguish the requested page from the number of matches returned", () => {
+  const find = { type: "find_text", ref: "e2", text: "private draft" };
+  const range = { location: 171, length: 13 };
+  const step = { type: find.type, status: "ok", matchCount: 5 };
+  const cases = /** @type {const} */ ([
+    [{ count: 0 }, { ranges: [], hasMore: true }, "count 0", "0 of 5 matches, more"],
+    [
+      { start: 2, count: 1 },
+      { ranges: [range], hasMore: true },
+      "start 2 count 1",
+      "1 of 5 matches, more",
+    ],
+    [{ start: 4 }, { ranges: [range], hasMore: false }, "start 4", "1 of 5 matches"],
+    [{ count: 0 }, { matchCount: 0, ranges: [], hasMore: false }, "count 0", "0 of 0 matches"],
+  ]);
+  for (const [page, receipt, request, outcome] of cases) {
+    const action = { ...find, ...page };
+    const macuse = { tool: "macuse_act", isError: false, steps: [{ ...step, ...receipt }] };
+    const result = {
+      content: [{ type: "text", text: JSON.stringify(macuse) }],
+      details: { macuse },
+      isError: false,
+    };
+    for (const expanded of [false, true]) {
+      const card = renderCard("macuse_act", { action }, result, { expanded });
+      assert.ok(card.includes(`find_text e2 ${request}`));
+      assert.ok(card.includes(`find_text (${outcome})`));
+      assert.doesNotMatch(card, /private draft|"ranges"|171/u);
+    }
+  }
+});
+
 nodeTest("partial replace cards report verified progress alongside the failure", () => {
   const action = {
     type: "replace_text",

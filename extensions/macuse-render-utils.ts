@@ -170,17 +170,34 @@ const rowSelectionLabel = (rows: unknown[]): string => {
   return `${labels.join(", ")}${others}`;
 };
 
+export const pageLabel = (action: Evidence | undefined): string => {
+  const start = numberField(action, "start");
+  const count = numberField(action, "count");
+  return [start === undefined ? "" : `start ${start}`, count === undefined ? "" : `count ${count}`]
+    .filter(Boolean)
+    .join(" ");
+};
+
+export const findTextLabel = (step: Evidence, input: Evidence | undefined): string => {
+  const total = numberField(step, "matchCount");
+  if (total === undefined) {
+    return "find_text";
+  }
+  const returned = Array.isArray(step.ranges) ? step.ranges.length : undefined;
+  const paged = returned !== undefined && (returned !== total || pageLabel(input) !== "");
+  const count = paged ? `${returned} of ${total}` : String(total);
+  const more = step.hasMore === true ? ", more" : "";
+  return `find_text (${count} ${total === 1 ? "match" : "matches"}${more})`;
+};
+
 export const rowContext = (action: Evidence, target: string, scope: string): string => {
   if (action.type === "read_rows") {
-    const start = numberField(action, "start");
-    const count = numberField(action, "count");
     const columns = arrayField(action, "columns");
     return [
       target,
       scope,
       rowScope(action),
-      start === undefined ? "" : `start ${start}`,
-      count === undefined ? "" : `count ${count}`,
+      pageLabel(action),
       columns.length === 0 ? "" : `columns ${rowPreview(columns, columnLabel, ", ")}`,
       whereLabel(action),
     ]
@@ -265,10 +282,6 @@ export const dataActionLabel = (type: string, action: Evidence | undefined): str
   switch (type) {
     case "read_text":
       return readTextLabel(action);
-    case "find_text": {
-      const count = numberField(action, "matchCount");
-      return count === undefined ? type : `${type} (${count} ${count === 1 ? "match" : "matches"})`;
-    }
     case "select_text":
     case "replace_text":
       detail = rangeLabel(recordField(action, "selectedRange")) ?? editLabel(action);
