@@ -163,12 +163,17 @@ private let actionChanges =
   let actions = try request.actions.get()
   let store = sessionStore.actionInputs(for: request, observeOptions: observePlan.options)
   let sharedRead = request.isRead
-  @MainActor func resolveActionWindow(_ target: Object) async throws -> NativeWindow {
-    let resolve: @Sendable () throws -> NativeWindow = { try Discovery().resolveWindow(target) }
-    guard sharedRead else { return try resolve() }
-    let live = try await AXWorker.run(resolve)
+  @MainActor func lookup<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+    guard sharedRead else { return try work() }
+    let result = try await AXWorker.run(work)
     try Task.checkCancellation()
-    return live
+    return result
+  }
+  @MainActor func resolveActionWindow(_ target: Object) async throws -> NativeWindow {
+    try await lookup { try Discovery().resolveWindow(target) }
+  }
+  @MainActor func sampleFocus(_ pid: pid_t?) async throws -> FocusState {
+    try await lookup { focusState(pid) }
   }
   let typedActions = actions.map { kind, action -> (String, Object) in
     var args = action
@@ -289,10 +294,12 @@ private let actionChanges =
         } else {
           let ref = try action.string(kind == "drag" ? "fromRef" : "ref")
           pid = surface.elements[ref]?.owner.pid
-          before = focusState(pid)
+          before = try await sampleFocus(pid)
           let filter: pid_t? = try p["pid"] == nil ? nil : p.integer("pid")
-          func resolve(_ ref: String) throws -> SurfaceItem {
-            let item = try surface.resolve(ref, pidFilter: filter, enabledRequired: requiresEnabledElement(kind))
+          @MainActor func resolve(_ ref: String) async throws -> SurfaceItem {
+            let item = try await lookup {
+              try surface.resolve(ref, pidFilter: filter, enabledRequired: requiresEnabledElement(kind))
+            }
             if let app = p["app"] {
               _ = try Discovery().resolveApp(["app": app, "pid": item.owner.pid])
             }
@@ -302,8 +309,8 @@ private let actionChanges =
             }
             return item
           }
-          let item = try resolve(ref)
-          let toItem = try kind == "drag" && action["toRef"] != nil
+          let item = try await resolve(ref)
+          let toItem = try await kind == "drag" && action["toRef"] != nil
             ? resolve(action.string("toRef")) : nil
           details = try await dispatchSurfaceAction(
             kind, action, item, dispatch, toItem: toItem, requestDeadline: requestDeadline)
@@ -352,7 +359,7 @@ private let actionChanges =
           target["windowId"] = pinned.id
           if wake != nil { arm(w.pid, [w.el, appAX(w.pid)]) }
         }
-        before = focusState(pid)
+        before = try await sampleFocus(pid)
         details = try await dispatchAction(
           kind, action, w, store, dispatch, liveMatch: liveMatch, liveDrag: liveDrag,
           keyboardChild: keyboardChild,
@@ -371,7 +378,7 @@ private let actionChanges =
           }
         }
       }
-      let after = focusState(pid)
+      let after = try await sampleFocus(pid)
       let change = focus.record(before, after)
       let sent = dispatch.sent || details["dispatched"] as? Bool == true
       dispatched = dispatched || sent
@@ -383,7 +390,7 @@ private let actionChanges =
         ]) { a, _ in a })
     } catch {
       let e = errorFor(error)
-      let after = focusState(pid)
+      let after = try await sampleFocus(pid)
       let change = focus.record(before, after)
       var failure: Object = [
         "type": kind, "status": failedStep(e), "error": e.json, "focusBefore": nullable(before?.json),
@@ -463,7 +470,8 @@ private let actionChanges =
       result["summary"] = e.message
     }
     // The app may take focus after dispatch, even if the follow-up observation failed.
-    _ = focus.record(nil, focusState(focus.last?.target))
+    let after = try await sampleFocus(focus.last?.target)
+    _ = focus.record(nil, after)
   }
   return report(completed: steps.count).merging(result) { a, _ in a }
 }
