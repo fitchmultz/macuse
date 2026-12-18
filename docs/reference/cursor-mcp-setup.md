@@ -100,7 +100,7 @@ npm ci --omit=dev --ignore-scripts
 ```
 
 - **Server running from the checkout:** No configuration change is needed unless you moved the checkout or Node changed paths. In that case, rerun your registration command with the same options to refresh the paths.
-- **Antigravity plugin:** Antigravity installs a separate copy. Run `agy plugin uninstall macuse` and then `agy plugin install "$PWD"` to replace it with the updated checkout.
+- **Antigravity plugin:** Run `agy plugin install "$PWD"` again to replace Antigravity’s copy with the updated checkout.
 
 Restart the MCP server or quit and reopen the client so it uses the new code and dependencies. Disconnecting stops any workflow recording in that session. The next native call updates the shared helper if needed.
 
