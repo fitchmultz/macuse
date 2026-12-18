@@ -125,10 +125,17 @@ enum WaitConditionsTest {
     }
   }
 
-  private static func boardWindow(width: CGFloat = 400, birth: String = "fixture") -> NativeWindow {
-    NativeWindow(
+  private static func boardWindow(
+    width: CGFloat = 400, birth: String = "fixture", document: String? = nil,
+    presentationWidth: CGFloat? = nil
+  ) -> NativeWindow {
+    let cg = presentationWidth.map {
+      CGEntry(id: 7, pid: Int32.max, frame: CGRect(x: 20, y: 30, width: $0, height: 300),
+        layer: 0, zOrder: nil, onScreen: true, name: nil)
+    }
+    return NativeWindow(
       app: NativeApp(pid: Int32.max), birth: birth, el: AXUIElementCreateApplication(Int32.max),
-      id: 7, cg: nil, role: kAXWindowRole, title: "Board", document: nil,
+      id: 7, cg: cg, role: kAXWindowRole, title: "Board", document: document,
       frame: CGRect(x: 20, y: 30, width: width, height: 300), minimized: false, focused: false,
       main: true, parentWindowId: nil, parentEl: nil)
   }
@@ -179,6 +186,32 @@ enum WaitConditionsTest {
       }
     }
     checkEvidence(result, count: 1)
+
+    // A frame invalidated during acquisition or after recognition cannot prove absence
+    // or let the later title win. The next probe must resolve the window and read again.
+    let animated = boardWindow(presentationWidth: 395), stable = boardWindow(presentationWidth: 400)
+    let fallback: Object = ["kind": "window_title", "text": "Board"]
+    for failCapture in [true, false] {
+      var reads = 0, resolutions = 0
+      let recovered = try await waitFor(
+        ["windowId": 7, "intervalMs": 50, "condition": [
+          "kind": "anyOf", "conditions": [absent, present, fallback],
+        ]], store, barrier: RPCQueue.Barrier(),
+        readOCR: { w, _ in
+          reads += 1
+          if reads == 1 {
+            if failCapture { throw OCRFrameChanged() }
+            return OCRPage(lines: before)
+          }
+          precondition(reads == 2 && w.cg?.frame == stable.cg?.frame)
+          return OCRPage(lines: after)
+        }, resolveWindow: { _, _, _ in
+          resolutions += 1
+          return resolutions == 1 ? animated : stable
+        })
+      precondition(reads == 2 && recovered["matchedIndex"] as? Int == 1)
+      checkEvidence(recovered, count: 1)
+    }
 
     let step = try WaitPlan(["condition": either], store: store, batchTarget: selected)
     var pin: NativeWindow?
@@ -241,7 +274,9 @@ enum WaitConditionsTest {
         preconditionFailure("Failed recognition cannot prove absence")
       } catch let error as RPCError { precondition(error.code == code) }
     }
-    for replacement in [boardWindow(width: 450), boardWindow(birth: "reused")] {
+    for replacement in [
+      boardWindow(width: 450), boardWindow(birth: "reused"), boardWindow(document: "Other"),
+    ] {
       var captured = false
       do {
         _ = try await windowWaitProbe(
@@ -291,6 +326,7 @@ enum WaitConditionsTest {
         resolveWindow: { _, _, _ in window }, readOCR: { _, _ in
           reads += 1
           if expireAt == "ocr" { now = deadline }
+          if expireAt == "drift" { now = deadline; throw OCRFrameChanged() }
           return page
         }, scanTree: { entries, _, _, _ in
           scans += 1
@@ -322,6 +358,8 @@ enum WaitConditionsTest {
     target.removeValue(forKey: "screenshot")
     let lateRead = try await probe([ax, visual, ax], axHit: 2, expireAt: "ocr")
     precondition(lateRead.timedOut && !lateRead.matched && lateRead.matchedIndex == nil)
+    let lateDrift = try await probe([miss, ax], axHit: 1, expireAt: "drift")
+    precondition(lateDrift.timedOut && !lateDrift.matched && reads == 1 && scans == 0)
     let lateTree = try await probe([ax, visual], axHit: nil, expireAt: "ax")
     precondition(lateTree.timedOut && !lateTree.matched && reads == 0)
 

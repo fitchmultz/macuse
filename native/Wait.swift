@@ -539,7 +539,7 @@ struct WindowWaitState {
     }
   }
 
-  for branch in branches {
+  probeBranches: for branch in branches {
     if let deadline, now() >= deadline {
       probe.timedOut = true
       break
@@ -639,29 +639,34 @@ struct WindowWaitState {
         probe.timedOut = true
         break
       }
-      guard let reading = try await readWaitOCR(
-        query, in: w, target: target, page: page, deadline: deadline, readOCR: readOCR)
-      else {
-        probe.timedOut = true
-        break
+      do {
+        guard let reading = try await readWaitOCR(
+          query, in: w, target: target, page: page, deadline: deadline, readOCR: readOCR)
+        else {
+          probe.timedOut = true
+          break
+        }
+        page = reading.page
+        if let deadline, now() >= deadline {
+          probe.timedOut = true
+          break
+        }
+        guard let hits = reading.matches, hits.isEmpty == (kind == "ocr_absent") else { break }
+        // A prior AX inventory predates capture and recognition. Resolve the pinned
+        // window afresh even for absence, which has no match frame to validate.
+        let live = try await AXWorker.run { [target] in
+          if let resolveWindow { return try resolveWindow(target, nil, nil) }
+          return try Discovery().resolveWindow(target)
+        }
+        try validateOCRFrame(live, w)
+        winner = WindowBranchWin(
+          branch: branch, window: live, match: nil, urlResult: nil, ocrMatches: hits)
+      } catch is OCRFrameChanged {
+        // No trustworthy result for this branch. Don't let a later anyOf leaf win
+        // or recapture here: the next normal probe starts over under the same deadline.
+        if let deadline { probe.timedOut = now() >= deadline }
+        break probeBranches
       }
-      page = reading.page
-      if let deadline, now() >= deadline {
-        probe.timedOut = true
-        break
-      }
-      guard let hits = reading.matches, hits.isEmpty == (kind == "ocr_absent") else { break }
-      // A prior AX inventory predates capture and recognition. Resolve the pinned
-      // window afresh even for absence, which has no match frame to validate.
-      let live = try await AXWorker.run { [target] in
-        if let resolveWindow { return try resolveWindow(target, nil, nil) }
-        return try Discovery().resolveWindow(target)
-      }
-      guard sameOCRWindow(live, w) else {
-        throw RPCError(.targetChanged, "Window, document or bounds changed during OCR.")
-      }
-      winner = WindowBranchWin(
-        branch: branch, window: live, match: nil, urlResult: nil, ocrMatches: hits)
     case "ui_changed":
       guard let w = base else { break }
       guard let baseline = branch.baseline?.snapshot ?? initialSnapshot else {
