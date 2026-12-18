@@ -2052,18 +2052,50 @@ import Carbon.HIToolbox
     expectRPCError(.targetChanged, "destination snapshot belongs to another window") {
       _ = try plan(["fromRef": ax, "toRef": visual, "toSnapshotId": destination, "toWindowId": 101])
     }
+    func moved(_ prior: WindowSnapshot) -> NativeWindow {
+      NativeWindow(
+        app: NativeApp(pid: prior.pid), birth: prior.birthToken, el: prior.windowElement,
+        id: prior.windowId, cg: nil, role: kAXWindowRole, title: nil, document: prior.windowDocument,
+        frame: prior.windowFrame?.offsetBy(dx: 80, dy: 40), minimized: false,
+        focused: false, main: true, parentWindowId: nil, parentEl: nil)
+    }
+    let a = moved(snapshot), b = moved(other)
+    let live = try plan(["fromRef": visual, "toRef": ax], prior: snapshot)!
+    try live.validateSnapshots(source: a, end: a)
+    let liveAcross = try plan(["fromRef": ax, "toRef": visual, "toSnapshotId": destination], prior: snapshot)!
+    try liveAcross.validateSnapshots(source: a, end: b)
+    expectRPCError(.targetChanged, "a live endpoint must still honor snapshot identity") {
+      try liveAcross.validateSnapshots(source: a, end: a)
+    }
+    for fields: Object in [
+      ["fromRef": "e1", "toRef": visual], ["fromX": 1, "fromY": 2, "toRef": visual],
+      ["fromRef": ax, "toRef": "e1"], ["fromRef": visual, "toX": 1, "toY": 2],
+      ["fromRef": ax, "toRef": "e1", "toWindowId": snapshot.windowId],
+      ["fromRef": ax, "toX": 1, "toY": 2, "toWindowId": snapshot.windowId],
+    ] {
+      let mixed = try plan(fields, prior: snapshot)!
+      expectRPCError(.targetChanged, "retained endpoint bounds after a move") {
+        try mixed.validateSnapshots(source: a, end: a)
+      }
+    }
+    expectRPCError(.targetChanged, "destination snapshot moved") {
+      try end.validateSnapshots(source: a, end: b)
+    }
   }
 
   @MainActor private static func checkVisualDrags() async throws {
-    func window(_ id: CGWindowID, width: CGFloat = 500) -> NativeWindow {
+    func window(
+      _ id: CGWindowID, width: CGFloat = 500, x: CGFloat = 300, doc: String = "board",
+      parent: NativeWindow? = nil
+    ) -> NativeWindow {
       let cg = CGEntry(
-        id: id, pid: getpid(), frame: CGRect(x: 300, y: 200, width: width, height: 400),
+        id: id, pid: getpid(), frame: CGRect(x: x, y: 200, width: width, height: 400),
         layer: 0, zOrder: nil, onScreen: true, name: nil)
       return NativeWindow(
         app: NativeApp(pid: getpid()), birth: "fixture", el: AXUIElementCreateApplication(getpid()),
-        id: id, cg: cg, role: kAXWindowRole, title: nil, document: nil,
-        frame: CGRect(x: 300, y: 200, width: 500, height: 400), minimized: false,
-        focused: false, main: true, parentWindowId: nil, parentEl: nil)
+        id: id, cg: cg, role: parent == nil ? kAXWindowRole : kAXSheetRole, title: nil, document: doc,
+        frame: CGRect(x: x, y: 200, width: 500, height: 400), minimized: false,
+        focused: false, main: true, parentWindowId: parent?.id, parentEl: parent?.el)
     }
     func line(_ text: String, _ x: CGFloat, _ y: CGFloat = 100) -> OCRMatch {
       OCRMatch(text: text, confidence: 1, frame: CGRect(x: x, y: y, width: 40, height: 12))
@@ -2103,15 +2135,51 @@ import Carbon.HIToolbox
     precondition(fresh.0.frame.minX == 105 && fresh.1.frame.minX == 217)
     let late = try await LiveDrag.visualPair(
       from: source, query: card, to: other, destination: drop, deadline: .now,
-      capture: { window in
-        precondition(window.id != other.id, "Expired lookup started another capture")
-        return OCRPage(lines: next)
-      })
+      checkPresentation: { _ in preconditionFailure("Expired capture") },
+      capture: { _ in preconditionFailure("Expired lookup started a capture") })
     precondition(late == nil)
     do {
       _ = try await attempt(source, next + [line("Drop", 210)])
       preconditionFailure("A duplicate destination must prevent a drag")
     } catch let error as RPCError { precondition(error.code == .ambiguousTarget) }
+
+    // The first successful read is an ordinary miss, not an interrupted
+    // capture. Both windows may be laid out again before the labels appear.
+    func afterMiss(missing: String, sheet: Bool = false, changedDocument: CGWindowID? = nil)
+      async throws -> ResolvedDrag
+    {
+      var action: Object = ["fromRef": ["ocr": "Card"], "toRef": ["ocr": "Drop"]]
+      if sheet { action["toRef"] = ["ocr": "Drop", "childRole": kAXSheetRole] }
+      else { action["toWindowId"] = 8 }
+      let drag = try LiveDrag(action, prior: nil, store: SnapshotStore())
+      var captures = 0
+      return try await drag.resolve(
+        target: ["windowId": 7], pinned: nil, deadline: .now + .seconds(2),
+        resolveWindow: { target, role in
+          let x: CGFloat = captures < 2 ? 300 : 450
+          let parent = try window(target.integer("windowId"), x: x)
+          let id: CGWindowID = role == nil ? parent.id! : 8
+          return window(id, x: x, doc: captures >= 2 && changedDocument == id ? "replacement" : "board",
+            parent: role == nil ? nil : parent)
+        },
+        checkPresentation: { _ in },
+        capture: { w in
+          captures += 1
+          let label = w.id == 7 ? "Card" : "Drop"
+          return OCRPage(lines: captures <= 2 && label == missing ? [] : [line(label, captures <= 2 ? 5 : 25)])
+        })
+    }
+    for (missing, sheet) in [("Card", false), ("Drop", false), ("Drop", true)] {
+      let resolved = try await afterMiss(missing: missing, sheet: sheet)
+      precondition(resolved.from.window.frame?.minX == 450 && resolved.to.window.frame?.minX == 450)
+      precondition(resolved.from.visual?.match.frame.minX == 25 && resolved.to.visual?.match.frame.minX == 25)
+    }
+    for changed: CGWindowID in [7, 8] {
+      do {
+        _ = try await afterMiss(missing: "Drop", changedDocument: changed)
+        preconditionFailure("Retargeted a different document after an OCR miss")
+      } catch let error as RPCError { precondition(error.code == .targetChanged) }
+    }
   }
 
   private static func checkRowActions(snapshot: WindowSnapshot) throws {
