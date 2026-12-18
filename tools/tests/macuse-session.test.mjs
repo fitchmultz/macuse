@@ -52,6 +52,19 @@ const actionDefaults = { allowFocus: true, cwd: process.cwd() };
 const press = { type: "press", ref: "e2" };
 const pressRequest = { snapshotId: "s", action: press };
 
+/** @param {string} type */
+function actionBranch(type) {
+  const action = toolByName.get("macuse_act")?.inputSchema.properties.action;
+  assert.ok(isObject(action) && Array.isArray(action.oneOf));
+  const branch = action.oneOf.find((entry) => {
+    const props = isObject(entry) ? entry.properties : undefined;
+    const typeProp = isObject(props) ? props.type : undefined;
+    return isObject(typeProp) && typeProp.const === type;
+  });
+  assert.ok(isObject(branch) && isObject(branch.properties));
+  return { required: branch.required, properties: branch.properties };
+}
+
 nodeTest("strict input validation agrees with the MCP validator on the published schemas", () => {
   const setValue = { type: "set_value", ref: "e2", value: null };
   const condition = { kind: "window_present" };
@@ -80,6 +93,12 @@ nodeTest("strict input validation agrees with the MCP validator on the published
         { windowId: 7, actions: [{ type: "hover", ref: { ocr: "Go", matchMode: "prefix" } }] },
         { windowId: 7, action: { type: "click", ref: { ocr: "Go", text: "Go" } } },
         { windowId: 7, action: { type: "press", ref: { ocr: "Continue" } } },
+        { windowId: 7, action: { type: "read_text", ref: { role: "AXTextArea" } } },
+        { windowId: 7, action: { type: "read_text", ref: { ocr: "Continue" } } },
+        { windowId: 7, action: { type: "wait", condition, intervalMs: 50 } },
+        { windowId: 7, action: { type: "wait", condition, intervalMs: 49 } },
+        { windowId: 7, action: { type: "wait", condition, timeoutMs: 0 } },
+        { windowId: 7, action: { type: "wait", condition, screenshot: true } },
         {
           windowId: 7,
           action: { type: "replace_text", ref: { role: "AXTextArea" }, oldText: "🦊", newText: "" },
@@ -143,6 +162,7 @@ nodeTest(
     const edit = { type: "replace_text", ref, oldText: "🦊 Beta", newText: "" };
     const actions = [
       { type: "press", ref: { text: "Edit" } },
+      { type: "read_text", ref },
       { type: "action", ref, name: "AXShowMenu" },
       { type: "set_value", ref, value: "🦊 Beta" },
       edit,
@@ -265,6 +285,84 @@ nodeTest("windowTitle rejects competing pins and invalid selectors before dispat
   }
   assert.deepEqual(calls, []);
 });
+
+nodeTest(
+  "ordered waits and text reads inherit the target and preserve per-step evidence",
+  async () => {
+    const condition = {
+      kind: "anyOf",
+      conditions: [{ kind: "element_enabled", ref: "e2" }, { kind: "window_absent" }],
+    };
+    const wait = { type: "wait", condition, timeoutMs: 2000, intervalMs: 75 };
+    const read = { type: "read_text", ref: "e2" };
+    const steps = [
+      { type: "wait", matched: true, matchedIndex: 0, elapsedMs: 123, dispatched: false },
+      { type: "read_text", text: "🦉\n".repeat(3000), dispatched: false },
+    ];
+    const { session, calls } = fixture({ steps, dispatched: false });
+    const input = { snapshotId: "s", actions: [wait, read], timeoutMs: 5000 };
+    const result = assertStructured(await session.callTool("macuse_act", input));
+    assert.equal(result.isError, false);
+    assert.equal(result.dispatched, false);
+    assert.deepEqual(result.steps, steps);
+    assert.deepEqual(calls, [{ method: "act", params: { ...actionDefaults, ...input } }]);
+  },
+);
+
+nodeTest("invalid ordered reads and waits refuse the whole batch before dispatch", async () => {
+  const { session, calls } = fixture({});
+  const missingSnapshot = { kind: "element_present", ref: "e2" };
+  const previous = { ...missingSnapshot, snapshotId: "previous" };
+  const open = { type: "open_url", url: "https://example.com", windowId: 7 };
+  const wait = { type: "wait", condition: { kind: "window_present" } };
+  const first = { type: "app_activate", app: "Fixture" };
+  for (const input of [
+    { actions: [first, wait, open] },
+    { snapshotId: "", actions: [first, wait] },
+    { actions: [first, { type: "read_text", ref: { role: "AXTextArea" } }] },
+    { windowId: 7, actions: [first, { type: "read_text", ref: "e2" }] },
+    { app: "Fixture", windowTitle: "Report", actions: [first, { ...wait, condition: previous }] },
+    ...[
+      missingSnapshot,
+      { ...previous, snapshotId: "" },
+      { ...previous, ref: "" },
+      { kind: "anyOf", conditions: [previous, missingSnapshot] },
+      { kind: "element_value" },
+      { kind: "window_title", text: "" },
+      { kind: "ui_changed", text: "Done" },
+    ].map((condition) => ({ actions: [open, { ...wait, condition }] })),
+  ]) {
+    const result = assertStructured(await session.callTool("macuse_act", input));
+    assert.equal(result.outcome, "not_dispatched", JSON.stringify(input));
+  }
+  assert.deepEqual(calls, []);
+  for (const actions of [[open, wait], [{ ...wait, condition: previous }]]) {
+    assert.deepEqual(validatedInput("macuse_act", { actions }), { actions, allowFocus: true });
+  }
+});
+
+nodeTest(
+  "an unmet ordered wait preserves earlier dispatch and the skipped tail count",
+  async () => {
+    const error = { code: "verification_failed", message: "Wait condition not met." };
+    const steps = [
+      { type: "press", status: "ok", dispatched: true },
+      { type: "wait", status: "failed", dispatched: false, matched: false, elapsedMs: 100, error },
+    ];
+    const { session } = fixture({ steps, dispatched: true, completedCount: 1 });
+    const wait = { type: "wait", condition: { kind: "window_present" }, timeoutMs: 100 };
+    const result = assertStructured(
+      await session.callTool("macuse_act", { snapshotId: "s", actions: [press, wait, press] }),
+    );
+    assert.equal(result.isError, true);
+    assert.equal(result.dispatched, true);
+    assert.equal(result.outcome, null);
+    assert.equal(result.completedCount, 1);
+    assert.equal(result.totalCount, 3);
+    assert.deepEqual(result.error, error);
+    assert.deepEqual(result.steps, steps);
+  },
+);
 
 nodeTest("a pinned URL supplies a window only to later live refs", async () => {
   const { session, calls } = fixture({});
@@ -2018,17 +2116,7 @@ nodeTest(
 nodeTest(
   "set_value schema exposes optional verify modes and preserves readback evidence",
   async () => {
-    const { tools } = await import("../../lib/tools.mjs");
-    const act = tools.find((spec) => spec.name === "macuse_act");
-    assert.ok(act);
-    const actionSchema = act.inputSchema.properties.action;
-    assert.ok(isObject(actionSchema) && Array.isArray(actionSchema.oneOf));
-    const setValueBranch = actionSchema.oneOf.find((branch) => {
-      const props = isObject(branch) ? branch.properties : undefined;
-      const typeProp = isObject(props) ? props.type : undefined;
-      return isObject(typeProp) && typeProp.const === "set_value";
-    });
-    assert.ok(isObject(setValueBranch) && isObject(setValueBranch.properties));
+    const setValueBranch = actionBranch("set_value");
     assert.deepEqual(setValueBranch.required, ["type", "ref", "value"]);
     assert.deepEqual(setValueBranch.properties.verify, {
       type: "string",
@@ -2558,6 +2646,10 @@ nodeTest(
     assert.equal("oneOf" in wait.inputSchema, false);
     const conditionSchema = wait.inputSchema.properties.condition;
     assert.ok(isObject(conditionSchema) && isObject(conditionSchema.properties));
+    const ordered = actionBranch("wait");
+    for (const field of ["condition", "timeoutMs", "intervalMs"]) {
+      assert.deepEqual(ordered.properties[field], wait.inputSchema.properties[field]);
+    }
     assert.equal("anyOf" in conditionSchema, false);
     assert.equal("oneOf" in conditionSchema, false);
     const kindSchema = conditionSchema.properties.kind;
