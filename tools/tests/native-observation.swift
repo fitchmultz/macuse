@@ -182,6 +182,20 @@ import Carbon.HIToolbox
     precondition(handles.remember(window(b, entry(1), "Moved")))
     handles.forget(a)  // A late close for A must not drop B at A's old ID.
     precondition(handles.elements.count == 1 && handles.elements[1] == b)
+
+    // A creation event can be the only opportunity to see a window before the
+    // next tab opens. It still needs a live WindowServer owner on lookup.
+    handles.forget(b)
+    precondition(!handles.remember(a, id: 3, birth: "prior process"))
+    precondition(handles.remember(a, id: 3, birth: birth))
+    precondition(!handles.remember(a, id: 3, birth: birth))
+    precondition(absent([entry(3, owner: pid + 1)], process: birth))
+    let created = handles.missing(from: [visible], entries: [entry(3)], birth: birth) { _ in
+      (pid, 3, kAXWindowRole)
+    }
+    precondition(created.count == 1 && created[0].0 == a && created[0].1.id == 3)
+    handles.forget(a)
+    precondition(absent([entry(3)], process: birth))
   }
 
   private static func checkFocusSampling() {
