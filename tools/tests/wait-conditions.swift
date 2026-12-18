@@ -11,9 +11,11 @@ enum WaitConditionsTest {
     try checkWindowTitleAndURLPredicates()
     try checkBrowserActiveURL()
     try checkAnyOfParsingAndValidation()
+    try checkScopedElements()
     try await checkUIChanged()
     try await checkWindowReadiness()
     try await checkRefAbsence()
+    try checkScopedMenuRefAbsence()
     try await checkWindowTitleSelection()
     try await checkWaitSteps()
     await checkQueuedWait()
@@ -246,6 +248,138 @@ enum WaitConditionsTest {
     } catch {
       preconditionFailure("Expected RPCError for \(label), got \(error)")
     }
+  }
+
+  private static func checkScopedElements() throws {
+    let root = AXUIElementCreateApplication(0)
+    let production = AXUIElementCreateApplication(1), staging = AXUIElementCreateApplication(2)
+    let first = AXUIElementCreateApplication(3), second = AXUIElementCreateApplication(4)
+    let cell = AXUIElementCreateApplication(5), label = AXUIElementCreateApplication(6)
+    func node(
+      _ el: AXUIElement, _ role: String, _ parent: AXUIElement?, _ children: [AXUIElement] = [],
+      title: String = "", value: String = ""
+    ) -> AXBatch {
+      var attrs = AXBatch(el, [])
+      attrs.merge(AXBatch.identity + [kAXChildrenAttribute, kAXParentAttribute], [
+        role as CFString, NSNull(), children as CFArray, parent as CFTypeRef? ?? NSNull(),
+      ])
+      attrs.merge(AXBatch.labels + [kAXValueAttribute], [
+        title as CFString, NSNull(), NSNull(), NSNull(), kCFBooleanTrue!, value as CFString,
+      ])
+      return attrs
+    }
+    var nodes = [
+      root: node(root, kAXWindowRole, nil, [production, staging]),
+      production: node(production, kAXRowRole, root, [first], title: "Staging backup"),
+      staging: node(staging, kAXRowRole, root, [second, cell]),
+      first: node(first, kAXButtonRole, production, title: "Restart"),
+      second: node(second, kAXButtonRole, staging, title: "Restart"),
+      cell: node(cell, kAXCellRole, staging, [label]),
+      label: node(label, kAXStaticTextRole, cell, value: "Staging"),
+    ]
+    let within = ["role": kAXRowRole, "text": "Staging"]
+    let ref: Object = ["role": kAXButtonRole, "text": "Restart", "within": within]
+    let selector = try LiveActionRef(["type": "press", "ref": ref])!
+    let projection = try AXProjection(["compact": false], defaultFilteredDepth: true)
+    func scan(_ conditions: [Object] = []) throws -> Tree {
+      let predicates = try conditions.enumerated().map { index, condition in
+        IndexedWaitPredicate(index: index, predicate: try WaitPredicate(
+          condition, kind: condition.string("kind")))
+      }
+      var tree = Tree(
+        projection: projection, focused: nil, menu: false, renderLines: false, markWindow: nil,
+        hostPid: getpid(), liveRef: conditions.isEmpty ? selector : nil, waitPredicates: predicates)
+      tree.cachedPrefix = nodes
+      tree.walk(root, depth: 0, indent: 0, web: false)
+      return tree
+    }
+    let match = try selector.uniqueMatch(in: scan())
+    precondition(match?.el == second, "A later sibling cell identifies only its own row")
+    var button = nodes[second]!
+    try selector.recheck(&button, root: root, readAttributes: { el, _ in nodes[el]! })
+    nodes[label]?.merge([kAXValueAttribute], ["Production" as CFString])
+    do {
+      try selector.recheck(&button, root: root, readAttributes: { el, _ in nodes[el]! })
+      preconditionFailure("A recycled cell with an unchanged button must not receive input")
+    } catch let error as RPCError { precondition(error.code == .targetNotFound) }
+    nodes[label]?.merge([kAXValueAttribute], ["Staging" as CFString])
+    nodes[second]?.merge([kAXParentAttribute], [production])
+    let moved = try selector.uniqueMatch(in: scan())
+    precondition(moved == nil, "The first AXChildren path is not proof of current membership")
+    nodes[second]?.merge([kAXParentAttribute], [staging])
+    var present: Object = ["kind": "element_present", "role": kAXButtonRole, "text": "Res",
+      "matchMode": "prefix", "within": within]
+    var absent = present
+    absent["kind"] = "element_absent"
+    let fallback: Object = ["kind": "element_enabled", "role": kAXButtonRole]
+    var ordered = try scan([absent, present, fallback])
+    let result = ordered.multiWaitResult()
+    precondition(result.eliminated == [0] && result.matches[1]?.el == second)
+    precondition(result.winner(in: ordered.waitPredicates)?.index == 1)
+
+    let owner = SurfaceOwner(pid: getpid(), birth: "fixture", bundleId: nil, appName: "Fixture", root: root)
+    var elements = [String: SurfaceItem](), records = [Object](), births = [pid_t: String?]()
+    for (ref, el) in [("e1", first), ("e2", second)] {
+      let stored = StoredElement(
+        el: el, role: kAXButtonRole, enabled: true, secure: false, inWebArea: false,
+        hostPid: getpid(), remoteBirths: &births)
+      elements[ref] = SurfaceItem(owner: owner, stored: stored, subrole: nil)
+      records.append(["ref": ref, "role": kAXButtonRole, "title": "Restart",
+        "identifier": ref, "description": "", "value": ""])
+    }
+    let surface = SurfaceObservation(
+      snapshot: SurfaceSnapshot(scope: .notifications, elements: elements), records: records,
+      text: "", truncation: TruncationTracker(), visitedCount: records.count)
+    let scoped = surface.matchAny(ordered.waitPredicates, readAttributes: { el, _ in nodes[el]! })
+    precondition(scoped.eliminated == [0] && scoped.matches[1]?.el == second)
+
+    present["within"] = ["role": kAXRowRole, "text": "Stag", "matchMode": "prefix"]
+    var prefix = try scan([present])
+    precondition(prefix.multiWaitResult().matches[0]?.el == first)
+    present["within"] = ["role": kAXRowRole, "text": "stag", "matchMode": "contains"]
+    var wrongCase = try scan([present])
+    precondition(wrongCase.multiWaitResult().matches.isEmpty)
+
+    nodes[label]?.merge([kAXSubroleAttribute], ["AXSecureTextField" as CFString])
+    var redacted = try scan([absent])
+    precondition(redacted.multiWaitResult().winner(in: redacted.waitPredicates) != nil)
+    nodes[label]?.merge([kAXSubroleAttribute], [NSNull()])
+    nodes[label]?.merge([kAXValueAttribute], nil, status: .cannotComplete)
+    var unreadable = try scan([absent])
+    let incomplete = unreadable.multiWaitResult()
+    precondition(incomplete.truncated && incomplete.winner(in: unreadable.waitPredicates) == nil)
+    nodes[label]?.merge([kAXValueAttribute], ["Staging" as CFString])
+    nodes[second]?.merge([kAXTitleAttribute], nil, status: .cannotComplete)
+    var busy = try scan([absent])
+    precondition(busy.multiWaitResult().winner(in: busy.waitPredicates) == nil)
+    nodes[second]?.merge([kAXTitleAttribute], ["Restart" as CFString])
+    nodes[staging]?.merge([kAXParentAttribute], nil, status: .cannotComplete)
+    nodes[production]?.merge([kAXIdentifierAttribute], ["Staging" as CFString])
+    let unsafe = try selector.uniqueMatch(in: scan())
+    precondition(unsafe == nil, "A failed scope read cannot establish uniqueness")
+    nodes[staging]?.merge([kAXParentAttribute], [root])
+    nodes[first]?.merge([kAXEnabledAttribute], [kCFBooleanFalse!])
+    do {
+      _ = try selector.uniqueMatch(in: scan())
+      preconditionFailure("Disabled duplicates count after scoping")
+    } catch let error as RPCError { precondition(error.code == .ambiguousTarget) }
+
+    for bad: Object in [
+      ["role": kAXRowRole], ["text": "Staging"], ["role": "", "text": "Staging"],
+      ["role": kAXRowRole, "text": ""], ["role": kAXRowRole, "text": "Staging", "matchMode": "regex"],
+    ] {
+      expectInvalidArg({ _ = try WaitPredicate(["within": bad], kind: "element_present") }, "\(bad)")
+    }
+    expectInvalidArg({ _ = try WaitPredicate(["within": within], kind: "window_present") }, "window within")
+    expectInvalidArg({
+      _ = try LiveActionRef(["type": "click", "ref": ref, "x": 1, "y": 2])
+    }, "coordinates and scoped ref")
+    expectInvalidArg({
+      _ = try LiveActionRef(["type": "click", "ref": ["ocr": "Restart", "within": within]])
+    }, "OCR and scoped ref")
+    expectInvalidArg({
+      _ = try ParsedWaitCondition(["kind": "anyOf", "within": within, "conditions": [present, absent]])
+    }, "within outside anyOf leaves")
   }
 
   private static func checkWindowTitleAndURLPredicates() throws {
@@ -962,6 +1096,79 @@ enum WaitConditionsTest {
     readable.merge([kAXSubroleAttribute], ["AXSecureTextField" as CFString])
     let secure = try await probe(readable, ["text": "Draft"])
     precondition(secure.matched && secure.observation["truncated"] == nil)
+    for ordered in [false, true] {
+      let outside = try await probe(sample(), [
+        "within": ["role": kAXTextFieldRole, "text": "Name"],
+      ], ordered: ordered)
+      precondition(outside.matched, "The snapshot root cannot be its own ancestor")
+    }
+  }
+
+  private static func checkScopedMenuRefAbsence() throws {
+    let pid = getpid(), birth = try processBirthToken(pid: pid)
+    let item = appAX(pid), menu = appAX(0), group = appAX(1), other = appAX(2)
+    let window = NativeWindow(
+      app: NativeApp(pid: pid), birth: birth, el: other, id: 7, cg: nil, role: kAXWindowRole,
+      title: nil, document: nil, frame: nil, minimized: false, focused: false, main: true,
+      parentWindowId: nil, parentEl: nil)
+    var births = [pid_t: String?]()
+    let stored = StoredElement(
+      el: item, role: kAXMenuItemRole, enabled: true, secure: false, inWebArea: false,
+      hostPid: pid, remoteBirths: &births)
+    let snapshot = WindowSnapshot(
+      pid: pid, birthToken: birth, windowId: 7, windowDocument: nil, windowFrame: nil,
+      windowElement: other, menuBar: menu, elements: ["e1": stored], root: menu,
+      projection: try AXProjection([:]), records: [], truncated: false, truncatedReasons: [])
+    let owner = SurfaceOwner(pid: pid, birth: birth, bundleId: nil, appName: "Fixture", root: menu)
+    let entry = SurfaceItem(owner: owner, stored: stored, subrole: nil)
+    let extras = SurfaceSnapshot(scope: .extras, elements: ["e1": entry])
+    let absent = try WaitPredicate([
+      "role": kAXMenuItemRole, "within": ["role": kAXMenuRole, "text": "Staging"],
+    ], kind: "element_absent")
+    for ref in [WaitRef.window(snapshot, stored), .surface(extras, entry)] {
+      var parent = AXBatch(group, [])
+      parent.merge(AXBatch.identity + AXBatch.labels + [kAXValueAttribute, kAXChildrenAttribute], [
+        kAXMenuRole as CFString, NSNull(), "Staging" as CFString, NSNull(), NSNull(), NSNull(),
+        kCFBooleanTrue!, NSNull(), [item] as CFArray,
+      ])
+      func evaluate(currentMenu: AXUIElement = menu) throws -> WaitMatch {
+        var parentReads = 0
+        let result = try ref.evaluate(absent, window: window, readAttributes: { el, keys in
+          var attrs = AXBatch(el, [])
+          if keys.contains(kAXMenuBarAttribute) || keys.contains(kAXExtrasMenuBarAttribute) {
+            attrs.merge(keys, [currentMenu])
+          } else if el == item {
+            attrs.merge(AXBatch.identity + AXBatch.labels + [kAXValueAttribute, kAXParentAttribute], [
+              kAXMenuItemRole as CFString, NSNull(), "Restart" as CFString, NSNull(), NSNull(), NSNull(),
+              kCFBooleanTrue!, NSNull(), group,
+            ])
+          } else if el == group {
+            parentReads += 1
+            return parent
+          } else {
+            precondition(el == other, "Do not climb beyond the snapshot's menu root")
+            attrs.merge([kAXParentAttribute], [NSNull()])
+          }
+          return attrs
+        })
+        precondition(parentReads == 1, "Check membership and scope using the same parent read")
+        return result
+      }
+      parent.merge([kAXParentAttribute], nil, status: .cannotComplete)
+      let busy = try evaluate()
+      precondition(!busy.satisfiesRef(absent) && busy.truncatedReasons == [.axError])
+      parent.merge([kAXParentAttribute], [menu])
+      let present = try evaluate()
+      precondition(present.el == item && !present.satisfiesRef(absent))
+      let replaced = try evaluate(currentMenu: other)
+      precondition(replaced.satisfiesRef(absent))
+      parent.merge([kAXParentAttribute], [other])
+      let moved = try evaluate()
+      precondition(moved.satisfiesRef(absent))
+      parent.merge([kAXParentAttribute], nil, status: .invalidUIElement)
+      let gone = try evaluate()
+      precondition(gone.satisfiesRef(absent))
+    }
   }
 
   @MainActor private static func checkWindowTitleSelection() async throws {

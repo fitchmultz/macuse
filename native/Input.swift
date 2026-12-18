@@ -104,7 +104,7 @@ private func checkAX(_ rc: AXError, _ label: String) throws {
   throw RPCError(code, "\(label) returned AX error \(rc.rawValue).")
 }
 func isPassiveStep(_ kind: String) -> Bool {
-  kind == "sleep" || kind == "wait" || kind == "read_text"
+  kind == "sleep" || kind == "wait" || kind == "read_text" || kind == "read_rows"
 }
 
 private enum KeyboardStep {
@@ -148,6 +148,16 @@ struct KeyboardRecipient {
 final class ActionDispatch {
   var sent = false
   var liveDeadline: ContinuousClock.Instant?
+
+  func beginLiveLookup(
+    _ kind: String, requestDeadline: DispatchTime?, now: ContinuousClock.Instant = .now
+  ) -> ContinuousClock.Instant {
+    let request = browserScanDeadline(from: requestDeadline)
+    let lookup = request ?? now + .seconds(10)
+    // The default wait bounds discovery, not a subsequent scan of a resolved table.
+    liveDeadline = kind == "select_rows" || kind == "read_rows" ? request : lookup
+    return lookup
+  }
 
   func checkBeforeInput() throws {
     try Task.checkCancellation()
@@ -531,10 +541,10 @@ func secureSetValueVerificationError(
 }
 @MainActor func writeAndVerifyAX(
   pid: pid_t, element: AXUIElement, waitForReadback: Bool, notifications: [String],
-  write: () throws -> Void, matches: () -> Bool
+  write: @MainActor () async throws -> Void, matches: () -> Bool
 ) async throws -> Bool {
   guard waitForReadback else {
-    try write()
+    try await write()
     return matches()
   }
   let wake = AXWake()
@@ -545,7 +555,7 @@ func secureSetValueVerificationError(
   if elPid != pid { watches += AXWatch.on(elPid, appAX(elPid), notifications) }
   wake.setWatches(watches)
   var seen = wake.revision
-  try write()
+  try await write()
   let deadline = ContinuousClock.now + .milliseconds(200)
   while true {
     if matches() { return true }
@@ -1677,6 +1687,33 @@ enum GlobalAction: String {
     return false
   }
 
+  private static func preflightRows(
+    _ kind: String, _ action: Object, snapshot: WindowSnapshot?
+  ) throws {
+    func checkSnapshotRef(_ raw: Any) throws {
+      guard let ref = raw as? String, !ref.isEmpty else {
+        throw RPCError(.invalidArgument, "Expected a nonempty element ref.")
+      }
+      guard let snapshot else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }
+      _ = try snapshot.element(ref)
+    }
+    if let ref = action["ref"], !(ref is Object) { try checkSnapshotRef(ref) }
+    if kind == "read_rows" {
+      _ = try RowRange(action)
+      return
+    }
+    guard let refs = action["rowRefs"] as? [Any] else {
+      throw RPCError(.invalidArgument, "Expected an array of rowRefs.")
+    }
+    for ref in refs {
+      if let selector = ref as? Object {
+        _ = try RowSelector(selector)
+      } else {
+        try checkSnapshotRef(ref)
+      }
+    }
+  }
+
   static func preflightTarget(
     for actions: [(String, Object)], baseTarget: Object, store: SnapshotStore,
     priorWindow: WindowSnapshot? = nil
@@ -1691,9 +1728,12 @@ enum GlobalAction: String {
         wait.advanceTarget(&result)
         return wait
       }
-      if action["ref"] is Object && !hasWindowTarget(result) {
+      let rowAction = kind == "read_rows" || kind == "select_rows"
+      let implicitTable = rowAction && action["ref"] == nil
+      if (implicitTable || action["ref"] is Object) && !hasWindowTarget(result) {
         throw RPCError(.invalidArgument, "Live refs require a windowId, pid, app or window snapshot.")
       }
+      if rowAction { try preflightRows(kind, action, snapshot: priorWindow) }
       guard kind == Self.openURL.rawValue, action["windowId"] != nil else { return nil }
       let id: CGWindowID = try action.integer("windowId")
       if result["windowId"] != nil, try result.integer("windowId", as: CGWindowID.self) != id {
@@ -1785,6 +1825,55 @@ private func actionURL(_ p: Object) throws -> URL {
   return url
 }
 
+private func resolveSelectedRows(
+  _ refs: [Any], reader: AXTableRows, snapshot: WindowSnapshot?, window: NativeWindow
+) throws -> (rows: [AXUIElement], named: [LiveRowMatch]) {
+  let selectors = refs.compactMap { $0 as? Object }
+  var retained = [AXUIElement?]()
+  if selectors.count != refs.count {
+    guard let snapshot else { throw RPCError(.staleSnapshot, "Row refs require snapshotId.") }
+    // A live table in a sheet uses refs retained against its parent window.
+    let parent =
+      try window.parentEl == snapshot.windowElement
+      ? Discovery().resolveWindow(["windowId": snapshot.windowId, "pid": snapshot.pid]) : window
+    retained = try refs.map { ref in
+      try Task.checkCancellation()
+      if ref is Object { return nil }
+      guard let key = ref as? String else {
+        throw RPCError(.invalidArgument, "Expected a row ref or text selector.")
+      }
+      return try snapshot.resolve(key, parent).el
+    }
+  }
+  let named = try reader.resolve(selectors)
+  guard !retained.isEmpty else { return (named.map(\.el), named) }
+  let members = (try readAX(reader.table, kAXRowsAttribute) as? [AXUIElement]).map { Set($0) }
+  var matches = named.makeIterator()
+  let rows = try retained.map { entry in
+    guard let row = entry ?? matches.next()?.el,
+      members?.contains(row) ?? (row != reader.table && isDescendant(row, of: reader.table))
+    else {
+      throw RPCError(.targetChanged, "A requested row does not belong to the target table.")
+    }
+    return row
+  }
+  return (rows, named)
+}
+
+@MainActor func toggleSelectedRows(
+  _ changes: [(AXUIElement, Bool)], reader: AXTableRows, named: [LiveRowMatch],
+  write: (AXUIElement, String, CFTypeRef) throws -> Void
+) async throws {
+  let matchesByRow = Dictionary(grouping: named, by: \.el)
+  for (index, (row, selected)) in changes.enumerated() {
+    // A previous toggle can recycle this handle. Recheck all selectors for this write only.
+    if index > 0, let matches = matchesByRow[row] {
+      try await AXWorker.run { try reader.recheck(matches) }
+    }
+    try write(row, kAXSelectedAttribute, selected ? kCFBooleanTrue : kCFBooleanFalse)
+  }
+}
+
 @MainActor func dispatchAction(
   _ kind: String, _ p: Object, _ w: NativeWindow?, _ store: SnapshotStore, _ dispatch: ActionDispatch,
   liveMatch: LiveActionRef.Match? = nil, keyboardChild: NativeWindow? = nil,
@@ -1812,9 +1901,10 @@ private func actionURL(_ p: Object) throws -> URL {
     result["ocrMatch"] = visual.match.json
     return result
   }
-  let prior = try liveMatch == nil
+  let prior =
+    try liveMatch == nil || kind == "select_rows"
     ? (p["snapshotId"] as? String).map { try store.get($0).requireWindow() } : nil
-  if let w { try prior?.validate(w) }
+  if let w, liveMatch == nil { try prior?.validate(w) }
   func reference(_ key: String) throws -> StoredElement {
     if case .element(let liveElement) = liveMatch {
       onElement(liveElement.el)
@@ -1936,78 +2026,82 @@ private func actionURL(_ p: Object) throws -> URL {
     try await setSelectedRange(
       location: location, length: length, pid: w.pid, ref: ref, dispatch: dispatch)
     return ["selectedRange": ["location": location, "length": length]]
+  case "read_rows":
+    let tableRef = try reference("ref")
+    return try await AXWorker.run { try readRows(p, table: tableRef, deadline: requestDeadline) }
   case "select_rows":
     let tableRef = try reference("ref")
-    guard let prior else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }
-    guard let rowRefs = p["rowRefs"] as? [String], rowRefs.allSatisfy({ !$0.isEmpty }) else {
-      throw RPCError(.invalidArgument, "Expected rowRefs array of non-empty element refs.")
+    guard let rowRefs = p["rowRefs"] as? [Any] else {
+      throw RPCError(.invalidArgument, "Expected an array of rowRefs.")
     }
-    var rows = [AXUIElement]()
-    rows.reserveCapacity(rowRefs.count)
-    for rowRef in rowRefs {
-      let entry = try prior.resolve(rowRef, w)
-      onElement(entry.el)
-      rows.append(entry.el)
+    // Resolve the entire replacement before either the container write or any per-row toggle.
+    let reader = AXTableRows(table: tableRef.el, deadline: requestDeadline)
+    let (rows, named) = try await AXWorker.run {
+      let selection = try resolveSelectedRows(rowRefs, reader: reader, snapshot: prior, window: w)
+      if liveMatch != nil || !selection.named.isEmpty {
+        // A long scan may outlive the original document or table. Recheck the pinned
+        // handles and selector, never search for a replacement or replay the scan.
+        let selector = try LiveActionRef(p)
+        var target: Object = ["pid": w.pid]
+        target["windowId"] = selector?.childRole == nil ? w.id : w.parentWindowId
+        let current = try Discovery().resolveWindow(target, childRole: selector?.childRole)
+        guard sameWindow(current, w), current.parentEl == w.parentEl,
+          w.document == nil || current.document == w.document
+        else { throw RPCError(.targetChanged, "Window or document changed while resolving rows.") }
+        try WindowSnapshot.validateElement(
+          tableRef, current, menuBar: prior?.menuBar, enabledRequired: true, selector: selector,
+          deadline: browserScanDeadline(from: requestDeadline))
+      }
+      return selection
     }
+    for row in rows { onElement(row) }
     let expectedSet = Set(rows)
-    let rowNotifications = [
-      kAXSelectedRowsChangedNotification, kAXSelectedChildrenChangedNotification,
-    ]
+    let changes: [(AXUIElement, Bool)]?
     if isSettable(tableRef.el, kAXSelectedRowsAttribute) {
-      var actualSet = Set<AXUIElement>()
-      let verified = try await writeAndVerifyAX(
-        pid: w.pid, element: tableRef.el, waitForReadback: tableRef.inWebArea,
-        notifications: rowNotifications,
-        write: { try dispatch.setAX(tableRef.el, kAXSelectedRowsAttribute, rows as CFArray) },
-        matches: {
-          actualSet = Set((ax(tableRef.el, kAXSelectedRowsAttribute) as? [AXUIElement]) ?? [])
-          return actualSet == expectedSet
-        })
-      guard verified else {
-        throw RPCError(
-          .actionFailed,
-          "AXSelectedRows readback did not match requested rows (expected \(expectedSet.count), got \(actualSet.count))."
-        )
+      changes = nil
+    } else {
+      let unsupported = RPCError(
+        .unsupportedAction,
+        "AXSelectedRows is not settable on the container "
+          + "and exact per-row AXSelected replacement is unavailable.")
+      guard let current = ax(tableRef.el, kAXSelectedRowsAttribute) as? [AXUIElement] else {
+        throw unsupported
       }
-      return ["selectedCount": actualSet.count]
-    }
-    if let current = ax(tableRef.el, kAXSelectedRowsAttribute) as? [AXUIElement] {
       let currentSet = Set(current)
-      let toDeselect = current.filter { !expectedSet.contains($0) }
-      let toSelect = rows.filter { !currentSet.contains($0) }
-      let canToggleAll =
-        toDeselect.allSatisfy { isSettable($0, kAXSelectedAttribute) }
-        && toSelect.allSatisfy { isSettable($0, kAXSelectedAttribute) }
-      if canToggleAll {
-        var actualSet = Set<AXUIElement>()
-        let verified = try await writeAndVerifyAX(
-          pid: w.pid, element: tableRef.el, waitForReadback: tableRef.inWebArea,
-          notifications: rowNotifications,
-          write: {
-            for rowEl in toDeselect {
-              try dispatch.setAX(rowEl, kAXSelectedAttribute, kCFBooleanFalse)
-            }
-            for rowEl in toSelect {
-              try dispatch.setAX(rowEl, kAXSelectedAttribute, kCFBooleanTrue)
-            }
-          },
-          matches: {
-            actualSet = Set((ax(tableRef.el, kAXSelectedRowsAttribute) as? [AXUIElement]) ?? [])
-            return actualSet == expectedSet
-          })
-        guard verified else {
-          throw RPCError(
-            .actionFailed,
-            "AXSelectedRows readback did not match requested rows after per-row fallback (expected \(expectedSet.count), got \(actualSet.count))."
-          )
-        }
-        return ["selectedCount": actualSet.count]
+      let toggles =
+        current.filter { !expectedSet.contains($0) }.map { ($0, false) }
+        + rows.filter { !currentSet.contains($0) }.map { ($0, true) }
+      guard toggles.allSatisfy({ isSettable($0.0, kAXSelectedAttribute) }) else {
+        throw unsupported
       }
+      changes = toggles
     }
-    throw RPCError(
-      .unsupportedAction,
-      "AXSelectedRows is not settable on the container and exact per-row AXSelected replacement is unavailable."
-    )
+    var actualSet = Set<AXUIElement>()
+    let verified = try await writeAndVerifyAX(
+      pid: w.pid, element: tableRef.el, waitForReadback: tableRef.inWebArea,
+      notifications: [kAXSelectedRowsChangedNotification, kAXSelectedChildrenChangedNotification],
+      write: {
+        if let changes {
+          try await toggleSelectedRows(changes, reader: reader, named: named, write: dispatch.setAX)
+        } else {
+          try dispatch.setAX(tableRef.el, kAXSelectedRowsAttribute, rows as CFArray)
+        }
+      },
+      matches: {
+        actualSet = Set((ax(tableRef.el, kAXSelectedRowsAttribute) as? [AXUIElement]) ?? [])
+        return actualSet == expectedSet
+      })
+    guard verified else {
+      throw RPCError(
+        .actionFailed,
+        "AXSelectedRows readback did not match requested rows "
+          + "(expected \(expectedSet.count), got \(actualSet.count)).")
+    }
+    if !named.isEmpty {
+      // Selection can sort the table. Verify the selected handles still name the intended rows.
+      try await AXWorker.run { try reader.recheck(named, verifyPosition: false) }
+    }
+    return ["selectedCount": actualSet.count]
   case "set_disclosing":
     let ref = try reference("ref")
     guard p["disclosing"] != nil else {

@@ -311,8 +311,7 @@ private let actionChanges =
         var w: NativeWindow?
         var liveMatch: LiveActionRef.Match?
         if let liveRef {
-          let deadline = browserScanDeadline(from: requestDeadline) ?? .now + .seconds(10)
-          dispatch.liveDeadline = deadline
+          let deadline = dispatch.beginLiveLookup(kind, requestDeadline: requestDeadline)
           let found = try await liveRef.resolve(
             target: target, pinned: pinned, prior: priorWindow, deadline: deadline)
           pinned = found.parent

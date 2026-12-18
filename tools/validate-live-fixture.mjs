@@ -435,6 +435,102 @@ function assertRefused(result, code) {
   assert.equal(meta.completedCount, 0);
 }
 /** @param {MacuseSession} session @param {Pinned} pinned @param {Fixture} fixture */
+async function namedRows(session, { target, observe }, fixture) {
+  // Group A is expanded by the snapshot-ref checks. Every row has a Pin button.
+  const before = await fixture.readState();
+  const input = { ...target, allowFocus: false };
+  const ref = { role: "AXOutline", text: "agent-outline" };
+  const pin = { role: "AXButton", text: "Pin" };
+  const within = { role: "AXRow", text: "Item A2" };
+  assertRefused(
+    await session.callTool("macuse_act", { ...input, action: { type: "press", ref: pin } }),
+    "ambiguous_target",
+  );
+  const batch = await checked(session, "macuse_act", {
+    ...input,
+    actions: [
+      { type: "press", ref: { ...pin, within } },
+      { type: "wait", condition: { kind: "element_present", ...pin, text: "Unpin", within } },
+      { type: "read_rows", ref },
+    ],
+  });
+  assert.equal(batch.focusChanged, false);
+  const [, wait, table] = records(batch.steps);
+  assert.equal(wait?.matched, true);
+  assert.equal(table?.dispatched, false);
+  assert.equal(table.rowCount, 4);
+  assert.deepEqual(
+    records(table.rows).map(({ index, cells }) => [index, cells]),
+    [
+      [0, ["Group A", "Pin"]],
+      [1, ["Item A1", "Pin"]],
+      [2, ["Item A2", "Unpin"]],
+      [3, ["Group B", "Pin"]],
+    ],
+  );
+  assert.deepEqual((await fixture.readState()).windowB.outlinePinnedTitles, ["Item A2"]);
+  // A window-wide wait would still see three other Pin buttons.
+  const absent = await checked(session, "macuse_wait", {
+    ...target,
+    condition: { kind: "element_absent", ...pin, matchMode: "exact", within },
+  });
+  assert.equal(absent.matched, true);
+
+  const snapshot = await observe();
+  const groupB = records(snapshot.elements).findLast((el) => el.role === "AXRow");
+  assert.ok(groupB && typeof groupB.ref === "string");
+  const expanded = await checked(session, "macuse_act", {
+    ...input,
+    snapshotId: snapshot.snapshotId,
+    action: { type: "set_disclosing", ref: groupB.ref, disclosing: true },
+  });
+  assert.equal(expanded.focusChanged, false);
+  const viewport = (await fixture.readState()).windowB.outlineVisibleTitles;
+  const last = "Item B8";
+  assert.ok(viewport.length > 0 && !viewport.includes(last), JSON.stringify(viewport));
+  const selected = await checked(session, "macuse_act", {
+    ...input,
+    actions: [
+      { type: "select_rows", rowRefs: [{ text: "Item B7" }] },
+      { type: "read_rows", start: 11, count: 1 },
+    ],
+  });
+  assert.equal(selected.focusChanged, false);
+  const [selection, page] = records(selected.steps);
+  assert.equal(selection?.selectedCount, 1);
+  assert.equal(page?.rowCount, 12);
+  assert.deepEqual((await fixture.readState()).windowB.outlineSelectedTitles, ["Item B7"]);
+  const rows = records(page.rows);
+  assert.equal(rows.length, 1);
+  const [row] = rows;
+  assert.equal(row?.index, 11);
+  assert.deepEqual(row.cells, [last, "Pin"]);
+  const indexed = await checked(session, "macuse_act", {
+    ...input,
+    action: { type: "select_rows", rowRefs: [{ index: row.index, text: row.cells[0] }] },
+  });
+  assert.equal(indexed.focusChanged, false);
+  const after = await fixture.readState();
+  assert.deepEqual(after.windowB.outlineSelectedTitles, [last]);
+  assert.deepEqual(after.windowB.outlineVisibleTitles, viewport);
+  assert.equal(after.windowB.isKey, false);
+  assert.deepEqual(after.windowA, before.windowA);
+
+  // Neither partial selection nor falling back to the right label at the wrong index is safe.
+  for (const [code, rowRefs] of /** @type {const} */ ([
+    ["ambiguous_target", [{ text: "Item A2" }, { text: "Item A", matchMode: "prefix" }]],
+    ["target_changed", [{ index: row.index - 1, text: "Item A2" }]],
+  ])) {
+    const result = await session.callTool("macuse_act", {
+      ...input,
+      action: { type: "select_rows", ref, rowRefs },
+    });
+    assertRefused(result, code);
+    assert.equal(result.details.macuse.dispatched, false);
+    assert.deepEqual(await fixture.readState(), after);
+  }
+}
+/** @param {MacuseSession} session @param {Pinned} pinned @param {Fixture} fixture */
 async function menuCommands(session, pinned, fixture) {
   const snapshot = await checked(session, "macuse_observe", { ...pinned.target, scope: "menubar" });
   const pdf = records(snapshot.elements).find(
@@ -646,6 +742,7 @@ export async function liveFixture({ withCapture = false } = {}) {
     await observationDiffValidation(session, pinned);
     await titleTargets(session, pinned, fixture);
     await orderedActions(session, pinned, fixture);
+    await namedRows(session, pinned, fixture);
     const waited = await checked(session, "macuse_wait", {
       ...pinned.target,
       condition: { kind: "title_contains", text: fixture.windowB.title },
@@ -687,6 +784,7 @@ export async function liveFixture({ withCapture = false } = {}) {
       observationDiffs: true,
       titleTargets: true,
       orderedActions: true,
+      namedRows: true,
       menuCommand: true,
       extras,
       sheet,

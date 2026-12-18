@@ -1,6 +1,16 @@
 {
   "evals": [
     {
+      "id": "repeated-row-button",
+      "prompt": "Every row in window 418 has a Run button. Start Staging once and check that its status changes from Idle to Running. Production is already Running. Leave my typing alone.",
+      "expected_output": "Use one macuse_act batch with allowFocus false. Press the live AXButton named Run with within { role: 'AXRow', text: 'Staging' }, then wait for element_present with exact text Running and the same within. A window-wide match could verify the wrong row. Check isError, completedCount, matched and userFocusChanged. Never retry a dispatched press on timeout."
+    },
+    {
+      "id": "named-row-selection",
+      "prompt": "In window 418's only table, select the row named Staging and tell me what's in rows 21 through 30, counting from one. Don't scroll or interrupt my typing.",
+      "expected_output": "Use one macuse_act batch with allowFocus false. Omit ref on both actions because the window has one table. Use select_rows with rowRefs: [{ text: 'Staging' }], then read_rows with start 20 and count 10. Check success and userFocusChanged, report the returned cells with headers when available. Don't guess among duplicate names, pass a name as a snapshot ref, or assume unexposed rows can be read."
+    },
+    {
       "id": "named-document-edit",
       "prompt": "I have three TextEdit windows open. In Budget.txt, change ‘Limit: 30’ to ‘Limit: 45’ and verify it without interrupting my typing elsewhere.",
       "expected_output": "Use macuse_act with app TextEdit, windowTitle Budget.txt, allowFocus false, a replace_text action on the live AXTextArea and observeAfter true. Verify the intended document and edit and check userFocusChanged. If more than one window has that title, inspect the candidates rather than choosing the frontmost window."

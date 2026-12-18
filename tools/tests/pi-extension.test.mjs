@@ -699,6 +699,117 @@ nodeTest("action cards summarize text reads and wait matches without previewing 
   }
 });
 
+nodeTest("row cards show the requested slice and actual counts without exposing table data", () => {
+  const action = { type: "read_rows", ref: "e4", start: 5, count: 3 };
+  const step = {
+    type: "read_rows",
+    status: "ok",
+    rowCount: 6,
+    columns: ["Private column"],
+    rows: [{ index: 5, cells: ["Private cell".repeat(500)], selected: true }],
+  };
+  const macuse = { tool: "macuse_act", isError: false, steps: [step], completedCount: 1 };
+  for (const expanded of [false, true]) {
+    const card = renderCard(
+      "macuse_act",
+      { actions: [action] },
+      {
+        content: [{ type: "text", text: JSON.stringify(macuse) }],
+        details: { macuse },
+        isError: false,
+      },
+      { expanded, width: 120 },
+    );
+    assert.match(card, /read_rows e4 start 5 count 3/u);
+    assert.match(card, /read_rows \(1 of 6 rows, 1 column\)/u);
+    assert.doesNotMatch(card, /Private|refused/u);
+    if (expanded) {
+      assert.match(card, /"completedCount": 1/u);
+    }
+  }
+});
+
+nodeTest("scoped controls, waits and named rows distinguish target and enclosing matches", () => {
+  const within = { role: "AXRow", text: "Staging" };
+  const ref = { role: "AXButton", text: "Retry", matchMode: "prefix", within };
+  const condition = { kind: "element_enabled", ...ref };
+  const select = {
+    type: "select_rows",
+    ref: { role: "AXTable", text: "Deploys" },
+    rowRefs: ["e4", { text: "Staging", matchMode: "contains" }, { text: "Private".repeat(500) }],
+  };
+  for (const expanded of [false, true]) {
+    const options = { expanded, width: 150 };
+    const click = renderCard("macuse_act", { action: { type: "click", ref } }, undefined, options);
+    assert.match(click, /click AXButton prefix:"Retry" in AXRow exact:"Staging"/u);
+    const wait = renderCard("macuse_wait", { condition }, undefined, options);
+    assert.match(wait, /element_enabled AXButton prefix:"Retry" in AXRow exact:"Staging"/u);
+    const selection = renderCard("macuse_act", { action: select }, undefined, options);
+    assert.match(selection, /select_rows \(3 rows\).*contains:"Staging".*AXTable exact:"Deploys"/u);
+    assert.doesNotMatch(selection, /Private/u);
+    const steps = [
+      { type: "wait", status: "ok", matched: true },
+      { type: "select_rows", status: "unknown", dispatched: true },
+    ];
+    const batch = renderCard(
+      "macuse_act",
+      { actions: [{ type: "wait", condition }, select] },
+      { content: [], details: { macuse: { steps, outcome: "unknown" } }, isError: true },
+      options,
+    );
+    assert.match(batch, /wait matched.*AXRow exact:"Staging"/u);
+    assert.match(batch, /select_rows.*contains:"Staging"/u);
+    assert.match(batch, /\? unknown outcome/u);
+    assert.doesNotMatch(batch, /Private|completed/u);
+  }
+});
+
+nodeTest("row selections show zero-based positions and optional label guards", () => {
+  const action = {
+    type: "select_rows",
+    ref: "e7",
+    rowRefs: [{ index: 0 }, { index: 749, text: "Staging" }],
+  };
+  for (const expanded of [false, true]) {
+    const card = renderCard("macuse_act", { action }, undefined, { expanded, width: 120 });
+    assert.match(card, /select_rows \(2 rows\) index 0, index 749 exact:"Staging" on e7/u);
+    const rowRefs = [{ text: "Dev" }, "e9", { index: 5, text: "Prod", matchMode: "prefix" }];
+    const mixed = renderCard("macuse_act", { action: { ...action, rowRefs } }, undefined, {
+      expanded,
+      width: 120,
+    });
+    assert.match(mixed, /exact:"Dev", index 5 prefix:"Prod" \+1 on e7/u);
+  }
+});
+
+nodeTest("expanded wait evidence bounds even a long matched row label", () => {
+  const matchedCondition = {
+    kind: "element_present",
+    role: "AXButton",
+    within: { role: "AXGroup", text: `Staging ${"x".repeat(5000)}` },
+  };
+  const macuse = {
+    tool: "macuse_wait",
+    isError: false,
+    matched: true,
+    matchedIndex: 0,
+    matchedCondition,
+  };
+  const card = renderCard(
+    "macuse_wait",
+    { condition: { kind: "anyOf", conditions: [matchedCondition, { kind: "window_absent" }] } },
+    {
+      content: [{ type: "text", text: JSON.stringify(macuse) }],
+      details: { macuse },
+      isError: false,
+    },
+    { expanded: true },
+  );
+  assert.match(card, /matched #0 \(element_present\)/u);
+  assert.match(card, /Staging/u);
+  assert.doesNotMatch(card, /x{25}/u);
+});
+
 nodeTest("a timed-out wait does not imply a refused batch or undo earlier dispatch", () => {
   const wait = {
     type: "wait",

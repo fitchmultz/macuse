@@ -38,6 +38,8 @@ import { fileURLToPath } from "node:url";
  *   richTextSelectedLength: number,
  *   outlineSelectedTitles: string[],
  *   outlineExpandedTitles: string[],
+ *   outlinePinnedTitles: string[],
+ *   outlineVisibleTitles: string[],
  * }} FixtureWindowBState
  */
 
@@ -146,7 +148,9 @@ function hasWindowBRichAndOutlineFields(value) {
     typeof value.richTextSelectedLocation === "number" &&
     typeof value.richTextSelectedLength === "number" &&
     isStringArray(value.outlineSelectedTitles) &&
-    isStringArray(value.outlineExpandedTitles)
+    isStringArray(value.outlineExpandedTitles) &&
+    isStringArray(value.outlinePinnedTitles) &&
+    isStringArray(value.outlineVisibleTitles)
   );
 }
 

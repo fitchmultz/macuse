@@ -99,6 +99,7 @@ const {
   fauxToolCall,
   getCurrentSystemMessage,
   getCurrentSystemPrompt,
+  validateToolArguments,
 } = await loadAi();
 /** @typedef {ReturnType<typeof fauxProvider>} ScriptedProvider */
 /** @type {string[]} */
@@ -232,10 +233,11 @@ function beforeAgentStart(f, prompt) {
 /** The guidance for the macuse tool, exactly as the model reads it. */
 const guidance = [
   "Use macuse for native macOS UI, desktop control, and browser chrome; prefer browser/CDP tools for ordinary web page DOM work. For known steps on one target, start with one macuse_act batch. Put all dependent steps and final verification in the same actions array (e.g. press → wait → press → wait). Use { type: 'wait', condition } with a macuse_wait condition. Timeout skips later steps, so don't split at waits.",
-  "For named documents use app and windowTitle, no windowId lookup. Use live refs like { role: 'AXButton', text: 'Save' } or replace_text on a unique phrase. Verify in the same call with observeAfter. For canvas labels missing from Accessibility, batch clicks with ref: { ocr: 'Continue' }. Each click finds it again even if it moves. Verify with ocrAfter.",
-  "Transfer text across apps in one codemode script with allowFocus: false on each macuse_act. Read with { type: 'read_text', ref }, check success, transform the full steps[i].text in JavaScript, then replace_text or set_value and verify by readback. No keys or clipboard. Check isError, completedCount and userFocusChanged. Return only the data the user needs.",
-  "Unknown target? Use macuse_list, then macuse_observe for AX trees, diffs, screenshots, OCR, surfaces or clipboard. String refs need their top-level snapshotId. After a tab switch, target previously seen AX windows by title or ID; Macuse rechecks identity without switching tabs. macuse_act controls apps, windows, input, browser tabs, files, URLs, clipboard, AppleScript/JXA and Shortcuts. It tries background AX and window events first; allowFocus: false disables focus and session fallback. In codemode, post-action elements are on the result; macuse_wait returns them under observation. Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
-  "Record local AX workflows (no video; password fields auto-redacted): find macuse_record_start, macuse_record_status and macuse_record_stop via tool_search or codemode.",
+  "Named documents: app and windowTitle, no ID lookup. Use live refs like {role:'AXButton', text:'Save'} or replace_text on a unique phrase. Verify with observeAfter. Non-AX canvas labels: batch clicks with ref: {ocr:'Continue'}; each finds it if it moves. Verify with ocrAfter.",
+  "Repeated controls: add within: {role:'AXRow',text:'Dev'} to live AX refs and element_* waits. read_rows/select_rows: omit ref for one outer table/outline; set for multiple or nested. rowRefs: [{text:'Dev'}]: add index from read_rows.",
+  "Cross-app text: one codemode script, allowFocus: false per macuse_act. Use {type:'read_text', ref}, check success, transform full steps[i].text in JS, replace_text or set_value, verify by readback. No keys or clipboard. Check isError, completedCount and userFocusChanged. Return only needed data.",
+  "Unknown target? macuse_list, then macuse_observe for AX trees, diffs, screenshots, OCR, surfaces or clipboard. String refs need top-level snapshotId. Reuse previously seen AX windows by title or ID; Macuse rechecks identity without switching tabs. macuse_act controls apps, windows, input, browser tabs, files, URLs, clipboard, AppleScript/JXA and Shortcuts. It tries background AX/window events first; allowFocus: false disables focus and session fallback. Codemode: result.elements after actions, observation.elements for macuse_wait. Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
+  "Local AX recording (no video; passwords auto-redacted): find macuse_record_start, macuse_record_status and macuse_record_stop via tool_search or codemode.",
 ].join("\n\n");
 const macosSection = `<macos>\n${guidance}\n</macos>`;
 /** @param {string} prompt */
@@ -443,21 +445,61 @@ nodeTest(
     assert.match(afterLookup.results, /macuse_observe\(args:/u);
     assert.match(afterLookup.results, /macuse_act\(args:/u);
     assert.match(afterLookup.results, /windowTitle\?: string/u);
-    assert.match(afterLookup.results, /type: "read_text"; ref: string \| \{/u);
-    assert.match(afterLookup.results, /type: "wait"; condition: \{ kind: [^;]+"anyOf"/u);
-    assert.match(afterLookup.results, /intervalMs\?: number/u);
-    assert.match(afterLookup.results, /text\?: string; matched\?: boolean/u);
-    assert.match(afterLookup.results, /elapsedMs\?: number/u);
-    assert.match(afterLookup.results, /matchedIndex\?: number/u);
-    assert.match(afterLookup.results, /timedOut\?: boolean/u);
-    assert.match(afterLookup.results, /replace_text/u);
-    assert.match(afterLookup.results, /AXPopover/u);
-    assert.match(afterLookup.results, /\bocr: string/u);
-    assert.match(afterLookup.results, /ocrMatch/u);
-    assert.doesNotMatch(afterLookup.results, /\b(?:ref|actions)\??: (?:Array<)?unknown\b/u);
+    const scope = '{ role: string; text: string; matchMode?: "exact" | "prefix" | "contains" }';
+    const selector =
+      '{ role?: string; text?: string; matchMode?: "exact" | "prefix" | "contains"; childRole?: "AXSheet" | "AXPopover"; within?: AXScope }';
+    // Pi may inline repeated objects after serialization. Fold only exact copies
+    // of the types whose declarations we also require below.
+    const results = afterLookup.results
+      .replaceAll(`within?: ${scope}`, "within?: AXScope")
+      .replaceAll(`string | ${selector}`, "string | AXSelector");
+    for (const signature of [
+      `type AXScope = ${scope}`,
+      `type AXSelector = ${selector}`,
+      'type OCRSelector = { ocr: string; matchMode?: "exact" | "prefix" | "contains"; childRole?: "AXSheet" | "AXPopover" }',
+      'type: "click"; ref?: string | AXSelector | OCRSelector',
+      'type: "read_text"; ref: string | AXSelector',
+      'type: "replace_text"; ref: string | AXSelector; oldText: string; newText: string',
+      'type: "read_rows"; ref?: string | AXSelector; start?: number; count?: number',
+      'type: "select_rows"; ref?: string | AXSelector; rowRefs: (string | { index: number } | { index?: number; text: string; matchMode?: "exact" | "prefix" | "contains" })[]',
+      "action?: Macuse_wait | Macuse_read_text",
+      "actions?: (Macuse_wait | Macuse_read_text",
+      "ref?: string; snapshotId?: string; within?: AXScope; conditions?:",
+      "ref?: string; snapshotId?: string; within?: AXScope }[]",
+      "intervalMs?: number",
+      "steps: { ocrMatch?: { text: string; confidence: number",
+      "text?: string; rowCount?: number; columns?: string[]; rows?: { index: number; cells: string[]; selected?: boolean }[]",
+      "matched?: boolean; elapsedMs?: number; matchedIndex?: number; timedOut?: boolean",
+    ]) {
+      assert.ok(results.includes(signature), `Missing codemode signature: ${signature}`);
+    }
+    assert.equal(results.match(/Macuse_read_rows \| Macuse_select_rows/gu)?.length, 2);
+    assert.match(results, /type: "wait"; condition: \{ kind: [^;]+"anyOf"/u);
+    assert.doesNotMatch(
+      results,
+      /\b(?:ref|within|rowRefs|action|actions)\??: (?:Array<)?unknown\b/u,
+    );
     assert.deepEqual(f.errors, []);
   },
 );
+
+nodeTest("Pi rejects fractional row positions and page sizes instead of rounding them", () => {
+  const act = primaryTools.find((tool) => tool.name === "macuse_act");
+  assert.ok(act);
+  const tool = { ...act, parameters: act.inputSchema };
+  for (const row of [{ index: 1.5 }, { index: -0.5, text: "Staging" }]) {
+    const action = { type: "select_rows", rowRefs: [row] };
+    const call = fauxToolCall(tool.name, { windowId: 7, action });
+    assert.throws(() => validateToolArguments(tool, call), /rowRefs/u);
+  }
+  for (const page of [{ start: 1.5 }, { start: -0.5 }, { count: 1.5 }, { count: 0 }]) {
+    const action = { type: "read_rows", ...page };
+    const call = fauxToolCall(tool.name, { windowId: 7, action });
+    assert.throws(() => validateToolArguments(tool, call), /action\.(?:start|count)/u);
+  }
+  const input = { windowId: 7, action: { type: "read_rows", start: 0, count: 1 } };
+  assert.deepEqual(validateToolArguments(tool, fauxToolCall(tool.name, input)), input);
+});
 
 nodeTest("Pi codemode displays macuse images and receives structured errors", mac, async (t) => {
   const start = methods.length;

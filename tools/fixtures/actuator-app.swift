@@ -90,6 +90,8 @@ struct WindowBState: Encodable {
     let richTextSelectedLength: Int
     let outlineSelectedTitles: [String]
     let outlineExpandedTitles: [String]
+    let outlinePinnedTitles: [String]
+    let outlineVisibleTitles: [String]
 }
 
 final class OutlineNode: NSObject {
@@ -249,9 +251,7 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
             ]),
         OutlineNode(
             title: "Group B",
-            children: [
-                OutlineNode(title: "Item B1"),
-            ]),
+            children: (1...8).map { OutlineNode(title: "Item B\($0)") }),
     ]
 
     private var userInputValue = ""
@@ -276,6 +276,8 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private var richTextSelectedLength = 0
     private var outlineSelectedTitles: [String] = []
     private var outlineExpandedTitles: [String] = []
+    private var outlinePinnedTitles: Set<String> = []
+    private var outlineVisibleTitles: [String] = []
 
     init(config: LaunchConfig) {
         self.config = config
@@ -692,9 +694,13 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         let outline = NSOutlineView(frame: NSRect(x: 0, y: 0, width: 420, height: 110))
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
         column.title = "Items"
-        column.width = 400
+        column.width = 300
         outline.addTableColumn(column)
         outline.outlineTableColumn = column
+        let pin = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("pin"))
+        pin.title = "Action"
+        pin.width = 90
+        outline.addTableColumn(pin)
         outline.headerView = nil
         outline.allowsMultipleSelection = true
         outline.allowsEmptySelection = true
@@ -705,6 +711,11 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         outline.reloadData()
         agentOutline = outline
         scrollView.documentView = outline
+        scrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(syncOutlineState(_:)),
+            name: NSView.boundsDidChangeNotification, object: scrollView.contentView
+        )
         return scrollView
     }
 
@@ -952,6 +963,12 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         _ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any
     ) -> NSView? {
         guard let node = item as? OutlineNode else { return nil }
+        if tableColumn !== outlineView.outlineTableColumn {
+            let title = outlinePinnedTitles.contains(node.title) ? "Unpin" : "Pin"
+            let button = NSButton(title: title, target: self, action: #selector(togglePin(_:)))
+            button.controlSize = .small
+            return button
+        }
         let cellId = NSUserInterfaceItemIdentifier("outline-cell")
         let cell: NSTableCellView
         if let existing = outlineView.makeView(withIdentifier: cellId, owner: self)
@@ -974,6 +991,17 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         return cell
     }
 
+    @objc private func togglePin(_ sender: NSButton) {
+        guard let outline = agentOutline,
+            let node = outline.item(atRow: outline.row(for: sender)) as? OutlineNode
+        else { return }
+        if !outlinePinnedTitles.insert(node.title).inserted {
+            outlinePinnedTitles.remove(node.title)
+        }
+        sender.title = outlinePinnedTitles.contains(node.title) ? "Unpin" : "Pin"
+        writeState()
+    }
+
     func outlineViewSelectionDidChange(_ notification: Notification) {
         syncOutlineState()
     }
@@ -986,8 +1014,12 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         syncOutlineState()
     }
 
-    private func syncOutlineState() {
+    @objc private func syncOutlineState(_ notification: Notification? = nil) {
         guard let outline = agentOutline else { return }
+        let visible = outline.rows(in: outline.visibleRect)
+        outlineVisibleTitles = (visible.location..<NSMaxRange(visible)).compactMap { row in
+            (outline.item(atRow: row) as? OutlineNode)?.title
+        }
         outlineSelectedTitles = outline.selectedRowIndexes.compactMap { row in
             (outline.item(atRow: row) as? OutlineNode)?.title
         }
@@ -1040,7 +1072,9 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
                 richTextSelectedLocation: richTextSelectedLocation,
                 richTextSelectedLength: richTextSelectedLength,
                 outlineSelectedTitles: outlineSelectedTitles,
-                outlineExpandedTitles: outlineExpandedTitles
+                outlineExpandedTitles: outlineExpandedTitles,
+                outlinePinnedTitles: outlinePinnedTitles.sorted(),
+                outlineVisibleTitles: outlineVisibleTitles
             )
         )
         let encoder = JSONEncoder()

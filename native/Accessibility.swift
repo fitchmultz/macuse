@@ -81,6 +81,16 @@ struct AXBatch {
     if values[key]?.slotFailure != true { _ = try checked(key) }
   }
 
+  mutating func selectorText() throws -> [String?] {
+    try checkSelectorMetadata(kAXSubroleAttribute)
+    let readValue = canReadValue
+    read(Self.textLabels + (readValue ? [kAXValueAttribute] : []))
+    for key in Self.textLabels { try checkSelectorMetadata(key) }
+    if readValue { _ = try checked(kAXValueAttribute) }
+    return [self[kAXTitleAttribute] as? String, description, self[kAXIdentifierAttribute] as? String,
+      readValue ? self[kAXValueAttribute] as? String : nil]
+  }
+
   func checked(_ key: String) throws -> CFTypeRef? {
     guard let (rc, _, value) = values[key] else { return nil }
     if rc == .noValue || rc == .attributeUnsupported { return nil }
@@ -145,7 +155,7 @@ func axInt(_ el: AXUIElement, _ attribute: String) -> Int? {
 func axRange(_ el: AXUIElement, _ attribute: String) -> CFRange? {
   axRange(ax(el, attribute))
 }
-private func axRange(_ raw: CFTypeRef?) -> CFRange? {
+func axRange(_ raw: CFTypeRef?) -> CFRange? {
   guard let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
   let val = raw as! AXValue
   guard AXValueGetType(val) == .cfRange else { return nil }
@@ -549,10 +559,10 @@ struct WindowSnapshot {
   }
   static func validateElement(
     _ e: StoredElement, _ w: NativeWindow, menuBar: AXUIElement? = nil, enabledRequired: Bool,
-    selector: LiveActionRef? = nil
+    selector: LiveActionRef? = nil, deadline: ContinuousClock.Instant? = nil
   ) throws {
     var live = AXBatch(e.el, AXBatch.identity + [kAXEnabledAttribute])
-    try selector?.recheck(&live)
+    try selector?.recheck(&live, root: w.el, deadline: deadline)
     let enabled = live[kAXEnabledAttribute] as? Bool
     guard e.hasLiveProcess(hostPid: w.pid), live.role == e.role,
       enabled == e.enabled || (e.enabled == false && enabled == true),
@@ -704,15 +714,21 @@ struct SurfaceSnapshot {
       throw RPCError(.targetChanged, "Surface owner process changed or exited. Observe again.")
     }
   }
-  fileprivate func validateMembership(_ item: SurfaceItem, direct: Bool = false) throws {
+  fileprivate func validateMembership(
+    _ item: SurfaceItem, direct: Bool = false, ancestors: [AXUIElement]? = nil
+  ) throws {
     let owner = item.owner
     let entry = item.stored
+    func belongs() -> Bool {
+      if let ancestors { return ancestors.last == owner.root }
+      return isDescendant(entry.el, of: owner.root)
+    }
     switch scope {
     case .extras:
       guard let root = axElement(appAX(owner.pid), kAXExtrasMenuBarAttribute),
         CFEqual(root, owner.root),
         try direct
-          ? isDescendant(entry.el, of: root)
+          ? belongs()
           : extrasItems(under: root).contains(where: { CFEqual($0, entry.el) })
       else {
         throw RPCError(.targetChanged, "Extras item or its owner changed. Observe again.")
@@ -720,7 +736,7 @@ struct SurfaceSnapshot {
     case .dock:
       let lists = try childrenAX(appAX(owner.pid))
       guard lists.contains(where: { CFEqual($0, owner.root) }),
-        try isDescendant(entry.el, of: owner.root)
+        try belongs()
           || (!direct && childrenAX(owner.root).contains(where: { CFEqual($0, entry.el) }))
       else {
         throw RPCError(.targetChanged, "Dock item or Dock list changed. Observe again.")
@@ -731,19 +747,19 @@ struct SurfaceSnapshot {
         ((try? readAX(ncApp, kAXWindowsAttribute) as? [AXUIElement]) ?? [])
         + ((try? childrenAX(ncApp)) ?? [])
       guard ncWindows.contains(where: { CFEqual($0, owner.root) }),
-        CFEqual(entry.el, owner.root) || isDescendant(entry.el, of: owner.root)
+        CFEqual(entry.el, owner.root) || belongs()
       else {
         throw RPCError(.targetChanged, "Notification Center surface changed. Observe again.")
       }
     case .menus:
       guard ax(owner.root, kAXRoleAttribute) as? String == kAXMenuRole,
         axFrame(owner.root)?.isMeasurable == true,
-        CFEqual(entry.el, owner.root) || isDescendant(entry.el, of: owner.root)
+        CFEqual(entry.el, owner.root) || belongs()
       else {
         throw RPCError(.targetChanged, "Menu closed or changed. Observe again.")
       }
       if !CFEqual(entry.el, owner.root),
-        let parentMenu = axElement(entry.el, kAXParentAttribute),
+        let parentMenu = ancestors?.first ?? axElement(entry.el, kAXParentAttribute),
         ax(parentMenu, kAXRoleAttribute) as? String == kAXMenuRole,
         axFrame(parentMenu)?.isMeasurable != true
       {
@@ -817,6 +833,128 @@ final class SnapshotStore: @unchecked Sendable {
     return count
   }
 }
+struct AXWithin: Hashable {
+  let role: String, text: String, matchMode: TextMatchMode
+
+  init(_ raw: Any) throws {
+    guard let fields = raw as? Object,
+      fields.keys.allSatisfy({ ["role", "text", "matchMode"].contains($0) }),
+      let role = fields["role"] as? String, !role.isEmpty,
+      let text = fields["text"] as? String, !text.isEmpty
+    else { throw RPCError(.invalidArgument, "within requires a nonempty role and text.") }
+    self.role = role
+    self.text = text
+    matchMode = try TextMatchMode(fields["matchMode"] ?? "exact")
+  }
+}
+
+/// Local to one probe. AXChildren can expose a cell through both its row and its column;
+/// use the actual AXParent chain, batched with the regular walk, to qualify a control.
+struct AXScopeScan {
+  let root: AXUIElement
+  let deadline: ContinuousClock.Instant?
+  let now: () -> ContinuousClock.Instant
+  var batches = [AXUIElement: AXBatch]()
+  let readAttributes: (AXUIElement, [String]) -> AXBatch
+  private var results = [AXWithin: [AXUIElement: Result<Bool, Error>]]()
+
+  init(
+    root: AXUIElement, deadline: ContinuousClock.Instant?,
+    now: @escaping () -> ContinuousClock.Instant = { .now },
+    readAttributes: @escaping (AXUIElement, [String]) -> AXBatch = AXBatch.init
+  ) {
+    self.root = root
+    self.deadline = deadline
+    self.now = now
+    self.readAttributes = readAttributes
+  }
+
+  mutating func attributes(_ el: AXUIElement) -> AXBatch {
+    if let attrs = batches[el] { return attrs }
+    AXUIElementSetMessagingTimeout(el, 2)
+    let attrs = readAttributes(el, AXBatch.identity + [kAXChildrenAttribute, kAXParentAttribute])
+    batches[el] = attrs
+    return attrs
+  }
+
+  private func checkDeadline() throws {
+    try Task.checkCancellation()
+    if let deadline, now() >= deadline {
+      throw RPCError(.targetNotFound, "Timed out reading the enclosing element.")
+    }
+  }
+
+  fileprivate mutating func ancestors(of element: AXUIElement) throws -> [AXUIElement]? {
+    var cursor = element
+    var seen = Set<AXUIElement>()
+    var ancestors = [AXUIElement]()
+    while cursor != root {
+      try checkDeadline()
+      guard let raw = try attributes(cursor).checked(kAXParentAttribute) else { return nil }
+      guard seen.insert(cursor).inserted, CFGetTypeID(raw) == AXUIElementGetTypeID()
+      else { throw RPCError(.targetNotFound, "Cannot verify the enclosing element.") }
+      cursor = raw as! AXUIElement
+      ancestors.append(cursor)
+    }
+    return ancestors
+  }
+
+  private mutating func requiredAncestors(of element: AXUIElement) throws -> [AXUIElement] {
+    guard let path = try ancestors(of: element) else {
+      throw RPCError(.targetNotFound, "Cannot verify the enclosing element.")
+    }
+    return path
+  }
+
+  mutating func matches(_ scope: AXWithin, element: AXUIElement) throws -> Bool {
+    try matches(scope, ancestors: requiredAncestors(of: element))
+  }
+
+  fileprivate mutating func matches(_ scope: AXWithin, ancestors: [AXUIElement]) throws -> Bool {
+    for ancestor in ancestors {
+      guard let role = try attributes(ancestor).checked(kAXRoleAttribute) as? String else {
+        throw RPCError(.targetNotFound, "Cannot verify the enclosing role.")
+      }
+      guard role == scope.role else { continue }
+      if results[scope]?[ancestor] == nil {
+        let result = Result { try containsText(scope, under: ancestor) }
+        results[scope, default: [:]][ancestor] = result
+      }
+      if try results[scope]?[ancestor]?.get() == true { return true }
+    }
+    return false
+  }
+
+  // A label may follow the candidate in a sibling cell. Read ahead only in the
+  // requested container and reuse both the attributes and the result for later hits.
+  private mutating func containsText(_ scope: AXWithin, under ancestor: AXUIElement) throws -> Bool {
+    var pending = [ancestor]
+    var seen = Set<AXUIElement>()
+    while let el = pending.popLast() {
+      try checkDeadline()
+      guard seen.insert(el).inserted else { continue }
+      var attrs = attributes(el)
+      guard try attrs.checked(kAXRoleAttribute) is String else {
+        throw RPCError(.targetNotFound, "Cannot verify the enclosing text.")
+      }
+      let strings = try attrs.selectorText()
+      batches[el] = attrs
+      if matchesText(strings, query: scope.text, mode: scope.matchMode, caseSensitive: true),
+        try el == ancestor || requiredAncestors(of: el).contains(ancestor)
+      {
+        return true
+      }
+      if let raw = try attrs.checked(kAXChildrenAttribute) {
+        guard let children = raw as? [AXUIElement] else {
+          throw RPCError(.targetNotFound, "Cannot verify the enclosing children.")
+        }
+        pending.append(contentsOf: children.reversed())
+      }
+    }
+    return false
+  }
+}
+
 struct WaitPredicate {
   static let elementKinds: Set<String> = [
     "element_present", "element_absent", "element_value", "element_enabled",
@@ -831,6 +969,7 @@ struct WaitPredicate {
 
   let kind: String, role: String?, title: String?, text: String?, matchMode: TextMatchMode,
     value: Any?
+  let within: AXWithin?
 
   var isElementKind: Bool { Self.elementKinds.contains(kind) }
 
@@ -851,6 +990,10 @@ struct WaitPredicate {
       }
     }
     self.kind = kind
+    if condition["within"] != nil && !Self.elementKinds.contains(kind) {
+      throw RPCError(.invalidArgument, "within is only supported for element_* conditions.")
+    }
+    within = try condition["within"].map(AXWithin.init)
     role = try condition["role"].map { _ in try condition.string("role") }
     title = try condition["title"].map { _ in try condition.string("title") }
     text = try condition["text"].map { _ in try condition.string("text") }
@@ -900,6 +1043,18 @@ struct WaitPredicate {
     return kind != "element_enabled" || enabled == true
   }
 
+  func checkMiss(_ attrs: AXBatch) throws {
+    // A readable title mismatch alone rules out this element. Otherwise a failed
+    // label or value read can hide a text match and cannot prove absence.
+    if let title, title != attrs[kAXTitleAttribute] as? String {
+      try attrs.checkSelectorMetadata(kAXTitleAttribute)
+    } else if text != nil {
+      for key in AXBatch.textLabels { try attrs.checkSelectorMetadata(key) }
+      try attrs.checkSelectorMetadata(kAXSubroleAttribute)
+      if attrs.canReadValue { _ = try attrs.checked(kAXValueAttribute) }
+    }
+  }
+
   func matchesWindowText(_ candidate: String?) -> Bool {
     guard let text, !text.isEmpty else { return false }
     return matchesText([candidate], query: text, mode: matchMode, caseSensitive: true)
@@ -921,7 +1076,7 @@ struct ParsedWaitBranch {
 
 struct ParsedWaitCondition {
   private static let anyOfDisallowedFields = [
-    "text", "matchMode", "role", "title", "value", "ref", "snapshotId",
+    "text", "matchMode", "role", "title", "value", "ref", "snapshotId", "within",
   ]
 
   let isAnyOf: Bool
@@ -1206,6 +1361,7 @@ struct Tree {
   // Replay uses the same children/attributes and reads only missing projection fields.
   var waitPrefix: [AXUIElement: AXBatch]?
   var cachedPrefix = [AXUIElement: AXBatch]()
+  private var scopeScan: AXScopeScan?
   var records = [ObservedElement](), lines = [String](), seen = Set<AXUIElement>(),
     marks = [ScreenshotMark]()
   var focusedRef: String?, truncation = TruncationTracker(), emptyWebArea = false,
@@ -1287,12 +1443,17 @@ struct Tree {
     guard !stopped else { return }
     if checkBudget() { return }
     guard seen.insert(el).inserted else { return }
-    let base: AXBatch
-    if let cached = cachedPrefix[el] {
+    if depth == 0, liveRef?.within != nil || waitPredicates.contains(where: { $0.predicate.within != nil }) {
+      scopeScan = AXScopeScan(root: el, deadline: deadline, now: now)
+      scopeScan?.batches = cachedPrefix
+    }
+    let outerTablesOnly = if case .outerTable = liveRef?.query { true } else { false }
+    var base: AXBatch
+    if let cached = scopeScan?.attributes(el) ?? cachedPrefix[el] {
       base = cached
     } else {
       AXUIElementSetMessagingTimeout(el, 2)
-      base = AXBatch(el, AXBatch.identity + [kAXChildrenAttribute])
+      base = AXBatch(el, outerTablesOnly ? AXBatch.identity : AXBatch.identity + [kAXChildrenAttribute])
     }
     guard !expired() else { return }
     guard let role = base.role else {
@@ -1300,7 +1461,14 @@ struct Tree {
       truncation.record(.axError)
       return
     }
-    var children = base.children(truncation: &truncation)
+    // Asking for AXChildren on a table can materialize thousands of rows.
+    // Only implicit row targets stop at the table itself; sibling branches still count.
+    let isTableOrOutline = isAXTableRole(role)
+    if outerTablesOnly && !isTableOrOutline {
+      base.read([kAXChildrenAttribute])
+      guard !expired() else { return }
+    }
+    var children = outerTablesOnly && isTableOrOutline ? [] : base.children(truncation: &truncation)
     let inWeb = web || role == "AXWebArea"
     if role == "AXTabGroup" || role == "AXTab" || role == "AXTabButton"
       || (!inWeb && role == kAXToolbarRole)
@@ -1324,7 +1492,6 @@ struct Tree {
         sawPopulatedWebArea = true
       }
     }
-    let isTableOrOutline = role == kAXTableRole || role == kAXOutlineRole
     let tableSelectable = liveRef == nil && isTableOrOutline && isSettable(el, kAXSelectedRowsAttribute)
     let childSelectableRows = isTableOrOutline ? tableSelectable : selectableRows
     let visible = project(
@@ -1343,6 +1510,16 @@ struct Tree {
     }
   }
 
+  private mutating func qualifies(_ scope: AXWithin?, element: AXUIElement) -> Bool {
+    guard let scope else { return true }
+    do {
+      return try scopeScan?.matches(scope, element: element) == true
+    } catch {
+      if !expired() { truncation.record(.axError) }
+      return false
+    }
+  }
+
   mutating func project(
     _ el: AXUIElement, role: String, inWeb: Bool, childCount: Int,
     indent: Int, selectableRows: Bool, base: AXBatch? = nil, tableSelectable: Bool = false
@@ -1351,7 +1528,9 @@ struct Tree {
     if let liveRef {
       // Lookup needs neither presentation attributes nor a retained snapshot.
       do {
-        if try liveRef.matches(&attrs) {
+        let matched = try liveRef.matches(&attrs)
+        scopeScan?.batches[el] = attrs
+        if matched, qualifies(liveRef.within, element: el) {
           liveMatches.append(StoredElement(
             el: el, role: role, enabled: attrs[kAXEnabledAttribute] as? Bool, secure: attrs.secure,
             inWebArea: inWeb, hostPid: hostPid, remoteBirths: &remoteBirths))
@@ -1388,6 +1567,7 @@ struct Tree {
       }) { needed.append(kAXValueAttribute) }
       attrs.read(needed)
       guard !expired() else { return false }
+      scopeScan?.batches[el] = attrs
       let title = attrs[kAXTitleAttribute] as? String
       let desc = attrs.description
       let id = attrs[kAXIdentifierAttribute] as? String
@@ -1400,12 +1580,17 @@ struct Tree {
       }
       for entry in candidates {
         let pred = entry.predicate
-        if pred.matches(
+        guard pred.matches(
           title: title, desc: desc, id: id, value: value, enabled: attrs[kAXEnabledAttribute] as? Bool)
-        {
-          matchedEntries.append(entry)
-          if pred.kind != "element_absent" { break }
+        else {
+          if pred.within != nil && pred.kind == "element_absent" {
+            do { try pred.checkMiss(attrs) } catch { truncation.record(.axError) }
+          }
+          continue
         }
+        guard qualifies(pred.within, element: el) else { continue }
+        matchedEntries.append(entry)
+        if pred.kind != "element_absent" { break }
       }
       if hasWaitPredicates && matchedEntries.isEmpty { return false }
     }
@@ -1584,6 +1769,7 @@ extension Tree {
     guard let tree = await AXWorker.run({
       var tree = self
       tree.walk(root, depth: 0, indent: 0, web: web)
+      tree.scopeScan = nil
       return tree
     }) else { throw CancellationError() }
     return tree
@@ -1745,24 +1931,60 @@ enum WaitRef {
   }
   var element: AXUIElement { stored.el }
 
+  private func matches(_ scope: AXWithin, in scan: inout AXScopeScan) throws -> Bool {
+    // A checked path proves both membership and scope. isDescendant's Boolean
+    // result cannot distinguish a removed item from a transient AXParent error.
+    let path: [AXUIElement]
+    do {
+      guard let parents = try scan.ancestors(of: element), !parents.isEmpty else { return false }
+      path = parents
+    } catch let error as RPCError where error.axError == .invalidUIElement {
+      return false
+    }
+    func checkMenuRoot(_ pid: pid_t, _ key: String) throws -> Bool {
+      guard let live = try scan.readAttributes(appAX(pid), [key]).checked(key) else { return false }
+      return CFEqual(live, scan.root)
+    }
+    switch self {
+    case .window(let snapshot, _):
+      if snapshot.menuBar != nil, try !checkMenuRoot(snapshot.pid, kAXMenuBarAttribute) { return false }
+    case .surface(let snapshot, let item):
+      if snapshot.scope == .extras {
+        guard try checkMenuRoot(item.owner.pid, kAXExtrasMenuBarAttribute) else { return false }
+      } else {
+        try snapshot.validateMembership(item, direct: true, ancestors: path)
+      }
+    }
+    return try scan.matches(scope, ancestors: path)
+  }
+
   func evaluate(
     _ predicate: WaitPredicate, window: NativeWindow? = nil, pidFilter: pid_t? = nil,
-    readAttributes: (AXUIElement, [String]) -> AXBatch = AXBatch.init
+    deadline: ContinuousClock.Instant? = nil,
+    now: @escaping () -> ContinuousClock.Instant = { .now },
+    readAttributes: @escaping (AXUIElement, [String]) -> AXBatch = AXBatch.init
   ) throws -> WaitMatch {
+    let root: AXUIElement
     switch self {
     case .window(let snapshot, _):
       guard let window else { throw RPCError(.targetChanged, "Snapshot window disappeared.") }
+      root = snapshot.menuBar ?? window.el
       try snapshot.validate(window)
       guard stored.hasLiveProcess(hostPid: window.pid) else { return WaitMatch() }
-      do { try snapshot.validateMembership(element, window) } catch let error as RPCError
-        where error.code == .targetChanged
-      { return WaitMatch() }
+      if predicate.within == nil {
+        do { try snapshot.validateMembership(element, window) } catch let error as RPCError
+          where error.code == .targetChanged
+        { return WaitMatch() }
+      }
     case .surface(let snapshot, let item):
+      root = item.owner.root
       try snapshot.validateOwner(item.owner, pidFilter: pidFilter)
       guard stored.hasLiveProcess(hostPid: item.owner.pid) else { return WaitMatch() }
-      do { try snapshot.validateMembership(item, direct: true) } catch let error as RPCError
-        where error.code == .targetChanged
-      { return WaitMatch() }
+      if predicate.within == nil {
+        do { try snapshot.validateMembership(item, direct: true) } catch let error as RPCError
+          where error.code == .targetChanged
+        { return WaitMatch() }
+      }
     }
     var attrs = readAttributes(element, AXBatch.identity + AXBatch.labels)
     guard let role = attrs.role else {
@@ -1789,6 +2011,16 @@ enum WaitRef {
       if !secure { keys.append(kAXSubroleAttribute) }
       if readValue { keys.append(kAXValueAttribute) }
       return try missing(predicate, attributes: attrs, checking: keys)
+    }
+    if let within = predicate.within {
+      var scan = AXScopeScan(root: root, deadline: deadline, now: now, readAttributes: readAttributes)
+      do {
+        guard try matches(within, in: &scan) else { return WaitMatch() }
+      } catch let error as RPCError where error.code == .targetChanged {
+        return WaitMatch()
+      } catch let error as RPCError where error.code != .permissionDenied {
+        return WaitMatch(truncated: true, truncatedReasons: [.axError])
+      }
     }
     var fields: Object = ["role": role, "secure": secure]
     fields["subrole"] = subrole
@@ -1935,9 +2167,11 @@ struct SurfaceObservation {
   func matchAny(
     _ predicates: [IndexedWaitPredicate], indexCap: Int = Int.max,
     deadline: ContinuousClock.Instant? = nil,
-    now: () -> ContinuousClock.Instant = { ContinuousClock.now }
+    now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
+    readAttributes: @escaping (AXUIElement, [String]) -> AXBatch = AXBatch.init
   ) -> MultiWaitResult {
     var effectiveTruncation = truncation
+    var scopeScan: AXScopeScan?
     func timedOut() -> MultiWaitResult {
       effectiveTruncation.record(.timeout)
       return MultiWaitResult(
@@ -1974,20 +2208,27 @@ struct SurfaceObservation {
       }
       if candidates.isEmpty { continue }
       // Not all surface inventories display AXValue, description, and identifier.
-      let title = record["title"] as? String
+      var title = record["title"] as? String
       let needText = candidates.contains { $0.predicate.text != nil }
       let needValue = needText || candidates.contains { $0.predicate.kind == "element_value" }
+      let needTitle = title == nil && candidates.contains {
+        $0.predicate.within != nil && ($0.predicate.title != nil || $0.predicate.text != nil)
+      }
       var desc = record["description"] as? String
       var identifier = record["identifier"] as? String
       var value = record["value"]
-      if needValue && value == nil || needText && (desc == nil || identifier == nil) {
-        var attrs = AXBatch(item.stored.el, AXBatch.identity + (needText ? AXBatch.labels : []))
-        if !item.stored.secure && attrs.canReadValue && value == nil {
+      var supplemental: AXBatch?
+      if needTitle || needValue && value == nil || needText && (desc == nil || identifier == nil) {
+        var attrs = readAttributes(
+          item.stored.el, AXBatch.identity + (needText || needTitle ? AXBatch.labels : []))
+        if needValue && !item.stored.secure && attrs.canReadValue && value == nil {
           attrs.read([kAXValueAttribute])
           value = attrs.scalar
         }
         desc = desc ?? attrs.description
         identifier = identifier ?? attrs[kAXIdentifierAttribute] as? String
+        if needTitle { title = attrs[kAXTitleAttribute] as? String }
+        supplemental = attrs
       }
       for entry in candidates {
         if entry.index >= cap { break }
@@ -1996,6 +2237,18 @@ struct SurfaceObservation {
         if pred.matches(
           title: title, desc: desc, id: identifier, value: value, enabled: item.stored.enabled)
         {
+          if let within = pred.within {
+            if scopeScan?.root != item.owner.root {
+              scopeScan = AXScopeScan(
+                root: item.owner.root, deadline: deadline, now: now, readAttributes: readAttributes)
+            }
+            do {
+              guard try scopeScan?.matches(within, element: item.stored.el) == true else { continue }
+            } catch {
+              effectiveTruncation.record(.axError)
+              continue
+            }
+          }
           if let deadline, now() >= deadline {
             return timedOut()
           }
@@ -2010,6 +2263,8 @@ struct SurfaceObservation {
             cap = min(cap, entry.index)
             break
           }
+        } else if pred.within != nil && pred.kind == "element_absent", let supplemental {
+          do { try pred.checkMiss(supplemental) } catch { effectiveTruncation.record(.axError) }
         }
       }
     }
@@ -2024,7 +2279,7 @@ struct SurfaceObservation {
 
   func match(
     _ predicate: WaitPredicate, deadline: ContinuousClock.Instant? = nil,
-    now: () -> ContinuousClock.Instant = { ContinuousClock.now }
+    now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
   ) -> WaitMatch {
     let result = matchAny(
       [IndexedWaitPredicate(index: 0, predicate: predicate)], deadline: deadline, now: now)
