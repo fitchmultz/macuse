@@ -2468,6 +2468,72 @@ nodeTest(
   },
 );
 
+nodeTest("table queries preserve source positions, column order and cell guards", async () => {
+  const spec = toolByName.get("macuse_act");
+  assert.ok(spec);
+  const validate = validator.getValidator(spec.inputSchema);
+  const { session, calls } = fixture({});
+  const where = [
+    { column: "Name", text: "Prod", matchMode: "prefix" },
+    { column: 0, text: "West" },
+    { column: "1", text: "Live", matchMode: "contains" },
+  ];
+  const actions = [
+    ...["all", "selected", "visible"].map((rowScope) => ({
+      type: "read_rows",
+      rowScope,
+      start: 20,
+      count: 10,
+      columns: ["1", 1, "Name", 0],
+      where,
+    })),
+    { type: "select_rows", rowRefs: [{ where }, { index: 23, where }] },
+  ];
+  const input = { windowId: 7, actions };
+  const expected = structuredClone(input);
+  assert.equal(validate(input).valid, true);
+  const result = await session.callTool("macuse_act", input);
+  assert.equal(result.isError, false);
+  assert.deepEqual(calls, [{ method: "act", params: { ...actionDefaults, ...expected } }]);
+});
+
+nodeTest("invalid column queries refuse the whole batch before dispatch", async () => {
+  const { session, calls } = fixture({});
+  const cell = { column: 0, text: "Staging" };
+  const invalidColumns = ["", -1, 1.5, null, false, {}];
+  const invalidFilters = [
+    [],
+    cell,
+    [cell, { text: "Dev" }],
+    [{ column: 0 }],
+    [{ ...cell, text: "" }],
+    [{ ...cell, matchMode: "regex" }],
+    ...invalidColumns.map((column) => [{ column, text: cell.text }]),
+  ];
+  for (const step of [
+    { type: "read_rows", rowScope: "filtered" },
+    ...[[], "Name", ...invalidColumns.map((column) => ["Name", column])].map((columns) => ({
+      type: "read_rows",
+      columns,
+    })),
+    ...invalidFilters.flatMap((where) => [
+      { type: "read_rows", where },
+      { type: "select_rows", rowRefs: [{ index: 0, where }] },
+    ]),
+    ...[{ text: "Dev" }, { matchMode: "exact" }, { index: 1.5 }].map((row) => ({
+      type: "select_rows",
+      rowRefs: [{ ...row, where: [cell] }],
+    })),
+  ]) {
+    const result = await session.callTool("macuse_act", {
+      snapshotId: "s",
+      actions: [press, step],
+    });
+    assert.equal(result.structuredContent.outcome, "not_dispatched", JSON.stringify(step));
+  }
+  assert.deepEqual(calls, []);
+});
+
 nodeTest(
   "invalid table reads and row selectors refuse the batch before the first mutation",
   async () => {
