@@ -207,10 +207,31 @@ nodeTest(
     ];
     const batch = { windowId: 7, actions, timeoutMs: 1200 };
     assert.deepEqual(validatedInput("macuse_act", batch), { ...batch, allowFocus: true });
-    const pinned = [{ type: "open_url", url: "https://example.com", windowId: 7 }, action];
-    assert.deepEqual(validatedInput("macuse_act", { actions: pinned }).actions, pinned);
   },
 );
+
+nodeTest("a pinned URL supplies a window only to later live refs", async () => {
+  const { session, calls } = fixture({});
+  const down = { type: "mouse_down", x: 12, y: 9 };
+  const open = { type: "open_url", windowId: 42, url: "https://example.com" };
+  for (const ref of [{ ocr: "Drop" }, { text: "Drop" }]) {
+    const up = { type: "mouse_up", ref };
+    const actions = [down, up, open];
+    const result = assertStructured(await session.callTool("macuse_act", { actions }));
+    assert.equal(result.outcome, "not_dispatched");
+    assert.match(result.error?.message ?? "", /actions\[1\]\.ref.*windowId/u);
+    for (const target of [{ windowId: 42 }, { pid: 7 }, { app: "Fixture" }, { snapshotId: "s" }]) {
+      const input = { ...target, actions };
+      assert.deepEqual(validatedInput("macuse_act", input), { ...input, allowFocus: true });
+    }
+    const ordered = [down, open, up];
+    assert.deepEqual(validatedInput("macuse_act", { actions: ordered }), {
+      actions: ordered,
+      allowFocus: true,
+    });
+  }
+  assert.deepEqual(calls, []);
+});
 
 nodeTest("malformed and unsupported OCR refs refuse the entire batch before dispatch", async () => {
   const { session, calls } = fixture({});
