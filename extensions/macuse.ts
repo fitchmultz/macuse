@@ -22,19 +22,20 @@ type AgentMessage = MessageEndEvent["message"];
 type ImageRequestMap = Map<string, AgentMessage>;
 
 const MACOS_GUIDANCE = [
-  "Use macuse for native macOS UI, desktop control, and browser chrome; prefer browser/CDP tools for ordinary web page DOM work. For known steps on one target, start with one macuse_act batch. Put all dependent steps and final verification in the same actions array (e.g. press → wait → press → wait). Use { type: 'wait', condition } with a macuse_wait condition. Timeout skips later steps, so don't split at waits.",
-  "Named documents: app and windowTitle, no ID lookup. Use live refs like {role:'AXButton', text:'Save'} or replace_text on a unique phrase. Verify with observeAfter. Non-AX canvas labels: batch clicks with ref: {ocr:'Continue'}; each finds it if it moves. Verify with ocrAfter.",
-  "Repeated controls: add within: {role:'AXRow',text:'Dev'} to live AX refs and element_* waits. read_rows/select_rows: omit ref for one outer table/outline; set for multiple or nested. rowRefs: [{text:'Dev'}]: add index from read_rows.",
-  "Cross-app text: one codemode script, allowFocus: false per macuse_act. Use {type:'read_text', ref}, check success, transform full steps[i].text in JS, replace_text or set_value, verify by readback. No keys or clipboard. Check isError, completedCount and userFocusChanged. Return only needed data.",
-  "Unknown target? macuse_list, then macuse_observe for AX trees, diffs, screenshots, OCR, surfaces or clipboard. String refs need top-level snapshotId. Reuse previously seen AX windows by title or ID; Macuse rechecks identity without switching tabs. macuse_act controls apps, windows, input, browser tabs, files, URLs, clipboard, AppleScript/JXA and Shortcuts. It tries background AX/window events first; allowFocus: false disables focus and session fallback. Codemode: result.elements after actions, observation.elements for macuse_wait. Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
-  "Local AX recording (no video; passwords auto-redacted): find macuse_record_start, macuse_record_status and macuse_record_stop via tool_search or codemode.",
+  "Use macuse for native macOS UI, desktop and browser chrome; prefer browser/CDP tools for ordinary web page DOM work. Per target, batch known steps and final verification in one macuse_act actions array. Include {type:'wait',condition} with a macuse_wait condition; timeout skips later steps.",
+  "Documents: app + windowTitle, no ID lookup. Live ref:{role:'AXButton',text:'Save'} or replace_text on a unique phrase. Verify via observeAfter.",
+  "Painted window labels: batch clicks via ref:{ocr:'Next'} or drag via live AX/OCR fromRef and toRef. Labels resolve per step; don't guess coordinates. Unique exact anchors: {ocr:'Job',sameRowAs:'Dev',sameColumnAs:'Open'}. Wait for {kind:'ocr_present',text:'Job',sameRowAs:'Dev',sameColumnAs:'Done'} or ocr_absent. ocrAfter for full OCR.",
+  "Repeated AX controls: add within:{role:'AXRow',text:'Dev'} to live refs and element_* waits. read_rows/select_rows: omit ref for one outer table/outline; set for multiple or nested. Add read_rows index to rowRefs:[{text:'Dev'}].",
+  "Cross-app text: one codemode script, allowFocus: false per macuse_act. read_text by ref, check success, transform full steps[i].text in JS, replace_text or set_value, verify by readback. No keys or clipboard. Check isError, completedCount, userFocusChanged. Return only needed data.",
+  "Unknown target? macuse_list then macuse_observe for AX trees, diffs, screenshots, OCR, surfaces or clipboard. String refs need top-level snapshotId. Reuse AX windows by title or ID; identity rechecked without switching tabs. macuse_act: apps, windows, input, browser tabs, files, URLs, clipboard, AppleScript/JXA, Shortcuts. Uses background AX/window events first; allowFocus: false blocks focus and session fallback. Codemode AX: act → result.elements, wait → observation.elements. Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
+  "Local AX recording (no video; passwords redacted): tool_search or codemode for macuse_record_start, macuse_record_status, macuse_record_stop.",
 ].join("\n\n");
 
 const promptSnippets = new Map([
   ["macuse_list", "Find native macOS apps, windows, browser tabs, and displays"],
   ["macuse_observe", "Inspect a native macOS window, surface, display, or clipboard"],
   ["macuse_act", "Run native macOS UI, input, window, app, browser, or script actions"],
-  ["macuse_wait", "Wait for a native window or Accessibility condition"],
+  ["macuse_wait", "Wait for a window, Accessibility, or OCR condition"],
   ["macuse_reset", "Clear native snapshots or restart MacuseHelper.app"],
   ["macuse_record_start", "Start a session-scoped Accessibility workflow recording"],
   ["macuse_record_status", "Inspect the current workflow recording status"],
