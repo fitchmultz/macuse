@@ -270,6 +270,29 @@ enum SetValueTest {
       precondition(error.code == .unknownOutcome && locations == [4, 2])
       precondition(error.details as? [String: Int] == ["replacedCount": 1, "matchCount": 3])
     }
+    locations.removeAll()
+    var instant = DispatchTime.now()
+    let deadline = instant + .milliseconds(1)
+    value = "aaaaaa"
+    do {
+      _ = try await replace("all").apply(
+        to: value, requestDeadline: deadline, now: { instant }
+      ) { selection in
+        locations.append(selection.range.location)
+        value = (selection.value as NSString).replacingCharacters(in: selection.range, with: "")
+        instant = deadline
+        return value
+      }
+      preconditionFailure("A new selection must not start after the request budget expires")
+    } catch let error as RPCError {
+      precondition(error.code == .actionFailed && locations == [4] && value == "aaaa")
+      precondition(error.details as? [String: Int] == ["replacedCount": 1, "matchCount": 3])
+    }
+    await expectError(.actionFailed, "expired before first selection") {
+      _ = try await select.apply(to: text, requestDeadline: .now()) { _ in
+        preconditionFailure("Expired select_text must not move the selection")
+      }
+    }
     await expectError(.targetChanged, "a replacement joined the previous grapheme") {
       _ = try await replace("all", with: "\u{301}").apply(to: "aaaa") { selection in
         (selection.value as NSString).replacingCharacters(in: selection.range, with: "\u{301}")

@@ -136,7 +136,8 @@ struct LiteralTextEdit {
   }
 
   @MainActor func apply(
-    to text: String, edit: (TextSelection) async throws -> String
+    to text: String, requestDeadline: DispatchTime? = nil, now: () -> DispatchTime = { .now() },
+    edit: (TextSelection) async throws -> String
   ) async throws -> Object {
     let matches = try ranges(in: text)
     var current = text, verified = 0
@@ -144,6 +145,11 @@ struct LiteralTextEdit {
       // Editing right to left preserves the remaining offsets. A replacement
       // beginning with a combining mark can still change a character boundary.
       for range in matches.reversed() {
+        // Finish verifying a dispatched edit before deciding whether to start another.
+        try Task.checkCancellation()
+        if let requestDeadline, now() >= requestDeadline {
+          throw RPCError(.actionFailed, "The request timed out before selecting text.")
+        }
         guard range.coversWholeCharacters(in: current) else {
           throw RPCError(.targetChanged, "A previous edit changed a character boundary.")
         }

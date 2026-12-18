@@ -710,11 +710,12 @@ private func performElementRead(
 }
 
 @MainActor func performTextEdit(
-  _ kind: String, _ p: Object, pid: pid_t, ref: StoredElement, dispatch: ActionDispatch
+  _ kind: String, _ p: Object, pid: pid_t, ref: StoredElement, dispatch: ActionDispatch,
+  requestDeadline: DispatchTime? = nil
 ) async throws -> Object {
   let edit = try LiteralTextEdit(kind, p)
   let text = try readTextValue(ref)
-  return try await edit.apply(to: text) { selection in
+  return try await edit.apply(to: text, requestDeadline: requestDeadline) { selection in
     if edit.replacement != nil, !isSettable(ref.el, kAXSelectedTextAttribute) {
       throw RPCError(.unsupportedAction, "AXSelectedText is not settable.")
     }
@@ -1045,7 +1046,8 @@ func remoteViewDescription(role: String?, pid: pid_t) -> String {
   case "set_selected_text":
     return try await setSelectedText(p.string("text"), pid: item.owner.pid, ref: ref, dispatch: dispatch)
   case "select_text", "replace_text":
-    return try await performTextEdit(kind, p, pid: item.owner.pid, ref: ref, dispatch: dispatch)
+    return try await performTextEdit(
+      kind, p, pid: item.owner.pid, ref: ref, dispatch: dispatch, requestDeadline: requestDeadline)
   case "set_value":
     return try await performSetValue(p, pid: item.owner.pid, ref: ref, dispatch: dispatch)
   default:
@@ -2177,7 +2179,8 @@ private func resolveSelectedRows(
       return try await performSetValue(p, pid: w.pid, ref: ref, dispatch: dispatch)
     }
   case "select_text", "replace_text":
-    return try await performTextEdit(kind, p, pid: w.pid, ref: reference("ref"), dispatch: dispatch)
+    return try await performTextEdit(
+      kind, p, pid: w.pid, ref: reference("ref"), dispatch: dispatch, requestDeadline: requestDeadline)
   case "set_selected_range":
     let ref = try reference("ref")
     let location: Int = try p.integer("location")
