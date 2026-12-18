@@ -1738,6 +1738,7 @@ enum GlobalAction: String {
     // Advance only the validation target. Dispatch acquires each pin at its own step.
     let waits = try actions.enumerated().map { index, step -> WaitPlan? in
       let (kind, action) = step
+      if kind == "window_tile" { _ = try WindowTile(action) }
       if kind == "wait" {
         let wait = try WaitPlan(action, store: store, batchTarget: result, priorWindow: expected)
         expected = wait.snapshots.pinnedSnapshot ?? expected
@@ -2195,37 +2196,19 @@ private func resolveSelectedRows(
   case "window_minimize":
     try dispatch.setAX(
       w.el, kAXMinimizedAttribute, p.flag("minimized", true) ? kCFBooleanTrue : kCFBooleanFalse)
+  case "window_tile":
+    let tile = try WindowTile(p)
+    try requireWindowLayout(w, "tile")
+    return try tile.apply(
+      on: displayAreas(), readFrame: { AXBatch(w.el, AXBatch.geometry).frame },
+      canSet: { isSettable(w.el, $0) }, write: { try dispatch.setAX(w.el, $0, $1) })
   case "window_move":
-    var pt = try CGPoint(x: p.number("x"), y: p.number("y"))
-    guard let v = AXValueCreate(.cgPoint, &pt) else {
-      throw RPCError(.invalidArgument, "Invalid position.")
-    }
-    if w.minimized {
-      throw RPCError(
-        .actionFailed,
-        "Cannot move a minimized window; restore it with window_minimize (minimized: false) or window_focus first.")
-    }
-    if (w.fullScreen ?? (ax(w.el, "AXFullScreen") as? Bool)) == true {
-      throw RPCError(
-        .actionFailed,
-        "Cannot move a full-screen window; exit full screen with window_fullscreen (fullscreen: false) first.")
-    }
+    let v = try windowPositionValue(CGPoint(x: p.number("x"), y: p.number("y")))
+    try requireWindowLayout(w, "move")
     try dispatch.setAX(w.el, kAXPositionAttribute, v)
   case "window_resize":
-    var size = try CGSize(width: p.number("width"), height: p.number("height"))
-    guard size.width > 0, size.height > 0, let v = AXValueCreate(.cgSize, &size) else {
-      throw RPCError(.invalidArgument, "Invalid size.")
-    }
-    if w.minimized {
-      throw RPCError(
-        .actionFailed,
-        "Cannot resize a minimized window; restore it with window_minimize (minimized: false) or window_focus first.")
-    }
-    if (w.fullScreen ?? (ax(w.el, "AXFullScreen") as? Bool)) == true {
-      throw RPCError(
-        .actionFailed,
-        "Cannot resize a full-screen window; exit full screen with window_fullscreen (fullscreen: false) first.")
-    }
+    let v = try windowSizeValue(CGSize(width: p.number("width"), height: p.number("height")))
+    try requireWindowLayout(w, "resize")
     try dispatch.setAX(w.el, kAXSizeAttribute, v)
   default: throw RPCError(.unsupportedAction, "Unsupported action \(kind).")
   }

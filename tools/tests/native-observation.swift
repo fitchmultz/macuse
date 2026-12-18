@@ -10,6 +10,7 @@ import Carbon.HIToolbox
     try await checkInputRouting()
     try await checkShortcutCancellation()
     checkDisplayRects()
+    try checkWindowTiles()
     checkWindowVisibility()
     try checkListQuery()
     try checkInactiveWindowHandles()
@@ -1679,6 +1680,108 @@ import Carbon.HIToolbox
       let visible = topLeftDisplayRect(appKitVisible, primaryHeight: primaryHeight)
       precondition(visible == expected, "\(placement): expected \(expected), got \(visible)")
       precondition(displayBounds.contains(visible), "\(placement): visible rect is outside display")
+    }
+  }
+
+  private static func checkWindowTiles() throws {
+    let visible = topLeftDisplayRect(
+      CGRect(x: -1280.5, y: 925.75, width: 1251.5, height: 751.5), primaryHeight: 900)
+    let size = CGSize(width: 400.5, height: 250.25)
+    let cases: [(String, CGRect)] = [
+      ("left", CGRect(x: -1280.5, y: -777.25, width: 625, height: 751.5)),
+      ("right", CGRect(x: -655.5, y: -777.25, width: 626.5, height: 751.5)),
+      ("top", CGRect(x: -1280.5, y: -777.25, width: 1251.5, height: 375)),
+      ("bottom", CGRect(x: -1280.5, y: -402.25, width: 1251.5, height: 376.5)),
+      ("top_left", CGRect(x: -1280.5, y: -777.25, width: 625, height: 375)),
+      ("top_right", CGRect(x: -655.5, y: -777.25, width: 626.5, height: 375)),
+      ("bottom_left", CGRect(x: -1280.5, y: -402.25, width: 625, height: 376.5)),
+      ("bottom_right", CGRect(x: -655.5, y: -402.25, width: 626.5, height: 376.5)),
+      ("center", CGRect(x: -855, y: -527, width: 400.5, height: 250.25)),
+      ("fill", visible),
+    ]
+    for (position, expected) in cases {
+      let tile = try WindowTile(["position": position])
+      precondition(tile.frame(in: visible, currentSize: size) == expected, position)
+    }
+    let primary = DisplayArea(
+      display: ActiveDisplay(id: 1, bounds: CGRect(x: 0, y: 0, width: 1440, height: 900)),
+      visibleFrame: CGRect(x: 0, y: 24, width: 1440, height: 828), scaleFactor: 2, isMain: true)
+    let secondary = DisplayArea(
+      display: ActiveDisplay(id: 2, bounds: CGRect(x: -1280, y: 0, width: 1280, height: 800)),
+      visibleFrame: CGRect(x: -1280, y: 25, width: 1280, height: 751), scaleFactor: 1, isMain: false)
+    let screens = [primary, secondary]
+    var current = CGRect(x: -500, y: 50, width: 700, height: 500)
+    var writes = [String]()
+    func write(_ key: String, _ value: AXValue) {
+      writes.append(key)
+      switch key {
+      case kAXPositionAttribute: precondition(AXValueGetValue(value, .cgPoint, &current.origin))
+      case kAXSizeAttribute: precondition(AXValueGetValue(value, .cgSize, &current.size))
+      default: preconditionFailure("Unexpected layout attribute \(key)")
+      }
+    }
+    let fill = try WindowTile(["position": "fill"])
+    let result = try fill.apply(on: screens, readFrame: { current }, canSet: { _ in true }, write: write)
+    precondition(current == secondary.visibleFrame && result["displayId"] as? UInt32 == 2)
+    precondition(result["verified"] as? Bool == true && writes.count == 2)
+    writes.removeAll()
+    _ = try fill.apply(on: screens, readFrame: { current }, canSet: { _ in false }, write: write)
+    precondition(writes.isEmpty, "An already tiled window needs no writable attributes")
+    let center = try WindowTile(["position": "center", "displayId": 1])
+    _ = try center.apply(
+      on: screens, readFrame: { current }, canSet: { $0 == kAXPositionAttribute }, write: write)
+    precondition(writes == [kAXPositionAttribute] && current.size == secondary.visibleFrame.size)
+    precondition(current.origin == CGPoint(x: 80, y: 63))
+    writes.removeAll()
+    expectRPCError(.targetNotFound, "off-display window needs an explicit destination") {
+      _ = try fill.apply(
+        on: screens, readFrame: { visible }, canSet: { _ in true }, write: write)
+    }
+    expectRPCError(.targetNotFound, "an unavailable display must not fall back to the window's display") {
+      _ = try center.apply(
+        on: [secondary], readFrame: { secondary.visibleFrame }, canSet: { _ in true }, write: write)
+    }
+    expectRPCError(.invalidArgument, "unrecognized tile") { _ = try WindowTile(["position": "full"]) }
+    expectRPCError(.invalidArgument, "fractional display ID") {
+      _ = try WindowTile(["position": "left", "displayId": 1.5])
+    }
+    let corner = try WindowTile(["position": "bottom_right"])
+    expectRPCError(.unsupportedAction, "avoid a known partial resize") {
+      _ = try corner.apply(
+        on: screens, readFrame: { current }, canSet: { $0 != kAXPositionAttribute }, write: write)
+    }
+    precondition(writes.isEmpty)
+    for partial in [false, true] {
+      current = primary.visibleFrame
+      writes.removeAll()
+      do {
+        _ = try corner.apply(on: screens, readFrame: { current }, canSet: { _ in true }) { key, value in
+          if partial && key == kAXPositionAttribute {
+            throw RPCError(.unknownOutcome, "AXPosition timed out.")
+          }
+          write(key, value)
+          if key == kAXSizeAttribute { current.size.width = 800 }
+        }
+        preconditionFailure("Expected a constrained or partially applied tile")
+      } catch let error as RPCError {
+        precondition(error.code == (partial ? .unknownOutcome : .verificationFailed))
+        let details = error.details as? Object
+        precondition(details?["verified"] as? Bool == false && details?["displayId"] as? UInt32 == 1)
+        precondition((details?["frame"] as? Object)?["width"] as? CGFloat == 800)
+        precondition((details?["requestedFrame"] as? Object)?["width"] as? CGFloat == 720)
+        precondition(writes == (partial ? [kAXSizeAttribute] : [kAXSizeAttribute, kAXPositionAttribute]))
+      }
+    }
+    var readable: CGRect? = secondary.visibleFrame
+    do {
+      _ = try center.apply(on: screens, readFrame: { readable }, canSet: { _ in true }) { _, _ in
+        readable = nil
+      }
+      preconditionFailure("A missing readback must not reuse the old or requested frame")
+    } catch let error as RPCError {
+      let details = error.details as? Object
+      precondition(error.code == .verificationFailed && details?["verified"] as? Bool == false)
+      precondition(details?["frame"] is NSNull && details?["displayId"] is NSNull)
     }
   }
 

@@ -176,7 +176,9 @@ private let actionChanges =
     var args = action
     args["allowFocus"] = allowFocus
     args["snapshotId"] = p["snapshotId"]
-    for key in ["cwd", "displayId"] where p[key] != nil { args[key] = p[key] }
+    if let cwd = p["cwd"] { args["cwd"] = cwd }
+    // A tile's destination belongs to that step, not the batch's pointer coordinate space.
+    if kind != "window_tile", let display = p["displayId"] { args["displayId"] = display }
     if ["app_activate", "app_hide", "app_unhide", "app_quit"].contains(kind),
       args["app"] == nil, args["pid"] == nil
     {

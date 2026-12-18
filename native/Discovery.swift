@@ -1367,7 +1367,11 @@ func topLeftDisplayRect(_ rect: CGRect, primaryHeight: CGFloat) -> CGRect {
   CGRect(x: rect.minX, y: primaryHeight - rect.maxY, width: rect.width, height: rect.height)
 }
 
-func listDisplays() -> [Object] {
+struct DisplayArea {
+  let display: ActiveDisplay, visibleFrame: CGRect, scaleFactor: CGFloat, isMain: Bool
+}
+
+func displayAreas() -> [DisplayArea] {
   let screens = NSScreen.screens
   let mainID = CGMainDisplayID()
   let screenNumber = NSDeviceDescriptionKey("NSScreenNumber")
@@ -1376,10 +1380,18 @@ func listDisplays() -> [Object] {
     .frame.height ?? CGDisplayBounds(mainID).height
   return screens.compactMap { screen in
     guard let id = screen.deviceDescription[screenNumber] as? CGDirectDisplayID else { return nil }
-    return [
-      "displayId": id, "frame": CGDisplayBounds(id).json,
-      "visibleFrame": topLeftDisplayRect(screen.visibleFrame, primaryHeight: primaryHeight).json,
-      "scaleFactor": screen.backingScaleFactor, "isMain": id == mainID,
+    return DisplayArea(
+      display: ActiveDisplay(id: id, bounds: CGDisplayBounds(id)),
+      visibleFrame: topLeftDisplayRect(screen.visibleFrame, primaryHeight: primaryHeight),
+      scaleFactor: screen.backingScaleFactor, isMain: id == mainID)
+  }
+}
+
+func listDisplays() -> [Object] {
+  displayAreas().map { area in
+    [
+      "displayId": area.display.id, "frame": area.display.bounds.json,
+      "visibleFrame": area.visibleFrame.json, "scaleFactor": area.scaleFactor, "isMain": area.isMain,
     ]
   }
 }
