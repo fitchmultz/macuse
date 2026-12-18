@@ -444,18 +444,40 @@ nodeTest(
     assert.match(afterLookup.results, /macuse_observe\(args:/u);
     assert.match(afterLookup.results, /macuse_act\(args:/u);
     assert.match(afterLookup.results, /windowTitle\?: string/u);
-    assert.match(afterLookup.results, /type: "read_text"; ref: string \| \{/u);
-    assert.match(afterLookup.results, /type: "wait"; condition: \{ kind: [^;]+"anyOf"/u);
-    assert.match(afterLookup.results, /intervalMs\?: number/u);
-    assert.match(afterLookup.results, /text\?: string; matched\?: boolean/u);
-    assert.match(afterLookup.results, /elapsedMs\?: number/u);
-    assert.match(afterLookup.results, /matchedIndex\?: number/u);
-    assert.match(afterLookup.results, /timedOut\?: boolean/u);
-    assert.match(afterLookup.results, /replace_text/u);
-    assert.match(afterLookup.results, /AXPopover/u);
-    assert.match(afterLookup.results, /\bocr: string/u);
-    assert.match(afterLookup.results, /ocrMatch/u);
-    assert.doesNotMatch(afterLookup.results, /\b(?:ref|actions)\??: (?:Array<)?unknown\b/u);
+    const scope = '{ role: string; text: string; matchMode?: "exact" | "prefix" | "contains" }';
+    const selector =
+      '{ role?: string; text?: string; matchMode?: "exact" | "prefix" | "contains"; childRole?: "AXSheet" | "AXPopover"; within?: AXScope }';
+    // Pi may inline repeated objects after serialization. Fold only exact copies
+    // of the types whose declarations we also require below.
+    const results = afterLookup.results
+      .replaceAll(`within?: ${scope}`, "within?: AXScope")
+      .replaceAll(`string | ${selector}`, "string | AXSelector");
+    for (const signature of [
+      `type AXScope = ${scope}`,
+      `type AXSelector = ${selector}`,
+      'type OCRSelector = { ocr: string; matchMode?: "exact" | "prefix" | "contains"; childRole?: "AXSheet" | "AXPopover" }',
+      'type: "click"; ref?: string | AXSelector | OCRSelector',
+      'type: "read_text"; ref: string | AXSelector',
+      'type: "replace_text"; ref: string | AXSelector; oldText: string; newText: string',
+      'type: "read_rows"; ref?: string | AXSelector; start?: number; count?: number',
+      'type: "select_rows"; ref?: string | AXSelector; rowRefs: (string | { text: string; matchMode?: "exact" | "prefix" | "contains" })[]',
+      "action?: Macuse_wait | Macuse_read_text",
+      "actions?: (Macuse_wait | Macuse_read_text",
+      "ref?: string; snapshotId?: string; within?: AXScope; conditions?:",
+      "ref?: string; snapshotId?: string; within?: AXScope }[]",
+      "intervalMs?: number",
+      "steps: { ocrMatch?: { text: string; confidence: number",
+      "text?: string; rowCount?: number; columns?: string[]; rows?: { index: number; cells: string[]; selected?: boolean }[]",
+      "matched?: boolean; elapsedMs?: number; matchedIndex?: number; timedOut?: boolean",
+    ]) {
+      assert.ok(results.includes(signature), `Missing codemode signature: ${signature}`);
+    }
+    assert.equal(results.match(/Macuse_read_rows \| Macuse_select_rows/gu)?.length, 2);
+    assert.match(results, /type: "wait"; condition: \{ kind: [^;]+"anyOf"/u);
+    assert.doesNotMatch(
+      results,
+      /\b(?:ref|within|rowRefs|action|actions)\??: (?:Array<)?unknown\b/u,
+    );
     assert.deepEqual(f.errors, []);
   },
 );
