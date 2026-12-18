@@ -87,6 +87,8 @@ node tools/macuse-config.mjs cursor --pretty
 
 To keep snapshots or an active recording across multiple CLI calls, run `node tools/macuse.mjs session` and send one `{"tool":"...","input":{...}}` JSON line per request. See [MCP and Antigravity setup](cursor-mcp-setup.md) for client configuration.
 
+If you know the document name, pass `app: "TextEdit", windowTitle: "Report.txt"` to observe, act or wait without looking up a window ID. Titles match exactly by default. When only part is known, use `windowTitleMatchMode: "prefix"` or `"contains"` for a unique, case-sensitive match. A title selects a window, not a tab in an app’s tab bar.
+
 Window observations with Accessibility enabled return `window.windowId` and a `snapshotId`. With a string reference like `ref: "e2"`, pass that `snapshotId` at the top level of `macuse_act`. Stale or mismatched references fail before dispatch. Image-only observations (`includeAx: false`) return no `snapshotId` or AX element references.
 
 For controls that appear during a batch, prefer a live Accessibility selector such as `ref: { role: "AXButton", text: "Save" }`. If a label is visible only on screen, use `action: { type: "click", ref: { ocr: "Continue" } }`. This captures the target window and requires Screen Recording. Verify the result with `ocrAfter: true` or another observation; delivered input alone doesn't confirm the app responded. See the [action example](../../skills/macuse/SKILL.md#core-loop).
