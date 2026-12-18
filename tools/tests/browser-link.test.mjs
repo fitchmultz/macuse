@@ -91,7 +91,7 @@ nodeTest(
   { timeout: 10_000 },
   async (t) => {
     const { launch, dir } = await fixture(t);
-    assert.deepEqual(await listBrowsers({}, signal()), []);
+    assert.deepEqual(await listBrowsers({}, signal()), { browsers: [], unavailable: [] });
     const { child, browserId, next, socket } = await launch();
     assert.equal((await lstat(dir)).mode & 0o777, 0o700);
     assert.equal((await lstat(socket)).mode & 0o077, 0);
@@ -110,7 +110,10 @@ nodeTest(
     child.stdin.write(replies.subarray(0, 2));
     child.stdin.write(replies.subarray(2, 20));
     child.stdin.write(replies.subarray(20));
-    assert.deepEqual(await listing, [{ browserId, browser: "Brave", tabs: [tab] }]);
+    assert.deepEqual(await listing, {
+      browsers: [{ browserId, browser: "Brave", tabs: [tab] }],
+      unavailable: [],
+    });
     assert.deepEqual(await action, { browserId, tabId: tab.tabId, dispatched: true });
     for (const [query, expected] of /** @type {const} */ ([
       ["BRAVE", tabs],
@@ -119,14 +122,55 @@ nodeTest(
     ])) {
       const list = listBrowsers({ query, matchMode: "exact" }, signal());
       child.stdin.write(frame({ id: (await next()).id, browser: "Brave", tabs }));
-      assert.deepEqual(
-        await list,
-        expected.length > 0 ? [{ browserId, browser: "Brave", tabs: expected }] : [],
-      );
+      assert.deepEqual(await list, {
+        browsers: expected.length > 0 ? [{ browserId, browser: "Brave", tabs: expected }] : [],
+        unavailable: [],
+      });
     }
     child.stdin.end();
     await once(child, "exit");
     assert.deepEqual(await readdir(dir), []);
+  },
+);
+
+nodeTest(
+  "one failed profile cannot hide matching tabs or the other inventory failures",
+  { timeout: 10_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const good = await launch();
+    const refused = await launch();
+    const malformed = await launch();
+    const lost = await launch();
+    const stalled = await launch();
+    const listing = listBrowsers({ query: "example.org", timeoutMs: 1_000 }, signal());
+    const error = { code: "permission_denied", message: "Cannot read tabs." };
+    refused.child.stdin.write(frame({ id: (await refused.next()).id, error, dispatched: false }));
+    malformed.child.stdin.write(
+      frame({
+        id: (await malformed.next()).id,
+        browser: "Brave",
+        tabs: [{ ...tab, tabId: null }],
+      }),
+    );
+    await lost.next();
+    lost.child.stdin.end();
+    await stalled.next();
+    good.child.stdin.write(
+      frame({
+        id: (await good.next()).id,
+        browser: "Chrome",
+        tabs: [tab, { ...tab, tabId: "8", url: "" }],
+      }),
+    );
+    const { browsers, unavailable } = await listing;
+    assert.deepEqual(browsers, [{ browserId: good.browserId, browser: "Chrome", tabs: [tab] }]);
+    assert.equal(unavailable.length, 4);
+    const failures = new Map(unavailable.map((entry) => [entry.browserId, entry.error]));
+    assert.deepEqual(failures.get(refused.browserId), error);
+    assert.equal(failures.get(malformed.browserId)?.code, "action_failed");
+    assert.equal(failures.get(lost.browserId)?.code, "action_failed");
+    assert.equal(failures.get(stalled.browserId)?.code, "timeout");
   },
 );
 
@@ -166,6 +210,12 @@ nodeTest(
     const text = "x".repeat(1_048_577);
     first.child.stdin.write(frame({ id: request.id, tabId: tab.tabId, text }));
     assert.equal((await result).text, text);
+    const list = listBrowsers({}, signal());
+    first.child.stdin.write(frame({ id: (await first.next()).id, browser: "Chrome", tabs: [] }));
+    assert.deepEqual(await list, {
+      browsers: [{ browserId: first.browserId, browser: "Chrome", tabs: [] }],
+      unavailable: [],
+    });
     assert.ok((await lstat(other.socket)).isSocket());
   },
 );
