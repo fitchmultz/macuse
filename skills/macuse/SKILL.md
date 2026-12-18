@@ -48,6 +48,8 @@ return result;
 
 **Without page scripting:** See [browser setup](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#browser-setup). If the intended page is already selected in its window, try `macuse_observe({ windowId, role: "AXWebArea" })`, then `macuse_observe({ windowId, snapshotId, rootRef, query: "Status" })` using that area's ref as `rootRef`. This scopes inspection to the accessible page, even in a background window. It cannot expose arbitrary inactive tabs. Use observed AX refs, `allowFocus: false` and a separate result check for supported native actions. Don't infer success from posted pointer events.
 
+Safari can ignore `set_value` on a text field that doesn't have the caret. To replace the whole value of an editable `AXTextField` or `AXTextArea`, use `allowFocus: false` and batch `{ type: "set_selected_range", ref, location: 0, length: 0 }`, `{ type: "set_value", ref, value }`, then `{ type: "read_value", ref }`. This moves the caret inside the page. Confirm the value before pressing Save, then check the saved result.
+
 ## Core loop
 
 When the window and intended edit or control are clear, start with one `macuse_act` batch using live refs. Verify with a read or wait step, or `observeAfter: true` in the same call.
