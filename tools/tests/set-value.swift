@@ -121,7 +121,7 @@ enum SetValueTest {
       }
     }
     let found = try query("find_text", ["text": "aba"])
-    precondition(found.count == 2 && found["matchCount"] as? Int == 1)
+    precondition(found["matchCount"] as? Int == 1 && found["hasMore"] as? Bool == false)
     precondition(found["ranges"] as? [[String: Int]] == [["location": 12, "length": 3]])
     let repeated = try query("find_text", ["text": "a"])
     precondition(repeated["matchCount"] as? Int == 4)
@@ -131,7 +131,9 @@ enum SetValueTest {
     for needle in ["A", "e", "👧", "é", "\n"] {
       let missing = try query("find_text", ["text": needle])
       precondition(missing["matchCount"] as? Int == 0 && (missing["ranges"] as? [Object])?.isEmpty == true)
+      precondition(missing["hasMore"] as? Bool == false)
     }
+    try await checkFindPages(ref, attrs)
     let selection = TextSelection(value: "🦊 🦊", range: NSRange(location: 3, length: 2))
     func verify(_ selected: String?, moveDuringRead: Bool = false) throws {
       var range = CFRange(location: 3, length: 2)
@@ -182,6 +184,45 @@ enum SetValueTest {
       _ = try await dispatchSurfaceAction("read_text", ["ref": "e1"], item, dispatch)
     }
     precondition(!dispatch.sent)
+  }
+
+  @MainActor private static func checkFindPages(_ ref: StoredElement, _ attrs: AXBatch) async throws {
+    func find(_ value: String, _ action: Object) throws -> Object {
+      try TextRead("find_text", action).read(ref) { _, key in
+        if key == kAXValueAttribute { return value as CFString }
+        return try attrs.checked(key)
+      }
+    }
+    // Page offsets count non-overlapping matches, but reported ranges count UTF-16 units.
+    func page(_ options: Object, _ locations: [Int], more: Bool) throws {
+      var action = options
+      action["text"] = "aa"
+      let result = try find("🦊aaaaa🦊aa🦊aa", action)
+      precondition(result["matchCount"] as? Int == 4 && result["hasMore"] as? Bool == more)
+      precondition(result["ranges"] as? [[String: Int]] == locations.map { ["location": $0, "length": 2] })
+    }
+    try page(["count": 1], [2], more: true)
+    try page(["start": 1, "count": 2], [4, 9], more: true)
+    try page(["start": 2], [9, 13], more: false)
+    try page(["start": 3, "count": 2], [13], more: false)
+    try page(["start": 4, "count": 0], [], more: false)
+    try page(["start": 1 << 62, "count": 1 << 62], [], more: false)
+    let total = try find(String(repeating: " ", count: 100_000), ["text": " ", "count": 0])
+    precondition(total["matchCount"] as? Int == 100_000 && total["hasMore"] as? Bool == true)
+    precondition((total["ranges"] as? [Object])?.isEmpty == true)
+    await expectError(.actionFailed, "expired find_text scan") {
+      _ = try TextRead("find_text", ["text": "a"]).read(ref, deadline: .now()) { _, key in
+        try attrs.checked(key)
+      }
+    }
+
+    for key in ["start", "count"] {
+      for invalid: Any in [-1, 1.5, true, "1", NSNull()] {
+        await expectError(.invalidArgument, "invalid find_text \(key)") {
+          _ = try TextRead("find_text", ["text": "x", key: invalid])
+        }
+      }
+    }
   }
 
   private static func checkLiteralReplacement() throws {

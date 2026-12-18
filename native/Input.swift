@@ -689,7 +689,7 @@ func secureSetValueVerificationError(
   }
 }
 
-private func checkReadDeadline(_ deadline: DispatchTime?) throws {
+func checkReadDeadline(_ deadline: DispatchTime?) throws {
   if let deadline, DispatchTime.now() >= deadline {
     throw RPCError(.actionFailed, "The request timed out while reading the element.")
   }
@@ -703,7 +703,7 @@ private func performElementRead(
     switch kind {
     case "read_value": return ["value": try readScalarValue(ref)]
     case "read_rows": return try readRows(p, table: ref, deadline: deadline)
-    case "read_text", "find_text": return try TextRead(kind, p).read(ref)
+    case "read_text", "find_text": return try TextRead(kind, p).read(ref, deadline: deadline)
     default: throw RPCError(.unsupportedAction, "Unsupported element read \(kind).")
     }
   }

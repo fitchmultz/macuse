@@ -20,11 +20,16 @@ private func literal(_ action: Object, _ key: String) throws -> String {
 }
 
 enum TextRead: Equatable {
-  case value, selection, range(NSRange), find(String)
+  case value, selection, range(NSRange), find(String, start: Int, count: Int)
 
   init(_ kind: String, _ action: Object) throws {
     if kind == "find_text" {
-      self = .find(try literal(action, "text"))
+      let start = try action.int("start", 0)
+      let count = try action.int("count", Int.max)
+      guard start >= 0, count >= 0 else {
+        throw RPCError(.invalidArgument, "find_text requires nonnegative start and count.")
+      }
+      self = .find(try literal(action, "text"), start: start, count: count)
     } else if try action.flag("selectionOnly") {
       guard action["range"] == nil else {
         throw RPCError(.invalidArgument, "Use selectionOnly: true or range, not both.")
@@ -46,7 +51,8 @@ enum TextRead: Equatable {
   }
 
   func read(
-    _ ref: StoredElement, readAttribute: (AXUIElement, String) throws -> CFTypeRef? = readAX
+    _ ref: StoredElement, deadline: DispatchTime? = nil,
+    readAttribute: (AXUIElement, String) throws -> CFTypeRef? = readAX
   ) throws -> Object {
     let text = try readTextValue(ref, selected: self == .selection, readAttribute: readAttribute)
     switch self {
@@ -56,9 +62,14 @@ enum TextRead: Equatable {
         throw RPCError(.invalidArgument, "The UTF-16 range is out of bounds or splits a character.")
       }
       return ["text": (text as NSString).substring(with: range)]
-    case .find(let needle):
-      let matches = try TextOccurrence.all.matches(of: needle, in: text)
-      return ["ranges": matches.map(\.json), "matchCount": matches.count]
+    case .find(let needle, let start, let count):
+      var search = LiteralSearch(needle, in: text)
+      var ranges = [Object]()
+      while let match = try search.next(deadline: deadline) {
+        if search.count > start && ranges.count < count { ranges.append(match.json) }
+      }
+      try checkReadDeadline(deadline)
+      return ["ranges": ranges, "matchCount": search.count, "hasMore": search.count - start > ranges.count]
     }
   }
 }
@@ -75,6 +86,34 @@ func readTextValue(
   return text
 }
 
+private struct LiteralSearch {
+  private let needle: String, text: String, source: NSString
+  private var start = 0
+  private(set) var count = 0
+
+  init(_ needle: String, in text: String) {
+    self.needle = needle
+    self.text = text
+    source = text as NSString
+  }
+
+  mutating func next(overlapping: Bool = false, deadline: DispatchTime? = nil) throws -> NSRange? {
+    while start < source.length {
+      try Task.checkCancellation()
+      try checkReadDeadline(deadline)
+      let match = source.range(of: needle, options: .literal,
+        range: NSRange(location: start, length: source.length - start))
+      guard match.location != NSNotFound else { break }
+      start = match.location + 1
+      guard match.coversWholeCharacters(in: text) else { continue }
+      if !overlapping { start = match.upperBound }
+      count += 1
+      return match
+    }
+    return nil
+  }
+}
+
 private enum TextOccurrence: Equatable {
   case unique, index(Int), last, all
 
@@ -88,27 +127,16 @@ private enum TextOccurrence: Equatable {
   }
 
   func matches(of needle: String, in text: String) throws -> [NSRange] {
-    let source = text as NSString
-    var start = 0, count = 0
+    var search = LiteralSearch(needle, in: text)
     var matches = [NSRange]()
-    while start < source.length {
-      try Task.checkCancellation()
-      let match = source.range(of: needle, options: .literal,
-        range: NSRange(location: start, length: source.length - start))
-      guard match.location != NSNotFound else { break }
-      // For uniqueness, even an overlapping second match is ambiguous. Other
-      // occurrences use exactly the same left-to-right spans as find_text.
-      start = match.location + 1
-      guard match.coversWholeCharacters(in: text) else { continue }
-      if self == .unique, !matches.isEmpty {
-        throw RPCError(.ambiguousTarget, "Text matches more than once. Specify occurrence or include more surrounding text.")
-      }
-      if self != .unique { start = match.upperBound }
-      count += 1
+    // Only uniqueness must detect an overlapping second match.
+    while let match = try search.next(overlapping: self == .unique) {
       switch self {
       case .index(let index):
-        if count == index { return [match] }
+        if search.count == index { return [match] }
       case .last: matches = [match]
+      case .unique where !matches.isEmpty:
+        throw RPCError(.ambiguousTarget, "Text matches more than once. Specify occurrence or include more surrounding text.")
       case .unique, .all: matches.append(match)
       }
     }
