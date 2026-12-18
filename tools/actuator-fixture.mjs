@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
  * @typedef {{
  *   title: string,
  *   isKey: boolean,
+ *   isSelectedTab: boolean,
  *   userInputValue: string,
  *   becameKeyCount: number,
  * }} FixtureWindowAState
@@ -94,6 +95,7 @@ function isWindowAState(value) {
     isRecord(value) &&
     typeof value.title === "string" &&
     typeof value.isKey === "boolean" &&
+    typeof value.isSelectedTab === "boolean" &&
     typeof value.userInputValue === "string" &&
     typeof value.becameKeyCount === "number"
   );

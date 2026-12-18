@@ -212,6 +212,20 @@ async function orderedActions(session, { target }, fixture) {
   assert.equal(stopped[1]?.matched, false);
   assert.equal(stopped[1].timedOut, true);
 }
+/** @param {MacuseSession} session @param {Pinned} pinned @param {Fixture} fixture */
+async function inactiveTab(session, pinned, fixture) {
+  await checked(session, "macuse_act", {
+    ...pinned.windowA,
+    action: { type: "select_menu", path: ["Fixture", "Group Windows"] },
+  });
+  const grouped = await waitState(
+    fixture,
+    ({ windowA, windowB }) => windowA.isSelectedTab && windowA.isKey && !windowB.isKey,
+  );
+  // Repeat the write/wait/read and stop-on-miss checks with B's original window ID.
+  await orderedActions(session, pinned, fixture);
+  assert.deepEqual((await fixture.readState()).windowA, grouped.windowA);
+}
 /** @param {Awaited<ReturnType<typeof checked>>} observation */
 function diffOf({ diff }) {
   assert.ok(isObject(diff));
@@ -654,6 +668,7 @@ export async function liveFixture({ withCapture = false } = {}) {
     const captureAndOcr = withCapture
       ? await checkCaptureAndOcr(session, nativeClient, pinned.target, fixture)
       : "skipped (pass --with-capture to opt in)";
+    await inactiveTab(session, pinned, fixture);
     await session.stop();
     assert.equal(nativeClient.status().running, false);
     return {
@@ -672,6 +687,7 @@ export async function liveFixture({ withCapture = false } = {}) {
       systemSurfaces,
       wait: true,
       captureAndOcr,
+      inactiveTab: true,
       helperDisconnected: true,
     };
   } finally {
