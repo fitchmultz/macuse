@@ -70,6 +70,7 @@ const { SessionManager } = await load("session-manager.js");
 const { ModelRuntime } = await load("model-runtime.js");
 const { createToolSearchExtension } = await load("../extensions/tool-search/index.js");
 const { createCodemodeExtension } = await load("../extensions/codemode/index.js");
+const { createMcpExtension } = await load("../extensions/mcp/index.js");
 const aiPackage = findPackageJSON(
   "@earendil-works/pi-ai",
   pathToFileURL(join(root, "package.json")).href,
@@ -417,23 +418,40 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "with macuse callable only from codemode scripts, a run has no macos section and a script can look up the macuse signature",
-  mac,
-  async (t) => {
+// MCP's JSON round trip loses object identity, which affects how Pi renders
+// repeated selectors and whether references fit its discovery budget.
+for (const prefix of ["", "mcp__fixture__"]) {
+  nodeTest(`codemode discovers ${prefix}macuse signatures`, mac, async (t) => {
+    const extensions = [createCodemodeExtension({ mode: "only", models: false })];
+    if (prefix !== "") {
+      const source = fileURLToPath(new URL("../macuse-mcp.mjs", import.meta.url));
+      extensions.push(
+        createMcpExtension({
+          loadConfig: () => ({
+            servers: [
+              { name: "fixture", source, config: { command: process.execPath, args: [source] } },
+            ],
+            errors: [],
+          }),
+        }),
+      );
+    }
     const f = await scriptedFixture(
       t,
       [
-        fauxToolCall("codemode", { code: 'return await api("macuse_observe", "macuse_act")' }),
+        fauxToolCall("codemode", { code: `return await api("${prefix}macuse_act")` }),
+        fauxToolCall("codemode", {
+          code: `return await api("${prefix}macuse_observe", "${prefix}macuse_wait")`,
+        }),
         undefined,
       ],
-      [createCodemodeExtension({ mode: "only", models: false })],
+      extensions,
     );
     f.session.setActiveToolsByName([...f.session.getActiveToolNames(), "codemode"]);
     await f.session.prompt("Offline run that looks macuse up");
-    const [first, afterLookup] = f.requests;
+    const [first, , afterLookup] = f.requests;
     if (first === undefined || afterLookup === undefined) {
-      assert.fail(`expected two model requests, got ${f.requests.length}`);
+      assert.fail(`expected three model requests, got ${f.requests.length}`);
     }
     assert.ok(first.tools.includes("codemode"));
     assert.ok(!first.tools.includes("macuse_observe"));
@@ -442,22 +460,28 @@ nodeTest(
     assert.ok(typeof codemodeSection === "string", "missing codemode section");
     assert.match(codemodeSection, /macuse_observe/u);
     assert.equal(guidanceCount(first.prompt), guidanceCount(codemodeSection));
-    assert.match(afterLookup.results, /macuse_observe\(args:/u);
-    assert.match(afterLookup.results, /macuse_act\(args:/u);
     assert.match(afterLookup.results, /windowTitle\?: string/u);
     const scope = '{ role: string; text: string; matchMode?: "exact" | "prefix" | "contains" }';
     const selector =
       '{ role?: string; text?: string; matchMode?: "exact" | "prefix" | "contains"; childRole?: "AXSheet" | "AXPopover"; within?: AXScope }';
+    const match =
+      "{ text: string; confidence: number; frame: { x: number; y: number; width: number; height: number }; center: { x: number; y: number } }";
     // Pi may inline repeated objects after serialization. Fold only exact copies
     // of the types whose declarations we also require below.
     const results = afterLookup.results
       .replaceAll(`within?: ${scope}`, "within?: AXScope")
-      .replaceAll(`string | ${selector}`, "string | AXSelector");
+      .replaceAll(`string | ${selector}`, "string | AXSelector")
+      .replaceAll(`Match?: ${match}`, "Match?: OCRMatch");
     for (const signature of [
+      `${prefix}macuse_observe(args:`,
+      `${prefix}macuse_act(args:`,
+      `${prefix}macuse_wait(args:`,
       `type AXScope = ${scope}`,
       `type AXSelector = ${selector}`,
-      'type OCRSelector = { ocr: string; matchMode?: "exact" | "prefix" | "contains"; childRole?: "AXSheet" | "AXPopover" }',
+      'type OCRSelector = { ocr: string; sameRowAs?: string; sameColumnAs?: string; matchMode?: "exact" | "prefix" | "contains"; childRole?: "AXSheet" | "AXPopover" }',
       'type: "click"; ref?: string | AXSelector | OCRSelector',
+      'type: "drag"; fromRef?: string | AXSelector | OCRSelector',
+      "toRef?: string | AXSelector | OCRSelector",
       'type: "read_text"; ref: string | AXSelector',
       'type: "replace_text"; ref: string | AXSelector; oldText: string; newText: string',
       'type: "read_rows"; ref?: string | AXSelector; start?: number; count?: number',
@@ -467,21 +491,30 @@ nodeTest(
       "ref?: string; snapshotId?: string; within?: AXScope; conditions?:",
       "ref?: string; snapshotId?: string; within?: AXScope }[]",
       "intervalMs?: number",
-      "steps: { ocrMatch?: { text: string; confidence: number",
+      `type OCRMatch = ${match}`,
+      "ocrMatchCount?: number; ocrMatch?: OCRMatch",
+      "steps: { ocrMatch?: OCRMatch; fromOcrMatch?: OCRMatch; toOcrMatch?: OCRMatch",
       "text?: string; rowCount?: number; columns?: string[]; rows?: { index: number; cells: string[]; selected?: boolean }[]",
       "matched?: boolean; elapsedMs?: number; matchedIndex?: number; timedOut?: boolean",
     ]) {
       assert.ok(results.includes(signature), `Missing codemode signature: ${signature}`);
     }
     assert.equal(results.match(/Macuse_read_rows \| Macuse_select_rows/gu)?.length, 2);
+    // Both wait entry points expose the same leaf directly and inside anyOf.
+    assert.equal(
+      results.match(
+        /kind: [^;]+"ocr_present" \| "ocr_absent"[^{}]+sameRowAs\?: string; sameColumnAs\?: string/gu,
+      )?.length,
+      4,
+    );
     assert.match(results, /type: "wait"; condition: \{ kind: [^;]+"anyOf"/u);
     assert.doesNotMatch(
       results,
       /\b(?:ref|within|rowRefs|action|actions)\??: (?:Array<)?unknown\b/u,
     );
     assert.deepEqual(f.errors, []);
-  },
-);
+  });
+}
 
 nodeTest("Pi rejects fractional row positions and page sizes instead of rounding them", () => {
   const act = primaryTools.find((tool) => tool.name === "macuse_act");
