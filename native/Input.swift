@@ -1731,6 +1731,7 @@ enum GlobalAction: String {
   static func needsWindow(_ kind: String, _ action: Object, target: Object) -> Bool {
     if match(kind, action) != nil { return false }
     switch kind {
+    case "wait": return !ClipboardWait.matches(action["condition"])
     case "click", "hover", "mouse_down", "mouse_up", "drag", "scroll", "key", "type", "paste":
       return action["ref"] is Object || (kind == "drag" && LiveDrag.usesLiveRef(action))
         || hasWindowTarget(target)
@@ -1746,6 +1747,7 @@ enum GlobalAction: String {
   static func launchesBeforeWindowAction(_ actions: [(String, Object)]) -> Bool {
     for (kind, action) in actions {
       if kind == Self.launchApp.rawValue { return true }
+      if kind == "wait", ClipboardWait.matches(action["condition"]) { continue }
       if Self.match(kind, action) == nil { return false }
     }
     return false

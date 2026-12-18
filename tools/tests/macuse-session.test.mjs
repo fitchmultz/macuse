@@ -2330,8 +2330,7 @@ nodeTest(
     assert.ok(wait !== undefined && observe !== undefined);
     assert.deepEqual(wait.inputSchema.properties.scope, {
       type: "string",
-      enum: ["window", "extras", "dock", "notifications", "menus"],
-      default: "window",
+      enum: ["window", "extras", "dock", "notifications", "menus", "clipboard"],
     });
     assert.deepEqual(wait.inputSchema.properties.snapshotId, { type: "string" });
     assert.deepEqual(
@@ -2367,6 +2366,74 @@ nodeTest(
     });
   },
 );
+
+nodeTest("clipboard waits take an optional count without targeting a window", async () => {
+  const condition = { kind: "clipboard_changed" };
+  const previous = { ...condition, changeCount: 0 };
+  const observation = { scope: "clipboard", changeCount: 1 };
+  const { session, calls } = fixture({ matched: true, observation });
+  for (const input of [
+    { condition },
+    { scope: "clipboard", condition: previous, timeoutMs: 500 },
+  ]) {
+    const result = assertStructured(await session.callTool("macuse_wait", input));
+    assert.deepEqual(result.observation, observation);
+    assert.deepEqual(calls.at(-1), { method: "wait", params: input });
+  }
+  const wait = { type: "wait", condition: previous };
+  const sleep = { type: "sleep", ms: 0 };
+  const pin = { type: "wait", condition: { kind: "window_present", snapshotId: "s" } };
+  const read = { type: "read_text", ref: { role: "AXTextArea" } };
+  for (const input of [
+    { actions: [sleep, wait] },
+    { app: "Fixture", windowTitle: "Draft", actions: [wait, read] },
+    { actions: [pin, wait, read] },
+  ]) {
+    assert.deepEqual(validatedInput("macuse_act", input), { ...input, allowFocus: true });
+  }
+  for (const input of [
+    { actions: [wait, read] },
+    { actions: [wait, { type: "wait", condition: { kind: "window_present" } }] },
+    { action: wait, observeAfter: true },
+  ]) {
+    assert.throws(() => validatedInput("macuse_act", input), /windowId/u);
+  }
+});
+
+nodeTest("clipboard waits reject mixed scopes and content options before dispatch", async () => {
+  const { session, calls } = fixture({});
+  const condition = { kind: "clipboard_changed" };
+  const present = { kind: "window_present" };
+  for (const invalid of [
+    { ...condition, changeCount: 1.5 },
+    { ...condition, ref: "e1" },
+    { ...condition, text: "secret" },
+    { ...present, changeCount: 0 },
+    { kind: "anyOf", conditions: [present, condition] },
+  ]) {
+    const actions = [
+      { type: "sleep", ms: 0 },
+      { type: "wait", condition: invalid },
+    ];
+    const result = await session.callTool("macuse_act", { windowId: 7, actions });
+    assert.equal(result.details.macuse.outcome, "not_dispatched");
+  }
+  for (const invalid of [
+    { scope: "clipboard", condition: present },
+    { scope: "window" },
+    { windowId: 7 },
+    { app: "Fixture" },
+    { snapshotId: "s" },
+    { includeAx: true },
+    { screenshot: true },
+    { ocr: true },
+    { saveImagePath: "unused.png" },
+  ]) {
+    const result = await session.callTool("macuse_wait", { condition, ...invalid });
+    assert.equal(result.details.macuse.outcome, "not_dispatched");
+  }
+  assert.deepEqual(calls, []);
+});
 
 nodeTest("wait forwards child-window selectors and surface element conditions", async () => {
   const { session, calls } = fixture({ matched: true });

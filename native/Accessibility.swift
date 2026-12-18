@@ -1003,6 +1003,9 @@ struct WaitPredicate {
     guard condition["conditions"] == nil else {
       throw RPCError(.invalidArgument, "conditions is only supported when kind is \"anyOf\".")
     }
+    guard condition["changeCount"] == nil else {
+      throw RPCError(.invalidArgument, "changeCount requires a clipboard_changed wait.")
+    }
     if kind == "ui_changed" {
       for field in ["text", "title", "value", "matchMode"] where condition[field] != nil {
         throw RPCError(
@@ -1117,11 +1120,12 @@ struct ParsedWaitBranch {
 struct ParsedWaitCondition {
   private static let anyOfDisallowedFields = [
     "text", "matchMode", "role", "title", "value", "ref", "snapshotId", "within",
-    "sameRowAs", "sameColumnAs", "childRole",
+    "sameRowAs", "sameColumnAs", "childRole", "changeCount",
   ]
 
   let isAnyOf: Bool
   let branches: [ParsedWaitBranch]
+  let clipboard: ClipboardWait?
 
   var containsWindowAbsent: Bool {
     branches.contains { $0.predicate.kind == "window_absent" }
@@ -1137,7 +1141,11 @@ struct ParsedWaitCondition {
 
   init(_ condition: Object) throws {
     let kind = try condition.string("kind")
-    if kind == "anyOf" {
+    clipboard = try ClipboardWait(condition)
+    if clipboard != nil {
+      isAnyOf = false
+      branches = []
+    } else if kind == "anyOf" {
       for field in Self.anyOfDisallowedFields where condition[field] != nil {
         throw RPCError(
           .invalidArgument,
