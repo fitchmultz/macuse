@@ -1188,6 +1188,9 @@ struct ParsedWaitCondition {
   }
 
   func validateCaptureArgs(_ p: Object) throws -> String? {
+    guard p["cropRect"] == nil, p["cropRef"] == nil, p["annotate"] == nil else {
+      throw RPCError(.invalidArgument, "Wait does not support cropRect, cropRef, or annotate.")
+    }
     let savePath = try p["saveImagePath"].map { _ in try p.string("saveImagePath") }
     if let savePath, savePath.isEmpty {
       throw RPCError(.invalidArgument, "saveImagePath must be non-empty.")

@@ -208,6 +208,18 @@ enum WaitConditionsTest {
     absent["kind"] = "ocr_absent"
     let either: Object = ["kind": "anyOf", "conditions": [absent, present]]
     let args = selected.merging(["condition": either]) { _, new in new }
+    for geometry: Object in [
+      ["cropRect": ["x": 10, "y": 20, "width": 100, "height": 60]],
+      ["cropRef": ["role": "AXButton"]], ["annotate": true],
+    ] {
+      do {
+        _ = try await waitFor(
+          args.merging(geometry) { _, new in new }, store, barrier: RPCQueue.Barrier(),
+          readOCR: { _, _ in preconditionFailure("Wait captured before rejecting geometry") },
+          resolveWindow: { _, _, _ in window })
+        preconditionFailure("Wait accepted unsupported geometry")
+      } catch let error as RPCError { precondition(error.code == .invalidArgument) }
+    }
     var captures = 0
     let result = try await waitFor(
       args, store, barrier: RPCQueue.Barrier(),
