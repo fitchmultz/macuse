@@ -222,6 +222,14 @@ async function inactiveTab(session, pinned, fixture) {
     fixture,
     ({ windowA, windowB }) => windowA.isSelectedTab && windowA.isKey && !windowB.isKey,
   );
+  const waited = await checked(session, "macuse_wait", {
+    pid: fixture.pid,
+    condition: { kind: "window_title", text: fixture.windowB.title, matchMode: "exact" },
+    includeAx: false,
+  });
+  assert.equal(waited.matched, true);
+  assert.ok(isObject(waited.observation) && isObject(waited.observation.window));
+  assert.equal(waited.observation.window.windowId, pinned.target.windowId);
   // Repeat the write/wait/read and stop-on-miss checks with B's original window ID.
   await orderedActions(session, pinned, fixture);
   assert.deepEqual((await fixture.readState()).windowA, grouped.windowA);
