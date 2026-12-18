@@ -2,51 +2,41 @@
 
 ## Unreleased
 
-- Target a repeated control and verify the result in the same row or group with `within`. Read full table cells with `read_rows` and select rows by name, position or both with `select_rows`, including offscreen rows exposed through Accessibility. Omit `ref` for either action when the window has a single outer table or outline.
-- Read a field’s full nonsecure Accessibility value with `read_text` and wait for a condition between `macuse_act` steps with `wait`. A timeout stops the batch without undoing earlier actions. In Pi, one codemode script can transform text and verify it in another app without keystrokes or the clipboard.
-- Target a previously seen document window by title or ID after a tab switch. Macuse rechecks that the window is still accessible and matches without switching tabs.
-- Target a named window directly in `macuse_act`, `macuse_observe` and `macuse_wait` with `app` or `pid` plus `windowTitle`. No need to list windows first. The selection stays on that window if its title changes.
-
-- Click a visible label even when the app exposes no Accessibility control. Use `ref: { ocr: "Continue" }` on a window pointer action. Macuse waits for a unique match and looks again for each step, so a moving target needs no saved coordinates. This uses Screen Recording.
-- Find a control by role or label as each action runs, including controls in sheets and popovers opened by earlier steps. Use `replace_text` to change a unique phrase in place without computing offsets.
-- Let automatic clicks and text input use Accessibility on inactive controls where supported. `userFocusChanged` reports whether the foreground app, window or keyboard target changed, separately from background window changes.
-- Wait for a launching app to respond and find the requested window by title even when another document is open.
-- List visible windows even when an app’s Accessibility inventory fails. The error stays in `unavailable`. For a window marked `axAccessible: false`, pass its exact `windowId`, `includeAx: false`, and `screenshot: true` or `ocr: true` to inspect it without AX refs. Titled off-Space candidates still require `includeOffSpace: true` (MAC-244).
-- Capture fresh pixels on every screenshot, even when reusing window metadata. Restore full-size screenshots on later turns in file-backed Pi sessions.
-- Skip unnecessary Accessibility reads for nonmatching elements in queries and absence checks. `ui_changed` now detects focus entering or leaving controls included in the observation.
-- Find open popup menus attached to a button even when keyboard focus stays on another control.
-- Report invalid tool inputs with shorter, field-specific errors.
-- Download and verify a signed, notarized Macuse Helper on first use and when a package update changes the helper release. Xcode Command Line Tools and local signing are now only needed for source builds (MAC-243).
-- Request Accessibility, Screen Recording, and per-browser Automation on first relevant use across Pi, Antigravity, CLI, and MCP clients. Installation and read-only permission checks stay quiet (MAC-242).
-- Keep `tool_search` off when Fitch Pi reloads or restores a session that had it disabled (PIF-362).
-- Restore full-resolution screenshots when Pi sends captions beside images, preserving the order in signed Responses history.
-- Speed up cold Pi startup on hosts that load TypeScript natively (MAC-241).
-- Keep listing and observing windows responsive during a wait. Actions still run in order (MAC-240).
-- Require Apple Silicon for the native helper and ship only runtime files in the npm package (PEA-243).
-
-- Document how to use a temporary desktop browser window for authorized extension and browser chrome workflows (MAC-226).
-- Report whether an action reached the target, including partial batches, and show post-action observation failures. Lost helper replies have an unknown outcome for all tools.
-- Request a screenshot when saving an observation or action result. Relative paths use Pi’s current directory. A wait timeout writes no screenshot.
-- Support drag and scroll modifiers and validate post-action image settings before dispatch.
-- Attribute recorded pointer events to the app under the pointer when Accessibility can identify it. Include the macOS safety guidance with each Pi tool.
-
-- Remove the legacy Codex/Sky runtime and its Record & Replay (`event_stream_*`) and Computer History (`computer_history_*`) tools (MAC-214).
-- Record an authorized demonstration to private local workflow files with `macuse_record_start`, `macuse_record_status`, and `macuse_record_stop`. Recording runs inside the helper session, uses Accessibility without video, redacts detected secure input, and stops after at most 30 minutes (MAC-214).
-- Use background Accessibility actions and ref-based waits in out-of-process file picker sheets. Pointer actions return `unsupported_action`. Keyboard input requires verified frontmost key focus (MAC-220).
-- Add pure-background rich text and table/outline Accessibility controls: role-gated observation metadata (`characterCount`, `selectedRange`, `selectedText`, `rowCount`, `columnCount`, `index`, `selected`, `disclosing`, `disclosureLevel`), targeted UTF-16 text-slice reads via `macuse_observe` `textRange` (`AXStringForRange`, never reading secure fields), and Rung-1 actions `set_selected_range`, `select_rows`, and `set_disclosing` with readback verification (MAC-215).
-- Wait for child sheets, popovers, menu bar extras, Dock items, notifications, and open menus with `macuse_wait`. Known refs are checked directly; incomplete searches report `observation.truncated` on timeout (MAC-219).
-- Use global top-left coordinates for display bounds, show Accessibility identifiers, disabled controls, menu shortcuts and Dock URLs in observation text, and restore the clipboard on helper disconnect during a paste if it still owns the temporary contents (MAC-218).
-- Launch `MacuseHelper.app` from a stable path so Swift rebuilds no longer change the bundle URL used for ScreenCaptureKit approval. The helper also declares why it captures the screen in `Info.plist`. The two-window fixture skips screenshots and OCR unless you pass `--with-capture` (MAC-217).
-- Window and element waits now recheck on supported Accessibility notifications, with polling as a fallback (MAC-209).
-- Use `settleMs` to wait for a quiet Accessibility interval before observing a successful action batch (MAC-212).
-- Discover and operate on window-backed `AXSheet` and `AXPopover` surfaces (with `parentWindowId`) and unified non-window Accessibility surfaces via `macuse_observe` scopes `"dock"`, `"notifications"`, and `"menus"` alongside `"extras"` (MAC-210).
-- Fix Gemini requests failing with macuse enabled. The session still requires an observation target and exactly one of `action` or `actions` before dispatch.
-- Select a command by its localized app menu path with `select_menu`, with a focus check for the target window (MAC-204). Menu bar observation includes shortcut metadata when available.
-- Observe menu bar status items with `scope: "extras"` and use a fresh ref to act on the identified item's owner without a window target (MAC-205).
-- Crop screenshots by target-local rectangle or window Accessibility ref, and label window screenshots with current Accessibility refs (MAC-206).
-- Read opt-in browser URL and tab metadata on window observations via `includeBrowserMetadata: true` (`window.browser`, MAC-207).
-- Compare fresh window or app menu bar Accessibility observations with a retained snapshot using `diffFromSnapshotId` (MAC-208). The result reports added, removed, and changed elements and retains the complete new snapshot.
-- Read one clipboard format or replace the clipboard with structured items. Open a URL or local file without requesting activation, or run a named macOS shortcut (MAC-211). Paste now refuses to clear a clipboard it cannot back up.
+- Start using Macuse in Pi without a setup step. To grant access in advance or connect a browser, run `/macuse-setup` and choose Mac apps, screenshots and OCR, Chrome, Brave or Safari (MAC-256).
+- Load the Macuse extension once per Chrome or Brave profile. After `pi update git:github.com/fitchmultz/macuse`, restart Pi. Macuse refreshes the extension files the next time it looks for or uses a linked browser. To apply changes immediately in an open profile, click Reload on the browser’s extensions page (MAC-256).
+- Macuse installs and verifies the signed, notarized Macuse Helper on first native use and updates it when the package includes a new helper release. Native automation requires Apple Silicon. Only source builds need Xcode Command Line Tools and local signing (MAC-243, PEA-243).
+- Pi, Antigravity, CLI and MCP clients request Accessibility, Screen Recording and per-browser Automation access only as needed. Installation and permission checks don’t prompt you. The helper keeps the same location across builds so macOS can remember Screen Recording approval (MAC-242, MAC-217).
+- Read pages, fill forms and click controls in a specific signed-in tab without selecting it. Linked Chrome and Brave profiles also let you open inactive tabs, navigate and close inactive tabs. Safari can use Apple Events instead of an extension. Sites can still move focus (MAC-254).
+- Macuse can read a window’s URL and tab details on request. For browser controls outside the page, the guide explains how to use a temporary browser window (MAC-207, MAC-226).
+- Target an open document by name without listing windows first, for example `app: "TextEdit", windowTitle: "Report.txt"`. Macuse waits for the app and window, then follows that window even if its title changes. After a tab switch, you can still target a previously seen document by title or ID if it remains accessible (MAC-249, MAC-250).
+- Click or edit inactive controls through Accessibility when the app supports it. `userFocusChanged` reports changes to the foreground app, window or keyboard target separately from changes inside the background app.
+- Tile a window on a chosen display, center it or fill the usable area. Macuse reports the resulting size and position so you can check whether the app honored the request (MAC-253).
+- Find controls by role or label as each step runs, even in a sheet or popover opened by the previous step. Use `within` to pick a repeated control and verify the result in the same row or group (MAC-251).
+- Filter table rows, read full cells in selected columns and select rows by name, position or both. Offscreen rows work when the app exposes them through Accessibility. Omit `ref` when the window has a single outer table or outline (MAC-251, MAC-253).
+- Inspect text selections, row counts and outline levels. Macuse checks the result after changing a selection or expanding or collapsing an outline row (MAC-215).
+- Read a nonsecure field’s full text, selection or a range. Find a phrase, select one occurrence or replace one or all matches without calculating offsets. In Pi, a single codemode script can transform text and verify it in another app without keystrokes or the clipboard (MAC-215, MAC-250, MAC-253).
+- Click a visible label such as `ref: { ocr: "Continue" }` even if the app exposes no Accessibility control. Macuse looks for a unique match at each step, so the label can move. This requires Screen Recording (MAC-248).
+- Drag between labels and check the result by row or column. For example, move a card from Queue to Ready and wait for its title under Ready. Drags and scrolls also support modifier keys (MAC-252).
+- List visible windows even when Accessibility fails for an app. The error appears in `unavailable`. To capture a window marked `axAccessible: false`, pass its exact `windowId`, `includeAx: false` and `screenshot: true` or `ocr: true`. Include titled windows on other Spaces with `includeOffSpace: true` (MAC-244).
+- Crop a screenshot to a rectangle or an Accessibility element, or label controls with their current references. Each screenshot captures fresh pixels, even when Macuse reuses window details (MAC-206).
+- Saving an observation or action result to an image path requests a screenshot automatically. Relative paths start in Pi’s current directory. Macuse checks image settings before acting and saves no screenshot if a wait times out.
+- Pi restores full-resolution screenshots on later turns in file-backed sessions, including images sent with captions, without reordering signed Responses history.
+- Compare a window or app menu bar with an earlier snapshot using `diffFromSnapshotId`. Macuse reports added, removed and changed controls and keeps the complete new snapshot (MAC-208).
+- Inspect sheets, popovers, Dock items, notifications, app menus and menu bar extras. Macuse identifies the parent window of a sheet or popover and can act on a menu bar extra without a window ID (MAC-210, MAC-205).
+- Choose an app command by its localized menu path with `select_menu`. Macuse checks the target window’s focus and finds open button menus even when another control has keyboard focus (MAC-204).
+- Display coordinates now share a top-left origin across screens. Observations show Accessibility identifiers, disabled controls, menu shortcuts and Dock URLs when available (MAC-218).
+- Work in system file pickers through Accessibility and wait on specific controls in the background. Pointer actions return `unsupported_action`, and typing requires verified keyboard focus in the foreground (MAC-220).
+- Wait for sheets, popovers, menu bar extras, Dock items, notifications and open menus. Macuse checks known references directly and flags incomplete searches with `observation.truncated` on timeout (MAC-219).
+- Window and control waits respond to Accessibility notifications when available and poll otherwise. `ui_changed` also detects focus entering or leaving an observed control (MAC-209).
+- Wait for a condition between actions in one batch. A timeout stops the remaining steps without undoing completed work. Use `settleMs` to wait for Accessibility changes to stop before inspecting the result (MAC-250, MAC-212).
+- List and inspect windows while a wait runs. Independent reads of text, values and table rows can run together; actions that change the app still run in order (MAC-240, MAC-253).
+- Results distinguish actions sent to the app from steps that never ran, even in partial batches. A failed follow-up observation is reported separately. If the helper’s reply is lost, the outcome is unknown.
+- Read one clipboard format or write several items. Paste leaves the clipboard alone if Macuse can’t back it up. If the helper disconnects, Macuse restores the original contents only if it still owns the temporary clipboard (MAC-211, MAC-218).
+- Open a URL or local file without asking the app to come forward, or run a macOS shortcut by name (MAC-211).
+- Record a demonstration to private local files with `macuse_record_start`, `macuse_record_status` and `macuse_record_stop`. Macuse uses Accessibility without recording video, redacts detected secure input and stops after at most 30 minutes. When possible, it attributes pointer events to the app under the pointer (MAC-214).
+- The legacy Codex/Sky runtime and its Record & Replay (`event_stream_*`) and Computer History (`computer_history_*`) tools are no longer available (MAC-214).
+- Invalid tool inputs now produce shorter errors that identify the field to fix. Gemini requests work with Macuse enabled.
+- Pi starts faster on hosts that load TypeScript directly. Fitch Pi keeps `tool_search` off when you reload or restore a session that had it disabled (MAC-241, PIF-362).
 
 ## 1.0.0
 

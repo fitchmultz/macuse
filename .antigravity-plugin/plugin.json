@@ -3,12 +3,12 @@
   "name": "macuse",
   "displayName": "macuse",
   "version": "1.0.0",
-  "description": "Native macOS desktop automation for coding agents without moving the cursor.",
+  "description": "Coding agents can read and control Mac apps and signed-in browser tabs. Macuse works in the background when possible.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "List open macOS apps and windows with macuse without stealing focus",
-    "Inspect a background macOS app window with macuse Accessibility",
-    "Check macuse Accessibility and Screen Recording permissions"
+    "Which apps and windows are open on my Mac?",
+    "Summarize the page in my inactive browser tab without switching to it.",
+    "Check whether Macuse has Accessibility and Screen Recording access."
   ],
   "author": {
     "name": "Mitch Fultz",
