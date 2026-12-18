@@ -34,6 +34,10 @@ const pages = new Map([
       <label for="filter">Report filter</label><input id="filter">
       <label><input type="checkbox" id="archive"> Include archived</label>
       <select aria-label="Order"><option>Recent</option><option value="az">Alphabetical</option></select>
+      <select id="choices" multiple aria-label="Choices">
+        <option selected>A</option><option>B</option><option selected>C</option>
+      </select>
+      <button id="inspect">Inspect choices</button>
       <button disabled>Publish</button>
       <button style="display:none">Refresh</button>
       <button id="refresh">Refresh</button>
@@ -46,6 +50,13 @@ const pages = new Map([
     </aside>
     <script>
       record("loaded");
+      const choices = document.getElementById("choices");
+      function selected() {
+        return Array.from(choices.selectedOptions, (option) => option.value).join("");
+      }
+      document.getElementById("inspect").addEventListener("click", () => {
+        record("selected:" + selected());
+      });
       // A regression must register as a click without actually stealing the active tab.
       document.getElementById("blank").addEventListener("click", (event) => {
         event.preventDefault();
@@ -60,12 +71,17 @@ const pages = new Map([
         set(value) { tracked = value; native.set.call(this, value); }
       });
       document.addEventListener("input", ({target}) => {
+        if (target === choices) record("input:" + selected());
         if (target === field && tracked !== field.value) {
           tracked = field.value;
           record("input:" + tracked);
         }
       });
       document.addEventListener("change", ({target}) => {
+        if (target === choices) {
+          record("change:" + selected());
+          return;
+        }
         record("change:" + (target.type === "checkbox" ? target.checked : target.value));
       });
       document.querySelector("main").addEventListener("click", ({target}) => {
@@ -160,6 +176,20 @@ async function checkLinksAndRows(act, url) {
   await act({ type: "page_wait", url: "#same-tab" });
 }
 
+/** @param {ReturnType<typeof inTab>} act */
+async function checkMultipleSelection(act) {
+  const select = { type: "page_select", target: { role: "listbox", name: "Choices" } };
+  const inspect = { type: "page_click", target: { css: "#inspect" } };
+  const unchangedChoice = await act({ ...select, value: "C" });
+  assert.equal(unchangedChoice.dispatched, false);
+  assert.equal(unchangedChoice.verified, true);
+  await act(inspect);
+  const added = await act({ ...select, value: "B" });
+  assert.equal(added.dispatched, true);
+  assert.equal(added.verified, true);
+  await act(inspect);
+}
+
 /** @param {ReturnType<typeof inTab>} act @param {string} url */
 async function checkControls(act, url) {
   const ref = await checkReads(act);
@@ -179,6 +209,7 @@ async function checkControls(act, url) {
     value: "Alphabetical",
   });
   assert.equal(order.verified, true);
+  await checkMultipleSelection(act);
   await act({ type: "page_click", target: { role: "button", name: "Publish" } }, /disabled/i);
   await act({ type: "page_click", target: { ref } });
   await act({ type: "page_click", target: { ref } }, /stale|expired|detached/i);
@@ -190,7 +221,8 @@ async function checkControls(act, url) {
   const log = await act({ type: "page_read", format: "text", css: "#events" });
   assert.equal(
     log.text,
-    "ready loaded input:Résumé change:Résumé change:true change:az refresh nested",
+    "ready loaded input:Résumé change:Résumé change:true change:az " +
+      "selected:AC input:ABC change:ABC selected:ABC refresh nested",
   );
 }
 
