@@ -644,8 +644,16 @@ nodeTest(
   },
 );
 
+nodeTest("action cards preserve refusal evidence without a provider error flag", () => {
+  for (const macuse of [{ outcome: "not_dispatched" }, { dispatched: false }]) {
+    const card = renderCard("macuse_act", {}, { content: [], details: { macuse }, isError: false });
+    assert.match(card, /✗ refused \(not dispatched\)/u);
+    assert.doesNotMatch(card, /✓ completed/u);
+  }
+});
+
 nodeTest("action cards summarize text reads and wait matches without previewing values", () => {
-  const text = "private value".repeat(100);
+  const text = "private value🦊".repeat(100);
   const conditions = [
     { kind: "element_present", text },
     { kind: "element_absent", text },
@@ -660,7 +668,7 @@ nodeTest("action cards summarize text reads and wait matches without previewing 
     matchedIndex: 0,
   };
   for (const [action, step, call, receipt] of /** @type {const} */ ([
-    [{ type: "read_text", ref: "e4" }, read, /read_text e4/u, /read_text \(1300 chars\)/u],
+    [{ type: "read_text", ref: "e4" }, read, /read_text e4/u, /read_text \(1500 chars\)/u],
     [
       { type: "wait", condition: { kind: "anyOf", conditions } },
       wait,
@@ -686,6 +694,7 @@ nodeTest("action cards summarize text reads and wait matches without previewing 
     );
     assert.match(card, call);
     assert.match(card, receipt);
+    assert.match(card, /✓ completed/u);
     assert.doesNotMatch(card, /private value|refused/u);
   }
 });
@@ -712,7 +721,7 @@ nodeTest("a timed-out wait does not imply a refused batch or undo earlier dispat
     assert.match(card, /✗ failed/u);
     assert.match(card, /wait timed out · 500 ms/u);
     assert.doesNotMatch(card, /refused|not dispatched/u);
-    assert.equal(card.includes("action dispatched"), dispatched);
+    assert.equal(card.includes("failed after action was dispatched"), dispatched);
   }
 });
 

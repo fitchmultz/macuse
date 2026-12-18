@@ -270,21 +270,14 @@ const matchedConditionLabel = (meta: Evidence): string => {
     : `✓ condition met · matched #${matchedIndex} (${kind})`;
 };
 
-const failureLabel = (meta: Evidence): string => {
+const failureLabel = (meta: Evidence, notDispatched: boolean): string => {
   if (meta.dispatched === true) {
-    return "✗ failed · action dispatched";
+    return "✗ failed after action was dispatched";
   }
   const first = arrayField(meta, "steps")[0];
-  if (
-    (numberField(meta, "completedCount") ?? 0) > 0 ||
-    (isRecord(first) && first.timedOut === true)
-  ) {
-    return "✗ failed";
-  }
-  return meta.outcome === "not_dispatched" ||
-    (meta.dispatched === false && meta.completedCount === undefined)
-    ? "✗ refused (not dispatched)"
-    : "✗ failed";
+  const started =
+    (numberField(meta, "completedCount") ?? 0) > 0 || (isRecord(first) && first.timedOut === true);
+  return notDispatched && !started ? "✗ refused (not dispatched)" : "✗ failed";
 };
 
 const resultStatus = (meta: Evidence, theme: Theme, isError: boolean): string => {
@@ -292,8 +285,11 @@ const resultStatus = (meta: Evidence, theme: Theme, isError: boolean): string =>
   if (outcome === "unknown") {
     return theme.fg("warning", "? unknown outcome");
   }
-  if (isError) {
-    return theme.fg("error", failureLabel(meta));
+  const notDispatched =
+    outcome === "not_dispatched" ||
+    (meta.dispatched === false && meta.completedCount === undefined);
+  if (isError || notDispatched) {
+    return theme.fg("error", failureLabel(meta, notDispatched));
   }
   if (booleanField(meta, "matched") === false) {
     const tag = truncationTag(recordField(meta, "observation"));
