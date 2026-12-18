@@ -8,7 +8,7 @@
     {
       "id": "named-row-selection",
       "prompt": "In window 418's only table, select the row named Staging and tell me what's in rows 21 through 30, counting from one. Don't scroll or interrupt my typing.",
-      "expected_output": "Use one macuse_act batch with allowFocus false and a live AXTable ref. Use select_rows with rowRefs: [{ text: 'Staging' }], then read_rows with start 20 and count 10. Check success and userFocusChanged, report the returned cells with headers when available. Don't guess among duplicate names, pass a name as a snapshot ref, or assume unexposed rows can be read."
+      "expected_output": "Use one macuse_act batch with allowFocus false. Omit ref on both actions because the window has one table. Use select_rows with rowRefs: [{ text: 'Staging' }], then read_rows with start 20 and count 10. Check success and userFocusChanged, report the returned cells with headers when available. Don't guess among duplicate names, pass a name as a snapshot ref, or assume unexposed rows can be read."
     },
     {
       "id": "named-document-edit",
