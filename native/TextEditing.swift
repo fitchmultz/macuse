@@ -25,8 +25,8 @@ enum TextRead: Equatable {
   init(_ kind: String, _ action: Object) throws {
     if kind == "find_text" {
       self = .find(try literal(action, "text"))
-    } else if action["selectionOnly"] != nil {
-      guard try action.flag("selectionOnly"), action["range"] == nil else {
+    } else if try action.flag("selectionOnly") {
+      guard action["range"] == nil else {
         throw RPCError(.invalidArgument, "Use selectionOnly: true or range, not both.")
       }
       self = .selection

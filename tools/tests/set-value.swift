@@ -107,8 +107,11 @@ enum SetValueTest {
     attrs.merge([kAXSelectedTextAttribute], ["only this" as CFString])
     let selected = try query("read_text", ["selectionOnly": true])
     precondition(selected["text"] as? String == "only this")
-    attrs.merge([kAXValueAttribute], ["a🦊e\u{301}👨‍👧\r\nababa" as CFString])
-    let part = try query("read_text", ["range": ["location": 1, "length": 4]])
+    let value = "a🦊e\u{301}👨‍👧\r\nababa"
+    attrs.merge([kAXValueAttribute], [value as CFString])
+    let full = try query("read_text", ["selectionOnly": false])
+    precondition(sameValue(full["text"], value))
+    let part = try query("read_text", ["selectionOnly": false, "range": ["location": 1, "length": 4]])
     precondition(sameValue(part["text"], "🦊e\u{301}"))
     let empty = try query("read_text", ["range": ["location": 17, "length": 0]])
     precondition(empty["text"] as? String == "")
@@ -192,7 +195,7 @@ enum SetValueTest {
   @MainActor private static func checkTextOccurrences() async throws {
     let invalid: [(String, Object)] = [
       ("read_text", ["selectionOnly": true, "range": ["location": 0, "length": 1]]),
-      ("read_text", ["selectionOnly": false]),
+      ("read_text", ["selectionOnly": "false"]),
       ("read_text", ["range": ["location": -1, "length": 1]]),
       ("read_text", ["range": ["location": 1, "length": Int.max]]),
       ("find_text", ["text": ""]),

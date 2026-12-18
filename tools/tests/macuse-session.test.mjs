@@ -413,6 +413,8 @@ nodeTest("text reads and targeted edits preserve UTF-16 ranges and occurrences",
   assert.deepEqual(calls, [{ method: "act", params: { ...actionDefaults, ...input } }]);
   for (const action of [
     { ...read, range: { location: 0, length: 0 } },
+    { ...read, selectionOnly: false },
+    { ...read, selectionOnly: false, range: ranges[0] },
     { ...select, text: " " },
     { ...select, occurrence: "last" },
     { ...replace, occurrence: 1 },
@@ -430,7 +432,7 @@ nodeTest("invalid text reads and occurrences refuse the entire batch before disp
   const replace = { type: "replace_text", ref: "e2", oldText: ".", newText: "!" };
   for (const invalid of [
     { ...read, selectionOnly: true, range: { location: 0, length: 1 } },
-    { ...read, selectionOnly: false },
+    { ...read, selectionOnly: "false" },
     { ...read, range: { length: 1 } },
     { ...read, range: { location: -1, length: 2 } },
     { ...read, range: { location: 1.5, length: 1 } },
