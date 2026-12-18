@@ -92,6 +92,10 @@ enum WaitConditionsTest {
     let query = parsed.branches[0].predicate.ocr
     precondition(query?.text == "Card" && query?.mode == .exact)
     precondition(query?.sameRowAs == "Staging" && query?.sameColumnAs == "Ready")
+    for value: Any in ["true", "Text", 1] {
+      expectInvalidArg({ _ = try parsed.validateCaptureArgs(["ocr": value]) }, "Invalid ocr mode")
+      expectInvalidArg({ _ = try ActObservePlan(["ocrAfter": value]) }, "Invalid ocrAfter mode")
+    }
     let prefix = try ParsedWaitCondition(["kind": "ocr_absent", "text": "Ca", "matchMode": "prefix"])
     precondition(prefix.branches[0].predicate.ocr?.mode == .prefix)
     for field in ["snapshotId", "ref", "role", "title", "value", "within", "childRole", "ocr"] {
@@ -276,6 +280,25 @@ enum WaitConditionsTest {
       store, barrier: RPCQueue.Barrier(), readOCR: { _, _ in OCRPage(lines: after) },
       resolveWindow: { _, _, _ in window })
     checkEvidence(duplicate, count: 3)
+
+    // The visual winner has already released its pixels. Deliver every line
+    // from that same probe, even when the matching branch established absence.
+    for (index, lines) in [before, after].enumerated() {
+      var reads = 0
+      let text = try await waitFor(
+        ["windowId": 7, "condition": either, "ocr": "text"],
+        store, barrier: RPCQueue.Barrier(), readOCR: { _, options in
+          let request = try CaptureRequest(options)
+          precondition(!request.image)
+          reads += 1
+          return OCRPage(lines: lines)
+        }, resolveWindow: { _, _, _ in window })
+      let evidence = text["observation"] as! Object
+      precondition(reads == 1 && text["matchedIndex"] as? Int == index)
+      precondition(text["screenshot"] == nil && evidence["screenshot"] == nil)
+      precondition(evidence["ocrMatchCount"] as? Int == index)
+      precondition(CFEqual(evidence["ocr"] as! CFArray, lines.map(\.json) as CFArray))
+    }
 
     let bitmap = CGContext(
       data: nil, width: 400, height: 300, bitsPerComponent: 8, bytesPerRow: 0,
@@ -1012,6 +1035,9 @@ enum WaitConditionsTest {
     expectInvalidArg(
       { _ = try absentAnyOf.validateCaptureArgs(["ocr": true]) },
       "anyOf containing window_absent with ocr")
+    expectInvalidArg(
+      { _ = try absentAnyOf.validateCaptureArgs(["ocr": "text"]) },
+      "anyOf containing window_absent with text-only OCR")
     expectInvalidArg(
       { _ = try absentAnyOf.validateCaptureArgs(["saveImagePath": "out.png"]) },
       "anyOf containing window_absent with saveImagePath")

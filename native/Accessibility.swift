@@ -794,7 +794,7 @@ struct PendingObservation {
   mutating func attachScreenshot(_ image: Object) {
     var screenshot = image
     fields["ocr"] = screenshot.removeValue(forKey: "ocr")
-    fields["screenshot"] = screenshot
+    fields["screenshot"] = screenshot.isEmpty ? nil : screenshot
   }
 
   func retain(in store: SnapshotStore) throws -> Object {
@@ -1166,9 +1166,8 @@ struct ParsedWaitCondition {
     if let savePath, savePath.isEmpty {
       throw RPCError(.invalidArgument, "saveImagePath must be non-empty.")
     }
-    if containsWindowAbsent,
-      try p.flag("screenshot") || p.flag("ocr") || savePath != nil
-    {
+    let capture = try CaptureRequest(p)
+    if containsWindowAbsent && capture.requested {
       let subject =
         isAnyOf
         ? "condition.kind: \"anyOf\" containing \"window_absent\""
@@ -2167,7 +2166,7 @@ struct SurfaceObservation {
   func observationWithCapture(_ p: Object) async throws -> PendingObservation {
     var result = try p.flag("includeAx", true) ? observation.withAXText()
       : PendingObservation(fields: ["scope": snapshot.scope.rawValue], snapshot: nil)
-    if try p.flag("screenshot") || p.flag("ocr") || p["saveImagePath"] != nil {
+    if try CaptureRequest(p).requested {
       let frame = try await AXWorker.run {
         guard let frame = screenFrame else {
           try Task.checkCancellation()
@@ -3288,12 +3287,11 @@ private let topLevelScreenshotKeys = [
 struct ActObservePlan {
   let options: Object
   let observeAfter: Bool
-  let screenshotAfter: Bool
-  let ocrAfter: Bool
+  let capture: CaptureRequest
   let includeBrowserMetadata: Bool
   let enableManualAX: Bool
   let annotate: Bool
-  var captureAfter: Bool { observeAfter || screenshotAfter || ocrAfter || includeBrowserMetadata }
+  var captureAfter: Bool { observeAfter || capture.requested || includeBrowserMetadata }
   var referencesRetainedSnapshot: Bool {
     options["diffFromSnapshotId"] != nil || options["rootRef"] != nil
       || options["cropRef"] != nil || options["textRange"] != nil
@@ -3318,8 +3316,6 @@ struct ActObservePlan {
     let browserOpt = try parsedOptions.flag("includeBrowserMetadata")
     let manualAXOpt = try parsedOptions.flag("enableManualAX")
     let hasAx = axObserveOptionKeys.contains(where: { parsedOptions[$0] != nil }) || annotateOpt
-    let hasImage =
-      parsedOptions["cropRef"] != nil || parsedOptions["cropRect"] != nil || annotateOpt
     let explicitObserveAfter = p["observeAfter"] != nil ? try p.flag("observeAfter") : nil
     if hasAx && explicitObserveAfter == false {
       throw RPCError(
@@ -3331,8 +3327,7 @@ struct ActObservePlan {
     includeBrowserMetadata = browserOpt
     enableManualAX = manualAXOpt
     observeAfter = explicitObserveAfter ?? hasAx
-    screenshotAfter = try p.flag("screenshotAfter") || hasImage
-    ocrAfter = try p.flag("ocrAfter")
+    capture = try CaptureRequest(p, afterAction: parsedOptions)
   }
 
   func targetsDisplay(_ target: Object) -> Bool {
@@ -3372,8 +3367,8 @@ struct ActObservePlan {
       if let value = p[key] { obs[key] = value }
     }
     obs["includeAx"] = observeAfter && obs["displayId"] == nil
-    obs["screenshot"] = screenshotAfter
-    obs["ocr"] = ocrAfter
+    obs["screenshot"] = capture.image
+    obs["ocr"] = p["ocrAfter"] ?? false
     return obs
   }
 

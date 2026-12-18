@@ -803,6 +803,17 @@ import Carbon.HIToolbox
         topParams: p, target: ["displayId": 42, "windowId": 1], surface: nil, priorWindow: nil)
       precondition(pinned["scope"] as? String == "window" && pinned["displayId"] == nil)
     }
+    let crop = ["cropRect": ["x": 10, "y": 20, "width": 300, "height": 100]]
+    for screenshot in [false, true] {
+      let p: Object = [
+        "displayId": 42, "ocrAfter": "text", "observeOptions": crop, "screenshotAfter": screenshot,
+      ]
+      let plan = try ActObservePlan(p)
+      let obs = plan.buildObserveParams(topParams: p, target: p, surface: nil, priorWindow: nil)
+      precondition(plan.captureAfter && obs["scope"] as? String == "display")
+      precondition(obs["ocr"] as? String == "text" && obs["screenshot"] as? Bool == screenshot)
+      precondition(obs["includeAx"] as? Bool == false && obs["cropRect"] != nil)
+    }
   }
 
   private static func checkShortcutCancellation() async throws {

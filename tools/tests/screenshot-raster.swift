@@ -195,18 +195,30 @@ import ImageIO
     precondition(exported["frame"] as! [String: CGFloat] == line.frame.json as! [String: CGFloat])
     let imageOnly = try await page.result(["maxImageDimension": 32])
     precondition(imageOnly["ocr"] == nil && imageOnly["sha256"] as! String == thumbnail["sha256"] as! String)
+    for option: Object in [["screenshot": true], ["saveImagePath": "out.jpg"]] {
+      var request = option
+      request["ocr"] = "text"
+      request["maxImageDimension"] = 32
+      let requested = try await page.result(request)
+      precondition(requested["sha256"] as! String == thumbnail["sha256"] as! String)
+      precondition(CFEqual(requested["ocr"] as! CFArray, lines as CFArray))
+    }
   }
 
   static func testMarksAndOCR() async throws {
     let context = canvas(760, 480)
     context.setFillColor(CGColor.white)
     context.fill(CGRect(x: 0, y: 0, width: 760, height: 480))
+    draw("Outside Crop", in: context, x: 40, y: 400)
     draw("Window Sample", in: context, x: 230, y: 210)
     let raster = ScreenshotRaster(
       image: context.makeImage()!, logicalRect: CGRect(x: 0, y: 0, width: 380, height: 240))
     let crop = CGRect(x: 100, y: 100, width: 210, height: 100)
     let options: Object = ["screenshotFormat": "png", "ocr": true]
     let clean = try await raster.result(options, crop: crop, maxDimension: 315, marks: nil)
+    let textOnly = try await raster.result(
+      ["ocr": "text", "screenshot": false], crop: crop, maxDimension: 315, marks: nil)
+    precondition(Set(textOnly.keys) == ["ocr"])
     let anchor = CGRect(x: 110, y: 120, width: 36, height: 20)
     let marks = [
       ScreenshotMark(ref: "e1234", frame: anchor),
@@ -214,7 +226,9 @@ import ImageIO
       ScreenshotMark(ref: "e3", frame: CGRect(x: 0, y: 0, width: 5, height: 5)),
       ScreenshotMark(ref: "e4", frame: CGRect(x: 308, y: 110, width: 5, height: 5)),
     ]
-    let marked = try await raster.result(options, crop: crop, maxDimension: 315, marks: marks)
+    let marked = try await raster.result(
+      ["screenshotFormat": "png", "ocr": "text", "annotate": true],
+      crop: crop, maxDimension: 315, marks: marks)
     precondition(marked["marksDrawn"] as! Int == 1 && marked["marksOmitted"] as! Int == 3)
     precondition(clean["marksDrawn"] == nil && clean["marksOmitted"] == nil)
     let cleanImage = decode(clean)
@@ -230,9 +244,10 @@ import ImageIO
     let firstOnly = try await raster.result(
       ["format": "png"], crop: crop, maxDimension: 315, marks: [marks[0]])
     precondition(firstOnly["sha256"] as! String == fused["sha256"] as! String)
-    for result in [clean, marked] {
+    for result in [clean, marked, textOnly] {
       let ocr = result["ocr"] as! [Object]
       precondition(ocr.count == 1 && ocr[0]["text"] as? String == "Window Sample")
+      precondition(ocr[0]["confidence"] is Float)
       let frame = ocr[0]["frame"] as! [String: CGFloat]
       let center = ocr[0]["center"] as! [String: CGFloat]
       precondition((110...120).contains(frame["x"]!) && (116...126).contains(frame["y"]!))

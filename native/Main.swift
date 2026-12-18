@@ -43,8 +43,7 @@ import Darwin
   let prior = try windowReferenceSnapshot(p, store, baseline: baseline)
   let includeAx = try p.flag("includeAx", true)
   let annotate = geometry?.annotate == true
-  let wantScreenshot = try geometry?.cropRect != nil || geometry?.cropRef != nil || annotate
-    || p.flag("screenshot") || p.flag("ocr")
+  let wantScreenshot = try CaptureRequest(p).requested
   if scope == "window", p["windowId"] != nil, !includeAx, wantScreenshot,
     !includeBrowserMetadata, !annotate, pinned == nil, prior == nil, baseline == nil,
     textRange == nil, p["snapshotId"] == nil

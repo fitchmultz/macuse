@@ -299,7 +299,7 @@ func surfaceWaitProbe(
     if let visitedCount = winner.match.visitedCount {
       probe.observation["visitedCount"] = visitedCount
     }
-    if try scanParams.flag("includeAx", true) || scanParams.flag("screenshot") || scanParams.flag("ocr") {
+    if try scanParams.flag("includeAx", true) || CaptureRequest(scanParams).requested {
       var observeParams = scanParams
       var reuseScan = scan
       if let ownerPid = winner.refOwnerPid, (scope == .extras || scope == .menus),
@@ -792,7 +792,7 @@ struct WindowWaitState {
       probe.observation["ocrMatchCount"] = hits.count
       if hits.count == 1 { probe.observation["ocrMatch"] = hits[0].json }
     }
-    let capture = try target.flag("screenshot") || target.flag("ocr")
+    let capture = try CaptureRequest(target).requested
     // Only a visual winner proves what was in that frame. An AX winner after
     // an OCR miss still needs its own fresh post-match observation.
     if let window = win.window, let pending = win.change {
@@ -1203,7 +1203,7 @@ private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 
           throw CancellationError()
         } catch { probe.observation["error"] = errorFor(error).json }
       case .change(let window, var pending):
-        if try target.flag("screenshot") || target.flag("ocr") {
+        if try CaptureRequest(target).requested {
           do {
             pending.attachScreenshot(try await screenshot(target, window))
           } catch is CancellationError {
