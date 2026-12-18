@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { hash } from "node:crypto";
+import { once } from "node:events";
 import {
   copyFile,
   mkdir,
@@ -12,7 +13,6 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
 import { promisify } from "node:util";
@@ -37,6 +37,7 @@ async function checkout(home, revision) {
     "browser/manifest.json",
     "browser/worker.js",
     "browser/page.js",
+    "tools/macuse-browser-host.mjs",
     "lib/browser-wire.mjs",
     "lib/guards.mjs",
   ]) {
@@ -45,19 +46,13 @@ async function checkout(home, revision) {
     await writeFile(join(root, file), contents);
     files.set(file, contents);
   }
-  await writeFile(
-    join(root, "tools/macuse-browser-host.mjs"),
-    `import "../lib/browser-wire.mjs";
-     import "../lib/guards.mjs";
-     process.stdout.write(JSON.stringify({ argv: process.argv, revision: ${revision} }));\n`,
-  );
   return { root, files };
 }
 
 nodeTest(
   "browser install survives checkout replacement and refreshes the extension and host in place",
   async (t) => {
-    const home = await realpath(await mkdtemp(join(tmpdir(), "Macuse's $home-")));
+    const home = await realpath(await mkdtemp("/tmp/Macuse's $home-"));
     t.after(() => rm(home, { recursive: true, force: true }));
     const env = { HOME: home, PATH: "" };
     const manifest = /** @type {unknown} */ (
@@ -74,7 +69,7 @@ nodeTest(
     const support = join(home, "Library/Application Support");
     const directory = join(support, "macuse");
     const launcher = join(directory, "macuse-browser-host");
-    const host = join(directory, "tools/macuse-browser-host.mjs");
+    const links = join(directory, "links");
     for (const revision of [1, 2]) {
       const { root, files } = await checkout(home, revision);
       const cli = join(root, "tools/macuse.mjs");
@@ -85,11 +80,20 @@ nodeTest(
       for (const [file, contents] of files) {
         assert.equal(await readFile(join(directory, file), "utf8"), contents, file);
       }
-      const result = await exec(launcher, [origin], { env });
-      assert.deepEqual(JSON.parse(result.stdout), {
-        argv: [process.execPath, host, origin],
-        revision,
-      });
+      assert.ok((await readFile(launcher, "utf8")).includes(process.execPath));
+      const child = spawn(launcher, [origin], { env, timeout: 5_000 });
+      await once(child, "spawn");
+      const closed = once(child, "close");
+      try {
+        await t.waitFor(async () => {
+          const entries = await readdir(links, { withFileTypes: true });
+          assert.ok(entries.some((entry) => entry.isSocket() && entry.name.endsWith(".sock")));
+        });
+      } finally {
+        child.stdin.end();
+        assert.deepEqual(await closed, [0, null]);
+      }
+      assert.deepEqual(await readdir(links), []);
     }
     for (const browser of ["Google/Chrome", "BraveSoftware/Brave-Browser"]) {
       assert.deepEqual(await readdir(join(support, browser)), ["NativeMessagingHosts"]);
