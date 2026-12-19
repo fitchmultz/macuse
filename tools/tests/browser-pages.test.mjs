@@ -308,6 +308,38 @@ for (const cause of ["caller cancellation", "batch deadline"]) {
   });
 }
 
+nodeTest("only Chromium's off-screen refusal points to linked background tabs", async () => {
+  const { session, nativeClient } = fixture();
+  const reason = "Chromium scripting requires an on-screen standard window.";
+  for (const message of [reason, "The tab's document changed. Read the tab again."]) {
+    nativeClient.call = async () => {
+      throw new NativeRpcError("target_changed", message);
+    };
+    const { content, structuredContent: result } = await session.callTool("macuse_act", {
+      ...pinned,
+      action: read,
+      allowFocus: false,
+    });
+    assert.partialDeepStrictEqual(result, {
+      isError: true,
+      outcome: "not_dispatched",
+      error: { code: "target_changed" },
+      steps: [{ type: "page_read", status: "refused", dispatched: false }],
+    });
+    if (message !== reason) {
+      assert.equal(result.error?.message, message);
+      continue;
+    }
+    assert.ok(result.error);
+    const hint = result.error.message;
+    assert.ok(hint.startsWith(reason));
+    assert.match(hint, /macuse_list.*browsers\[\].*browserId.*tabId/u);
+    assert.match(hint, /\/macuse-setup/u);
+    assert.match(hint, /activate.*unminimize.*AppleScript.*navigate_url/u);
+    assert.deepEqual(content[0], { type: "text", text: hint });
+  }
+});
+
 nodeTest("lost and malformed replies after a mutation never replay or continue", async () => {
   for (const lost of [false, true]) {
     const { session, document, nativeClient, calls } = fixture();

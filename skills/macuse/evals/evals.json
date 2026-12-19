@@ -3,7 +3,17 @@
     {
       "id": "linked-background-filter",
       "prompt": "In the Jobs tab of my linked work Brave profile, filter by Staging, click Apply and tell me which builds failed. The heading should change to ‘Showing Staging’. Keep my active tab and typing as they are.",
-      "expected_output": "Use macuse_list with includeBrowserTabs true and query Jobs. Resolve one matching linked browserId and tabId, clarifying if needed. Inspect controls if unclear. Use macuse_act on those IDs with page_fill, page_click, page_wait for Showing Staging, then page_read rows. Verify completion and inspect available browser and focus evidence. Report failed builds only. No tab switch, native keyboard, profile copy or new browser."
+      "expected_output": "Use macuse_list with includeBrowserTabs true and query Jobs. Resolve one matching linked browserId and tabId, clarifying if needed. Inspect controls if unclear. Use macuse_act with allowFocus false on those IDs with page_fill, page_click, page_wait for Showing Staging, then page_read rows. Verify completion and inspect available browser and focus evidence. Report failed builds only. No tab switch, native keyboard, profile copy or new browser."
+    },
+    {
+      "id": "minimized-browser-no-link",
+      "prompt": "Brave is minimized. Open https://example.org/ in a new background tab and tell me its title while I keep typing. What if you only find its native window?",
+      "expected_output": "List linked profiles with includeBrowserTabs true, no pid or query. With a unique matching Brave browserId, use allowFocus false and page_open first without tabId, then page_read. If no link, stop and request setup. Don't unminimize, open a native window, navigate_url, open_url, run scripts or activate any app to work around or restore focus."
+    },
+    {
+      "id": "unfocused-game-canvas",
+      "prompt": "Start my local game build at /tmp/Demo.app without interrupting my typing. Click Play on its custom GPU canvas. The background click returned verified false and the screen still says Play. What now?",
+      "expected_output": "Use macuse_act launch_app with allowFocus false, not a GUI binary from bash. Self-activating games need an app-specific unfocused/headless option. The unchanged screen is the post-click check: don't retry or focus. Use the game's headless/IPC harness if available or report focus_required."
     },
     {
       "id": "safari-filtered-index",
