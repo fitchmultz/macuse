@@ -17,4 +17,5 @@ The [Macuse skill](../skills/macuse/SKILL.md) explains how to target an app or a
 - [Find the code and checks for a change](../AGENTS.md).
 - [Build the native helper from source](reference/local-install.md#building-from-source-developers-only).
 - [Review the lint and formatting standards and exceptions](reference/engineering-standard-records.md).
-- [Sign, notarize and publish a helper release](reference/releasing.md).
+- [Sign, notarize and publish MacuseHelper.app](reference/releasing.md#macusehelperapp).
+- [Package, publish and update the Chrome Web Store extension](reference/releasing.md#chrome-web-store-extension).
