@@ -1,0 +1,83 @@
+:root {
+  color-scheme: light dark;
+  color: light-dark(#18181b, #fafafa);
+  background: light-dark(#fff, #18181b);
+  --muted: light-dark(#52525b, #c4c4cc);
+  --accent: light-dark(#0369a1, #7dd3fc);
+}
+body {
+  font:
+    14px/1.45 system-ui,
+    sans-serif;
+  margin: 0;
+  padding: 20px;
+  width: 320px;
+}
+header,
+label,
+div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+h1 {
+  font-size: 21px;
+  letter-spacing: -0.5px;
+  margin: 0 auto 0 8px;
+}
+#connection {
+  border-radius: 20px;
+  padding: 4px 10px;
+  color: var(--muted);
+  background: light-dark(#f4f4f5, #27272a);
+  font-size: 12px;
+  font-weight: 600;
+}
+#connection.connected {
+  color: light-dark(#066044, #86efac);
+  background: light-dark(#dcfce7, #064e3b);
+}
+p {
+  margin: 16px 0;
+}
+section {
+  border: 1px solid light-dark(#d4d4d8, #52525b);
+  border-radius: 14px;
+  padding: 14px;
+}
+label {
+  font-weight: 600;
+  cursor: pointer;
+}
+input {
+  appearance: none;
+  margin: 0;
+  padding: 3px;
+  width: 40px;
+  border-radius: 16px;
+  background: #71717a;
+  cursor: pointer;
+}
+input:checked {
+  background: #0369a1;
+}
+input::before {
+  content: "";
+  display: block;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: white;
+}
+input:checked::before {
+  transform: translateX(16px);
+}
+div,
+footer {
+  font-size: 13px;
+  color: var(--muted);
+  margin-top: 16px;
+}
+#sharing {
+  color: var(--accent);
+}

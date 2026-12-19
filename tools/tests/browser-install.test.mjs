@@ -19,6 +19,7 @@ import {
 import { join } from "node:path";
 import nodeTest from "node:test";
 import { promisify } from "node:util";
+import { browserFiles, extensionIds } from "../../lib/browser-install.mjs";
 import { isObject } from "../../lib/guards.mjs";
 
 const exec = promisify(execFile);
@@ -38,8 +39,8 @@ const linkedRequest = `
 /** @param {string} home @param {number} revision */
 async function checkout(home, revision) {
   const root = await mkdtemp(join(home, ".pi-git-"));
-  for (const folder of ["tools", "lib", "browser"]) {
-    await mkdir(join(root, folder));
+  for (const folder of ["tools", "lib", "browser/icons"]) {
+    await mkdir(join(root, folder), { recursive: true });
   }
   await copyFile(join(repo, "lib/browser-install.mjs"), join(root, "lib/browser-install.mjs"));
   await copyFile(join(repo, "lib/browser-link.mjs"), join(root, "lib/browser-link.mjs"));
@@ -47,18 +48,19 @@ async function checkout(home, revision) {
   await copyFile(join(repo, "tools/macuse.mjs"), join(root, "tools/macuse.mjs"));
   await symlink(join(repo, "lib/tools.mjs"), join(root, "lib/tools.mjs"));
   await symlink(join(repo, "node_modules"), join(root, "node_modules"));
-  /** @type {Map<string, string>} */
+  /** @type {Map<string, Buffer>} */
   const files = new Map();
   for (const file of [
-    "browser/manifest.json",
-    "browser/worker.js",
-    "browser/page.js",
+    ...browserFiles.map((name) => `browser/${name}`),
     "tools/macuse-browser-host.mjs",
     "lib/browser-wire.mjs",
     "lib/guards.mjs",
   ]) {
-    const source = await readFile(join(repo, file), "utf8");
-    const contents = file.endsWith(".json") ? source : `${source}\n// Revision ${revision}\n`;
+    const source = await readFile(join(repo, file));
+    const contents =
+      file.endsWith(".json") || file.endsWith(".png")
+        ? source
+        : Buffer.concat([source, Buffer.from(`\n// Revision ${revision}\n`)]);
     await writeFile(join(root, file), contents);
     files.set(file, contents);
   }
@@ -89,11 +91,27 @@ nodeTest(
     assert.ok(isObject(manifest) && typeof manifest.key === "string");
     assert.deepEqual(manifest.background, { service_worker: "worker.js", type: "module" });
     assert.deepEqual(manifest.host_permissions, ["http://*/*", "https://*/*"]);
+    assert.deepEqual(manifest.action, {
+      default_title: "Macuse profile access",
+      default_popup: "popup.html",
+    });
+    assert.ok(isObject(manifest.icons));
+    for (const size of [16, 32, 48, 128]) {
+      const name = `icons/${size}.png`;
+      assert.equal(manifest.icons[size], name);
+      assert.ok(browserFiles.includes(name));
+      const icon = await readFile(join(repo, "browser", name));
+      assert.equal(icon.toString("hex", 0, 8), "89504e470d0a1a0a");
+      assert.equal(icon.readUInt32BE(16), size);
+      assert.equal(icon.readUInt32BE(20), size);
+    }
     // Chromium maps the first 128 bits of SHA-256(public key) to the letters a–p.
     const id = hash("sha256", Buffer.from(manifest.key, "base64"))
       .slice(0, 32)
       .replace(/./gu, (digit) => String.fromCharCode(97 + Number.parseInt(digit, 16)));
     const origin = `chrome-extension://${id}/`;
+    assert.equal(id, "hgifihkifpfjeiikcjdopoohnckhfmma");
+    assert.ok(extensionIds.includes(id));
     const support = join(home, "Library/Application Support");
     const directory = join(support, "macuse");
     const launcher = join(directory, "macuse-browser-host");
@@ -123,6 +141,7 @@ nodeTest(
         assert.ok(stdout.split("\n").includes(join(directory, "browser")), stdout);
       } else {
         await writeFile(launcher, "#!/bin/sh\nexec /retired/node\n");
+        await writeFile(join(directory, "browser/icons/128.png"), "stale icon");
         await rm(chromeHost);
         await request("list");
         if (process.platform !== "darwin") {
@@ -132,7 +151,7 @@ nodeTest(
         await stat(chromeHost);
       }
       for (const [file, contents] of files) {
-        assert.equal(await readFile(join(directory, file), "utf8"), contents, file);
+        assert.deepEqual(await readFile(join(directory, file)), contents, file);
       }
       assert.ok((await readFile(launcher, "utf8")).includes(process.execPath));
       const before = await timestamps(support);
@@ -143,18 +162,18 @@ nodeTest(
         await chmod(launcher, 0o600);
         await rm(join(directory, "browser/page.js"));
         await request("read");
-        assert.equal(
-          await readFile(join(directory, "browser/page.js"), "utf8"),
+        assert.deepEqual(
+          await readFile(join(directory, "browser/page.js")),
           files.get("browser/page.js"),
         );
         // Pi is replacing the checkout: one source has changed, another is still missing.
         const installed = await timestamps(support);
         await appendFile(join(root, "lib/guards.mjs"), "\n// Revision 3\n");
-        await rm(join(root, "browser/worker.js"));
+        await rm(join(root, "browser/icons/48.png"));
         const { stderr } = await request("list");
         assert.equal(stderr.match(/could not update the browser integration/gu)?.length, 1);
-        assert.equal(
-          await readFile(join(directory, "lib/guards.mjs"), "utf8"),
+        assert.deepEqual(
+          await readFile(join(directory, "lib/guards.mjs")),
           files.get("lib/guards.mjs"),
         );
         assert.deepEqual(await timestamps(support), installed);
@@ -182,7 +201,41 @@ nodeTest(
       assert.equal(registration.name, "com.fitchmultz.macuse");
       assert.equal(registration.type, "stdio");
       assert.equal(registration.path, launcher);
-      assert.deepEqual(registration.allowed_origins, [origin]);
+      assert.deepEqual(
+        registration.allowed_origins,
+        extensionIds.map((item) => `chrome-extension://${item}/`),
+      );
     }
   },
 );
+
+nodeTest("a store ID supplements the unpacked origin in both native hosts", async (t) => {
+  const home = await mkdtemp("/tmp/macuse-origins-");
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const storeId = "abcdefghijklmnopabcdefghijklmnop";
+  await exec(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `import { extensionIds, installBrowserHost } from "./lib/browser-install.mjs";
+     extensionIds.push("${storeId}");
+     await installBrowserHost();`,
+    ],
+    { cwd: repo, env: { HOME: home } },
+  );
+  for (const browser of ["Google/Chrome", "BraveSoftware/Brave-Browser"]) {
+    const path = join(
+      home,
+      "Library/Application Support",
+      browser,
+      "NativeMessagingHosts/com.fitchmultz.macuse.json",
+    );
+    const host = /** @type {unknown} */ (JSON.parse(await readFile(path, "utf8")));
+    assert.ok(isObject(host));
+    assert.deepEqual(
+      host.allowed_origins,
+      [...extensionIds, storeId].map((id) => `chrome-extension://${id}/`),
+    );
+  }
+});

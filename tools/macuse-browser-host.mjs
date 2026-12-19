@@ -64,4 +64,11 @@ readFrames(process.stdin, fromBrowser, (id, _message, header, body) => {
     socket.end(body);
   }
 });
-server.listen(join(directory, `${browserId}.sock`));
+server.listen(join(directory, `${browserId}.sock`), () => {
+  // An empty request ID announces readiness without soliciting a reply from older workers.
+  const ready = Buffer.from('{"id":""}');
+  const header = Buffer.alloc(4);
+  header.writeUInt32LE(ready.length);
+  process.stdout.write(header);
+  process.stdout.write(ready);
+});

@@ -1,3 +1,4 @@
+import { evaluate } from "./evaluate.js";
 import { runPage } from "./page.js";
 
 /** @typedef {Parameters<typeof runPage>[0]} PageStep */
@@ -203,31 +204,6 @@ async function open(step) {
   return navigationResult(tab.id, step);
 }
 
-/** @param {number} tabId @param {string} expression */
-async function evaluate(tabId, expression) {
-  try {
-    // The namespace can remain cached after the user revokes Allow User Scripts.
-    await chrome.userScripts.getScripts();
-  } catch {
-    return failure(
-      "permission_denied",
-      "page_eval requires Chromium 135+ and user script access. Check Allow User Scripts in Macuse extension details (138+) or Developer mode (135–137).",
-    );
-  }
-  if (typeof chrome.userScripts.execute !== "function") {
-    return failure("unsupported_action", "page_eval requires Chromium 135 or newer.");
-  }
-  const [frame] = await chrome.userScripts.execute({
-    target: { tabId },
-    world: "USER_SCRIPT",
-    js: [{ code: `(async () => ({ result: (await (\n${expression}\n)) ?? null }))()` }],
-  });
-  if (!record(frame?.result) || !Object.hasOwn(frame.result, "result")) {
-    return failure("unknown_outcome", "The expression failed or did not return a JSON value.");
-  }
-  return { dispatched: true, result: frame.result.result };
-}
-
 /** @param {number} tabId @param {Exclude<Action,{type:"page_open"}>} step */
 async function run(tabId, step) {
   const tab = await chrome.tabs.get(tabId).catch(() => undefined);
@@ -250,6 +226,18 @@ async function run(tabId, step) {
   return inject(tab, tabId, step);
 }
 
+/** @param {number} tabId @param {string} expression */
+async function evaluationResult(tabId, expression) {
+  const reply = await evaluate(tabId, expression);
+  if (reply.denied !== undefined) {
+    return failure("permission_denied", reply.denied);
+  }
+  if (!record(reply.value) || !Object.hasOwn(reply.value, "result")) {
+    return failure("unknown_outcome", "The expression failed or did not return a JSON value.");
+  }
+  return { dispatched: true, result: reply.value.result };
+}
+
 /** @param {chrome.tabs.Tab} tab @param {number} tabId @param {PageStep | {type:"page_eval", expression:string}} step */
 async function inject(tab, tabId, step) {
   if (tab.discarded || tab.frozen) {
@@ -267,7 +255,7 @@ async function inject(tab, tabId, step) {
     return failure("permission_denied", "Page actions require an http or https page.");
   }
   if (step.type === "page_eval") {
-    return evaluate(tabId, step.expression);
+    return evaluationResult(tabId, step.expression);
   }
   const [frame] = await chrome.scripting.executeScript({
     target: { tabId },
@@ -317,6 +305,12 @@ async function dispatch(step, tabId) {
 
 /** @param {Record<string,unknown>} message */
 async function respond({ step, tabId }) {
+  if ((await chrome.storage.local.get("enabled")).enabled === false) {
+    return failure(
+      "permission_denied",
+      "Macuse is paused in this profile. Open the Macuse popup and turn on “Allow Macuse in this profile”.",
+    );
+  }
   if (record(step) && step.type === "page_tabs") {
     return listTabs();
   }
@@ -328,6 +322,17 @@ async function respond({ step, tabId }) {
 
 /** @type {chrome.runtime.Port | undefined} */
 let connection;
+/** @type {Set<chrome.runtime.Port>} */
+const popups = new Set();
+let connected = false;
+
+/** @param {boolean} ready */
+function updateConnection(ready) {
+  connected = ready;
+  for (const port of popups) {
+    port.postMessage(ready);
+  }
+}
 
 function connect(reconnecting = false) {
   if (connection) {
@@ -338,7 +343,13 @@ function connect(reconnecting = false) {
   let received = false;
   /** @param {unknown} message */
   function receive(message) {
-    if (!record(message) || typeof message.id !== "string" || message.id === "") {
+    if (!record(message) || typeof message.id !== "string") {
+      return;
+    }
+    if (!connected) {
+      updateConnection(true);
+    }
+    if (message.id === "") {
       return;
     }
     received = true;
@@ -358,6 +369,7 @@ function connect(reconnecting = false) {
   port.onDisconnect.addListener(() => {
     const error = chrome.runtime.lastError;
     connection = undefined;
+    updateConnection(false);
     // Reconnect after a working link drops, not when setup failed before the first message.
     if (received || (!reconnecting && (!error || error.message === "Native host has exited."))) {
       connect(true);
@@ -365,5 +377,11 @@ function connect(reconnecting = false) {
   });
 }
 
+chrome.runtime.onConnect.addListener((port) => {
+  popups.add(port);
+  port.onDisconnect.addListener(() => popups.delete(port));
+  connect();
+  port.postMessage(connected);
+});
 chrome.runtime.onStartup.addListener(connect);
 connect();

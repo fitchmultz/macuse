@@ -25,6 +25,7 @@ nodeTest(
     const onMessage = event();
     const onDisconnect = event();
     const onStartup = event();
+    const onConnect = event();
     const onUpdated = event();
     const onActivated = event();
     const onFocusChanged = event();
@@ -64,8 +65,10 @@ nodeTest(
     const runtime = {
       connectNative,
       onStartup,
+      onConnect,
       lastError: { message: "Native messaging host not found." },
     };
+    const query = t.mock.fn(() => [current]);
     const tabs = {
       update,
       create,
@@ -77,19 +80,22 @@ nodeTest(
       /** @param {number} id */
       get: (id) =>
         Promise.resolve([current, old, { ...old, id: 9, url }].find((tab) => tab.id === id)),
-      query: () => [current],
+      query,
     };
     const windows = {
       onFocusChanged,
       getAll: () => [{ id: 1, focused: false, tabs: [current, old] }],
       getLastFocused: () => Promise.resolve({ id: 1 }),
     };
+    /** @type {boolean | undefined} */
+    let enabled;
     Object.defineProperty(globalThis, "chrome", {
       configurable: true,
       value: {
         runtime,
         tabs,
         windows,
+        storage: { local: { get: () => ({ enabled }) } },
         scripting: { executeScript },
         get userScripts() {
           return available ? userScripts : undefined;
@@ -101,6 +107,12 @@ nodeTest(
     });
     await import("../../browser/worker.js");
     onStartup.fire();
+    /** @type {boolean[]} */
+    const states = [];
+    const popup = { postMessage: states.push.bind(states), onDisconnect: event() };
+    onConnect.fire(popup);
+    onMessage.fire({ id: "" });
+    assert.deepEqual(states, [false, true]);
     assert.equal(connectNative.mock.callCount(), 1);
     onMessage.fire({
       id: "nav",
@@ -163,6 +175,18 @@ nodeTest(
       assert.equal(postMessage.mock.callCount(), count + 1);
       return postMessage.mock.calls[count]?.arguments;
     }
+    enabled = false;
+    const queries = query.mock.callCount();
+    for (const type of ["page_tabs", "page_close"]) {
+      const paused = await reply({ id: type, tabId: "8", step: { type } });
+      assert.partialDeepStrictEqual(paused, [
+        { error: { code: "permission_denied" }, dispatched: false },
+      ]);
+      assert.match(JSON.stringify(paused), /paused.*Allow Macuse in this profile/u);
+    }
+    assert.equal(query.mock.callCount(), queries);
+    assert.equal(remove.mock.callCount(), 0);
+    enabled = true;
     update.mock.mockImplementationOnce(() => {
       onUpdated.fire(8, { status: "complete" }, { ...old, title: "Cached" });
       return { ...old, pendingUrl: old.url };
@@ -264,6 +288,8 @@ nodeTest(
       assert.equal(executeScript.mock.callCount(), scripts + (type === "page_tabs" ? 0 : 1));
     }
     onDisconnect.fire();
+    assert.deepEqual(states, [false, true, false]);
+    popup.onDisconnect.fire();
     assert.equal(connectNative.mock.callCount(), 2);
     reconnect.fire();
     assert.equal(connectNative.mock.callCount(), 2);
