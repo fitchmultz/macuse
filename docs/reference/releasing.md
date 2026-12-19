@@ -78,11 +78,12 @@ node tools/package-browser-extension.mjs /tmp/macuse-extension.zip
 
 The deterministic ZIP puts `manifest.json` and the other `browser/` assets at the archive root. It excludes the local native messaging host, omits the development [`key`](https://developer.chrome.com/docs/extensions/reference/manifest/key), removes `userScripts` from `permissions` and replaces `evaluate.js` with a denial stub so the Store edition executes only bundled code. Keep `key` and `userScripts` in Git so unpacked installations retain their ID and `page_eval` support.
 
-### Register the Store ID once
+### Registered Store ID
 
-1. In the [Chrome Web Store Developer Dashboard](https://chrome.google.com/webstore/devconsole), choose **Add new item** and upload the ZIP. Record the extension ID assigned on the **Package** tab.
-2. In [`lib/browser-install.mjs`](../../lib/browser-install.mjs), append the assigned 32-character ID to `extensionIds` alongside `hgifihkifpfjeiikcjdopoohnckhfmma` (unpacked). Both Chrome and Brave receive `chrome-extension://<id>/` in `allowed_origins` for every ID in `extensionIds`.
-3. Ship the updated host registration before directing anyone to the listing. The Store installs the extension, not the local host.
+- **Unlisted Chrome Web Store item:** `nbjndgjgnjgibbdkofmeppjoakpfdjhl` (`https://chromewebstore.google.com/detail/macuse/nbjndgjgnjgibbdkofmeppjoakpfdjhl`)
+- **Unpacked development ID:** `hgifihkifpfjeiikcjdopoohnckhfmma` (derived from `browser/manifest.json#key`)
+
+[`lib/browser-install.mjs`](../../lib/browser-install.mjs) includes both IDs in `extensionIds`, so `/macuse-setup` and `node tools/macuse.mjs browser install` register `chrome-extension://<id>/` in `allowed_origins` for Chrome and Brave automatically. If a new Store item is ever created, update `extensionIds` and ship the host registration before directing anyone to the new listing.
 
 ### Prepare the listing and submit for review
 

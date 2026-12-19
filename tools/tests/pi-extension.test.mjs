@@ -307,10 +307,10 @@ nodeTest("macuse runs add a macos section with the native tool guidance", mac, (
   }
   assert.ok(macos.length < 2000, `macos section is ${macos.length} characters`);
   for (const instruction of [
-    "allowFocus: false on every macuse_act",
-    "unless the user explicitly wants it brought forward",
-    "macuse_act launch_app (default activate: false)",
-    "Don't run GUI binaries in bash.",
+    "allowFocus: false on macuse_act",
+    "refuses focus fallback with focus_required",
+    "launch_app (default activate: false)",
+    "never GUI binaries in bash",
     "winit games",
     "unfocused/headless flag",
     "macuse_list({includeBrowserTabs:true,query}) → page_* only",

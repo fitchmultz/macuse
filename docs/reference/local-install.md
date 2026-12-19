@@ -47,15 +47,17 @@ Macuse uses the sign-in you already have in your browser. You don’t need to co
 
 **Once per profile** you want to use:
 
-1. Open `chrome://extensions` in Chrome or `brave://extensions` in Brave.
-2. Turn on **Developer mode** and choose [**Load unpacked**](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked).
-3. Press **Command-Shift-G**, paste the path below, press Return and select the folder:
+- **Chrome Web Store (unlisted, no Developer mode):** Once the unlisted [Macuse Chrome Web Store listing](https://chromewebstore.google.com/detail/macuse/nbjndgjgnjgibbdkofmeppjoakpfdjhl) finishes store review, click **Add to Chrome** or **Add to Brave** in that profile. The Store edition omits custom `page_eval` expressions to comply with Manifest V3 Store policy; use the unpacked installation below if you need `page_eval` or while the listing is in review.
+- **Unpacked (works immediately, includes `page_eval`):**
+  1. Open `chrome://extensions` in Chrome or `brave://extensions` in Brave.
+  2. Turn on **Developer mode** and choose [**Load unpacked**](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked).
+  3. Press **Command-Shift-G**, paste the path below, press Return and select the folder:
 
-   ```text
-   ~/Library/Application Support/macuse/browser
-   ```
+     ```text
+     ~/Library/Application Support/macuse/browser
+     ```
 
-   If you previously loaded Macuse from a checkout, switch to this folder so updates reach your profile.
+     If you previously loaded Macuse from a checkout, switch to this folder so updates reach your profile.
 
 **Check the link.** Leave the profile open with a webpage you recognize. Ask Pi, replacing `example.org` with part of the title or URL:
 
