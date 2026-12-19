@@ -45,10 +45,14 @@ function failure(code, message) {
   return { error: { code, message }, dispatched: code === "unknown_outcome" };
 }
 
+function currentBrowser() {
+  return "brave" in navigator ? "Brave" : "Chrome";
+}
+
 async function listTabs() {
   const tabs = await chrome.tabs.query({});
   return {
-    browser: "brave" in navigator ? "Brave" : "Chrome",
+    browser: currentBrowser(),
     tabs: tabs.flatMap((tab) =>
       tab.id === undefined || tab.id === chrome.tabs.TAB_ID_NONE
         ? []
@@ -305,6 +309,15 @@ async function dispatch(step, tabId) {
 
 /** @param {Record<string,unknown>} message */
 async function respond({ step, tabId }) {
+  const browser = currentBrowser();
+  if (
+    record(step) &&
+    step.type === "page_tabs" &&
+    typeof step.browser === "string" &&
+    step.browser !== browser
+  ) {
+    return { browser, skipped: true };
+  }
   if ((await chrome.storage.local.get("enabled")).enabled === false) {
     return failure(
       "permission_denied",

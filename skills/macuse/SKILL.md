@@ -51,7 +51,7 @@ return await tools.macuse_act({
 - Take `target: { ref: "…" }` from controls, not AX. Or combine `css`, `role`, `name` and `text` for one match. All must match; role, name and text are exact after whitespace normalization. Reread replaced nodes or documents. For same-origin frames add `frame: ["iframe#editor"]` on reads, actions or waits, outermost first.
 - Use string `value` for `page_fill`, boolean `checked` for `page_check`, option label or value as `value` for `page_select`. On `<select multiple>`, each step adds one choice without clearing others. Reselecting does nothing.
 - Wait for a change that proves `page_click` worked. `page_wait` takes exactly one of `target`, `text` or `url` (last two match substrings). Optionally set `timeoutMs` or `state: "absent"` instead of `"present"`.
-- `page_eval` takes one JS `expression`, returning JSON in `steps[i].result`. Apple Events is synchronous. Linked profiles allow promises and need User Scripts only for `page_eval`.
+- `page_eval` takes one JS `expression`, returning JSON in `steps[i].result`. Apple Events is synchronous. Linked profiles allow promises and require the unpacked extension with User Scripts enabled (Store installs support bundled `page_*` actions only).
 
 ### Open, navigate or close a linked tab
 

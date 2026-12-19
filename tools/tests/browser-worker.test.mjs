@@ -180,8 +180,14 @@ nodeTest(
     }
     enabled = false;
     const queries = query.mock.callCount();
-    for (const type of ["page_tabs", "page_close"]) {
-      const paused = await reply({ id: type, tabId: "8", step: { type } });
+    const skipped = await reply({ id: "skip", step: { type: "page_tabs", browser: "Brave" } });
+    assert.partialDeepStrictEqual(skipped, [{ id: "skip", browser: "Chrome", skipped: true }]);
+    for (const step of [
+      { type: "page_tabs" },
+      { type: "page_tabs", browser: "Chrome" },
+      { type: "page_close" },
+    ]) {
+      const paused = await reply({ id: step.type, tabId: "8", step });
       assert.partialDeepStrictEqual(paused, [
         { error: { code: "permission_denied" }, dispatched: false },
       ]);

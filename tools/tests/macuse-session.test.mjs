@@ -1917,13 +1917,37 @@ nodeTest("list scopes linked profiles by browser family independently of tab sea
   const brave = { browserId: "aaaaaaaaaaaaaaaa", browser: "Brave", tabs };
   const chrome = { browserId: "bbbbbbbbbbbbbbbb", browser: "Chrome", tabs };
   const otherBrave = { ...brave, browserId: "cccccccccccccccc" };
+  let pausedBrave = false;
   let requests = 0;
   for (const profile of [brave, chrome, otherBrave]) {
     const server = createServer((socket) => {
       readFrames(socket, toBrowser, (id, request) => {
-        assert.deepEqual(request.step, { type: "page_tabs" });
+        const requested = isObject(request.step) ? request.step.browser : undefined;
+        assert.deepEqual(
+          request.step,
+          requested === undefined
+            ? { type: "page_tabs" }
+            : { type: "page_tabs", browser: requested },
+        );
         requests++;
-        const body = Buffer.from(JSON.stringify({ id, browser: profile.browser, tabs }));
+        // Exercise both new worker family skipping (on otherBrave) and legacy unfiltered replies (on brave).
+        /** @type {Record<string, unknown>} */
+        let payload = { id, browser: profile.browser, tabs };
+        if (profile === otherBrave && pausedBrave) {
+          if (requested !== undefined && requested !== profile.browser) {
+            payload = { id, browser: profile.browser, skipped: true };
+          } else {
+            payload = {
+              id,
+              dispatched: false,
+              error: {
+                code: "permission_denied",
+                message: "Macuse is paused in this profile.",
+              },
+            };
+          }
+        }
+        const body = Buffer.from(JSON.stringify(payload));
         const header = Buffer.alloc(4);
         header.writeUInt32LE(body.length);
         socket.end(Buffer.concat([header, body]));
@@ -1968,6 +1992,27 @@ nodeTest("list scopes linked profiles by browser family independently of tab sea
     await profiles({ includeBrowserTabs: true }),
     new Set([brave, chrome, otherBrave]),
   );
+  pausedBrave = true;
+  const chromeOnly = assertStructured(
+    await session.callTool("macuse_list", { includeBrowserTabs: true, app: "Chrome" }),
+  );
+  assert.deepEqual(chromeOnly.browsers, [chrome]);
+  assert.equal(chromeOnly.unavailable, undefined);
+  for (const params of [{ includeBrowserTabs: true, app: "Brave" }, { includeBrowserTabs: true }]) {
+    const mixed = assertStructured(await session.callTool("macuse_list", params));
+    assert.ok(Array.isArray(mixed.browsers));
+    assert.deepEqual(
+      new Set(mixed.browsers),
+      new Set(params.app === "Brave" ? [brave] : [brave, chrome]),
+    );
+    assert.deepEqual(mixed.unavailable, [
+      {
+        browserId: otherBrave.browserId,
+        error: { code: "permission_denied", message: "Macuse is paused in this profile." },
+      },
+    ]);
+  }
+  pausedBrave = false;
   const before = requests;
   for (const app of ["Safari", "Brave Browser Helper"]) {
     assert.deepEqual(await profiles({ includeBrowserTabs: true, app }), new Set());
