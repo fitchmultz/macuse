@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import nodeTest from "node:test";
 import { hash } from "node:crypto";
+import { once } from "node:events";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import { linkDirectory, readFrames, toBrowser } from "../../lib/browser-wire.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
 import { NativeRpcError } from "../../lib/native-client.mjs";
 import { isObject } from "../../lib/guards.mjs";
@@ -1884,9 +1887,10 @@ nodeTest("list forwards includeOffSpace and leaves the default to the helper", a
   assert.equal(calls.length, 3);
 });
 
-nodeTest("list preserves omitted, explicit and suppressed permission requests", async (t) => {
+/** @param {import("node:test").TestContext} t */
+async function isolatedListHome(t) {
   const previous = process.env.HOME;
-  const home = await mkdtemp(join(tmpdir(), "macuse-list-"));
+  const home = await mkdtemp("/tmp/macuse-list-");
   process.env.HOME = home;
   t.after(async () => {
     if (previous === undefined) {
@@ -1896,6 +1900,92 @@ nodeTest("list preserves omitted, explicit and suppressed permission requests", 
     }
     await rm(home, { recursive: true, force: true });
   });
+}
+
+nodeTest("list scopes linked profiles by browser family independently of tab search", async (t) => {
+  await isolatedListHome(t);
+  const directory = await linkDirectory(true);
+  const tab = {
+    tabId: "7",
+    title: "Jobs",
+    url: "https://example.org/jobs",
+    selected: false,
+    index: 1,
+    browserWindowId: 2,
+  };
+  const tabs = [tab, { ...tab, tabId: "8", title: "Home", url: "https://example.org/" }];
+  const brave = { browserId: "aaaaaaaaaaaaaaaa", browser: "Brave", tabs };
+  const chrome = { browserId: "bbbbbbbbbbbbbbbb", browser: "Chrome", tabs };
+  const otherBrave = { ...brave, browserId: "cccccccccccccccc" };
+  let requests = 0;
+  for (const profile of [brave, chrome, otherBrave]) {
+    const server = createServer((socket) => {
+      readFrames(socket, toBrowser, (id, request) => {
+        assert.deepEqual(request.step, { type: "page_tabs" });
+        requests++;
+        const body = Buffer.from(JSON.stringify({ id, browser: profile.browser, tabs }));
+        const header = Buffer.alloc(4);
+        header.writeUInt32LE(body.length);
+        socket.end(Buffer.concat([header, body]));
+      });
+    });
+    server.listen(join(directory, `${profile.browserId}.sock`));
+    await once(server, "listening");
+    t.after(() => server.close());
+  }
+  const windows = [{ windowId: 42, minimized: true }];
+  const { session, calls } = fixture({ windows });
+  /** @param {Record<string, unknown>} params */
+  const profiles = async (params) => {
+    const result = assertStructured(await session.callTool("macuse_list", params));
+    assert.deepEqual(result.windows, windows);
+    assert.ok(Array.isArray(result.browsers));
+    // The link directory has no guaranteed enumeration order.
+    return new Set(result.browsers);
+  };
+  for (const [app, expected, nativeApp] of /** @type {const} */ ([
+    ["Brave", [brave, otherBrave], "Brave Browser"],
+    ["bRAVE bROWSER", [brave, otherBrave], "bRAVE bROWSER"],
+    ["com.brave.Browser", [brave, otherBrave], "com.brave.Browser"],
+    ["CHROME", [chrome], "Google Chrome"],
+    ["Google Chrome", [chrome], "Google Chrome"],
+    ["com.google.chrome", [chrome], "com.google.chrome"],
+  ])) {
+    const params = { includeBrowserTabs: true, app };
+    assert.deepEqual(await profiles(params), new Set(expected), app);
+    assert.deepEqual(calls.at(-1)?.params, { ...params, app: nativeApp });
+  }
+  const search = { includeBrowserTabs: true, app: "Brave Browser", matchMode: "exact" };
+  assert.deepEqual(
+    await profiles({ ...search, query: "JOBS" }),
+    new Set([
+      { ...brave, tabs: [tab] },
+      { ...otherBrave, tabs: [tab] },
+    ]),
+  );
+  assert.deepEqual(await profiles({ ...search, query: "Job" }), new Set());
+  assert.deepEqual(
+    await profiles({ includeBrowserTabs: true }),
+    new Set([brave, chrome, otherBrave]),
+  );
+  const before = requests;
+  for (const app of ["Safari", "Brave Browser Helper"]) {
+    assert.deepEqual(await profiles({ includeBrowserTabs: true, app }), new Set());
+  }
+  for (const params of [
+    { includeBrowserTabs: true, pid: 42 },
+    { includeBrowserTabs: true, pid: 42, app: "Brave Browser" },
+    { app: "Google Chrome" },
+  ]) {
+    const result = await session.callTool("macuse_list", params);
+    assert.equal(result.structuredContent.browsers, undefined);
+    assert.deepEqual(calls.at(-1)?.params, params);
+  }
+  assert.equal(requests, before);
+});
+
+nodeTest("list preserves omitted, explicit and suppressed permission requests", async (t) => {
+  await isolatedListHome(t);
   const { session, calls } = fixture({});
   const list = toolByName.get("macuse_list");
   for (const key of [

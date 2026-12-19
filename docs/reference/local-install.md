@@ -158,7 +158,7 @@ A client disconnects after five idle minutes unless it’s recording, then recon
 
 ### Check browser tabs from the CLI
 
-For **linked profiles**, leave out `app` and `pid`. Exclude native windows to avoid requesting Accessibility or Automation just to find a tab:
+For **linked profiles**, omit `pid`. Set `app` to `Brave` or `Chrome` to filter by browser, or omit it for both. Exclude native windows to avoid requesting Accessibility or Automation just to find a tab:
 
 ```bash
 node tools/macuse.mjs call macuse_list '{"includeBrowserTabs":true,"includeWindows":false,"includeApps":false,"query":"example.org"}'
@@ -170,10 +170,10 @@ For **Apple Events**, discover the window first. Replace the sample numbers in t
 
 ```bash
 node tools/macuse.mjs call macuse_list '{"app":"Safari","includeBrowserTabs":true,"query":"example.org"}'
-node tools/macuse.mjs call macuse_act '{"windowId":418,"tabIndex":3,"action":{"type":"page_read","format":"links"}}'
+node tools/macuse.mjs call macuse_act '{"windowId":418,"tabIndex":3,"allowFocus":false,"action":{"type":"page_read","format":"links"}}'
 ```
 
-Apple Events works with existing tabs and synchronous expressions only. Don’t mix its identifiers with those from `browsers[]`. Neither route can guarantee access to browser settings pages, suspended tabs, cross-origin frames or controls that require a real gesture.
+Apple Events works with existing tabs and synchronous expressions only. Don’t mix its identifiers with those from `browsers[]`. Chromium requires an on-screen standard window for Apple Events. For a minimized window, use a linked profile instead of bringing it forward. Neither route can guarantee access to browser settings pages, suspended tabs, cross-origin frames or controls that require a real gesture.
 
 ## Tools
 
