@@ -54,6 +54,8 @@ Macuse tries to work in the background first. For Mac apps, it can bring a windo
 
 Your sign-in stays in the browser. What the agent reads, including tab titles, URLs, page text, screenshots and clipboard contents, can become part of the conversation sent to your model provider.
 
+To pause new requests through the Chrome or Brave extension, open its toolbar popup and turn off **Allow Macuse in this profile**. See the [browser extension privacy policy](PRIVACY.md).
+
 In Pi, `/macuse-reset` clears old observations and `/macuse-stop` disconnects Pi from the helper. Neither undoes changes in your apps.
 
 ## Update Macuse

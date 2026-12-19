@@ -47,15 +47,17 @@ Macuse uses the sign-in you already have in your browser. You don’t need to co
 
 **Once per profile** you want to use:
 
-1. Open `chrome://extensions` in Chrome or `brave://extensions` in Brave.
-2. Turn on **Developer mode** and choose [**Load unpacked**](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked).
-3. Press **Command-Shift-G**, paste the path below, press Return and select the folder:
+- **Chrome Web Store (unlisted, no Developer mode):** Once the unlisted [Macuse Chrome Web Store listing](https://chromewebstore.google.com/detail/macuse/nbjndgjgnjgibbdkofmeppjoakpfdjhl) finishes store review, click **Add to Chrome** or **Add to Brave** in that profile. The Store edition omits custom `page_eval` expressions to comply with Manifest V3 Store policy; use the unpacked installation below if you need `page_eval` or while the listing is in review.
+- **Unpacked (works immediately, includes `page_eval`):**
+  1. Open `chrome://extensions` in Chrome or `brave://extensions` in Brave.
+  2. Turn on **Developer mode** and choose [**Load unpacked**](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked).
+  3. Press **Command-Shift-G**, paste the path below, press Return and select the folder:
 
-   ```text
-   ~/Library/Application Support/macuse/browser
-   ```
+     ```text
+     ~/Library/Application Support/macuse/browser
+     ```
 
-   If you previously loaded Macuse from a checkout, switch to this folder so updates reach your profile.
+     If you previously loaded Macuse from a checkout, switch to this folder so updates reach your profile.
 
 **Check the link.** Leave the profile open with a webpage you recognize. Ask Pi, replacing `example.org` with part of the title or URL:
 
@@ -158,7 +160,7 @@ A client disconnects after five idle minutes unless it’s recording, then recon
 
 ### Check browser tabs from the CLI
 
-For **linked profiles**, leave out `app` and `pid`. Exclude native windows to avoid requesting Accessibility or Automation just to find a tab:
+For **linked profiles**, omit `pid`. Set `app` to `Brave` or `Chrome` to filter by browser, or omit it for both. Exclude native windows to avoid requesting Accessibility or Automation just to find a tab:
 
 ```bash
 node tools/macuse.mjs call macuse_list '{"includeBrowserTabs":true,"includeWindows":false,"includeApps":false,"query":"example.org"}'
@@ -170,10 +172,10 @@ For **Apple Events**, discover the window first. Replace the sample numbers in t
 
 ```bash
 node tools/macuse.mjs call macuse_list '{"app":"Safari","includeBrowserTabs":true,"query":"example.org"}'
-node tools/macuse.mjs call macuse_act '{"windowId":418,"tabIndex":3,"action":{"type":"page_read","format":"links"}}'
+node tools/macuse.mjs call macuse_act '{"windowId":418,"tabIndex":3,"allowFocus":false,"action":{"type":"page_read","format":"links"}}'
 ```
 
-Apple Events works with existing tabs and synchronous expressions only. Don’t mix its identifiers with those from `browsers[]`. Neither route can guarantee access to browser settings pages, suspended tabs, cross-origin frames or controls that require a real gesture.
+Apple Events works with existing tabs and synchronous expressions only. Don’t mix its identifiers with those from `browsers[]`. Chromium requires an on-screen standard window for Apple Events. For a minimized window, use a linked profile instead of bringing it forward. Neither route can guarantee access to browser settings pages, suspended tabs, cross-origin frames or controls that require a real gesture.
 
 ## Tools
 

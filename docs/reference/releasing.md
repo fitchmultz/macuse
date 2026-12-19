@@ -1,14 +1,18 @@
-# Releasing Macuse Helper
+# Releasing Macuse
+
+Release [MacuseHelper.app](#macusehelperapp) and the [Chrome Web Store extension](#chrome-web-store-extension) independently. A browser-only change doesn't require signing or notarizing the helper.
+
+## MacuseHelper.app
 
 Release a new helper when the inputs to [`helperInputs()`](../../lib/helper-build.mjs) change: `native/*.swift`, `native/ApplicationName.h`, `lib/helper-install.swift`, the helper bundle ID or the contents of `lib/helper-build.mjs` itself. The release tag is `helper-` followed by the digest of those inputs. [The pin check](../../tools/tests/helper-bundle.test.mjs) rejects a mismatch.
 
 For local testing before signing, use a [source build](local-install.md#building-from-source-developers-only).
 
-## Sign and notarize
+### Sign and notarize
 
 On the project's Apple Silicon signing Mac, select full Xcode and sign in to the developer team in Xcode Settings. Keep the **Developer ID Application** identity and private key in the Mac's keychain. Xcode handles [notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) without CI credentials, an exported certificate or an app-specific password.
 
-### Submit the archive
+#### Submit the archive
 
 Run these commands from the reviewed checkout. Use a local Mac volume outside the repository. The [release script](../../tools/release-helper.mjs) creates the final `release` directory, so it must not already exist.
 
@@ -19,7 +23,7 @@ node tools/release-helper.mjs submit "$stage"
 
 The script signs the nested installer first, signs the app and submits an Xcode archive for Developer ID distribution. Keep `$stage` for the remaining steps.
 
-### Export the notarized app
+#### Export the notarized app
 
 Once Apple finishes processing, run:
 
@@ -34,7 +38,7 @@ Xcode re-signs the app during submission. Publish only the `MacuseHelper-arm64.z
 
 Run `npm run check:compat` with the new pin.
 
-## Publish and verify
+### Publish and verify
 
 Commit the pin with its source changes and push the branch. From that commit, publish **before merging** so fresh installs can fetch the pinned binary. Never replace an existing asset. Older package versions depend on its exact bytes.
 
@@ -48,7 +52,7 @@ Developer ID signed and notarized Macuse Helper for Apple Silicon, macOS 14 or l
 EOF
 ```
 
-### Check the public download and offline reuse
+#### Check the public download and offline reuse
 
 Use a fresh installation in the staging directory. Keep this check capture-free: screenshots or OCR from a new app path can trigger a separate macOS private window picker alert.
 
@@ -61,3 +65,37 @@ xcrun stapler validate "$stage/smoke/MacuseHelper.app"
 Repeat the doctor command offline with the same `$stage/smoke` path. Both runs should report **Valid Developer ID release signature** and a successful helper ping without compiling Swift. Read the individual checks: missing [macOS permissions](local-install.md#granting-macos-permissions) can make the overall command exit nonzero even when signing and launch pass.
 
 Remove the temporary staging directory after verifying the release and deployment. Keep the GitHub asset available for existing clients.
+
+## Chrome Web Store extension
+
+### Build the ZIP
+
+Increase `version` in [`browser/manifest.json`](../../browser/manifest.json) for every extension update, including any change to `worker.js` or `page.js`. From the repository root, run:
+
+```sh
+node tools/package-browser-extension.mjs /tmp/macuse-extension.zip
+```
+
+The deterministic ZIP puts `manifest.json` and the other `browser/` assets at the archive root. It excludes the local native messaging host, omits the development [`key`](https://developer.chrome.com/docs/extensions/reference/manifest/key), removes `userScripts` from `permissions` and replaces `evaluate.js` with a denial stub so the Store edition executes only bundled code. Keep `key` and `userScripts` in Git so unpacked installations retain their ID and `page_eval` support.
+
+### Registered Store ID
+
+- **Unlisted Chrome Web Store item:** `nbjndgjgnjgibbdkofmeppjoakpfdjhl` (`https://chromewebstore.google.com/detail/macuse/nbjndgjgnjgibbdkofmeppjoakpfdjhl`)
+- **Unpacked development ID:** `hgifihkifpfjeiikcjdopoohnckhfmma` (derived from `browser/manifest.json#key`)
+
+[`lib/browser-install.mjs`](../../lib/browser-install.mjs) includes both IDs in `extensionIds`, so `/macuse-setup` and `node tools/macuse.mjs browser install` register `chrome-extension://<id>/` in `allowed_origins` for Chrome and Brave automatically. If a new Store item is ever created, update `extensionIds` and ship the host registration before directing anyone to the new listing.
+
+### Prepare the listing and submit for review
+
+- **Store listing:** Describe the single purpose: connect a browser profile to a local Macuse client so it can find and operate tabs on request, with a toolbar popup to view connection status and pause access per profile. Explain that Macuse must also be installed on the Mac. Upload a `128x128` store icon (96×96 artwork with 16px transparent padding) and at least one `1280x800` (or `640x400`) screenshot showing the connected popup.
+- **[Privacy practices](https://developer.chrome.com/docs/webstore/cws-dashboard-privacy):** Use `https://github.com/fitchmultz/macuse/blob/main/PRIVACY.md` as the public privacy policy URL. Check that the policy and disclosures agree on what data passes through the host to the client, including tab titles, URLs, page content and form input, how it is used, shared and retained, and certify [Limited Use](https://developer.chrome.com/docs/webstore/program-policies/limited-use) compliance.
+- **Permission justifications:** `tabs` lists open tab titles and URLs; `scripting` runs bundled `page.js` actions; `nativeMessaging` connects to the local `com.fitchmultz.macuse` host; `storage` saves the profile's **Allow Macuse in this profile** pause switch locally. Explain why `host_permissions` covers HTTP and HTTPS: users choose which sites their local agent works on, including background tabs.
+- **Remote code declaration:** Because `tools/package-browser-extension.mjs` removes `userScripts` and `evaluate.js` from the Store ZIP, every script executed by the Store edition is packaged inside the extension. Answer **No, I am not using Remote code** under the [Manifest V3 policy](https://developer.chrome.com/docs/webstore/program-policies/mv3-requirements). Custom `page_eval` expressions remain unpacked-only.
+- **Reviewer instructions:** Provide the [Mac prerequisites and installation steps](local-install.md#install-and-reload). Have reviewers run `node tools/macuse.mjs browser install` from the checkout to register the host, use the submitted extension instead of loading an unpacked copy, then [verify the link](local-install.md#link-chrome-or-brave) with a public page such as `https://example.org/`.
+- **[Distribution](https://developer.chrome.com/docs/webstore/cws-dashboard-distribution):** Select **Unlisted**. Anyone with the link can install it, but it won't appear in Store searches.
+
+[Submit for review](https://developer.chrome.com/docs/webstore/publish). After approval and publication, verify the listing link and native connection in Chrome and Brave before adding the link to setup instructions. Keep the unpacked instructions available during review.
+
+### Update the existing item
+
+Build a complete ZIP with a higher version. On the **Package** tab of the same item, [upload the new package](https://developer.chrome.com/docs/webstore/update). Update any affected listing details, disclosures and reviewer instructions, confirm **Unlisted** visibility and submit for review again. The Store ID stays the same.

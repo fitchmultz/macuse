@@ -105,6 +105,7 @@ async function fixture(t, longHome = false) {
       assert.ok(result.done !== true);
       return result.value;
     };
+    assert.deepEqual(await next(), { id: "" });
     return { child, browserId: socket.slice(0, -5), next, socket: join(dir, socket) };
   };
   return { launch, dir };

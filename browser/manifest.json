@@ -1,10 +1,17 @@
 {
   "manifest_version": 3,
   "name": "Macuse",
-  "version": "1.0.0",
-  "description": "Connect this browser profile to Macuse for background tab and page actions.",
+  "version": "1.1.0",
+  "description": "Let your coding agent on this Mac list tabs, read pages and fill forms in the background. Pause access for this profile anytime.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmcz9civZ0znek8NIPWu6BgYgbpCoHAp4Twz6/X9SBMF/OK4D3Wn+Z0e06kzAgDifXJrTDN/gTqDpVhoNWbnYnWeMR4RqboJPdw5QYuL7Np1CxybEzbVH09wdgtLq7ym/Tf7qlFhyRmpV0pcXaz7MnD0lnK30VRsxexxUVhUZbsD7V5n9TOc3LaGd/Nr+4fPKhGNcExNx1OLNPrzOCsNP4o0lxqIgsqPT/bS1rT9URZbsYUqmyBlFC0yuFUA2gg/fgDybYP+wp4cayvBYozlMAZO5LwAhP662x5bTQd6O6zQNMYGCj8v63tiK0Q+OEpfYiRSLLFL3CNCQwN8TWromGQIDAQAB",
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "action": { "default_title": "Macuse profile access", "default_popup": "popup.html" },
   "background": { "service_worker": "worker.js", "type": "module" },
-  "permissions": ["tabs", "scripting", "nativeMessaging", "userScripts"],
+  "permissions": ["tabs", "scripting", "nativeMessaging", "storage", "userScripts"],
   "host_permissions": ["http://*/*", "https://*/*"]
 }

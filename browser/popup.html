@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Macuse profile access</title>
+    <link rel="stylesheet" href="popup.css" />
+    <script type="module" src="popup.js"></script>
+  </head>
+  <body>
+    <header>
+      <img src="icons/128.png" width="44" height="44" alt="" />
+      <h1>Macuse</h1>
+      <span id="connection" role="status">Connecting…</span>
+    </header>
+    <p>
+      Your coding agent can list tab titles and URLs, read pages, click links and fill forms in this
+      browser profile.
+    </p>
+    <section>
+      <label>
+        Allow Macuse in this profile
+        <input id="enabled" type="checkbox" role="switch" disabled />
+      </label>
+      <div>
+        <span id="tabs"></span>
+        <span id="sharing" role="status"></span>
+      </div>
+    </section>
+    <p id="setup" hidden>Run /macuse-setup in Pi, then reopen this popup to connect.</p>
+    <footer>
+      Page data stays on this Mac between the browser and the local Macuse host. Your agent may send
+      it to your model provider.
+    </footer>
+  </body>
+</html>
