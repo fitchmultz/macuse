@@ -111,7 +111,7 @@ nodeTest(
       .replace(/./gu, (digit) => String.fromCharCode(97 + Number.parseInt(digit, 16)));
     const origin = `chrome-extension://${id}/`;
     assert.equal(id, "hgifihkifpfjeiikcjdopoohnckhfmma");
-    assert.ok(extensionIds.includes(id));
+    assert.deepEqual(extensionIds, [id, "nbjndgjgnjgibbdkofmeppjoakpfdjhl"]);
     const support = join(home, "Library/Application Support");
     const directory = join(support, "macuse");
     const launcher = join(directory, "macuse-browser-host");
@@ -205,42 +205,6 @@ nodeTest(
         registration.allowed_origins,
         extensionIds.map((item) => `chrome-extension://${item}/`),
       );
-    }
-  },
-);
-
-nodeTest(
-  "the Chrome Web Store ID supplements the unpacked origin in both native hosts",
-  async (t) => {
-    assert.deepEqual(extensionIds, [
-      "hgifihkifpfjeiikcjdopoohnckhfmma",
-      "nbjndgjgnjgibbdkofmeppjoakpfdjhl",
-    ]);
-    const home = await mkdtemp("/tmp/macuse-origins-");
-    t.after(() => rm(home, { recursive: true, force: true }));
-    await exec(
-      process.execPath,
-      [
-        "--input-type=module",
-        "--eval",
-        `import { installBrowserHost } from "./lib/browser-install.mjs";
-     await installBrowserHost();`,
-      ],
-      { cwd: repo, env: { HOME: home } },
-    );
-    for (const browser of ["Google/Chrome", "BraveSoftware/Brave-Browser"]) {
-      const path = join(
-        home,
-        "Library/Application Support",
-        browser,
-        "NativeMessagingHosts/com.fitchmultz.macuse.json",
-      );
-      const host = /** @type {unknown} */ (JSON.parse(await readFile(path, "utf8")));
-      assert.ok(isObject(host));
-      assert.deepEqual(host.allowed_origins, [
-        "chrome-extension://hgifihkifpfjeiikcjdopoohnckhfmma/",
-        "chrome-extension://nbjndgjgnjgibbdkofmeppjoakpfdjhl/",
-      ]);
     }
   },
 );
