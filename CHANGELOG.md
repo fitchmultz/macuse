@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Pause or resume browser access per profile from the Macuse toolbar popup, which also shows local host connection status and open web tab count. Added extension icons, the [browser extension privacy policy](PRIVACY.md) and Chrome Web Store release packaging (MAC-258).
+- Keep linked Chrome and Brave profiles visible in `macuse_list` when filtered by `app`, explain background recovery when an unlinked Chromium window is minimized and guide agents to default to `allowFocus: false` and `launch_app` without stealing focus (MAC-258).
 - Start using Macuse in Pi without a setup step. To grant access in advance or connect a browser, run `/macuse-setup` and choose Mac apps, screenshots and OCR, Chrome, Brave or Safari (MAC-256).
 - Load the Macuse extension once per Chrome or Brave profile. After `pi update git:github.com/fitchmultz/macuse`, restart Pi. Macuse refreshes the extension files the next time it looks for or uses a linked browser. To apply changes immediately in an open profile, click Reload on the browser’s extensions page (MAC-256).
 - Macuse installs and verifies the signed, notarized Macuse Helper on first native use and updates it when the package includes a new helper release. Native automation requires Apple Silicon. Only source builds need Xcode Command Line Tools and local signing (MAC-243, PEA-243).

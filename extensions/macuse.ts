@@ -36,7 +36,7 @@ const MACOS_GUIDANCE = [
   "read_rows/select_rows: omit ref for one outer table/outline. where:[{column:'Env',text:'Dev'}]; rowRefs:[{where}] or [{text:'Dev'}]; add known index.",
   "Painted labels: click ref:{ocr:'Job',sameRowAs:'QA',sameColumnAs:'New'} or drag AX/OCR fromRef/toRef. Never guess coordinates. No PNG: ocr:'text' or ocrAfter:'text'.",
   "Background pointer/OCR clicks return verified: false. Check once. No effect on an unfocused custom GPU/game canvas? Don't retry or focus. Use its headless/IPC harness or report focus_required.",
-  "Cross-app: one codemode script, background AX. Check isError, completedCount, userFocusChanged. Transform read_text steps[i].text in JS, replace_text or set_value, read back. No keys/clipboard. AX: act → result.elements, wait → observation.elements.",
+  "Cross-app: one codemode script, background AX/window. Check isError, completedCount, userFocusChanged. Transform read_text steps[i].text in JS, replace_text or set_value, read back. No keys/clipboard. AX: act → result.elements, wait → observation.elements.",
   "Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
   "AX recording (no video; passwords redacted): tool_search or codemode for macuse_record_start, macuse_record_status, macuse_record_stop.",
 ].join("\n\n");
