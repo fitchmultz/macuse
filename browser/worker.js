@@ -229,8 +229,8 @@ async function run(tabId, step) {
 /** @param {number} tabId @param {string} expression */
 async function evaluationResult(tabId, expression) {
   const reply = await evaluate(tabId, expression);
-  if (reply.denied !== undefined) {
-    return failure("permission_denied", reply.denied);
+  if (reply.error !== undefined) {
+    return failure(reply.error.code, reply.error.message);
   }
   if (!record(reply.value) || !Object.hasOwn(reply.value, "result")) {
     return failure("unknown_outcome", "The expression failed or did not return a JSON value.");

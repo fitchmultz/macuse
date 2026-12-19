@@ -52,6 +52,7 @@ nodeTest(
     );
     let available = false;
     let permitted = false;
+    let supportsExecute = false;
     const userScripts = {
       getScripts() {
         if (!permitted) {
@@ -59,7 +60,9 @@ nodeTest(
         }
         return [];
       },
-      execute,
+      get execute() {
+        return supportsExecute ? execute : undefined;
+      },
     };
     const remove = t.mock.fn();
     const runtime = {
@@ -228,6 +231,18 @@ nodeTest(
     assert.equal(execute.mock.callCount(), 0);
     assert.equal(executeScript.mock.callCount(), 0);
     permitted = true;
+    const unsupported = await reply({
+      id: "unsupported",
+      tabId: "5",
+      step: { type: "page_eval", expression: "42" },
+    });
+    assert.partialDeepStrictEqual(unsupported, [
+      {
+        error: { code: "unsupported_action", message: "page_eval requires Chromium 135 or newer." },
+        dispatched: false,
+      },
+    ]);
+    supportsExecute = true;
     const value = await reply({
       id: "run",
       tabId: "8",

@@ -52,7 +52,22 @@ nodeTest("store ZIP is reproducible and ships only packaged page actions", async
       assert.doesNotMatch(data.toString(), /userScripts/u);
     }
     if (file === "evaluate.js") {
-      assert.match(data.toString(), /page_eval is unavailable/u);
+      const stub = await exec(
+        process.execPath,
+        [
+          "--input-type=module",
+          "--eval",
+          'import { evaluate } from "./evaluate.js"; console.log(JSON.stringify(await evaluate()));',
+        ],
+        { cwd: directory },
+      );
+      assert.deepEqual(JSON.parse(stub.stdout), {
+        error: {
+          code: "permission_denied",
+          message:
+            "page_eval is unavailable in the Chrome Web Store edition of Macuse. Load the unpacked extension for custom JavaScript.",
+        },
+      });
     } else if (file !== "manifest.json") {
       assert.deepEqual(data, await readFile(join(import.meta.dirname, "../../browser", file)));
     }

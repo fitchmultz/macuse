@@ -16,7 +16,12 @@ if (output === undefined || output === "") {
 const { key: _key, permissions, ...common } = manifest;
 const store = { ...common, permissions: permissions.filter((name) => name !== "userScripts") };
 const denied = `export async function evaluate() {
-  return { denied: "page_eval is unavailable in the Chrome Web Store edition of Macuse." };
+  return {
+    error: {
+      code: "permission_denied",
+      message: "page_eval is unavailable in the Chrome Web Store edition of Macuse. Load the unpacked extension for custom JavaScript.",
+    },
+  };
 }
 `;
 
