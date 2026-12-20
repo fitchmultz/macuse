@@ -1967,8 +1967,10 @@ nodeTest("list scopes linked profiles by browser family independently of tab sea
     await once(server, "listening");
     t.after(() => server.close());
   }
-  const windows = [{ windowId: 42, minimized: true }];
-  const { session, calls } = fixture({ windows });
+  const windows = [
+    { windowId: 42, minimized: true, browser: { tabs: [{ title: "Unlinked profile" }] } },
+  ];
+  const { session, calls, nativeClient } = fixture({ windows });
   const linked = assertStructured(
     await session.callTool("macuse_list", {
       includeBrowserTabs: true,
@@ -1979,6 +1981,12 @@ nodeTest("list scopes linked profiles by browser family independently of tab sea
   );
   assert.deepEqual(linked.browsers, [chrome]);
   assert.equal(calls.length, 0);
+  const nativeList = nativeClient.call;
+  let requestsAtNativeList = -1;
+  nativeClient.call = (...args) => {
+    requestsAtNativeList = requests;
+    return nativeList(...args);
+  };
   /** @param {Record<string, unknown>} params */
   const profiles = async (params) => {
     const result = assertStructured(await session.callTool("macuse_list", params));
@@ -1995,15 +2003,15 @@ nodeTest("list scopes linked profiles by browser family independently of tab sea
     ["Google Chrome", [chrome], "Google Chrome"],
     ["com.google.chrome", [chrome], "com.google.chrome"],
   ])) {
-    const params = { includeBrowserTabs: true, app };
+    const params = { includeBrowserTabs: true, includeWindows: true, app };
+    const beforeList = requests;
     assert.deepEqual(await profiles(params), new Set(expected), app);
-    assert.deepEqual(calls.at(-1)?.params, {
-      ...params,
-      app: nativeApp,
-      skipBrowserBundleIds: [
-        expected[0].browser === "Chrome" ? "com.google.Chrome" : "com.brave.Browser",
-      ],
-    });
+    assert.equal(
+      requestsAtNativeList,
+      beforeList,
+      "native discovery must not wait for linked replies",
+    );
+    assert.deepEqual(calls.at(-1)?.params, { ...params, app: nativeApp });
   }
   const search = { includeBrowserTabs: true, app: "Brave Browser", matchMode: "exact" };
   assert.deepEqual(
@@ -2014,7 +2022,7 @@ nodeTest("list scopes linked profiles by browser family independently of tab sea
     ]),
   );
   assert.deepEqual(await profiles({ ...search, query: "Job" }), new Set());
-  assert.deepEqual(calls.at(-1)?.params.skipBrowserBundleIds, ["com.brave.Browser"]);
+  assert.equal(calls.at(-1)?.params.skipBrowserBundleIds, undefined);
   assert.deepEqual(
     await profiles({ includeBrowserTabs: true }),
     new Set([brave, chrome, otherBrave]),

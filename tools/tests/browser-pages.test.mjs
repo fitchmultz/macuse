@@ -32,7 +32,8 @@ const pinned = { windowId, tabId };
 
 // Replace only the Apple Events boundary. Run the exact serialized script on
 // each call, with the same document but no access to the driver's module scope.
-function fixture() {
+/** @param {Record<string, unknown>} [transport] */
+function fixture(transport = {}) {
   const location = { href: url };
   const document = { URL: url, location, title: "Fixture", marks: 0 };
   const page = createContext({ document, location }, { codeGeneration: { strings: false } });
@@ -48,6 +49,7 @@ function fixture() {
       const reply = /** @type {unknown} */ (runInContext(params.script, page));
       assert.ok(typeof reply === "string");
       return {
+        ...transport,
         reply,
         tabId,
         tabIndex: 2,
@@ -313,7 +315,8 @@ nodeTest("a page wait repeats only its predicate on the same pinned tab", async 
 });
 
 nodeTest("an expired page wait preserves an earlier edit and skips later mutations", async () => {
-  const { session, document, calls } = fixture();
+  const transport = { url: "https://login.example.test/", title: "Sign in" };
+  const { session, document, calls } = fixture(transport);
   const { structuredContent: result } = await session.callTool("macuse_act", {
     ...pinned,
     actions: [mark, { ...wait, url: "/missing", timeoutMs: 50 }, mark],
@@ -333,15 +336,43 @@ nodeTest("an expired page wait preserves an earlier edit and skips later mutatio
         timedOut: true,
         matched: false,
         dispatched: false,
-        url,
-        title: document.title,
+        ...transport,
       },
     ],
   });
   assert.ok(result.error);
-  assert.ok(result.error.message.includes(url));
-  assert.ok(result.error.message.includes(document.title));
+  assert.ok(result.error.message.includes(transport.url));
+  assert.ok(result.error.message.includes(transport.title));
+  assert.ok(!result.error.message.includes(url));
 });
+
+nodeTest(
+  "Apple Events timeouts never present script-supplied locations as tab metadata",
+  async () => {
+    const { session } = fixture();
+    const { structuredContent: result } = await session.callTool("macuse_act", {
+      ...pinned,
+      action: { ...wait, url: "/missing", timeoutMs: 50 },
+    });
+    assert.equal(result.error?.code, "verification_failed");
+    assert.doesNotMatch(result.error.message, /example\.test|Fixture/u);
+    assert.equal(result.steps[0]?.url, undefined);
+    assert.equal(result.steps[0]?.title, undefined);
+  },
+);
+
+nodeTest(
+  "transport location takes precedence over the script result of a matched wait",
+  async () => {
+    const tab = { url: "https://transport.example.test/", title: "Transport tab" };
+    const { session } = fixture({ tab });
+    const { structuredContent: result } = await session.callTool("macuse_act", {
+      ...pinned,
+      action: wait,
+    });
+    assert.partialDeepStrictEqual(result.steps, [{ matched: true, ...tab }]);
+  },
+);
 
 for (const cause of ["caller cancellation", "batch deadline"]) {
   nodeTest(`${cause} interrupts an in-flight page wait without losing prior edits`, async () => {
