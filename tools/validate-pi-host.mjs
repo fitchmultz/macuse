@@ -273,7 +273,7 @@ try {
     ["@earendil-works/pi-coding-agent", root],
     ["@earendil-works/pi-ai", ai],
     ["@earendil-works/pi-tui", resolveHostPkg("@earendil-works/pi-tui")],
-    ["typebox", resolveHostPkg("typebox")],
+    // Leave typebox to the host loader, as on a Git install without development peers.
   ];
   for (const [name, target] of links) {
     const link = join(scratch, "node_modules", name);

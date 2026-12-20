@@ -175,6 +175,25 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "a raw original cannot reuse a projection after its recorded resize profile changes",
+  async () => {
+    const index = await countedImageIndex();
+    const sm = SessionManager.inMemory();
+    const { message, profile, original } = await resizedScreenshot();
+    const macuse = { originalContent: [original], originalResizeOptions: { ...profile } };
+    const appended = { ...message, details: { macuse } };
+    sm.appendMessage(appended);
+    await index.select(sm, [appended], profile);
+    Object.assign(macuse.originalResizeOptions, { maxWidth: 2, maxHeight: 2 });
+    const selected = await index.select(sm, [appended], profile);
+    assert.equal(resizeImage.mock.callCount(), 2);
+    const invalid = selected.get("image");
+    assert.equal(invalid?.role, "toolResult");
+    assert.deepEqual(invalid.details, { macuse: {} });
+  },
+);
+
 nodeTest("an edited journal resize profile cannot inherit a live verification", async () => {
   const index = await countedImageIndex();
   const sm = SessionManager.inMemory();
