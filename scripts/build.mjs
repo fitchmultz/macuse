@@ -12,8 +12,9 @@ export async function buildPackage(esbuild) {
     outdir: "dist/extensions",
     splitting: true,
     minify: true,
-    // These modules locate assets (and hash their own source) relative to the original lib/ URLs.
-    external: ["browser-install", "helper-build", "helper-release"].map((name) =>
+    // Preserve the native transport boundary and asset-relative imports in lib/.
+    // The helper build also hashes its own source as part of the release identity.
+    external: ["browser-install", "native-client"].map((name) =>
       resolve(root, "lib", `${name}.mjs`),
     ),
     bundle: true,
