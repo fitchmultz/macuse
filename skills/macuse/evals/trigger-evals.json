@@ -75,9 +75,9 @@
     "reason": "Debugging the helper build doesn’t require operating a Mac app."
   },
   {
-    "query": "Check my signed-in Okta dashboard behind Cloudflare in my linked Chrome profile without interrupting my typing.",
+    "query": "Check my signed-in Okta dashboard in my linked Chrome profile without re-authenticating or interrupting my typing.",
     "should_trigger": true,
-    "reason": "Reuses an existing signed-in Chrome profile via Macuse page_* actions to avoid Cloudflare/SSO login friction in the background."
+    "reason": "Reuses an existing signed-in SSO session in a linked Chrome profile via Macuse page_* actions in the background."
   },
   {
     "query": "Launch /Applications/Demo.app in the background with --profile test without stealing focus.",

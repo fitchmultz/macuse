@@ -1,6 +1,6 @@
 ---
 name: macuse
-description: Work in signed-in Chrome, Brave or Safari tabs on a Mac (reusing existing SSO, Okta, Google or passkey sessions and avoiding Cloudflare, Turnstile or anti-bot blocks) without interrupting the user. Launch .app bundles in the background without stealing focus (launch_app with args), capture native window or display screenshots and OCR, and operate macOS apps, menus, file dialogs, notifications, the Dock and clipboard while the user types elsewhere.
+description: Work in signed-in Chrome, Brave or Safari tabs on a Mac (reusing existing SSO, Okta, Google or passkey sessions in desktop tabs without re-authenticating) without interrupting the user. Launch .app bundles in the background without stealing focus (launch_app with args), capture native window or display screenshots and OCR, and operate macOS apps, menus, file dialogs, notifications, the Dock and clipboard while the user types elsewhere.
 ---
 
 # Macuse
