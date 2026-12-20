@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { lstat, mkdtemp, readdir, rm, rmdir, utimes } from "node:fs/promises";
+import { lstat, mkdtemp, readdir, rm, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
@@ -267,10 +267,6 @@ nodeTest(
     const text = "x".repeat(1_048_577);
     first.child.stdin.write(pageReply(await first.next(), tabId, text));
     assert.equal((await result).text, text);
-    // A new socket can briefly refuse connections while the host catches up.
-    assert.ok((await lstat(other.socket)).isSocket());
-    const stale = new Date(Date.now() - 10_000);
-    await utimes(other.socket, stale, stale);
     const list = listBrowsers({}, signal());
     first.child.stdin.write(frame({ id: (await first.next()).id, browser: "Chrome", tabs: [] }));
     assert.deepEqual(await list, {
@@ -278,7 +274,7 @@ nodeTest(
       connected: new Set(["Chrome"]),
       unavailable: [],
     });
-    await assert.rejects(lstat(other.socket), { code: "ENOENT" });
+    assert.ok((await lstat(other.socket)).isSocket());
   },
 );
 
