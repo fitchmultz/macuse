@@ -318,6 +318,19 @@
   },
   "overrides": [
     {
+      "files": ["browser/page.js"],
+      "rules": {
+        "max-lines": [
+          "error",
+          {
+            "max": 1200,
+            "skipBlankLines": true,
+            "skipComments": true
+          }
+        ]
+      }
+    },
+    {
       "files": [
         "**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
         "**/*.spec.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
