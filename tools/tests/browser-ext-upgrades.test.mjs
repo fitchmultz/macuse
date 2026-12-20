@@ -478,6 +478,58 @@ nodeTest(
 );
 
 nodeTest(
+  "navigation rechecks redirects and title after an outstanding readyState probe",
+  async (t) => {
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const fx = await loadWorkerFixture("nav-probe-redirect");
+    const url = "https://slow.example/app";
+    const destination = "https://next.example/";
+    const old = fx.tabMap.get(8);
+    assert.ok(old);
+    for (const [id, change] of /** @type {const} */ ([
+      ["pending", { pendingUrl: destination }],
+      ["redirected", { url: destination }],
+      ["stable", { title: "Fresh title" }],
+    ])) {
+      fx.tabMap.set(8, old);
+      const probe = Promise.withResolvers();
+      const execute = t.mock.fn(() => probe.promise);
+      fx.setScriptImpl(execute);
+      fx.ports[0]?.onMessage.fire({
+        id,
+        tabId: "8",
+        step: { type: "page_navigate", url, timeoutMs: 120 },
+      });
+      await fx.flush();
+      const loading = { ...old, url, status: "loading", title: "Intermediate" };
+      fx.tabMap.set(8, loading);
+      t.mock.timers.tick(90);
+      await fx.flush();
+      assert.equal(execute.mock.callCount(), 1);
+      fx.tabMap.set(8, { ...loading, ...change });
+      probe.resolve([{ result: "interactive" }]);
+      await fx.flush();
+      if (id === "stable") {
+        assert.partialDeepStrictEqual(fx.posted.pop(), {
+          id,
+          verified: true,
+          url,
+          title: "Fresh title",
+        });
+      } else {
+        assert.equal(fx.posted.length, 0, id);
+        t.mock.timers.tick(30);
+        await fx.flush();
+        assert.partialDeepStrictEqual(fx.posted.pop(), { id, error: { code: "unknown_outcome" } });
+      }
+    }
+  },
+);
+
+nodeTest(
   "worker ignores unrelated user focus changes and classifies script and eval errors accurately",
   async (t) => {
     t.after(() => {

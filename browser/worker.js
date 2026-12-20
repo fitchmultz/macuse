@@ -279,9 +279,15 @@ async function probeNavigation(tabId, ctx) {
   if (ctx.isSettled() || !canProbeTab(tab, ctx)) {
     return;
   }
+  const { url } = tab;
   const state = await probeReadyState(tabId);
-  if (state === "interactive" || state === "complete") {
-    ctx.finish({ ...tab, url: tab.url, title: tab.title ?? "" });
+  if (ctx.isSettled() || (state !== "interactive" && state !== "complete")) {
+    return;
+  }
+  // The script targets a tab, so a redirect can replace its document during injection.
+  const current = await chrome.tabs.get(tabId).catch(() => undefined);
+  if (canProbeTab(current, ctx) && current.url === url) {
+    ctx.finish(current);
   }
 }
 
