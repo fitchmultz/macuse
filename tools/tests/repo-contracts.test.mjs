@@ -262,7 +262,7 @@ nodeTest("Antigravity loads the entire Macuse skill body", () => {
 
 nodeTest("macuse-config supports antigravity and merges into existing mcp_config.json", () => {
   const configBin = resolve(repoRoot, "tools/macuse-config.mjs");
-  for (const client of ["antigravity", "cursor", "claude-desktop", "generic"]) {
+  for (const client of ["antigravity", "cursor", "claude-desktop", "claude-code", "generic"]) {
     const stdout = execFileSync(process.execPath, [configBin, client, "--pretty"], {
       cwd: repoRoot,
       encoding: "utf8",
@@ -272,7 +272,16 @@ nodeTest("macuse-config supports antigravity and merges into existing mcp_config
       isRecord(parsed) && isRecord(parsed.mcpServers) && isRecord(parsed.mcpServers.macuse),
     );
     assert.equal(parsed.mcpServers.macuse.command, process.execPath);
+    if (client === "claude-code") {
+      assert.equal(parsed.mcpServers.macuse.type, "stdio");
+    }
   }
+  const codexStdout = execFileSync(process.execPath, [configBin, "codex"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  assert.match(codexStdout, /^\[mcp_servers\.macuse\]\n/u);
+  assert.match(codexStdout, /\[mcp_servers\.macuse\.env\]\nMACUSE_CWD = /u);
 
   const dir = mkdtempSync(resolve(tmpdir(), "macuse-config-"));
   try {

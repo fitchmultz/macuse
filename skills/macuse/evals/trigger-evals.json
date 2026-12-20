@@ -75,6 +75,21 @@
     "reason": "Debugging the helper build doesn’t require operating a Mac app."
   },
   {
+    "query": "Check my signed-in Okta dashboard behind Cloudflare in my linked Chrome profile without interrupting my typing.",
+    "should_trigger": true,
+    "reason": "Reuses an existing signed-in Chrome profile via Macuse page_* actions to avoid Cloudflare/SSO login friction in the background."
+  },
+  {
+    "query": "Launch /Applications/Demo.app in the background with --profile test without stealing focus.",
+    "should_trigger": true,
+    "reason": "Launches a macOS .app bundle with args via launch_app and allowFocus: false instead of running GUI binaries in bash."
+  },
+  {
+    "query": "Upload ~/Downloads/report.pdf into the file input on my open Chrome tab without opening a macOS file dialog.",
+    "should_trigger": true,
+    "reason": "Uses page_upload on a pinned browser tab in the background."
+  },
+  {
     "query": "Use Peekaboo to inspect Finder's toolbar.",
     "should_trigger": false,
     "reason": "Explicitly chooses another native automation tool."

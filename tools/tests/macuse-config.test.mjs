@@ -229,3 +229,98 @@ nodeTest("malformed or ambiguous target config is rejected without changing byte
     assert.equal(await readFile(path, "utf8"), original);
   }
 });
+
+nodeTest("claude-code emits stdio mcpServers JSON and merges into .mcp.json cleanly", async (t) => {
+  const { dir } = await fixture(t);
+  const mcpPath = join(dir, ".mcp.json");
+  const preview = await exec(process.execPath, [
+    configBin,
+    "claude-code",
+    "--pretty",
+    "--cwd",
+    dir,
+  ]);
+  const parsed = /** @type {unknown} */ (JSON.parse(preview.stdout));
+  assert.deepEqual(parsed, {
+    mcpServers: {
+      macuse: {
+        type: "stdio",
+        command: process.execPath,
+        args: [fileURLToPath(new URL("../macuse-mcp.mjs", import.meta.url))],
+        env: { MACUSE_CWD: dir },
+      },
+    },
+  });
+
+  await writeFile(
+    mcpPath,
+    JSON.stringify({
+      mcpServers: {
+        other: { type: "http", url: "https://example.com/mcp" },
+        macuse: {
+          type: "sse",
+          url: "https://old.example/mcp",
+          env: { KEEP_ME: "1" },
+        },
+      },
+    }),
+  );
+  await exec(process.execPath, [
+    configBin,
+    "claude-code",
+    "--pretty",
+    "--out",
+    mcpPath,
+    "--cwd",
+    dir,
+  ]);
+  const merged = /** @type {unknown} */ (JSON.parse(await readFile(mcpPath, "utf8")));
+  assert.deepEqual(merged, {
+    mcpServers: {
+      other: { type: "http", url: "https://example.com/mcp" },
+      macuse: {
+        type: "stdio",
+        command: process.execPath,
+        args: [fileURLToPath(new URL("../macuse-mcp.mjs", import.meta.url))],
+        env: { KEEP_ME: "1", MACUSE_CWD: dir },
+      },
+    },
+  });
+});
+
+nodeTest(
+  "codex prints a valid TOML snippet with escaped keys/strings and rejects --out before writing",
+  async (t) => {
+    const { dir } = await fixture(t);
+    const cwd = `${dir}/quoted "dir"\\nested`;
+    const { stdout } = await exec(process.execPath, [
+      configBin,
+      "codex",
+      "--pretty",
+      "--server",
+      "work.macuse dev",
+      "--cwd",
+      cwd,
+    ]);
+    const mcpScript = fileURLToPath(new URL("../macuse-mcp.mjs", import.meta.url));
+    assert.equal(
+      stdout,
+      [
+        '[mcp_servers."work.macuse dev"]',
+        `command = ${JSON.stringify(process.execPath)}`,
+        `args = [${JSON.stringify(mcpScript)}]`,
+        "",
+        '[mcp_servers."work.macuse dev".env]',
+        `MACUSE_CWD = ${JSON.stringify(cwd)}`,
+        "",
+      ].join("\n"),
+    );
+
+    const outToml = join(dir, "config.toml");
+    await assert.rejects(
+      exec(process.execPath, [configBin, "codex", "--out", outToml]),
+      /--out only supports JSON mcpServers files/u,
+    );
+    assert.deepEqual(await readdir(dir), []);
+  },
+);

@@ -1,0 +1,53 @@
+import assert from "node:assert/strict";
+import nodeTest from "node:test";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const mcpScript = fileURLToPath(new URL("../macuse-mcp.mjs", import.meta.url));
+
+nodeTest("macuse-mcp publishes concise client-neutral instructions on initialize", async () => {
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [mcpScript],
+    stderr: "pipe",
+  });
+  const client = new Client({ name: "macuse-mcp-test", version: "1.0.0" });
+  try {
+    await client.connect(transport);
+    const instructions = client.getInstructions();
+    if (instructions === undefined) {
+      assert.fail("macuse-mcp server did not return instructions on initialize");
+    }
+    for (const expected of [
+      "allowFocus: false",
+      "focus_required",
+      "launch_app",
+      "activate: false",
+      "args",
+      "macuse_list({ includeBrowserTabs: true, includeWindows: false, includeApps: false })",
+      "page_open",
+      "page_read",
+      "page_click",
+      "page_fill",
+      "page_press",
+      "page_scroll",
+      "page_upload",
+      "25 MiB",
+      "browsers[].pageEvalAvailable",
+      "durationMs: 80-100",
+      "ocr_present",
+      "unknown_outcome",
+    ]) {
+      assert.ok(instructions.includes(expected), `Missing instruction fragment: ${expected}`);
+    }
+    assert.doesNotMatch(
+      instructions,
+      /\/macuse-setup|codemode|tool_search|agent_browser|browser\/CDP/u,
+    );
+    const listed = await client.listTools();
+    assert.equal(listed.tools.length, 8);
+  } finally {
+    await client.close();
+  }
+});
