@@ -1,0 +1,1686 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { connect } from "node:net";
+import { join } from "node:path";
+import nodeTest from "node:test";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { createContext, runInContext, Script } from "node:vm";
+import { runPage } from "../../browser/page.js";
+import { toBrowser } from "../../lib/browser-wire.mjs";
+import { isObject, isUnknownArray } from "../../lib/guards.mjs";
+import { MacuseSession } from "../../lib/macuse-session.mjs";
+
+const hostScript = fileURLToPath(new URL("../macuse-browser-host.mjs", import.meta.url));
+const workerURL = new URL("../../browser/worker.js", import.meta.url).href;
+
+/** @param {unknown} message */
+function encodeFrame(message) {
+  const body = Buffer.from(JSON.stringify(message));
+  const header = Buffer.alloc(4);
+  header.writeUInt32LE(body.length);
+  return Buffer.concat([header, body]);
+}
+
+/** @param {import('node:stream').Readable} stream */
+async function* readNativeFrames(stream) {
+  let buffer = Buffer.alloc(0);
+  for await (const chunk of stream) {
+    assert.ok(Buffer.isBuffer(chunk));
+    buffer = Buffer.concat([buffer, chunk]);
+    while (buffer.length >= 4 && buffer.length >= 4 + buffer.readUInt32LE()) {
+      const end = 4 + buffer.readUInt32LE();
+      const raw = buffer.subarray(4, end);
+      buffer = buffer.subarray(end);
+      yield {
+        bytes: raw.length,
+        message: /** @type {unknown} */ (JSON.parse(raw.toString("utf8"))),
+      };
+    }
+  }
+}
+
+/** @param {import('node:test').TestContext} t */
+async function spawnHost(t) {
+  const prevHome = process.env.HOME;
+  const home = await mkdtemp("/tmp/macuse-chunk-");
+  process.env.HOME = home;
+  const dir = join(home, "Library", "Application Support", "macuse", "links");
+  const child = spawn(process.execPath, [hostScript], {
+    cwd: home,
+    env: { ...process.env, TMPDIR: home },
+  });
+  t.after(async () => {
+    if (prevHome === undefined) {
+      delete process.env.HOME;
+    } else {
+      process.env.HOME = prevHome;
+    }
+    if (child.exitCode === null && child.signalCode === null) {
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.kill("SIGKILL");
+      await once(child, "exit");
+    }
+    await rm(home, { recursive: true, force: true });
+  });
+  const sock = await t.waitFor(async () => {
+    const entry = (await readdir(dir)).find((name) => name.endsWith(".sock"));
+    assert.ok(entry !== undefined);
+    return join(dir, entry);
+  });
+  const frames = readNativeFrames(child.stdout);
+  const next = async () => {
+    const item = await frames.next();
+    assert.ok(item.done !== true);
+    return item.value;
+  };
+  assert.deepEqual((await next()).message, { id: "" });
+  return { child, sock, next };
+}
+
+nodeTest(
+  "browser host chunks large ASCII and heavily escaped payloads under Chrome's 1 MiB cap",
+  { timeout: 10_000 },
+  async (t) => {
+    const { child, sock, next } = await spawnHost(t);
+
+    /** @param {Record<string, unknown>} payload */
+    const sendSocket = async (payload) => {
+      const client = connect(sock);
+      client.resume();
+      await once(client, "connect");
+      client.write(encodeFrame(payload));
+      return client;
+    };
+
+    const smallPayload = {
+      id: "small-1",
+      tabId: "7",
+      step: { type: "page_read" },
+    };
+    const smallClient = await sendSocket(smallPayload);
+    const smallFrame = await next();
+    assert.deepEqual(smallFrame.message, smallPayload);
+    child.stdin.write(encodeFrame({ id: "small-1", items: [] }));
+    await once(smallClient, "close");
+
+    for (const [id, value] of /** @type {const} */ ([
+      ["large-b64", "A".repeat(1_300_000)],
+      ["large-escaped", '"\\'.repeat(400_000)],
+    ])) {
+      const payload = {
+        id,
+        tabId: "7",
+        step: {
+          type: "page_upload",
+          target: { css: "input[type=file]" },
+          files: [{ name: "doc.pdf", mimeType: "application/pdf", base64: value }],
+        },
+      };
+      const client = await sendSocket(payload);
+      const first = await next();
+      assert.ok(isObject(first.message) && typeof first.message.__macuseChunk === "string");
+      assert.ok(isObject(first.message) && typeof first.message.total === "number");
+      const total = first.message.total;
+      const chunkId = first.message.__macuseChunk;
+      assert.ok(total >= 2, `expected chunking for ${id}`);
+      /** @type {string[]} */
+      const parts = Array.from({ length: total }, () => "");
+      const collect = (/** @type {{bytes: number, message: unknown}} */ frame) => {
+        assert.ok(frame.bytes < toBrowser, `frame ${frame.bytes} exceeded 1 MiB`);
+        assert.ok(isObject(frame.message));
+        assert.equal(frame.message.__macuseChunk, chunkId);
+        assert.equal(frame.message.total, total);
+        assert.ok(
+          typeof frame.message.index === "number" && typeof frame.message.slice === "string",
+        );
+        parts[frame.message.index] = frame.message.slice;
+      };
+      collect(first);
+      for (let i = 1; i < total; i += 1) {
+        collect(await next());
+      }
+      assert.deepEqual(JSON.parse(parts.join("")), payload);
+      child.stdin.write(encodeFrame({ id, dispatched: true, verified: true, count: 1 }));
+      await once(client, "close");
+    }
+  },
+);
+
+function createEvent() {
+  /** @type {Set<(...args: unknown[]) => void>} */
+  const listeners = new Set();
+  return {
+    listeners,
+    addListener: listeners.add.bind(listeners),
+    removeListener: listeners.delete.bind(listeners),
+    /** @param {...unknown} args */
+    fire(...args) {
+      for (const listener of listeners) {
+        listener(...args);
+      }
+    },
+  };
+}
+
+/** @param {string} caseName @param {{lastError?: {message?: string}, userScriptsDescriptor?: PropertyDescriptor}} [options] */
+async function loadWorkerFixture(caseName, options = {}) {
+  const onStartup = createEvent();
+  const onInstalled = createEvent();
+  const onConnect = createEvent();
+  const onUpdated = createEvent();
+  const onRemoved = createEvent();
+  const onReplaced = createEvent();
+  const onActivated = createEvent();
+  const onCreated = createEvent();
+  const onFocusChanged = createEvent();
+  /** @type {Array<{onMessage: ReturnType<typeof createEvent>, onDisconnect: ReturnType<typeof createEvent>, postMessage: (msg: unknown) => void}>} */
+  const ports = [];
+  /** @type {unknown[]} */
+  const posted = [];
+  const runtime = {
+    lastError: options.lastError,
+    onStartup,
+    onInstalled,
+    onConnect,
+    connectNative() {
+      const port = {
+        onMessage: createEvent(),
+        onDisconnect: createEvent(),
+        /** @param {unknown} message */
+        postMessage(message) {
+          posted.push(message);
+        },
+      };
+      ports.push(port);
+      return port;
+    },
+  };
+  /** @type {Map<number, Record<string, unknown>>} */
+  const tabMap = new Map([
+    [
+      5,
+      {
+        id: 5,
+        windowId: 1,
+        index: 0,
+        active: true,
+        url: "https://example.org/",
+        status: "complete",
+      },
+    ],
+    [
+      8,
+      {
+        id: 8,
+        windowId: 1,
+        index: 1,
+        active: false,
+        url: "https://idmsa.apple.com/auth",
+        status: "complete",
+      },
+    ],
+  ]);
+  const windowsState = {
+    list: [{ id: 1, focused: false }],
+  };
+  /** @type {(args: Record<string, unknown>) => unknown} */
+  let scriptImpl = () => [{ result: { dispatched: true, verified: true } }];
+  /** @type {(args: {js:[{code:string}]}) => Promise<unknown[]>} */
+  let evalImpl = async ({ js }) => {
+    const raw = /** @type {unknown} */ (await new Script(js[0].code).runInNewContext());
+    return [{ result: /** @type {unknown} */ (JSON.parse(JSON.stringify(raw))) }];
+  };
+  const chromeMock = {
+    runtime,
+    storage: { local: { get: async () => ({ enabled: true }) } },
+    tabs: {
+      TAB_ID_NONE: -1,
+      onUpdated,
+      onRemoved,
+      onReplaced,
+      onActivated,
+      onCreated,
+      query: async (/** @type {{active?: boolean}} */ filter = {}) =>
+        [...tabMap.values()].filter((tab) => (filter.active === true ? tab.active === true : true)),
+      get: async (/** @type {number} */ id) => tabMap.get(id),
+      update: async (/** @type {number} */ id, /** @type {Record<string, unknown>} */ props) => {
+        const current = tabMap.get(id);
+        return current === undefined ? undefined : { ...current, ...props };
+      },
+      create: async (/** @type {Record<string, unknown>} */ props) => ({ id: 9, ...props }),
+      remove: async () => undefined,
+    },
+    windows: {
+      WINDOW_ID_NONE: -1,
+      onFocusChanged,
+      getAll: async () => windowsState.list,
+      getLastFocused: async () => ({ id: 1 }),
+    },
+    scripting: {
+      executeScript: async (/** @type {Record<string, unknown>} */ args) => scriptImpl(args),
+    },
+  };
+  if (options.userScriptsDescriptor !== undefined) {
+    Object.defineProperty(chromeMock, "userScripts", options.userScriptsDescriptor);
+  } else {
+    Object.defineProperty(chromeMock, "userScripts", {
+      configurable: true,
+      get() {
+        return {
+          getScripts: async () => [],
+          execute: (/** @type {{js:[{code:string}]}} */ args) => evalImpl(args),
+        };
+      },
+    });
+  }
+  Object.defineProperty(globalThis, "chrome", { configurable: true, value: chromeMock });
+  await import(`${workerURL}?case=${caseName}`);
+  const flush = async () => {
+    await nextTurn();
+    await nextTurn();
+    await nextTurn();
+  };
+  return {
+    ports,
+    posted,
+    tabMap,
+    windowsState,
+    runtime,
+    onStartup,
+    onInstalled,
+    onConnect,
+    onUpdated,
+    onRemoved,
+    onActivated,
+    onCreated,
+    onFocusChanged,
+    setScriptImpl: (/** @type {(args: Record<string, unknown>) => unknown} */ fn) => {
+      scriptImpl = fn;
+    },
+    setEvalImpl: (/** @type {(args: {js:[{code:string}]}) => Promise<unknown[]>} */ fn) => {
+      evalImpl = fn;
+    },
+    flush,
+  };
+}
+
+nodeTest("worker handles listTabs URL fallback and safe pageEvalAvailable detection", async (t) => {
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "chrome");
+  });
+
+  await t.test("returns true when userScripts works and falls back to pendingUrl", async () => {
+    const fx = await loadWorkerFixture("list-enabled");
+    fx.tabMap.set(12, {
+      id: 12,
+      windowId: 1,
+      index: 2,
+      active: false,
+      url: "",
+      pendingUrl: "https://pending.example/",
+      status: "loading",
+    });
+    fx.ports[0]?.onMessage.fire({ id: "list-1", step: { type: "page_tabs" } });
+    await fx.flush();
+    const reply = fx.posted.at(-1);
+    assert.partialDeepStrictEqual(reply, { id: "list-1", pageEvalAvailable: true });
+    assert.ok(isObject(reply) && isUnknownArray(reply.tabs));
+    const pending = reply.tabs.find((tab) => isObject(tab) && tab.tabId === "12");
+    assert.partialDeepStrictEqual(pending, { url: "https://pending.example/" });
+  });
+
+  await t.test("returns false when chrome.userScripts is undefined", async () => {
+    const fx = await loadWorkerFixture("list-undef", {
+      userScriptsDescriptor: { configurable: true, value: undefined },
+    });
+    fx.ports[0]?.onMessage.fire({ id: "list-2", step: { type: "page_tabs" } });
+    await fx.flush();
+    assert.partialDeepStrictEqual(fx.posted.at(-1), { id: "list-2", pageEvalAvailable: false });
+  });
+
+  await t.test("returns false when chrome.userScripts getter throws", async () => {
+    const fx = await loadWorkerFixture("list-throws", {
+      userScriptsDescriptor: {
+        configurable: true,
+        get() {
+          throw new Error("Allow User Scripts is disabled");
+        },
+      },
+    });
+    fx.ports[0]?.onMessage.fire({ id: "list-3", step: { type: "page_tabs" } });
+    await fx.flush();
+    assert.partialDeepStrictEqual(fx.posted.at(-1), { id: "list-3", pageEvalAvailable: false });
+  });
+});
+
+nodeTest(
+  "worker reassembles out-of-order chunks, ignores duplicates, and cleans up on disconnect",
+  async (t) => {
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+    const fx = await loadWorkerFixture("chunk-reassemble");
+    const full = JSON.stringify({
+      id: "chunked-1",
+      tabId: "8",
+      step: {
+        type: "page_upload",
+        target: { css: "input" },
+        files: [{ name: "a.txt", mimeType: "text/plain", base64: "YQ==" }],
+      },
+    });
+    const mid = Math.floor(full.length / 2);
+    const port = fx.ports[0];
+    assert.ok(port !== undefined);
+    // Out of order + duplicate + invalid chunk.
+    port.onMessage.fire({ __macuseChunk: "bad", index: 0, total: 999, slice: "x" });
+    port.onMessage.fire({ __macuseChunk: "c1", index: 1, total: 2, slice: full.slice(mid) });
+    port.onMessage.fire({ __macuseChunk: "c1", index: 1, total: 2, slice: "ignored" });
+    assert.equal(fx.posted.length, 0);
+    port.onMessage.fire({ __macuseChunk: "c1", index: 0, total: 2, slice: full.slice(0, mid) });
+    await fx.flush();
+    assert.partialDeepStrictEqual(fx.posted.at(-1), {
+      id: "chunked-1",
+      dispatched: true,
+      verified: true,
+    });
+    // Partial chunk dropped across disconnect must not leak into next port.
+    port.onMessage.fire({ id: "" });
+    port.onMessage.fire({ __macuseChunk: "c2", index: 0, total: 2, slice: full.slice(0, mid) });
+    port.onDisconnect.fire();
+    assert.equal(fx.ports.length, 2);
+    fx.ports[1]?.onMessage.fire({
+      __macuseChunk: "c2",
+      index: 1,
+      total: 2,
+      slice: full.slice(mid),
+    });
+    await fx.flush();
+    assert.equal(fx.posted.length, 1);
+  },
+);
+
+nodeTest(
+  "worker handles SSO redirect back to previousURL and readyState probe before timeout",
+  async (t) => {
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+    const fx = await loadWorkerFixture("nav-sso");
+    const port = fx.ports[0];
+    assert.ok(port !== undefined);
+    const prevURL = "https://idmsa.apple.com/auth";
+    port.onMessage.fire({
+      id: "sso",
+      tabId: "8",
+      step: { type: "page_navigate", url: "https://developer.apple.com/account", timeoutMs: 2_000 },
+    });
+    await fx.flush();
+    fx.onUpdated.fire(
+      8,
+      { status: "loading" },
+      { id: 8, windowId: 1, url: prevURL, status: "loading" },
+    );
+    fx.onUpdated.fire(
+      8,
+      { status: "complete" },
+      { id: 8, windowId: 1, url: prevURL, title: "Sign In", status: "complete" },
+    );
+    await fx.flush();
+    assert.partialDeepStrictEqual(fx.posted.at(-1), {
+      id: "sso",
+      verified: true,
+      url: prevURL,
+      title: "Sign In",
+    });
+
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const probe = t.mock.fn(() => [{ result: "interactive" }]);
+    fx.setScriptImpl(probe);
+    const nextURL = "https://slow.example/app";
+    for (const [id, url, state] of /** @type {const} */ ([
+      ["reload", prevURL, { status: "loading" }],
+      ["loading-old", nextURL, { status: "loading" }],
+      ["pending", nextURL, { status: "complete", pendingUrl: nextURL }],
+      [
+        "redirecting",
+        nextURL,
+        { status: "loading", url: nextURL, pendingUrl: "https://next.example/" },
+      ],
+      ["unchanged", nextURL, { status: "complete" }],
+      ["committed", nextURL, { url: nextURL, status: "loading", pendingUrl: undefined }],
+    ])) {
+      const old = { id: 8, windowId: 1, url: prevURL, status: "complete" };
+      fx.tabMap.set(8, old);
+      port.onMessage.fire({ id, tabId: "8", step: { type: "page_navigate", url, timeoutMs: 120 } });
+      await fx.flush();
+      if (id !== "unchanged") {
+        fx.onUpdated.fire(8, { status: "loading" }, { ...old, status: "loading" });
+      }
+      fx.tabMap.set(8, { ...old, ...state });
+      t.mock.timers.tick(90);
+      await fx.flush();
+      t.mock.timers.tick(30);
+      await fx.flush();
+      if (id === "committed") {
+        assert.equal(probe.mock.callCount(), 1);
+        assert.partialDeepStrictEqual(fx.posted.at(-1), { id, verified: true, url: nextURL });
+      } else {
+        assert.equal(probe.mock.callCount(), 0, id);
+        assert.partialDeepStrictEqual(fx.posted.at(-1), { id, error: { code: "unknown_outcome" } });
+      }
+    }
+  },
+);
+
+nodeTest(
+  "navigation rechecks redirects and title after an outstanding readyState probe",
+  async (t) => {
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const fx = await loadWorkerFixture("nav-probe-redirect");
+    const url = "https://slow.example/app";
+    const destination = "https://next.example/";
+    const old = fx.tabMap.get(8);
+    assert.ok(old);
+    for (const [id, change] of /** @type {const} */ ([
+      ["pending", { pendingUrl: destination }],
+      ["redirected", { url: destination }],
+      ["stable", { title: "Fresh title" }],
+    ])) {
+      fx.tabMap.set(8, old);
+      const probe = Promise.withResolvers();
+      const execute = t.mock.fn(() => probe.promise);
+      fx.setScriptImpl(execute);
+      fx.ports[0]?.onMessage.fire({
+        id,
+        tabId: "8",
+        step: { type: "page_navigate", url, timeoutMs: 120 },
+      });
+      await fx.flush();
+      const loading = { ...old, url, status: "loading", title: "Intermediate" };
+      fx.tabMap.set(8, loading);
+      t.mock.timers.tick(90);
+      await fx.flush();
+      assert.equal(execute.mock.callCount(), 1);
+      fx.tabMap.set(8, { ...loading, ...change });
+      probe.resolve([{ result: "interactive" }]);
+      await fx.flush();
+      if (id === "stable") {
+        assert.partialDeepStrictEqual(fx.posted.pop(), {
+          id,
+          verified: true,
+          url,
+          title: "Fresh title",
+        });
+      } else {
+        assert.equal(fx.posted.length, 0, id);
+        t.mock.timers.tick(30);
+        await fx.flush();
+        assert.partialDeepStrictEqual(fx.posted.pop(), { id, error: { code: "unknown_outcome" } });
+      }
+    }
+  },
+);
+
+nodeTest(
+  "worker ignores unrelated user focus changes and classifies script and eval errors accurately",
+  async (t) => {
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+    const fx = await loadWorkerFixture("focus-errors");
+    const port = fx.ports[0];
+    assert.ok(port !== undefined);
+    fx.windowsState.list = [
+      { id: 1, focused: false },
+      { id: 2, focused: true },
+    ];
+    fx.setScriptImpl(() => {
+      fx.onActivated.fire({ windowId: 2, tabId: 99 });
+      fx.onFocusChanged.fire(2);
+      return [{ result: { matched: true } }];
+    });
+    port.onMessage.fire({ id: "quiet", tabId: "8", step: { type: "page_wait", text: "ok" } });
+    await fx.flush();
+    assert.partialDeepStrictEqual(fx.posted.at(-1), {
+      id: "quiet",
+      browserTabChanged: false,
+      browserFocusChanged: false,
+      tab: { url: "https://idmsa.apple.com/auth", title: "" },
+    });
+
+    // Pending page_wait carries url, title, and transport-owned tab metadata.
+    fx.tabMap.set(8, {
+      id: 8,
+      windowId: 1,
+      index: 1,
+      active: false,
+      url: "https://example.org/",
+      pendingUrl: "https://next.example/",
+      title: "Loading",
+      status: "loading",
+    });
+    port.onMessage.fire({ id: "pending", tabId: "8", step: { type: "page_wait", text: "ready" } });
+    await fx.flush();
+    assert.partialDeepStrictEqual(fx.posted.at(-1), {
+      id: "pending",
+      matched: false,
+      url: "https://example.org/",
+      title: "Loading",
+      tab: { url: "https://example.org/", title: "Loading" },
+    });
+
+    // page_read overwrites/attaches transport-owned tab metadata after frame spread.
+    fx.tabMap.set(8, {
+      id: 8,
+      windowId: 1,
+      index: 1,
+      active: false,
+      url: "https://trusted.example/app",
+      title: "Trusted Title",
+      status: "complete",
+    });
+    fx.setScriptImpl(() => [
+      { result: { items: [], tab: { url: "https://spoofed.example/", title: "Spoof" } } },
+    ]);
+    port.onMessage.fire({ id: "read-tab", tabId: "8", step: { type: "page_read" } });
+    await fx.flush();
+    assert.partialDeepStrictEqual(fx.posted.at(-1), {
+      id: "read-tab",
+      tab: { url: "https://trusted.example/app", title: "Trusted Title" },
+    });
+
+    // Web Store URL blocked up front.
+    fx.tabMap.set(8, {
+      id: 8,
+      windowId: 1,
+      index: 1,
+      active: false,
+      url: "https://chromewebstore.google.com/detail/macuse/abc",
+      status: "complete",
+    });
+    port.onMessage.fire({ id: "store", tabId: "8", step: { type: "page_read" } });
+    await fx.flush();
+    assert.partialDeepStrictEqual(fx.posted.at(-1), {
+      id: "store",
+      error: {
+        code: "permission_denied",
+        message:
+          "Browser restricts extension scripting on Web Store or internal pages; use native macuse_observe/macuse_act on windowId.",
+      },
+    });
+
+    // Frame teardown mid-navigation.
+    fx.tabMap.set(8, {
+      id: 8,
+      windowId: 1,
+      index: 1,
+      active: false,
+      url: "https://example.org/app",
+      status: "complete",
+    });
+    fx.setScriptImpl(() => {
+      throw new Error("Frame with ID 0 was removed.");
+    });
+    port.onMessage.fire({ id: "teardown", tabId: "8", step: { type: "page_read" } });
+    await fx.flush();
+    assert.partialDeepStrictEqual(fx.posted.at(-1), {
+      id: "teardown",
+      error: {
+        code: "target_changed",
+        message: "The tab navigated before the page script finished. Wait or retry.",
+      },
+    });
+
+    // Unknown real error preserves its message.
+    fx.setScriptImpl(() => {
+      throw new Error("Custom extension boom");
+    });
+    port.onMessage.fire({ id: "real-err", tabId: "8", step: { type: "page_read" } });
+    await fx.flush();
+    assert.partialDeepStrictEqual(fx.posted.at(-1), {
+      id: "real-err",
+      error: { code: "action_failed", message: "Custom extension boom" },
+    });
+
+    // evaluate.js wraps runtime errors, non-JSON values, frame.error, and respects timeoutMs.
+    port.onMessage.fire({
+      id: "eval-throw",
+      tabId: "8",
+      step: { type: "page_eval", expression: '(() => { throw new Error("boom"); })()' },
+    });
+    await fx.flush();
+    assert.partialDeepStrictEqual(fx.posted.at(-1), {
+      id: "eval-throw",
+      dispatched: true,
+      error: { code: "action_failed", message: "boom" },
+    });
+    port.onMessage.fire({
+      id: "eval-fn",
+      tabId: "8",
+      step: { type: "page_eval", expression: "() => 1" },
+    });
+    await fx.flush();
+    assert.partialDeepStrictEqual(fx.posted.at(-1), {
+      id: "eval-fn",
+      dispatched: true,
+      error: { code: "action_failed", message: "page_eval result must be JSON-serializable." },
+    });
+    port.onMessage.fire({
+      id: "eval-bigint",
+      tabId: "8",
+      step: { type: "page_eval", expression: "1n" },
+    });
+    await fx.flush();
+    assert.partialDeepStrictEqual(fx.posted.at(-1), {
+      id: "eval-bigint",
+      dispatched: true,
+      error: { code: "action_failed" },
+    });
+    assert.match(JSON.stringify(fx.posted.at(-1)), /JSON-serializable/u);
+
+    fx.setEvalImpl(async () => [{ error: "SyntaxError: Unexpected end of input" }]);
+    port.onMessage.fire({
+      id: "eval-syntax",
+      tabId: "8",
+      step: { type: "page_eval", expression: "1+" },
+    });
+    await fx.flush();
+    assert.partialDeepStrictEqual(fx.posted.at(-1), {
+      id: "eval-syntax",
+      dispatched: false,
+      error: { code: "action_failed", message: "SyntaxError: Unexpected end of input" },
+    });
+
+    fx.setEvalImpl(() => Promise.withResolvers().promise);
+    port.onMessage.fire({
+      id: "eval-timeout",
+      tabId: "8",
+      step: { type: "page_eval", expression: "new Promise(() => {})", timeoutMs: 40 },
+    });
+    await delay(70);
+    await fx.flush();
+    assert.partialDeepStrictEqual(fx.posted.at(-1), {
+      id: "eval-timeout",
+      dispatched: true,
+      error: { code: "unknown_outcome", message: "page_eval timed out before returning a result." },
+    });
+  },
+);
+
+nodeTest(
+  "linked page_eval preserves dispatch evidence through the native host and session",
+  { timeout: 10_000 },
+  async (t) => {
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+    const { child, next } = await spawnHost(t);
+    const fx = await loadWorkerFixture("eval-session");
+    const session = new MacuseSession();
+    t.after(() => session.stop());
+    /** @param {string} expression */
+    async function evaluate(expression) {
+      const pending = session.callTool("macuse_act", {
+        tabId: "8",
+        action: { type: "page_eval", expression },
+      });
+      const { message } = await next();
+      fx.ports[0]?.onMessage.fire(message);
+      await fx.flush();
+      child.stdin.write(encodeFrame(fx.posted.at(-1)));
+      return (await pending).structuredContent;
+    }
+    const runtime = await evaluate(
+      '(() => { globalThis.changed = true; throw new SyntaxError("runtime"); })()',
+    );
+    assert.partialDeepStrictEqual(runtime, {
+      dispatched: true,
+      steps: [{ dispatched: true, status: "failed", error: { code: "action_failed" } }],
+    });
+    assert.notEqual(runtime.outcome, "not_dispatched");
+    assert.partialDeepStrictEqual(await evaluate("1+"), {
+      dispatched: false,
+      outcome: "not_dispatched",
+      error: { code: "action_failed" },
+    });
+    fx.setEvalImpl(async () => [{ error: "Frame with ID 0 was removed." }]);
+    assert.partialDeepStrictEqual(await evaluate("location.reload()"), {
+      dispatched: true,
+      outcome: "unknown",
+      error: { code: "unknown_outcome" },
+    });
+    const execute = t.mock.fn(async () => {
+      throw new Error("Cannot find context after navigation");
+    });
+    fx.setEvalImpl(execute);
+    assert.partialDeepStrictEqual(await evaluate("location.reload()"), {
+      dispatched: true,
+      outcome: "unknown",
+      error: { code: "unknown_outcome" },
+    });
+    fx.tabMap.set(8, { ...fx.tabMap.get(8), url: "https://chromewebstore.google.com/detail/test" });
+    assert.partialDeepStrictEqual(await evaluate("42"), {
+      dispatched: false,
+      outcome: "not_dispatched",
+      error: { code: "permission_denied" },
+    });
+    assert.equal(execute.mock.callCount(), 1);
+  },
+);
+
+nodeTest(
+  "worker attributes selection changes to the target and its newly opened tabs",
+  async (t) => {
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+    const fx = await loadWorkerFixture("popup-focus");
+    fx.windowsState.list = [
+      { id: 1, focused: true },
+      { id: 2, focused: false },
+    ];
+    /** @param {string} tabId @param {() => void} act */
+    async function observe(tabId, act) {
+      fx.setScriptImpl(() => {
+        act();
+        return [{ result: { dispatched: true, verified: false } }];
+      });
+      fx.ports[0]?.onMessage.fire({ id: "focus", tabId, step: { type: "page_click" } });
+      await fx.flush();
+      assert.equal(fx.onCreated.listeners.size, 0);
+      return fx.posted.pop();
+    }
+    assert.partialDeepStrictEqual(
+      await observe("8", () => {
+        fx.onCreated.fire({ id: 11, openerTabId: 5, active: true });
+        fx.onActivated.fire({ windowId: 1, tabId: 11 });
+      }),
+      { browserTabChanged: false, browserFocusChanged: false },
+    );
+    assert.partialDeepStrictEqual(
+      await observe("8", () => {
+        fx.onCreated.fire({ id: 12, openerTabId: 8, active: false });
+        fx.onActivated.fire({ windowId: 3, tabId: 12 });
+        fx.onFocusChanged.fire(3);
+      }),
+      { browserTabChanged: true, browserFocusChanged: true },
+    );
+    assert.partialDeepStrictEqual(
+      await observe("5", () => {
+        fx.onCreated.fire({ id: 13, windowId: 1, openerTabId: 5, active: false });
+        fx.onActivated.fire({ windowId: 1, tabId: 13 });
+        fx.onRemoved.fire(13, { windowId: 1, isWindowClosing: false });
+        fx.onActivated.fire({ windowId: 1, tabId: 5 });
+      }),
+      { browserTabChanged: true, browserFocusChanged: false },
+    );
+    assert.partialDeepStrictEqual(
+      await observe("5", () => {
+        fx.windowsState.list = [
+          { id: 1, focused: false },
+          { id: 2, focused: true },
+        ];
+      }),
+      { browserTabChanged: true, browserFocusChanged: false },
+    );
+    assert.partialDeepStrictEqual(
+      await observe("5", () => {
+        fx.tabMap.set(5, { ...fx.tabMap.get(5), active: false });
+        fx.tabMap.set(8, { ...fx.tabMap.get(8), active: true });
+      }),
+      { browserTabChanged: true, browserFocusChanged: false },
+    );
+  },
+);
+
+nodeTest(
+  "worker registers onInstalled and backs off rapid crash loops while keeping idle exits alive",
+  async (t) => {
+    const origDateNow = Date.now;
+    let fakeNow = 100_000;
+    Date.now = () => fakeNow;
+    t.after(() => {
+      Date.now = origDateNow;
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+    const fx = await loadWorkerFixture("reconnect-backoff", {
+      lastError: { message: "Native host has exited." },
+    });
+    assert.equal(fx.onStartup.listeners.size, 1);
+    assert.equal(fx.onInstalled.listeners.size, 1);
+
+    // Two idle handshake-only host exits spaced >= 5s apart keep reconnecting immediately.
+    fx.ports[0]?.onMessage.fire({ id: "" });
+    fakeNow += 6_000;
+    fx.ports[0]?.onDisconnect.fire();
+    assert.equal(fx.ports.length, 2);
+    fx.ports[1]?.onMessage.fire({ id: "" });
+    fakeNow += 6_000;
+    fx.ports[1]?.onDisconnect.fire();
+    assert.equal(fx.ports.length, 3);
+
+    // Rapid crash loop: backs off at 250ms then 1000ms instead of looping synchronously.
+    fx.ports[2]?.onMessage.fire({ id: "" });
+    fakeNow += 5;
+    fx.ports[2]?.onDisconnect.fire();
+    assert.equal(fx.ports.length, 3);
+    await delay(290);
+    assert.equal(fx.ports.length, 4);
+    fx.ports[3]?.onMessage.fire({ id: "" });
+    fakeNow += 5;
+    fx.ports[3]?.onDisconnect.fire();
+    assert.equal(fx.ports.length, 4);
+    await delay(290);
+    assert.equal(fx.ports.length, 4);
+    fx.onInstalled.fire();
+    assert.equal(fx.ports.length, 5);
+  },
+);
+
+/** Minimal self-contained DOM VM harness executing the exact serialized runPage(). */
+function createDomFixture() {
+  const code = `
+    class Event {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.bubbles = Boolean(init.bubbles);
+        this.cancelable = Boolean(init.cancelable);
+        this.composed = Boolean(init.composed);
+        this.defaultPrevented = false;
+        this.target = null;
+      }
+      preventDefault() { if (this.cancelable) this.defaultPrevented = true; }
+    }
+    class InputEvent extends Event {
+      constructor(type, init = {}) { super(type, init); this.inputType = init.inputType ?? ""; }
+    }
+    class MouseEvent extends Event {
+      constructor(type, init = {}) { super(type, init); this.button = init.button ?? 0; this.buttons = init.buttons ?? 0; }
+    }
+    class PointerEvent extends MouseEvent {
+      constructor(type, init = {}) {
+        super(type, init);
+        this.pointerId = init.pointerId ?? 0;
+        this.pointerType = init.pointerType ?? "";
+        this.isPrimary = Boolean(init.isPrimary);
+      }
+    }
+    class KeyboardEvent extends Event {
+      constructor(type, init = {}) {
+        super(type, init);
+        this.key = init.key ?? "";
+        this.altKey = Boolean(init.altKey);
+        this.ctrlKey = Boolean(init.ctrlKey);
+        this.metaKey = Boolean(init.metaKey);
+        this.shiftKey = Boolean(init.shiftKey);
+      }
+    }
+    class File {
+      constructor(parts, name, opts = {}) {
+        this.name = name;
+        this.type = opts.type ?? "";
+        this.bytes = parts[0];
+        this.size = parts[0]?.byteLength ?? 0;
+      }
+    }
+    class DataTransfer {
+      constructor() {
+        const list = [];
+        this.items = { add: (file) => list.push(file) };
+        this.files = list;
+      }
+    }
+    class Node {
+      constructor() { this.parentElement = null; this.childNodes = []; this.ownerDocument = null; this._connected = true; }
+      get isConnected() {
+        let n = this;
+        while (n) {
+          if (!n._connected) return false;
+          n = n.parentElement ?? (n.host ?? null);
+        }
+        return true;
+      }
+      getRootNode() {
+        let n = this;
+        while (n.parentElement) n = n.parentElement;
+        return n._root ?? this.ownerDocument;
+      }
+    }
+    class Text extends Node {
+      constructor(data) { super(); this.data = data; this.nodeType = 3; }
+      get textContent() { return this.data; }
+      set textContent(v) { this.data = String(v); }
+    }
+    class ShadowRoot extends Node {
+      constructor(host) { super(); this.host = host; this.children = []; this.ownerDocument = host.ownerDocument; }
+      append(el) { el.parentElement = null; el._root = this; el.ownerDocument = this.ownerDocument; this.children.push(el); this.childNodes.push(el); }
+      querySelectorAll(css) { return matchAll(this.children, css); }
+      getElementById(id) { return walk(this.children).find((el) => el.attrs.id === id) ?? null; }
+    }
+    class Element extends Node {
+      constructor(tag, attrs = {}) {
+        super();
+        this.localName = tag.toLowerCase();
+        this.nodeType = 1;
+        this.attrs = { ...attrs };
+        this.children = [];
+        this.shadowRoot = null;
+        this.style = { display: "", visibility: "" };
+        this.listeners = new Map();
+        this.events = [];
+        this.scrollTop = 0;
+        this.scrollLeft = 0;
+        this.scrollHeight = 0;
+        this.scrollWidth = 0;
+        this.clientHeight = 0;
+        this.clientWidth = 0;
+        this.scrolledIntoView = null;
+        this.focused = false;
+        this.clicked = 0;
+        this.isContentEditable = false;
+        this.textRectCount = 1;
+        this.assignedSlot = null;
+      }
+      append(...nodes) {
+        const setDoc = (node, owner) => {
+          node.ownerDocument = owner;
+          for (const child of node.childNodes ?? []) setDoc(child, owner);
+        };
+        for (const n of nodes) {
+          setDoc(n, this.ownerDocument);
+          if (n instanceof Element) {
+            n.parentElement = this;
+            this.children.push(n);
+          } else {
+            n.parentElement = this;
+          }
+          this.childNodes.push(n);
+        }
+        return this;
+      }
+      getAttribute(k) { return Object.hasOwn(this.attrs, k) ? String(this.attrs[k]) : null; }
+      getAttributeNS(_ns, k) { return this.getAttribute(k); }
+      hasAttribute(k) { return Object.hasOwn(this.attrs, k); }
+      get textContent() { return this.childNodes.map((n) => n.textContent ?? "").join(""); }
+      set textContent(v) { this.childNodes = [Object.assign(new Text(String(v)), { ownerDocument: this.ownerDocument, parentElement: this })]; this.children = []; }
+      get innerText() { return this.textContent; }
+      get id() { return this.attrs.id ?? ""; }
+      get className() { return this.attrs.class ?? ""; }
+      attachShadow() { this.shadowRoot = new ShadowRoot(this); return this.shadowRoot; }
+      addEventListener(type, fn) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      dispatchEvent(ev) {
+        ev.target = this;
+        this.events.push({ type: ev.type, inputType: ev.inputType, key: ev.key, altKey: ev.altKey, ctrlKey: ev.ctrlKey, metaKey: ev.metaKey, shiftKey: ev.shiftKey });
+        for (const fn of this.listeners.get(ev.type) ?? []) fn(ev);
+        if (ev.bubbles && this.parentElement) this.parentElement.dispatchEvent(ev);
+        return !ev.defaultPrevented;
+      }
+      focus(opts) { this.focused = opts ?? true; this.ownerDocument.activeElement = this; }
+      click() { this.clicked += 1; this.events.push({ type: "native-click" }); }
+      scrollIntoView(opts) { this.scrolledIntoView = opts; }
+      scrollBy(opts) { this.scrollLeft += opts.left ?? 0; this.scrollTop += opts.top ?? 0; }
+      matches(css) { return css.split(",").some((part) => matchOne(this, part.trim())); }
+      closest(css) {
+        let n = this;
+        while (n instanceof Element) {
+          if (n.matches(css)) return n;
+          n = n.parentElement;
+        }
+        return null;
+      }
+      querySelector(css) { return this.querySelectorAll(css)[0] ?? null; }
+      querySelectorAll(css) { return matchAll(this.children, css); }
+    }
+    class HTMLElement extends Element {}
+    class SVGElement extends Element {}
+    class HTMLInputElement extends HTMLElement {
+      constructor(attrs = {}) {
+        super("input", attrs);
+        this.type = attrs.type ?? "text";
+        this._value = attrs.value ?? "";
+        this.checked = Boolean(attrs.checked);
+        this.multiple = Boolean(attrs.multiple);
+        this.files = [];
+        this.form = null;
+        this.labels = [];
+        this.formatter = null;
+      }
+      get value() { return this._value; }
+      set value(v) { this._value = this.formatter ? this.formatter(String(v)) : String(v); }
+    }
+    class HTMLTextAreaElement extends HTMLElement {
+      constructor(attrs = {}) { super("textarea", attrs); this._value = attrs.value ?? ""; this.labels = []; }
+      get value() { return this._value; }
+      set value(v) { this._value = String(v).replace(/\\r\\n?/gu, "\\n"); }
+    }
+    class HTMLOptionElement extends HTMLElement {
+      constructor(attrs = {}, label = "") {
+        super("option", attrs);
+        this.value = attrs.value ?? label;
+        this.label = label;
+        this._selected = Boolean(attrs.selected);
+      }
+      get selected() { return this._selected; }
+      set selected(v) {
+        if (v && this.parentElement instanceof HTMLSelectElement && !this.parentElement.multiple) {
+          for (const opt of this.parentElement.options) opt._selected = false;
+        }
+        this._selected = Boolean(v);
+      }
+    }
+    class HTMLSelectElement extends HTMLElement {
+      constructor(attrs = {}) { super("select", attrs); this.options = []; this.multiple = Boolean(attrs.multiple); this.labels = []; }
+      get value() { return this.options.find((o) => o.selected)?.value ?? ""; }
+      get selectedOptions() { return this.options.filter((o) => o.selected); }
+    }
+    class HTMLButtonElement extends HTMLElement {
+      constructor(attrs = {}) { super("button", attrs); this.type = attrs.type ?? "button"; this.form = null; this.labels = []; }
+    }
+    class HTMLLabelElement extends HTMLElement {
+      constructor(attrs = {}) { super("label", attrs); this.control = null; }
+    }
+    class HTMLIFrameElement extends HTMLElement {
+      constructor(attrs = {}) { super("iframe", attrs); this.contentDocument = null; }
+    }
+    class HTMLAnchorElement extends HTMLElement {}
+    class HTMLAreaElement extends HTMLElement {}
+    class HTMLImageElement extends HTMLElement {}
+    class SVGAElement extends SVGElement {}
+
+    function walk(roots) {
+      const out = [];
+      for (const r of roots) {
+        out.push(r);
+        out.push(...walk(r.children));
+      }
+      return out;
+    }
+    function matchSimple(el, sel) {
+      if (sel === "" || sel === "*") return true;
+      if (sel.startsWith(":not(")) {
+        const inner = sel.slice(5, -1);
+        return !matchSimple(el, inner);
+      }
+      if (sel === ":disabled") return el.hasAttribute("disabled");
+      if (sel === ":required") return el.hasAttribute("required");
+      if (sel === ":any-link") return (el.localName === "a" || el.localName === "area") && el.hasAttribute("href");
+      const attr = /^\\[([^=\\s~]+)(?:(~?=)"?([^"\\]]*)"?)?\\]$/u.exec(sel);
+      if (attr) {
+        const [, k, op, v] = attr;
+        if (!el.hasAttribute(k)) return false;
+        const actual = el.getAttribute(k) ?? "";
+        if (!op) return true;
+        if (op === "=") return actual === v;
+        return actual.split(/\\s+/u).includes(v);
+      }
+      if (sel.startsWith("#")) return el.id === sel.slice(1);
+      if (sel.startsWith(".")) return el.className.split(/\\s+/u).includes(sel.slice(1));
+      return el.localName === sel.toLowerCase();
+    }
+    function matchOne(el, sel) {
+      const tokens = sel.match(/\\[[^\\]]*\\]|:not\\([^)]*\\)|:[a-z-]+|[#.][^\\s#.[:]+|[a-z0-9-]+/giu) ?? [];
+      return tokens.length > 0 && tokens.every((t) => matchSimple(el, t));
+    }
+    function matchAll(roots, css) {
+      return walk(roots).filter((el) => el.matches(css));
+    }
+    const html = new HTMLElement("html");
+    const body = new HTMLElement("body");
+    const doc = {
+      URL: "https://fixture.test/",
+      title: "Fixture",
+      documentElement: html,
+      body,
+      scrollingElement: html,
+      activeElement: body,
+      querySelectorAll: (css) => matchAll([html], css),
+      querySelector: (css) => matchAll([html], css)[0] ?? null,
+      getElementById: (id) => walk([html]).find((el) => el.id === id) ?? null,
+      createRange: () => {
+        let node = null;
+        return {
+          selectNodeContents: (n) => { node = n; },
+          getClientRects: () => (node?.parentElement?.textRectCount ?? 1) > 0 ? [{}] : [],
+        };
+      },
+      createNodeIterator: (root) => {
+        const list = root instanceof ShadowRoot ? walk(root.children) : walk([root]);
+        let idx = 0;
+        return { nextNode: () => list[idx++] ?? null };
+      },
+    };
+    html.ownerDocument = doc;
+    body.ownerDocument = doc;
+    html.append(body);
+    globalThis.NodeFilter = { SHOW_ELEMENT: 1 };
+    globalThis.Event = Event;
+    globalThis.InputEvent = InputEvent;
+    globalThis.MouseEvent = MouseEvent;
+    globalThis.PointerEvent = PointerEvent;
+    globalThis.KeyboardEvent = KeyboardEvent;
+    globalThis.File = File;
+    globalThis.DataTransfer = DataTransfer;
+    globalThis.Node = Node;
+    globalThis.Text = Text;
+    globalThis.ShadowRoot = ShadowRoot;
+    globalThis.Element = Element;
+    globalThis.HTMLElement = HTMLElement;
+    globalThis.SVGElement = SVGElement;
+    globalThis.HTMLInputElement = HTMLInputElement;
+    globalThis.HTMLTextAreaElement = HTMLTextAreaElement;
+    globalThis.HTMLSelectElement = HTMLSelectElement;
+    globalThis.HTMLOptionElement = HTMLOptionElement;
+    globalThis.HTMLButtonElement = HTMLButtonElement;
+    globalThis.HTMLLabelElement = HTMLLabelElement;
+    globalThis.HTMLIFrameElement = HTMLIFrameElement;
+    globalThis.HTMLAnchorElement = HTMLAnchorElement;
+    globalThis.HTMLAreaElement = HTMLAreaElement;
+    globalThis.HTMLImageElement = HTMLImageElement;
+    globalThis.SVGAElement = SVGAElement;
+    globalThis.document = doc;
+    globalThis.window = globalThis;
+    globalThis.getComputedStyle = (el) => ({ display: el.style.display || "block", visibility: el.style.visibility || "visible" });
+    globalThis.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
+    doc.defaultView = globalThis;
+    globalThis.mk = { Element, HTMLElement, SVGElement, HTMLInputElement, HTMLSelectElement, HTMLOptionElement, HTMLButtonElement, HTMLLabelElement, Text };
+  `;
+  const ctx = createContext({
+    Buffer,
+    URL,
+    TextEncoder,
+    FinalizationRegistry,
+    WeakRef,
+    crypto: {
+      getRandomValues(/** @type {Uint32Array} */ arr) {
+        const view = arr;
+        for (let i = 0; i < view.length; i += 1) {
+          view[i] = i + 1;
+        }
+        return view;
+      },
+    },
+  });
+  runInContext(code, ctx);
+  /** @param {string} expr @returns {unknown} */
+  const evalJson = (expr) => {
+    const raw = /** @type {unknown} */ (runInContext(`JSON.stringify(${expr})`, ctx));
+    return typeof raw === "string" ? JSON.parse(raw) : undefined;
+  };
+  /** @param {Record<string, unknown>} step @returns {Record<string, unknown>} */
+  const run = (step) => {
+    const result = evalJson(`(${runPage.toString()})(${JSON.stringify(step)})`);
+    assert.ok(isObject(result));
+    return result;
+  };
+  return { ctx, run, evalJson };
+}
+
+nodeTest("page_read paginates before adding escaped UTF-8 tab metadata", async (t) => {
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "chrome");
+  });
+  const fx = await loadWorkerFixture("read-budget");
+  const { ctx, run } = createDomFixture();
+  runInContext("document.body.append(new mk.HTMLButtonElement(), new mk.HTMLButtonElement())", ctx);
+  const tab = { url: "https://example.org/", title: '漢字"\\'.repeat(30) };
+  fx.tabMap.set(8, { ...fx.tabMap.get(8), ...tab });
+  const read = { type: "page_read", format: "controls" };
+  const first = run({ ...read, count: 1 });
+  const replyBytes = Buffer.byteLength(JSON.stringify({ ...first, tab }));
+  const step = { ...read, count: 2, replyBytes };
+  fx.setScriptImpl(({ args }) => {
+    assert.ok(isUnknownArray(args) && isObject(args[0]));
+    return [{ result: run(args[0]) }];
+  });
+  fx.ports[0]?.onMessage.fire({ id: "budget", tabId: "8", step });
+  await fx.flush();
+  assert.equal(step.replyBytes, replyBytes);
+  const reply = fx.posted.at(-1);
+  assert.partialDeepStrictEqual(reply, { tab, total: 2, hasMore: true });
+  assert.ok(isObject(reply) && isUnknownArray(reply.items));
+  assert.equal(reply.items.length, 1);
+});
+
+nodeTest(
+  "page_press respects key cancellation, releases the key, and activates reset without submitting",
+  () => {
+    const { ctx, run, evalJson } = createDomFixture();
+    runInContext(
+      `
+    const form = new mk.HTMLElement("form");
+    let submits = 0;
+    form.requestSubmit = () => { submits++; };
+    const input = new mk.HTMLInputElement({ id: "q" });
+    const reset = new mk.HTMLInputElement({ id: "reset", type: "reset" });
+    input.form = reset.form = form;
+    form.append(input, reset);
+    document.body.append(form);
+    input.addEventListener("keypress", e => e.preventDefault());
+  `,
+      ctx,
+    );
+    const press = { type: "page_press", target: { css: "#q" }, key: "Enter" };
+    run(press);
+    assert.deepEqual(evalJson("input.events.map(e => e.type)"), ["keydown", "keypress", "keyup"]);
+    assert.equal(evalJson("submits"), 0);
+    runInContext('input.addEventListener("keydown", e => e.preventDefault())', ctx);
+    run(press);
+    run({ ...press, key: "x" });
+    assert.deepEqual(evalJson("input.events.slice(3).map(e => e.type)"), [
+      "keydown",
+      "keyup",
+      "keydown",
+      "keyup",
+    ]);
+    run({ ...press, target: { css: "#reset" } });
+    assert.equal(evalJson("reset.clicked"), 1);
+    assert.equal(evalJson("submits"), 0);
+  },
+);
+
+nodeTest(
+  "page_fill redacts password values even when the input changes type during the edit",
+  () => {
+    const { ctx, run, evalJson } = createDomFixture();
+    runInContext(
+      `
+    const input = new mk.HTMLInputElement({ id: "pwd", type: "password" });
+    document.body.append(input);
+  `,
+      ctx,
+    );
+    const step = { type: "page_fill", target: { css: "#pwd" }, value: "fixture-only" };
+    const reply = run(step);
+    assert.partialDeepStrictEqual(reply, { dispatched: true, verified: true });
+    assert.equal(evalJson("input.value"), step.value);
+    assert.equal(Object.hasOwn(reply, "value"), false);
+    runInContext(
+      'input.addEventListener("input", () => { input.type = "text"; input._connected = false; })',
+      ctx,
+    );
+    const unmounted = run(step);
+    assert.equal(unmounted.unmounted, true);
+    assert.equal(Object.hasOwn(unmounted, "value"), false);
+  },
+);
+
+nodeTest("page_fill verifies textarea values with normalized line breaks", () => {
+  const { ctx, run } = createDomFixture();
+  runInContext('document.body.append(new HTMLTextAreaElement({ id: "notes" }))', ctx);
+  for (const value of ["a\r\nb", "a\rb"]) {
+    assert.partialDeepStrictEqual(run({ type: "page_fill", target: { css: "#notes" }, value }), {
+      dispatched: true,
+      verified: true,
+      value: "a\nb",
+    });
+  }
+});
+
+nodeTest(
+  "page_fill accepts formatting masks but preserves signs, letter case and text precision",
+  () => {
+    const { ctx, run } = createDomFixture();
+    runInContext(
+      `
+    const input = new mk.HTMLInputElement({ id: "field" });
+    document.body.append(input);
+  `,
+      ctx,
+    );
+    for (const [type, value, actual, verified] of /** @type {const} */ ([
+      ["text", "-50", "50", false],
+      ["text", "+100", "100", false],
+      ["text", "Hello", "hello", false],
+      ["text", "my_slug", "myslug", false],
+      ["text", "$100", "100%", false],
+      ["text", "ABC-123", "ABC123", false],
+      ["text", "hello world", "helloworld", false],
+      ["text", "2114", "2,114", true],
+      ["tel", "5551234567", "(555) 123-4567", true],
+      ["text", "1234.50", "1,234.50", true],
+      ["text", "12.34", "1234", false],
+      ["text", "1.00", "1", false],
+      ["number", "1.00", "1", true],
+      ["number", "0", "", false],
+    ])) {
+      runInContext(
+        `input.type = "${type}"; input.formatter = () => ${JSON.stringify(actual)}`,
+        ctx,
+      );
+      const reply = run({ type: "page_fill", target: { css: "#field" }, value });
+      assert.equal(reply.verified, verified, `${type}: ${value} → ${actual}`);
+      assert.equal(reply.value, actual);
+      if (!verified) {
+        assert.partialDeepStrictEqual(reply, {
+          dispatched: true,
+          error: { code: "verification_failed" },
+        });
+      }
+    }
+  },
+);
+
+nodeTest(
+  "runPage executes page_press, page_scroll, and page_upload synchronously and self-contained",
+  () => {
+    const { ctx, run, evalJson } = createDomFixture();
+    runInContext(
+      `
+      const form = new mk.HTMLElement("form");
+      form.submitted = 0;
+      form.requestSubmit = () => { form.submitted += 1; };
+      const input = new mk.HTMLInputElement({ id: "q" });
+      input.form = form;
+      form.append(input);
+      const btn = new mk.HTMLButtonElement({ id: "go" });
+      btn.textContent = "Go";
+      const scrollBox = new mk.HTMLElement("div");
+      scrollBox.attrs.id = "box";
+      scrollBox.scrollHeight = 500;
+      scrollBox.clientHeight = 100;
+      const plain = new mk.HTMLElement("section");
+      plain.attrs.id = "plain";
+      const hiddenFile = new mk.HTMLInputElement({ id: "file-hidden", type: "file" });
+      hiddenFile.style.display = "none";
+      const label = new mk.HTMLLabelElement({ id: "file-label" });
+      label.control = hiddenFile;
+      const wrapper = new mk.HTMLElement("div");
+      wrapper.attrs.id = "file-wrap";
+      const wrappedFile = new mk.HTMLInputElement({ type: "file", multiple: "true" });
+      wrappedFile.multiple = true;
+      wrappedFile.style.display = "none";
+      wrapper.append(wrappedFile);
+      document.body.append(form, btn, scrollBox, plain, hiddenFile, label, wrapper);
+      globalThis.nodes = { form, input, btn, scrollBox, plain, hiddenFile, label, wrappedFile };
+    `,
+      ctx,
+    );
+
+    const enter = run({ type: "page_press", target: { css: "#q" }, key: "Enter" });
+    assert.partialDeepStrictEqual(enter, { dispatched: true, verified: false, key: "Enter" });
+    assert.equal(runInContext("nodes.form.submitted", ctx), 1);
+    assert.deepEqual(evalJson("nodes.input.events.map(e => e.type)"), [
+      "keydown",
+      "keypress",
+      "keyup",
+    ]);
+
+    const esc = run({ type: "page_press", key: "Escape", modifiers: ["shift", "control"] });
+    assert.partialDeepStrictEqual(esc, { dispatched: true, verified: false, key: "Escape" });
+    assert.deepEqual(
+      evalJson("nodes.input.events.slice(-2).map(e => [e.type, e.shiftKey, e.ctrlKey])"),
+      [
+        ["keydown", true, true],
+        ["keyup", true, true],
+      ],
+    );
+
+    const scrolledBox = run({ type: "page_scroll", target: { css: "#box" }, to: "bottom" });
+    assert.partialDeepStrictEqual(scrolledBox, {
+      dispatched: true,
+      verified: true,
+      scrollX: 0,
+      scrollY: 500,
+    });
+    const scrolledPlain = run({ type: "page_scroll", target: { css: "#plain" }, to: "top" });
+    assert.partialDeepStrictEqual(scrolledPlain, { dispatched: true, verified: true });
+    assert.deepEqual(evalJson("nodes.plain.scrolledIntoView"), {
+      block: "start",
+      inline: "nearest",
+    });
+    const scrolledPage = run({ type: "page_scroll", dx: 12, dy: 45 });
+    assert.partialDeepStrictEqual(scrolledPage, {
+      dispatched: true,
+      verified: true,
+      scrollX: 12,
+      scrollY: 45,
+    });
+
+    const upHidden = run({
+      type: "page_upload",
+      target: { css: "#file-hidden" },
+      files: [
+        {
+          name: "a.pdf",
+          mimeType: "application/pdf",
+          base64: Buffer.from("pdf").toString("base64"),
+        },
+      ],
+    });
+    assert.partialDeepStrictEqual(upHidden, {
+      dispatched: true,
+      verified: true,
+      count: 1,
+      names: ["a.pdf"],
+    });
+    assert.equal(runInContext("nodes.hiddenFile.files[0].name", ctx), "a.pdf");
+
+    const upLabel = run({
+      type: "page_upload",
+      target: { css: "#file-label" },
+      files: [
+        { name: "b.txt", mimeType: "text/plain", base64: Buffer.from("hi").toString("base64") },
+      ],
+    });
+    assert.partialDeepStrictEqual(upLabel, {
+      dispatched: true,
+      verified: true,
+      count: 1,
+      names: ["b.txt"],
+    });
+
+    const upWrap = run({
+      type: "page_upload",
+      target: { css: "#file-wrap" },
+      files: [
+        { name: "1.txt", mimeType: "text/plain", base64: "MQ==" },
+        { name: "2.txt", mimeType: "text/plain", base64: "Mg==" },
+      ],
+    });
+    assert.partialDeepStrictEqual(upWrap, {
+      dispatched: true,
+      verified: true,
+      count: 2,
+      names: ["1.txt", "2.txt"],
+    });
+
+    const badB64 = run({
+      type: "page_upload",
+      target: { css: "#file-hidden" },
+      files: [{ name: "x.bin", mimeType: "", base64: "!!!" }],
+    });
+    // Buffer.from tolerates garbage in Node; swap atob to strict thrower to verify pre-dispatch guard.
+    assert.equal(badB64.dispatched, true);
+    runInContext('globalThis.atob = () => { throw new Error("bad b64"); };', ctx);
+    const badStrict = run({
+      type: "page_upload",
+      target: { css: "#file-hidden" },
+      files: [{ name: "x.bin", mimeType: "", base64: "!!!" }],
+    });
+    assert.partialDeepStrictEqual(badStrict, {
+      dispatched: false,
+      error: { code: "invalid_argument" },
+    });
+  },
+);
+
+nodeTest(
+  "runPage covers SPA clicks, auto-format fills, unmount safety, display:contents, shadow CSS, controls cap, and clear errors",
+  () => {
+    const { ctx, run, evalJson } = createDomFixture();
+    runInContext(
+      `
+      const iconBtn = new mk.HTMLButtonElement({ id: "icon-btn" });
+      const svg = new mk.SVGElement("svg");
+      const path = new mk.SVGElement("path");
+      path.attrs.id = "icon-path";
+      svg.append(path);
+      iconBtn.append(svg);
+
+      const loneSvg = new mk.SVGElement("svg");
+      loneSvg.attrs.id = "lone-svg";
+
+      const amt = new mk.HTMLInputElement({ id: "amt" });
+      amt.formatter = (v) => v === "2114" ? "2,114" : v === "bad" ? "0" : v;
+
+      const phone = new mk.HTMLInputElement({ id: "phone" });
+      phone.formatter = (v) => v === "5551234567" ? "(555) 123-4567" : v;
+
+      const unmountInput = new mk.HTMLInputElement({ id: "unmount" });
+      unmountInput.addEventListener("change", () => { unmountInput._connected = false; });
+
+      const sel = new mk.HTMLSelectElement({ id: "sel" });
+      const opt1 = new mk.HTMLOptionElement({ value: "a" }, "Alpha");
+      const opt2 = new mk.HTMLOptionElement({ value: "b" }, "Beta");
+      opt1.selected = true;
+      sel.options = [opt1, opt2];
+      sel.append(opt1, opt2);
+      sel.addEventListener("change", () => { sel._connected = false; });
+
+      const contentsWrap = new mk.HTMLElement("div");
+      contentsWrap.attrs.id = "contents";
+      contentsWrap.style.display = "contents";
+      const contentsBtn = new mk.HTMLButtonElement({ id: "contents-btn" });
+      contentsBtn.textContent = "Inside";
+      contentsWrap.append(contentsBtn);
+
+      const contentsText = new mk.HTMLElement("span");
+      contentsText.attrs.id = "contents-text";
+      contentsText.style.display = "contents";
+      contentsText.append(new mk.Text("Label"));
+
+      const contentsHidden = new mk.HTMLElement("div");
+      contentsHidden.attrs.id = "contents-hidden";
+      contentsHidden.style.display = "contents";
+      const hiddenChild = new mk.HTMLElement("span");
+      hiddenChild.style.display = "none";
+      contentsHidden.append(hiddenChild);
+
+      const host = new mk.HTMLElement("div");
+      const shadow = host.attachShadow();
+      const shadowBtn = new mk.HTMLButtonElement({ id: "shadow-btn" });
+      shadowBtn.textContent = "Deep";
+      shadow.append(shadowBtn);
+
+      const negTab = new mk.HTMLElement("div");
+      negTab.attrs.tabindex = "-1";
+      negTab.textContent = "Focus guard";
+
+      const huge = new mk.HTMLButtonElement({ id: "huge" });
+      huge.textContent = "X".repeat(400);
+
+      const h1 = new mk.HTMLElement("div"); h1.attrs.class = "ghost"; h1.style.display = "none";
+      const h2 = new mk.HTMLElement("div"); h2.attrs.class = "ghost"; h2.style.display = "none";
+      const d1 = new mk.HTMLButtonElement({ class: "dup" }); d1.textContent = "First";
+      const d2 = new mk.HTMLButtonElement({ class: "dup" }); d2.textContent = "Second";
+      const d3 = new mk.HTMLButtonElement({ class: "dup" }); d3.textContent = "Third";
+      const d4 = new mk.HTMLButtonElement({ class: "dup" }); d4.textContent = "Fourth";
+
+      document.body.append(iconBtn, loneSvg, amt, phone, unmountInput, sel, contentsWrap, contentsText, contentsHidden, host, negTab, huge, h1, h2, d1, d2, d3, d4);
+      globalThis.nodes = { iconBtn, loneSvg, amt, phone, contentsBtn };
+    `,
+      ctx,
+    );
+
+    assert.partialDeepStrictEqual(run({ type: "page_click", target: { css: "#icon-path" } }), {
+      dispatched: true,
+      verified: false,
+    });
+    assert.deepEqual(evalJson("nodes.iconBtn.events.map(e => e.type)"), [
+      "pointerdown",
+      "mousedown",
+      "pointerup",
+      "mouseup",
+      "native-click",
+    ]);
+    assert.partialDeepStrictEqual(run({ type: "page_click", target: { css: "#lone-svg" } }), {
+      dispatched: true,
+      verified: false,
+    });
+    assert.deepEqual(evalJson("nodes.loneSvg.events.map(e => e.type)"), [
+      "pointerdown",
+      "mousedown",
+      "pointerup",
+      "mouseup",
+      "click",
+    ]);
+
+    assert.partialDeepStrictEqual(
+      run({ type: "page_fill", target: { css: "#amt" }, value: "2114" }),
+      {
+        dispatched: true,
+        verified: true,
+        value: "2,114",
+      },
+    );
+    assert.equal(
+      runInContext("nodes.amt.events.find(e => e.type === 'input').inputType", ctx),
+      "insertText",
+    );
+    assert.partialDeepStrictEqual(
+      run({ type: "page_fill", target: { css: "#phone" }, value: "5551234567" }),
+      { dispatched: true, verified: true, value: "(555) 123-4567" },
+    );
+    assert.partialDeepStrictEqual(
+      run({ type: "page_fill", target: { css: "#amt" }, value: "bad" }),
+      {
+        dispatched: true,
+        error: { code: "verification_failed" },
+      },
+    );
+    assert.partialDeepStrictEqual(
+      run({ type: "page_fill", target: { css: "#unmount" }, value: "gone" }),
+      { dispatched: true, verified: false, unmounted: true, value: "gone" },
+    );
+    assert.partialDeepStrictEqual(
+      run({ type: "page_select", target: { css: "#sel" }, value: "Beta" }),
+      { dispatched: true, verified: false, unmounted: true, value: "b" },
+    );
+
+    assert.equal(run({ type: "page_wait", target: { css: "#contents" } }).matched, true);
+    assert.equal(run({ type: "page_wait", target: { css: "#contents-text" } }).matched, true);
+    assert.equal(run({ type: "page_wait", target: { css: "#contents-hidden" } }).matched, false);
+    assert.equal(run({ type: "page_wait", target: { css: "#shadow-btn" } }).matched, true);
+
+    const controls = run({ type: "page_read", format: "controls", count: 100 });
+    assert.ok(isUnknownArray(controls.items));
+    assert.equal(
+      controls.items.some((item) => isObject(item) && item.name === "Focus guard"),
+      false,
+    );
+    const hugeItem = controls.items.find(
+      (item) => isObject(item) && typeof item.name === "string" && item.name.startsWith("XXX"),
+    );
+    assert.ok(
+      isObject(hugeItem) && typeof hugeItem.name === "string" && hugeItem.name.length === 240,
+    );
+
+    const missing = run({ type: "page_click", target: { css: ".ghost" } });
+    assert.partialDeepStrictEqual(missing, {
+      error: {
+        code: "target_not_found",
+        message: "No matching visible element (2 hidden matches found).",
+      },
+    });
+    const ambiguous = run({ type: "page_click", target: { css: ".dup" } });
+    assert.partialDeepStrictEqual(ambiguous, {
+      error: {
+        code: "ambiguous_target",
+        message:
+          'Multiple matching visible elements (4 found: button "First", button "Second", button "Third"). Narrow the selector.',
+      },
+    });
+  },
+);

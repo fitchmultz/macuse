@@ -197,10 +197,25 @@ private func dockBadge(_ raw: CFTypeRef?) -> String? {
 func submenu(of item: AXUIElement) throws -> AXUIElement? {
   try childrenAX(item).first { try readAX($0, kAXRoleAttribute) as? String == kAXMenuRole }
 }
+func focusedDialogWindowId(in app: AXUIElement, excluding window: NativeWindow) -> CGWindowID? {
+  // AXFocusedWindow may still name the parent while its sheet owns the focused field.
+  let top = axElement(app, kAXFocusedUIElementAttribute).flatMap {
+    axElement($0, kAXTopLevelUIElementAttribute)
+  }
+  for element in [top, axElement(app, kAXFocusedWindowAttribute)].compactMap({ $0 }) {
+    guard element != window.el, let id = axWindowId(for: element), id != window.id else { continue }
+    if ax(element, kAXRoleAttribute) as? String == kAXSheetRole { return id }
+    let subrole = ax(element, kAXSubroleAttribute) as? String
+    if subrole == kAXDialogSubrole || subrole == kAXSystemDialogSubrole
+      || ax(element, kAXModalAttribute) as? Bool == true
+    { return id }
+  }
+  return nil
+}
+
 func resolveMenuCommand(path: [String], pid: pid_t) throws -> (
   el: AXUIElement, matchedPath: [String]
 ) {
-  guard path.count >= 2 else { throw RPCError(.invalidArgument, "Specify a menu and command.") }
   guard let root = try readAX(appAX(pid), kAXMenuBarAttribute),
     CFGetTypeID(root) == AXUIElementGetTypeID()
   else { throw RPCError(.targetNotFound, "Menu bar unavailable for pid \(pid).") }
@@ -620,7 +635,7 @@ struct SurfaceItem {
   let owner: SurfaceOwner, stored: StoredElement, subrole: String?
 }
 private func processAlive(_ pid: pid_t, birth: String) -> Bool {
-  guard pid > 0, kill(pid, 0) == 0 || errno == EPERM else { return false }
+  guard processExists(pid) else { return false }
   if let app = NSRunningApplication(processIdentifier: pid), app.isTerminated { return false }
   return (try? processBirthToken(pid: pid)) == birth
 }
@@ -2192,7 +2207,9 @@ struct SurfaceObservation {
     return bounds.isMeasurable ? bounds : nil
   }
 
-  func observationWithCapture(_ p: Object) async throws -> PendingObservation {
+  func observationWithCapture(
+    _ p: Object, deadline: ContinuousClock.Instant? = nil
+  ) async throws -> PendingObservation {
     var result = try p.flag("includeAx", true) ? observation.withAXText()
       : PendingObservation(fields: ["scope": snapshot.scope.rawValue], snapshot: nil)
     if try CaptureRequest(p).requested {
@@ -2203,7 +2220,7 @@ struct SurfaceObservation {
         }
         return frame
       }
-      result.attachScreenshot(try await screenshotRegion(p, frame: frame))
+      result.attachScreenshot(try await screenshotRegion(p, frame: frame, deadline: deadline))
     }
     return result
   }

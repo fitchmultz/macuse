@@ -6,6 +6,36 @@ private struct CaptureWindowChanged: Error {
   var failure: RPCError { RPCError(.captureUnavailable, "Window changed while capturing.") }
 }
 
+// An observation, wait or live ref can have less time left than ScreenCaptureKit's
+// watchdog. Cancel the capture without waiting for a synchronous Vision call to return.
+@MainActor func withCaptureDeadline<T>(
+  _ deadline: ContinuousClock.Instant?, _ read: @escaping @MainActor () async throws -> T
+) async throws -> T? {
+  try Task.checkCancellation()
+  guard let deadline else { return try await read() }
+  guard ContinuousClock.now < deadline else { return nil }
+  let (readings, completion) = AsyncThrowingStream<T, Error>.makeStream()
+  let reader = Task {
+    do {
+      try Task.checkCancellation()
+      if ContinuousClock.now < deadline { completion.yield(try await read()) }
+      completion.finish()
+    } catch { completion.finish(throwing: error) }
+  }
+  let timeout = Task {
+    try await Task.sleep(until: deadline, clock: .continuous)
+    completion.finish()
+  }
+  defer {
+    reader.cancel()
+    timeout.cancel()
+  }
+  var iterator = readings.makeAsyncIterator()
+  let reading = try await iterator.next()
+  try Task.checkCancellation()
+  return reading
+}
+
 // ScreenCaptureKit XPC callbacks (SCShareableContent/SCScreenshotManager) can stall indefinitely
 // on minimized, off-Space, or Stage Manager windows. A structured task group waits for cancelled
 // children, so race an unstructured completion against a 10s deadline (well below the 30s RPC
@@ -241,18 +271,19 @@ private extension SCShareableContent {
 /// Screen-space AX frames use a top-left origin. Translate to the display with
 /// the largest visible intersection, including displays at negative origins.
 func screenshotRegion(
-  _ p: Object, frame: CGRect, showsCursor: Bool = false
+  _ p: Object, frame: CGRect, showsCursor: Bool = false, deadline: ContinuousClock.Instant? = nil
 ) async throws -> Object {
   guard frame.isMeasurable else {
     throw RPCError(.captureUnavailable, "Surface has no measurable frame.")
   }
-  return try await screenshot(p, nil, showsCursor: showsCursor, screenRegion: frame)
+  return try await screenshot(p, nil, showsCursor: showsCursor, screenRegion: frame, deadline: deadline)
 }
 
 func screenshot(
-  _ p: Object, _ window: NativeWindow, crop: CGRect? = nil, marks: [ScreenshotMark]? = nil
+  _ p: Object, _ window: NativeWindow, crop: CGRect? = nil, marks: [ScreenshotMark]? = nil,
+  deadline: ContinuousClock.Instant? = nil
 ) async throws -> Object {
-  try await screenshot(p, CaptureWindow(window), crop: crop, marks: marks)
+  try await screenshot(p, CaptureWindow(window), crop: crop, marks: marks, deadline: deadline)
 }
 
 // AppKit can animate WindowServer bounds on orderFront without changing the
@@ -287,7 +318,18 @@ func screenshot(
 
 func screenshot(
   _ p: Object, _ window: CaptureWindow?, crop: CGRect? = nil, marks: [ScreenshotMark]? = nil,
-  showsCursor: Bool = false, screenRegion: CGRect? = nil
+  showsCursor: Bool = false, screenRegion: CGRect? = nil, deadline: ContinuousClock.Instant? = nil
+) async throws -> Object {
+  guard let image = try await withCaptureDeadline(deadline, {
+    try await captureScreenshot(
+      p, window, crop: crop, marks: marks, showsCursor: showsCursor, screenRegion: screenRegion)
+  }) else { throw RPCError(.captureUnavailable, "Request deadline expired during screen capture.") }
+  return image
+}
+
+private func captureScreenshot(
+  _ p: Object, _ window: CaptureWindow?, crop: CGRect?, marks: [ScreenshotMark]?,
+  showsCursor: Bool, screenRegion: CGRect?
 ) async throws -> Object {
   let raster: ScreenshotRaster, maxSize: Int
   do {

@@ -7,6 +7,7 @@ import Carbon.HIToolbox
     try await WaitConditionsTest.run()
     try await checkPermissionPrompts()
     try checkApplicationURLs()
+    try checkAppFiltersAndLaunches()
     try await checkInputRouting()
     try await checkShortcutCancellation()
     checkDisplayRects()
@@ -959,14 +960,135 @@ import Carbon.HIToolbox
       precondition(installedApplicationURL(id) == expected, id)
       let path = try applicationURL(expected.path)
       precondition(path == expected)
+      let parent = expected.deletingLastPathComponent()
+      let relative = try applicationURL("./" + expected.lastPathComponent, cwd: parent.path)
+      let sibling = try applicationURL("../" + expected.lastPathComponent, cwd: expected.path)
+      precondition(relative == expected && sibling == expected)
     }
     precondition(installedApplicationURL("calculator.app") == installedApplicationURL("Calculator"))
     precondition(installedApplicationURL("Calculat*r") == nil)
   }
 
+  private static func checkAppFiltersAndLaunches() throws {
+    // Two disposable command-line processes provide a real shared name and distinct birth tokens.
+    let processes = [Process(), Process()]
+    defer {
+      for process in processes where process.isRunning {
+        process.terminate()
+        process.waitUntilExit()
+      }
+    }
+    for process in processes {
+      process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+      process.arguments = ["30"]
+      try process.run()
+    }
+    let pids = processes.map(\.processIdentifier)
+    let discovery = Discovery(inventory: [], applications: pids.map(NativeApp.init(pid:)) + [NativeApp(pid: getpid())])
+    let listed = try discovery.listApps(["app": "SLEEP"])
+    precondition(listed.map(\.processIdentifier) == pids)
+    let none = try discovery.listApps(["app": "Not Running"])
+    precondition(none.isEmpty)
+    expectRPCError(.ambiguousTarget, "Single-process actions still require a PID") {
+      _ = try discovery.resolveApp(["app": "sleep"])
+    }
+    let pinned = try discovery.resolveApp(["app": "sleep", "pid": pids[1]])
+    precondition(pinned.processIdentifier == pids[1])
+
+    let args = ["--title", "two words", ""]
+    let config = try launchConfiguration(["app": "build/Test.app", "args": args, "allowFocus": false])
+    precondition(!config.activates && !config.promptsUserIfNeeded && !config.allowsRunningApplicationSubstitution)
+    precondition(config.arguments == args)
+    expectInvalidArg({ _ = try launchConfiguration(["app": "Test", "args": "bad"]) }, "Invalid launch args")
+    let launches = pids.map { pid in
+      BatchLaunch(pid: pid, selector: "./Test.app", result: [
+        "app": "Test", "bundleId": "org.example.test", "bundlePath": "/tmp/Test.app",
+      ])
+    }
+    for selector in ["./Test.app", "test", "org.example.test", "/tmp/Test.app"] {
+      var target: Object = ["app": selector, "windowTitle": "Board"]
+      try BatchLaunch.bind(&target, from: launches)
+      precondition(target["pid"] as? pid_t == pids[1] && target["windowTitle"] as? String == "Board")
+    }
+    for original: Object in [
+      ["app": "Test", "pid": pids[0]], ["app": "Test", "windowId": 9], ["app": "Other"], [:],
+    ] {
+      var target = original
+      try BatchLaunch.bind(&target, from: launches)
+      precondition(NSDictionary(dictionary: target).isEqual(to: original))
+    }
+    processes[1].terminate()
+    processes[1].waitUntilExit()
+    expectRPCError(.targetChanged, "Never rebind a dead launch to another running copy") {
+      var target: Object = ["app": "Test"]
+      try BatchLaunch.bind(&target, from: launches)
+    }
+  }
+
   @MainActor private static func checkInputRouting() async throws {
     precondition(systemKeyCode(["key": "volume_up"]) != nil)
     precondition(systemKeyCode(["key": "volume_up", "keyCode": 0]) == nil)
+    // Without a window, recipient preparation would refuse session input. Invalid
+    // arguments and empty typing must finish before even reaching that decision.
+    for params: Object in [
+      ["key": "not-a-key"], ["keyCode": -1], ["key": "a", "modifiers": ["bogus"]],
+      ["key": "a", "durationMs": -1], ["key": 3, "modifiers": ["shift"]], ["text": 42],
+    ] {
+      let dispatch = ActionDispatch()
+      do {
+        _ = try await dispatchAction(
+          params["text"] == nil ? "key" : "type", params.merging(["allowFocus": false]) { a, _ in a },
+          nil, SnapshotStore(), dispatch) { _ in }
+        preconditionFailure("Invalid keyboard input accepted")
+      } catch let error as RPCError {
+        precondition(error.code == .invalidArgument && !dispatch.sent, error.message)
+      }
+    }
+    let empty = ActionDispatch()
+    _ = try await dispatchAction(
+      "type", ["text": "", "allowFocus": false], nil, SnapshotStore(), empty) { _ in }
+    precondition(!empty.sent)
+    let pid = Int32.max
+    let frame = CGRect(x: 300, y: 500, width: 100, height: 200)
+    let window = NativeWindow(
+      app: NativeApp(pid: pid), birth: "fixture", el: AXUIElementCreateApplication(pid),
+      id: 7, cg: nil, role: kAXWindowRole, title: nil, document: nil, frame: frame,
+      minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    for (kind, params, expected): (String, Object, ErrorCode) in [
+      ("key", ["delivery": "background", "key": "a"], .focusRequired),
+      ("type", ["delivery": "background", "text": "a"], .focusRequired),
+      ("select_menu", ["path": ["File", ""]], .invalidArgument),
+    ] {
+      let dispatch = ActionDispatch()
+      do {
+        _ = try await dispatchAction(kind, params, window, SnapshotStore(), dispatch) { _ in }
+        preconditionFailure("Input dispatched to a nonexistent recipient")
+      } catch let error as RPCError {
+        precondition(error.code == expected && !dispatch.sent, error.message)
+      }
+    }
+    var events = [CGEventType]()
+    _ = try await pointer(
+      "click", ["delivery": "background", "x": 5, "y": 8], ActionDispatch(),
+      window: window, fromRef: nil, toRef: nil
+    ) { event, recipient in
+      precondition(recipient == pid && event.location == CGPoint(x: 305, y: 508))
+      precondition(event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
+      events.append(event.type)
+    }
+    precondition(events == [.mouseMoved, .leftMouseDown, .leftMouseUp])
+    var births = [pid_t: String?]()
+    let noBounds = StoredElement(el: window.el, role: kAXButtonRole, enabled: true, secure: false,
+      inWebArea: false, hostPid: pid, remoteBirths: &births)
+    do {
+      _ = try await pointer(
+        "click", ["delivery": "background"], ActionDispatch(), window: window,
+        fromRef: noBounds, toRef: nil
+      ) { _, _ in preconditionFailure("Posted a click without a target point") }
+      preconditionFailure("Missing bounds accepted for pointer delivery")
+    } catch let error as RPCError {
+      precondition(error.code == .targetChanged && error.message.contains("scroll_to_visible, press, or page_click"))
+    }
     for kind in ["window_focus", "app_activate", "launch_app", "open_url", "open_file"] {
       let dispatch = ActionDispatch()
       do {
@@ -1679,10 +1801,14 @@ import Carbon.HIToolbox
     precondition(safari.eventID == NSHFSTypeCodeFromFileType("'dojs'"))
     precondition(safari.paramDescriptor(forKeyword: direct)?.stringValue == script)
     precondition(safari.paramDescriptor(forKeyword: NSHFSTypeCodeFromFileType("'dcnm'"))?.int32Value == 17)
-    precondition(BrowserFamily.safari.pagePermissionHint(8) != nil)
+    precondition(BrowserFamily.safari.pagePermissionHint(8)?.contains("Show features for web developers") == true)
     precondition(BrowserFamily.chromium.pagePermissionHint(8) == nil)
-    precondition(BrowserFamily.chromium.pagePermissionHint(12) != nil)
+    precondition(BrowserFamily.chromium.pagePermissionHint(12)?.contains("macuse_list") == true)
     precondition(BrowserFamily.chromium.pagePermissionHint(13) != nil)
+    for status in [-1728, -1719, -600] {
+      precondition(browserTargetError(status)?.code == .targetNotFound)
+    }
+    precondition(browserTargetError(-1712) == nil, "A timeout is not proof that the target disappeared")
     expectRPCError(.unknownOutcome, "missing page mutation reply") {
       _ = try browserPageReply(.null(), mutating: true)
     }
@@ -1693,6 +1819,13 @@ import Carbon.HIToolbox
 
   private static func checkBrowserMetadata() async throws {
     checkBrowserPageEvents()
+    for (pid, expected): (pid_t, ErrorCode) in [(getpid(), .targetChanged), (Int32.max, .targetNotFound)] {
+      let (result, sent) = await browserWork { op in
+        try op.checkTarget(pid: pid, birth: "stale", mutating: true)
+      }
+      precondition(!sent)
+      expectRPCError(expected, "Browser identity changed before sending the event") { try result.get() }
+    }
     let tinySnapshot = try axWalkLimits(["maxDepth": 1, "maxElements": 1])
     var scan = BrowserScan(maxDepth: tinySnapshot.maxDepth)
     for pid in 1...4000 {
@@ -2948,6 +3081,20 @@ import Carbon.HIToolbox
     let moved = window(bounds, ax: bounds.offsetBy(dx: 5, dy: 0))
     let selector = try LiveActionRef(["type": "click", "ref": ["ocr": "Card"]])!
     var captures = 0
+    do {
+      _ = try await selector.resolve(
+        target: ["windowId": 7], pinned: nil, prior: nil, deadline: .now + .milliseconds(100),
+        resolveWindow: { _, _ in stable }
+      ) { _, _, _ in
+        captures += 1
+        if captures == 1 { throw OCRFrameChanged() }
+        try await Task.sleep(for: .seconds(2))
+        preconditionFailure("A retried OCR capture received a fresh budget")
+      }
+      preconditionFailure("Expired visual lookup succeeded")
+    } catch let error as RPCError {
+      precondition(error.code == .targetNotFound && captures == 2)
+    }
     func lookup(
       during: NativeWindow, next: NativeWindow, afterMiss: NativeWindow? = nil
     ) async throws -> VisualPointer {
@@ -3013,6 +3160,19 @@ import Carbon.HIToolbox
       }
     }
     let ref = try LiveActionRef(["type": "press", "ref": ["text": "Reload"]])!
+    var attempts = 0
+    do {
+      _ = try await ref.resolve(
+        target: ["pid": Int32.max], pinned: nil, prior: nil, deadline: .now + .seconds(1),
+        resolveWindow: { params, _ in
+          attempts += 1
+          _ = try Discovery().resolveApp(params)
+          preconditionFailure("Unexpected running process")
+        })
+      preconditionFailure("Dead PID resolved")
+    } catch let error as RPCError {
+      precondition(error.code == .targetNotFound && attempts == 1 && !error.message.contains("Timed out"))
+    }
     var button = AXBatch(el, [])
     button.merge(AXBatch.identity + AXBatch.labels + [kAXValueAttribute, kAXChildrenAttribute], [
       kAXButtonRole as CFString, kCFNull!, "Reload" as CFString, kCFNull!, kCFNull!,

@@ -1,12 +1,17 @@
 /**
  * @typedef {{ref?:string, css?:string, role?:string, name?:string, text?:string}} Target
+ * @typedef {"alt"|"control"|"meta"|"shift"} Modifier
+ * @typedef {{name:string, mimeType:string, base64:string}} UploadFile
  * @typedef {{type:"page_read", format?:"controls"|"links"|"rows"|"frames"|"text", css?:string,
  *   query?:string, start?:number, count?:number, replyBytes?:number}} ReadStep
  * @typedef {{url:string, title:string}} Page
  * @typedef {{type:"page_wait", target?:Target, text?:string, url?:string, state?:"present"|"absent",
  *   timeoutMs?:number}} WaitStep
  * @typedef {{type:"page_click", target:Target} | {type:"page_check", target:Target, checked:boolean}
- *   | {type:"page_fill"|"page_select", target:Target, value:string}} EditStep
+ *   | {type:"page_fill"|"page_select", target:Target, value:string}
+ *   | {type:"page_press", target?:Target, key:string, modifiers?:Modifier[]}
+ *   | {type:"page_scroll", target?:Target, dx?:number, dy?:number, to?:"top"|"bottom"|"center"}
+ *   | {type:"page_upload", target:Target, files:UploadFile[]}} EditStep
  * @typedef {(ReadStep|WaitStep|EditStep) & {frame?:string[]}} PageStep
  * @typedef {{ref?:string, role?:string, name?:string, text?:string, href?:string, src?:string,
  *   title?:string, sameOrigin?:boolean, cells?:string[], value?:string, disabled?:boolean,
@@ -35,7 +40,7 @@ export function runPage(step) {
     return (text ?? "").replace(/\s+/gu, " ").trim();
   }
 
-  /** @param {Document} root @param {string} css */
+  /** @param {Document | ShadowRoot} root @param {string} css */
   function select(root, css) {
     try {
       return root.querySelectorAll(css);
@@ -44,14 +49,40 @@ export function runPage(step) {
     }
   }
 
-  /** @template T @param {ArrayLike<T>} options @param {string} what @returns {T} */
-  function unique(options, what) {
+  /** @param {string} text @param {number} max */
+  function capText(text, max) {
+    return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+  }
+
+  /** @param {Element} element */
+  function describeElement(element) {
+    const named = name(element);
+    const label = named === "" ? normalize(rendered(element)) : named;
+    return label === "" ? element.localName : `${element.localName} "${capText(label, 40)}"`;
+  }
+
+  /** @template T @param {ArrayLike<T>} options @param {string} what @param {number} [hiddenCount] @returns {T} */
+  function unique(options, what, hiddenCount = 0) {
     const first = options[0];
     if (first === undefined) {
-      throw new PageError("target_not_found", `No matching ${what}.`);
+      const hint =
+        what === "visible element" && hiddenCount > 0
+          ? ` (${hiddenCount} hidden match${hiddenCount === 1 ? "" : "es"} found)`
+          : "";
+      throw new PageError("target_not_found", `No matching ${what}${hint}.`);
     }
     if (options.length > 1) {
-      throw new PageError("ambiguous_target", `Multiple matching ${what}s. Narrow the selector.`);
+      const samples = Array.from({ length: Math.min(3, options.length) }, (_, index) => {
+        const entry = options[index];
+        if (entry instanceof view.Element) {
+          return describeElement(entry);
+        }
+        return String(entry);
+      }).join(", ");
+      throw new PageError(
+        "ambiguous_target",
+        `Multiple matching ${what}s (${options.length} found: ${samples}). Narrow the selector.`,
+      );
     }
     return first;
   }
@@ -113,6 +144,48 @@ export function runPage(step) {
   }
 
   /** @param {Element} element */
+  function ancestorDisplayed(element) {
+    /** @type {Element | null} */
+    let node = element.parentElement;
+    while (node) {
+      if (view.getComputedStyle(node).display === "none") {
+        return false;
+      }
+      node = node.parentElement;
+    }
+    return true;
+  }
+
+  /** @param {Node} node */
+  function hasTextRect(node) {
+    if (typeof doc.createRange !== "function") {
+      return true;
+    }
+    const range = doc.createRange();
+    range.selectNodeContents(node);
+    return typeof range.getClientRects !== "function" || range.getClientRects().length > 0;
+  }
+
+  /** @param {Element} element @param {string} visibility */
+  function hasVisibleContents(element, visibility) {
+    if (!ancestorDisplayed(element)) {
+      return false;
+    }
+    if (Array.from(element.children).some(visible)) {
+      return true;
+    }
+    if (visibility === "hidden") {
+      return false;
+    }
+    for (const child of element.childNodes) {
+      if (child instanceof view.Text && normalize(child.data) !== "" && hasTextRect(child)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** @param {Element} element */
   function visible(element) {
     if (element.closest("script,style,template,noscript,[hidden],[aria-hidden=true]")) {
       return false;
@@ -121,21 +194,17 @@ export function runPage(step) {
     if (root instanceof view.ShadowRoot && !visible(root.host)) {
       return false;
     }
+    const style = view.getComputedStyle(element);
+    if (style.display === "contents") {
+      return hasVisibleContents(element, style.visibility);
+    }
     if (typeof element.checkVisibility === "function") {
       return element.checkVisibility({ visibilityProperty: true });
     }
-    if (view.getComputedStyle(element).visibility === "hidden") {
+    if (style.visibility === "hidden" || style.display === "none") {
       return false;
     }
-    /** @type {Element | null} */
-    let node = element;
-    while (node) {
-      if (view.getComputedStyle(node).display === "none") {
-        return false;
-      }
-      node = node.parentElement;
-    }
-    return true;
+    return ancestorDisplayed(element);
   }
 
   /** @param {Element} element */
@@ -162,7 +231,7 @@ export function runPage(step) {
   const links = "a:any-link,area:any-link";
   const xlink = "http://www.w3.org/1999/xlink";
   const controls =
-    `${links},button,input:not([type=hidden]),select,textarea,summary,[contenteditable]:not([contenteditable=false]),[tabindex],[onclick],` +
+    `${links},button,input:not([type=hidden]),select,textarea,summary,[contenteditable]:not([contenteditable=false]),[tabindex]:not([tabindex="-1"]),[onclick],` +
     [
       "button",
       "checkbox",
@@ -339,17 +408,8 @@ export function runPage(step) {
     return content === "" ? normalize(element.getAttribute("title")) : content;
   }
 
-  /** @param {Element} element @param {Target} target */
-  function matches(element, target) {
-    if (target.role !== undefined && role(element) !== normalize(target.role)) {
-      return false;
-    }
-    if (
-      !visible(element) ||
-      (target.name !== undefined && name(element) !== normalize(target.name))
-    ) {
-      return false;
-    }
+  /** @param {Element} element @param {Target} target @param {boolean} allowHidden */
+  function matchesText(element, target, allowHidden) {
     if (target.text === undefined) {
       return true;
     }
@@ -361,13 +421,27 @@ export function runPage(step) {
     return (
       Object.keys(target).length > 1 ||
       !Array.from(element.children).some(
-        (child) => visible(child) && normalize(rendered(child)) === text,
+        (child) => (allowHidden || visible(child)) && normalize(rendered(child)) === text,
       )
     );
   }
 
-  /** @param {string} ref */
-  function fromRef(ref) {
+  /** @param {Element} element @param {Target} target @param {boolean} [allowHidden] */
+  function matches(element, target, allowHidden = false) {
+    if (target.role !== undefined && role(element) !== normalize(target.role)) {
+      return false;
+    }
+    if (!allowHidden && !visible(element)) {
+      return false;
+    }
+    if (target.name !== undefined && name(element) !== normalize(target.name)) {
+      return false;
+    }
+    return matchesText(element, target, allowHidden);
+  }
+
+  /** @param {string} ref @param {boolean} [allowHidden] */
+  function fromRef(ref, allowHidden = false) {
     const node = registry().nodes.get(ref)?.deref();
     if (!node || !node.isConnected || node.ownerDocument !== doc) {
       throw new PageError(
@@ -375,26 +449,50 @@ export function runPage(step) {
         "Page ref expired or was replaced. Read fresh controls.",
       );
     }
-    return visible(node) ? [node] : [];
+    return allowHidden || visible(node) ? [node] : [];
   }
 
-  /** @param {Target} target */
-  function locate(target) {
-    if (target.ref !== undefined) {
-      return fromRef(target.ref);
+  /** @param {string} css @returns {Element[]} */
+  function selectAcrossShadows(css) {
+    const direct = Array.from(select(doc, css));
+    if (direct.length > 0) {
+      return direct;
     }
-    // Explicit CSS has native document scope and avoids scanning the entire tree.
-    const nodes = target.css === undefined ? tree(doc.documentElement) : select(doc, target.css);
+    /** @type {Element[]} */
+    const nested = [];
+    for (const element of tree(doc.documentElement)) {
+      if (element.shadowRoot) {
+        nested.push(...Array.from(select(element.shadowRoot, css)));
+      }
+    }
+    return nested;
+  }
+
+  /** @param {Target} target @param {boolean} [allowHidden] @param {number} [limit] */
+  function locate(target, allowHidden = false, limit = 2) {
+    if (target.ref !== undefined) {
+      return fromRef(target.ref, allowHidden);
+    }
+    const nodes =
+      target.css === undefined ? tree(doc.documentElement) : selectAcrossShadows(target.css);
     const found = [];
     for (const element of nodes) {
-      if (matches(element, target)) {
+      if (matches(element, target, allowHidden)) {
         found.push(element);
-        if (found.length === 2) {
+        if (found.length === limit) {
           break;
         }
       }
     }
     return found;
+  }
+
+  /** @param {Target} target @param {boolean} [allowHidden] */
+  function locateUnique(target, allowHidden = false) {
+    const found = locate(target, allowHidden, Infinity);
+    const hiddenCount =
+      found.length === 0 && !allowHidden ? locate(target, true, Infinity).length : 0;
+    return unique(found, allowHidden ? "element" : "visible element", hiddenCount);
   }
 
   /** @param {Element} element */
@@ -465,7 +563,7 @@ export function runPage(step) {
   /** @param {Element} element @returns {Item} */
   function controlRecord(element) {
     /** @type {Item} */
-    const item = { role: role(element), name: name(element) };
+    const item = { role: role(element), name: capText(name(element), 240) };
     const states = {
       value: fieldValue(element),
       checked: checked(element),
@@ -712,6 +810,16 @@ export function runPage(step) {
     );
   }
 
+  /** @param {HTMLFormElement} form @param {string | null} [override] */
+  function guardForm(form, override) {
+    if (targetsOtherContext(form, override)) {
+      throw new PageError(
+        "focus_required",
+        "This form targets another tab or window. Use a same-tab submit control instead.",
+      );
+    }
+  }
+
   /** @param {Element | null} control */
   function guardSubmit(control) {
     if (!(control instanceof view.HTMLButtonElement || control instanceof view.HTMLInputElement)) {
@@ -722,14 +830,8 @@ export function runPage(step) {
       return;
     }
     const method = control.getAttribute("formmethod") ?? form.getAttribute("method");
-    if (
-      method?.toLowerCase() !== "dialog" &&
-      targetsOtherContext(form, control.getAttribute("formtarget"))
-    ) {
-      throw new PageError(
-        "focus_required",
-        "This form targets another tab or window. Use a same-tab submit control instead.",
-      );
+    if (method?.toLowerCase() !== "dialog") {
+      guardForm(form, control.getAttribute("formtarget"));
     }
   }
 
@@ -769,8 +871,46 @@ export function runPage(step) {
     return element;
   }
 
+  /** @param {Element} element @param {string} type @param {number} buttons */
+  function pointerEvent(element, type, buttons) {
+    const init = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      button: 0,
+      buttons,
+      view,
+    };
+    if (type.startsWith("pointer") && typeof view.PointerEvent === "function") {
+      return element.dispatchEvent(
+        new view.PointerEvent(type, {
+          ...init,
+          pointerId: 1,
+          pointerType: "mouse",
+          isPrimary: true,
+        }),
+      );
+    }
+    return element.dispatchEvent(new view.MouseEvent(type, init));
+  }
+
   /** @param {Element} element */
-  function click(element) {
+  function emitPointerSequence(element) {
+    for (const [type, buttons] of /** @type {const} */ ([
+      ["pointerdown", 1],
+      ["mousedown", 1],
+      ["pointerup", 0],
+      ["mouseup", 0],
+    ])) {
+      if (!element.isConnected) {
+        return;
+      }
+      pointerEvent(element, type, buttons);
+    }
+  }
+
+  /** @param {Element} element */
+  function guardClick(element) {
     const link = clickOwner(element, links);
     if (link && targetsOtherContext(link, linkTarget(link))) {
       throw new PageError(
@@ -781,9 +921,28 @@ export function runPage(step) {
     }
     const control = clickOwner(element, "button,input,label");
     guardSubmit(control instanceof view.HTMLLabelElement ? control.control : control);
-    const html = htmlControl(element);
+  }
+
+  /** @param {Element} element @param {boolean} [pointer] */
+  function click(element, pointer = true) {
+    guardClick(element);
+    const svg = typeof view.SVGElement === "function" && element instanceof view.SVGElement;
+    const owner = svg
+      ? clickOwner(element, 'button,a,[role="button"],[onclick],label,summary')
+      : htmlControl(element);
+    const target = owner instanceof view.HTMLElement ? owner : element;
     dispatched = true;
-    html.click();
+    if (pointer) {
+      emitPointerSequence(target);
+    }
+    if (!target.isConnected) {
+      return;
+    }
+    if (target instanceof view.HTMLElement) {
+      target.click();
+    } else {
+      pointerEvent(target, "click", 0);
+    }
   }
 
   /** @param {HTMLElement} element @param {boolean} wanted */
@@ -804,6 +963,25 @@ export function runPage(step) {
     return checked(element) === wanted;
   }
 
+  /** @param {Element} element */
+  function focusElement(element) {
+    if (element instanceof view.HTMLElement && typeof element.focus === "function") {
+      element.focus({ preventScroll: true });
+    }
+  }
+
+  /** @param {HTMLElement} element @param {string} [inputType] */
+  function notify(element, inputType) {
+    const input =
+      inputType !== undefined && typeof view.InputEvent === "function"
+        ? new view.InputEvent("input", { bubbles: true, composed: true, inputType })
+        : new view.Event("input", { bubbles: true, composed: true });
+    element.dispatchEvent(input);
+    if (element.isConnected) {
+      element.dispatchEvent(new view.Event("change", { bubbles: true }));
+    }
+  }
+
   /** @param {HTMLElement} element @param {object} prototype @param {string} key @param {string} value */
   function setField(element, prototype, key, value) {
     // Use the browser setter even when controlled fields install their own value tracker.
@@ -811,17 +989,30 @@ export function runPage(step) {
     if (!descriptor?.set) {
       throw new PageError("unsupported_action", "This field has no native setter.");
     }
+    focusElement(element);
     dispatched = true;
     descriptor.set.call(element, value);
-    notify(element);
+    notify(element, "insertText");
   }
 
-  /** @param {HTMLElement} element */
-  function notify(element) {
-    element.dispatchEvent(new view.Event("input", { bubbles: true, composed: true }));
-    if (element.isConnected) {
-      element.dispatchEvent(new view.Event("change", { bubbles: true }));
+  /** @param {string} text */
+  function stripFormat(text) {
+    return text.replace(/[\s(),]/gu, "").replace(/(?<=\d)[/-](?=\d)/gu, "");
+  }
+
+  /** @param {HTMLInputElement} element @param {string} expected @param {string} actual */
+  function valueMatches(element, expected, actual) {
+    if (actual === expected) {
+      return true;
     }
+    if (element.type === "number") {
+      return actual.trim() !== "" && expected.trim() !== "" && Number(actual) === Number(expected);
+    }
+    if (actual.trimStart().startsWith("-") !== expected.trimStart().startsWith("-")) {
+      return false;
+    }
+    const stripped = stripFormat(expected);
+    return /^[+-]?\d+(?:\.\d+)?$/u.test(stripped) && stripped === stripFormat(actual);
   }
 
   /** @param {HTMLElement} element @param {string} value */
@@ -831,20 +1022,22 @@ export function runPage(step) {
     }
     if (element instanceof view.HTMLTextAreaElement) {
       setField(element, view.HTMLTextAreaElement.prototype, "value", value);
-      return element.value === value;
+      return { verified: value.replace(/\r\n?/gu, "\n") === element.value, value: element.value };
     }
     if (
       element instanceof view.HTMLInputElement &&
-      !["button", "checkbox", "file", "hidden", "image", "radio", "reset", "submit"].includes(
-        element.type,
-      )
+      inputRole(element) !== "button" &&
+      !["checkbox", "file", "hidden", "radio"].includes(element.type)
     ) {
+      const password = element.type === "password";
       setField(element, view.HTMLInputElement.prototype, "value", value);
-      return element.value === value;
+      return password || element.type === "password"
+        ? { verified: value === element.value }
+        : { verified: valueMatches(element, value, element.value), value: element.value };
     }
     if (element.isContentEditable) {
       setField(element, view.Node.prototype, "textContent", value);
-      return element.textContent === value;
+      return { verified: value === element.textContent, value: element.textContent };
     }
     throw new PageError("unsupported_action", "Expected an editable field.");
   }
@@ -864,7 +1057,7 @@ export function runPage(step) {
       "option",
     );
     if (option.selected) {
-      return true;
+      return { verified: true, value: element.value };
     }
     if (disabled(option)) {
       throw new PageError("action_failed", "The option is disabled.");
@@ -873,14 +1066,305 @@ export function runPage(step) {
     dispatched = true;
     option.selected = true;
     notify(element);
-    return [option, ...previous].every(
-      (entry) => entry.selected && entry.closest("select") === element,
+    return {
+      verified: [option, ...previous].every(
+        (entry) => entry.selected && entry.closest("select") === element,
+      ),
+      value: element.value,
+    };
+  }
+
+  /** @param {Element} target */
+  function activateEnter(target) {
+    if (!target.isConnected) {
+      return;
+    }
+    if (
+      target.matches('button,a:any-link,summary,[role="button"]') ||
+      (target instanceof view.HTMLInputElement && inputRole(target) === "button")
+    ) {
+      click(target, false);
+      return;
+    }
+    if (target instanceof view.HTMLInputElement && target.form) {
+      guardForm(target.form);
+      target.form.requestSubmit();
+    }
+  }
+
+  /** @param {Extract<EditStep, {type:"page_press"}>} request */
+  function resolvePressTarget(request) {
+    if (typeof request.key !== "string" || request.key === "") {
+      throw new PageError("invalid_argument", "Supply a non-empty key.");
+    }
+    if (request.target === undefined) {
+      return doc.activeElement ?? doc.body;
+    }
+    const target = locateUnique(request.target);
+    if (disabled(target)) {
+      throw new PageError("action_failed", "The control is disabled.");
+    }
+    return target;
+  }
+
+  /** @param {string} key @param {Modifier[]} modifiers */
+  function keyboardInit(key, modifiers) {
+    const mods = new Set(modifiers);
+    return {
+      key,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      altKey: mods.has("alt"),
+      ctrlKey: mods.has("control"),
+      metaKey: mods.has("meta"),
+      shiftKey: mods.has("shift"),
+    };
+  }
+
+  /** @param {Extract<EditStep, {type:"page_press"}>} request */
+  function press(request) {
+    const target = resolvePressTarget(request);
+    const modifiers = request.modifiers ?? [];
+    const init = keyboardInit(request.key, modifiers);
+    focusElement(target);
+    dispatched = true;
+    const downAllowed = target.dispatchEvent(new view.KeyboardEvent("keydown", init));
+    try {
+      const pressAllowed =
+        downAllowed &&
+        target.isConnected &&
+        (request.key === "Enter" || request.key.length === 1) &&
+        target.dispatchEvent(new view.KeyboardEvent("keypress", init));
+      if (request.key === "Enter" && pressAllowed && modifiers.length === 0) {
+        activateEnter(target);
+      }
+    } finally {
+      target.dispatchEvent(new view.KeyboardEvent("keyup", init));
+    }
+    return { dispatched, verified: false, key: request.key };
+  }
+
+  /** @param {Element} el */
+  function isScrollable(el) {
+    return el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1;
+  }
+
+  /** @param {Element} element @param {"top"|"bottom"|"center"|undefined} to @param {number|undefined} dx @param {number|undefined} dy */
+  function scrollContainer(element, to, dx, dy) {
+    const target = element;
+    /** @type {Record<"top"|"bottom"|"center", number>} */
+    const offsets = {
+      top: 0,
+      bottom: target.scrollHeight,
+      center: Math.max(0, (target.scrollHeight - target.clientHeight) / 2),
+    };
+    if (to !== undefined) {
+      target.scrollTop = offsets[to];
+    }
+    if (dx === undefined && dy === undefined) {
+      return;
+    }
+    if (typeof target.scrollBy === "function") {
+      target.scrollBy({ left: dx ?? 0, top: dy ?? 0, behavior: "instant" });
+      return;
+    }
+    target.scrollLeft += dx ?? 0;
+    target.scrollTop += dy ?? 0;
+  }
+
+  /** @param {Element} el @param {"top"|"bottom"|"center"|undefined} to */
+  function scrollInto(el, to) {
+    /** @type {Record<"top"|"bottom"|"center", ScrollLogicalPosition>} */
+    const blocks = { top: "start", bottom: "end", center: "center" };
+    el.scrollIntoView({ block: to === undefined ? "center" : blocks[to], inline: "nearest" });
+  }
+
+  /** @param {Extract<EditStep, {type:"page_scroll"}>} request */
+  function scroll(request) {
+    const root = doc.scrollingElement ?? doc.documentElement;
+    if (request.target === undefined) {
+      dispatched = true;
+      scrollContainer(root, request.to, request.dx, request.dy);
+      return {
+        dispatched,
+        verified: true,
+        scrollX: Math.round(root.scrollLeft),
+        scrollY: Math.round(root.scrollTop),
+      };
+    }
+    const element = locateUnique(request.target);
+    dispatched = true;
+    const hasDelta = request.dx !== undefined || request.dy !== undefined;
+    if (!hasDelta) {
+      if (
+        element.scrollHeight > element.clientHeight + 1 &&
+        (request.to === "top" || request.to === "bottom")
+      ) {
+        scrollContainer(element, request.to, undefined, undefined);
+        return {
+          dispatched,
+          verified: true,
+          scrollX: Math.round(element.scrollLeft),
+          scrollY: Math.round(element.scrollTop),
+        };
+      }
+      scrollInto(element, request.to);
+      return {
+        dispatched,
+        verified: true,
+        scrollX: Math.round(root.scrollLeft),
+        scrollY: Math.round(root.scrollTop),
+      };
+    }
+    if (isScrollable(element)) {
+      scrollContainer(element, request.to, request.dx, request.dy);
+      return {
+        dispatched,
+        verified: true,
+        scrollX: Math.round(element.scrollLeft),
+        scrollY: Math.round(element.scrollTop),
+      };
+    }
+    if (request.to !== undefined) {
+      scrollInto(element, request.to);
+    }
+    scrollContainer(root, undefined, request.dx, request.dy);
+    return {
+      dispatched,
+      verified: true,
+      scrollX: Math.round(root.scrollLeft),
+      scrollY: Math.round(root.scrollTop),
+    };
+  }
+
+  /** @param {Element} matched */
+  function resolveFileInput(matched) {
+    if (matched instanceof view.HTMLInputElement && matched.type === "file") {
+      return matched;
+    }
+    if (
+      matched instanceof view.HTMLLabelElement &&
+      matched.control instanceof view.HTMLInputElement &&
+      matched.control.type === "file"
+    ) {
+      return matched.control;
+    }
+    const nested = matched.querySelectorAll('input[type="file"]');
+    if (nested.length === 1 && nested[0] instanceof view.HTMLInputElement) {
+      return nested[0];
+    }
+    if (nested.length > 1) {
+      throw new PageError(
+        "ambiguous_target",
+        `Multiple file inputs (${nested.length} found) inside target. Narrow the selector.`,
+      );
+    }
+    throw new PageError(
+      "unsupported_action",
+      "Expected a file input, a label for one, or a wrapper containing one file input.",
     );
+  }
+
+  /** @param {string} base64 @param {typeof globalThis} hostView */
+  function decodeBase64(base64, hostView) {
+    try {
+      const binary = hostView.atob(base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index += 1) {
+        bytes[index] = binary.charCodeAt(index);
+      }
+      return bytes;
+    } catch {
+      throw new PageError("invalid_argument", "Invalid base64 file data.");
+    }
+  }
+
+  /** @param {UploadFile[]} files @param {typeof globalThis} hostView */
+  function buildDataTransfer(files, hostView) {
+    const transfer = new hostView.DataTransfer();
+    const names = [];
+    for (const file of files) {
+      const bytes = decodeBase64(file.base64, hostView);
+      const type = file.mimeType === "" ? "application/octet-stream" : file.mimeType;
+      transfer.items.add(new hostView.File([bytes], file.name, { type }));
+      names.push(file.name);
+    }
+    return { transfer, names };
+  }
+
+  /** @param {Extract<EditStep, {type:"page_upload"}>} request */
+  function resolveUploadInput(request) {
+    if (request.files.length === 0) {
+      throw new PageError("invalid_argument", "Supply at least one file to upload.");
+    }
+    const input = resolveFileInput(locateUnique(request.target, true));
+    if (disabled(input)) {
+      throw new PageError("action_failed", "The control is disabled.");
+    }
+    if (!input.multiple && request.files.length > 1) {
+      throw new PageError("invalid_argument", "This file input accepts only one file.");
+    }
+    return input;
+  }
+
+  /** @param {Extract<EditStep, {type:"page_upload"}>} request */
+  function upload(request) {
+    const input = resolveUploadInput(request);
+    const hostView = input.ownerDocument.defaultView ?? globalThis;
+    if (typeof hostView.File !== "function" || typeof hostView.DataTransfer !== "function") {
+      throw new PageError(
+        "unsupported_action",
+        "This browser context does not support File or DataTransfer.",
+      );
+    }
+    const { transfer, names } = buildDataTransfer(request.files, hostView);
+    dispatched = true;
+    input.files = transfer.files;
+    notify(input);
+    if (!input.isConnected || input.ownerDocument !== doc) {
+      return { dispatched, verified: false, unmounted: true, count: names.length, names };
+    }
+    if (input.files.length !== names.length) {
+      throw new PageError(
+        "verification_failed",
+        "The file input did not retain the uploaded files. Read fresh controls.",
+      );
+    }
+    return { dispatched, verified: true, count: names.length, names };
+  }
+
+  /** @param {HTMLElement} element @param {boolean} verified @param {Record<string, unknown>} extra */
+  function finishEdit(element, verified, extra) {
+    const unmounted = !element.isConnected || element.ownerDocument !== doc;
+    if (dispatched && unmounted) {
+      return { dispatched, verified: false, unmounted: true, ...extra };
+    }
+    if (!verified || unmounted) {
+      const message =
+        "The control changed or did not retain the requested state. Read fresh controls.";
+      return {
+        dispatched,
+        verified: false,
+        ...(step.type === "page_fill" ? extra : {}),
+        error: { code: "verification_failed", message },
+      };
+    }
+    return { dispatched, verified: true, ...extra };
   }
 
   /** @param {EditStep} request */
   function edit(request) {
-    const target = unique(locate(request.target), "visible element");
+    if (request.type === "page_press") {
+      return press(request);
+    }
+    if (request.type === "page_scroll") {
+      return scroll(request);
+    }
+    if (request.type === "page_upload") {
+      return upload(request);
+    }
+    const target = locateUnique(request.target);
     if (disabled(target)) {
       throw new PageError("action_failed", "The control is disabled.");
     }
@@ -889,27 +1373,12 @@ export function runPage(step) {
       return { dispatched, verified: false };
     }
     const element = htmlControl(target);
-    let verified;
-    switch (request.type) {
-      case "page_check":
-        verified = check(element, request.checked);
-        break;
-      case "page_fill":
-        verified = fill(element, request.value);
-        break;
-      case "page_select":
-        verified = choose(element, request.value);
-        break;
+    if (request.type === "page_check") {
+      return finishEdit(element, check(element, request.checked), { checked: request.checked });
     }
-    if (!verified || !element.isConnected || element.ownerDocument !== doc) {
-      throw new PageError(
-        "verification_failed",
-        "The control changed or did not retain the requested state. Read fresh controls.",
-      );
-    }
-    return request.type === "page_check"
-      ? { dispatched, verified, checked: request.checked }
-      : { dispatched, verified };
+    const { verified, ...extra } =
+      request.type === "page_fill" ? fill(element, request.value) : choose(element, request.value);
+    return finishEdit(element, verified, extra);
   }
 
   function failure() {

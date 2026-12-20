@@ -22,7 +22,14 @@ import { applyEdits, modify, parseTree } from "jsonc-parser";
 import writeFileAtomic from "write-file-atomic";
 import { ensureDir, REPO_ROOT, VERSION } from "./macuse-utils.mjs";
 
-const supportedClients = new Set(["antigravity", "cursor", "generic", "claude-desktop"]);
+const supportedClients = new Set([
+  "antigravity",
+  "cursor",
+  "claude-desktop",
+  "claude-code",
+  "codex",
+  "generic",
+]);
 const remoteTypes = new Set([
   "remote",
   "http",
@@ -32,7 +39,7 @@ const remoteTypes = new Set([
   "streamablehttp",
 ]);
 
-/** @typedef {{ command: string, args: string[], env: Record<string, string> }} ServerEntry */
+/** @typedef {{ type?: "stdio", command: string, args: string[], env: Record<string, string> }} ServerEntry */
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 function isRecord(value) {
@@ -51,23 +58,54 @@ function help() {
 Usage:
   node tools/macuse-config.mjs [client] [options]
 
-Clients: antigravity, cursor (default), claude-desktop, generic.
+Clients: antigravity, cursor (default), claude-desktop, claude-code, codex, generic.
 If macuse-config is on your PATH, use it in place of node tools/macuse-config.mjs.
 
 Preview the stdio MCP configuration without changing any files:
   node tools/macuse-config.mjs cursor --pretty
+  node tools/macuse-config.mjs claude-code --pretty
+  node tools/macuse-config.mjs codex
 
 Options:
-  --out <path>       Create or update a JSON file, keeping other servers.
+  --out <path>       Create or update a JSON mcpServers file, keeping other servers.
   --server <name>    Name of the MCP server entry. Default: macuse.
   --cwd <path>       Resolve relative paths from here. Default: package root.
-  --pretty           Format the JSON for reading.
+  --pretty           Format JSON output for reading.
   -h, --help         Show this help.
 
 The configuration uses the full paths to Node and this checkout. If either
 moves, regenerate the configuration and restart the MCP server.
 `,
   );
+}
+
+/** @param {string} value */
+function tomlString(value) {
+  return JSON.stringify(value).replaceAll("\u007f", "\\u007f");
+}
+
+/** @param {string} key */
+function tomlKey(key) {
+  return /^[A-Za-z0-9_-]+$/u.test(key) ? key : tomlString(key);
+}
+
+/** @param {string} name @param {ServerEntry} entry */
+function formatCodexToml(name, entry) {
+  const key = tomlKey(name);
+  const args = entry.args.map(tomlString).join(", ");
+  const lines = [
+    `[mcp_servers.${key}]`,
+    `command = ${tomlString(entry.command)}`,
+    `args = [${args}]`,
+  ];
+  const envEntries = Object.entries(entry.env);
+  if (envEntries.length > 0) {
+    lines.push("", `[mcp_servers.${key}.env]`);
+    for (const [envKey, envValue] of envEntries) {
+      lines.push(`${tomlKey(envKey)} = ${tomlString(envValue)}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
 }
 
 /** @param {unknown} current @param {string} entryPath @param {ServerEntry} entry */
@@ -252,6 +290,33 @@ function configPath(path) {
   }
 }
 
+/** @param {string} outPath @param {{ name: string, entry: ServerEntry, pretty: boolean }} server */
+async function writeJsonConfig(outPath, server) {
+  const path = resolve(outPath);
+  ensureDir(dirname(path));
+  const target = configPath(path);
+  const release = await acquireLock(`${target}.lock`, performance.now() + 10_000);
+  try {
+    const info = statSync(target, { throwIfNoEntry: false });
+    const raw = info === undefined ? "" : readFileSync(target, "utf8");
+    const merged = mergeConfig(raw, target, server);
+    writeAtomic(target, merged, info?.mode);
+  } finally {
+    release();
+  }
+  return path;
+}
+
+/** @param {string} client @param {string} cwd @returns {ServerEntry} */
+function createServerEntry(client, cwd) {
+  return {
+    ...(client === "claude-code" ? { type: "stdio" } : {}),
+    command: process.execPath,
+    args: [resolve(REPO_ROOT, "tools/macuse-mcp.mjs")],
+    env: { MACUSE_CWD: resolve(cwd) },
+  };
+}
+
 async function main() {
   const {
     values,
@@ -272,35 +337,29 @@ async function main() {
   }
   if (!supportedClients.has(client) || extra !== undefined) {
     throw new Error(
-      "Expected antigravity, cursor, claude-desktop, or generic. See node tools/macuse-config.mjs --help.",
+      "Expected antigravity, cursor, claude-desktop, claude-code, codex, or generic. See node tools/macuse-config.mjs --help.",
     );
   }
-  const serverEntry = {
-    command: process.execPath,
-    args: [resolve(REPO_ROOT, "tools/macuse-mcp.mjs")],
-    env: { MACUSE_CWD: resolve(values.cwd) },
-  };
+  const serverEntry = createServerEntry(client, values.cwd);
+  if (client === "codex") {
+    if (values.out !== undefined) {
+      throw new Error(
+        "--out only supports JSON mcpServers files. For Codex, omit --out to print the TOML snippet for ~/.codex/config.toml or run `codex mcp add`.",
+      );
+    }
+    process.stdout.write(formatCodexToml(values.server, serverEntry));
+    return;
+  }
   if (values.out === undefined) {
     const config = { mcpServers: { [values.server]: serverEntry } };
     process.stdout.write(`${JSON.stringify(config, null, values.pretty === true ? 2 : 0)}\n`);
     return;
   }
-  const path = resolve(values.out);
-  ensureDir(dirname(path));
-  const target = configPath(path);
-  const release = await acquireLock(`${target}.lock`, performance.now() + 10_000);
-  try {
-    const info = statSync(target, { throwIfNoEntry: false });
-    const raw = info === undefined ? "" : readFileSync(target, "utf8");
-    const merged = mergeConfig(raw, target, {
-      name: values.server,
-      entry: serverEntry,
-      pretty: values.pretty === true,
-    });
-    writeAtomic(target, merged, info?.mode);
-  } finally {
-    release();
-  }
+  const path = await writeJsonConfig(values.out, {
+    name: values.server,
+    entry: serverEntry,
+    pretty: values.pretty === true,
+  });
   process.stdout.write(`${path}\n`);
 }
 

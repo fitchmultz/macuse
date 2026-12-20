@@ -38,6 +38,38 @@ node tools/macuse-config.mjs claude-desktop --pretty --out "$HOME/Library/Applic
 
 You can open this file from [Claude → Settings → Developer → Edit Config](https://modelcontextprotocol.io/docs/develop/connect-local-servers).
 
+### Claude Code
+
+For one project (`.mcp.json` at the project root) or all projects (`~/.claude.json`):
+
+```bash
+node tools/macuse-config.mjs claude-code --pretty --out /absolute/path/to/your-project/.mcp.json
+```
+
+Alternatively, register the stdio server through the [Claude Code CLI](https://code.claude.com/docs/en/mcp):
+
+```bash
+claude mcp add --transport stdio --scope user macuse --env "MACUSE_CWD=$PWD" -- "$(node -p 'process.execPath')" "$PWD/tools/macuse-mcp.mjs"
+```
+
+Start a new Claude Code session and run `/mcp` to confirm `macuse` is connected.
+
+### Codex
+
+Print the TOML `[mcp_servers.macuse]` snippet and paste it into `~/.codex/config.toml` (or `.codex/config.toml` for a trusted project):
+
+```bash
+node tools/macuse-config.mjs codex
+```
+
+Alternatively, register the stdio server through the [Codex CLI](https://learn.chatgpt.com/docs/extend/mcp):
+
+```bash
+codex mcp add macuse --env "MACUSE_CWD=$PWD" -- "$(node -p 'process.execPath')" "$PWD/tools/macuse-mcp.mjs"
+```
+
+Start a new Codex session so it picks up the server.
+
 ### Google Antigravity
 
 To run the server straight from your checkout in all workspaces:

@@ -5,7 +5,7 @@
     "id": "QX-002",
     "owner": "module",
     "conditions": [],
-    "operation": "const server = new Server({ name: \"macuse\", version: VERSION }, { capabilities: { tools: {} } });"
+    "operation": "const server = new Server({ name: \"macuse\", version: VERSION }, serverOptions);"
   },
   {
     "path": "tools/macuse-mcp.mjs",

@@ -27,12 +27,14 @@ const repo = join(import.meta.dirname, "../..");
 
 // Each invocation sees the current checkout, like starting a fresh Pi.
 const linkedRequest = `
+  import { copyFile } from "node:fs/promises";
   import { listBrowsers, sendBrowserStep } from "./lib/browser-link.mjs";
   const signal = AbortSignal.timeout(5000);
   const request = () => process.argv[1] === "list"
     ? listBrowsers({}, signal)
     : sendBrowserStep("missing", "1", { type: "page_read" }, signal);
   await Promise.all([request(), request()]);
+  if (process.argv[2]) await copyFile(process.argv[2], "browser/icons/48.png");
   await request();
 `;
 
@@ -170,13 +172,26 @@ nodeTest(
         const installed = await timestamps(support);
         await appendFile(join(root, "lib/guards.mjs"), "\n// Revision 3\n");
         await rm(join(root, "browser/icons/48.png"));
-        const { stderr } = await request("list");
+        await request("list");
+        assert.deepEqual(await timestamps(support), installed);
+        // Concurrent refreshes share the failure. A subsequent request in the same
+        // process should pick up the replacement checkout as soon as it's complete.
+        const { stderr } = await exec(
+          process.execPath,
+          [
+            "--input-type=module",
+            "--eval",
+            linkedRequest,
+            "list",
+            join(directory, "browser/icons/48.png"),
+          ],
+          { cwd: root, env },
+        );
         assert.equal(stderr.match(/could not update the browser integration/gu)?.length, 1);
         assert.deepEqual(
           await readFile(join(directory, "lib/guards.mjs")),
-          files.get("lib/guards.mjs"),
+          await readFile(join(root, "lib/guards.mjs")),
         );
-        assert.deepEqual(await timestamps(support), installed);
       }
       await rm(root, { recursive: true });
       const child = spawn(launcher, [origin], { env, timeout: 5_000 });

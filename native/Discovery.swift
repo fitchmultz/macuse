@@ -2,6 +2,10 @@ import AppKit
 import ApplicationServices
 import Darwin
 
+func processExists(_ pid: pid_t) -> Bool {
+  pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)
+}
+
 func processBirthToken(pid: pid_t) throws -> String {
   var info = proc_bsdinfo()
   let size = Int32(MemoryLayout.size(ofValue: info))
@@ -701,9 +705,10 @@ final class Discovery {
   private var applications: [NativeApp]?
   private var activeDisplays: [ActiveDisplay]?
 
-  init(inventory: [CGEntry]? = nil, displays: [ActiveDisplay]? = nil) {
+  init(inventory: [CGEntry]? = nil, displays: [ActiveDisplay]? = nil, applications: [NativeApp]? = nil) {
     self.inventory = inventory
     self.activeDisplays = displays
+    self.applications = applications
   }
 
   var displays: [ActiveDisplay] {
@@ -751,11 +756,11 @@ final class Discovery {
         == app.processIdentifier, "isHidden": nullable(app.running?.isHidden),
     ]) { a, _ in a }
   }
-  func resolveApp(_ p: Object) throws -> NativeApp {
+  func listApps(_ p: Object) throws -> [NativeApp] {
     var matches: [NativeApp]
     if p["pid"] != nil {
       let pid: pid_t = try p.integer("pid")
-      guard pid > 0, kill(pid, 0) == 0 || errno == EPERM else {
+      guard processExists(pid) else {
         throw RPCError(.targetNotFound, "PID does not exist.")
       }
       matches = [NativeApp(pid: pid)]
@@ -774,9 +779,17 @@ final class Discovery {
         ? matches.filter {
           identities($0).contains { $0.caseInsensitiveCompare(app) == .orderedSame }
         } : exact
-    } else if p["pid"] == nil {
+    }
+    if p["pid"] != nil, matches.isEmpty {
+      throw RPCError(.targetNotFound, "No matching running application.")
+    }
+    return matches
+  }
+  func resolveApp(_ p: Object) throws -> NativeApp {
+    guard p["app"] != nil || p["pid"] != nil else {
       throw RPCError(.invalidArgument, "Specify app or pid.")
     }
+    let matches = try listApps(p)
     guard !matches.isEmpty else {
       throw RPCError(.targetNotFound, "No matching running application.")
     }
@@ -799,7 +812,7 @@ final class Discovery {
     var results = Array<Result<[NativeWindow], Error>>(repeating: .success([]), count: targets.count)
     DispatchQueue.concurrentPerform(iterations: targets.count) { i in
       let app = targets[i]
-      if app.running?.activationPolicy != .regular && !cgPids.contains(app.processIdentifier) {
+      if !targeted, app.running?.activationPolicy != .regular && !cgPids.contains(app.processIdentifier) {
         return
       }
       let result = inventory(app)

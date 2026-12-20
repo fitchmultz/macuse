@@ -392,38 +392,14 @@ private struct WindowBranchWin {
 
 typealias WaitOCRReader = @MainActor (NativeWindow, Object) async throws -> OCRPage
 
-// A short wait must not inherit ScreenCaptureKit's ten-second timeout or wait for a
-// synchronous Vision request to finish processing pixels after cancellation.
 @MainActor private func readWaitOCR(
   _ query: OCRQuery, in window: NativeWindow, target: Object, page: OCRPage?,
   deadline: ContinuousClock.Instant?, readOCR: @escaping WaitOCRReader
 ) async throws -> (page: OCRPage, matches: [OCRMatch]?)? {
-  typealias Reading = (page: OCRPage, matches: [OCRMatch]?)
-  func read() async throws -> Reading {
-    try Task.checkCancellation()
+  try await withCaptureDeadline(deadline) {
     let current = if let page { page } else { try await readOCR(window, target) }
     return (current, try await ScreenshotRaster.process { try current.matches(query) })
   }
-  guard let deadline else { return try await read() }
-  let (readings, completion) = AsyncThrowingStream<Reading, Error>.makeStream()
-  let reader = Task {
-    do {
-      completion.yield(try await read())
-      completion.finish()
-    } catch { completion.finish(throwing: error) }
-  }
-  let timeout = Task {
-    try await Task.sleep(until: deadline, clock: .continuous)
-    completion.finish()
-  }
-  defer {
-    reader.cancel()
-    timeout.cancel()
-  }
-  var iterator = readings.makeAsyncIterator()
-  let reading = try await iterator.next()
-  try Task.checkCancellation()
-  return reading
 }
 
 struct WindowWaitState {
