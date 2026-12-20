@@ -1022,7 +1022,7 @@ export function runPage(step) {
     }
     if (element instanceof view.HTMLTextAreaElement) {
       setField(element, view.HTMLTextAreaElement.prototype, "value", value);
-      return { verified: value === element.value, value: element.value };
+      return { verified: value.replace(/\r\n?/gu, "\n") === element.value, value: element.value };
     }
     if (
       element instanceof view.HTMLInputElement &&

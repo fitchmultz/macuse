@@ -294,6 +294,7 @@ async function loadWorkerFixture(caseName, options = {}) {
     onInstalled,
     onConnect,
     onUpdated,
+    onRemoved,
     onActivated,
     onCreated,
     onFocusChanged,
@@ -756,6 +757,15 @@ nodeTest(
     );
     assert.partialDeepStrictEqual(
       await observe("5", () => {
+        fx.onCreated.fire({ id: 13, windowId: 1, openerTabId: 5, active: false });
+        fx.onActivated.fire({ windowId: 1, tabId: 13 });
+        fx.onRemoved.fire(13, { windowId: 1, isWindowClosing: false });
+        fx.onActivated.fire({ windowId: 1, tabId: 5 });
+      }),
+      { browserTabChanged: true, browserFocusChanged: false },
+    );
+    assert.partialDeepStrictEqual(
+      await observe("5", () => {
         fx.windowsState.list = [
           { id: 1, focused: false },
           { id: 2, focused: true },
@@ -995,7 +1005,7 @@ function createDomFixture() {
     class HTMLTextAreaElement extends HTMLElement {
       constructor(attrs = {}) { super("textarea", attrs); this._value = attrs.value ?? ""; this.labels = []; }
       get value() { return this._value; }
-      set value(v) { this._value = String(v); }
+      set value(v) { this._value = String(v).replace(/\\r\\n?/gu, "\\n"); }
     }
     class HTMLOptionElement extends HTMLElement {
       constructor(attrs = {}, label = "") {
@@ -1248,6 +1258,18 @@ nodeTest(
   },
 );
 
+nodeTest("page_fill verifies textarea values with normalized line breaks", () => {
+  const { ctx, run } = createDomFixture();
+  runInContext('document.body.append(new HTMLTextAreaElement({ id: "notes" }))', ctx);
+  for (const value of ["a\r\nb", "a\rb"]) {
+    assert.partialDeepStrictEqual(run({ type: "page_fill", target: { css: "#notes" }, value }), {
+      dispatched: true,
+      verified: true,
+      value: "a\nb",
+    });
+  }
+});
+
 nodeTest(
   "page_fill accepts formatting masks but preserves signs, letter case and text precision",
   () => {
@@ -1267,6 +1289,8 @@ nodeTest(
       ["text", "$100", "100%", false],
       ["text", "ABC-123", "ABC123", false],
       ["text", "hello world", "helloworld", false],
+      ["text", "2114", "2,114", true],
+      ["tel", "5551234567", "(555) 123-4567", true],
       ["text", "1234.50", "1,234.50", true],
       ["text", "12.34", "1234", false],
       ["text", "1.00", "1", false],

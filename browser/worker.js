@@ -144,19 +144,19 @@ function tabFocusChanged(before, after, targetTabId, events) {
   if (targetTabId === undefined) {
     return false;
   }
+  const activated = (/** @type {number} */ id) =>
+    events.activatedTabs.has(id) ||
+    (before.activeTabIds !== undefined && after.activeTabIds?.has(id) === true);
+  if ([...events.childTabs].some(activated)) {
+    return true;
+  }
   if (before.activeTabIds?.has(targetTabId) === true) {
     if (focusedAway(before, after, events.focusedWindows)) {
       return true;
     }
     return after.activeTabIds === undefined ? null : !after.activeTabIds.has(targetTabId);
   }
-  if (
-    [targetTabId, ...events.childTabs].some(
-      (id) =>
-        events.activatedTabs.has(id) ||
-        (before.activeTabIds !== undefined && after.activeTabIds?.has(id) === true),
-    )
-  ) {
+  if (activated(targetTabId)) {
     return true;
   }
   if (before.activeTabIds === undefined || after.activeTabIds === undefined) {
