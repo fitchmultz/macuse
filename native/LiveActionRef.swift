@@ -287,16 +287,14 @@ struct LiveActionRef {
           try retryPin?.validate(parent: base, window: window)
           pinDocument = true
           lookup.error = RPCError(.targetNotFound, "The window image lookup did not finish in time.")
-          try Task.checkCancellation()
-          guard ContinuousClock.now < deadline else { break }
           let match: OCRMatch?
           do {
-            if let ocrLookup {
-              match = try await ocrLookup(base, window, query)
-            } else {
+            guard let reading = try await withCaptureDeadline(deadline, {
+              if let ocrLookup { return try await ocrLookup(base, window, query) }
               let page = try await ocrPage(in: window)
-              match = try await ScreenshotRaster.process { try page.uniqueMatch(query) }
-            }
+              return try await ScreenshotRaster.process { try page.uniqueMatch(query) }
+            }) else { break }
+            match = reading
           } catch is OCRFrameChanged {
             retryPin = OCRPin(parent: base, window: window)
             lookup.error = RPCError(.targetChanged, "Window bounds did not settle during OCR.")
@@ -340,10 +338,14 @@ struct LiveActionRef {
         lookup.error = error
       }
       try Task.checkCancellation()
+      var watchPID = parent?.pid
+      if watchPID == nil, params["pid"] != nil { watchPID = try params.integer("pid") }
+      if let pid = watchPID, !processExists(pid) {
+        throw RPCError(.targetNotFound, "PID does not exist.")
+      }
       guard ContinuousClock.now < deadline else { break }
       // The action already owns the mutation lease. Only wait for AX events;
       // re-entering the read barrier here would wait on this very action.
-      var watchPID = parent?.pid ?? (params["pid"] as? pid_t)
       if watchPID == nil, params["app"] != nil {
         watchPID = try? await AXWorker.run { [params] in
           try Discovery().resolveApp(params).processIdentifier

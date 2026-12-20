@@ -392,6 +392,13 @@ extension Dictionary where Key == String, Value == Any {
     }
     return value
   }
+  func strings(_ key: String) throws -> [String] {
+    guard let raw = self[key] else { return [] }
+    guard let values = raw as? [String] else {
+      throw RPCError(.invalidArgument, "Expected an array of strings for \(key).")
+    }
+    return values
+  }
   func number(_ key: String) throws -> Double {
     guard let n = self[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
       n.doubleValue.isFinite

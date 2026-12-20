@@ -6,6 +6,10 @@ import Darwin
   requestDeadline: DispatchTime? = nil
 ) async throws -> PendingObservation {
   let requestDeadline = try requestDeadline ?? requestWorkDeadline(optionalTimeoutMs(p))
+  let deadline = browserScanDeadline(from: requestDeadline)
+  if let deadline, ContinuousClock.now >= deadline {
+    throw RPCError(.actionFailed, "Request deadline expired before observation.")
+  }
   if p["scope"] as? String == "clipboard" {
     let allowed = ["scope", "clipboard", "safetyNote", "timeoutMs", "cwd", "overwrite", "saveImagePath",
       "includeAx", "screenshot", "ocr", "promptOnFirstUse"]
@@ -30,14 +34,15 @@ import Darwin
       .invalidArgument, "includeBrowserMetadata requires window scope without displayId.")
   }
   if let surfaceScope = SurfaceScope(rawValue: scope) {
-    return try await scanSurfaceAsync(surfaceScope, p).observationWithCapture(p)
+    return try await scanSurfaceAsync(surfaceScope, p, deadline: deadline)
+      .observationWithCapture(p, deadline: deadline)
   }
   guard ["window", "menubar", "display"].contains(scope) else {
     throw RPCError(.invalidArgument, "Unknown observe scope \(scope).")
   }
   if display {
     var result = PendingObservation(fields: [:], snapshot: nil)
-    result.attachScreenshot(try await screenshot(p, nil, crop: geometry?.cropRect))
+    result.attachScreenshot(try await screenshot(p, nil, crop: geometry?.cropRect, deadline: deadline))
     return result
   }
   let prior = try windowReferenceSnapshot(p, store, baseline: baseline)
@@ -50,7 +55,7 @@ import Darwin
   {
     let capture = try await AXWorker.run { try Discovery().resolveCaptureWindow(p) }
     var result = PendingObservation(fields: ["window": capture.json], snapshot: nil)
-    result.attachScreenshot(try await screenshot(p, capture.window, crop: geometry?.cropRect))
+    result.attachScreenshot(try await screenshot(p, capture.window, crop: geometry?.cropRect, deadline: deadline))
     return result
   }
   let w = try await AXWorker.run { try Discovery().resolveWindow(p) }
@@ -66,22 +71,23 @@ import Darwin
     browser = await AXWorker.run {
       browserMetadata(
         w, maxDepth: depth, scripting: w.id.flatMap { scripting[$0] } ?? [:],
-        deadline: browserScanDeadline(from: requestDeadline))
+        deadline: deadline)
     }
   } else {
     browser = nil
   }
   var result: PendingObservation
   if includeAx && wantScreenshot && !annotate && crop == nil && geometry?.cropRef == nil {
-    async let ax = snapshot(p, w, prior: prior, baseline: baseline)
-    async let image = screenshot(p, w)
+    async let ax = snapshot(p, w, prior: prior, baseline: baseline, deadline: deadline)
+    async let image = screenshot(p, w, deadline: deadline)
     result = try await ax.withAXText()
     result.attachScreenshot(try await image)
   } else {
     var marks: [ScreenshotMark]?
     if includeAx {
       result = try await snapshot(
-        p, w, prior: prior, collectMarks: annotate ? { marks = $0 } : nil, baseline: baseline).withAXText()
+        p, w, prior: prior, collectMarks: annotate ? { marks = $0 } : nil,
+        baseline: baseline, deadline: deadline).withAXText()
     } else {
       result = PendingObservation(fields: ["window": w.json], snapshot: nil)
     }
@@ -93,7 +99,7 @@ import Darwin
       } else {
         bounds = crop
       }
-      let image = try await screenshot(p, w, crop: bounds, marks: marks)
+      let image = try await screenshot(p, w, crop: bounds, marks: marks, deadline: deadline)
       if geometry?.cropRef != nil {
         try await AXWorker.run {
           guard axFrame(w.el) == w.frame else {
@@ -152,7 +158,8 @@ private let actionChanges =
   }
   func arm(_ pid: pid_t, _ elements: [AXUIElement]) { arm([(pid: pid, elements: elements)]) }
   var surfaceOwners = [pid_t: String]()
-  var lastLaunch: (pid: pid_t, birth: String?)?
+  var launches = [BatchLaunch]()
+  var launchTarget: BatchLaunch?
   let actions = try request.actions.get()
   let store = sessionStore.actionInputs(for: request, observeOptions: observePlan.options)
   let sharedRead = request.isRead
@@ -265,7 +272,8 @@ private let actionChanges =
     ]
   }
   var keyboardRecipient = KeyboardRecipient()
-  for ((kind, action), liveRef) in zip(typedActions, liveRefs) {
+  for ((kind, input), liveRef) in zip(typedActions, liveRefs) {
+    var action = input
     try Task.checkCancellation()
     let dispatch = ActionDispatch(following: typedActions.dropFirst(steps.count + 1))
     defer { if !isPassiveStep(kind) { Screenshot.invalidateCache(afterAction: true) } }
@@ -273,6 +281,15 @@ private let actionChanges =
     var before: FocusState?
     var details: Object = [:]
     do {
+      if !launches.isEmpty, kind != "launch_app", action["windowId"] == nil {
+        if GlobalAction.needsWindow(kind, action, target: target) {
+          if pinned == nil, launchTarget == nil {
+            launchTarget = try BatchLaunch.bind(&target, from: launches)
+          }
+        } else if action["app"] != nil {
+          try BatchLaunch.bind(&action, from: launches)
+        }
+      }
       if let wait = waits[steps.count] {
         pid = pinned?.pid ?? wait.snapshots.pinnedSnapshot?.pid ?? target["pid"] as? pid_t
         before = focusState(pid)
@@ -360,13 +377,11 @@ private let actionChanges =
         ) { el in
           if let w, wake != nil { arm(w.pid, [el]) }
         }
-        if captureAfter || wake != nil {
-          if kind == "launch_app", let launched = details["pid"] as? pid_t {
-            lastLaunch = (launched, try? processBirthToken(pid: launched))
-            if wake != nil { arm(launched, [appAX(launched)]) }
-          } else if (kind == "open_url" || kind == "open_file"),
-            let openedPid = details["pid"] as? pid_t, wake != nil
-          {
+        if let openedPid = details["pid"] as? pid_t {
+          if kind == "launch_app" {
+            launches.append(BatchLaunch(pid: openedPid, selector: try action.string("app"), result: details))
+          }
+          if wake != nil, ["launch_app", "open_url", "open_file"].contains(kind) {
             arm(openedPid, [appAX(openedPid)])
           }
         }
@@ -411,7 +426,9 @@ private let actionChanges =
   let runCapture = captureAfter && !windowClosed
   if wake != nil || runCapture {
     do {
-      if !displayTarget, pinned == nil, let lastLaunch { target["pid"] = lastLaunch.pid }
+      if !displayTarget, pinned == nil, launchTarget == nil {
+        launchTarget = try BatchLaunch.bind(&target, from: launches, defaultToLast: true)
+      }
       if let wake {
         if let surface {
           if surfaceOwners.isEmpty {
@@ -419,7 +436,7 @@ private let actionChanges =
           }
         } else if let pinned {
           arm(pinned.pid, windowClosed ? [appAX(pinned.pid)] : [pinned.el, appAX(pinned.pid)])
-        } else if !displayTarget && lastLaunch == nil && !windowClosed {
+        } else if !displayTarget && launchTarget == nil && !windowClosed {
           // A sleep-only or global-action batch has no pinned window yet; pin and watch the requested target.
           let live = try Discovery().resolveWindow(target)
           pinned = live
@@ -430,12 +447,7 @@ private let actionChanges =
         result["settle"] = try await wake.settle(milliseconds: settleMs)
       }
       if runCapture {
-        if !displayTarget, pinned == nil, let lastLaunch {
-          guard let birth = lastLaunch.birth, (try? processBirthToken(pid: lastLaunch.pid)) == birth
-          else {
-            throw RPCError(.targetChanged, "Launched process identity changed before observation.")
-          }
-        }
+        if pinned == nil { try launchTarget?.validate() }
         for (pid, birth) in surfaceOwners where (try? processBirthToken(pid: pid)) != birth {
           throw RPCError(.targetChanged, "Post-action process identity changed.")
         }
@@ -484,11 +496,13 @@ private func windowInventory(
   let query = try ListQuery(p)
   let discovery = Discovery()
   let kind = p["kind"] as? String
-  let singleTarget = p["app"] != nil || p["pid"] != nil
-  let apps = try singleTarget ? [discovery.resolveApp(p)] : discovery.apps
+  let apps = try discovery.listApps(p)
+  let targeted = p["app"] != nil || p["pid"] != nil
+  let singleTarget = targeted && apps.count == 1
   let includeWindows = try p.flag("includeWindows", kind == nil || kind == "windows")
   let includeOffSpace = try p.flag("includeOffSpace")
   let includeBrowserTabs = try p.flag("includeBrowserTabs")
+  let skipBrowserBundleIds = Set(try p.strings("skipBrowserBundleIds"))
   let prompts = try PermissionRequests(p, onUse: includeWindows ? .onUse : nil)
   var access = prompts.report
   if prompts.automation == .explicit {
@@ -508,9 +522,9 @@ private func windowInventory(
     var windows = [NativeWindow]()
     var allAxWindowIds = Set<CGWindowID>()
     var unavailable = [(pid: pid_t, error: RPCError)]()
-    var browserApps = [(pid: pid_t, windows: [NativeWindow])]()
+    var browserApps = [(pid: pid_t, windows: [NativeWindow], skipScripting: Bool)]()
     let inventories = await windowInventory(
-      discovery, apps, includeOffSpace: includeOffSpace, targeted: singleTarget)
+      discovery, apps, includeOffSpace: includeOffSpace, targeted: targeted)
     for (app, inventory) in zip(apps, inventories) {
       try Task.checkCancellation()
       do {
@@ -521,7 +535,8 @@ private func windowInventory(
         }
         windows += shown
         if includeBrowserTabs, !shown.isEmpty, BrowserFamily(app: app) != nil {
-          browserApps.append((app.processIdentifier, shown))
+          let linked = app.bundleIdentifier.map(skipBrowserBundleIds.contains) ?? false
+          browserApps.append((app.processIdentifier, shown, linked))
         }
       } catch let e as RPCError {
         if !singleTarget, discovery.isSilentSystemDaemon(app, axError: e.axError) { continue }
@@ -540,6 +555,7 @@ private func windowInventory(
     let scripted = try await withThrowingTaskGroup(of: BrowserWindows.self) { group in
       for app in browserApps {
         group.addTask {
+          if app.skipScripting { return (app.pid, app.windows, [:]) }
           let metadata = try await scriptedBrowserMetadata(
             for: app.windows, promptOnFirstUse: prompts.automation == .firstUse,
             requestDeadline: requestDeadline)
@@ -610,17 +626,20 @@ private func windowInventory(
     return try await observe(params, store, geometry: ObserveGeometry(params))
       .retain(in: store)
   case "snapshot":
+    let deadline = try observeScanDeadline(params)
     let baseline = try diffBaseline(params, store)
     if let raw = params["scope"] as? String, let surface = SurfaceScope(rawValue: raw) {
-      return try await scanSurfaceAsync(surface, params).observation.retain(in: store)
+      return try await scanSurfaceAsync(surface, params, deadline: deadline).observation.retain(in: store)
     }
     let prior = try windowReferenceSnapshot(params, store, baseline: baseline)
     let window = try await AXWorker.run { try Discovery().resolveWindow(params) }
-    return try await snapshot(params, window, prior: prior, baseline: baseline).retain(in: store)
+    return try await snapshot(params, window, prior: prior, baseline: baseline, deadline: deadline)
+      .retain(in: store)
   case "screenshot":
+    let deadline = browserScanDeadline(from: requestWorkDeadline(try optionalTimeoutMs(params)))
     let display = params["scope"] as? String == "display" || params["displayId"] != nil
     let w = try await display ? nil : AXWorker.run { try Discovery().resolveCaptureWindow(params).window }
-    return try await screenshot(params, w)
+    return try await screenshot(params, w, deadline: deadline)
   case "act":
     if request.isRead { return try await act(request, store) }
     return try await WorkflowRecorder.shared.withHelperAction {

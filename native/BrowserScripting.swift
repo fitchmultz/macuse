@@ -80,9 +80,13 @@ enum BrowserFamily {
   func pagePermissionHint(_ error: Int) -> String? {
     switch (self, error) {
     case (.safari, 8):
-      return "Safari requires Allow JavaScript from Apple Events in Safari Settings > Developer."
+      return "Enable Safari > Settings > Advanced > Show features for web developers, "
+        + "then Settings > Developer > Allow JavaScript from Apple Events."
     case (.chromium, 12):
-      return "This profile requires View > Developer > Allow JavaScript from Apple Events."
+      return "Use linked Chrome or Brave tabs without Apple Events or on-screen windows: "
+        + "macuse_list({ includeBrowserTabs: true, includeWindows: false, includeApps: false }). "
+        + "Link a profile with /macuse-setup or node tools/macuse.mjs browser install. "
+        + "For Apple Events, enable View > Developer > Allow JavaScript from Apple Events."
     case (.chromium, 13):
       return "The browser's developer tools policy prevents JavaScript on this page."
     default: return nil
@@ -106,6 +110,8 @@ enum AutomationPermission: String {
 private let automationHint =
   "Enable the browser in System Settings > Privacy & Security > Automation > Macuse Helper. To request consent explicitly, call macuse_list with the browser's pid, includeWindows: false and promptAutomation: true."
 
+private let browserNotRunning = RPCError(.targetNotFound, "Browser is no longer running.")
+
 final class BrowserOperation: @unchecked Sendable {
   let deadline: DispatchTime
   private let lock = NSLock()
@@ -124,6 +130,16 @@ final class BrowserOperation: @unchecked Sendable {
       }
       sent = sent || mutating
     }
+  }
+
+  func checkTarget(pid: pid_t, birth: String, mutating: Bool = false) throws {
+    try check()
+    guard (try? processBirthToken(pid: pid)) == birth else {
+      if !processExists(pid) { throw browserNotRunning }
+      throw RPCError(.targetChanged, "Browser process identity changed.")
+    }
+    // Only commit dispatch evidence once the process pin is verified and the event is ready.
+    try check(mutating: mutating)
   }
 
   // A wedged call cannot monopolize the RPC or start a mutation after timing out in the queue.
@@ -160,6 +176,17 @@ private func browserTimeout(dispatched: Bool) -> RPCError {
     dispatched
       ? "The browser did not confirm the dispatched action. Observe before retrying."
       : "Browser Automation did not respond before the deadline.")
+}
+
+func browserTargetError(_ error: Int) -> RPCError? {
+  switch error {
+  case errAENoSuchObject:
+    return RPCError(.targetNotFound, "Browser tab or window no longer exists. List tabs again.")
+  case errAEIllegalIndex:
+    return RPCError(.targetNotFound, "No tab at the requested tabIndex. List tabs again.")
+  case procNotFound: return browserNotRunning
+  default: return nil
+  }
 }
 
 func browserPageReply(_ value: NSAppleEventDescriptor, mutating: Bool) throws -> String {
@@ -296,21 +323,15 @@ private struct BrowserConnection {
   let pid: pid_t, birth: String, op: BrowserOperation
   var address: Descriptor { Descriptor(processIdentifier: pid) }
 
-  func checkTarget() throws {
-    try op.check()
-    guard (try? processBirthToken(pid: pid)) == birth else {
-      throw RPCError(.targetChanged, "Browser process identity changed.")
-    }
-  }
-
   func permission(prompt: Bool = false) throws -> AutomationPermission {
-    try checkTarget()
+    try op.checkTarget(pid: pid, birth: birth)
     if !prompt && GrantedAutomationCache.shared.isGranted(pid: pid, birth: birth) {
       return .granted
     }
-    let status = AutomationPermission(
-      status: AEDeterminePermissionToAutomateTarget(
-        address.aeDesc, typeWildCard, typeWildCard, prompt))
+    let result = AEDeterminePermissionToAutomateTarget(
+      address.aeDesc, typeWildCard, typeWildCard, prompt)
+    if let failure = browserTargetError(Int(result)) { throw failure }
+    let status = AutomationPermission(status: result)
     if status == .granted {
       GrantedAutomationCache.shared.markGranted(pid: pid, birth: birth)
     } else {
@@ -332,12 +353,11 @@ private struct BrowserConnection {
   }
 
   func send(_ event: Descriptor, mutating: Bool, page: BrowserFamily? = nil) throws -> Descriptor {
-    try checkTarget()
-    try op.check(mutating: mutating)
     var reply = AppleEvent()
     let remaining = op.deadline.uptimeNanoseconds
     let now = DispatchTime.now().uptimeNanoseconds
     let ticks = max(1, Int((remaining > now ? remaining - now : 0) * 60 / 1_000_000_000))
+    try op.checkTarget(pid: pid, birth: birth, mutating: mutating)
     let status = AESendMessage(
       event.aeDesc, &reply,
       AESendMode(kAEWaitReply | kAENeverInteract | kAEDontReconnect | kAEDoNotPromptForUserConsent),
@@ -351,6 +371,7 @@ private struct BrowserConnection {
       throw RPCError(.permissionDenied, automationHint)
     case errAETimeout: throw browserTimeout(dispatched: mutating)
     default:
+      if let failure = browserTargetError(Int(error)) { throw failure }
       if status == noErr, let hint = page?.pagePermissionHint(Int(error)) {
         throw RPCError(.permissionDenied, hint)
       }

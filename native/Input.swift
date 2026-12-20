@@ -995,8 +995,11 @@ func remoteViewDescription(role: String?, pid: pid_t) -> String {
     if now >= deadline { break }
     try await wake.wait(after: seen, until: min(deadline, now + .milliseconds(50)))
   }
-  throw RPCError(
-    .verificationFailed, "Could not verify key focus on target; no input posted.")
+  var message = "Could not verify key focus on target; no input posted."
+  if let id = focusedDialogWindowId(in: app, excluding: w) {
+    message += " Child dialog/sheet windowId \(id) currently holds focus; target that windowId."
+  }
+  throw RPCError(.verificationFailed, message)
 }
 @MainActor private func checkRecipient(
   _ w: NativeWindow, _ dispatch: ActionDispatch, allowFocus: Bool,
@@ -1055,12 +1058,8 @@ func remoteViewDescription(role: String?, pid: pid_t) -> String {
   }
 }
 private func modifiers(_ p: Object) throws -> NSEvent.ModifierFlags {
-  guard let raw = p["modifiers"] else { return [] }
-  guard let names = raw as? [String] else {
-    throw RPCError(.invalidArgument, "Expected modifier names.")
-  }
   var flags: NSEvent.ModifierFlags = []
-  for name in names {
+  for name in try p.strings("modifiers") {
     switch name.lowercased() {
     case "cmd", "command": flags.insert(.command)
     case "shift": flags.insert(.shift)
@@ -1163,6 +1162,40 @@ private func postInput(_ event: CGEvent, to pid: pid_t?) {
   if let pid { event.postToPid(pid) } else { event.post(tap: .cgSessionEventTap) }
 }
 
+private enum KeyboardInput {
+  case type(String)
+  case paste(String, format: String, preserve: Bool)
+  case key(CGKeyCode, NSEvent.ModifierFlags, Int)
+  case system(Int32, NSEvent.ModifierFlags, Int)
+
+  init(_ kind: String, _ p: Object) throws {
+    switch kind {
+    case "type": self = .type(try p.string("text"))
+    case "paste":
+      let format = try p["format"] == nil ? "text" : p.string("format")
+      guard ["text", "md", "html"].contains(format) else {
+        throw RPCError(.invalidArgument, "Unknown paste format.")
+      }
+      self = try .paste(p.string("text"), format: format, preserve: p.flag("preserveClipboard", true))
+    default:
+      let duration = try p.int("durationMs", 0)
+      guard duration >= 0 else { throw RPCError(.invalidArgument, "Negative key duration.") }
+      let flags = try modifiers(p)
+      if p["keyCode"] != nil {
+        self = .key(try p.integer("keyCode"), flags, duration)
+      } else if let system = systemKeyCode(p) {
+        self = .system(system, flags, duration)
+      } else if p["key"] != nil {
+        self = .key(try keyCode(p.string("key")), flags, duration)
+      } else if let modifier = modifierKeys.first(where: { flags.contains($0.1) }) {
+        self = .key(CGKeyCode(modifier.0), flags, duration)
+      } else {
+        throw RPCError(.invalidArgument, "Expected key, keyCode, or modifiers.")
+      }
+    }
+  }
+}
+
 @MainActor private struct KeyboardTarget {
   let pid: pid_t?
   let checkFocus: () throws -> Void
@@ -1201,35 +1234,20 @@ private func postInput(_ event: CGEvent, to pid: pid_t?) {
     try await send(down, up, dispatch, duration: duration)
   }
 
-  func key(_ p: Object, _ dispatch: ActionDispatch) async throws {
-    let duration = try p.int("durationMs", 0)
-    guard duration >= 0 else { throw RPCError(.invalidArgument, "Negative key duration.") }
-    let flags = try modifiers(p)
-    let code: CGKeyCode
-    if p["keyCode"] != nil {
-      code = try p.integer("keyCode")
-    } else if let name = p["key"] as? String {
-      if let system = systemKeyCode(p) {
-        func event(_ state: Int) throws -> CGEvent {
-          let bits = state << 8
-          guard let cg = NSEvent.otherEvent(
-            with: .systemDefined, location: .zero,
-            modifierFlags: flags.union(.init(rawValue: UInt(bits))),
-            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0, context: nil,
-            subtype: 8, data1: (Int(system) << 16) | bits, data2: -1)?.cgEvent
-          else { throw RPCError(.actionFailed, "Cannot construct system key event.") }
-          return cg
-        }
-        try await send(event(0xA), event(0xB), dispatch, duration: duration)
-        return
-      }
-      code = try keyCode(name)
-    } else if let modifier = modifierKeys.first(where: { flags.contains($0.1) }) {
-      code = CGKeyCode(modifier.0)
-    } else {
-      throw RPCError(.invalidArgument, "Expected key, keyCode, or modifiers.")
+  func systemKey(
+    _ system: Int32, flags: NSEvent.ModifierFlags, duration: Int, dispatch: ActionDispatch
+  ) async throws {
+    func event(_ state: Int) throws -> CGEvent {
+      let bits = state << 8
+      guard let cg = NSEvent.otherEvent(
+        with: .systemDefined, location: .zero,
+        modifierFlags: flags.union(.init(rawValue: UInt(bits))),
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0, context: nil,
+        subtype: 8, data1: (Int(system) << 16) | bits, data2: -1)?.cgEvent
+      else { throw RPCError(.actionFailed, "Cannot construct system key event.") }
+      return cg
     }
-    try await pair(code, dispatch, flags: flags, duration: duration)
+    try await send(event(0xA), event(0xB), dispatch, duration: duration)
   }
 }
 
@@ -1284,15 +1302,18 @@ private func referenceFocused(_ ref: StoredElement, window: NativeWindow?) -> Bo
 ) async throws -> Object {
   let delivery = try InputDelivery(p)
   let allow = try p.flag("allowFocus", true)
+  let input = try KeyboardInput(kind, p)
+  if case .type("") = input { return ["verified": false] }
   if let ref, !dispatch.needsKeyboardRecipient, let text = try delivery.selectionText(kind, p),
     let method = try await insertWithoutFocus(text, ref: ref, window: window, dispatch: dispatch)
   {
     return ["verified": true, "delivery": "background", "method": method]
   }
-  let systemKey = kind == "key" && systemKeyCode(p) != nil
+  let systemKey = if case .system = input { true } else { false }
   let remote = window.flatMap { remoteHostPID(for: $0, element: ref?.el) }
   let session = try delivery.session(
     required: window == nil || remote != nil || systemKey, allowFocus: allow)
+  let mayFocus = allow && delivery != .background
   let target = KeyboardTarget(pid: session ? nil : window?.pid) {
     if let window, session, !systemKey { try verifyKeyFocus(window, remotePid: remote) }
   }
@@ -1300,26 +1321,28 @@ private func referenceFocused(_ ref: StoredElement, window: NativeWindow?) -> Bo
     if session {
       do { try target.checkFocus() }
       catch {
-        guard allow else { throw error }
+        guard mayFocus else { throw error }
         try await focusWindow(window, dispatch)
       }
     } else {
-      try await checkRecipient(window, dispatch, allowFocus: allow,
-        refusal: "Keyboard input goes to another key window. Use allowFocus: true.")
+      try await checkRecipient(window, dispatch, allowFocus: mayFocus,
+        refusal: "Keyboard input goes to another key window. Use auto delivery with allowFocus: true.")
     }
   }
   // A menu or Dock keyboard command acts on the open surface, not a clicked menu item.
   if let ref, window != nil || kind != "key" || isSettable(ref.el, kAXFocusedAttribute) {
-    try await focusReference(ref, window: window, session: session, allow: allow, dispatch: dispatch)
+    try await focusReference(ref, window: window, session: session, allow: mayFocus, dispatch: dispatch)
   }
   var result: Object = ["verified": false, "delivery": session ? "session" : "background"]
-  switch kind {
-  case "paste":
-    result["pasteboardRestored"] = try await paste(p, target, dispatch)
-  case "key":
-    try await target.key(p, dispatch)
-  default:
-    for char in try p.string("text") {
+  switch input {
+  case .paste(let text, let format, let preserve):
+    result["pasteboardRestored"] = try await paste(text, format, preserve, target, dispatch)
+  case .key(let code, let flags, let duration):
+    try await target.pair(code, dispatch, flags: flags, duration: duration)
+  case .system(let code, let flags, let duration):
+    try await target.systemKey(code, flags: flags, duration: duration, dispatch: dispatch)
+  case .type(let text):
+    for char in text {
       if let code = typingKeyCode(char) {
         try await target.pair(code, dispatch)
       } else {
@@ -1348,15 +1371,9 @@ func pasteboardBackup(_ pb: NSPasteboard) throws -> [NSPasteboardItem] {
 }
 
 @MainActor private func paste(
-  _ p: Object, _ target: KeyboardTarget, _ dispatch: ActionDispatch
+  _ text: String, _ format: String, _ preserve: Bool, _ target: KeyboardTarget, _ dispatch: ActionDispatch
 ) async throws -> Bool {
-  let text = try p.string("text")
-  let format = p["format"] as? String ?? "text"
   let pb = NSPasteboard.general
-  guard ["text", "md", "html"].contains(format) else {
-    throw RPCError(.invalidArgument, "Unknown paste format.")
-  }
-  let preserve = try p.flag("preserveClipboard", true)
   let original = pb.changeCount
   let saved = try preserve ? pasteboardBackup(pb) : []
   let incoming = NSPasteboardItem()
@@ -1426,12 +1443,10 @@ private struct PointerTarget {
 
 private func pointerPoint(
   _ p: Object, prefix: String, ref: StoredElement?, window: NativeWindow?, allowOutside: Bool
-) throws -> CGPoint {
+) throws -> CGPoint? {
   let point: CGPoint
   if let ref {
-    guard let rect = axFrame(ref.el), !rect.isEmpty else {
-      throw RPCError(.targetChanged, "Referenced element has no bounds.")
-    }
+    guard let rect = axFrame(ref.el), !rect.isEmpty else { return nil }
     point = CGPoint(x: rect.midX, y: rect.midY)
   } else {
     var origin = CGPoint.zero
@@ -1473,10 +1488,11 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
   return isDescendant(hit, of: window.el)
 }
 
-@MainActor private func pointer(
+@MainActor func pointer(
   _ action: String, _ p: Object, _ dispatch: ActionDispatch, window: NativeWindow?,
   fromRef: StoredElement?, toRef: StoredElement?, toWindow: NativeWindow? = nil, menuBar: Bool = false,
-  visual: VisualPointer? = nil, liveDrag: ResolvedDrag? = nil
+  visual: VisualPointer? = nil, liveDrag: ResolvedDrag? = nil,
+  post: (CGEvent, pid_t?) -> Void = postInput
 ) async throws -> Object {
   let dragging = action == "drag"
   let from = try pointerPoint(
@@ -1486,9 +1502,6 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     ? pointerPoint(p, prefix: "to", ref: toRef, window: toWindow ?? window, allowOutside: allowOutside)
     : from
   let delivery = try InputDelivery(p)
-  let local = window.flatMap(PointerTarget.init)
-  let crossWindow = dragging && (toWindow.map { $0.id != window?.id } == true
-    || window?.frame?.contains(to) == false)
   func remote() -> Bool {
     guard let window else { return false }
     if remoteHostPID(for: window, element: fromRef?.el, checkFocusedElement: false) != nil {
@@ -1517,13 +1530,20 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     p["x"] == nil, p["y"] == nil, let window, !menuBar, let ref = fromRef, ref.role == kAXButtonRole,
     // Resolution rejected disabled buttons and permits false → true. Only unknown remains to exclude.
     ref.enabled != nil,
-    NSWorkspace.shared.frontmostApplication?.processIdentifier != window.pid
+    from == nil || NSWorkspace.shared.frontmostApplication?.processIdentifier != window.pid
       || !hasKeyFocus(window, in: appAX(window.pid)),
     actionNames(ref.el).contains(kAXPressAction)
   {
     try dispatch.performAX(ref.el, kAXPressAction)
     return ["verified": false, "delivery": "background", "method": kAXPressAction]
   }
+  guard let from, let to else {
+    throw RPCError(.targetChanged,
+      "Referenced element has no bounds. Use scroll_to_visible, press, or page_click.")
+  }
+  let local = window.flatMap(PointerTarget.init)
+  let crossWindow = dragging && (toWindow.map { $0.id != window?.id } == true
+    || window?.frame?.contains(to) == false)
   let session = try delivery.session(
     required: local == nil || crossWindow || (delivery != .session && remote()), allowFocus: allow)
   let target = session ? nil : local
@@ -1577,7 +1597,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     event.flags = CGEventFlags(rawValue: UInt64(flags.rawValue))
     target?.route(event, at: point)
     dispatch.sent = true
-    postInput(event, to: target?.pid)
+    post(event, target?.pid)
   }
   func mouse(_ type: CGEventType, _ point: CGPoint, _ count: Int) throws -> CGEvent {
     guard let event = CGEvent(
@@ -1624,6 +1644,9 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
   }
   for n in 1...count {
     try await preparePointer()
+    // Some canvas views hit-test the last motion event rather than the down event's coordinates.
+    let move = try action == "click" && target != nil && down == .leftMouseDown
+      ? mouse(.mouseMoved, from, 0) : nil
     let start = try mouse(down, from, n)
     let end = try mouse(up, to, n)
     var last = from
@@ -1632,6 +1655,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     if let liveDrag, ContinuousClock.now >= liveDrag.deadline {
       throw RPCError(.targetNotFound, "Live drag expired before input.")
     }
+    if let move { send(move, at: from) }
     send(start, at: from)
     defer {
       end.timestamp = DispatchTime.now().uptimeNanoseconds
@@ -1670,10 +1694,14 @@ func installedApplicationURL(_ selector: String) -> URL? {
     ?? MacuseApplicationPath(ws, selector).map { URL(fileURLWithPath: $0) }
 }
 
-func applicationURL(_ selector: String) throws -> URL {
+private func isApplicationPath(_ selector: String) -> Bool {
+  selector.contains("/") || selector.hasPrefix("~")
+}
+
+func applicationURL(_ selector: String, cwd: String? = nil) throws -> URL {
   var url: URL?
-  if selector.hasPrefix("/") || selector.hasPrefix("~") {
-    url = try localPath(selector)
+  if isApplicationPath(selector) {
+    url = try localPath(selector, cwd: cwd)
   } else {
     do { url = try Discovery().resolveApp(["app": selector]).bundleURL } catch let e as RPCError
       where e.code == .targetNotFound
@@ -1687,14 +1715,65 @@ func applicationURL(_ selector: String) throws -> URL {
   return url
 }
 
-private func launch(_ p: Object, _ dispatch: ActionDispatch) async throws -> Object {
-  let url = try applicationURL(p.string("app"))
+func launchConfiguration(_ p: Object) throws -> NSWorkspace.OpenConfiguration {
   let config = NSWorkspace.OpenConfiguration()
   config.activates = try p.flag("activate")
+  if !config.activates { config.promptsUserIfNeeded = false }
+  if try isApplicationPath(p.string("app")) { config.allowsRunningApplicationSubstitution = false }
   config.createsNewApplicationInstance = try p.flag("newInstance")
+  config.arguments = try p.strings("args")
+  return config
+}
+
+private func launch(_ p: Object, _ dispatch: ActionDispatch) async throws -> Object {
+  let config = try launchConfiguration(p)
+  let url = try applicationURL(p.string("app"), cwd: p["cwd"] as? String)
   dispatch.sent = true
   let running = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
-  return ["pid": running.processIdentifier, "app": nullable(running.localizedName)]
+  return [
+    "pid": running.processIdentifier, "app": nullable(running.localizedName),
+    "bundleId": nullable(running.bundleIdentifier), "bundlePath": (running.bundleURL ?? url).path,
+  ]
+}
+
+/// A launch can create a second process with the same app name. Resolve subsequent
+/// selectors against this batch's launches before consulting the system inventory.
+struct BatchLaunch {
+  let pid: pid_t
+  private let birth: String?
+  private let selectors: [String]
+
+  init(pid: pid_t, selector: String, result: Object) {
+    self.pid = pid
+    birth = try? processBirthToken(pid: pid)
+    selectors = [selector] + ["app", "bundleId", "bundlePath"].compactMap { result[$0] as? String }
+  }
+
+  func validate() throws {
+    guard let birth, (try? processBirthToken(pid: pid)) == birth else {
+      throw RPCError(.targetChanged, "Launched process identity changed.")
+    }
+  }
+
+  @discardableResult static func bind(
+    _ target: inout Object, from launches: [BatchLaunch], defaultToLast: Bool = false
+  ) throws -> BatchLaunch? {
+    guard !launches.isEmpty, target["pid"] == nil, target["windowId"] == nil else { return nil }
+    let match: BatchLaunch?
+    if let selector = target["app"] as? String {
+      match = launches.last { launch in
+        launch.selectors.contains { $0.caseInsensitiveCompare(selector) == .orderedSame }
+      }
+    } else {
+      match = defaultToLast ? launches.last : nil
+    }
+    guard let match else { return nil }
+    try match.validate()
+    target["pid"] = match.pid
+    // The original launch selector may be relative or a Launch Services alias.
+    target.removeValue(forKey: "app")
+    return match
+  }
 }
 
 private let scriptQueue = DispatchQueue(label: "macuse.osa")
@@ -1910,7 +1989,8 @@ enum GlobalAction: String {
       let config = NSWorkspace.OpenConfiguration()
       config.activates = try p.flag("activate")
       config.promptsUserIfNeeded = false
-      let application = try p["application"].map { _ in try applicationURL(p.string("application"))
+      let application = try p["application"].map { _ in
+        try applicationURL(p.string("application"), cwd: p["cwd"] as? String)
       }
       let running: NSRunningApplication
       evidence.sent = true
@@ -2131,8 +2211,9 @@ private func resolveSelectedRows(
       w, url: actionURL(p), newTab: p.flag("newTab", kind == "open_url"), dispatch: dispatch,
       requestDeadline: try requestDeadline ?? requestWorkDeadline(optionalTimeoutMs(p)))
   case "select_menu":
-    guard let path = p["path"] as? [String], path.count >= 2 else {
-      throw RPCError(.invalidArgument, "Expected a menu path with at least two titles.")
+    let path = try p.strings("path")
+    guard path.count >= 2, path.allSatisfy({ !$0.isEmpty }) else {
+      throw RPCError(.invalidArgument, "Expected a menu path with at least two nonempty titles.")
     }
     try await checkRecipient(w, dispatch, allowFocus: allow)
     let cmd = try resolveMenuCommand(path: path, pid: w.pid)
@@ -2164,6 +2245,7 @@ private func resolveSelectedRows(
         "\(error.message) The web element did not advertise AXPress. Use a background browser/CDP tool for a DOM click, or click with allowFocus: true if a focus change is authorized.",
         ["actions": advertised])
     }
+    return ["verified": false]
   case "set_checked":
     return try await performSetChecked(
       p, pid: w.pid, ref: reference("ref"), write: dispatch.changeChecked)
