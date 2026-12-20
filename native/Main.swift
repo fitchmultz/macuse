@@ -502,7 +502,6 @@ private func windowInventory(
   let includeWindows = try p.flag("includeWindows", kind == nil || kind == "windows")
   let includeOffSpace = try p.flag("includeOffSpace")
   let includeBrowserTabs = try p.flag("includeBrowserTabs")
-  let skipBrowserBundleIds = Set(try p.strings("skipBrowserBundleIds"))
   let prompts = try PermissionRequests(p, onUse: includeWindows ? .onUse : nil)
   var access = prompts.report
   if prompts.automation == .explicit {
@@ -522,7 +521,7 @@ private func windowInventory(
     var windows = [NativeWindow]()
     var allAxWindowIds = Set<CGWindowID>()
     var unavailable = [(pid: pid_t, error: RPCError)]()
-    var browserApps = [(pid: pid_t, windows: [NativeWindow], skipScripting: Bool)]()
+    var browserApps = [(pid: pid_t, windows: [NativeWindow])]()
     let inventories = await windowInventory(
       discovery, apps, includeOffSpace: includeOffSpace, targeted: targeted)
     for (app, inventory) in zip(apps, inventories) {
@@ -535,8 +534,7 @@ private func windowInventory(
         }
         windows += shown
         if includeBrowserTabs, !shown.isEmpty, BrowserFamily(app: app) != nil {
-          let linked = app.bundleIdentifier.map(skipBrowserBundleIds.contains) ?? false
-          browserApps.append((app.processIdentifier, shown, linked))
+          browserApps.append((app.processIdentifier, shown))
         }
       } catch let e as RPCError {
         if !singleTarget, discovery.isSilentSystemDaemon(app, axError: e.axError) { continue }
@@ -555,7 +553,6 @@ private func windowInventory(
     let scripted = try await withThrowingTaskGroup(of: BrowserWindows.self) { group in
       for app in browserApps {
         group.addTask {
-          if app.skipScripting { return (app.pid, app.windows, [:]) }
           let metadata = try await scriptedBrowserMetadata(
             for: app.windows, promptOnFirstUse: prompts.automation == .firstUse,
             requestDeadline: requestDeadline)

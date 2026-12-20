@@ -994,8 +994,6 @@ import Carbon.HIToolbox
     }
     let pinned = try discovery.resolveApp(["app": "sleep", "pid": pids[1]])
     precondition(pinned.processIdentifier == pids[1])
-    expectInvalidArg({ _ = try ["skipBrowserBundleIds": [1] as Any].strings("skipBrowserBundleIds") },
-      "Invalid linked browser IDs")
 
     let args = ["--title", "two words", ""]
     let config = try launchConfiguration(["app": "build/Test.app", "args": args, "allowFocus": false])
