@@ -29,6 +29,7 @@
     "extensions/**/*.ts",
     "lib/**/*.mjs",
     "tools/**/*.mjs",
+    "scripts/**/*.mjs",
     ".github/scripts/**/*.ts",
     ".github/scripts/**/*.mjs"
   ],

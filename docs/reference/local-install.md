@@ -118,7 +118,7 @@ Run the `node` commands in this guide from that `macuse` folder.
 
 To print a client configuration, run `node tools/macuse-config.mjs cursor --pretty`. Substitute `antigravity`, `claude-desktop` or `generic` as needed. See [MCP and Antigravity setup](cursor-mcp-setup.md) to merge it with your existing configuration.
 
-To use this checkout in Pi instead of the Git package, run `pi install "$PWD"` from that folder, then start `pi`.
+To use this checkout in Pi instead of the Git package, run `node scripts/prepare.mjs` to build the extension, then `pi install "$PWD"` from that folder and start `pi`.
 
 **To update a checkout on `main`**, run these commands in the same folder, then restart Pi or your MCP server if it’s running:
 
@@ -127,7 +127,9 @@ git pull --ff-only
 npm ci --omit=dev --ignore-scripts
 ```
 
-**Contributing to Macuse?** Use `npm ci --ignore-scripts` instead of the `--omit=dev` command for both installation and updates. This includes the development tools. Pi’s `/reload` is enough for extension-only TypeScript edits. Restart after dependency or native Swift changes.
+For local Pi installs, run `node scripts/prepare.mjs` again after each update. CLI, MCP and Antigravity installs do not need this step.
+
+**Contributing to Macuse?** Use `npm ci --ignore-scripts` instead of the `--omit=dev` command for both installation and updates. This includes the development tools. After editing the extension, run `npm run build` before Pi’s `/reload`. Restart after dependency or native Swift changes.
 
 ## CLI and session lifetime
 

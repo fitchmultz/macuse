@@ -89,7 +89,7 @@ const mac = { skip: process.platform !== "darwin" };
  * @typedef {{
  *   registerTool: (tool: RegisteredToolMock) => void,
  *   registerCommand: (name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) => void,
- *   on: (name: string, handler: ExtensionHandlerMock) => void,
+ *   on: (name: string, handler: ExtensionHandlerMock, options?: unknown) => void,
  *   events: {
  *     on: (channel: string, listener: (data: unknown) => void) => () => void,
  *     emit: (channel: string, data: unknown) => void,
@@ -140,7 +140,10 @@ export function extensionFixture(availableTools = []) {
     registerCommand(name, command) {
       commands.set(name, command);
     },
-    on(name, handler) {
+    on(name, handler, options) {
+      if (name === "context_with_system") {
+        assert.deepEqual(options, { readOnly: true });
+      }
       handlers.set(name, handler);
     },
     events,

@@ -1,7 +1,9 @@
 import { homedir } from "node:os";
 import { isAbsolute, relative } from "node:path";
 import type {
+  ContextWithSystemEvent,
   ExtensionAPI,
+  ExtensionHandler,
   ExtensionContext,
   MessageEndEvent,
   SessionEntry,
@@ -268,6 +270,21 @@ interface ImageHookHandle {
   resetImages: () => void;
 }
 
+// Official Pi ignores the third argument; Fitch Pi can share its transcript with read-only listeners.
+function onReadOnlyContext(
+  pi: ExtensionAPI,
+  handler: ExtensionHandler<ContextWithSystemEvent>,
+): void {
+  const host: {
+    on: (
+      event: "context_with_system",
+      listener: ExtensionHandler<ContextWithSystemEvent>,
+      options: { readOnly: true },
+    ) => () => void;
+  } = pi;
+  host.on("context_with_system", handler, { readOnly: true });
+}
+
 /** The image request map lives here so no caller reassigns shared state. */
 const attachImageHooks = (
   pi: ExtensionAPI,
@@ -285,7 +302,7 @@ const attachImageHooks = (
     imageIndex.messageEnd(event.message, ctx.model?.inputLimits?.images?.resize),
   );
   pi.on("session_compact", resetImages);
-  pi.on("context_with_system", (event, ctx): Promise<void> | void => {
+  onReadOnlyContext(pi, (event, ctx): Promise<void> | void => {
     if (!canRestoreMacuseImages(ctx.model)) {
       requestImages.clear();
       return;

@@ -290,7 +290,7 @@ nodeTest(
     const f = await fixture(t);
     assert.deepEqual(
       f.resourceLoader.getExtensions().extensions.map((extension) => extension.path),
-      [fileURLToPath(new URL("../../extensions/macuse.ts", import.meta.url))],
+      [fileURLToPath(new URL("../../dist/extensions/macuse.js", import.meta.url))],
     );
     for (const name of entries) {
       assert.equal(f.session.getToolDefinition(name), undefined, name);
@@ -311,7 +311,7 @@ nodeTest(
     const f = await fixture(t);
     assert.deepEqual(
       f.resourceLoader.getExtensions().extensions.map((extension) => extension.path),
-      [fileURLToPath(new URL("../../extensions/macuse.ts", import.meta.url))],
+      [fileURLToPath(new URL("../../dist/extensions/macuse.js", import.meta.url))],
     );
     assert.deepEqual(
       f.resourceLoader.getSkills().skills.map((skill) => skill.name),
@@ -776,7 +776,9 @@ nodeTest("first installation on reload activates only the entry tools", mac, asy
   };
   const f = await fixture(t, { installed: false, settings });
   declare(f);
-  settings.extensions.push(fileURLToPath(new URL("../../extensions/macuse.ts", import.meta.url)));
+  settings.extensions.push(
+    fileURLToPath(new URL("../../dist/extensions/macuse.js", import.meta.url)),
+  );
   await writeFile(join(f.dir, "settings.json"), JSON.stringify(settings));
   await f.session.reload();
   assert.deepEqual(

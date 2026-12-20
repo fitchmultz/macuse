@@ -33,10 +33,12 @@ function testGate(name, tests) {
   };
 }
 
+const build = { name: "build", command: "npm", args: ["run", "build"] };
 const typecheck = { name: "typecheck", command: "npm", args: ["run", "typecheck"] };
 
 /** @type {Gate[]} */
 export const staticGates = [
+  build,
   { name: "lint", command: "npm", args: ["run", "lint"] },
   typecheck,
   testGate("portable", portableTests),
@@ -55,6 +57,7 @@ export const nativeGates = [testGate("native", nativeTests)];
 // pi-compatibility.yml passes PI_PACKAGE_DIR for official Pi and Fitch Pi.
 // Both check:compat and check:runtime qualify that selected host.
 export const runtimeGates = [
+  build,
   typecheck,
   testGate("runtime", runtimeTests),
   ...(process.platform === "darwin"

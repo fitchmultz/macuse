@@ -26,7 +26,7 @@
     ".antigravity-plugin",
     "assets",
     "browser",
-    "extensions",
+    "dist/extensions",
     "lib",
     "mcp_config.json",
     "native",
@@ -49,6 +49,8 @@
   ],
   "type": "module",
   "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepare": "node scripts/prepare.mjs",
     "lint": "oxlint --deny-warnings .",
     "lint:agent": "oxlint --deny-warnings --format=agent .",
     "lint:fix": "oxlint --fix .",
@@ -86,6 +88,7 @@
     "@types/node": "24.19.5",
     "@types/semver": "7.8.0",
     "@types/write-file-atomic": "4.0.3",
+    "esbuild": "0.28.2",
     "github-slugger": "2.0.0",
     "mdast-util-from-markdown": "2.1.0",
     "mdast-util-to-string": "4.0.0",
@@ -129,7 +132,7 @@
   "packageManager": "npm@12.2.3",
   "pi": {
     "extensions": [
-      "./extensions/macuse.ts"
+      "./dist/extensions/macuse.js"
     ],
     "skills": [
       "./skills"

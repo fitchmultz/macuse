@@ -250,10 +250,10 @@ const loadOpenAiCodexProvider = () =>
   import(pathToFileURL(join(ai, "dist/providers/openai-codex.js")).href);
 const { openaiProvider } = await loadOpenAiProvider();
 const { openaiCodexProvider } = await loadOpenAiCodexProvider();
-const extensionPath =
+const packageRoot =
   process.argv[3] !== undefined && process.argv[3] !== ""
-    ? join(resolve(process.argv[3]), "extensions/macuse.ts")
-    : fileURLToPath(new URL("../extensions/macuse.ts", import.meta.url));
+    ? resolve(process.argv[3])
+    : fileURLToPath(new URL("../", import.meta.url));
 
 const scratch = await mkdtemp(join(tmpdir(), "macuse-host-"));
 /** @type {PiSession | undefined} */
@@ -262,8 +262,7 @@ try {
   // Native ESM helpers resolve physical peers, not the host loader's TS aliases.
   // Copy unchanged sources into a disposable selected-host consumer; never
   // replace dependencies in the source checkout or selected host.
-  const packageRoot = dirname(dirname(extensionPath));
-  for (const path of ["extensions", "lib", "package.json"]) {
+  for (const path of ["dist", "lib", "package.json"]) {
     await cp(join(packageRoot, path), join(scratch, path), { recursive: true });
   }
   /** @param {string} pkg */
@@ -274,7 +273,7 @@ try {
     ["@earendil-works/pi-coding-agent", root],
     ["@earendil-works/pi-ai", ai],
     ["@earendil-works/pi-tui", resolveHostPkg("@earendil-works/pi-tui")],
-    ["typebox", resolveHostPkg("typebox")],
+    // Leave typebox to the host loader, as on a Git install without development peers.
   ];
   for (const [name, target] of links) {
     const link = join(scratch, "node_modules", name);
@@ -317,7 +316,7 @@ try {
     noThemes: true,
     noPromptTemplates: true,
     noContextFiles: true,
-    additionalExtensionPaths: [join(scratch, "extensions/macuse.ts")],
+    additionalExtensionPaths: [join(scratch, "dist/extensions/macuse.js")],
     extensionFactories: [
       (pi) => {
         pi.on("tool_result", (event) => {
