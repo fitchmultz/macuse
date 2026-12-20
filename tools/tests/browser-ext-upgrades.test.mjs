@@ -439,14 +439,20 @@ nodeTest(
     });
 
     t.mock.timers.enable({ apis: ["setTimeout"] });
-    const probe = t.mock.fn(() => [{ result: "complete" }]);
+    const probe = t.mock.fn(() => [{ result: "interactive" }]);
     fx.setScriptImpl(probe);
     const nextURL = "https://slow.example/app";
     for (const [id, url, state] of /** @type {const} */ ([
       ["reload", prevURL, { status: "loading" }],
+      ["loading-old", nextURL, { status: "loading" }],
       ["pending", nextURL, { status: "complete", pendingUrl: nextURL }],
+      [
+        "redirecting",
+        nextURL,
+        { status: "loading", url: nextURL, pendingUrl: "https://next.example/" },
+      ],
       ["unchanged", nextURL, { status: "complete" }],
-      ["committed", nextURL, { url: nextURL, status: "complete" }],
+      ["committed", nextURL, { url: nextURL, status: "loading", pendingUrl: undefined }],
     ])) {
       const old = { id: 8, windowId: 1, url: prevURL, status: "complete" };
       fx.tabMap.set(8, old);

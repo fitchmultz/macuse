@@ -256,10 +256,14 @@ async function probeReadyState(tabId) {
  * @returns {tab is chrome.tabs.Tab & {url: string}}
  */
 function canProbeTab(tab, ctx) {
-  if (!tab || tab.status === "loading" || tab.pendingUrl !== undefined || !webURL(tab.url)) {
+  if (!tab || tab.pendingUrl !== undefined || !webURL(tab.url)) {
     return false;
   }
-  return ctx.sawLoading() || ctx.sameURL || tab.url !== ctx.previousURL;
+  // A changed URL has committed even if subresources are still loading. At the
+  // previous URL a loading tab can still expose the old document's readyState.
+  return (
+    tab.url !== ctx.previousURL || (tab.status !== "loading" && (ctx.sameURL || ctx.sawLoading()))
+  );
 }
 
 /**
