@@ -1,6 +1,6 @@
 // Only the unpacked edition includes this implementation.
 /** @typedef {{error:{code:string,message:string}, value?:never} | {value:unknown, error?:never}} EvalReply */
-/** @typedef {((tabId: number, expression: string) => Promise<EvalReply>) & {readonly available?: () => Promise<boolean>}} Evaluator */
+/** @typedef {((tabId: number, expression: string, timeoutMs?: number) => Promise<EvalReply>) & {readonly available?: () => Promise<boolean>}} Evaluator */
 
 /** @returns {Promise<boolean>} */
 async function canEvaluate() {
@@ -47,12 +47,26 @@ ${expression}
 })()`;
 }
 
-/** @param {number} tabId @param {string} expression @returns {Promise<EvalReply>} */
-async function runEvaluate(tabId, expression) {
+// Runtime errors are caught inside buildCode. A missing frame result leaves effects unknown
+// unless Chromium rejected the script before it could run.
+/** @param {unknown} error @returns {EvalReply} */
+function executionFailure(error) {
+  const message = error instanceof Error ? error.message : String(error);
+  const syntax =
+    (error instanceof Error && error.name === "SyntaxError") ||
+    /^(?:Uncaught )?SyntaxError:/iu.test(message);
+  return { error: { code: syntax ? "action_failed" : "unknown_outcome", message } };
+}
+
+/** @param {number} tabId @param {string} expression @param {Promise<never>} deadline @returns {Promise<EvalReply>} */
+async function executeExpression(tabId, expression, deadline) {
   try {
     // The namespace can remain cached after the user revokes Allow User Scripts.
-    await chrome.userScripts.getScripts();
-  } catch {
+    await Promise.race([chrome.userScripts.getScripts(), deadline]);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "TimeoutError") {
+      return { error: { code: "action_failed", message: "page_eval timed out before dispatch." } };
+    }
     return {
       error: {
         code: "permission_denied",
@@ -66,15 +80,43 @@ async function runEvaluate(tabId, expression) {
       error: { code: "unsupported_action", message: "page_eval requires Chromium 135 or newer." },
     };
   }
-  const [frame] = await chrome.userScripts.execute({
-    target: { tabId },
-    world: "USER_SCRIPT",
-    js: [{ code: buildCode(expression) }],
-  });
-  if (typeof frame?.error === "string" && frame.error !== "") {
-    return { error: { code: "action_failed", message: frame.error } };
+  try {
+    const [frame] = await Promise.race([
+      chrome.userScripts.execute({
+        target: { tabId },
+        world: "USER_SCRIPT",
+        js: [{ code: buildCode(expression) }],
+      }),
+      deadline,
+    ]);
+    if (typeof frame?.error === "string" && frame.error !== "") {
+      return executionFailure(frame.error);
+    }
+    return { value: /** @type {unknown} */ (frame?.result) };
+  } catch (error) {
+    return executionFailure(error);
   }
-  return { value: /** @type {unknown} */ (frame?.result) };
+}
+
+/** @param {number} tabId @param {string} expression @param {number} [timeoutMs] */
+async function runEvaluate(tabId, expression, timeoutMs) {
+  /** @type {PromiseWithResolvers<never>} */
+  const deadline = Promise.withResolvers();
+  const timer =
+    timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? setTimeout(
+          () =>
+            deadline.reject(
+              new DOMException("page_eval timed out before returning a result.", "TimeoutError"),
+            ),
+          timeoutMs,
+        )
+      : undefined;
+  try {
+    return await executeExpression(tabId, expression, deadline.promise);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** @type {Evaluator} */

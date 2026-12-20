@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -366,6 +366,34 @@ nodeTest(
       assert.deepEqual(await unattended.call(method), { promptOnFirstUse: false });
     }
     assert.deepEqual(await interactive.call("permissions"), {});
+  },
+);
+
+nodeTest(
+  "shared daemon accepts a canonical hello path for a symlinked helper directory",
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "mu-helper-"));
+    t.after(async () => {
+      ensureHelperBundle.mock.restore();
+      launchHelperSession.mock.restore();
+      await rm(dir, { recursive: true, force: true });
+    });
+    await mkdir(join(dir, "MacuseHelper.app"));
+    await symlink(dir, join(dir, "alias"), "dir");
+    const appPath = join(dir, "alias", "MacuseHelper.app");
+    const canonical = await realpath(appPath);
+    const bundle = { ...(await fixtureBundle()), appPath };
+    ensureHelperBundle.mock.mockImplementation(async () => bundle);
+    launchHelperSession.mock.mockImplementation(async () => {
+      const session = await launchFixture(appPath, { promptOnFirstUse: false });
+      session.input.push(`${JSON.stringify({ hello: true, pid: 4242, appPath: canonical })}\n`);
+      return { ...session, transport: "socket", sharedDaemon: true };
+    });
+    const client = await sharedClient();
+    t.after(() => client.stop());
+    const before = methods.length;
+    await client.call("list");
+    assert.deepEqual(methods.slice(before), ["list"]);
   },
 );
 

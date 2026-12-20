@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { lstat, mkdtemp, readdir, rm, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import nodeTest from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { listBrowsers, sendBrowserStep } from "../../lib/browser-link.mjs";
 import { fromBrowser, linkDirectory } from "../../lib/browser-wire.mjs";
@@ -195,7 +196,7 @@ nodeTest(
     const malformed = await launch();
     const lost = await launch();
     const stalled = await launch();
-    const listing = listBrowsers({ query: "example.org" }, signal());
+    const listing = listBrowsers({ query: "example.org", timeoutMs: 500 }, signal());
     const error = { code: "permission_denied", message: "Cannot read tabs." };
     refused.child.stdin.write(frame({ id: (await refused.next()).id, error, dispatched: false }));
     malformed.child.stdin.write(
@@ -229,6 +230,20 @@ nodeTest(
     await stalled.next();
     caller.abort(new DOMException("Caller deadline", "TimeoutError"));
     await assert.rejects(cancelled, { name: "TimeoutError", message: "Caller deadline" });
+  },
+);
+
+nodeTest(
+  "tab inventory allows a cold worker to wake beyond 1.5 seconds",
+  { timeout: 6_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const { child, browserId, next } = await launch();
+    const listing = listBrowsers({}, signal());
+    const { id } = await next();
+    await delay(1_650);
+    child.stdin.write(frame({ id, browser: "Chrome", tabs: [tab] }));
+    assert.deepEqual((await listing).browsers, [{ browserId, browser: "Chrome", tabs: [tab] }]);
   },
 );
 

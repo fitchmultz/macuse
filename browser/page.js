@@ -810,6 +810,16 @@ export function runPage(step) {
     );
   }
 
+  /** @param {HTMLFormElement} form @param {string | null} [override] */
+  function guardForm(form, override) {
+    if (targetsOtherContext(form, override)) {
+      throw new PageError(
+        "focus_required",
+        "This form targets another tab or window. Use a same-tab submit control instead.",
+      );
+    }
+  }
+
   /** @param {Element | null} control */
   function guardSubmit(control) {
     if (!(control instanceof view.HTMLButtonElement || control instanceof view.HTMLInputElement)) {
@@ -820,14 +830,8 @@ export function runPage(step) {
       return;
     }
     const method = control.getAttribute("formmethod") ?? form.getAttribute("method");
-    if (
-      method?.toLowerCase() !== "dialog" &&
-      targetsOtherContext(form, control.getAttribute("formtarget"))
-    ) {
-      throw new PageError(
-        "focus_required",
-        "This form targets another tab or window. Use a same-tab submit control instead.",
-      );
+    if (method?.toLowerCase() !== "dialog") {
+      guardForm(form, control.getAttribute("formtarget"));
     }
   }
 
@@ -906,7 +910,7 @@ export function runPage(step) {
   }
 
   /** @param {Element} element */
-  function click(element) {
+  function guardClick(element) {
     const link = clickOwner(element, links);
     if (link && targetsOtherContext(link, linkTarget(link))) {
       throw new PageError(
@@ -917,26 +921,27 @@ export function runPage(step) {
     }
     const control = clickOwner(element, "button,input,label");
     guardSubmit(control instanceof view.HTMLLabelElement ? control.control : control);
+  }
+
+  /** @param {Element} element @param {boolean} [pointer] */
+  function click(element, pointer = true) {
+    guardClick(element);
     const svg = typeof view.SVGElement === "function" && element instanceof view.SVGElement;
-    if (svg) {
-      const owner = clickOwner(element, 'button,a,[role="button"],[onclick],label,summary');
-      const resolved = owner instanceof view.HTMLElement ? owner : element;
-      dispatched = true;
-      emitPointerSequence(resolved);
-      if (resolved.isConnected) {
-        if (resolved instanceof view.HTMLElement) {
-          resolved.click();
-        } else {
-          pointerEvent(resolved, "click", 0);
-        }
-      }
+    const owner = svg
+      ? clickOwner(element, 'button,a,[role="button"],[onclick],label,summary')
+      : htmlControl(element);
+    const target = owner instanceof view.HTMLElement ? owner : element;
+    dispatched = true;
+    if (pointer) {
+      emitPointerSequence(target);
+    }
+    if (!target.isConnected) {
       return;
     }
-    const html = htmlControl(element);
-    dispatched = true;
-    emitPointerSequence(html);
-    if (html.isConnected) {
-      html.click();
+    if (target instanceof view.HTMLElement) {
+      target.click();
+    } else {
+      pointerEvent(target, "click", 0);
     }
   }
 
@@ -992,29 +997,22 @@ export function runPage(step) {
 
   /** @param {string} text */
   function stripFormat(text) {
-    return text.replace(/[\s,\-()$_€£%+]/gu, "").toLowerCase();
+    return text.replace(/[\s(),]/gu, "").replace(/(?<=\d)[/-](?=\d)/gu, "");
   }
 
-  /** @param {string} text */
-  function parseFormattedNumber(text) {
-    const cleaned = text.replace(/[\s,$€£+,]/gu, "");
-    return /^-?\d+(?:\.\d+)?$/u.test(cleaned) ? Number(cleaned) : NaN;
-  }
-
-  /** @param {string} expected @param {string} actual */
-  function valueMatches(expected, actual) {
-    if (actual === expected || normalize(actual) === normalize(expected)) {
+  /** @param {HTMLInputElement} element @param {string} expected @param {string} actual */
+  function valueMatches(element, expected, actual) {
+    if (actual === expected) {
       return true;
     }
-    const strippedExpected = stripFormat(expected);
-    if (strippedExpected !== "" && strippedExpected === stripFormat(actual)) {
-      return true;
+    if (element.type === "number") {
+      return actual.trim() !== "" && expected.trim() !== "" && Number(actual) === Number(expected);
     }
-    if (/^0\d/u.test(strippedExpected)) {
+    if (actual.trimStart().startsWith("-") !== expected.trimStart().startsWith("-")) {
       return false;
     }
-    const expectedNum = parseFormattedNumber(expected);
-    return !Number.isNaN(expectedNum) && expectedNum === parseFormattedNumber(actual);
+    const stripped = stripFormat(expected);
+    return /^[+-]?\d+(?:\.\d+)?$/u.test(stripped) && stripped === stripFormat(actual);
   }
 
   /** @param {HTMLElement} element @param {string} value */
@@ -1024,21 +1022,22 @@ export function runPage(step) {
     }
     if (element instanceof view.HTMLTextAreaElement) {
       setField(element, view.HTMLTextAreaElement.prototype, "value", value);
-      return { verified: valueMatches(value, element.value), value: element.value };
+      return { verified: value === element.value, value: element.value };
     }
     if (
       element instanceof view.HTMLInputElement &&
-      !["button", "checkbox", "file", "hidden", "image", "radio", "reset", "submit"].includes(
-        element.type,
-      )
+      inputRole(element) !== "button" &&
+      !["checkbox", "file", "hidden", "radio"].includes(element.type)
     ) {
+      const password = element.type === "password";
       setField(element, view.HTMLInputElement.prototype, "value", value);
-      return { verified: valueMatches(value, element.value), value: element.value };
+      return password || element.type === "password"
+        ? { verified: value === element.value }
+        : { verified: valueMatches(element, value, element.value), value: element.value };
     }
     if (element.isContentEditable) {
       setField(element, view.Node.prototype, "textContent", value);
-      const actual = element.textContent;
-      return { verified: valueMatches(value, actual), value: actual };
+      return { verified: value === element.textContent, value: element.textContent };
     }
     throw new PageError("unsupported_action", "Expected an editable field.");
   }
@@ -1075,32 +1074,29 @@ export function runPage(step) {
     };
   }
 
-  /** @param {Element} target @param {string} key @param {Modifier[]} modifiers */
-  function activateEnter(target, key, modifiers) {
-    if (key !== "Enter" || modifiers.length > 0 || !target.isConnected) {
+  /** @param {Element} target */
+  function activateEnter(target) {
+    if (!target.isConnected) {
       return;
     }
-    if (target.matches('button,a:any-link,summary,[role="button"]')) {
-      click(target);
+    if (
+      target.matches('button,a:any-link,summary,[role="button"]') ||
+      (target instanceof view.HTMLInputElement && inputRole(target) === "button")
+    ) {
+      click(target, false);
       return;
     }
     if (target instanceof view.HTMLInputElement && target.form) {
-      if (targetsOtherContext(target.form)) {
-        throw new PageError(
-          "focus_required",
-          "This form targets another tab or window. Use a same-tab submit control instead.",
-        );
-      }
-      if (typeof target.form.requestSubmit === "function") {
-        target.form.requestSubmit();
-      } else {
-        target.form.submit();
-      }
+      guardForm(target.form);
+      target.form.requestSubmit();
     }
   }
 
   /** @param {Extract<EditStep, {type:"page_press"}>} request */
   function resolvePressTarget(request) {
+    if (typeof request.key !== "string" || request.key === "") {
+      throw new PageError("invalid_argument", "Supply a non-empty key.");
+    }
     if (request.target === undefined) {
       return doc.activeElement ?? doc.body;
     }
@@ -1128,22 +1124,22 @@ export function runPage(step) {
 
   /** @param {Extract<EditStep, {type:"page_press"}>} request */
   function press(request) {
-    if (typeof request.key !== "string" || request.key === "") {
-      throw new PageError("invalid_argument", "Supply a non-empty key.");
-    }
     const target = resolvePressTarget(request);
     const modifiers = request.modifiers ?? [];
     const init = keyboardInit(request.key, modifiers);
     focusElement(target);
     dispatched = true;
-    const allowed = target.dispatchEvent(new view.KeyboardEvent("keydown", init));
-    if (target.isConnected && (request.key === "Enter" || request.key.length === 1)) {
-      target.dispatchEvent(new view.KeyboardEvent("keypress", init));
-    }
-    if (allowed) {
-      activateEnter(target, request.key, modifiers);
-    }
-    if (target.isConnected) {
+    const downAllowed = target.dispatchEvent(new view.KeyboardEvent("keydown", init));
+    try {
+      const pressAllowed =
+        downAllowed &&
+        target.isConnected &&
+        (request.key === "Enter" || request.key.length === 1) &&
+        target.dispatchEvent(new view.KeyboardEvent("keypress", init));
+      if (request.key === "Enter" && pressAllowed && modifiers.length === 0) {
+        activateEnter(target);
+      }
+    } finally {
       target.dispatchEvent(new view.KeyboardEvent("keyup", init));
     }
     return { dispatched, verified: false, key: request.key };
@@ -1340,14 +1336,19 @@ export function runPage(step) {
 
   /** @param {HTMLElement} element @param {boolean} verified @param {Record<string, unknown>} extra */
   function finishEdit(element, verified, extra) {
-    if (dispatched && (!element.isConnected || element.ownerDocument !== doc)) {
+    const unmounted = !element.isConnected || element.ownerDocument !== doc;
+    if (dispatched && unmounted) {
       return { dispatched, verified: false, unmounted: true, ...extra };
     }
-    if (!verified || !element.isConnected || element.ownerDocument !== doc) {
-      throw new PageError(
-        "verification_failed",
-        "The control changed or did not retain the requested state. Read fresh controls.",
-      );
+    if (!verified || unmounted) {
+      const message =
+        "The control changed or did not retain the requested state. Read fresh controls.";
+      return {
+        dispatched,
+        verified: false,
+        ...(step.type === "page_fill" ? extra : {}),
+        error: { code: "verification_failed", message },
+      };
     }
     return { dispatched, verified: true, ...extra };
   }
@@ -1375,9 +1376,9 @@ export function runPage(step) {
     if (request.type === "page_check") {
       return finishEdit(element, check(element, request.checked), { checked: request.checked });
     }
-    const outcome =
+    const { verified, ...extra } =
       request.type === "page_fill" ? fill(element, request.value) : choose(element, request.value);
-    return finishEdit(element, outcome.verified, { value: outcome.value });
+    return finishEdit(element, verified, extra);
   }
 
   function failure() {

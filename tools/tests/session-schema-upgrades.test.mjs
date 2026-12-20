@@ -109,6 +109,7 @@ async function linkedSession(t) {
       const body = Buffer.from(
         JSON.stringify({
           id,
+          ...(step.type === "page_tabs" ? { browser: "Chrome", tabs: [] } : {}),
           tabId,
           dispatched: true,
           verified: true,
@@ -125,6 +126,31 @@ async function linkedSession(t) {
   t.after(() => server.close());
   return { session: new MacuseSession({ cwd }), steps, cwd };
 }
+
+nodeTest(
+  "macuse_list returns healthy profiles before a stalled link exhausts the session deadline",
+  async (t) => {
+    const { session } = await linkedSession(t);
+    const stalled = createServer((socket) => socket.resume());
+    stalled.listen(join(await linkDirectory(true), "bbbbbbbbbbbbbbbb.sock"));
+    await once(stalled, "listening");
+    t.after(() => stalled.close());
+    const result = await session.callTool(
+      "macuse_list",
+      {
+        includeBrowserTabs: true,
+        includeApps: false,
+        includeWindows: false,
+      },
+      { timeoutMs: 1_200 },
+    );
+    assert.partialDeepStrictEqual(result.structuredContent, {
+      isError: false,
+      browsers: [{ browserId: "aaaaaaaaaaaaaaaa", browser: "Chrome" }],
+      unavailable: [{ browserId: "bbbbbbbbbbbbbbbb", error: { code: "timeout" } }],
+    });
+  },
+);
 
 nodeTest(
   "page_upload encodes local files in order without leaking paths or rejecting large socket frames",

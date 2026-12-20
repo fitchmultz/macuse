@@ -78,6 +78,7 @@ nodeTest(
       remove,
       onUpdated,
       onActivated,
+      onCreated: event(),
       onRemoved: event(),
       onReplaced: event(),
       /** @param {number} id */
@@ -149,6 +150,7 @@ nodeTest(
     for (const signal of [
       onActivated,
       onFocusChanged,
+      tabs.onCreated,
       onUpdated,
       tabs.onRemoved,
       tabs.onReplaced,
