@@ -128,8 +128,8 @@ if (typeof manifestVersion !== "string") {
 const macuseArg = process.argv[3];
 const extension =
   macuseArg !== undefined
-    ? join(resolve(macuseArg), "extensions/macuse.ts")
-    : fileURLToPath(new URL("../../extensions/macuse.ts", import.meta.url));
+    ? join(resolve(macuseArg), "dist/extensions/macuse.js")
+    : fileURLToPath(new URL("../../dist/extensions/macuse.js", import.meta.url));
 const directory = mkdtempSync(join(tmpdir(), "macuse-cli-"));
 try {
   const observer = join(directory, "observe.ts");

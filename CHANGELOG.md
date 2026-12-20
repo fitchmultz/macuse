@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Pi skips Macuse outside macOS. On Mac, image restoration can share Pi’s read-only conversation history.
+
 - Pause or resume browser access per profile from the Macuse toolbar popup, which also shows local host connection status and open web tab count. Added extension icons, the [browser extension privacy policy](PRIVACY.md) and Chrome Web Store release packaging (MAC-258).
 - Keep linked Chrome and Brave profiles visible in `macuse_list` when filtered by `app`, explain background recovery when an unlinked Chromium window is minimized and guide agents to default to `allowFocus: false` and `launch_app` without stealing focus (MAC-258).
 - Start using Macuse in Pi without a setup step. To grant access in advance or connect a browser, run `/macuse-setup` and choose Mac apps, screenshots and OCR, Chrome, Brave or Safari (MAC-256).

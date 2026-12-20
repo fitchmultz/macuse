@@ -254,6 +254,7 @@ function checkGates() {
       name === "portable" ? args.slice(0, 1) : args,
     ]),
     [
+      ["build", "npm", ["run", "build"]],
       ["lint", "npm", ["run", "lint"]],
       typecheck,
       ["portable", "node", ["--test"]],
@@ -284,6 +285,7 @@ function checkGates() {
     "Runtime gates",
     runtimeGates.map((gate) => [gate.name, gate.command, gate.args]),
     [
+      ["build", "npm", ["run", "build"]],
       typecheck,
       tests("runtime", ["native-client", "pi-extension", ...(mac ? ["pi-lifecycle"] : [])]),
       ...(mac

@@ -2,3 +2,4 @@
 subagent-output/
 configs/*.local.json
 node_modules/
+dist/

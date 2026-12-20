@@ -62,6 +62,53 @@ async function resizedScreenshot() {
   return { message, profile, original, resized };
 }
 
+/** @param {unknown} value */
+function deepFreeze(value) {
+  if (value !== null && typeof value === "object") {
+    for (const child of Object.values(value)) {
+      deepFreeze(child);
+    }
+    Object.freeze(value);
+  }
+}
+
+nodeTest(
+  "context and provider restoration leave shared journal messages and the wire payload frozen",
+  async () => {
+    const { message, profile, resized, original } = await resizedScreenshot();
+    const sm = SessionManager.inMemory();
+    sm.appendMessage(message);
+    const event = { messages: [message] };
+    const untouched = { type: "message", content: [] };
+    const preview = {
+      type: "input_image",
+      detail: "auto",
+      image_url: `data:${resized.mimeType};base64,${resized.data}`,
+    };
+    const item = {
+      type: "function_call_output",
+      call_id: "image",
+      output: [preview, { type: "input_text", text: formatDimensionNote(resized) }],
+    };
+    const payload = { input: [untouched, item] };
+    deepFreeze(event);
+    deepFreeze(payload);
+    const index = macuseImageIndex();
+    const selected = await index.select(sm, event.messages, profile);
+    deepFreeze(selected.get("image"));
+    const restored = restoreMacuseImages(payload, selected, model);
+    assert.deepEqual(restored, {
+      input: [
+        untouched,
+        { ...item, output: [{ ...preview, image_url: `data:image/png;base64,${original.data}` }] },
+      ],
+    });
+    assert.notEqual(restored, payload);
+    assert.equal(restored.input[0], untouched);
+    assert.deepEqual(message.details, { macuse: { originalContent: [original] } });
+  },
+);
+
 nodeTest("message_end and context verify the same resized screenshot only once", async () => {
   const index = await countedImageIndex();
   const sm = SessionManager.inMemory();
@@ -144,9 +191,12 @@ nodeTest("an edited journal resize profile cannot inherit a live verification", 
     },
   };
   sm.appendMessage(appended);
-  await index.select(sm, [appended], profile);
+  deepFreeze(appended);
+  const selected = await index.select(sm, [appended], profile);
   assert.equal(resizeImage.mock.callCount(), 2);
-  assert.deepEqual(appended.details.macuse, {}, "a 2×2 limit does not produce the 1×1 preview");
+  const invalid = selected.get("image");
+  assert.equal(invalid?.role, "toolResult");
+  assert.deepEqual(invalid.details, { macuse: {} }, "a 2×2 limit does not produce the 1×1 preview");
 });
 
 /** @param {number} pid */
