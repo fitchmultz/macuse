@@ -33,6 +33,9 @@ function isAction(step) {
     case "page_fill":
     case "page_check":
     case "page_select":
+    case "page_press":
+    case "page_scroll":
+    case "page_upload":
     case "page_close":
       return true;
     default:
@@ -49,10 +52,40 @@ function currentBrowser() {
   return "brave" in navigator ? "Brave" : "Chrome";
 }
 
+/** @param {unknown} url */
+function restrictedGalleryURL(url) {
+  return (
+    typeof url === "string" &&
+    /^https:\/\/(?:chromewebstore\.google\.com|chrome\.google\.com\/webstore|microsoftedge\.microsoft\.com\/addons)(?:\/|$)/iu.test(
+      url,
+    )
+  );
+}
+
+/** @param {unknown} step */
+function isReadStep(step) {
+  return (
+    record(step) &&
+    (step.type === "page_tabs" || step.type === "page_read" || step.type === "page_wait")
+  );
+}
+
+/** @param {chrome.tabs.Tab} tab */
+function displayURL(tab) {
+  if (tab.url !== undefined && tab.url !== "") {
+    return tab.url;
+  }
+  return tab.pendingUrl ?? "";
+}
+
 async function listTabs() {
-  const tabs = await chrome.tabs.query({});
+  const [tabs, pageEvalAvailable] = await Promise.all([
+    chrome.tabs.query({}),
+    typeof evaluate.available === "function" ? evaluate.available() : Promise.resolve(false),
+  ]);
   return {
     browser: currentBrowser(),
+    pageEvalAvailable,
     tabs: tabs.flatMap((tab) =>
       tab.id === undefined || tab.id === chrome.tabs.TAB_ID_NONE
         ? []
@@ -60,7 +93,7 @@ async function listTabs() {
             {
               tabId: String(tab.id),
               title: tab.title ?? "",
-              url: tab.url ?? tab.pendingUrl ?? "",
+              url: displayURL(tab),
               selected: tab.active,
               index: tab.index + 1,
               browserWindowId: tab.windowId,
@@ -72,51 +105,85 @@ async function listTabs() {
   };
 }
 
-async function sample() {
-  const [windows, selected] = await Promise.allSettled([
+/** @param {number | undefined} tabId */
+async function sample(tabId) {
+  const [windows, selected, tab] = await Promise.allSettled([
     chrome.windows.getAll(),
     chrome.tabs.query({ active: true }),
+    tabId === undefined ? Promise.resolve(undefined) : chrome.tabs.get(tabId),
   ]);
-  return {
-    focused:
-      windows.status === "fulfilled"
-        ? (windows.value.find((window) => window.focused)?.id ?? chrome.windows.WINDOW_ID_NONE)
-        : undefined,
-    selected:
-      selected.status === "fulfilled"
-        ? selected.value
-            .map((tab) => `${String(tab.windowId)}:${String(tab.id)}`)
-            .sort()
-            .join(",")
-        : undefined,
-  };
+  const activeTabIds =
+    selected.status === "fulfilled"
+      ? new Set(selected.value.map((entry) => entry.id).filter((id) => id !== undefined))
+      : undefined;
+  const focusedWindowId =
+    windows.status === "fulfilled"
+      ? (windows.value.find((window) => window.focused)?.id ?? chrome.windows.WINDOW_ID_NONE)
+      : undefined;
+  const windowId = tab.status === "fulfilled" ? tab.value?.windowId : undefined;
+  return { focusedWindowId, activeTabIds, windowId };
 }
 
-/** @param {number|string|undefined} before @param {number|string|undefined} after */
-function changed(before, after) {
-  return before === undefined || after === undefined ? null : before !== after;
+/** @param {Awaited<ReturnType<typeof sample>>} before @param {Awaited<ReturnType<typeof sample>>} after @param {number | undefined} targetTabId @param {Set<number>} activatedTabs */
+function tabFocusChanged(before, after, targetTabId, activatedTabs) {
+  if (targetTabId === undefined) {
+    return false;
+  }
+  if (activatedTabs.has(targetTabId)) {
+    return true;
+  }
+  if (before.activeTabIds === undefined || after.activeTabIds === undefined) {
+    return null;
+  }
+  return !before.activeTabIds.has(targetTabId) && after.activeTabIds.has(targetTabId);
 }
 
-// Observe transient switches too: a popup can steal focus and close before the second sample.
-/** @param {() => Promise<object>} act */
-async function observeFocus(act) {
-  const events = { activated: false, focused: false };
-  const onTab = () => {
-    events.activated = true;
+/** @param {Awaited<ReturnType<typeof sample>>} before @param {Awaited<ReturnType<typeof sample>>} after @param {number | undefined} targetWindowId @param {Set<number>} focusedWindows */
+function windowFocusChanged(before, after, targetWindowId, focusedWindows) {
+  if (targetWindowId === undefined) {
+    return false;
+  }
+  if (before.focusedWindowId === undefined || after.focusedWindowId === undefined) {
+    return focusedWindows.has(targetWindowId) ? true : null;
+  }
+  if (before.focusedWindowId === targetWindowId) {
+    return false;
+  }
+  return focusedWindows.has(targetWindowId) || after.focusedWindowId === targetWindowId;
+}
+
+// Observe transient switches affecting only the target tab/window so unrelated user navigation
+// never produces false browserTabChanged or browserFocusChanged reports.
+/** @param {() => Promise<Record<string, unknown>>} act @param {number | undefined} knownTabId */
+async function observeFocus(act, knownTabId) {
+  /** @type {Set<number>} */
+  const activatedTabs = new Set();
+  /** @type {Set<number>} */
+  const focusedWindows = new Set();
+  /** @param {chrome.tabs.OnActivatedInfo} info */
+  const onTab = (info) => {
+    activatedTabs.add(info.tabId);
   };
-  const onWindow = () => {
-    events.focused = true;
+  /** @param {number} windowId */
+  const onWindow = (windowId) => {
+    if (windowId !== chrome.windows.WINDOW_ID_NONE) {
+      focusedWindows.add(windowId);
+    }
   };
   chrome.tabs.onActivated.addListener(onTab);
   chrome.windows.onFocusChanged.addListener(onWindow);
   try {
-    const before = await sample();
+    const before = await sample(knownTabId);
     const reply = await act();
-    const after = await sample();
+    const replyTabId = typeof reply.tabId === "string" ? Number(reply.tabId) : NaN;
+    const targetTabId =
+      knownTabId ?? (Number.isSafeInteger(replyTabId) && replyTabId >= 0 ? replyTabId : undefined);
+    const after = await sample(targetTabId);
+    const targetWindowId = before.windowId ?? after.windowId;
     return {
       ...reply,
-      browserTabChanged: events.activated || changed(before.selected, after.selected),
-      browserFocusChanged: events.focused || changed(before.focused, after.focused),
+      browserTabChanged: tabFocusChanged(before, after, targetTabId, activatedTabs),
+      browserFocusChanged: windowFocusChanged(before, after, targetWindowId, focusedWindows),
     };
   } finally {
     chrome.tabs.onActivated.removeListener(onTab);
@@ -124,33 +191,89 @@ async function observeFocus(act) {
   }
 }
 
+/** @param {number} tabId */
+async function probeReadyState(tabId) {
+  try {
+    const [frame] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => document.readyState,
+    });
+    return frame?.result;
+  } catch {
+    return;
+  }
+}
+
+/**
+ * @param {chrome.tabs.Tab | undefined} tab
+ * @param {{sameURL:boolean, previousURL:string|undefined, sawLoading:() => boolean}} ctx
+ * @returns {tab is chrome.tabs.Tab & {url: string}}
+ */
+function canProbeTab(tab, ctx) {
+  if (!tab || !webURL(tab.url)) {
+    return false;
+  }
+  return ctx.sawLoading() || ctx.sameURL || tab.url !== ctx.previousURL;
+}
+
+/**
+ * @param {number} tabId
+ * @param {{sameURL:boolean, previousURL:string|undefined, sawLoading:() => boolean,
+ *   isSettled:() => boolean, finish:(tab:chrome.tabs.Tab) => void}} ctx
+ */
+async function probeNavigation(tabId, ctx) {
+  if (ctx.isSettled()) {
+    return;
+  }
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined);
+  if (ctx.isSettled() || !canProbeTab(tab, ctx)) {
+    return;
+  }
+  const state = await probeReadyState(tabId);
+  if (state === "interactive" || state === "complete") {
+    ctx.finish({ ...tab, url: tab.url, title: tab.title ?? "" });
+  }
+}
+
 /** @param {number} tabId @param {Navigation} step @param {string|undefined} previousURL */
 async function loaded(tabId, step, previousURL) {
   const sameURL = previousURL === new URL(step.url).href;
+  let sawLoading = false;
+  let settled = false;
   /** @type {PromiseWithResolvers<chrome.tabs.Tab | undefined>} */
   const { promise, resolve } = Promise.withResolvers();
+  /** @param {chrome.tabs.Tab | undefined} value */
+  function finish(value) {
+    if (!settled) {
+      settled = true;
+      resolve(value);
+    }
+  }
   /** @param {chrome.tabs.Tab} tab */
   function check(tab) {
     if (
       tab.id === tabId &&
       tab.status === "complete" &&
       tab.pendingUrl === undefined &&
-      (sameURL || tab.url !== previousURL) &&
+      (sameURL || sawLoading || tab.url !== previousURL) &&
       webURL(tab.url)
     ) {
-      resolve(tab);
+      finish(tab);
     }
   }
   /** @param {number} id */
   function removed(id) {
     if (id === tabId) {
-      resolve(undefined);
+      finish(undefined);
     }
   }
   /** @param {number} _id @param {number} oldId */
   const replaced = (_id, oldId) => removed(oldId);
-  /** @param {number} _id @param {chrome.tabs.OnUpdatedInfo} info @param {chrome.tabs.Tab} tab */
-  const updated = (_id, info, tab) => {
+  /** @param {number} id @param {chrome.tabs.OnUpdatedInfo} info @param {chrome.tabs.Tab} tab */
+  const updated = (id, info, tab) => {
+    if (id === tabId && (info.status === "loading" || info.url !== undefined)) {
+      sawLoading = true;
+    }
     if (!sameURL || info.status === "complete") {
       check(tab);
     }
@@ -158,7 +281,17 @@ async function loaded(tabId, step, previousURL) {
   chrome.tabs.onUpdated.addListener(updated);
   chrome.tabs.onRemoved.addListener(removed);
   chrome.tabs.onReplaced.addListener(replaced);
-  const timer = setTimeout(() => resolve(undefined), step.timeoutMs);
+  const timer = setTimeout(() => finish(undefined), step.timeoutMs);
+  const probeDelay = Math.max(0, step.timeoutMs - Math.min(2_000, Math.floor(step.timeoutMs / 4)));
+  const probeTimer = setTimeout(() => {
+    probeNavigation(tabId, {
+      sameURL,
+      previousURL,
+      sawLoading: () => sawLoading,
+      isSettled: () => settled,
+      finish,
+    }).catch(() => undefined);
+  }, probeDelay);
   try {
     if (step.type === "page_navigate") {
       // Subscribe before dispatch. A snapshot of a same-URL reload can still be the old page.
@@ -174,7 +307,9 @@ async function loaded(tabId, step, previousURL) {
     }
     return await promise;
   } finally {
+    settled = true;
     clearTimeout(timer);
+    clearTimeout(probeTimer);
     chrome.tabs.onUpdated.removeListener(updated);
     chrome.tabs.onRemoved.removeListener(removed);
     chrome.tabs.onReplaced.removeListener(replaced);
@@ -230,11 +365,40 @@ async function run(tabId, step) {
   return inject(tab, tabId, step);
 }
 
-/** @param {number} tabId @param {string} expression */
-async function evaluationResult(tabId, expression) {
-  const reply = await evaluate(tabId, expression);
+/** @template T @param {Promise<T>} work @param {number | undefined} timeoutMs @param {string} message @returns {Promise<T>} */
+async function withDeadline(work, timeoutMs, message) {
+  if (timeoutMs === undefined || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return work;
+  }
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer;
+  /** @type {Promise<T>} */
+  const timeout = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(message));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/** @param {Awaited<ReturnType<typeof evaluate>>} reply */
+function formatEvalReply(reply) {
   if (reply.error !== undefined) {
     return failure(reply.error.code, reply.error.message);
+  }
+  if (
+    record(reply.value) &&
+    reply.value.ok === false &&
+    typeof reply.value.code === "string" &&
+    typeof reply.value.message === "string"
+  ) {
+    return failure(reply.value.code, reply.value.message);
   }
   if (!record(reply.value) || !Object.hasOwn(reply.value, "result")) {
     return failure("unknown_outcome", "The expression failed or did not return a JSON value.");
@@ -242,8 +406,23 @@ async function evaluationResult(tabId, expression) {
   return { dispatched: true, result: reply.value.result };
 }
 
-/** @param {chrome.tabs.Tab} tab @param {number} tabId @param {PageStep | {type:"page_eval", expression:string}} step */
-async function inject(tab, tabId, step) {
+/** @param {number} tabId @param {string} expression @param {number | undefined} timeoutMs */
+async function evaluationResult(tabId, expression, timeoutMs) {
+  const reply = await withDeadline(
+    evaluate(tabId, expression),
+    timeoutMs,
+    "page_eval timed out before returning a result.",
+  );
+  return formatEvalReply(reply);
+}
+
+/** @param {chrome.tabs.Tab} tab */
+function transportTab(tab) {
+  return { url: displayURL(tab), title: tab.title ?? "" };
+}
+
+/** @param {chrome.tabs.Tab} tab @param {PageStep | {type:"page_eval", expression:string}} step */
+function preflightReply(tab, step) {
   if (tab.discarded || tab.frozen) {
     return failure(
       "target_changed",
@@ -252,35 +431,105 @@ async function inject(tab, tabId, step) {
   }
   if (tab.pendingUrl !== undefined) {
     return step.type === "page_wait"
-      ? { matched: false }
+      ? { matched: false, url: displayURL(tab), title: tab.title ?? "", tab: transportTab(tab) }
       : failure("target_changed", "The tab is navigating. Wait for the new page.");
   }
   if (!webURL(tab.url)) {
     return failure("permission_denied", "Page actions require an http or https page.");
   }
+  if (restrictedGalleryURL(tab.url)) {
+    return failure(
+      "permission_denied",
+      "Browser restricts extension scripting on Web Store or internal pages; use native macuse_observe/macuse_act on windowId.",
+    );
+  }
+  return;
+}
+
+/** @param {unknown} step */
+function stepTimeout(step) {
+  return record(step) && typeof step.timeoutMs === "number" ? step.timeoutMs : undefined;
+}
+
+/** @param {unknown} frame @returns {string | undefined} */
+function frameError(frame) {
+  if (record(frame) && typeof frame.error === "string" && frame.error !== "") {
+    return frame.error;
+  }
+  return;
+}
+
+/** @param {chrome.tabs.Tab} tab @param {number} tabId @param {PageStep | {type:"page_eval", expression:string}} step */
+async function inject(tab, tabId, step) {
+  const blocked = preflightReply(tab, step);
+  if (blocked !== undefined) {
+    return blocked;
+  }
   if (step.type === "page_eval") {
-    return evaluationResult(tabId, step.expression);
+    return evaluationResult(tabId, step.expression, stepTimeout(step));
   }
   const [frame] = await chrome.scripting.executeScript({
     target: { tabId },
     func: runPage,
     args: [step],
   });
+  const errorMessage = frameError(frame);
+  if (errorMessage !== undefined) {
+    return classifyScriptError(new Error(errorMessage), step, tab.url);
+  }
   if (!record(frame?.result)) {
     return missingReply(step);
+  }
+  if (step.type === "page_read" || step.type === "page_wait") {
+    return { ...frame.result, tab: transportTab(tab) };
   }
   return frame.result;
 }
 
 /** @param {unknown} step */
 function missingReply(step) {
-  return record(step) &&
-    (step.type === "page_tabs" || step.type === "page_read" || step.type === "page_wait")
+  return isReadStep(step)
     ? failure("action_failed", "Browser did not return a page result.")
     : failure(
         "unknown_outcome",
         "Browser did not confirm the action. Inspect the tab before continuing.",
       );
+}
+
+/** @param {unknown} error @param {Action} step @param {string | undefined} tabURL */
+function classifyScriptError(error, step, tabURL) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (
+    restrictedGalleryURL(tabURL) ||
+    /extensions gallery cannot be scripted|Cannot access a chrome|chrome-extension:\/\/|edge:\/\/|brave:\/\/|about:/iu.test(
+      message,
+    )
+  ) {
+    return failure(
+      "permission_denied",
+      "Browser restricts extension scripting on Web Store or internal pages; use native macuse_observe/macuse_act on windowId.",
+    );
+  }
+  if (
+    /frame (?:with id \d+ )?was removed|No tab with id|No frame with id|Cannot find context|tab was closed|navigat|BFCache|back\/forward cache|context invalidated|document.*destroyed/iu.test(
+      message,
+    )
+  ) {
+    return failure(
+      "target_changed",
+      "The tab navigated before the page script finished. Wait or retry.",
+    );
+  }
+  if (/Cannot access|permission|not allowed|Host permission/iu.test(message)) {
+    return failure(
+      "permission_denied",
+      "Check Macuse site access. Browser-protected pages cannot run scripts.",
+    );
+  }
+  if (message !== "") {
+    return failure(isReadStep(step) ? "action_failed" : "unknown_outcome", message);
+  }
+  return missingReply(step);
 }
 
 /** @param {Action} step @param {unknown} tabId */
@@ -293,29 +542,31 @@ async function dispatch(step, tabId) {
   ) {
     return failure("invalid_argument", "Supply a valid tab ID except when opening a new tab.");
   }
+  /** @type {string | undefined} */
+  let tabURL;
   try {
-    return step.type === "page_open" ? await open(step) : { ...(await run(id, step)), tabId };
+    if (step.type === "page_open") {
+      return await open(step);
+    }
+    const existing = await chrome.tabs.get(id).catch(() => undefined);
+    tabURL = existing?.url;
+    return { ...(await run(id, step)), tabId };
   } catch (error) {
-    const reply =
-      error instanceof Error && /Cannot access|permission|not allowed/iu.test(error.message)
-        ? failure(
-            "permission_denied",
-            "Check Macuse site access. Browser-protected pages cannot run scripts.",
-          )
-        : missingReply(step);
-    return { ...reply, tabId };
+    return { ...classifyScriptError(error, step, tabURL), tabId };
   }
+}
+
+/** @param {unknown} tabId */
+function parseTabId(tabId) {
+  const parsed = typeof tabId === "string" ? Number(tabId) : NaN;
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
 /** @param {Record<string,unknown>} message */
 async function respond({ step, tabId }) {
   const browser = currentBrowser();
-  if (
-    record(step) &&
-    step.type === "page_tabs" &&
-    typeof step.browser === "string" &&
-    step.browser !== browser
-  ) {
+  const isTabList = record(step) && step.type === "page_tabs";
+  if (isTabList && typeof step.browser === "string" && step.browser !== browser) {
     return { browser, skipped: true };
   }
   if ((await chrome.storage.local.get("enabled")).enabled === false) {
@@ -324,20 +575,29 @@ async function respond({ step, tabId }) {
       "Macuse is paused in this profile. Open the Macuse popup and turn on “Allow Macuse in this profile”.",
     );
   }
-  if (record(step) && step.type === "page_tabs") {
+  if (isTabList) {
     return listTabs();
   }
   if (!isAction(step)) {
     return failure("invalid_argument", "Invalid browser step.");
   }
-  return observeFocus(() => dispatch(step, tabId));
+  const knownTabId = step.type === "page_open" ? undefined : parseTabId(tabId);
+  return observeFocus(() => dispatch(step, tabId), knownTabId);
 }
+
+const chunkMaxAgeMs = 60_000;
+const chunkMaxTotal = 256;
+const reconnectDelaysMs = [0, 250, 1_000, 3_000];
+const stableConnectionMs = 5_000;
 
 /** @type {chrome.runtime.Port | undefined} */
 let connection;
 /** @type {Set<chrome.runtime.Port>} */
 const popups = new Set();
 let connected = false;
+let retryAttempt = 0;
+/** @type {ReturnType<typeof setTimeout> | undefined} */
+let reconnectTimer;
 
 /** @param {boolean} ready */
 function updateConnection(ready) {
@@ -347,25 +607,125 @@ function updateConnection(ready) {
   }
 }
 
+/** @param {Map<string, {parts:(string|undefined)[], received:number, total:number, updatedAt:number}>} chunks @param {number} now */
+function pruneChunks(chunks, now) {
+  for (const [id, entry] of chunks) {
+    if (now - entry.updatedAt > chunkMaxAgeMs) {
+      chunks.delete(id);
+    }
+  }
+}
+
+/** @param {unknown} index @param {unknown} total @returns {{index:number, total:number} | undefined} */
+function parseChunkBounds(index, total) {
+  if (typeof index !== "number" || typeof total !== "number") {
+    return;
+  }
+  if (!Number.isSafeInteger(index) || !Number.isSafeInteger(total)) {
+    return;
+  }
+  if (total <= 0 || total > chunkMaxTotal || index < 0 || index >= total) {
+    return;
+  }
+  return { index, total };
+}
+
+/** @param {Record<string, unknown>} frame @returns {{id:string, index:number, total:number, slice:string} | undefined} */
+function parseChunkFrame(frame) {
+  const { __macuseChunk: id, index, total, slice } = frame;
+  if (typeof id !== "string" || id === "" || typeof slice !== "string") {
+    return;
+  }
+  const bounds = parseChunkBounds(index, total);
+  if (bounds === undefined) {
+    return;
+  }
+  return { id, index: bounds.index, total: bounds.total, slice };
+}
+
+/** @param {Map<string, {parts:(string|undefined)[], received:number, total:number, updatedAt:number}>} chunks @param {Record<string, unknown>} frame */
+function consumeChunk(chunks, frame) {
+  const parsed = parseChunkFrame(frame);
+  if (parsed === undefined) {
+    return;
+  }
+  const { id, index, total, slice } = parsed;
+  const now = Date.now();
+  pruneChunks(chunks, now);
+  let entry = chunks.get(id);
+  if (entry === undefined) {
+    entry = { parts: Array.from({ length: total }), received: 0, total, updatedAt: now };
+    chunks.set(id, entry);
+  } else if (entry.total !== total) {
+    chunks.delete(id);
+    return;
+  }
+  entry.updatedAt = now;
+  if (entry.parts[index] === undefined) {
+    entry.parts[index] = slice;
+    entry.received += 1;
+  }
+  if (entry.received < entry.total) {
+    return;
+  }
+  chunks.delete(id);
+  try {
+    return /** @type {unknown} */ (JSON.parse(entry.parts.join("")));
+  } catch {
+    return;
+  }
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer !== undefined) {
+    return;
+  }
+  const delayMs = reconnectDelaysMs[Math.min(retryAttempt, reconnectDelaysMs.length - 1)] ?? 3_000;
+  retryAttempt += 1;
+  if (delayMs === 0) {
+    connect(true);
+    return;
+  }
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = undefined;
+    connect(true);
+  }, delayMs);
+  if (typeof reconnectTimer === "object") {
+    reconnectTimer.unref();
+  }
+}
+
 function connect(reconnecting = false) {
+  if (reconnectTimer !== undefined) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = undefined;
+  }
   if (connection) {
     return;
   }
   const port = chrome.runtime.connectNative("com.fitchmultz.macuse");
   connection = port;
+  /** @type {Map<string, {parts:(string|undefined)[], received:number, total:number, updatedAt:number}>} */
+  const chunks = new Map();
   let received = false;
-  /** @param {unknown} message */
-  function receive(message) {
-    if (!record(message) || typeof message.id !== "string") {
+  let connectedAt = 0;
+
+  /** @param {Record<string, unknown>} message */
+  function handleMessage(message) {
+    if (typeof message.id !== "string") {
       return;
     }
     if (!connected) {
       updateConnection(true);
     }
+    if (!received) {
+      received = true;
+      connectedAt = Date.now();
+    }
     if (message.id === "") {
       return;
     }
-    received = true;
+    retryAttempt = 0;
     void respond(message)
       .then((reply) => {
         if (connection === port) {
@@ -378,14 +738,34 @@ function connect(reconnecting = false) {
         }
       });
   }
+
+  /** @param {unknown} message */
+  function receive(message) {
+    if (!record(message)) {
+      return;
+    }
+    if (Object.hasOwn(message, "__macuseChunk")) {
+      const assembled = consumeChunk(chunks, message);
+      if (record(assembled)) {
+        handleMessage(assembled);
+      }
+      return;
+    }
+    handleMessage(message);
+  }
   port.onMessage.addListener(receive);
   port.onDisconnect.addListener(() => {
     const error = chrome.runtime.lastError;
+    chunks.clear();
     connection = undefined;
     updateConnection(false);
-    // Reconnect after a working link drops, not when setup failed before the first message.
+    if (received && Date.now() - connectedAt >= stableConnectionMs) {
+      retryAttempt = 0;
+    }
+    // Reconnect after a working link drops (including handshake-only idle host exits),
+    // not when setup failed before the first message.
     if (received || (!reconnecting && (!error || error.message === "Native host has exited."))) {
-      connect(true);
+      scheduleReconnect();
     }
   });
 }
@@ -396,5 +776,8 @@ chrome.runtime.onConnect.addListener((port) => {
   connect();
   port.postMessage(connected);
 });
-chrome.runtime.onStartup.addListener(connect);
+chrome.runtime.onStartup.addListener(() => connect());
+if (typeof chrome.runtime.onInstalled === "object") {
+  chrome.runtime.onInstalled.addListener(() => connect());
+}
 connect();
