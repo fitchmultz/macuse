@@ -35,7 +35,7 @@ const pinned = { windowId, tabId };
 function fixture() {
   const location = { href: url };
   const document = { URL: url, location, title: "Fixture", marks: 0 };
-  const page = createContext({ document, location });
+  const page = createContext({ document, location }, { codeGeneration: { strings: false } });
   runInContext("window = globalThis; document.defaultView = window", page);
   /** @type {Record<string, unknown>[]} */
   const calls = [];
@@ -222,6 +222,70 @@ nodeTest("page_eval returns JSON null for an expression that evaluates to undefi
   assert.equal(result.steps[0]?.result, null);
 });
 
+nodeTest("Apple Events reports page_eval syntax, execution and serialization errors", async () => {
+  const { session } = fixture();
+  for (const [expression, reason] of /** @type {const} */ ([
+    ["1 +", /unexpected token/iu],
+    ["(() => {throw new Error('missing field')})()", /missing field/u],
+    ["(() => {const a = {}; a.self = a; return a})()", /circular/iu],
+    ["Promise.resolve(1)", /page_eval is synchronous/u],
+  ])) {
+    const { structuredContent: result } = await session.callTool("macuse_act", {
+      windowId,
+      tabIndex: 2,
+      action: { type: "page_eval", expression },
+    });
+    assert.equal(result.error?.code, "action_failed");
+    assert.match(result.error.message, reason);
+    assert.notEqual(result.outcome, "unknown");
+  }
+});
+
+nodeTest("page_wait tolerates navigation but stops on permanent tab errors", async () => {
+  const { session, nativeClient } = fixture();
+  const execute = nativeClient.call;
+  const transient = [
+    new NativeRpcError("target_changed", "The tab is navigating."),
+    new NativeRpcError("action_failed", "Frame detached."),
+    new NativeRpcError("action_failed", "The browser returned no page result."),
+  ];
+  nativeClient.call = async (...args) => {
+    const error = transient.shift();
+    if (error !== undefined) {
+      throw error;
+    }
+    return execute(...args);
+  };
+  const input = { ...pinned, action: { ...wait, timeoutMs: 2_000 } };
+  const result = await session.callTool("macuse_act", input);
+  assert.equal(result.isError, false, result.structuredContent.error?.message);
+  for (const code of ["permission_denied", "target_not_found"]) {
+    let calls = 0;
+    nativeClient.call = async () => {
+      calls++;
+      throw new NativeRpcError(code, "Cannot access a navigating tab.");
+    };
+    const failed = await session.callTool("macuse_act", input);
+    assert.equal(failed.structuredContent.error?.code, code);
+    assert.equal(calls, 1);
+  }
+});
+
+nodeTest("page_wait accepts a matched reply at the deadline", async () => {
+  const { session, nativeClient } = fixture();
+  const execute = nativeClient.call;
+  nativeClient.call = async (...args) => {
+    const reply = await execute(...args);
+    await delay(40);
+    return reply;
+  };
+  const result = await session.callTool("macuse_act", {
+    ...pinned,
+    action: { ...wait, timeoutMs: 20 },
+  });
+  assert.equal(result.isError, false, result.structuredContent.error?.message);
+});
+
 nodeTest("a page wait repeats only its predicate on the same pinned tab", async () => {
   const { session, document, nativeClient, calls } = fixture();
   const execute = nativeClient.call;
@@ -264,9 +328,19 @@ nodeTest("an expired page wait preserves an earlier edit and skips later mutatio
     error: { code: "verification_failed" },
     steps: [
       { type: "page_eval", status: "ok" },
-      { type: "page_wait", timedOut: true, matched: false, dispatched: false },
+      {
+        type: "page_wait",
+        timedOut: true,
+        matched: false,
+        dispatched: false,
+        url,
+        title: document.title,
+      },
     ],
   });
+  assert.ok(result.error);
+  assert.ok(result.error.message.includes(url));
+  assert.ok(result.error.message.includes(document.title));
 });
 
 for (const cause of ["caller cancellation", "batch deadline"]) {

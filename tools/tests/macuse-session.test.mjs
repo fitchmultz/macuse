@@ -1914,8 +1914,13 @@ nodeTest("list scopes linked profiles by browser family independently of tab sea
     browserWindowId: 2,
   };
   const tabs = [tab, { ...tab, tabId: "8", title: "Home", url: "https://example.org/" }];
-  const brave = { browserId: "aaaaaaaaaaaaaaaa", browser: "Brave", tabs };
-  const chrome = { browserId: "bbbbbbbbbbbbbbbb", browser: "Chrome", tabs };
+  const brave = { browserId: "aaaaaaaaaaaaaaaa", browser: "Brave", tabs, pageEvalAvailable: true };
+  const chrome = {
+    browserId: "bbbbbbbbbbbbbbbb",
+    browser: "Chrome",
+    tabs,
+    pageEvalAvailable: false,
+  };
   const otherBrave = { ...brave, browserId: "cccccccccccccccc" };
   let pausedBrave = false;
   let requests = 0;
@@ -1932,7 +1937,12 @@ nodeTest("list scopes linked profiles by browser family independently of tab sea
         requests++;
         // Exercise both new worker family skipping (on otherBrave) and legacy unfiltered replies (on brave).
         /** @type {Record<string, unknown>} */
-        let payload = { id, browser: profile.browser, tabs };
+        let payload = {
+          id,
+          browser: profile.browser,
+          tabs,
+          pageEvalAvailable: profile.pageEvalAvailable,
+        };
         if (profile === otherBrave && pausedBrave) {
           if (requested !== undefined && requested !== profile.browser) {
             payload = { id, browser: profile.browser, skipped: true };
@@ -1959,6 +1969,16 @@ nodeTest("list scopes linked profiles by browser family independently of tab sea
   }
   const windows = [{ windowId: 42, minimized: true }];
   const { session, calls } = fixture({ windows });
+  const linked = assertStructured(
+    await session.callTool("macuse_list", {
+      includeBrowserTabs: true,
+      includeApps: false,
+      includeWindows: false,
+      app: "Chrome",
+    }),
+  );
+  assert.deepEqual(linked.browsers, [chrome]);
+  assert.equal(calls.length, 0);
   /** @param {Record<string, unknown>} params */
   const profiles = async (params) => {
     const result = assertStructured(await session.callTool("macuse_list", params));
@@ -1977,7 +1997,13 @@ nodeTest("list scopes linked profiles by browser family independently of tab sea
   ])) {
     const params = { includeBrowserTabs: true, app };
     assert.deepEqual(await profiles(params), new Set(expected), app);
-    assert.deepEqual(calls.at(-1)?.params, { ...params, app: nativeApp });
+    assert.deepEqual(calls.at(-1)?.params, {
+      ...params,
+      app: nativeApp,
+      skipBrowserBundleIds: [
+        expected[0].browser === "Chrome" ? "com.google.Chrome" : "com.brave.Browser",
+      ],
+    });
   }
   const search = { includeBrowserTabs: true, app: "Brave Browser", matchMode: "exact" };
   assert.deepEqual(
@@ -1988,6 +2014,7 @@ nodeTest("list scopes linked profiles by browser family independently of tab sea
     ]),
   );
   assert.deepEqual(await profiles({ ...search, query: "Job" }), new Set());
+  assert.deepEqual(calls.at(-1)?.params.skipBrowserBundleIds, ["com.brave.Browser"]);
   assert.deepEqual(
     await profiles({ includeBrowserTabs: true }),
     new Set([brave, chrome, otherBrave]),
@@ -2027,6 +2054,49 @@ nodeTest("list scopes linked profiles by browser family independently of tab sea
     assert.deepEqual(calls.at(-1)?.params, params);
   }
   assert.equal(requests, before);
+});
+
+nodeTest(
+  "links-only list bypasses native work except for explicit permission requests",
+  async (t) => {
+    await isolatedListHome(t);
+    const { session, calls } = fixture({});
+    const params = { includeBrowserTabs: true, includeApps: false, includeWindows: false };
+    const listed = assertStructured(await session.callTool("macuse_list", params));
+    assert.deepEqual(listed.apps, []);
+    assert.deepEqual(listed.windows, []);
+    assert.deepEqual(listed.browsers, []);
+    assert.equal(calls.length, 0);
+    for (const key of [
+      "promptAccessibility",
+      "promptScreenCapture",
+      "promptAutomation",
+      "includeDisplays",
+    ]) {
+      const input = { ...params, [key]: true };
+      await session.callTool("macuse_list", input);
+      assert.deepEqual(calls.at(-1)?.params, input);
+    }
+  },
+);
+
+nodeTest("list offers browser setup only when it sees unlinked Chrome or Brave", async (t) => {
+  await isolatedListHome(t);
+  for (const [inventory, hint] of /** @type {const} */ ([
+    [{ apps: [{ name: "Google Chrome" }] }, true],
+    [{ windows: [{ bundleId: "com.brave.Browser" }] }, true],
+    [{ windows: [{ appName: "Safari" }] }, false],
+  ])) {
+    const { session } = fixture(inventory);
+    const listed = assertStructured(
+      await session.callTool("macuse_list", { includeBrowserTabs: true }),
+    );
+    assert.equal(typeof listed.browserSetupHint === "string", hint);
+    if (hint) {
+      assert.ok(typeof listed.browserSetupHint === "string");
+      assert.match(listed.browserSetupHint, /\/macuse-setup.*browser install/u);
+    }
+  }
 });
 
 nodeTest("list preserves omitted, explicit and suppressed permission requests", async (t) => {
