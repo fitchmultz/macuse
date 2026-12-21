@@ -74,15 +74,15 @@
     "validate:extension": "node tools/validate-macuse.mjs extension"
   },
   "dependencies": {
-    "@earendil-works/pi-schema": "1.10.0",
+    "@earendil-works/pi-schema": "1.11.0",
     "@modelcontextprotocol/sdk": "1.32.3",
     "jsonc-parser": "3.3.1",
     "write-file-atomic": "8.0.0"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.10.0",
-    "@earendil-works/pi-coding-agent": "1.10.0",
-    "@earendil-works/pi-tui": "1.10.0",
+    "@earendil-works/pi-ai": "1.11.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@earendil-works/pi-tui": "1.11.0",
     "@oxlint/plugins": "1.98.0",
     "@types/chrome": "0.3.10",
     "@types/node": "24.19.5",
