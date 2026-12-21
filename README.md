@@ -8,7 +8,7 @@ You’ll need an Apple Silicon Mac running macOS 14.0+ and arm64 Node.js `24.22.
 
 Using [Antigravity, Cursor, Claude Desktop or another MCP client](https://github.com/fitchmultz/macuse/blob/main/docs/reference/cursor-mcp-setup.md)? You can skip Pi and connect your client directly.
 
-For [Pi](https://github.com/earendil-works/pi) or [Fitch Pi](https://github.com/fitchmultz/pi) 1.9.0 or later, run these commands in Terminal:
+For [Pi](https://github.com/earendil-works/pi) or [Fitch Pi](https://github.com/fitchmultz/pi) 1.10.0 or later, run these commands in Terminal:
 
 ```bash
 pi install git:github.com/fitchmultz/macuse

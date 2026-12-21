@@ -19,7 +19,7 @@ No setup is required for Mac apps. Macuse installs its signed helper on the firs
 
 ## Requirements
 
-You need an Apple Silicon Mac running macOS 14.0+ and arm64 Node.js `24.22.3+` (24.x) or `26.13.1+`. The Pi package works with [Pi](https://github.com/earendil-works/pi) or [Fitch Pi](https://github.com/fitchmultz/pi) 1.9.0+. You don’t need Xcode or a signing certificate.
+You need an Apple Silicon Mac running macOS 14.0+ and arm64 Node.js `24.22.3+` (24.x) or `26.13.1+`. The Pi package works with [Pi](https://github.com/earendil-works/pi) or [Fitch Pi](https://github.com/fitchmultz/pi) 1.10.0+. You don’t need Xcode or a signing certificate.
 
 ## Helper installation and updates
 

@@ -522,7 +522,7 @@ try {
   let payload;
   for (const adapter of [openai, openaiCodexProvider()]) {
     const visionModels = adapter.getModels().filter((model) => model.input.includes("image"));
-    // Pi 1.10.0 ships Astra; older hosts still run the same check with a catalog model.
+    // Prefer Astra when present; otherwise use the first Responses image model in the catalog.
     const current = visionModels.find((model) => model.id === "gpt-6.3-astra") ?? visionModels[0];
     assert.ok(current !== undefined, `Installed host has no ${adapter.id} Responses image model`);
     const { api, provider } = current;

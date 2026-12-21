@@ -4,7 +4,7 @@
 
 ## Install and update
 
-`@fitchmultz/macuse` is private in npm metadata. Use a checkout for Antigravity, CLI and MCP clients. For official Pi or Fitch Pi 1.9.0+, run `pi install git:github.com/fitchmultz/macuse`, then `pi`. To update, run `pi update git:github.com/fitchmultz/macuse` and start a fresh Pi.
+`@fitchmultz/macuse` is private in npm metadata. Use a checkout for Antigravity, CLI and MCP clients. For official Pi or Fitch Pi 1.10.0+, run `pi install git:github.com/fitchmultz/macuse`, then `pi`. To update, run `pi update git:github.com/fitchmultz/macuse` and start a fresh Pi.
 
 Native execution requires Apple Silicon, macOS 14+ and arm64 Node.js. Linux and Android installations register no Pi tools or commands.
 
