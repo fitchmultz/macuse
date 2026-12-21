@@ -25,7 +25,9 @@ Screenshots and text recognition (OCR) use Screen Recording access. You can wait
 
 ## Work in a signed-in tab
 
-**Chrome or Brave:** Run `/macuse-setup` in Pi and choose your browser. Then, once per profile:
+**Chrome or Brave:** Run `/macuse-setup` in Pi and choose your browser. Then, once per profile, open the unlisted [Chrome Web Store listing](https://chromewebstore.google.com/detail/macuse/nbjndgjgnjgibbdkofmeppjoakpfdjhl) and click **Add to Chrome** or **Add to Brave**.
+
+If you need custom `page_eval` expressions, load the unpacked extension instead:
 
 1. Open `chrome://extensions` or `brave://extensions`.
 2. Turn on **Developer mode** and choose **Load unpacked**.

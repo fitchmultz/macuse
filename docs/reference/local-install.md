@@ -47,8 +47,8 @@ Macuse uses the sign-in you already have in your browser. You don’t need to co
 
 **Once per profile** you want to use:
 
-- **Chrome Web Store (unlisted, no Developer mode):** Once the unlisted [Macuse Chrome Web Store listing](https://chromewebstore.google.com/detail/macuse/nbjndgjgnjgibbdkofmeppjoakpfdjhl) finishes store review, click **Add to Chrome** or **Add to Brave** in that profile. The Store edition omits custom `page_eval` expressions to comply with Manifest V3 Store policy; use the unpacked installation below if you need `page_eval` or while the listing is in review.
-- **Unpacked (works immediately, includes `page_eval`):**
+- **Chrome Web Store (unlisted, recommended):** Open the unlisted [Macuse Chrome Web Store listing](https://chromewebstore.google.com/detail/macuse/nbjndgjgnjgibbdkofmeppjoakpfdjhl) and click **Add to Chrome** or **Add to Brave** in that profile. The Store edition omits custom `page_eval` expressions under Manifest V3 Store policy.
+- **Unpacked (for custom `page_eval` or local development):**
   1. Open `chrome://extensions` in Chrome or `brave://extensions` in Brave.
   2. Turn on **Developer mode** and choose [**Load unpacked**](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked).
   3. Press **Command-Shift-G**, paste the path below, press Return and select the folder:

@@ -160,7 +160,10 @@ async function main() {
       process.stdout.write(
         `Macuse is ready to link Chrome and Brave.
 
-Once per profile:
+Once per profile, click Add to Chrome or Add to Brave:
+https://chromewebstore.google.com/detail/macuse/nbjndgjgnjgibbdkofmeppjoakpfdjhl
+
+Or for custom page_eval:
 1. Open chrome://extensions or brave://extensions.
 2. Turn on Developer mode and choose Load unpacked.
 3. Press Command-Shift-G, paste this path and select the folder:

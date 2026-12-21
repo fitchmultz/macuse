@@ -804,6 +804,11 @@ nodeTest(
     assert.equal(installBrowserHost.mock.callCount(), 0);
     for (const browser of ["Chrome", "Brave"]) {
       const { message } = await run("macuse-setup", browser);
+      assert.ok(
+        message.includes(
+          "https://chromewebstore.google.com/detail/macuse/nbjndgjgnjgibbdkofmeppjoakpfdjhl",
+        ),
+      );
       assert.match(message, /profile.*Developer mode.*Load unpacked.*Cmd-Shift-G/s);
       // Pi pads status notices by one column on each side. Both values must copy as one line.
       const rows = new Set(new Text(message, 1, 0).render(46).map((line) => line.trim()));
