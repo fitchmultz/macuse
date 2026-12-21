@@ -27,7 +27,7 @@ jobs:
         with:
           node-version: "26"
           check-latest: true
-          package-manager-cache: false
+          cache: npm
       - name: Use the reviewed npm resolver
         working-directory: ${{ runner.temp }}
         run: |
@@ -59,7 +59,7 @@ jobs:
         with:
           node-version: "26"
           check-latest: true
-          package-manager-cache: false
+          cache: npm
       - name: Use the reviewed npm resolver
         working-directory: ${{ runner.temp }}
         run: |
