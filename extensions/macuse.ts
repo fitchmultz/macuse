@@ -524,7 +524,9 @@ const setup = async (runtime: MacuseRuntime, ctx: ExtensionContext): Promise<voi
       const { installBrowserHost } = await import("../lib/browser-install.mjs");
       const directory = await installBrowserHost();
       ui.notify(
-        `Once per ${choice} profile, open:\n` +
+        `Once per ${choice} profile, click Add to ${choice} at:\n` +
+          "https://chromewebstore.google.com/detail/macuse/nbjndgjgnjgibbdkofmeppjoakpfdjhl\n\n" +
+          "Or for custom page_eval, open:\n" +
           `${choice.toLowerCase()}://extensions\n` +
           "Enable Developer mode. Choose Load unpacked.\n" +
           "Press Cmd-Shift-G, then paste this path:\n" +

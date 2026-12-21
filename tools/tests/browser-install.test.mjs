@@ -139,6 +139,14 @@ nodeTest(
         await request("read");
         assert.deepEqual(await readdir(support, { recursive: true }), ["macuse"]);
         const { stdout } = await install();
+        assert.ok(
+          stdout
+            .split("\n")
+            .includes(
+              "https://chromewebstore.google.com/detail/macuse/nbjndgjgnjgibbdkofmeppjoakpfdjhl",
+            ),
+          stdout,
+        );
         assert.match(stdout, /Load unpacked/u);
         assert.ok(stdout.split("\n").includes(join(directory, "browser")), stdout);
       } else {
