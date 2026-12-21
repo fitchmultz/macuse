@@ -1,6 +1,14 @@
 import type { ExtensionContext, MessageEndEvent } from "@earendil-works/pi-coding-agent";
 import type { ModelImageResizeOptions } from "@earendil-works/pi-ai";
 type AgentMessage = MessageEndEvent["message"];
+export type HookMessage = {
+  readonly role: string;
+  readonly toolName?: string | undefined;
+  readonly toolCallId?: string | undefined;
+  readonly timestamp?: unknown;
+  readonly content?: unknown;
+  readonly details?: unknown;
+};
 export type ModelLike = {
   id: string;
   api: string;
@@ -25,7 +33,7 @@ export function macuseImageIndex(): {
   ) => void | Promise<void>;
   select: (
     manager: ExtensionContext["sessionManager"],
-    messages: AgentMessage[],
+    messages: readonly HookMessage[],
     resizeOptions?: ModelImageResizeOptions,
   ) => Map<string, AgentMessage> | Promise<Map<string, AgentMessage>>;
 };

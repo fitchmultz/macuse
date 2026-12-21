@@ -1,7 +1,6 @@
 import { homedir } from "node:os";
 import { isAbsolute, relative } from "node:path";
 import type {
-  ContextWithSystemEvent,
   ExtensionAPI,
   ExtensionHandler,
   ExtensionContext,
@@ -12,6 +11,7 @@ import { Type } from "typebox";
 import { tools } from "../lib/tools.mjs";
 import {
   MACUSE_IMAGE_TOOLS,
+  type HookMessage,
   canRestoreMacuseImages,
   macuseImageIndex,
   restoreMacuseImages,
@@ -273,12 +273,12 @@ interface ImageHookHandle {
 // Official Pi ignores the third argument; Fitch Pi can share its transcript with read-only listeners.
 function onReadOnlyContext(
   pi: ExtensionAPI,
-  handler: ExtensionHandler<ContextWithSystemEvent>,
+  handler: ExtensionHandler<{ readonly messages: readonly HookMessage[] }>,
 ): void {
   const host: {
     on: (
       event: "context_with_system",
-      listener: ExtensionHandler<ContextWithSystemEvent>,
+      listener: typeof handler,
       options: { readOnly: true },
     ) => () => void;
   } = pi;
