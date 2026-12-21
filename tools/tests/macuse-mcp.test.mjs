@@ -20,8 +20,10 @@ nodeTest("macuse-mcp publishes concise client-neutral instructions on initialize
       assert.fail("macuse-mcp server did not return instructions on initialize");
     }
     for (const expected of [
-      "allowFocus: false",
+      "default allowFocus: false",
       "focus_required",
+      "requested foreground input",
+      "automatic fallback",
       "launch_app",
       "activate: false",
       "args",
@@ -41,6 +43,7 @@ nodeTest("macuse-mcp publishes concise client-neutral instructions on initialize
     ]) {
       assert.ok(instructions.includes(expected), `Missing instruction fragment: ${expected}`);
     }
+    assert.doesNotMatch(instructions, /default true/u);
     assert.doesNotMatch(
       instructions,
       /\/macuse-setup|codemode|tool_search|agent_browser|browser\/CDP/u,

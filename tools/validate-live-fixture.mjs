@@ -217,6 +217,7 @@ async function inactiveTab(session, pinned, fixture) {
   // Quitting the capture fixture's keyboard owner need not make Window A key again.
   await checked(session, "macuse_act", {
     ...pinned.windowA,
+    allowFocus: true,
     actions: [
       { type: "window_focus" },
       { type: "select_menu", path: ["Fixture", "Group Windows"] },

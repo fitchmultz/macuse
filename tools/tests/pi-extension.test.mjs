@@ -312,9 +312,11 @@ nodeTest("macuse runs add a macos section with the native tool guidance", mac, (
   }
   assert.ok(macos.length < 2000, `macos section is ${macos.length} characters`);
   for (const instruction of [
-    "allowFocus: false on macuse_act",
-    "refuses focus fallback with focus_required",
-    "launch_app (default activate: false, args, allowFocus: false)",
+    "default allowFocus: false",
+    "focus_required",
+    "requested foreground input",
+    "automatic fallback",
+    "launch_app (default activate: false, args)",
     "never GUI binaries in bash",
     "winit games need an unfocused/headless flag",
     "macuse_list({includeBrowserTabs:true,query})",
@@ -339,6 +341,7 @@ nodeTest("macuse runs add a macos section with the native tool guidance", mac, (
     assert.ok(macos.includes(instruction), instruction);
   }
   assert.equal(macos.includes("no video"), false);
+  assert.doesNotMatch(macos, /default true/u);
   assert.doesNotMatch(
     macos,
     /macuse_tools|macuse_enable|discover_tools|allowMutating|safetyNote|allowRecording|agent_browser|browser\/CDP/,
@@ -392,8 +395,11 @@ nodeTest(
     assert.ok(hint.length < 500, `deferred hint is ${hint.length} characters`);
     assert.match(hint, /tool_search/u);
     assert.match(hint, /codemode/u);
-    assert.match(hint, /allowFocus: false/u);
+    assert.match(hint, /default allowFocus: false/u);
+    assert.match(hint, /requested foreground input/u);
+    assert.match(hint, /bypass focus_required/u);
     assert.match(hint, /launch_app/u);
+    assert.doesNotMatch(hint, /default true/u);
     assert.doesNotMatch(
       hint,
       /macuse_tools|macuse_enable|discover_tools|allowMutating|safetyNote|allowRecording|agent_browser|browser\/CDP/,

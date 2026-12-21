@@ -52,7 +52,7 @@ You can also inspect notifications and the clipboard, run a Shortcut or record a
 
 ## Focus and privacy
 
-Macuse tries to work in the background first. For Mac apps, it can bring a window forward or use the keyboard if needed. If you want to keep typing, ask the agent to **use background actions only and stop if it needs focus**. Browser page actions never switch to foreground input. Apps and websites can still take focus themselves, for example by opening a dialog.
+Macuse stays in the background by default. For Mac apps, automatic focus changes and foreground input are off unless a call explicitly opts in with `allowFocus: true`. If a background action needs focus, Macuse stops with `focus_required` instead of interrupting your typing. Browser page actions never switch to foreground input. Apps, websites, dialogs and explicit focus, navigation or script actions can still change focus themselves.
 
 Your sign-in stays in the browser. What the agent reads, including tab titles, URLs, page text, screenshots and clipboard contents, can become part of the conversation sent to your model provider.
 
