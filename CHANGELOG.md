@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `macuse_act` now stays in the background by default (`allowFocus` defaults to `false`), returning `focus_required` instead of falling back to focus changes or session input unless you pass `allowFocus: true` (MAC-260).
+
 - Pi skips Macuse outside macOS. On Mac, image restoration can share Pi’s read-only conversation history.
 
 - Pause or resume browser access per profile from the Macuse toolbar popup, which also shows local host connection status and open web tab count. Added extension icons, the [browser extension privacy policy](PRIVACY.md) and Chrome Web Store release packaging (MAC-258).

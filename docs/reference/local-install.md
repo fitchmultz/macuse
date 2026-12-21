@@ -185,7 +185,7 @@ Pi exposes five tools by default. The CLI, Antigravity and MCP also expose all t
 
 - `macuse_list` finds apps, windows, sheets, popovers, tabs and displays and reports permissions.
 - `macuse_observe` inspects a window, menu, menu bar extra, Dock, notification, display or clipboard. It can return Accessibility data, screenshots, OCR, changes since a previous observation or clipboard types.
-- `macuse_act` runs up to 200 ordered actions. Keep page actions on one tab and separate from native actions. Set `allowFocus: false` to prevent automatic focus changes and foreground input for native actions.
+- `macuse_act` runs up to 200 ordered actions and stays in the background by default (`allowFocus: false`). Keep page actions on one tab and separate from native actions. Pass `allowFocus: true` only when you want foreground input, activation or focus fallback; apps, dialogs, `focus_element`, `navigate_url` and scripts can still change focus on their own.
 - `macuse_wait` waits up to ten minutes for a window, title, URL, sheet, popover or element. Combine alternatives with `anyOf`. Inside an action batch, put `{ type: "wait", condition }` before the dependent step, optionally with `timeoutMs` and `intervalMs`. A timeout returns `verification_failed` and skips later steps.
 - `macuse_reset` clears snapshots without undoing app changes.
 
@@ -210,6 +210,7 @@ Host allowlists, exclusions, `defaultTools` and `toolExposure` still apply. If y
 
 - **Helper download failed:** Check access to [GitHub Releases](https://github.com/fitchmultz/macuse/releases). Retry a read-only request in Pi or run `node tools/macuse-doctor.mjs` from your checkout.
 - **`permission_denied`:** Check [the permission for your task](#granting-macos-permissions). For a scripted page, check [the browser’s JavaScript setting](#use-apple-events-without-an-extension) too. A tab list can come from Accessibility even when scripting is off.
+- **`focus_required`:** `macuse_act` stays in the background by default. Try Accessibility or window-targeted alternatives first, or stop and report the error instead of retrying with `allowFocus: true`.
 - **`capture_unavailable`:** Restore a minimized window or move it onto an active display. Macuse rejects scaled thumbnails.
 - **`unable to find utility "swiftc"`:** Unset `MACUSE_HELPER_SIGN_IDENTITY` to use the signed release. Only a source build needs Swift.
 

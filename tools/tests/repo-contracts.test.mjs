@@ -166,7 +166,7 @@ nodeTest(
       assert.equal(schema.properties.safetyNote?.type, "string");
     }
     const act = tools.find((spec) => spec.name === "macuse_act");
-    assert.equal(act?.inputSchema.properties.allowFocus?.default, true);
+    assert.equal(act?.inputSchema.properties.allowFocus?.default, false);
     const list = tools.find((spec) => spec.name === "macuse_list");
     assert.equal(list?.inputSchema.properties.includeOffSpace?.default, false);
   },

@@ -51,7 +51,7 @@ function fixture(reply, cwd) {
   };
   return { session: new MacuseSession({ nativeClient, cwd }), calls, nativeClient };
 }
-const actionDefaults = { allowFocus: true, cwd: process.cwd() };
+const actionDefaults = { allowFocus: false, cwd: process.cwd() };
 const press = { type: "press", ref: "e2" };
 const pressRequest = { snapshotId: "s", action: press };
 
@@ -268,7 +268,6 @@ nodeTest(
       ...actionDefaults,
       windowId: 7,
       actions: [edit],
-      allowFocus: false,
     });
     assert.deepEqual(calls[2]?.params, { ...actionDefaults, ...mixed });
   },
@@ -308,7 +307,7 @@ nodeTest(
       },
     ];
     const batch = { windowId: 7, actions, timeoutMs: 1200 };
-    assert.deepEqual(validatedInput("macuse_act", batch), { ...batch, allowFocus: true });
+    assert.deepEqual(validatedInput("macuse_act", batch), { ...batch, allowFocus: false });
   },
 );
 
@@ -321,7 +320,7 @@ nodeTest("windowTitle selects a document independently of AX filters and wait pr
   assert.deepEqual(validatedInput("macuse_act", { ...act, action }), {
     ...act,
     actions: [action],
-    allowFocus: true,
+    allowFocus: false,
   });
   const wait = {
     ...target,
@@ -478,7 +477,7 @@ nodeTest("a wait snapshot targets later live refs without becoming a batch snaps
   for (const condition of [pinned, { kind: "anyOf", conditions: [present, pinned] }]) {
     const first = { ...wait, condition };
     const actions = [first, edit, wait];
-    assert.deepEqual(validatedInput("macuse_act", { actions }), { actions, allowFocus: true });
+    assert.deepEqual(validatedInput("macuse_act", { actions }), { actions, allowFocus: false });
     for (const invalid of [
       [edit, first],
       [wait, first],
@@ -518,7 +517,7 @@ nodeTest("invalid ordered reads and waits refuse the whole batch before dispatch
   }
   assert.deepEqual(calls, []);
   for (const actions of [[open, wait], [{ ...wait, condition: previous }]]) {
-    assert.deepEqual(validatedInput("macuse_act", { actions }), { actions, allowFocus: true });
+    assert.deepEqual(validatedInput("macuse_act", { actions }), { actions, allowFocus: false });
   }
 });
 
@@ -557,12 +556,12 @@ nodeTest("a pinned URL supplies a window only to later live refs", async () => {
     assert.match(result.error?.message ?? "", /actions\[1\]\.ref.*windowId/u);
     for (const target of [{ windowId: 42 }, { pid: 7 }, { app: "Fixture" }, { snapshotId: "s" }]) {
       const input = { ...target, actions };
-      assert.deepEqual(validatedInput("macuse_act", input), { ...input, allowFocus: true });
+      assert.deepEqual(validatedInput("macuse_act", input), { ...input, allowFocus: false });
     }
     const ordered = [down, open, up];
     assert.deepEqual(validatedInput("macuse_act", { actions: ordered }), {
       actions: ordered,
-      allowFocus: true,
+      allowFocus: false,
     });
   }
   assert.deepEqual(calls, []);
@@ -664,7 +663,7 @@ nodeTest("drag endpoints mix live refs, snapshot refs and coordinates independen
       ],
     },
   ]) {
-    assert.deepEqual(validatedInput("macuse_act", input), { ...input, allowFocus: true });
+    assert.deepEqual(validatedInput("macuse_act", input), { ...input, allowFocus: false });
   }
 });
 
@@ -695,7 +694,7 @@ nodeTest("within scopes AX refs and waits independently of the control match mod
     { type: "click", ref: { role: "AXButton", within: { ...within, role: "AXGroup" } } },
   ];
   const input = { snapshotId: "s", actions };
-  assert.deepEqual(validatedInput("macuse_act", input), { ...input, allowFocus: true });
+  assert.deepEqual(validatedInput("macuse_act", input), { ...input, allowFocus: false });
 });
 
 nodeTest("invalid scopes refuse standalone waits and whole batches before dispatch", async () => {
@@ -799,7 +798,7 @@ nodeTest("invalid live drag endpoints refuse the entire batch before dispatch", 
       assert.match(result.structuredContent.error?.message ?? "", /windowId/u);
     }
     const actions = [open, step];
-    assert.deepEqual(validatedInput("macuse_act", { actions }), { actions, allowFocus: true });
+    assert.deepEqual(validatedInput("macuse_act", { actions }), { actions, allowFocus: false });
   }
   assert.deepEqual(calls, []);
 });
@@ -896,7 +895,7 @@ nodeTest("OCR waits share window pins and preserve anyOf order", () => {
     assert.deepEqual(validatedInput("macuse_wait", input), input);
   }
   const actions = [pinned, composite, absent].map((condition) => ({ type: "wait", condition }));
-  assert.deepEqual(validatedInput("macuse_act", { actions }), { actions, allowFocus: true });
+  assert.deepEqual(validatedInput("macuse_act", { actions }), { actions, allowFocus: false });
 });
 
 nodeTest("OCR waits require a window and reject mixed AX and visual filters", async () => {
@@ -1043,6 +1042,19 @@ nodeTest("a queued read aborts before the active mutation finishes", async () =>
   );
 });
 
+nodeTest("macuse_act defaults to background and never retries focus_required", async () => {
+  const action = { type: "window_focus" };
+  const error = { code: "focus_required", message: "window_focus requires allowFocus." };
+  for (const options of [{}, { allowFocus: false }]) {
+    const { session, calls } = fixture({ isError: true, error, dispatched: false });
+    const result = await session.callTool("macuse_act", { windowId: 7, action, ...options });
+    assert.equal(assertStructured(result).error?.code, "focus_required");
+    assert.deepEqual(calls, [
+      { method: "act", params: { ...actionDefaults, windowId: 7, actions: [action] } },
+    ]);
+  }
+});
+
 nodeTest("new global and window actions dispatch without legacy options", async () => {
   const { session, calls } = fixture({});
   const global = [
@@ -1062,7 +1074,7 @@ nodeTest("new global and window actions dispatch without legacy options", async 
     { method: "act", params: { ...actionDefaults, actions: global } },
     {
       method: "act",
-      params: { ...actionDefaults, windowId: 7, actions: pinned, allowFocus: false },
+      params: { ...actionDefaults, windowId: 7, actions: pinned },
     },
   ]);
 });
@@ -1086,7 +1098,7 @@ nodeTest(
     );
     assert.deepEqual(calls[0]?.params, {
       cwd,
-      allowFocus: true,
+      allowFocus: false,
       actions: [
         { type: "open_file", path: join(cwd, "file") },
         { type: "clipboard_write", items: [{ fileURL: join(cwd, "item") }] },
@@ -1321,7 +1333,7 @@ nodeTest(
       ["macuse_list", {}],
       ["macuse_observe", { windowId: 7 }],
       ["macuse_act", { ...pressRequest, allowMutating: true, safetyNote: "  Press once.  " }],
-      ["macuse_act", { snapshotId: "s", actions: batch }],
+      ["macuse_act", { snapshotId: "s", actions: batch, allowFocus: true }],
       ["macuse_wait", { condition: { kind: "window_present" } }],
       ["macuse_reset", { restart: true }],
     ])) {
@@ -2623,7 +2635,7 @@ nodeTest("clipboard waits take an optional count without targeting a window", as
     { app: "Fixture", windowTitle: "Draft", actions: [wait, read] },
     { actions: [pin, wait, read] },
   ]) {
-    assert.deepEqual(validatedInput("macuse_act", input), { ...input, allowFocus: true });
+    assert.deepEqual(validatedInput("macuse_act", input), { ...input, allowFocus: false });
   }
   for (const input of [
     { actions: [wait, read] },
@@ -2999,7 +3011,7 @@ nodeTest(
         ],
       },
     ]) {
-      assert.deepEqual(validatedInput("macuse_act", input), { ...input, allowFocus: true });
+      assert.deepEqual(validatedInput("macuse_act", input), { ...input, allowFocus: false });
     }
   },
 );

@@ -48,7 +48,7 @@ Don't add required flags just to confirm an action or explain why it's needed. K
 
 ## Work on native apps
 
-- Prefer background AX actions, then window-targeted Quartz pointer events. Use focus or session delivery when required. Preserve `delivery` modes `"auto"`, `"background"` and `"session"`. `allowFocus` defaults to `true`; `false` requires strict background-only execution. Report `focusChanged` honestly. Never silently restore focus to hide a change.
+- Prefer background AX actions, then window-targeted Quartz pointer events. Preserve `delivery` modes `"auto"`, `"background"` and `"session"`. `allowFocus` defaults to `false` (strict background-only execution); pass `allowFocus: true` explicitly when focus fallback or session delivery is wanted. Report `focusChanged` honestly. Never silently restore focus to hide a change.
 - Start in `native/Discovery.swift` and `native/Accessibility.swift` for observation, `native/Input.swift` and `native/LiveActionRef.swift` for actions, or `native/Observer.swift` and `native/Wait.swift` for waits.
 - Launch `MacuseHelper.app` from its stable installed path so Screen Recording grants persist across builds. See `lib/helper-bundle.mjs` for launch and transport, `lib/helper-release.mjs` and `lib/helper-install.swift` for installation, and `lib/helper-build.mjs` for source builds.
 - `NativeClient` normally connects to the shared Unix-socket daemon. Isolated socket and stdio sessions are also supported. On `stop()` or idle, disconnect without killing other clients. `macuse_reset({ restart: true })` shuts down and relaunches the helper.
