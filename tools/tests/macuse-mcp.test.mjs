@@ -3,6 +3,7 @@ import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { focusGuidance } from "../../lib/tools.mjs";
 
 const mcpScript = fileURLToPath(new URL("../macuse-mcp.mjs", import.meta.url));
 
@@ -20,10 +21,9 @@ nodeTest("macuse-mcp publishes concise client-neutral instructions on initialize
       assert.fail("macuse-mcp server did not return instructions on initialize");
     }
     for (const expected of [
-      "default allowFocus: false",
+      focusGuidance,
       "focus_required",
-      "requested foreground input",
-      "automatic fallback",
+      "Never app_activate to restore focus",
       "launch_app",
       "activate: false",
       "args",
@@ -38,6 +38,9 @@ nodeTest("macuse-mcp publishes concise client-neutral instructions on initialize
       "page_upload",
       "25 MiB",
       "browsers[].pageEvalAvailable",
+      "Keep page actions on one pinned tab",
+      "Never switch tabs",
+      "reloading an extension in settings",
       "durationMs: 80-100",
       "ocr_present",
       "unknown_outcome",

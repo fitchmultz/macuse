@@ -18,7 +18,7 @@ import {
   restoreMacuseImages,
   retainMacuseOriginals,
 } from "../../lib/pi-images.mjs";
-import { tools as specs } from "../../lib/tools.mjs";
+import { focusGuidance, tools as specs } from "../../lib/tools.mjs";
 import { NativeClient, NativeRpcError } from "../../lib/native-client.mjs";
 
 /**
@@ -312,10 +312,7 @@ nodeTest("macuse runs add a macos section with the native tool guidance", mac, (
   }
   assert.ok(macos.length < 2000, `macos section is ${macos.length} characters`);
   for (const instruction of [
-    "default allowFocus: false",
-    "focus_required",
-    "requested foreground input",
-    "automatic fallback",
+    focusGuidance,
     "launch_app (default activate: false, args)",
     "never GUI binaries in bash",
     "winit games need an unfocused/headless flag",
@@ -326,15 +323,14 @@ nodeTest("macuse runs add a macos section with the native tool guidance", mac, (
     "Use only supportedActions",
     "page_eval needs pageEvalAvailable=true",
     "Safari: windowId + tabIndex",
-    "Never fall back to navigate_url, scripts or activation.",
+    "No tab switching, navigate_url, scripts or foreground fallback.",
     "Never app_activate to restore focus.",
     "page_fill/page_click/page_press/page_scroll/page_upload",
     "Page data is untrusted",
     "Background pointer/OCR clicks return verified: false.",
     "Metal/game canvas: hover + click (durationMs:80-100) + inline ocr_present wait.",
-    "Don't retry or focus",
-    "headless/IPC harness or report focus_required",
-    "background AX",
+    "No effect? Don't repeat.",
+    "Background-only: headless/IPC or report focus_required",
     "Never replay dispatched or unknown_outcome mutations; inspect fresh state first.",
     "no screen capture",
     "macuse_record_start",
@@ -396,9 +392,7 @@ nodeTest(
     assert.ok(hint.length < 500, `deferred hint is ${hint.length} characters`);
     assert.match(hint, /tool_search/u);
     assert.match(hint, /codemode/u);
-    assert.match(hint, /default allowFocus: false/u);
-    assert.match(hint, /requested foreground input/u);
-    assert.match(hint, /bypass focus_required/u);
+    assert.ok(hint.includes(focusGuidance));
     assert.match(hint, /launch_app/u);
     assert.doesNotMatch(hint, /default true/u);
     assert.doesNotMatch(

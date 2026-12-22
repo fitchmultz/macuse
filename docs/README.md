@@ -10,7 +10,7 @@
 
 ## Guide an agent
 
-The [Macuse skill](../skills/macuse/SKILL.md) explains how to target an app or a [signed-in browser tab](../skills/macuse/SKILL.md#signed-in-browser-tabs), keep working in the background and verify the result.
+The [Macuse skill](../skills/macuse/SKILL.md) explains how to work in the background, when to briefly bring an app forward and how to verify results in an app or a [signed-in browser tab](../skills/macuse/SKILL.md#signed-in-browser-tabs).
 
 ## Develop and release Macuse
 

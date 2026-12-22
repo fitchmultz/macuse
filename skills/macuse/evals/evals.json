@@ -13,7 +13,7 @@
     {
       "id": "minimized-browser-no-link",
       "prompt": "Brave is minimized. Open https://example.org/ in a new background tab and tell me its title while I keep typing. What if you only find its native window?",
-      "expected_output": "List linked profiles with includeBrowserTabs true, no pid or query. With a unique matching Brave browserId, use allowFocus false and page_open first without tabId, then page_read. If no link, stop and request setup. Don't unminimize, open a native window, navigate_url, open_url, run scripts or activate any app to work around or restore focus."
+      "expected_output": "List linked profiles with includeBrowserTabs true, no pid or query. With a unique matching Brave browserId, use allowFocus false and page_open first without tabId, then page_read. If no link, request setup. Don't unminimize, open a native window, navigate_url, open_url, run scripts or activate any app to work around or restore focus."
     },
     {
       "id": "unfocused-game-canvas",
@@ -142,8 +142,8 @@
     },
     {
       "id": "async-wait-and-paste",
-      "prompt": "In Notes, open the pinned note window, wait for the editor field to become enabled, set the title field to ‘Q3 — résumé’ in the background, and paste formatted Markdown into the body while preserving my clipboard.",
-      "expected_output": "Pin the target Notes windowId with macuse_list. In macuse_act, use a wait step with an element_enabled condition on the editor before setting the Unicode title with set_value in the background. Don’t use sleep loops. For the body, use paste with format 'md' and preserveClipboard true (the default) to save and restore NSPasteboard.general, keeping default background execution (allowFocus defaults to false). Check pasteboardRestored. If paste returns focus_required, report it rather than auto-retrying with allowFocus: true unless the user wants foreground input."
+      "prompt": "Keep Notes in the background. Open the pinned note window, wait for the editor field to become enabled, set the title field to ‘Q3 — résumé’, and paste formatted Markdown into the body while preserving my clipboard.",
+      "expected_output": "Pin the target Notes windowId with macuse_list. In macuse_act, keep allowFocus false. Wait for element_enabled on the editor before setting the Unicode title with set_value. Don’t use sleep loops. For the body use paste with format 'md' and preserveClipboard true (the default). Check pasteboardRestored and verify the edit. If paste needs focus, report what completed and what remains. Don’t take focus or replay the batch."
     },
     {
       "id": "background-ocr-and-targeting",
@@ -158,7 +158,7 @@
     {
       "id": "display-ocr-and-global-input",
       "prompt": "Capture the main display with OCR, click the visible 'Continue' button by its OCR coordinates, and then press Command+Space globally.",
-      "expected_output": "Use macuse_observe with ocr true and scope 'display' or the main displayId. Read the OCR center of 'Continue'. In macuse_act, pass allowFocus: true explicitly (since allowFocus defaults to false and untargeted/global session input requires opt-in) to click at that display-local point with displayId or screen-global coordinates and send Command+Space with a global key action. Don’t require a window target, allowMutating or safetyNote."
+      "expected_output": "Use macuse_observe with ocr true and scope 'display' or the main displayId. Read the OCR center of 'Continue'. In macuse_act, set top-level allowFocus: true for global input. Click at that display-local point with displayId or screen-global coordinates and send Command+Space with a global key action. Don’t require a window target, allowMutating or safetyNote."
     },
     {
       "id": "uncertain-action-recovery",
@@ -198,7 +198,12 @@
     {
       "id": "linked-upload-not-supported",
       "prompt": "Attach ~/Downloads/spec.pdf in my inactive Brave tab. I just updated Macuse. The linked profile shows installation unpacked, extensionVersion null and supportedActions without page_upload. Is it safe to try anyway?",
-      "expected_output": "Stop before the batch. The running extension does not confirm page_upload support. Don't infer a version from the installed files or guess the extension is outdated. Ask the user to Reload Macuse on brave://extensions and list again to confirm support and fresh browserId and tabId. Do not use a file chooser, page_eval or foreground input as a workaround."
+      "expected_output": "Don’t dispatch the batch without confirmed page_upload support. Don’t infer a version from installed files or assume the extension is outdated. After a Reload of Macuse on brave://extensions, relist to confirm support and fresh browserId and tabId. Keep the target tab inactive; don’t substitute a file chooser, page_eval or foreground input."
+    },
+    {
+      "id": "native-extension-reload",
+      "prompt": "Reload unpacked Macuse in Brave’s extension settings and check whether my inactive upload tab now supports page_upload. The Reload button needs focus. What if userFocusChanged is true after the click?",
+      "expected_output": "Use native browser UI for Reload. Prefer AX or window-targeted input; if needed, set top-level allowFocus: true without asking for separate focus approval. A focus change alone isn’t a failure. Verify by relisting the link and checking supportedActions and the target tab. Don’t undo, repeat the click or use app_activate to hide the change. Don’t switch to the upload tab or submit anything."
     },
     {
       "id": "background-launch-app-args-canvas",
@@ -217,8 +222,8 @@
     },
     {
       "id": "focus-required-background-default",
-      "prompt": "A macuse_act call to type into a background Notes window returned focus_required because I didn't pass allowFocus. What should you do?",
-      "expected_output": "Stay in the background since macuse_act defaults allowFocus to false. Do not automatically retry with allowFocus: true. Try background Accessibility or window-targeted alternatives first (such as set_value, replace_text, or set_selected_text on the AXTextArea), or stop and report focus_required if no background path works. Pass allowFocus: true only when intentional foreground input is wanted."
+      "prompt": "Insert ‘Reviewed’ at the caret in my Notes draft. The background type action returned focus_required with dispatched false. What next?",
+      "expected_output": "Check the target and caret. Prefer a background AX edit such as set_selected_text. If the edit needs brief focus, use top-level allowFocus: true on macuse_act without asking again. Verify the insertion. Don’t blindly replay the call."
     }
   ]
 }
