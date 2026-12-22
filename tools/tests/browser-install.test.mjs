@@ -19,6 +19,7 @@ import {
 import { join } from "node:path";
 import nodeTest from "node:test";
 import { promisify } from "node:util";
+import manifest from "../../browser/manifest.json" with { type: "json" };
 import { browserFiles, extensionIds } from "../../lib/browser-install.mjs";
 import { isObject } from "../../lib/guards.mjs";
 
@@ -34,7 +35,10 @@ const linkedRequest = `
     ? listBrowsers({}, signal)
     : sendBrowserStep("missing", "1", { type: "page_read" }, signal);
   await Promise.all([request(), request()]);
-  if (process.argv[2]) await copyFile(process.argv[2], "browser/icons/48.png");
+  if (process.argv[2]) {
+    await copyFile(process.argv[2], "browser/icons/48.png");
+    await copyFile(process.argv[3], "browser/manifest.json");
+  }
   await request();
 `;
 
@@ -53,21 +57,25 @@ async function checkout(home, revision) {
   await symlink(join(repo, "node_modules"), join(root, "node_modules"));
   /** @type {Map<string, Buffer>} */
   const files = new Map();
+  const version = `1.0.${revision}`;
   for (const file of [
     ...browserFiles.map((name) => `browser/${name}`),
     "tools/macuse-browser-host.mjs",
     "lib/browser-wire.mjs",
     "lib/guards.mjs",
   ]) {
+    if (file === "browser/manifest.json") {
+      await writeFile(join(root, file), JSON.stringify({ ...manifest, version }));
+      continue;
+    }
     const source = await readFile(join(repo, file));
-    const contents =
-      file.endsWith(".json") || file.endsWith(".png")
-        ? source
-        : Buffer.concat([source, Buffer.from(`\n// Revision ${revision}\n`)]);
+    const contents = file.endsWith(".png")
+      ? source
+      : Buffer.concat([source, Buffer.from(`\n// Revision ${revision}\n`)]);
     await writeFile(join(root, file), contents);
     files.set(file, contents);
   }
-  return { root, files };
+  return { root, files, version };
 }
 
 /** @param {string} support */
@@ -88,10 +96,6 @@ nodeTest(
     const home = await realpath(await mkdtemp("/tmp/Macuse's $home-"));
     t.after(() => rm(home, { recursive: true, force: true }));
     const env = { HOME: home, PATH: "" };
-    const manifest = /** @type {unknown} */ (
-      JSON.parse(await readFile(join(repo, "browser/manifest.json"), "utf8"))
-    );
-    assert.ok(isObject(manifest) && typeof manifest.key === "string");
     assert.deepEqual(manifest.background, { service_worker: "worker.js", type: "module" });
     assert.deepEqual(manifest.host_permissions, ["http://*/*", "https://*/*"]);
     assert.deepEqual(manifest.action, {
@@ -99,7 +103,7 @@ nodeTest(
       default_popup: "popup.html",
     });
     assert.ok(isObject(manifest.icons));
-    for (const size of [16, 32, 48, 128]) {
+    for (const size of /** @type {const} */ ([16, 32, 48, 128])) {
       const name = `icons/${size}.png`;
       assert.equal(manifest.icons[size], name);
       assert.ok(browserFiles.includes(name));
@@ -117,6 +121,15 @@ nodeTest(
     assert.deepEqual(extensionIds, [id, "nbjndgjgnjgibbdkofmeppjoakpfdjhl"]);
     const support = join(home, "Library/Application Support");
     const directory = join(support, "macuse");
+    /** @param {string} version */
+    async function checkManifest(version) {
+      const contents = await readFile(join(directory, "browser/manifest.json"), "utf8");
+      assert.deepEqual(JSON.parse(contents), {
+        ...manifest,
+        version,
+        background: { service_worker: `worker.js?v=${version}`, type: "module" },
+      });
+    }
     const launcher = join(directory, "macuse-browser-host");
     const links = join(directory, "links");
     const chromeHost = join(
@@ -124,7 +137,7 @@ nodeTest(
       "Google/Chrome/NativeMessagingHosts/com.fitchmultz.macuse.json",
     );
     for (const revision of [1, 2]) {
-      const { root, files } = await checkout(home, revision);
+      const { root, files, version } = await checkout(home, revision);
       const cli = join(root, "tools/macuse.mjs");
       const install = () => exec(process.execPath, [cli, "browser", "install"], { env });
       /** @param {"list" | "read"} action */
@@ -161,6 +174,7 @@ nodeTest(
         }
         await stat(chromeHost);
       }
+      await checkManifest(version);
       for (const [file, contents] of files) {
         assert.deepEqual(await readFile(join(directory, file)), contents, file);
       }
@@ -193,10 +207,14 @@ nodeTest(
             linkedRequest,
             "list",
             join(directory, "browser/icons/48.png"),
+            join(repo, "browser/manifest.json"),
           ],
           { cwd: root, env },
         );
         assert.equal(stderr.match(/could not update the browser integration/gu)?.length, 1);
+        await checkManifest(manifest.version);
+        const worker = join("macuse", "browser", "worker.js");
+        assert.deepEqual((await timestamps(support)).get(worker), installed.get(worker));
         assert.deepEqual(
           await readFile(join(directory, "lib/guards.mjs")),
           await readFile(join(root, "lib/guards.mjs")),
