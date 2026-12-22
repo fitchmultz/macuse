@@ -7,6 +7,7 @@ import { join } from "node:path";
 import nodeTest from "node:test";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import manifest from "../../browser/manifest.json" with { type: "json" };
+import { storeVersion } from "../../lib/browser-install.mjs";
 import { fromBrowser, linkDirectory, readFrames } from "../../lib/browser-wire.mjs";
 import { isObject } from "../../lib/guards.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
@@ -362,10 +363,18 @@ nodeTest("only a valid live version and a known channel establish skew", async (
   /** @type {Record<string, unknown>} */
   const capabilities = { supportedActions: ["page_press"], pageEvalAvailable: false };
   const { session } = await linkedSession(t, capabilities);
+  const parts = [...storeVersion.split("."), "0", "0", "0"].slice(0, 4);
+  const padded = parts.join(".");
+  const different = parts.with(3, parts[3] === "1" ? "0" : "1").join(".");
+  while (parts.at(-1) === "0") {
+    parts.pop();
+  }
+  const compact = parts.join(".");
   for (const [installation, version, extensionVersion, versionSkew] of /** @type {const} */ ([
-    ["store", "1.2", "1.2", false],
-    ["store", "1.2.0.0", "1.2.0.0", false],
-    ["store", "1.2.0.1", "1.2.0.1", true],
+    ["store", storeVersion, storeVersion, false],
+    ["store", compact, compact, false],
+    ["store", padded, padded, false],
+    ["store", different, different, true],
     ["store", "1.1.65535", "1.1.65535", true],
     ["store", "1", "1", true],
     ["unpacked", manifest.version, manifest.version, false],
@@ -397,7 +406,7 @@ nodeTest("only a valid live version and a known channel establish skew", async (
       ],
     });
   }
-  capabilities.extensionVersion = "1.2.0";
+  capabilities.extensionVersion = storeVersion;
   const missing = await session.callTool("macuse_act", { tabId, action: scroll });
   assert.equal(missing.structuredContent.error?.code, "unsupported_action");
   assert.doesNotMatch(
