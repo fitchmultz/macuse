@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import manifest from "../../browser/manifest.json" with { type: "json" };
 import { fromBrowser, linkDirectory, readFrames } from "../../lib/browser-wire.mjs";
 import { isObject } from "../../lib/guards.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
@@ -314,6 +315,7 @@ nodeTest(
     assert.deepEqual(inventory.structuredContent.browsers, [
       {
         ...capabilities,
+        versionSkew: true,
         browserId,
         browser: "Chrome",
         tabs: [],
@@ -326,6 +328,9 @@ nodeTest(
     assert.equal((await pressKey()).isError, false);
     const missing = await session.callTool("macuse_act", { browserId, actions: [open, scroll] });
     assert.match(missing.structuredContent.error?.message ?? "", /1\.1\.0.*page_scroll.*reload/iu);
+    assert.ok(
+      missing.structuredContent.error?.message.includes(`expected ${manifest.version}`) === true,
+    );
     capabilities.extensionVersion = "9.0";
     const denied = await session.callTool("macuse_act", { browserId, tabId, action: evaluate });
     assert.match(denied.structuredContent.error?.message ?? "", /Allow User Scripts/u);
@@ -352,3 +357,51 @@ nodeTest(
     );
   },
 );
+
+nodeTest("only a valid live version and a known channel establish skew", async (t) => {
+  /** @type {Record<string, unknown>} */
+  const capabilities = { supportedActions: ["page_press"], pageEvalAvailable: false };
+  const { session } = await linkedSession(t, capabilities);
+  for (const [installation, version, extensionVersion, versionSkew] of /** @type {const} */ ([
+    ["store", "1.2", "1.2", false],
+    ["store", "1.2.0.0", "1.2.0.0", false],
+    ["store", "1.2.0.1", "1.2.0.1", true],
+    ["store", "1.1.65535", "1.1.65535", true],
+    ["store", "1", "1", true],
+    ["unpacked", manifest.version, manifest.version, false],
+    ["unpacked", "2.0", "2.0", true],
+    [undefined, "2.0", "2.0", null],
+    ["store", undefined, null, null],
+    ["unpacked", 1.2, null, null],
+    ["store", "01.2.0", null, null],
+    ["store", "1.65536", null, null],
+    ["store", "0.0", null, null],
+    ["store", "1.2.3.4.5", null, null],
+    ["store", "1..0", null, null],
+    ["store", "1.2-untrusted", null, null],
+  ])) {
+    Object.assign(capabilities, { installation, extensionVersion: version });
+    const reply = await session.callTool("macuse_list", {
+      includeBrowserTabs: true,
+      includeWindows: false,
+      includeApps: false,
+    });
+    assert.partialDeepStrictEqual(reply.structuredContent, {
+      browsers: [
+        {
+          extensionVersion,
+          versionSkew,
+          installation: installation ?? "unknown",
+          supportedActions: ["page_press"],
+        },
+      ],
+    });
+  }
+  capabilities.extensionVersion = "1.2.0";
+  const missing = await session.callTool("macuse_act", { tabId, action: scroll });
+  assert.equal(missing.structuredContent.error?.code, "unsupported_action");
+  assert.doesNotMatch(
+    missing.structuredContent.error.message,
+    /mismatch|outdated|expected|older/iu,
+  );
+});

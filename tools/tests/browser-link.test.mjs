@@ -25,6 +25,7 @@ const click = { type: "page_click", target: { name: "☀️" } };
 const signal = () => AbortSignal.timeout(5_000);
 const legacy = {
   extensionVersion: null,
+  versionSkew: null,
   installation: "unknown",
   supportedActions: [
     "page_open",
@@ -151,6 +152,7 @@ nodeTest(
           pageEvalAvailable: false,
           tabs: [tab],
           extensionVersion: null,
+          versionSkew: null,
           installation: "unknown",
           supportedActions: pageActionNames.filter((name) => name !== "page_eval"),
         },
