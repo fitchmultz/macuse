@@ -491,7 +491,7 @@ nodeTest(
   },
 );
 
-nodeTest("same-URL navigation distinguishes a missing document from an unknown one", async (t) => {
+nodeTest("navigation distinguishes a missing document from a resumed or unknown one", async (t) => {
   t.after(() => {
     Reflect.deleteProperty(globalThis, "chrome");
   });
@@ -509,10 +509,17 @@ nodeTest("same-URL navigation distinguishes a missing document from an unknown o
     ["frozen-unchanged", { frozen: true }, false],
     ["frozen-recovered", { frozen: true }, true],
     ["frozen-next", { frozen: true }, true],
+    ["frozen-resumed", { frozen: true }, false],
+    ["frozen-fragment", { frozen: true }, true],
   ])) {
     const initial = { ...original, ...state };
     const suspended = "discarded" in state || "frozen" in state;
-    const url = id === "frozen-next" ? "https://next.example/" : original.url;
+    let url = original.url;
+    if (id === "frozen-next" || id === "frozen-resumed") {
+      url = "https://next.example/";
+    } else if (id === "frozen-fragment") {
+      url = `${original.url}#target`;
+    }
     fx.tabMap.set(8, initial);
     const execute = t.mock.fn(() => {
       if (fx.tabMap.get(8) === initial) {
@@ -523,7 +530,8 @@ nodeTest("same-URL navigation distinguishes a missing document from an unknown o
           id === "no-probe" ? "Cannot find context" : "Frame with ID 0 is showing error page",
         );
       }
-      const timeOrigin = performance.timeOrigin + (id === "frozen-recovered" ? 101 : 99);
+      const fresh = id === "frozen-recovered" || id === "frozen-next";
+      const timeOrigin = performance.timeOrigin + (fresh ? 101 : 99);
       if (id === "frozen-recovered") {
         const refrozen = { ...original, frozen: true };
         fx.tabMap.set(8, refrozen);
@@ -551,7 +559,14 @@ nodeTest("same-URL navigation distinguishes a missing document from an unknown o
       assert.equal(execute.mock.callCount(), 0, id);
     }
     if (id !== "error-no-content") {
-      const current = { ...original, url, status: "loading", frozen: false, discarded: false };
+      // A resumed page can change its own URL even if the request returned 204.
+      const current = {
+        ...original,
+        url: id === "frozen-resumed" ? `${original.url}resumed` : url,
+        status: "loading",
+        frozen: false,
+        discarded: false,
+      };
       fx.tabMap.set(8, current);
       fx.onUpdated.fire(
         8,

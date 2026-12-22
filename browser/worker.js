@@ -353,11 +353,15 @@ function navigationVerdict(probe, tab, { step, previousURL, previous }) {
     return;
   }
   const ready = { ...transportTab(tab), verified: true };
-  if (tab.url === previousURL) {
-    return replacedDocument(probe, previous) ? ready : undefined;
+  if (replacedDocument(probe, previous)) {
+    return ready;
   }
-  if (previous?.id !== undefined && probe.documentId === previous.id) {
-    // Only an intentional fragment change may keep the original document.
+  if (tab.url === previousURL) {
+    return;
+  }
+  const { frozenAt, id } = previous ?? {};
+  if (frozenAt !== undefined || (id !== undefined && probe.documentId === id)) {
+    // A resumed document may change its own URL without a new navigation.
     return fragmentChange(tab, previousURL, step.url) ? ready : undefined;
   }
   return ready;
