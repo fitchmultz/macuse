@@ -28,6 +28,7 @@ nodeTest("macuse-mcp publishes concise client-neutral instructions on initialize
       "activate: false",
       "args",
       "macuse_list({ includeBrowserTabs: true, includeWindows: false, includeApps: false })",
+      "browsers[].supportedActions",
       "page_open",
       "page_read",
       "page_click",

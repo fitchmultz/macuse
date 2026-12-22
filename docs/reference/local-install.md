@@ -31,7 +31,10 @@ pi
 ```
 
 - **Mac apps:** The next native request updates the helper if needed. `/macuse-status` shows this Pi session’s connection without starting the helper. An idle session is normal before first use.
-- **Linked Chrome or Brave profiles:** The next time Macuse looks for linked tabs or uses one, it refreshes the installed browser files. You don’t need to link the profile again. To apply an extension change immediately in an open profile, click **Reload** on the Macuse card on its extensions page after the files refresh.
+- **Chrome Web Store:** The browser [updates the extension automatically](https://developer.chrome.com/docs/extensions/develop/concepts/extensions-update-lifecycle) after a release is published. Updating Macuse in Pi doesn’t update the Store extension. If an update is pending, restart the browser when convenient.
+- **Unpacked Chrome or Brave extension:** List linked tabs to refresh the files on disk, then click **Reload** on the Macuse card at `chrome://extensions` or `brave://extensions` in that profile. You don’t need to link it again.
+
+[List tabs again](#check-browser-tabs-from-the-cli) to check what the running extension supports. New files on disk don’t mean an open profile has loaded them.
 
 Pi, Antigravity, the CLI and MCP clients share `~/Library/Application Support/macuse/MacuseHelper.app` and its permissions. To use a different installation folder, set `MACUSE_HELPER_DIR` in the client’s environment.
 
@@ -63,7 +66,7 @@ Macuse uses the sign-in you already have in your browser. You don’t need to co
 
 > Find the example.org tab in my linked profiles and tell me its title. Don’t switch tabs.
 
-If the tab is missing, check that Macuse is enabled in the intended profile, click **Reload** on its extensions page and ask again. If Macuse finds the tab but can’t read it, check **Macuse → Details → Site access** for that site.
+If the tab is missing, check that Macuse is enabled in the intended profile and ask again. If Macuse finds the tab but can’t read it, check **Macuse → Details → Site access** for that site.
 
 Built-in reads, waits and form actions work without Apple Events or user scripts. Only custom `page_eval` expressions need **Macuse → Details → Allow User Scripts** on [Chrome 138 and later](https://developer.chrome.com/docs/extensions/reference/api/userScripts). Chrome 135–137 uses Developer mode for this; earlier versions lack `userScripts.execute`.
 
@@ -169,6 +172,10 @@ node tools/macuse.mjs call macuse_list '{"includeBrowserTabs":true,"includeWindo
 ```
 
 Replace `example.org` with part of a tab’s title or URL, or omit `query` to list all linked tabs. In `structuredContent.browsers[]`, pair `browserId` with the matching `tabs[].tabId`. List again after reconnecting: `browserId` identifies a connection, not a permanent profile. Only linked profiles support `page_open` (opens an inactive tab), `page_navigate` and `page_close` (inactive tabs only).
+
+Check that profile’s `supportedActions` before batching steps, especially `page_scroll`, `page_press` and `page_upload`. A site can upload attached files immediately. If support is missing or unconfirmed, Macuse returns `unsupported_action` before any step runs.
+
+`extensionVersion` identifies the running extension when reported. `null` means unknown, not necessarily outdated. If a built-in action is missing, check `installation` (`store`, `unpacked` or `unknown`), [update the right edition](#helper-installation-and-updates) and list again. If the edition is unknown, check the profile’s extensions page. Custom `page_eval` requires `pageEvalAvailable: true` on an unpacked install.
 
 For **Apple Events**, discover the window first. Replace the sample numbers in the second command with `windows[].windowId` and that window’s `browser.tabs[].index` from the first result. Safari’s index starts at one. For Chromium, prefer the scripted `tabId` instead of `tabIndex`.
 
