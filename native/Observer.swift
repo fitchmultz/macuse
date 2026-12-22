@@ -46,14 +46,15 @@ let treeChanges = AXWake.treeChanges
     ]
   private let (events, continuation) = AsyncStream<Void>.makeStream(
     bufferingPolicy: .bufferingNewest(1))
-  private var observers = [pid_t: AXObserver]()
-  private var requested = Set<AXWatch>(), installed = Set<AXWatch>()
+  private let subscriptions = AXSubscriptions()
   private var workspaceTokens = [NSObjectProtocol](), workspacePID: pid_t?
   private var timer: Task<Void, Never>?
   private var invalidated = false
+  var onNotification: ((AXUIElement, String) -> Void)?
+  var onActivation: ((NSRunningApplication) -> Void)?
   private(set) var revision: UInt64 = 0
   private(set) var lastAXChange: ContinuousClock.Instant?
-  var hasInstalledWatches: Bool { !installed.isEmpty }
+  var hasInstalledWatches: Bool { subscriptions.hasInstalledWatches }
 
   func signal(axChange: Bool = true) {
     guard !invalidated else { return }
@@ -62,15 +63,28 @@ let treeChanges = AXWake.treeChanges
     continuation.yield(())
   }
 
+  @discardableResult func setWatches(_ watches: [AXWatch]) -> Bool {
+    !invalidated && subscriptions.setWatches(watches, wake: self)
+  }
+}
+
+/// Mutate from one executor. Registration can involve IPC; callbacks always run on main.
+final class AXSubscriptions {
+  private var observers = [pid_t: AXObserver]()
+  private var requested = Set<AXWatch>(), installed = Set<AXWatch>()
+  var hasInstalledWatches: Bool { !installed.isEmpty }
+
   private func observer(for pid: pid_t) -> AXObserver? {
     if let existing = observers[pid] { return existing }
     var observer: AXObserver?
     let rc = AXObserverCreate(
       pid,
-      { _, _, _, context in
+      { _, element, notification, context in
         guard let context else { return }
         MainActor.assumeIsolated {
-          Unmanaged<AXWake>.fromOpaque(context).takeUnretainedValue().signal()
+          let wake = Unmanaged<AXWake>.fromOpaque(context).takeUnretainedValue()
+          wake.onNotification?(element, notification as String)
+          wake.signal()
         }
       }, &observer)
     guard rc == .success, let observer else { return nil }
@@ -79,8 +93,8 @@ let treeChanges = AXWake.treeChanges
     return observer
   }
 
-  @discardableResult func setWatches(_ watches: [AXWatch]) -> Bool {
-    guard !invalidated, !Task.isCancelled || watches.isEmpty else { return false }
+  @discardableResult func setWatches(_ watches: [AXWatch], wake: AXWake) -> Bool {
+    guard !Task.isCancelled || watches.isEmpty else { return false }
     let desired = Set(watches)
     if !desired.isEmpty && desired == requested && Set(observers.keys) == Set(desired.map(\.pid)) { return false }
     for watch in installed.subtracting(desired) {
@@ -104,7 +118,7 @@ let treeChanges = AXWake.treeChanges
       }
       let rc = AXObserverAddNotification(
         observer, watch.element, watch.notification as CFString,
-        Unmanaged.passUnretained(self).toOpaque())
+        Unmanaged.passUnretained(wake).toOpaque())
       if rc == .cannotComplete {
         unavailable.insert(watch.pid)
         continue
@@ -117,7 +131,9 @@ let treeChanges = AXWake.treeChanges
     }
     return added
   }
+}
 
+extension AXWake {
   @discardableResult func watchWorkspaceLifecycle(pid: pid_t?) -> Bool {
     guard !invalidated else { return false }
     let changed = workspacePID != pid
@@ -135,10 +151,12 @@ let treeChanges = AXWake.treeChanges
     for name in appNotifications {
       workspaceTokens.append(
         center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
-          let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?
-            .processIdentifier
+          let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
           MainActor.assumeIsolated {
-            guard let self, self.workspacePID == nil || self.workspacePID == pid else { return }
+            guard let self, self.workspacePID == nil || self.workspacePID == app?.processIdentifier else { return }
+            if name == NSWorkspace.didActivateApplicationNotification, let app {
+              self.onActivation?(app)
+            }
             self.signal(axChange: false)
           }
         })
@@ -202,7 +220,7 @@ let treeChanges = AXWake.treeChanges
       if now >= min(end, deadline) {
         let elapsed = start.duration(to: now).components
         let reason =
-          installed.isEmpty && lastAXChange == nil
+          !hasInstalledWatches && lastAXChange == nil
           ? "timer_only" : (end > deadline ? "deadline" : "quiet")
         return [
           "elapsedMs": elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000,
@@ -218,6 +236,8 @@ let treeChanges = AXWake.treeChanges
     guard !invalidated else { return }
     setWatches([])
     stopWatchingWorkspace()
+    onActivation = nil
+    onNotification = nil
     invalidated = true
     timer?.cancel()
     continuation.finish()

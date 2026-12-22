@@ -201,8 +201,9 @@ final class RPCQueue: @unchecked Sendable {
 
   func enqueue(id: String, request: RPCRequest, run: @escaping @MainActor () async -> Void) {
     let isWait = request.method == "wait"
+    let tracing = request.method == "focus_next"
     let read = request.isRead
-    let exclusive = !read && !isWait
+    let exclusive = !read && !isWait && !tracing
     barrier.lock.withLock {
       let token = UUID()
       let localWriter = sessionWriter
@@ -216,8 +217,9 @@ final class RPCQueue: @unchecked Sendable {
             if !exclusive { sessionReads[token] = nil }
           }
         }
-        await localWriter?.value
-        if isWait {
+        // Focus observations run alongside actions, including ones on this connection.
+        if !tracing { await localWriter?.value }
+        if isWait || tracing {
           await run()
         } else if read {
           await barrier.withSharedRead { await run() }
@@ -230,7 +232,7 @@ final class RPCQueue: @unchecked Sendable {
       if exclusive {
         sessionWriter = task
         sessionReads.removeAll()
-      } else {
+      } else if !tracing {
         sessionReads[token] = task
       }
     }

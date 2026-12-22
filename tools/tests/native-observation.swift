@@ -16,6 +16,7 @@ import Carbon.HIToolbox
     try checkListQuery()
     try checkInactiveWindowHandles()
     checkFocusSampling()
+    checkFocusTrace()
     checkAXLines()
     try await checkTableRows()
     try checkElementProcessPins()
@@ -797,6 +798,53 @@ import Carbon.HIToolbox
     precondition(created.count == 1 && created[0].0 == a && created[0].1.id == 3)
     handles.forget(a)
     precondition(absent([entry(3)], process: birth))
+  }
+
+  private static func checkFocusTrace() {
+    let first = AXUIElementCreateApplication(1001), second = AXUIElementCreateApplication(1002)
+    let field = FocusTarget(pid: 1, app: "Editor", windowId: 7, role: kAXTextFieldRole)
+    let sheet = FocusTarget(pid: 2, app: "Browser", windowId: 8, role: kAXSheetRole)
+    let empty = FocusTarget()
+    func focus(_ element: AXUIElement?) -> FocusState {
+      FocusState(pid: 1, app: "Editor", window: 7, recipient: element, target: nil, targetWindow: nil)
+    }
+    let at = Date(timeIntervalSince1970: 1.125)
+    var log = FocusLog()
+    let initial = log.sample(focus(first), keyboard: field, pointer: empty, at: at)!
+    precondition(initial["event"] as? String == "initial" && initial["source"] as? String == "focus")
+    precondition(initial["at"] as? String == "1970-01-01T00:00:01.125Z")
+    precondition((initial["keyboard"] as? Object)?["recipient"] as? Int == 1)
+    precondition((initial["pointer"] as? Object)?.values.allSatisfy { $0 is NSNull } == true)
+    precondition(log.sample(focus(AXUIElementCreateApplication(1001)), keyboard: field, pointer: empty) == nil)
+
+    // A queued activation and sheet can belong to another app than the later sample.
+    let activated = FocusNotice(activated: FocusTarget(pid: 2, app: "Browser"), at: at)
+      .row { _ in preconditionFailure("Activation should not query AX") }
+    precondition(activated["event"] as? String == "activated")
+    let notice = FocusNotice(kAXSheetCreatedNotification, element: second, at: at)!
+    let changed = notice.row { el in
+      precondition(CFEqual(el, second))
+      return sheet
+    }
+    for row in [activated, changed] {
+      precondition(Set(row.keys) == ["source", "at", "event", "changed"])
+      precondition(row["at"] as? String == initial["at"] as? String)
+      precondition((row["changed"] as? Object)?["pid"] as? pid_t == 2)
+    }
+    precondition((changed["changed"] as? Object)?["role"] as? String == kAXSheetRole)
+    precondition(FocusNotice(kAXWindowCreatedNotification, element: second) != nil)
+    precondition(FocusNotice("AXCustomNotification", element: second) == nil)
+    precondition(FocusTarget(role: "AXCustomRole").json["role"] is NSNull)
+
+    let hovered = log.sample(focus(first), keyboard: field, pointer: sheet)!
+    precondition((hovered["keyboard"] as? Object)?["recipient"] as? Int == 1)
+    let moved = log.sample(focus(second), keyboard: field, pointer: sheet)!
+    precondition(moved["event"] as? String == "sample" && moved["changed"] == nil)
+    precondition((moved["keyboard"] as? Object)?["recipient"] as? Int == 2)
+    precondition(log.sample(focus(second), keyboard: field, pointer: sheet) == nil)
+    let missing = log.sample(focus(nil), keyboard: empty, pointer: empty)!
+    precondition((missing["keyboard"] as? Object)?.values.allSatisfy { $0 is NSNull } == true)
+    precondition(JSONSerialization.isValidJSONObject([initial, activated, changed, hovered, moved, missing]))
   }
 
   private static func checkFocusSampling() {

@@ -644,6 +644,15 @@ private func windowInventory(
     }
   case "wait":
     return try await waitFor(params, store, barrier: session.barrier)
+  case "focus_next":
+    let trace = session.focus ?? FocusTrace()
+    session.focus = trace
+    do { return try await trace.next() }
+    catch is CancellationError {
+      session.focus = nil
+      await trace.invalidate()
+      throw CancellationError()
+    }
   case "record_start":
     let duration = try params.int("maxDurationSec", 1800)
     guard (1...86_400).contains(duration) else {
@@ -686,6 +695,7 @@ private func disconnectAndExit() -> Never {
 /// searched for delimiters, even when a request spans many reads.
 private final class RPCSession: @unchecked Sendable {
   let store = SnapshotStore()
+  @MainActor var focus: FocusTrace?
   let info: Object
   let recording = WorkflowRecorder.Session()
   var barrier: RPCQueue.Barrier { requests.barrier }
@@ -724,6 +734,7 @@ private final class RPCSession: @unchecked Sendable {
       writer.close()
       Task { @MainActor in
         for task in tasks { await task.value }
+        await focus?.invalidate()
         _ = store.clear()
         daemon.disconnected(recording)
       }
