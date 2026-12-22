@@ -1,25 +1,56 @@
-// Opt-in only: node tools/validate-browser-live.mjs --browser-id <dedicated test link>
+// Opt-in only: node tools/validate-browser-live.mjs [--browser-id <dedicated test link>]
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
+import { mkdtempDisposable, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { parseArgs } from "node:util";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buffer } from "node:stream/consumers";
+import { isDeepStrictEqual, parseArgs } from "node:util";
+import { pageActions } from "../lib/browser-actions.mjs";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { MacuseSession } from "../lib/macuse-session.mjs";
 
 // Observe the page's own events, independently of the extension's isolated world.
+// A control can become the DOM activeElement without the tab getting keyboard focus.
 const monitor = `<script>
   function record(event) {
     const log = top.document.getElementById("events");
-    if (!document.hidden || document.activeElement !== document.body) log.append(" focus!");
+    if (!document.hidden || document.hasFocus()) log.append(" focus!");
     log.append(" " + event);
   }
   document.addEventListener("visibilitychange", () => record("visibility!"));
-  document.addEventListener("focusin", () => record("focusin!"));
+  window.addEventListener("focus", () => record("focus!"));
 </script>`;
 
 const longText = "Report".repeat(1100);
 const secondText = "Second".repeat(1100);
 const pages = new Map([
+  [
+    "/capabilities",
+    `<!doctype html><title>Macuse capabilities</title>
+    <body style="min-height: calc(100vh + 1000px)">
+    <pre id="events">ready</pre>
+    ${monitor}
+    <button id="canary" onclick="record('unexpected-click!')">Batch canary</button>
+    <button id="measure" onclick="record('scroll:' + Math.round(window.scrollY))">Read offset</button>
+    <input id="key" aria-label="Key listener">
+    <input id="upload" type="file">
+    <script>
+      record("loaded");
+      const key = document.getElementById("key");
+      for (const type of ["keydown", "keyup"]) {
+        key.addEventListener(type, event => record(type + ":" + event.key));
+      }
+      document.getElementById("upload").addEventListener("change", async event => {
+        const [file] = event.target.files;
+        const reply = await fetch("/upload/" + file.name, { method: "POST", body: file });
+        record((reply.ok ? "received:" : "mismatch:") + file.name);
+      });
+    </script>`,
+  ],
   [
     "/",
     `<!doctype html><title>Macuse controls</title>
@@ -255,45 +286,223 @@ async function checkControls(act, url) {
   );
 }
 
-/** @param {MacuseSession} session @param {string} browserId @param {string} url */
-async function validate(session, browserId, url) {
-  const { structuredContent: opened } = await session.callTool("macuse_act", {
-    browserId,
-    action: { type: "page_open", url },
+function frontmostPid() {
+  const pid = Number(
+    execFileSync("/usr/bin/osascript", [
+      "-l",
+      "JavaScript",
+      "-e",
+      'ObjC.import("AppKit"); $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier',
+    ]),
+  );
+  assert.ok(Number.isInteger(pid) && pid > 0, "Could not check the frontmost macOS app");
+  return pid;
+}
+
+/** @param {MacuseSession} session @param {string} [requested] */
+async function profile(session, requested) {
+  const { structuredContent: result } = await session.callTool("macuse_list", {
+    includeBrowserTabs: true,
+    includeWindows: false,
+    includeApps: false,
   });
-  assert.equal(opened.isError, false, opened.error?.message);
-  const { tabId } = opened;
-  assert.ok(typeof tabId === "string" && tabId.length > 0);
-  const act = inTab(session, browserId, tabId);
-  try {
-    unchanged(opened);
-    await checkControls(act, url);
-  } finally {
-    await act({ type: "page_close" });
+  assert.equal(result.isError, false, result.error?.message);
+  const browsers = items(result.browsers);
+  assert.ok(browsers.length > 0, "No linked browser available");
+  assert.ok(requested !== undefined || browsers.length === 1, "Choose a profile with --browser-id");
+  const found = browsers.find((item) => requested === undefined || item.browserId === requested);
+  assert.ok(found, "Requested browser is not linked");
+  const { browserId, extensionVersion, installation, pageEvalAvailable, supportedActions } = found;
+  assert.ok(typeof browserId === "string" && browserId !== "");
+  assert.ok(extensionVersion === null || typeof extensionVersion === "string");
+  assert.ok(installation === "store" || installation === "unpacked" || installation === "unknown");
+  assert.ok(
+    isUnknownArray(supportedActions) && supportedActions.every((s) => typeof s === "string"),
+  );
+  return {
+    browserId,
+    extensionVersion,
+    installation,
+    pageEvalAvailable,
+    supported: new Set(supportedActions),
+    tabs: items(found.tabs),
+  };
+}
+
+/** @typedef {Awaited<ReturnType<typeof profile>>} Profile */
+/** @param {Profile} browser */
+function checkAdvertisement({ supported, installation, pageEvalAvailable }) {
+  assert.ok(pageEvalAvailable === undefined || typeof pageEvalAvailable === "boolean");
+  assert.ok(supported.has("page_eval") === (pageEvalAvailable === true));
+  if (installation === "store") {
+    assert.equal(supported.has("page_eval"), false, "Store extension advertised custom scripts");
+  }
+  for (const { title } of pageActions) {
+    assert.ok(typeof title === "string");
+    if (!["page_scroll", "page_press", "page_upload", "page_eval"].includes(title)) {
+      assert.ok(supported.has(title), `Missing original action: ${title}`);
+    }
   }
 }
 
-const { values } = parseArgs({ options: { "browser-id": { type: "string" } } });
-const browserId = values["browser-id"]?.trim();
-assert.ok(
-  browserId !== undefined && browserId !== "",
-  "Pass --browser-id from a dedicated test browser",
-);
-await using server = createServer((request, response) => {
-  const html = pages.get(request.url ?? "");
-  response.writeHead(html === undefined ? 404 : 200, {
-    "Content-Type": "text/html; charset=utf-8",
+/** @param {Profile} browser */
+function selected({ tabs }) {
+  const active = tabs.filter((tab) => tab.selected === true);
+  assert.ok(active.length > 0, "No selected tab to check");
+  return new Map(active.map((tab) => [tab.browserWindowId, tab.tabId]));
+}
+
+/** @param {MacuseSession} session @param {Profile} browser @param {string} tabId */
+function probeInTab(session, { browserId, supported }, tabId) {
+  const act = inTab(session, browserId, tabId);
+  /** @param {string} type @param {Record<string, unknown>} fields */
+  return async (type, fields) => {
+    const action = { type, ...fields };
+    if (supported.has(type)) {
+      return act(action);
+    }
+    const { structuredContent: result } = await session.callTool("macuse_act", {
+      browserId,
+      tabId,
+      actions: [{ type: "page_click", target: { css: "#canary" } }, action],
+    });
+    assert.equal(result.isError, true, type);
+    assert.equal(result.error?.code, "unsupported_action", type);
+    assert.equal(result.dispatched, false);
+    assert.equal(result.outcome, "not_dispatched");
+    assert.equal(result.completedCount, 0);
+    assert.equal(result.steps.length, 0);
+    assert.equal(result.browserFocusChanged, null);
+    assert.equal(result.browserTabChanged, null);
+    return null;
+  };
+}
+
+/** @param {ReturnType<typeof inTab>} act @param {ReturnType<typeof probeInTab>} probe @param {Map<string, Buffer>} files */
+async function checkCapabilities(act, probe, files) {
+  const expected = ["ready", "loaded"];
+  const scroll = await probe("page_scroll", { to: "top", dy: 320 });
+  if (scroll !== null) {
+    assert.equal(scroll.scrollY, 320);
+    // Hidden pages can defer scroll events. Sample the viewport from the page itself.
+    await act({ type: "page_click", target: { css: "#measure" } });
+    expected.push("scroll:320");
+  }
+  const press = await probe("page_press", { key: "ArrowDown", target: { css: "#key" } });
+  if (press !== null) {
+    expected.push("keydown:ArrowDown", "keyup:ArrowDown");
+  }
+  await using dir = await mkdtempDisposable(join(tmpdir(), "macuse-upload-"));
+  for (const [name, bytes] of files) {
+    const path = join(dir.path, name);
+    await writeFile(path, bytes);
+    const upload = await probe("page_upload", { target: { css: "#upload" }, path });
+    if (upload !== null) {
+      assert.equal(upload.verified, true);
+      await act({ type: "page_wait", text: name });
+      expected.push(`received:${name}`);
+    }
+  }
+  const evaluation = await probe("page_eval", { expression: "Promise.resolve(document.title)" });
+  if (evaluation !== null) {
+    assert.equal(evaluation.result, "Macuse capabilities");
+  }
+  const log = await act({ type: "page_read", format: "text", css: "#events" });
+  assert.equal(log.text, expected.join(" "));
+}
+
+/** @param {MacuseSession} session @param {Profile} browser @param {string} url @param {Map<string, Buffer>} files */
+async function validate(session, browser, url, files) {
+  const { browserId } = browser;
+  const before = selected(browser);
+  const { structuredContent: opened } = await session.callTool("macuse_act", {
+    browserId,
+    action: { type: "page_open", url: `${url}capabilities` },
   });
-  response.end(html);
-});
-server.listen(0, "127.0.0.1");
-await once(server, "listening");
-const address = server.address();
-assert.ok(address !== null && typeof address !== "string");
-const session = new MacuseSession();
-try {
-  await validate(session, browserId, `http://127.0.0.1:${address.port}/`);
-  console.log("Macuse inactive browser controls, events, pagination, refs and frames passed.");
-} finally {
-  await session.stop();
+  const { tabId } = opened;
+  assert.ok(typeof tabId === "string" && tabId.length > 0, opened.error?.message);
+  assert.ok(!browser.tabs.some((tab) => tab.tabId === tabId), "Expected a new fixture tab");
+  const act = inTab(session, browserId, tabId);
+  try {
+    assert.equal(opened.isError, false, opened.error?.message);
+    unchanged(opened);
+    assert.equal(opened.steps[0]?.url, `${url}capabilities`);
+    await checkCapabilities(act, probeInTab(session, browser, tabId), files);
+    await act({ type: "page_navigate", url });
+    await checkControls(act, url);
+  } finally {
+    const current = await profile(session, browserId);
+    const fixture = current.tabs.find((tab) => tab.tabId === tabId);
+    assert.ok(
+      fixture?.selected === false && typeof fixture.url === "string" && fixture.url.startsWith(url),
+      "Fixture tab no longer inactive or on the loopback server; not closing it",
+    );
+    await act({ type: "page_close" });
+  }
+  const after = await profile(session, browserId);
+  assert.ok(!after.tabs.some((tab) => tab.tabId === tabId), "Fixture tab still open");
+  assert.ok(isDeepStrictEqual(selected(after), before), "Selected tabs changed");
+}
+
+/** @param {Map<string, Buffer>} files @param {string[]} received */
+function fixtureServer(files, received) {
+  return createServer((request, response) => {
+    const path = request.url ?? "";
+    if (request.method === "POST" && path.startsWith("/upload/")) {
+      const name = path.slice("/upload/".length);
+      const expected = files.get(name);
+      if (expected === undefined || request.headers["content-length"] !== String(expected.length)) {
+        response.writeHead(400).end();
+        return;
+      }
+      void buffer(request).then(
+        (body) => {
+          const exact = body.equals(expected);
+          if (exact) {
+            received.push(name);
+          }
+          response.writeHead(exact ? 204 : 400).end();
+        },
+        () => response.destroy(),
+      );
+      return;
+    }
+    const html = pages.get(path);
+    response.writeHead(html === undefined ? 404 : 200, {
+      "Content-Type": "text/html; charset=utf-8",
+    });
+    response.end(html);
+  });
+}
+
+if (import.meta.main) {
+  const { values } = parseArgs({ options: { "browser-id": { type: "string" } } });
+  const session = new MacuseSession();
+  try {
+    const front = frontmostPid();
+    const browser = await profile(session, values["browser-id"]?.trim());
+    checkAdvertisement(browser);
+    const files = new Map([
+      ["small.bin", randomBytes(127)],
+      ["chunked.bin", randomBytes(1024 * 1024 + 17)],
+    ]);
+    /** @type {string[]} */
+    const received = [];
+    await using server = fixtureServer(files, received);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address !== null && typeof address !== "string");
+    await validate(session, browser, `http://127.0.0.1:${address.port}/`, files);
+    assert.ok(frontmostPid() === front, "Frontmost macOS app changed");
+    const expected = browser.supported.has("page_upload") ? [...files.keys()] : [];
+    assert.ok(isDeepStrictEqual(received, expected), "Server did not receive the expected files");
+    console.log(
+      `Inactive tab passed (${browser.installation}, version ${browser.extensionVersion ?? "unknown"}).`,
+      `Verified: ${[...browser.supported].join(", ")}.`,
+      "Unadvertised actions refused before dispatch. Selected tabs and frontmost app unchanged.",
+    );
+  } finally {
+    await session.stop();
+  }
 }

@@ -68,6 +68,12 @@ Remove the temporary staging directory after verifying the release and deploymen
 
 ## Chrome Web Store extension
 
+### Check a running extension
+
+With a [linked Chrome or Brave profile](local-install.md#link-chrome-or-brave), run `node tools/validate-browser-live.mjs` on a Mac. If several profiles are linked, pass `--browser-id <browserId>` from `macuse_list({ includeBrowserTabs: true })`. Leave the selected tabs and frontmost app unchanged during the run.
+
+The fixture opens one inactive loopback tab, checks controls, scroll offset, key events and byte-for-byte uploads (including a file over 1 MiB), then closes its inactive tab and removes the files. Check the reported actions: on older workers, missing actions are tested for refusal before any batch step runs, not counted as working. Run against both editions: Store must refuse `page_eval`; unpacked should execute it with **Allow User Scripts** enabled.
+
 ### Build the ZIP
 
 Increase `version` in [`browser/manifest.json`](../../browser/manifest.json) for every extension update, including any change to `worker.js` or `page.js`. From the repository root, run:
