@@ -21,6 +21,9 @@ const press = { type: "page_press", key: "Enter" };
 const scroll = { type: "page_scroll", dy: 1.25 };
 const upload = { type: "page_upload", target };
 const tabId = "17";
+const probe = { type: "page_tabs", capabilitiesOnly: true };
+const open = { type: "page_open", url: "https://example.org/" };
+const evaluate = { type: "page_eval", expression: "42" };
 
 nodeTest("launch and open resolve only path-shaped applications, leaving argv intact", () => {
   const args = ["--flag", "", "./file with spaces"];
@@ -87,8 +90,8 @@ nodeTest("published and session schemas agree on page controls, modifiers and up
   }
 });
 
-/** @param {import("node:test").TestContext} t */
-async function linkedSession(t) {
+/** @param {import("node:test").TestContext} t @param {Record<string,unknown>} [capabilities] */
+async function linkedSession(t, capabilities = { pageEvalAvailable: false }) {
   const previous = process.env.HOME;
   const cwd = await mkdtemp("/tmp/macuse-page-");
   process.env.HOME = cwd;
@@ -103,17 +106,24 @@ async function linkedSession(t) {
   /** @type {Record<string, unknown>[]} */
   const steps = [];
   const server = createServer((socket) => {
-    readFrames(socket, fromBrowser, (id, { step }) => {
+    readFrames(socket, fromBrowser, (id, { step, tabId: requested }) => {
       assert.ok(isObject(step));
       steps.push(step);
+      if (step.type === "page_tabs") {
+        assert.equal(requested, undefined);
+      }
       const body = Buffer.from(
         JSON.stringify({
           id,
-          ...(step.type === "page_tabs" ? { browser: "Chrome", tabs: [] } : {}),
-          tabId,
-          dispatched: true,
-          verified: true,
-          ...(step.type === "page_wait" ? { matched: true } : {}),
+          ...(step.type === "page_tabs"
+            ? { browser: "Chrome", tabs: [], ...capabilities }
+            : {
+                tabId,
+                dispatched: true,
+                verified: true,
+                ...(step.type === "page_wait" ? { matched: true } : {}),
+                ...(step.type === "page_eval" ? { result: 42 } : {}),
+              }),
         }),
       );
       const header = Buffer.alloc(4);
@@ -171,6 +181,7 @@ nodeTest(
     assert.deepEqual(
       steps.map(({ timeoutMs: _timeout, ...step }) => step),
       [
+        probe,
         {
           ...upload,
           files: [
@@ -207,7 +218,7 @@ nodeTest("missing and collectively oversized uploads fail before dispatch", asyn
     assert.equal(result.dispatched, false);
     assert.match(result.error?.message ?? "", reason);
   }
-  assert.deepEqual(steps, []);
+  assert.deepEqual(steps, [probe, probe]);
 });
 
 nodeTest(
@@ -225,6 +236,7 @@ nodeTest(
       ],
     });
     assert.equal(result.isError, false, result.structuredContent.error?.message);
+    assert.deepEqual(steps.shift(), probe);
     assert.equal(steps.length, 5);
     for (const step of steps) {
       assert.ok(
@@ -233,5 +245,110 @@ nodeTest(
     }
     const wait = steps.at(-1);
     assert.ok(typeof wait?.timeoutMs === "number" && wait.timeoutMs <= 850);
+  },
+);
+
+nodeTest(
+  "a legacy profile refuses the entire batch before opening a tab or reading files",
+  async (t) => {
+    const { session, steps, cwd } = await linkedSession(t, {});
+    await writeFile(join(cwd, "tiny"), "abc");
+    await writeFile(join(cwd, "large"), Buffer.alloc(1024 * 1024, 42));
+    for (const action of [
+      press,
+      scroll,
+      evaluate,
+      { ...upload, path: "missing" },
+      { ...upload, path: "tiny" },
+      { ...upload, path: "large" },
+    ]) {
+      const input =
+        action.type === "page_upload"
+          ? { tabId, actions: [action, press] }
+          : { actions: [open, action] };
+      const { structuredContent: result } = await session.callTool("macuse_act", input);
+      assert.partialDeepStrictEqual(result, {
+        isError: true,
+        browserId: "aaaaaaaaaaaaaaaa",
+        dispatched: false,
+        outcome: "not_dispatched",
+        completedCount: 0,
+        totalCount: 2,
+        error: { code: "unsupported_action" },
+        browserFocusChanged: null,
+      });
+      assert.deepEqual(result.steps, []);
+      assert.ok(result.error);
+      assert.ok(result.error.message.includes(action.type));
+      assert.match(result.error.message, /Store.*unpacked/u);
+      assert.doesNotMatch(result.error.message, /outdated|out of date|stale/iu);
+      assert.deepEqual(steps.splice(0), [probe]);
+    }
+    const supported = await session.callTool("macuse_act", {
+      actions: [open, { type: "page_click", target }],
+    });
+    assert.equal(supported.isError, false, supported.structuredContent.error?.message);
+    assert.deepEqual(
+      steps.map(({ type }) => type),
+      ["page_tabs", "page_open", "page_click"],
+    );
+  },
+);
+
+nodeTest(
+  "each batch uses the live action list even across version skew and eval permission changes",
+  async (t) => {
+    const capabilities = {
+      installation: "unpacked",
+      extensionVersion: "1.1.0",
+      supportedActions: ["page_open", "page_press", "page_eval"],
+      pageEvalAvailable: false,
+    };
+    const { session, steps } = await linkedSession(t, capabilities);
+    const browserId = "aaaaaaaaaaaaaaaa";
+    const inventory = await session.callTool("macuse_list", {
+      includeBrowserTabs: true,
+      includeWindows: false,
+      includeApps: false,
+    });
+    assert.deepEqual(inventory.structuredContent.browsers, [
+      {
+        ...capabilities,
+        browserId,
+        browser: "Chrome",
+        tabs: [],
+        supportedActions: ["page_open", "page_press"],
+      },
+    ]);
+    assert.deepEqual(steps.shift(), { type: "page_tabs" });
+    const pressKey = async () =>
+      (await session.callTool("macuse_act", { browserId, tabId, action: press })).structuredContent;
+    assert.equal((await pressKey()).isError, false);
+    const missing = await session.callTool("macuse_act", { browserId, actions: [open, scroll] });
+    assert.match(missing.structuredContent.error?.message ?? "", /1\.1\.0.*page_scroll.*reload/iu);
+    capabilities.extensionVersion = "9.0";
+    const denied = await session.callTool("macuse_act", { browserId, tabId, action: evaluate });
+    assert.match(denied.structuredContent.error?.message ?? "", /Allow User Scripts/u);
+    capabilities.pageEvalAvailable = true;
+    const allowed = await session.callTool("macuse_act", { browserId, tabId, action: evaluate });
+    assert.equal(allowed.isError, false, allowed.structuredContent.error?.message);
+    capabilities.installation = "store";
+    const store = await session.callTool("macuse_act", { browserId, tabId, action: evaluate });
+    assert.match(store.structuredContent.error?.message ?? "", /Store.*unpacked/u);
+    capabilities.supportedActions = [];
+    assert.equal((await pressKey()).error?.code, "unsupported_action");
+    assert.deepEqual(
+      steps.map(({ type }) => type),
+      [
+        "page_tabs",
+        "page_press",
+        "page_tabs",
+        "page_tabs",
+        "page_tabs",
+        "page_eval",
+        "page_tabs",
+        "page_tabs",
+      ],
+    );
   },
 );

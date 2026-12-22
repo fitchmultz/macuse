@@ -8,6 +8,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import { pageActionNames } from "../../lib/browser-actions.mjs";
 import { linkDirectory, readFrames, toBrowser } from "../../lib/browser-wire.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
 import { NativeRpcError } from "../../lib/native-client.mjs";
@@ -1926,11 +1927,22 @@ nodeTest("list scopes linked profiles by browser family independently of tab sea
     browserWindowId: 2,
   };
   const tabs = [tab, { ...tab, tabId: "8", title: "Home", url: "https://example.org/" }];
-  const brave = { browserId: "aaaaaaaaaaaaaaaa", browser: "Brave", tabs, pageEvalAvailable: true };
+  const brave = {
+    browserId: "aaaaaaaaaaaaaaaa",
+    browser: "Brave",
+    tabs,
+    extensionVersion: null,
+    installation: "unknown",
+    supportedActions: pageActionNames,
+    pageEvalAvailable: true,
+  };
   const chrome = {
     browserId: "bbbbbbbbbbbbbbbb",
     browser: "Chrome",
     tabs,
+    extensionVersion: null,
+    installation: "unknown",
+    supportedActions: pageActionNames.filter((name) => name !== "page_eval"),
     pageEvalAvailable: false,
   };
   const otherBrave = { ...brave, browserId: "cccccccccccccccc" };
