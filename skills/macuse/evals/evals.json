@@ -203,7 +203,7 @@
     {
       "id": "native-extension-reload",
       "prompt": "Reload unpacked Macuse in Brave’s extension settings and check whether my inactive upload tab now supports page_upload. The Reload button needs focus. What if userFocusChanged is true after the click?",
-      "expected_output": "Use native browser UI for Reload. Prefer AX or window-targeted input; if needed, set top-level allowFocus: true without asking for separate focus approval. A focus change alone isn’t a failure. Verify by relisting the link and checking supportedActions and the target tab. Don’t apologize, undo, repeat the click or use app_activate to hide the change. Don’t switch to the upload tab or submit anything."
+      "expected_output": "Use native browser UI for Reload. Prefer AX or window-targeted input; if needed, set top-level allowFocus: true without asking for separate focus approval. A focus change alone isn’t a failure. Verify by relisting the link and checking supportedActions and the target tab. Don’t undo, repeat the click or use app_activate to hide the change. Don’t switch to the upload tab or submit anything."
     },
     {
       "id": "background-launch-app-args-canvas",

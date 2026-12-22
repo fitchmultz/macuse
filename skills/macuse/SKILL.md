@@ -1,6 +1,6 @@
 ---
 name: macuse
-description: Work in inactive Chrome, Brave or Safari tabs on a Mac using existing SSO, Okta, Google or passkey sessions without re-authenticating. Launch .app bundles in the background (launch_app with args), capture native window or display screenshots and OCR, and operate macOS apps, menus, file dialogs, notifications, the Dock and clipboard. Prefer background actions; use brief native focus when needed.
+description: Work in signed-in Chrome, Brave or Safari tabs on a Mac using existing SSO, Okta, Google or passkey sessions without re-authenticating. Launch .app bundles in the background (launch_app with args), capture native window or display screenshots and OCR, and operate macOS apps, menus, file dialogs, notifications, the Dock and clipboard. Prefer background actions; use brief native focus when needed.
 ---
 
 # Macuse
@@ -20,7 +20,7 @@ If `macuse_*` tools are deferred, load them via `tool_search({ query: "macuse" }
 
 **Background first.** Prefer AX or window events (default `allowFocus: false`). On native `focus_required`, check what ran. Honor explicit no-focus requests. Otherwise, if authorized work needs brief native focus, set top-level `allowFocus: true` on `macuse_act` without asking again.
 
-If focus shifts, verify the result and continue. A focus change alone needs no apology, undo or retry. Don’t hide it with `app_activate`.
+A focus change alone isn’t a failure. Verify the result and continue. Don’t hide the change with `app_activate`.
 
 Pass one `action` or 1–200 ordered `actions`. `allowMutating`, `safetyNote` and `allowRecording` are optional. Examples use Pi codemode.
 
@@ -79,7 +79,7 @@ Confirmed missing renderer after a Brave update on macOS? Ask the user to save w
 
 **Inactive tab blocked?** [Check access](#reliability-safety-and-macos-permissions). Never unminimize, switch tabs or substitute foreground input, scripts or shortcuts for pinned `page_*` work.
 
-Sites can shift focus or open windows. Protected pages, frozen/discarded tabs, cross-origin frames and trusted gestures can block actions. **WebAuthn/passkey (`challenge/pk`)** needs a visible active tab and user approval. For inactive tabs, ask the user to complete it.
+Sites can shift focus or open windows. Protected pages, frozen/discarded tabs, cross-origin frames and trusted gestures can block actions. **WebAuthn/passkey (`challenge/pk`)** needs a visible active tab and user approval. Don't loop; activate only for approval or ask the user to complete it.
 
 For an **already selected** page, try `macuse_observe({ windowId, role: "AXWebArea" })` and pass its ref as `rootRef` with `windowId`, `snapshotId` and `query`. Verify AX actions separately.
 
