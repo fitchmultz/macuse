@@ -76,7 +76,9 @@ The fixture opens one inactive loopback tab, checks controls, scroll offset, key
 
 ### Build the ZIP
 
-Increase `version` in [`browser/manifest.json`](../../browser/manifest.json) for every extension update, including any change to `worker.js` or `page.js`. From the repository root, run:
+For each Store update, increase `storeVersion` in [`lib/browser-install.mjs`](../../lib/browser-install.mjs). The ZIP uses that value for its manifest version. Separately, increase `version` in [`browser/manifest.json`](../../browser/manifest.json) for each unpacked update, including any change to `worker.js` or `page.js`.
+
+From the repository root, run:
 
 ```sh
 node tools/package-browser-extension.mjs /tmp/macuse-extension.zip
