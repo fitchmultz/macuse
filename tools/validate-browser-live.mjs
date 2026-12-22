@@ -25,13 +25,10 @@ const monitor = `<script>
   window.addEventListener("focus", () => record("focus!"));
 </script>`;
 
-const longText = "Report".repeat(1100);
-const secondText = "Second".repeat(1100);
-const pages = new Map([
-  [
-    "/late",
-    `<!doctype html><title>Late document</title>
-    <pre id="events">late</pre>
+/** @param {import("node:http").ServerResponse} response @param {boolean} delay */
+function serveLateDocument(response, delay) {
+  const html = `<!doctype html><title>Late document</title>
+    <pre id="events">late ${randomBytes(8).toString("hex")}</pre>
     ${monitor}
     <img id="held" src="/held.png">
     <script>
@@ -41,8 +38,23 @@ const pages = new Map([
         if (!document.getElementById("held").complete) record("image-pending");
       });
       window.addEventListener("load", () => record("loaded"));
-    </script>`,
-  ],
+    </script>`;
+  response.writeHead(200, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  if (delay) {
+    // Hold headers and body past the old probe, leaving ~1.7 s to observe DOM readiness.
+    const timer = setTimeout(() => response.end(html), 6_300);
+    response.once("close", () => clearTimeout(timer));
+    return;
+  }
+  response.end(html);
+}
+
+const longText = "Report".repeat(1100);
+const secondText = "Second".repeat(1100);
+const pages = new Map([
   [
     "/capabilities",
     `<!doctype html><title>Macuse capabilities</title>
@@ -427,7 +439,7 @@ async function checkCapabilities(act, probe, files) {
 }
 
 /** @param {MacuseSession} session @param {string} browserId @param {string} tabId @param {string} url */
-async function checkLateNavigation(session, browserId, tabId, url) {
+async function readLateDocument(session, browserId, tabId, url) {
   // The old worker probed once at 6 s (8 s worker budget after transport).
   const { structuredContent: result } = await session.callTool("macuse_act", {
     browserId,
@@ -444,11 +456,9 @@ async function checkLateNavigation(session, browserId, tabId, url) {
   assert.equal(navigation?.verified, true);
   assert.equal(navigation.url, url);
   assert.ok(typeof read?.text === "string");
-  const marker = /^late interactive response:(\d+) image-pending$/u.exec(read.text);
+  const marker = /^late ([a-f0-9]+) interactive response:(\d+) image-pending$/u.exec(read.text);
   assert.ok(marker, "Expected the new interactive document with its image still pending");
-  const responseMs = Number(marker[1]);
-  assert.ok(responseMs > 6_000, "Document arrived before the old readiness probe");
-  console.log(`Late navigation: response at ${responseMs} ms, interactive with image pending.`);
+  return { nonce: marker[1], responseMs: Number(marker[2]) };
 }
 
 /** @param {MacuseSession} session @param {Profile} browser @param {string} url @param {{files: Map<string, Buffer>, lateNavigation: boolean}} options */
@@ -471,7 +481,13 @@ async function validate(session, browser, url, { files, lateNavigation }) {
     await act({ type: "page_navigate", url });
     await checkControls(act, url);
     if (lateNavigation) {
-      await checkLateNavigation(session, browserId, tabId, `${url}late`);
+      const first = await readLateDocument(session, browserId, tabId, `${url}late`);
+      assert.ok(first.responseMs > 6_000, "Document arrived before the old readiness probe");
+      const reload = await readLateDocument(session, browserId, tabId, `${url}late`);
+      assert.notEqual(reload.nonce, first.nonce, "Same-URL reload read the previous document");
+      console.log(
+        `Late response at ${first.responseMs} ms and fresh same-URL reload, both before load.`,
+      );
     }
   } finally {
     const current = await profile(session, browserId);
@@ -489,6 +505,7 @@ async function validate(session, browser, url, { files, lateNavigation }) {
 
 /** @param {Map<string, Buffer>} files @param {string[]} received */
 function fixtureServer(files, received) {
+  let delayFirstVisit = true;
   return createServer((request, response) => {
     const path = request.url ?? "";
     if (request.method === "POST" && path.startsWith("/upload/")) {
@@ -510,6 +527,11 @@ function fixtureServer(files, received) {
       );
       return;
     }
+    if (path === "/late") {
+      serveLateDocument(response, delayFirstVisit);
+      delayFirstVisit = false;
+      return;
+    }
     if (path === "/held.png") {
       response.writeHead(200, { "Content-Type": "image/png" });
       response.flushHeaders(); // Never finish: load must not be needed to read this document.
@@ -519,12 +541,6 @@ function fixtureServer(files, received) {
     response.writeHead(html === undefined ? 404 : 200, {
       "Content-Type": "text/html; charset=utf-8",
     });
-    if (path === "/late") {
-      // Hold headers and body past the old probe, leaving ~1.7 s to observe DOM readiness.
-      const timer = setTimeout(() => response.end(html), 6_300);
-      response.once("close", () => clearTimeout(timer));
-      return;
-    }
     response.end(html);
   });
 }
