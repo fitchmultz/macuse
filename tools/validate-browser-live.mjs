@@ -1,4 +1,4 @@
-// Opt-in only: node tools/validate-browser-live.mjs [--browser-id <dedicated test link>]
+// Opt-in only: node tools/validate-browser-live.mjs [--browser-id <dedicated test link>] [--late-navigation]
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -24,6 +24,33 @@ const monitor = `<script>
   document.addEventListener("visibilitychange", () => record("visibility!"));
   window.addEventListener("focus", () => record("focus!"));
 </script>`;
+
+/** @param {import("node:http").ServerResponse} response @param {boolean} delay */
+function serveLateDocument(response, delay) {
+  const html = `<!doctype html><title>Late document</title>
+    <pre id="events">late ${randomBytes(8).toString("hex")}</pre>
+    ${monitor}
+    <img id="held" src="/held.png">
+    <script>
+      document.addEventListener("DOMContentLoaded", () => {
+        const [navigation] = performance.getEntriesByType("navigation");
+        record(document.readyState + " response:" + Math.round(navigation.responseStart));
+        if (!document.getElementById("held").complete) record("image-pending");
+      });
+      window.addEventListener("load", () => record("loaded"));
+    </script>`;
+  response.writeHead(200, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  if (delay) {
+    // Hold headers and body past the old probe, leaving ~1.7 s to observe DOM readiness.
+    const timer = setTimeout(() => response.end(html), 6_300);
+    response.once("close", () => clearTimeout(timer));
+    return;
+  }
+  response.end(html);
+}
 
 const longText = "Report".repeat(1100);
 const secondText = "Second".repeat(1100);
@@ -411,8 +438,31 @@ async function checkCapabilities(act, probe, files) {
   assert.equal(log.text, expected.join(" "));
 }
 
-/** @param {MacuseSession} session @param {Profile} browser @param {string} url @param {Map<string, Buffer>} files */
-async function validate(session, browser, url, files) {
+/** @param {MacuseSession} session @param {string} browserId @param {string} tabId @param {string} url */
+async function readLateDocument(session, browserId, tabId, url) {
+  // The old worker probed once at 6 s (8 s worker budget after transport).
+  const { structuredContent: result } = await session.callTool("macuse_act", {
+    browserId,
+    tabId,
+    timeoutMs: 9_200,
+    actions: [
+      { type: "page_navigate", url },
+      { type: "page_read", format: "text", css: "#events" },
+    ],
+  });
+  assert.equal(result.isError, false, result.error?.message);
+  unchanged(result);
+  const [navigation, read] = result.steps;
+  assert.equal(navigation?.verified, true);
+  assert.equal(navigation.url, url);
+  assert.ok(typeof read?.text === "string");
+  const marker = /^late ([a-f0-9]+) interactive response:(\d+) image-pending$/u.exec(read.text);
+  assert.ok(marker, "Expected the new interactive document with its image still pending");
+  return { nonce: marker[1], responseMs: Number(marker[2]) };
+}
+
+/** @param {MacuseSession} session @param {Profile} browser @param {string} url @param {{files: Map<string, Buffer>, lateNavigation: boolean}} options */
+async function validate(session, browser, url, { files, lateNavigation }) {
   const { browserId } = browser;
   const before = selected(browser);
   const { structuredContent: opened } = await session.callTool("macuse_act", {
@@ -430,6 +480,15 @@ async function validate(session, browser, url, files) {
     await checkCapabilities(act, probeInTab(session, browser, tabId), files);
     await act({ type: "page_navigate", url });
     await checkControls(act, url);
+    if (lateNavigation) {
+      const first = await readLateDocument(session, browserId, tabId, `${url}late`);
+      assert.ok(first.responseMs > 6_000, "Document arrived before the old readiness probe");
+      const reload = await readLateDocument(session, browserId, tabId, `${url}late`);
+      assert.notEqual(reload.nonce, first.nonce, "Same-URL reload read the previous document");
+      console.log(
+        `Late response at ${first.responseMs} ms and fresh same-URL reload, both before load.`,
+      );
+    }
   } finally {
     const current = await profile(session, browserId);
     const fixture = current.tabs.find((tab) => tab.tabId === tabId);
@@ -446,6 +505,7 @@ async function validate(session, browser, url, files) {
 
 /** @param {Map<string, Buffer>} files @param {string[]} received */
 function fixtureServer(files, received) {
+  let delayFirstVisit = true;
   return createServer((request, response) => {
     const path = request.url ?? "";
     if (request.method === "POST" && path.startsWith("/upload/")) {
@@ -467,6 +527,16 @@ function fixtureServer(files, received) {
       );
       return;
     }
+    if (path === "/late") {
+      serveLateDocument(response, delayFirstVisit);
+      delayFirstVisit = false;
+      return;
+    }
+    if (path === "/held.png") {
+      response.writeHead(200, { "Content-Type": "image/png" });
+      response.flushHeaders(); // Never finish: load must not be needed to read this document.
+      return;
+    }
     const html = pages.get(path);
     response.writeHead(html === undefined ? 404 : 200, {
       "Content-Type": "text/html; charset=utf-8",
@@ -476,7 +546,12 @@ function fixtureServer(files, received) {
 }
 
 if (import.meta.main) {
-  const { values } = parseArgs({ options: { "browser-id": { type: "string" } } });
+  const { values } = parseArgs({
+    options: {
+      "browser-id": { type: "string" },
+      "late-navigation": { type: "boolean", default: false },
+    },
+  });
   const session = new MacuseSession();
   try {
     const front = frontmostPid();
@@ -488,12 +563,21 @@ if (import.meta.main) {
     ]);
     /** @type {string[]} */
     const received = [];
-    await using server = fixtureServer(files, received);
+    const server = fixtureServer(files, received);
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
-    const address = server.address();
-    assert.ok(address !== null && typeof address !== "string");
-    await validate(session, browser, `http://127.0.0.1:${address.port}/`, files);
+    try {
+      const address = server.address();
+      assert.ok(address !== null && typeof address !== "string");
+      await validate(session, browser, `http://127.0.0.1:${address.port}/`, {
+        files,
+        lateNavigation: values["late-navigation"],
+      });
+    } finally {
+      const closed = server[Symbol.asyncDispose]();
+      server.closeAllConnections(); // Also release the held image if tab cleanup failed.
+      await closed;
+    }
     assert.ok(frontmostPid() === front, "Frontmost macOS app changed");
     const expected = browser.supported.has("page_upload") ? [...files.keys()] : [];
     assert.ok(isDeepStrictEqual(received, expected), "Server did not receive the expected files");

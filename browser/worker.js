@@ -249,84 +249,166 @@ async function observeFocus(act, knownTabId) {
   }
 }
 
-/** @param {number} tabId */
-async function probeReadyState(tabId) {
+/**
+ * The tab URL can stay the same across a reload or a redirect back. The main
+ * frame's documentId, unlike its frameId, distinguishes those from the old page.
+ * @param {number} tabId
+ * @param {boolean} waitForDOM
+ */
+async function navigationDocument(tabId, waitForDOM) {
   try {
     const [frame] = await chrome.scripting.executeScript({
       target: { tabId },
-      func: () => document.readyState,
+      injectImmediately: true,
+      args: [waitForDOM],
+      func: async (wait) => {
+        if (wait && document.readyState === "loading") {
+          await new Promise((resolve) => {
+            document.addEventListener("readystatechange", () => resolve(undefined), { once: true });
+          });
+        }
+        return { state: document.readyState, timeOrigin: performance.timeOrigin };
+      },
     });
-    return frame?.result;
-  } catch {
-    return;
+    const state = frame?.result?.state;
+    return {
+      documentId: frame?.documentId,
+      ready: state === "interactive" || state === "complete",
+      timeOrigin: frame?.result?.timeOrigin,
+      error: frameError(frame),
+    };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
   }
 }
 
-/**
- * @param {chrome.tabs.Tab | undefined} tab
- * @param {{sameURL:boolean, previousURL:string|undefined, sawLoading:() => boolean}} ctx
- * @returns {tab is chrome.tabs.Tab & {url: string}}
- */
-function canProbeTab(tab, ctx) {
-  if (!tab || tab.pendingUrl !== undefined || !webURL(tab.url)) {
+// Chrome's scripting API exposes a message, not a structured network error.
+/** @param {string} message */
+function errorDocument(message) {
+  return /^Frame with ID 0 is showing error page\.?$/u.test(message);
+}
+
+/** @param {number} tabId @param {chrome.tabs.Tab} tab */
+async function previousDocument(tabId, tab) {
+  if (tab.discarded) {
+    return { absent: true };
+  }
+  if (tab.frozen) {
+    // A frozen page retains its DOM but cannot run the pre-navigation script.
+    return { frozenAt: performance.timeOrigin + performance.now() };
+  }
+  if (!webURL(tab.url)) {
+    return {};
+  }
+  const probe = await navigationDocument(tabId, false);
+  if (probe.error !== undefined) {
+    return { absent: errorDocument(probe.error) };
+  }
+  return { id: probe.documentId };
+}
+
+/** @typedef {Awaited<ReturnType<typeof previousDocument>>} PreviousDocument */
+/** @typedef {Awaited<ReturnType<typeof navigationDocument>>} NavigationProbe */
+
+/** @param {NavigationProbe} probe @param {PreviousDocument|undefined} previous */
+function replacedDocument(probe, previous) {
+  if (probe.documentId === undefined || !previous) {
     return false;
   }
-  // A changed URL has committed even if subresources are still loading. At the
-  // previous URL a loading tab can still expose the old document's readyState.
+  if (previous.frozenAt !== undefined) {
+    // Window timeOrigin records navigation start. Thawing the old document
+    // keeps its original timestamp, even if the tab reports loading again.
+    return probe.timeOrigin !== undefined && probe.timeOrigin > previous.frozenAt;
+  }
   return (
-    tab.url !== ctx.previousURL || (tab.status !== "loading" && (ctx.sameURL || ctx.sawLoading()))
+    previous.absent === true || (previous.id !== undefined && previous.id !== probe.documentId)
   );
 }
 
-/**
- * @param {number} tabId
- * @param {{sameURL:boolean, previousURL:string|undefined, sawLoading:() => boolean,
- *   isSettled:() => boolean, finish:(tab:chrome.tabs.Tab) => void}} ctx
- */
-async function probeNavigation(tabId, ctx) {
-  if (ctx.isSettled()) {
-    return;
+/** @param {string} message @param {chrome.tabs.Tab} tab @param {Navigation} step @param {string|undefined} previousURL */
+function navigationError(message, tab, step, previousURL) {
+  // Even a Store URL can show an error document with a complete tab status.
+  if (errorDocument(message)) {
+    return "error_page";
   }
-  const tab = await chrome.tabs.get(tabId).catch(() => undefined);
-  if (ctx.isSettled() || !canProbeTab(tab, ctx)) {
-    return;
-  }
-  const { url } = tab;
-  const state = await probeReadyState(tabId);
-  if (ctx.isSettled() || (state !== "interactive" && state !== "complete")) {
-    return;
-  }
-  // The script targets a tab, so a redirect can replace its document during injection.
-  const current = await chrome.tabs.get(tabId).catch(() => undefined);
-  if (canProbeTab(current, ctx) && current.url === url) {
-    ctx.finish(current);
-  }
+  // A scripting denial can mask an error page. Report the completed tab change
+  // without claiming that the requested document was verified.
+  const denied =
+    classifyScriptError(new Error(message), step, undefined).error.code === "permission_denied";
+  return denied && tab.status === "complete" && tab.url !== previousURL
+    ? { ...transportTab(tab), verified: false }
+    : undefined;
 }
 
-/** @param {number} tabId @param {Navigation} step @param {string|undefined} previousURL */
-async function loaded(tabId, step, previousURL) {
-  const sameURL = previousURL === new URL(step.url).href;
-  let sawLoading = false;
-  let settled = false;
-  /** @type {PromiseWithResolvers<chrome.tabs.Tab | undefined>} */
-  const { promise, resolve } = Promise.withResolvers();
-  /** @param {chrome.tabs.Tab | undefined} value */
-  function finish(value) {
-    if (!settled) {
-      settled = true;
-      resolve(value);
-    }
+/**
+ * @param {NavigationProbe} probe
+ * @param {chrome.tabs.Tab} tab
+ * @param {{step: Navigation, previousURL: string|undefined, previous: PreviousDocument|undefined}} ctx
+ */
+function navigationVerdict(probe, tab, { step, previousURL, previous }) {
+  if (probe.error !== undefined) {
+    return navigationError(probe.error, tab, step, previousURL);
   }
-  /** @param {chrome.tabs.Tab} tab */
-  function check(tab) {
-    if (
-      tab.id === tabId &&
-      tab.status === "complete" &&
-      tab.pendingUrl === undefined &&
-      (sameURL || sawLoading || tab.url !== previousURL) &&
-      webURL(tab.url)
-    ) {
-      finish(tab);
+  if (probe.ready !== true) {
+    return;
+  }
+  const ready = { ...transportTab(tab), verified: true };
+  if (replacedDocument(probe, previous)) {
+    return ready;
+  }
+  if (tab.url === previousURL) {
+    return;
+  }
+  const { frozenAt, id } = previous ?? {};
+  if (frozenAt !== undefined || (id !== undefined && probe.documentId === id)) {
+    // A resumed document may change its own URL without a new navigation.
+    return fragmentChange(tab, previousURL, step.url) ? ready : undefined;
+  }
+  return ready;
+}
+
+/** @param {chrome.tabs.Tab} tab @param {string|undefined} previous @param {string} requested */
+function fragmentChange(tab, previous, requested) {
+  return tab.url === new URL(requested).href && tab.url.split("#")[0] === previous?.split("#")[0];
+}
+
+/** @typedef {(ReturnType<typeof transportTab> & { verified: boolean }) | "error_page" | undefined} NavigationResult */
+
+/** @param {number} tabId @param {Navigation} step @param {chrome.tabs.Tab|undefined} initial */
+async function loaded(tabId, step, initial) {
+  const previousURL = initial?.url;
+  let revision = 0;
+  let settled = false;
+  /** @type {PromiseWithResolvers<NavigationResult>} */
+  const { promise, resolve } = Promise.withResolvers();
+  /** @param {NavigationResult} value */
+  function finish(value) {
+    settled = true;
+    resolve(value);
+  }
+  /** @type {PreviousDocument | undefined} */
+  let previous;
+  /** @param {number} commit */
+  const active = (commit) => !settled && commit === revision;
+  /** @param {chrome.tabs.Tab} tab @param {number} commit */
+  const committed = (tab, commit) =>
+    active(commit) && tab.pendingUrl === undefined && !tab.discarded && webURL(tab.url);
+  /** @param {chrome.tabs.Tab} tab @param {number} commit */
+  async function check(tab, commit) {
+    if (!committed(tab, commit) || tab.frozen) {
+      return;
+    }
+    const probe = await navigationDocument(tabId, true);
+    if (!active(commit)) {
+      return;
+    }
+    const current = await chrome.tabs.get(tabId).catch(() => undefined);
+    // Refreezing after a successful injection does not replace the document.
+    if (current && current.url === tab.url && committed(current, commit)) {
+      const result = navigationVerdict(probe, current, { step, previousURL, previous });
+      if (result !== undefined) {
+        finish(result);
+      }
     }
   }
   /** @param {number} id */
@@ -339,56 +421,74 @@ async function loaded(tabId, step, previousURL) {
   const replaced = (_id, oldId) => removed(oldId);
   /** @param {number} id @param {chrome.tabs.OnUpdatedInfo} info @param {chrome.tabs.Tab} tab */
   const updated = (id, info, tab) => {
-    if (id === tabId && (info.status === "loading" || info.url !== undefined)) {
-      sawLoading = true;
-    }
-    if (!sameURL || info.status === "complete") {
-      check(tab);
+    if (
+      id === tabId &&
+      (info.status !== undefined ||
+        info.url !== undefined ||
+        info.discarded !== undefined ||
+        info.frozen === false)
+    ) {
+      // Even a same-URL commit supersedes an outstanding DOM probe.
+      revision += 1;
+      check(tab, revision).catch(() => undefined);
     }
   };
-  chrome.tabs.onUpdated.addListener(updated);
   chrome.tabs.onRemoved.addListener(removed);
   chrome.tabs.onReplaced.addListener(replaced);
   const timer = setTimeout(() => finish(undefined), step.timeoutMs);
-  const probeDelay = Math.max(0, step.timeoutMs - Math.min(2_000, Math.floor(step.timeoutMs / 4)));
-  const probeTimer = setTimeout(() => {
-    probeNavigation(tabId, {
-      sameURL,
-      previousURL,
-      sawLoading: () => sawLoading,
-      isSettled: () => settled,
-      finish,
-    }).catch(() => undefined);
-  }, probeDelay);
   try {
+    if (initial) {
+      previous = await Promise.race([
+        previousDocument(tabId, initial),
+        promise.then(() => undefined),
+      ]);
+      if (previous === undefined) {
+        return "not_started";
+      }
+    }
+    chrome.tabs.onUpdated.addListener(updated);
     if (step.type === "page_navigate") {
-      // Subscribe before dispatch. A snapshot of a same-URL reload can still be the old page.
       await chrome.tabs.update(tabId, { url: step.url });
     }
-    if (!sameURL) {
-      // A new tab can finish before create resolves; a fragment change may not reload.
+    if (revision === 0) {
+      // A new tab can commit before create resolves; a fragment may not reload.
       const tab = await chrome.tabs.get(tabId).catch(() => undefined);
       if (!tab) {
         return;
       }
-      check(tab);
+      if (tab.url !== previousURL) {
+        check(tab, 0).catch(() => undefined);
+      }
     }
     return await promise;
   } finally {
     settled = true;
     clearTimeout(timer);
-    clearTimeout(probeTimer);
     chrome.tabs.onUpdated.removeListener(updated);
     chrome.tabs.onRemoved.removeListener(removed);
     chrome.tabs.onReplaced.removeListener(replaced);
   }
 }
 
-/** @param {number} tabId @param {Navigation} step @param {string} [previousURL] */
-async function navigationResult(tabId, step, previousURL) {
-  const tab = await loaded(tabId, step, previousURL);
+/** @param {number} tabId @param {Navigation} step @param {chrome.tabs.Tab} [initial] */
+async function navigationResult(tabId, step, initial) {
+  const tab = await loaded(tabId, step, initial);
+  if (tab === "not_started") {
+    return failure("action_failed", "The tab closed, changed or timed out before navigation.");
+  }
+  if (tab === "error_page") {
+    return {
+      ...failure(
+        "action_failed",
+        "The browser displayed an error page instead of the requested page.",
+        true,
+      ),
+      tabId: String(tabId),
+      verified: false,
+    };
+  }
   const result = tab
-    ? { dispatched: true, verified: true, url: tab.url, title: tab.title ?? "" }
+    ? { dispatched: true, ...tab }
     : failure(
         "unknown_outcome",
         "Could not confirm navigation before the tab closed, changed or timed out.",
@@ -428,7 +528,7 @@ async function run(tabId, step) {
     return { dispatched: true, verified: true };
   }
   if (step.type === "page_navigate") {
-    return navigationResult(tabId, step, tab.url);
+    return navigationResult(tabId, step, tab);
   }
   return inject(tab, tabId, step);
 }

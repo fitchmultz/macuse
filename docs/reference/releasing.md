@@ -74,6 +74,10 @@ With a [linked Chrome or Brave profile](local-install.md#link-chrome-or-brave), 
 
 The fixture opens one inactive loopback tab, checks controls, scroll offset, key events and byte-for-byte uploads (including a file over 1 MiB), then closes its inactive tab and removes the files. Check the reported actions: on older workers, missing actions are tested for refusal before any batch step runs, not counted as working. Run against both editions: Store must refuse `page_eval`; unpacked should execute it with **Allow User Scripts** enabled.
 
+Add `--late-navigation` to check navigation readiness on the candidate worker. The loopback server delays the new document until after the old worker's single readiness check, then holds an image request open. The fixture verifies the new URL, reads the page's response timing and `interactive` marker before `load`, then reloads the same URL and checks for a fresh server-generated token in the DOM. Omit this option for the baseline capability check on older workers.
+
+For an isolated Brave test on macOS, copy the complete signed `Brave Browser.app` bundle into a temporary directory and launch **the copy** with a fresh `--user-data-dir`. Never launch a second instance of the production bundle with a different data directory. A pending Sparkle update can replace the framework and renderer helpers under the running browser, leaving new tabs blank or crashing renderers ([Brave #59560](https://github.com/brave/brave-browser/issues/59560), [#40992](https://github.com/brave/brave-browser/issues/40992)). Quit only the test copy before removing its temporary files.
+
 ### Build the ZIP
 
 For each Store update, increase `storeVersion` in [`lib/browser-install.mjs`](../../lib/browser-install.mjs). The ZIP uses that value for its manifest version. Separately, increase `version` in [`browser/manifest.json`](../../browser/manifest.json) for each unpacked update, including any change to `worker.js` or `page.js`.

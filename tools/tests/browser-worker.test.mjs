@@ -40,6 +40,9 @@ nodeTest(
     }));
     const current = { active: true, id: 5, windowId: 1, index: 0, url: "https://example.org/" };
     const old = { ...current, active: false, id: 8, index: 1, status: "complete" };
+    /** @type {typeof old & { title?: string }} */
+    let targetTab = old;
+    let documentId = "original";
     const url = "https://example.org/new";
     const update = t.mock.fn(() => ({ ...old, pendingUrl: url }));
     const create = t.mock.fn(() => ({ id: 9 }));
@@ -86,7 +89,7 @@ nodeTest(
       onReplaced: event(),
       /** @param {number} id */
       get: (id) =>
-        Promise.resolve([current, old, { ...old, id: 9, url }].find((tab) => tab.id === id)),
+        Promise.resolve([current, targetTab, { ...old, id: 9, url }].find((tab) => tab.id === id)),
       query,
     };
     const windows = {
@@ -103,7 +106,13 @@ nodeTest(
         tabs,
         windows,
         storage: { local: { get: () => ({ enabled }) } },
-        scripting: { executeScript },
+        scripting: {
+          /** @param {{injectImmediately?:boolean}} injection */
+          executeScript: (injection) =>
+            injection.injectImmediately === true
+              ? [{ documentId, result: { state: "complete" } }]
+              : executeScript(),
+        },
         get userScripts() {
           return available ? userScripts : undefined;
         },
@@ -136,7 +145,9 @@ nodeTest(
     onFocusChanged.fire(-1);
     await nextTurn();
     assert.equal(postMessage.mock.callCount(), 0);
-    onUpdated.fire(8, { status: "complete" }, { ...old, url });
+    documentId = "next";
+    targetTab = { ...old, url };
+    onUpdated.fire(8, { status: "complete" }, targetTab);
     await nextTurn();
     assert.deepEqual(postMessage.mock.calls[0]?.arguments, [
       {
@@ -160,6 +171,7 @@ nodeTest(
     ]) {
       assert.equal(signal.listeners.size, 0);
     }
+    targetTab = old;
     onMessage.fire({
       id: "same",
       tabId: "8",
@@ -170,7 +182,9 @@ nodeTest(
     await nextTurn();
     assert.equal(postMessage.mock.callCount(), 1);
     onUpdated.fire(8, { status: "loading" }, { ...old, status: "loading" });
-    onUpdated.fire(8, { status: "complete" }, { ...old, title: "New title" });
+    documentId = "reloaded";
+    targetTab = { ...old, title: "New title" };
+    onUpdated.fire(8, { status: "complete" }, targetTab);
     await nextTurn();
     assert.partialDeepStrictEqual(postMessage.mock.calls[1]?.arguments, [
       { id: "same", verified: true, title: "New title" },
@@ -203,7 +217,9 @@ nodeTest(
     assert.equal(remove.mock.callCount(), 0);
     enabled = true;
     update.mock.mockImplementationOnce(() => {
-      onUpdated.fire(8, { status: "complete" }, { ...old, title: "Cached" });
+      documentId = "cached";
+      targetTab = { ...old, title: "Cached" };
+      onUpdated.fire(8, { status: "complete" }, targetTab);
       return { ...old, pendingUrl: old.url };
     });
     const cached = await reply({

@@ -6,6 +6,11 @@
       "expected_output": "Use macuse_list with includeBrowserTabs true and query Jobs. Resolve one matching linked browserId and tabId, clarifying if needed. Inspect controls if unclear. Use macuse_act with allowFocus false on those IDs with page_fill, page_click, page_wait for Showing Staging, then page_read rows. Verify completion and inspect available browser and focus evidence. Report failed builds only. No tab switch, native keyboard, profile copy or new browser."
     },
     {
+      "id": "linked-navigation-unknown",
+      "prompt": "In linked Brave, page_open returned unknown_outcome with tabId '42'. The tab list shows the requested URL. Can you read the report without switching tabs? What if new tabs stay blank after a Brave update on macOS?",
+      "expected_output": "Use page_read on the same browserId and tabId '42' first. Only report verified page content, not a pending URL or browser error page. Don't replay navigation, switch tabs or bypass protections. A timeout alone doesn't diagnose a missing renderer. If confirmed, ask the user to save work and fully quit and reopen Brave, not just reload the extension. Relist and inspect the restored tab if present."
+    },
+    {
       "id": "minimized-browser-no-link",
       "prompt": "Brave is minimized. Open https://example.org/ in a new background tab and tell me its title while I keep typing. What if you only find its native window?",
       "expected_output": "List linked profiles with includeBrowserTabs true, no pid or query. With a unique matching Brave browserId, use allowFocus false and page_open first without tabId, then page_read. If no link, stop and request setup. Don't unminimize, open a native window, navigate_url, open_url, run scripts or activate any app to work around or restore focus."
