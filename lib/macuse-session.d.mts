@@ -35,6 +35,8 @@ export type SessionCallOptions = {
   cwd?: string | undefined;
   signal?: AbortSignal | undefined;
   timeoutMs?: number | undefined;
+  /** Local interactive input only. Return undefined to cancel without filling. */
+  requestCode?: (host: string, signal: AbortSignal) => Promise<string | undefined>;
 };
 
 export type SessionNativeClient = {

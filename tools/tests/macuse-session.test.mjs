@@ -1967,6 +1967,7 @@ nodeTest("list scopes linked profiles by browser family independently of tab sea
           id,
           browser: profile.browser,
           tabs,
+          supportedActions: profile.supportedActions,
           pageEvalAvailable: profile.pageEvalAvailable,
         };
         if (profile === otherBrave && pausedBrave) {

@@ -4,7 +4,10 @@
  * @typedef {{name:string, mimeType:string, base64:string}} UploadFile
  * @typedef {{type:"page_read", format?:"controls"|"links"|"rows"|"frames"|"text", css?:string,
  *   query?:string, start?:number, count?:number, replyBytes?:number}} ReadStep
- * @typedef {{url:string, title:string}} Page
+ * @typedef {{url:string, title:string, visibilityState:DocumentVisibilityState, documentHasFocus:boolean}} Page
+ * @typedef {{type:"page_enter_code", target:{ref:string}, origin:string, value:string}} CodeStep
+ * @typedef {{ids:WeakMap<Element,string>, nodes:Map<string,WeakRef<Element>>,
+ *   cleanup:FinalizationRegistry<string>, privateInputs?:WeakSet<Element>}} Registry
  * @typedef {{type:"page_wait", target?:Target, text?:string, url?:string, state?:"present"|"absent",
  *   timeoutMs?:number}} WaitStep
  * @typedef {{type:"page_click", target:Target} | {type:"page_check", target:Target, checked:boolean}
@@ -12,7 +15,7 @@
  *   | {type:"page_press", target?:Target, key:string, modifiers?:Modifier[]}
  *   | {type:"page_scroll", target?:Target, dx?:number, dy?:number, to?:"top"|"bottom"|"center"}
  *   | {type:"page_upload", target:Target, files:UploadFile[]}} EditStep
- * @typedef {(ReadStep|WaitStep|EditStep) & {frame?:string[]}} PageStep
+ * @typedef {(ReadStep|WaitStep|EditStep|CodeStep) & {frame?:string[]}} PageStep
  * @typedef {{ref?:string, role?:string, name?:string, text?:string, href?:string, src?:string,
  *   title?:string, sameOrigin?:boolean, cells?:string[], value?:string, disabled?:boolean,
  *   checked?:boolean, selected?:boolean, expanded?:boolean, required?:boolean, readOnly?:boolean}} Item
@@ -99,32 +102,32 @@ export function runPage(step) {
     return frame.contentDocument;
   }
 
-  /** @type {Document} */
+  const refKey = Symbol.for("macuse.page.refs");
+  /** @type {Document & {[refKey]?: Registry}} */
   let doc = document;
+  const topDocument = doc;
   let view = window;
 
   // Keep refs out of markup. A new document gets a new registry, and neither index
   // keeps removed nodes alive. A re-render is never permission to pick a replacement.
   function registry() {
-    const key = Symbol.for("macuse.page.refs");
-    /** @type {Document & {[key]?: ReturnType<typeof newRegistry>}} */
-    const owner = doc;
-    if (owner[key]) {
-      return owner[key];
+    if (doc[refKey]) {
+      return doc[refKey];
     }
-    const index = newRegistry();
-    Object.defineProperty(owner, key, { value: index });
+    /** @type {Registry} */
+    const index = {
+      ids: new WeakMap(),
+      nodes: new Map(),
+      cleanup: new FinalizationRegistry((id) => index.nodes.delete(id)),
+    };
+    Object.defineProperty(doc, refKey, { value: index });
     return index;
   }
 
-  function newRegistry() {
-    /** @type {WeakMap<Element,string>} */
-    const ids = new WeakMap();
-    /** @type {Map<string,WeakRef<Element>>} */
-    const nodes = new Map();
-    /** @type {FinalizationRegistry<string>} */
-    const cleanup = new FinalizationRegistry((id) => nodes.delete(id));
-    return { ids, nodes, cleanup };
+  // Track private inputs across same-origin frame adoption, independently of frame refs.
+  /** @param {Element} element */
+  function privateInput(element) {
+    return topDocument[refKey]?.privateInputs?.has(element) === true;
   }
 
   /** @param {Element} element */
@@ -230,27 +233,13 @@ export function runPage(step) {
 
   const links = "a:any-link,area:any-link";
   const xlink = "http://www.w3.org/1999/xlink";
+  const controlRoles =
+    "button checkbox combobox link listbox menuitem menuitemcheckbox menuitemradio " +
+    "option radio searchbox slider spinbutton switch tab textbox treeitem";
   const controls =
     `${links},button,input:not([type=hidden]),select,textarea,summary,[contenteditable]:not([contenteditable=false]),[tabindex]:not([tabindex="-1"]),[onclick],` +
-    [
-      "button",
-      "checkbox",
-      "combobox",
-      "link",
-      "listbox",
-      "menuitem",
-      "menuitemcheckbox",
-      "menuitemradio",
-      "option",
-      "radio",
-      "searchbox",
-      "slider",
-      "spinbutton",
-      "switch",
-      "tab",
-      "textbox",
-      "treeitem",
-    ]
+    controlRoles
+      .split(" ")
       .map((value) => `[role~="${value}"]`)
       .join(",");
   const rowSelector = "tr,[role=row]";
@@ -268,31 +257,21 @@ export function runPage(step) {
     output: "status",
   };
 
+  /** @type {Record<string,string>} */
+  const implicit = { checkbox: "checkbox", radio: "radio", range: "slider", number: "spinbutton" };
+
   /** @param {HTMLInputElement} element */
-  function inputRole(element) {
-    switch (element.type) {
-      case "button":
-      case "image":
-      case "reset":
-      case "submit":
-        return "button";
-      case "checkbox":
-      case "radio":
-        return element.type;
-      case "range":
-        return "slider";
-      case "number":
-        return "spinbutton";
-      case "search":
-        return element.list ? "combobox" : "searchbox";
-      case "email":
-      case "tel":
-      case "url":
-      case "text":
-        return element.list ? "combobox" : "textbox";
-      default:
-        return "input";
+  function inputRole({ type, list }) {
+    if (["button", "image", "reset", "submit"].includes(type)) {
+      return "button";
     }
+    if (["email", "tel", "url", "text", "search"].includes(type)) {
+      if (list) {
+        return "combobox";
+      }
+      return type === "search" ? "searchbox" : "textbox";
+    }
+    return implicit[type] ?? "input";
   }
 
   /** @param {Element} element */
@@ -379,10 +358,7 @@ export function runPage(step) {
       return normalize(element.getAttribute("placeholder"));
     }
     // Generic wrappers have descendant text, not a control name.
-    if (
-      !element.matches(controls) &&
-      !element.matches("h1,h2,h3,h4,h5,h6,th,td,tr,option,[role]")
-    ) {
+    if (!element.matches(`${controls},h1,h2,h3,h4,h5,h6,th,td,tr,option,[role]`)) {
       return "";
     }
     const text = normalize(rendered(element));
@@ -394,6 +370,9 @@ export function runPage(step) {
 
   /** @param {Element} element */
   function name(element) {
+    if (privateInput(element)) {
+      return "Private input";
+    }
     for (const label of [
       labelledBy(element),
       normalize(element.getAttribute("aria-label")),
@@ -506,10 +485,7 @@ export function runPage(step) {
   /** @param {Element} element @param {string} key */
   function booleanState(element, key) {
     const value = element.getAttribute(key);
-    if (value === "true" || value === "false") {
-      return value === "true";
-    }
-    return;
+    return value === "true" || value === "false" ? value === "true" : undefined;
   }
 
   /** @param {Element} element */
@@ -525,16 +501,13 @@ export function runPage(step) {
 
   /** @param {Element} element */
   function fieldValue(element) {
-    if (
-      element instanceof view.HTMLInputElement &&
-      !element.matches("[type=password],[type=hidden],[type=file]")
-    ) {
-      return element.value;
+    if (element instanceof view.HTMLInputElement) {
+      const hidden = privateInput(element) || ["password", "hidden", "file"].includes(element.type);
+      return hidden ? undefined : element.value;
     }
-    if (element instanceof view.HTMLSelectElement || element instanceof view.HTMLTextAreaElement) {
-      return element.value;
-    }
-    return;
+    return element instanceof view.HTMLSelectElement || element instanceof view.HTMLTextAreaElement
+      ? element.value
+      : undefined;
   }
 
   /** @param {Element} link */
@@ -562,32 +535,19 @@ export function runPage(step) {
 
   /** @param {Element} element @returns {Item} */
   function controlRecord(element) {
-    /** @type {Item} */
-    const item = { role: role(element), name: capText(name(element), 240) };
     const states = {
+      role: role(element),
+      name: capText(name(element), 240),
       value: fieldValue(element),
       checked: checked(element),
       selected: booleanState(element, "aria-selected"),
       expanded: booleanState(element, "aria-expanded"),
+      disabled: disabled(element) || undefined,
+      required: element.matches(":required,[aria-required=true]") || undefined,
+      readOnly: element.matches("[readonly],[aria-readonly=true]") || undefined,
+      href: element.matches(links) ? linkHref(element) : undefined,
     };
-    for (const [key, value] of Object.entries(states)) {
-      if (value !== undefined) {
-        Object.assign(item, { [key]: value });
-      }
-    }
-    if (disabled(element)) {
-      item.disabled = true;
-    }
-    if (element.matches(":required,[aria-required=true]")) {
-      item.required = true;
-    }
-    if (element.matches("[readonly],[aria-readonly=true]")) {
-      item.readOnly = true;
-    }
-    if (element.matches(links)) {
-      item.href = linkHref(element);
-    }
-    return item;
+    return Object.fromEntries(Object.entries(states).filter(([, value]) => value !== undefined));
   }
 
   /** @param {Element} element @param {ReadStep["format"]} format @returns {Item} */
@@ -990,9 +950,56 @@ export function runPage(step) {
       throw new PageError("unsupported_action", "This field has no native setter.");
     }
     focusElement(element);
+    // Focus handlers can replace or disable a field. Recheck before writing, and
+    // remember only the DOM node, never the code, even if verification fails.
+    if (step.type === "page_enter_code") {
+      const index = registry();
+      index.privateInputs ??= new WeakSet();
+      index.privateInputs.add(codeInput(step));
+    }
     dispatched = true;
     descriptor.set.call(element, value);
     notify(element, "insertText");
+  }
+
+  /** @param {CodeStep} request */
+  function codeInput(request) {
+    if (
+      view !== view.top ||
+      !view.isSecureContext ||
+      !["http:", "https:"].includes(view.location.protocol) ||
+      view.origin !== request.origin ||
+      view.location.origin !== request.origin
+    ) {
+      throw new PageError("target_changed", "The secure top-level page changed. Read it again.");
+    }
+    const input = unique(fromRef(request.target.ref), "visible element");
+    if (
+      !(input instanceof view.HTMLInputElement) ||
+      !["text", "tel", "number", "password"].includes(input.type)
+    ) {
+      throw new PageError("unsupported_action", "Expected a code input.");
+    }
+    if (disabled(input) || input.matches("[readonly],[aria-readonly=true]")) {
+      throw new PageError("action_failed", "The code input is disabled or read-only.");
+    }
+    return input;
+  }
+
+  /** @param {CodeStep & {frame?:string[]}} request */
+  function enterCode(request) {
+    if (
+      request.frame !== undefined ||
+      typeof request.value !== "string" ||
+      !/^\d+$/u.test(request.value) ||
+      typeof request.target.ref !== "string" ||
+      Object.keys(request.target).length !== 1
+    ) {
+      throw new PageError("invalid_argument", "Expected a private numeric code and input ref.");
+    }
+    const input = codeInput(request);
+    setField(input, view.HTMLInputElement.prototype, "value", request.value);
+    return finishEdit(input, input.value === request.value, {});
   }
 
   /** @param {string} text */
@@ -1029,9 +1036,9 @@ export function runPage(step) {
       inputRole(element) !== "button" &&
       !["checkbox", "file", "hidden", "radio"].includes(element.type)
     ) {
-      const password = element.type === "password";
+      const privateValue = element.type === "password" || privateInput(element);
       setField(element, view.HTMLInputElement.prototype, "value", value);
-      return password || element.type === "password"
+      return privateValue || element.type === "password"
         ? { verified: value === element.value }
         : { verified: valueMatches(element, value, element.value), value: element.value };
     }
@@ -1390,11 +1397,15 @@ export function runPage(step) {
   }
 
   try {
+    if (step.type === "page_enter_code") {
+      return enterCode(step);
+    }
     doc = (step.frame ?? []).reduce(enterFrame, document);
     view = doc.defaultView ?? window;
     const page = { url: doc.URL, title: doc.title };
     if (step.type === "page_read") {
-      return read(step, page);
+      const { visibilityState } = doc;
+      return read(step, { ...page, visibilityState, documentHasFocus: doc.hasFocus() });
     }
     if (step.type === "page_wait") {
       return { ...page, matched: wait(step) !== (step.state === "absent") };

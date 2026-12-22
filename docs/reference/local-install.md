@@ -70,6 +70,22 @@ If the tab is missing, check that Macuse is enabled in the intended profile and 
 
 Built-in reads, waits and form actions work without Apple Events or user scripts. Only custom `page_eval` expressions need **Macuse → Details → Allow User Scripts** on [Chrome 138 and later](https://developer.chrome.com/docs/extensions/reference/api/userScripts). Chrome 135–137 uses Developer mode for this; earlier versions lack `userScripts.execute`.
 
+### Check a stalled page
+
+Some pages [pause updates while hidden](https://developer.mozilla.org/en-US/docs/Web/API/Page_Visibility_API). If a list looks incomplete or a sign-in challenge stalls, inspect `page_read` first. Don’t ask the user to switch tabs. Check `browsers[].supportedActions` on the live link: both editions include the actions below from 1.3.0, but an open profile may still run older code.
+
+1. If the page is hidden, `action: { type: "page_show" }` moves an inactive `page_open` tab into a separate unfocused window. For a tab Macuse didn’t open, consider another view on the site or use `page_open` on the same profile for an authorized read-only page. Never replay a mutation to recreate a view.
+2. Keep the same `browserId` and `tabId`. Run `page_read` again and check both `visibilityState` and the expected content. A [selected tab](https://developer.chrome.com/docs/extensions/reference/api/tabs#type-Tab) can still be hidden when covered; a [visible page can lack focus](https://developer.chrome.com/docs/web-platform/page-lifecycle-api) (`documentHasFocus: false`). Honor no-focus requests. If authorized work needs focus, use a separate native call to focus only the identified dedicated window.
+3. Use `action: { type: "page_return" }` to move the tab back inactive. For both moves, check `verified`, `browserWindowId`, `dispatched` and focus changes. Inspect fresh state if uncertain.
+
+### Sign in on a linked tab
+
+Reuse the existing session when possible. For an authorized sign-in:
+
+1. **Identify the prompt.** Use page actions only for the site. Inspect browser controls and software passkey choosers separately with native Accessibility and choose the intended account. If local approval is pending, wait for success or expiry. Try the site’s authorized alternatives before asking the user to intervene. Only the user can complete a required biometric check.
+2. **Enter a numeric one-time code privately.** In interactive Pi, verify the HTTPS site (or local loopback page) and get a fresh `ref` for the intended top-level input with `page_read`. Call `macuse_act({ browserId, tabId, action: { type: "page_enter_code", target: { ref } } })` alone. The user checks the host in **Pi’s “Sign-in code: …” terminal prompt**, types directly into the masked field and presses Enter to confirm or Escape to cancel. Never request a chat reply or use an external composer that may save drafts. Without this prompt, the user enters the code on the site.
+3. **Verify the result.** Macuse rechecks the origin and field before filling. It doesn’t submit or return the code, but the site and its scripts can read or submit it immediately. Check a separate success indicator, not the filled field. Don’t capture or evaluate the code.
+
 ### Use Apple Events without an extension
 
 For **Safari**, two settings let Macuse work in an existing tab, even when another tab is selected:
@@ -198,7 +214,7 @@ Pi exposes five tools by default. The CLI, Antigravity and MCP also expose all t
 - `macuse_wait` waits up to ten minutes for a window, title, URL, sheet, popover or element. Combine alternatives with `anyOf`. Inside an action batch, put `{ type: "wait", condition }` before the dependent step, optionally with `timeoutMs` and `intervalMs`. A timeout returns `verification_failed` and skips later steps.
 - `macuse_reset` clears snapshots without undoing app changes.
 
-Keep `page_*` actions pinned to one tab. Never switch tabs or substitute foreground input. Use a separate native call for browser controls such as **Reload** on the extensions page.
+Keep `page_*` actions pinned to one tab. Don’t substitute the selected tab or foreground input. Use a separate native call for browser controls such as **Reload** on the extensions page or a [sign-in chooser](#sign-in-on-a-linked-tab).
 
 In Pi, use `tool_search`, `codemode` or explicit tool selection for `macuse_record_start`, `macuse_record_status` and `macuse_record_stop`. Recording saves Accessibility steps locally with password redaction, not video. `maxDurationSec` defaults to 1800 (30 minutes) and allows up to 86400 (24 hours). Recordings, screenshots and clipboard reads can still include private content.
 

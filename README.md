@@ -42,6 +42,12 @@ Try asking Pi:
 
 Macuse can read, fill and click on the page without selecting its tab or sending keystrokes. A linked Chrome or Brave profile can also open a new tab in the background. See [browser setup](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#browser-setup) for setup without Pi and the Apple Events option for Chromium browsers.
 
+Some sites pause updates when a tab is hidden. If a list stalls, Macuse can move a tab it opened to a separate, unfocused window, check the missing data and move it back. You don’t need to switch tabs. See [how to check a stalled page](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#check-a-stalled-page).
+
+### If the site asks you to sign in
+
+You complete any required personal approval. For a numeric one-time code, check the displayed host and type directly into **Pi’s private terminal field**. Don’t use a chat reply or an external composer, which may save drafts. Macuse fills the field without returning the digits in the action result. The site can read or submit them immediately. [See how sign-in works](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#sign-in-on-a-linked-tab).
+
 ## What you can do
 
 - **Filter a table:** “Of the selected jobs that failed in Staging, show just the name and owner.” Macuse can read offscreen rows when the app makes them available through Accessibility.
@@ -55,7 +61,7 @@ You can also inspect notifications and the clipboard, run a Shortcut or record a
 
 Macuse stays in the background by default. For Mac apps, automatic focus changes and foreground input are off unless a call explicitly opts in with `allowFocus: true`. If a background action needs focus, Macuse stops with `focus_required` instead of interrupting your typing. Browser page actions never switch to foreground input. Apps, websites, dialogs and explicit focus, navigation or script actions can still change focus themselves.
 
-Your sign-in stays in the browser. What the agent reads, including tab titles, URLs, page text, screenshots and clipboard contents, can become part of the conversation sent to your model provider. When the agent attaches a file, the site can upload it immediately.
+What the agent reads, including tab titles, URLs, page text, screenshots and clipboard contents, can become part of the conversation sent to your model provider. A private prompt doesn’t prevent a website from displaying a code elsewhere or a later screenshot or script from capturing it. When the agent attaches a file, the site can upload it immediately.
 
 To pause new requests through the Chrome or Brave extension, open its toolbar popup and turn off **Allow Macuse in this profile**. See the [browser extension privacy policy](PRIVACY.md).
 
