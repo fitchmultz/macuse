@@ -110,7 +110,7 @@ nodeTest(
           /** @param {{injectImmediately?:boolean}} injection */
           executeScript: (injection) =>
             injection.injectImmediately === true
-              ? [{ documentId, result: "complete" }]
+              ? [{ documentId, result: { state: "complete" } }]
               : executeScript(),
         },
         get userScripts() {

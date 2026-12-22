@@ -448,6 +448,7 @@ nodeTest(
               `(${String(func)})(...args)`,
               createContext({
                 args: args ?? [],
+                performance,
                 document: committedNow ? document : { readyState: "complete" },
               }),
             )
@@ -490,6 +491,86 @@ nodeTest(
   },
 );
 
+nodeTest("same-URL navigation distinguishes a missing document from an unknown one", async (t) => {
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "chrome");
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fx = await loadWorkerFixture("nav-recovered-document");
+  const update = t.mock.method(fx.tabs, "update");
+  t.mock.method(performance, "now", () => 100);
+  const original = { id: 8, windowId: 1, url: "https://app.example/", status: "complete" };
+  for (const [id, state, verified] of /** @type {const} */ ([
+    ["error-recovered", {}, true],
+    ["error-no-content", {}, false],
+    ["error-no-id", {}, false],
+    ["no-probe", {}, false],
+    ["discarded", { discarded: true }, true],
+    ["frozen-unchanged", { frozen: true }, false],
+    ["frozen-recovered", { frozen: true }, true],
+    ["frozen-next", { frozen: true }, true],
+  ])) {
+    const initial = { ...original, ...state };
+    const suspended = "discarded" in state || "frozen" in state;
+    const url = id === "frozen-next" ? "https://next.example/" : original.url;
+    fx.tabMap.set(8, initial);
+    const execute = t.mock.fn(() => {
+      if (fx.tabMap.get(8) === initial) {
+        if (suspended) {
+          return Promise.withResolvers().promise;
+        }
+        throw new Error(
+          id === "no-probe" ? "Cannot find context" : "Frame with ID 0 is showing error page",
+        );
+      }
+      const timeOrigin = performance.timeOrigin + (id === "frozen-recovered" ? 101 : 99);
+      if (id === "frozen-recovered") {
+        const refrozen = { ...original, frozen: true };
+        fx.tabMap.set(8, refrozen);
+        fx.onUpdated.fire(8, { frozen: true }, refrozen);
+      }
+      return [
+        {
+          documentId: id === "error-no-id" ? undefined : "current",
+          result: { state: "interactive", timeOrigin },
+        },
+      ];
+    });
+    fx.setScriptImpl(execute);
+    update.mock.resetCalls();
+    fx.ports[0]?.onMessage.fire({
+      id,
+      tabId: "8",
+      step: { type: "page_navigate", url, timeoutMs: 120 },
+    });
+    await fx.flush();
+    assert.equal(update.mock.callCount(), 1, id);
+    if (suspended) {
+      fx.onUpdated.fire(8, { status: "loading" }, initial);
+      await fx.flush();
+      assert.equal(execute.mock.callCount(), 0, id);
+    }
+    if (id !== "error-no-content") {
+      const current = { ...original, url, status: "loading", frozen: false, discarded: false };
+      fx.tabMap.set(8, current);
+      fx.onUpdated.fire(
+        8,
+        suspended ? { frozen: false, discarded: false } : { status: "loading" },
+        current,
+      );
+      await fx.flush();
+    }
+    t.mock.timers.tick(120);
+    await fx.flush();
+    assert.partialDeepStrictEqual(
+      fx.posted.pop(),
+      verified
+        ? { id, tabId: "8", verified, url }
+        : { id, tabId: "8", dispatched: true, error: { code: "unknown_outcome" } },
+    );
+  }
+});
+
 nodeTest("navigation never dispatches after its initial document check expires", async (t) => {
   t.after(() => {
     Reflect.deleteProperty(globalThis, "chrome");
@@ -520,7 +601,7 @@ nodeTest("navigation never dispatches after its initial document check expires",
       dispatched: false,
       error: { code: "action_failed" },
     });
-    before.resolve([{ documentId: "old", result: "complete" }]);
+    before.resolve([{ documentId: "old", result: { state: "complete" } }]);
     await fx.flush();
     assert.equal(update.mock.callCount(), 0);
     assert.equal(fx.onUpdated.listeners.size, 0);
@@ -535,7 +616,7 @@ nodeTest("navigation rejects an unchanged document, but preserves fragment chang
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const fx = await loadWorkerFixture("nav-old-document");
   const old = { id: 8, windowId: 1, url: "https://app.example/", status: "complete" };
-  fx.setScriptImpl(() => [{ documentId: "original", result: "complete" }]);
+  fx.setScriptImpl(() => [{ documentId: "original", result: { state: "complete" } }]);
   for (const [id, url] of [
     ["unchanged", old.url],
     ["reload", old.url],
@@ -602,7 +683,7 @@ nodeTest("navigation rechecks the active document after an outstanding DOM probe
     if (id === "replaced") {
       fx.onUpdated.fire(9, { status: "loading" }, loading);
     }
-    probe.resolve([{ documentId: "initial", result: "interactive" }]);
+    probe.resolve([{ documentId: "initial", result: { state: "interactive" } }]);
     await fx.flush();
     if (id === "stable") {
       assert.partialDeepStrictEqual(fx.posted.pop(), {
@@ -617,7 +698,7 @@ nodeTest("navigation rechecks the active document after an outstanding DOM probe
       await fx.flush();
       assert.partialDeepStrictEqual(fx.posted.pop(), { id, error: { code: "unknown_outcome" } });
     }
-    replacement.resolve([{ documentId: "new", result: "complete" }]);
+    replacement.resolve([{ documentId: "new", result: { state: "complete" } }]);
     await fx.flush();
     assert.equal(fx.posted.length, 0);
   }
@@ -653,7 +734,7 @@ nodeTest(
         if (navigate) {
           return fx.tabMap.get(tabId) === committed
             ? [{ error: message }]
-            : [{ documentId: "original", result: "complete" }];
+            : [{ documentId: "original", result: { state: "complete" } }];
         }
         throw new Error(message);
       });
