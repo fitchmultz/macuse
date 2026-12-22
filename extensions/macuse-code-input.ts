@@ -8,6 +8,16 @@ import {
   wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 
+function inputText(data: string): string {
+  // ProcessTerminal delivers a complete bracketed paste in one input event.
+  const start = "\x1b[200~";
+  const end = "\x1b[201~";
+  if (data.startsWith(start) && data.endsWith(end)) {
+    return data.slice(start.length, -end.length);
+  }
+  return decodePrintableKey(data) ?? data;
+}
+
 export async function requestVerificationCode(
   ui: Pick<ExtensionContext["ui"], "custom">,
   host: string,
@@ -62,7 +72,7 @@ export async function requestVerificationCode(
             digits = digits.slice(0, -1);
             tui.requestRender();
           } else {
-            const input = decodePrintableKey(data) ?? data;
+            const input = inputText(data);
             if (/^[0-9]+$/u.test(input)) {
               digits += input;
               tui.requestRender();

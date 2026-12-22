@@ -1,6 +1,6 @@
 import { evaluate } from "./evaluate.js";
 import { runPage } from "./page.js";
-import { forgetTab, moveTab, observeFocus, rememberTab } from "./tab-windows.js";
+import { forgetTab, moveTab, observeFocus, openWindowId, rememberTab } from "./tab-windows.js";
 
 /** @typedef {Parameters<typeof runPage>[0]} PageStep */
 /** @typedef {{type:"page_open",url:string,timeoutMs:number} | {type:"page_navigate",url:string,timeoutMs:number}} Navigation */
@@ -409,19 +409,17 @@ async function navigationResult(tabId, step, initial) {
 
 /** @param {Navigation} step */
 async function open(step) {
-  const window = await chrome.windows
-    .getLastFocused({ windowTypes: ["normal"] })
-    .catch(() => undefined);
-  if (window?.id === undefined) {
-    return failure("target_not_found", "No normal browser window is open.");
+  const windowId = await openWindowId().catch(() => undefined);
+  if (windowId === undefined) {
+    return failure("target_not_found", "No normal browser window is available for a new tab.");
   }
-  const tab = await chrome.tabs.create({ active: false, windowId: window.id, url: step.url });
+  const tab = await chrome.tabs.create({ active: false, windowId, url: step.url });
   if (tab.id === undefined) {
     return failure("unknown_outcome", "Browser did not return the new tab ID.");
   }
   const [reply] = await Promise.all([
     navigationResult(tab.id, step),
-    rememberTab(tab.id, window.id),
+    rememberTab(tab.id, windowId),
   ]);
   return reply;
 }

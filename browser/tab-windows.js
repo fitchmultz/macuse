@@ -78,6 +78,30 @@ function selection(tabs) {
   return tabs.find((item) => item.active)?.id;
 }
 
+/** @param {number} tabId */
+async function homeFor(tabId) {
+  const name = key(tabId);
+  const home = (await chrome.storage.session.get(name))[name];
+  return isHome(home) ? home : undefined;
+}
+
+export async function openWindowId() {
+  const window = await chrome.windows.getLastFocused({ windowTypes: ["normal"], populate: true });
+  const tabs = window.tabs ?? [];
+  const tabId = tabs[0]?.id;
+  if (window.id === undefined || tabId === undefined || !dedicated(tabs, tabId)) {
+    return window.id;
+  }
+  // Native focus can make a page_show window last-focused. Keep it single-tab for page_return.
+  const home = await homeFor(tabId).catch(() => undefined);
+  if (home?.shown?.windowId !== window.id) {
+    return window.id;
+  }
+  // If the original window closed, there is no return path left to preserve.
+  const original = await tabsIn(home.windowId).catch(() => []);
+  return original.length > 0 ? home.windowId : window.id;
+}
+
 /** @param {number} tabId @param {Home} home @param {Bounds | undefined} bounds */
 async function show(tabId, home, bounds) {
   const tabs = await tabsIn(home.windowId);
@@ -155,9 +179,8 @@ export async function moveTab(tabId, step) {
   }
   moving.add(tabId);
   try {
-    const name = key(tabId);
-    const home = (await chrome.storage.session.get(name))[name];
-    if (!isHome(home)) {
+    const home = await homeFor(tabId);
+    if (!home) {
       return blocked("Use a tab opened by page_open in this browser session.");
     }
     if (step.type === "page_return") {

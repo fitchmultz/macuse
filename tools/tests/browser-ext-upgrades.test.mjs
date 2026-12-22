@@ -407,16 +407,36 @@ nodeTest(
     assert.partialDeepStrictEqual(await workerReply(resumed, "9", back), unchanged);
     assert.equal(move.mock.callCount(), 0);
 
-    // The selected tab in the destination changed while away. The dedicated window
-    // was focused outside the worker; returning its only tab transfers browser focus.
+    const lastFocused = t.mock.fn(async () => ({ id: 4, tabs: [dedicated] }));
+    Object.assign(resumed.windows, { getLastFocused: lastFocused });
+    resumed.tabs.create = async (props) => {
+      const created = { id: 12, index: 1, ...props };
+      resumed.tabMap.set(12, created);
+      return created;
+    };
+    resumed.setScriptImpl(() => [{ documentId: "another", result: { state: "complete" } }]);
+    // Without the original window, the remaining window still accepts inactive tabs.
+    assert.partialDeepStrictEqual(await workerReply(resumed, undefined, open), { tabId: "12" });
+    assert.partialDeepStrictEqual(resumed.tabMap.get(12), { windowId: 4, active: false });
+    resumed.tabMap.delete(12);
+    resumed.tabs.onRemoved.fire(12);
+
+    // A second page_open must preserve a usable return path and the current selection.
+    // Returning the only tab from a focused window transfers browser focus.
     resumed.windowsState.list.push({ id: 1, focused: false });
     resumed.tabMap.set(8, { ...tab, id: 8, active: true, index: 0 });
+    assert.partialDeepStrictEqual(await workerReply(resumed, undefined, open), { tabId: "12" });
     assert.deepEqual(await workerReply(resumed, "9", back), {
       ...moved,
       browserWindowId: 1,
       browserFocusChanged: true,
     });
     assert.deepEqual(move.mock.calls[0]?.arguments, [9, { windowId: 1, index: 1 }]);
+    assert.deepEqual(lastFocused.mock.calls[0]?.arguments, [
+      { windowTypes: ["normal"], populate: true },
+    ]);
+    assert.partialDeepStrictEqual(resumed.tabMap.get(12), { windowId: 1, active: false });
+    resumed.tabs.onRemoved.fire(12);
     assert.deepEqual([...resumed.session.values()], [{ windowId: 1 }]);
     resumed.tabs.onRemoved.fire(9);
     assert.equal(resumed.session.size, 0);

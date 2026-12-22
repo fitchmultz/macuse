@@ -67,6 +67,20 @@ nodeTest("private entry keeps the host on one narrow line and masks edited digit
   assert.equal(await result, "01234");
 });
 
+nodeTest("bracketed paste accepts only digits and stays editable until Enter", async (t) => {
+  const { dialog, input, result } = prompt(t);
+  input("\x1b[200~01234\x1b[201~");
+  input("\x1b[200~5x6\x1b[201~");
+  input("\x1b[200~7\r\n8\x1b[201~");
+  const lines = dialog.render(30);
+  assert.ok(lines.includes(`•••••${CURSOR_MARKER}${renderFakeCursor(" ")}`));
+  assert.doesNotMatch(stripTerminalSequences(lines.join("")), /\d/u);
+  input("\x7f");
+  input("9");
+  input("\r");
+  assert.equal(await result, "01239");
+});
+
 nodeTest("Escape, interrupt and abort discard a partial entry", async (t) => {
   for (const key of ["\x1b", "\x03", undefined]) {
     const { controller, input, result } = prompt(t);
