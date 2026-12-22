@@ -175,7 +175,9 @@ Replace `example.org` with part of a tab’s title or URL, or omit `query` to li
 
 Check that profile’s `supportedActions` before batching steps, especially `page_scroll`, `page_press` and `page_upload`. A site can upload attached files immediately. If support is missing or unconfirmed, Macuse returns `unsupported_action` before any step runs.
 
-`extensionVersion` identifies the running extension when reported. `null` means unknown, not necessarily outdated. If a built-in action is missing, check `installation` (`store`, `unpacked` or `unknown`), [update the right edition](#helper-installation-and-updates) and list again. If the edition is unknown, check the profile’s extensions page. Custom `page_eval` requires `pageEvalAvailable: true` on an unpacked install.
+`extensionVersion` is the running extension’s reported version. `versionSkew` is `true` if it differs from the expected release for that `installation`, `false` if it matches and `null` if either version or the edition is unknown. The Store extension, unpacked extension and Macuse package have separate release versions. `versionSkew` is informational; only `supportedActions` determines which actions the profile supports.
+
+If a built-in action is missing, check `installation` (`store`, `unpacked` or `unknown`), [update the right edition](#helper-installation-and-updates) and list again. If the edition is unknown, check the profile’s extensions page. Custom `page_eval` requires `pageEvalAvailable: true` on an unpacked install.
 
 For **Apple Events**, discover the window first. Replace the sample numbers in the second command with `windows[].windowId` and that window’s `browser.tabs[].index` from the first result. Safari’s index starts at one. For Chromium, prefer the scripted `tabId` instead of `tabIndex`.
 
