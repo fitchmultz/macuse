@@ -32,7 +32,7 @@ pi
 
 - **Mac apps:** The next native request updates the helper if needed. `/macuse-status` shows this Pi session’s connection without starting the helper. An idle session is normal before first use.
 - **Chrome Web Store:** The browser [updates the extension automatically](https://developer.chrome.com/docs/extensions/develop/concepts/extensions-update-lifecycle) after a release is published. Updating Macuse in Pi doesn’t update the Store extension. If an update is pending, restart the browser when convenient.
-- **Unpacked Chrome or Brave extension:** List linked tabs to refresh the files on disk, then click **Reload** on the Macuse card at `chrome://extensions` or `brave://extensions` in that profile. You don’t need to link it again.
+- **Unpacked Chrome or Brave extension:** List linked tabs to refresh the files on disk. Older installs can keep running the previous worker even after a browser restart. To apply the update immediately, click **Reload** on the Macuse card at `chrome://extensions` or `brave://extensions` in that profile, then [list tabs again](#check-browser-tabs-from-the-cli) and check `supportedActions`. You don’t need to link the profile again.
 
 [List tabs again](#check-browser-tabs-from-the-cli) to check what the running extension supports. New files on disk don’t mean an open profile has loaded them.
 
