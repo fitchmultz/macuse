@@ -120,7 +120,7 @@ Ask your agent:
 
 You should get a list of apps without a permission prompt. This first native call downloads and verifies the signed Macuse Helper. When you ask for windows, screenshots or OCR, macOS requests [access for Macuse Helper](local-install.md) as needed.
 
-For signed-in tabs, follow [browser setup](local-install.md#browser-setup) on the same Mac, then ask the agent to call `macuse_list` with `includeBrowserTabs: true`. The same server handles [page actions](../../skills/macuse/SKILL.md#signed-in-browser-tabs) through `macuse_act`.
+For signed-in tabs, follow [browser setup](local-install.md#browser-setup) on the same Mac, then ask the agent to call `macuse_list` with `includeBrowserTabs: true`. The same server handles [page actions](../../skills/macuse/SKILL.md#signed-in-browser-tabs) through `macuse_act`. If [sign-in](local-install.md#sign-in-on-a-linked-tab) needs a code, enter it directly on the verified site, never in chat. The private `page_enter_code` prompt requires interactive Pi and isn’t available over MCP.
 
 ## Update Macuse
 

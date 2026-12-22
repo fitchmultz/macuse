@@ -7,7 +7,8 @@ import nodeTest from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { pageActionNames } from "../../lib/browser-actions.mjs";
-import { listBrowsers, sendBrowserStep } from "../../lib/browser-link.mjs";
+import { listBrowsers, preflightBrowser, sendBrowserStep } from "../../lib/browser-link.mjs";
+import { runBrowserPages } from "../../lib/browser-pages.mjs";
 import { extensionIdsByInstallation, fromBrowser, linkDirectory } from "../../lib/browser-wire.mjs";
 import { isObject } from "../../lib/guards.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
@@ -249,12 +250,288 @@ nodeTest(
           extensionVersion: null,
           versionSkew: null,
           installation: "unknown",
-          supportedActions: pageActionNames.filter((name) => name !== "page_eval"),
+          supportedActions: [
+            "page_open",
+            "page_navigate",
+            "page_close",
+            "page_read",
+            "page_click",
+            "page_fill",
+            "page_select",
+            "page_check",
+            "page_press",
+            "page_scroll",
+            "page_upload",
+            "page_wait",
+          ],
         },
       ],
       connected: new Set(["Chrome"]),
       unavailable: [],
     });
+  },
+);
+
+nodeTest(
+  "only explicitly advertised linked actions pass preflight",
+  { timeout: 5_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const { child, browserId, next } = await launch();
+    for (const type of ["page_show", "page_return", "page_enter_code"]) {
+      const request = preflightBrowser(browserId, [{ type }], signal());
+      const probe = await next();
+      assert.deepEqual(probe.step, { type: "page_tabs", capabilitiesOnly: true });
+      child.stdin.write(
+        frame({
+          id: probe.id,
+          browser: "Chrome",
+          tabs: [],
+          extensionVersion: "1.3.0",
+          pageEvalAvailable: true,
+          supportedActions: ["page_open", "page_fill"],
+        }),
+      );
+      const result = await request;
+      assert.equal(result.error?.code, "unsupported_action");
+      assert.ok(result.error.message.includes(type));
+    }
+    const pending = preflightBrowser(browserId, [{ type: "page_enter_code" }], signal(), tab.tabId);
+    const probe = await next();
+    assert.deepEqual(probe.step, { type: "page_tabs" });
+    child.stdin.write(
+      frame({
+        id: probe.id,
+        browser: "Chrome",
+        supportedActions: pageActionNames,
+        tabs: [{ ...tab, tabId: "9", selected: true, url: "https://other.test" }, tab],
+      }),
+    );
+    assert.deepEqual(await pending, { browserId, url: tab.url });
+  },
+);
+
+/** @type {import("../../lib/macuse-session.mjs").SessionNativeClient} */
+const nativeClient = {
+  async call(method) {
+    assert.equal(method, "list");
+    return { displays: [{ visibleFrame: { x: 0, y: 24, width: 1440, height: 800 } }], windows: [] };
+  },
+  async reset() {
+    return {};
+  },
+  async stop() {
+    return;
+  },
+  status: () => ({ running: false, activeRequests: 0 }),
+};
+
+nodeTest(
+  "presentation keeps the opened tab pinned and reports visibility separately from focus",
+  { timeout: 5_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const { child, browserId, next } = await launch();
+    const session = new MacuseSession({ nativeClient });
+    const actions = [
+      { type: "page_open", url: tab.url },
+      { type: "page_show" },
+      { type: "page_read" },
+      { type: "page_return" },
+    ];
+    const pending = session.callTool("macuse_act", { browserId, actions });
+    child.stdin.write(
+      frame({
+        id: (await next()).id,
+        browser: "Chrome",
+        tabs: [],
+        supportedActions: pageActionNames,
+      }),
+    );
+    const shown = { browserWindowId: 3, verified: true, dispatched: true };
+    const read = { items: [], visibilityState: "visible", documentHasFocus: false };
+    const returned = { ...shown, browserWindowId: tab.browserWindowId };
+    for (const [i, fields] of [{ dispatched: true }, shown, read, returned].entries()) {
+      const request = await next();
+      assert.equal(request.tabId, i === 0 ? undefined : tab.tabId);
+      assert.ok(isObject(request.step));
+      assert.equal(request.step.type, actions[i]?.type);
+      if (request.step.type === "page_show") {
+        assert.partialDeepStrictEqual(request.step.bounds, { left: 0, top: 24 });
+      } else {
+        assert.equal(request.step.bounds, undefined);
+      }
+      child.stdin.write(
+        frame({
+          id: request.id,
+          tabId: tab.tabId,
+          browserTabChanged: i === 1,
+          browserFocusChanged: false,
+          ...fields,
+        }),
+      );
+    }
+    const { structuredContent: result } = await pending;
+    assert.partialDeepStrictEqual(result, {
+      browserId,
+      tabId: tab.tabId,
+      completedCount: 4,
+      browserTabChanged: true,
+      browserFocusChanged: false,
+      steps: [{ type: "page_open" }, shown, read, returned],
+    });
+  },
+);
+
+nodeTest(
+  "private entry prompts only for a supported secure tab and reset discards late input",
+  { timeout: 5_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const { child, browserId, next } = await launch();
+    const session = new MacuseSession({ nativeClient });
+    const action = { type: "page_enter_code", target: { ref: "field" } };
+    const input = { browserId, tabId: tab.tabId, action };
+    const url = "https://login.example:8443/verify?step=2";
+    /** @param {string} address @param {readonly string[]} [supportedActions] */
+    const inventory = async (address, supportedActions = pageActionNames) => {
+      const probe = await next();
+      assert.deepEqual(probe.step, { type: "page_tabs" });
+      child.stdin.write(
+        frame({
+          id: probe.id,
+          browser: "Chrome",
+          supportedActions,
+          tabs: [
+            { ...tab, tabId: "9", selected: true },
+            { ...tab, url: address },
+          ],
+        }),
+      );
+    };
+    /** @param {import("../../lib/macuse-session.mjs").MacuseResult} result @param {RegExp} reason */
+    const refused = ({ structuredContent }, reason) => {
+      assert.equal(structuredContent.outcome, "not_dispatched");
+      assert.equal(structuredContent.dispatched, false);
+      assert.match(structuredContent.error?.message ?? "", reason);
+    };
+    refused(await session.callTool("macuse_act", input), /interactive/u);
+    const cancel = t.mock.fn(async () => undefined);
+    const ask = () => session.callTool("macuse_act", input, { requestCode: cancel });
+    const unsupported = ask();
+    await inventory(url, ["page_fill"]);
+    refused(await unsupported, /supportedActions/u);
+    const insecure = ask();
+    await inventory("http://login.example/");
+    refused(await insecure, /HTTPS/u);
+    assert.equal(cancel.mock.callCount(), 0);
+    const cancelled = ask();
+    await inventory(url);
+    refused(await cancelled, /cancelled/u);
+    assert.equal(cancel.mock.callCount(), 1);
+
+    /** @type {PromiseWithResolvers<AbortSignal>} */
+    const opened = Promise.withResolvers();
+    /** @type {PromiseWithResolvers<string>} */
+    const answer = Promise.withResolvers();
+    const pending = session.callTool("macuse_act", input, {
+      requestCode(_host, cancelSignal) {
+        opened.resolve(cancelSignal);
+        return answer.promise;
+      },
+    });
+    await inventory(url);
+    const promptSignal = await opened.promise;
+    assert.equal(promptSignal.aborted, false);
+    await session.reset();
+    assert.equal(promptSignal.aborted, true);
+    answer.resolve("01234");
+    refused(await pending, /cancelled/u);
+
+    const requestCode = t.mock.fn(async (/** @type {string} */ _host) => "01234");
+    const confirmed = session.callTool("macuse_act", input, { requestCode });
+    await inventory(url);
+    const probe = await next();
+    assert.equal(requestCode.mock.calls[0]?.arguments[0], "login.example:8443");
+    assert.deepEqual(probe.step, { type: "page_tabs", capabilitiesOnly: true });
+    child.stdin.write(
+      frame({ id: probe.id, browser: "Chrome", tabs: [], supportedActions: pageActionNames }),
+    );
+    const request = await next();
+    assert.equal(request.tabId, tab.tabId);
+    assert.partialDeepStrictEqual(request.step, {
+      ...action,
+      origin: "https://login.example:8443",
+      value: "01234",
+    });
+    child.stdin.write(
+      frame({ id: request.id, tabId: tab.tabId, dispatched: true, verified: true }),
+    );
+    const result = await confirmed;
+    assert.equal(result.isError, false);
+    assert.equal(JSON.stringify([input, result]).includes("01234"), false);
+  },
+);
+
+nodeTest(
+  "private entry keeps field data and arbitrary errors off the result",
+  { timeout: 5_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const { child, browserId, next } = await launch();
+    const value = "01234567";
+    const step = {
+      type: "page_enter_code",
+      target: { ref: "field" },
+      origin: "https://example.org",
+      value,
+    };
+    const send = () =>
+      runBrowserPages({ browserId, tabId: tab.tabId, actions: [step] }, nativeClient, {
+        signal: signal(),
+      });
+    const refused = send();
+    child.stdin.write(frame({ id: (await next()).id, error: { code: value, message: value } }));
+    const failure = await refused;
+    assert.partialDeepStrictEqual(failure, { isError: true, dispatched: false });
+    assert.equal(JSON.stringify(failure).includes(value), false);
+    for (const code of [undefined, "stale_snapshot", value]) {
+      const pending = send();
+      const probe = await next();
+      assert.deepEqual(probe.step, { type: "page_tabs", capabilitiesOnly: true });
+      child.stdin.write(
+        frame({ id: probe.id, browser: "Chrome", tabs: [], supportedActions: pageActionNames }),
+      );
+      const request = await next();
+      assert.equal(request.tabId, tab.tabId);
+      assert.partialDeepStrictEqual(request.step, step);
+      child.stdin.write(
+        frame({
+          id: request.id,
+          tabId: tab.tabId,
+          verified: code === undefined,
+          dispatched: code !== "stale_snapshot",
+          browserFocusChanged: false,
+          value,
+          items: [{ value }],
+          result: value,
+          text: value,
+          tab: { url: value, title: value },
+          ...(code === undefined ? {} : { error: { code, message: value } }),
+        }),
+      );
+      const result = await pending;
+      assert.equal(JSON.stringify(result).includes(value), false);
+      assert.equal(result.isError, code !== undefined);
+      assert.equal(result.browserFocusChanged, false);
+      if (code === undefined) {
+        assert.partialDeepStrictEqual(result.steps, [{ verified: true, dispatched: true }]);
+      } else {
+        assert.partialDeepStrictEqual(result, {
+          error: { code: code === value ? "unknown_outcome" : code },
+        });
+      }
+    }
   },
 );
 

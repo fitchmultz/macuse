@@ -37,6 +37,7 @@ nodeTest("store ZIP is reproducible and ships only packaged page actions", async
     "popup.js",
     "page.js",
     "evaluate.js",
+    "tab-windows.js",
     ...Object.values(manifest.icons),
   ]) {
     assert.ok(entries.includes(file), `Missing ${file}`);
@@ -100,6 +101,7 @@ nodeTest("store ZIP is reproducible and ships only packaged page actions", async
         connectNative: () => ({ onMessage, onDisconnect: event, postMessage }),
       },
       storage: { local: { get: () => ({ enabled: true }) } },
+      tabs: { onRemoved: event, onReplaced: event },
     },
   });
   t.after(() => {

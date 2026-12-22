@@ -19,6 +19,9 @@ const url = "https://example.test/ready";
 const open = { type: "page_open", url };
 const navigate = { type: "page_navigate", url };
 const close = { type: "page_close" };
+const show = { type: "page_show" };
+const returnTab = { type: "page_return" };
+const enterCode = { type: "page_enter_code", target: { ref: "field-1" } };
 const read = { type: "page_read" };
 const wait = { type: "page_wait", url: "/ready" };
 const click = { type: "page_click", target: { ref: "button-1" } };
@@ -93,6 +96,8 @@ nodeTest("published page actions validate for linked profiles and pinned native 
   ];
   for (const input of [
     { actions: [open, read, close] },
+    { actions: [open, show, read, returnTab, close] },
+    { browserId: "profile", tabId, actions: [enterCode] },
     { browserId: "profile", actions: [open, navigate, ...actions, close] },
     { browserId: "profile", tabId, actions: [navigate, read] },
     { tabId, actions },
@@ -102,6 +107,36 @@ nodeTest("published page actions validate for linked profiles and pinned native 
     const { valid, errorMessage } = validateInput(input);
     assert.ok(valid, errorMessage);
     assert.deepEqual(validatedInput("macuse_act", input).actions, input.actions);
+  }
+});
+
+nodeTest("linked presentation and private entry expose no internal wire fields", () => {
+  const route = { browserId: "profile", tabId };
+  const input = { ...route, action: enterCode };
+  assert.deepEqual(validatedInput("macuse_act", input).actions, [enterCode]);
+  for (const action of [
+    { ...show, bounds: { left: 0, top: 0, width: 800, height: 600 } },
+    { ...returnTab, browserWindowId: 4 },
+    { ...enterCode, label: "Code" },
+    { ...enterCode, origin: url },
+    { ...enterCode, value: "123456" },
+    { ...enterCode, frame: ["iframe"] },
+    { ...enterCode, target: { ref: "" } },
+    { ...enterCode, target: { css: "input" } },
+    { ...enterCode, target: { ref: "field-1", role: "textbox" } },
+  ]) {
+    const invalid = { ...route, action };
+    assert.equal(validateInput(invalid).valid, false);
+    assert.throws(() => validatedInput("macuse_act", invalid));
+  }
+  for (const invalid of [
+    { tabId, action: enterCode },
+    { browserId: route.browserId, action: enterCode },
+    { ...route, actions: [enterCode, read] },
+    { ...route, actions: [read, enterCode] },
+    { actions: [open, enterCode] },
+  ]) {
+    assert.throws(() => validatedInput("macuse_act", invalid));
   }
 });
 
@@ -123,6 +158,9 @@ nodeTest("validation never infers a foreground tab or combines native and linked
     { ...pinned, action: open },
     { ...pinned, action: navigate },
     { ...pinned, action: close },
+    { ...pinned, action: show },
+    { ...pinned, action: returnTab },
+    { ...pinned, action: enterCode },
     { action: { ...open, url: "file:///fixture" } },
     { tabId, action: { ...navigate, url: "about:blank" } },
     { ...pinned, action: { type: "click", x: 1, y: 2 } },
@@ -167,7 +205,7 @@ nodeTest(
 
 nodeTest("only page reads and waits share the queue, including the native transport", () => {
   assert.equal(requestAccess("act", { actions: [read, wait] }), "shared");
-  for (const action of [open, navigate, close, click, mark]) {
+  for (const action of [open, navigate, close, click, mark, show, returnTab, enterCode]) {
     assert.equal(requestAccess("act", { actions: [read, action] }), "exclusive");
   }
   assert.equal(requestAccess("browser_page", { mutating: false }), "shared");

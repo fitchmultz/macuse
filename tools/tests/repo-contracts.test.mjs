@@ -173,8 +173,13 @@ nodeTest(
       "Honor no-focus requests",
       "If authorized work needs brief focus, set top-level allowFocus: true without asking again",
       "A focus change alone isn't a failure; verify the result and continue",
-      "Never switch tabs or substitute foreground input",
-      "reloading an extension in settings is native",
+      "No silent tab switches or foreground",
+      "native AX separately",
+      "page_show",
+      "page_return",
+      "visibilityState",
+      "documentHasFocus",
+      "page_enter_code",
     ]) {
       assert.ok(act.description.includes(instruction), instruction);
     }

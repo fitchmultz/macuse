@@ -6,6 +6,31 @@
       "expected_output": "Use macuse_list with includeBrowserTabs true and query Jobs. Resolve one matching linked browserId and tabId, clarifying if needed. Inspect controls if unclear. Use macuse_act with allowFocus false on those IDs with page_fill, page_click, page_wait for Showing Staging, then page_read rows. Verify completion and inspect available browser and focus evidence. Report failed builds only. No tab switch, native keyboard, profile copy or new browser."
     },
     {
+      "id": "hidden-dashboard-list",
+      "prompt": "I’m signed in already. The dashboard in my background tab only shows one project, but I’m expecting more. List all the projects without taking focus or interrupting my typing.",
+      "expected_output": "Check the pinned page and visibilityState with page_read. Look for the site’s full project list or another first-party view. If hidden and stalled, check live supportedActions. For a tab Macuse didn’t open, use a fresh page_open on the same linked profile for an authorized read-only view if appropriate. On the inactive task tab, page_show, then page_read on the same browserId and tabId to check visibility and the actual project list, including any pagination. Selection or a successful move doesn’t prove completeness. Use page_return to move it back inactive and check focus evidence. Never ask the user to switch tabs, take focus, replay a mutation or report a partial list as complete."
+    },
+    {
+      "id": "linked-sign-in-visibility",
+      "prompt": "Sign in to the dashboard in the background tab you just opened in linked Chrome. The passkey option only works on a visible page. Keep my current tab selected. A software chooser may appear outside the page.",
+      "expected_output": "Confirm the site, account and live supportedActions. Use page_show on the same browserId and tabId, then check page_read visibilityState and documentHasFocus separately. If visible, use the pinned page controls and inspect any software chooser separately via native AX. Select the intended option, wait passively for local approval or expiry and check offered alternatives before asking for a human step. Verify sign-in independently and page_return the same tab inactive. Inspect both moves and focus evidence. Never switch the existing selected tab, simulate approval or replay uncertain actions."
+    },
+    {
+      "id": "linked-sign-in-occluded",
+      "prompt": "The tab you just showed for sign-in is selected in its new window and verified is true, but page_read still says hidden. Can you finish without taking focus? The site also offers another sign-in method.",
+      "expected_output": "A verified move and selection do not prove visibility. The window may be covered. Inspect the pinned tab and actual challenge, respect no-focus, and consider a supported authorized alternative before asking for help. Don’t assert readiness, repeat the move, activate a window, switch tabs, use foreground input or bypass a provider requirement. Return the shown tab inactive when finished."
+    },
+    {
+      "id": "private-code-entry",
+      "prompt": "I’m using interactive Pi. The sign-in page in my linked browser has one numeric verification field. Can I enter the code without putting it in this conversation? It might submit automatically.",
+      "expected_output": "Verify live page_enter_code support, browserId, tabId, site and fresh top-level input ref. Call macuse_act with those IDs and only action: { type: 'page_enter_code', target: { ref } }. The user checks the host and enters the digits in Pi’s private terminal field, not a chat reply or external composer that may store drafts. No supplied origin, label or value. The site can read or submit immediately. Check a separate success marker without reading back, capturing, submitting or replaying the code."
+    },
+    {
+      "id": "no-private-code-prompt",
+      "prompt": "This MCP client lists page_enter_code on my linked browser, but there’s no private prompt. Should I type the verification code into the message composer so you can finish?",
+      "expected_output": "No. A linked capability does not provide the interactive Pi terminal prompt over MCP. An external composer can save drafts. Have the user enter the code on the verified site, never in chat, agent arguments, clipboard or scripts. Don’t substitute page_fill or inspect the code. Check only a separate sign-in result."
+    },
+    {
       "id": "linked-navigation-unknown",
       "prompt": "In linked Brave, page_open returned unknown_outcome with tabId '42'. The tab list shows the requested URL. Can you read the report without switching tabs? What if new tabs stay blank after a Brave update on macOS?",
       "expected_output": "Use page_read on the same browserId and tabId '42' first. Only report verified page content, not a pending URL or browser error page. Don't replay navigation, switch tabs or bypass protections. A timeout alone doesn't diagnose a missing renderer. If confirmed, ask the user to save work and fully quit and reopen Brave, not just reload the extension. Relist and inspect the restored tab if present."

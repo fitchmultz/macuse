@@ -1,0 +1,316 @@
+/** @typedef {{left:number,top:number,width:number,height:number}} Bounds */
+/** @typedef {{type:"page_show",bounds?:Bounds} | {type:"page_return"}} WindowStep */
+/** @typedef {{windowId:number, shown?:{windowId:number,index:number}}} Home */
+
+// Tab and window IDs, like storage.session, are scoped to this browser session.
+// Save no page data. Only page_open establishes ownership; never follow a replacement.
+/** @param {number} tabId */
+const key = (tabId) => `tab:${tabId}`;
+
+// Native host connections can have independent callers moving the same tab.
+/** @type {Set<number>} */
+const moving = new Set();
+
+/** @param {number} tabId */
+export function forgetTab(tabId) {
+  // A tab can close while windows.create or tabs.move is still resolving.
+  moving.delete(tabId);
+  void chrome.storage.session.remove(key(tabId)).catch(() => undefined);
+}
+
+/** @param {number} tabId @param {number} windowId */
+export function rememberTab(tabId, windowId) {
+  // Storage failure must not turn a successful page_open into a failed navigation.
+  return chrome.storage.session.set({ [key(tabId)]: { windowId } }).catch(() => undefined);
+}
+
+/** @param {unknown} home @returns {home is Home} */
+function isHome(home) {
+  return (
+    typeof home === "object" &&
+    home !== null &&
+    "windowId" in home &&
+    Number.isSafeInteger(home.windowId) &&
+    (!("shown" in home) || isShown(home.shown))
+  );
+}
+
+/** @param {unknown} shown */
+function isShown(shown) {
+  return (
+    typeof shown === "object" &&
+    shown !== null &&
+    "windowId" in shown &&
+    "index" in shown &&
+    Number.isSafeInteger(shown.windowId) &&
+    Number.isSafeInteger(shown.index)
+  );
+}
+
+/** @param {string} message @param {string} [code] */
+function blocked(message, code = "target_changed") {
+  return { dispatched: false, error: { code, message } };
+}
+
+function uncertain() {
+  return {
+    dispatched: true,
+    verified: false,
+    error: {
+      code: "unknown_outcome",
+      message: "Could not confirm the tab move. List browser tabs before continuing.",
+    },
+  };
+}
+
+/** @param {number} windowId */
+function tabsIn(windowId) {
+  return chrome.tabs.query({ windowId });
+}
+
+/** @param {chrome.tabs.Tab[]} tabs @param {number} tabId */
+function dedicated(tabs, tabId) {
+  return tabs.length === 1 && tabs[0]?.id === tabId && tabs[0].active;
+}
+
+/** @param {chrome.tabs.Tab[]} tabs */
+function selection(tabs) {
+  return tabs.find((item) => item.active)?.id;
+}
+
+/** @param {number} tabId @param {Home} home @param {Bounds | undefined} bounds */
+async function show(tabId, home, bounds) {
+  const tabs = await tabsIn(home.windowId);
+  const tab = tabs.find((item) => item.id === tabId);
+  if (!tab) {
+    return blocked("The tab left its original window.");
+  }
+  if (tab.active) {
+    return blocked("Cannot detach the selected tab.", "focus_required");
+  }
+  const selected = selection(tabs);
+  if (selected === undefined) {
+    return blocked("Could not identify the selected tab in the original window.");
+  }
+  return detach(tabId, tab, selected, bounds);
+}
+
+/** @param {number} tabId @param {chrome.tabs.Tab} tab @param {number} selected @param {Bounds | undefined} bounds */
+async function detach(tabId, tab, selected, bounds) {
+  try {
+    const created = await chrome.windows.create({ tabId, focused: false, ...bounds });
+    const windowId = created?.id;
+    if (windowId === undefined || windowId === tab.windowId || !moving.has(tabId)) {
+      return uncertain();
+    }
+    await chrome.storage.session.set({
+      [key(tabId)]: { windowId: tab.windowId, shown: { windowId, index: tab.index } },
+    });
+    const [original, shown] = await Promise.all([tabsIn(tab.windowId), tabsIn(windowId)]);
+    if (!dedicated(shown, tabId) || selection(original) !== selected) {
+      return uncertain();
+    }
+    return { browserWindowId: windowId, verified: true, dispatched: true };
+  } catch {
+    return uncertain();
+  }
+}
+
+/** @param {number} tabId @param {Home} home */
+async function putBack(tabId, { windowId, shown }) {
+  if (!shown) {
+    return blocked("Use page_show before returning this tab.");
+  }
+  const [destination, source] = await Promise.all([tabsIn(windowId), tabsIn(shown.windowId)]);
+  if (!dedicated(source, tabId)) {
+    return blocked("The dedicated window or its tabs changed.");
+  }
+  // Respect the current selection, even if the user changed it while the tab was away.
+  const selected = selection(destination);
+  if (selected === undefined) {
+    return blocked("The original window or its selected tab is no longer available.");
+  }
+  try {
+    // Chromium inserts cross-window moves with ADD_NONE. Never activate a tab to undo a switch.
+    await chrome.tabs.move(tabId, { windowId, index: shown.index });
+    const tabs = await tabsIn(windowId);
+    if (
+      !moving.has(tabId) ||
+      !tabs.some((item) => item.id === tabId && !item.active) ||
+      selection(tabs) !== selected
+    ) {
+      return uncertain();
+    }
+    await rememberTab(tabId, windowId);
+    return { browserWindowId: windowId, verified: true, dispatched: true };
+  } catch {
+    return uncertain();
+  }
+}
+
+/** @param {number} tabId @param {WindowStep} step */
+export async function moveTab(tabId, step) {
+  if (moving.has(tabId)) {
+    return blocked("The tab is already moving.");
+  }
+  moving.add(tabId);
+  try {
+    const name = key(tabId);
+    const home = (await chrome.storage.session.get(name))[name];
+    if (!isHome(home)) {
+      return blocked("Use a tab opened by page_open in this browser session.");
+    }
+    if (step.type === "page_return") {
+      return await putBack(tabId, home);
+    }
+    if (home.shown) {
+      return blocked("The tab already has a dedicated window.");
+    }
+    return await show(tabId, home, step.bounds);
+  } catch {
+    return blocked("Could not verify the original tab and window.");
+  } finally {
+    moving.delete(tabId);
+  }
+}
+
+/** @param {number | undefined} tabId */
+async function sample(tabId) {
+  const [windows, selected, tab] = await Promise.allSettled([
+    chrome.windows.getAll(),
+    chrome.tabs.query({ active: true }),
+    tabId === undefined ? Promise.resolve(undefined) : chrome.tabs.get(tabId),
+  ]);
+  const activeTabIds =
+    selected.status === "fulfilled"
+      ? new Set(selected.value.map((entry) => entry.id).filter((id) => id !== undefined))
+      : undefined;
+  const focusedWindowId =
+    windows.status === "fulfilled"
+      ? (windows.value.find((window) => window.focused)?.id ?? chrome.windows.WINDOW_ID_NONE)
+      : undefined;
+  const windowId = tab.status === "fulfilled" ? tab.value?.windowId : undefined;
+  const windowIds =
+    windows.status === "fulfilled" ? new Set(windows.value.map((entry) => entry.id)) : undefined;
+  return { focusedWindowId, activeTabIds, windowId, windowIds };
+}
+
+/** @typedef {Awaited<ReturnType<typeof sample>>} FocusSample */
+/** @typedef {{activatedTabs:Set<number>, childTabs:Set<number>, focusedWindows:Set<number>}} FocusEvents */
+
+/** @param {FocusSample} before @param {FocusSample} after @param {Set<number>} focusedWindows */
+function focusedAway(before, after, focusedWindows) {
+  const elsewhere = (/** @type {number} */ id) =>
+    id !== chrome.windows.WINDOW_ID_NONE && id !== before.windowId && id !== before.focusedWindowId;
+  return (
+    [...focusedWindows].some(elsewhere) ||
+    (after.focusedWindowId !== undefined && elsewhere(after.focusedWindowId))
+  );
+}
+
+/** @param {FocusSample} before @param {FocusSample} after @param {number | undefined} targetTabId @param {FocusEvents} events */
+function tabFocusChanged(before, after, targetTabId, events) {
+  if (targetTabId === undefined) {
+    return false;
+  }
+  const activated = (/** @type {number} */ id) =>
+    events.activatedTabs.has(id) ||
+    (before.activeTabIds !== undefined && after.activeTabIds?.has(id) === true);
+  if ([...events.childTabs].some(activated)) {
+    return true;
+  }
+  if (before.activeTabIds?.has(targetTabId) === true) {
+    if (focusedAway(before, after, events.focusedWindows)) {
+      return true;
+    }
+    return after.activeTabIds === undefined ? null : !after.activeTabIds.has(targetTabId);
+  }
+  if (activated(targetTabId)) {
+    return true;
+  }
+  if (before.activeTabIds === undefined || after.activeTabIds === undefined) {
+    return null;
+  }
+  return false;
+}
+
+/** @param {FocusSample} before @param {FocusSample} after @param {number | undefined} targetWindowId @param {Set<number>} focusedWindows */
+function windowFocusChanged(before, after, targetWindowId, focusedWindows) {
+  if (targetWindowId === undefined) {
+    return false;
+  }
+  if (before.focusedWindowId === undefined || after.focusedWindowId === undefined) {
+    return focusedWindows.has(targetWindowId) ? true : null;
+  }
+  if (
+    before.windowId === before.focusedWindowId &&
+    after.windowId !== undefined &&
+    after.windowId !== before.windowId &&
+    after.focusedWindowId !== before.focusedWindowId
+  ) {
+    // Returning the only tab closes the dedicated window, which may have been focused natively.
+    return true;
+  }
+  return [...focusedWindows, after.focusedWindowId].some(
+    (id) =>
+      id !== chrome.windows.WINDOW_ID_NONE &&
+      id !== before.focusedWindowId &&
+      (id === targetWindowId || id === after.windowId || before.windowIds?.has(id) === false),
+  );
+}
+
+// Observe transient switches affecting only the target tab/window so unrelated user navigation
+// never produces false browserTabChanged or browserFocusChanged reports.
+/** @param {() => Promise<Record<string, unknown>>} act @param {number | undefined} knownTabId */
+export async function observeFocus(act, knownTabId) {
+  /** @type {Set<number>} */
+  const activatedTabs = new Set();
+  /** @type {Set<number>} */
+  const childTabs = new Set();
+  /** @type {Set<number>} */
+  const focusedWindows = new Set();
+  /** @param {chrome.tabs.OnActivatedInfo} info */
+  const onTab = (info) => {
+    activatedTabs.add(info.tabId);
+  };
+  /** @param {chrome.tabs.Tab} tab */
+  const onCreated = (tab) => {
+    if (tab.id !== undefined && knownTabId !== undefined && tab.openerTabId === knownTabId) {
+      childTabs.add(tab.id);
+      if (tab.active) {
+        activatedTabs.add(tab.id);
+      }
+    }
+  };
+  /** @param {number} windowId */
+  const onWindow = (windowId) => {
+    if (windowId !== chrome.windows.WINDOW_ID_NONE) {
+      focusedWindows.add(windowId);
+    }
+  };
+  chrome.tabs.onActivated.addListener(onTab);
+  chrome.tabs.onCreated.addListener(onCreated);
+  chrome.windows.onFocusChanged.addListener(onWindow);
+  try {
+    const before = await sample(knownTabId);
+    const reply = await act();
+    const replyTabId = typeof reply.tabId === "string" ? Number(reply.tabId) : NaN;
+    const targetTabId =
+      knownTabId ?? (Number.isSafeInteger(replyTabId) && replyTabId >= 0 ? replyTabId : undefined);
+    const after = await sample(targetTabId);
+    const targetWindowId = before.windowId ?? after.windowId;
+    return {
+      ...reply,
+      browserTabChanged: tabFocusChanged(before, after, targetTabId, {
+        activatedTabs,
+        childTabs,
+        focusedWindows,
+      }),
+      browserFocusChanged: windowFocusChanged(before, after, targetWindowId, focusedWindows),
+    };
+  } finally {
+    chrome.tabs.onActivated.removeListener(onTab);
+    chrome.tabs.onCreated.removeListener(onCreated);
+    chrome.windows.onFocusChanged.removeListener(onWindow);
+  }
+}

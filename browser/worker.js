@@ -1,18 +1,22 @@
 import { evaluate } from "./evaluate.js";
 import { runPage } from "./page.js";
+import { forgetTab, moveTab, observeFocus, rememberTab } from "./tab-windows.js";
 
 /** @typedef {Parameters<typeof runPage>[0]} PageStep */
 /** @typedef {{type:"page_open",url:string,timeoutMs:number} | {type:"page_navigate",url:string,timeoutMs:number}} Navigation */
-/** @typedef {PageStep | Navigation | {type:"page_close"} | {type:"page_eval",expression:string}} Action */
+/** @typedef {PageStep | Navigation | import("./tab-windows.js").WindowStep | {type:"page_close"} | {type:"page_eval",expression:string}} Action */
 
 /** @type {Action["type"][]} */
 const actionTypes = [
   "page_open",
   "page_navigate",
   "page_close",
+  "page_show",
+  "page_return",
   "page_read",
   "page_click",
   "page_fill",
+  "page_enter_code",
   "page_select",
   "page_check",
   "page_press",
@@ -32,6 +36,39 @@ function webURL(url) {
   return typeof url === "string" && /^https?:$/u.test(URL.parse(url)?.protocol ?? "");
 }
 
+/** @param {unknown} value */
+function validBounds(value) {
+  return (
+    record(value) &&
+    Object.keys(value).length === 4 &&
+    [value.left, value.top, value.width, value.height].every(Number.isSafeInteger) &&
+    Number(value.width) > 0 &&
+    Number(value.height) > 0
+  );
+}
+
+/** @param {Record<string, unknown>} step @param {...string} fields */
+function only(step, ...fields) {
+  return Object.keys(step).every(
+    (field) => field === "type" || field === "timeoutMs" || fields.includes(field),
+  );
+}
+
+/** @param {Record<string,unknown>} step */
+function validCode(step) {
+  return (
+    only(step, "origin", "target", "value") &&
+    webURL(step.origin) &&
+    new URL(step.origin).origin === step.origin &&
+    record(step.target) &&
+    Object.keys(step.target).length === 1 &&
+    typeof step.target.ref === "string" &&
+    step.target.ref.trim() !== "" &&
+    typeof step.value === "string" &&
+    /^\d+$/u.test(step.value)
+  );
+}
+
 // The host validates the action schema. Check the routing envelope and script sources here.
 /** @param {unknown} step @returns {step is Action} */
 function isAction(step) {
@@ -42,6 +79,12 @@ function isAction(step) {
     case "page_open":
     case "page_navigate":
       return webURL(step.url) && typeof step.timeoutMs === "number" && step.timeoutMs > 0;
+    case "page_show":
+      return only(step, "bounds") && (step.bounds === undefined || validBounds(step.bounds));
+    case "page_return":
+      return only(step);
+    case "page_enter_code":
+      return validCode(step);
     case "page_eval":
       return typeof step.expression === "string" && step.expression.trim() !== "";
     default:
@@ -115,138 +158,6 @@ async function listTabs(capabilitiesOnly) {
           ],
     ),
   };
-}
-
-/** @param {number | undefined} tabId */
-async function sample(tabId) {
-  const [windows, selected, tab] = await Promise.allSettled([
-    chrome.windows.getAll(),
-    chrome.tabs.query({ active: true }),
-    tabId === undefined ? Promise.resolve(undefined) : chrome.tabs.get(tabId),
-  ]);
-  const activeTabIds =
-    selected.status === "fulfilled"
-      ? new Set(selected.value.map((entry) => entry.id).filter((id) => id !== undefined))
-      : undefined;
-  const focusedWindowId =
-    windows.status === "fulfilled"
-      ? (windows.value.find((window) => window.focused)?.id ?? chrome.windows.WINDOW_ID_NONE)
-      : undefined;
-  const windowId = tab.status === "fulfilled" ? tab.value?.windowId : undefined;
-  const windowIds =
-    windows.status === "fulfilled" ? new Set(windows.value.map((entry) => entry.id)) : undefined;
-  return { focusedWindowId, activeTabIds, windowId, windowIds };
-}
-
-/** @typedef {Awaited<ReturnType<typeof sample>>} FocusSample */
-/** @typedef {{activatedTabs:Set<number>, childTabs:Set<number>, focusedWindows:Set<number>}} FocusEvents */
-
-/** @param {FocusSample} before @param {FocusSample} after @param {Set<number>} focusedWindows */
-function focusedAway(before, after, focusedWindows) {
-  const elsewhere = (/** @type {number} */ id) =>
-    id !== chrome.windows.WINDOW_ID_NONE && id !== before.windowId && id !== before.focusedWindowId;
-  return (
-    [...focusedWindows].some(elsewhere) ||
-    (after.focusedWindowId !== undefined && elsewhere(after.focusedWindowId))
-  );
-}
-
-/** @param {FocusSample} before @param {FocusSample} after @param {number | undefined} targetTabId @param {FocusEvents} events */
-function tabFocusChanged(before, after, targetTabId, events) {
-  if (targetTabId === undefined) {
-    return false;
-  }
-  const activated = (/** @type {number} */ id) =>
-    events.activatedTabs.has(id) ||
-    (before.activeTabIds !== undefined && after.activeTabIds?.has(id) === true);
-  if ([...events.childTabs].some(activated)) {
-    return true;
-  }
-  if (before.activeTabIds?.has(targetTabId) === true) {
-    if (focusedAway(before, after, events.focusedWindows)) {
-      return true;
-    }
-    return after.activeTabIds === undefined ? null : !after.activeTabIds.has(targetTabId);
-  }
-  if (activated(targetTabId)) {
-    return true;
-  }
-  if (before.activeTabIds === undefined || after.activeTabIds === undefined) {
-    return null;
-  }
-  return false;
-}
-
-/** @param {FocusSample} before @param {FocusSample} after @param {number | undefined} targetWindowId @param {Set<number>} focusedWindows */
-function windowFocusChanged(before, after, targetWindowId, focusedWindows) {
-  if (targetWindowId === undefined) {
-    return false;
-  }
-  if (before.focusedWindowId === undefined || after.focusedWindowId === undefined) {
-    return focusedWindows.has(targetWindowId) ? true : null;
-  }
-  return [...focusedWindows, after.focusedWindowId].some(
-    (id) =>
-      id !== chrome.windows.WINDOW_ID_NONE &&
-      id !== before.focusedWindowId &&
-      (id === targetWindowId || before.windowIds?.has(id) === false),
-  );
-}
-
-// Observe transient switches affecting only the target tab/window so unrelated user navigation
-// never produces false browserTabChanged or browserFocusChanged reports.
-/** @param {() => Promise<Record<string, unknown>>} act @param {number | undefined} knownTabId */
-async function observeFocus(act, knownTabId) {
-  /** @type {Set<number>} */
-  const activatedTabs = new Set();
-  /** @type {Set<number>} */
-  const childTabs = new Set();
-  /** @type {Set<number>} */
-  const focusedWindows = new Set();
-  /** @param {chrome.tabs.OnActivatedInfo} info */
-  const onTab = (info) => {
-    activatedTabs.add(info.tabId);
-  };
-  /** @param {chrome.tabs.Tab} tab */
-  const onCreated = (tab) => {
-    if (tab.id !== undefined && knownTabId !== undefined && tab.openerTabId === knownTabId) {
-      childTabs.add(tab.id);
-      if (tab.active) {
-        activatedTabs.add(tab.id);
-      }
-    }
-  };
-  /** @param {number} windowId */
-  const onWindow = (windowId) => {
-    if (windowId !== chrome.windows.WINDOW_ID_NONE) {
-      focusedWindows.add(windowId);
-    }
-  };
-  chrome.tabs.onActivated.addListener(onTab);
-  chrome.tabs.onCreated.addListener(onCreated);
-  chrome.windows.onFocusChanged.addListener(onWindow);
-  try {
-    const before = await sample(knownTabId);
-    const reply = await act();
-    const replyTabId = typeof reply.tabId === "string" ? Number(reply.tabId) : NaN;
-    const targetTabId =
-      knownTabId ?? (Number.isSafeInteger(replyTabId) && replyTabId >= 0 ? replyTabId : undefined);
-    const after = await sample(targetTabId);
-    const targetWindowId = before.windowId ?? after.windowId;
-    return {
-      ...reply,
-      browserTabChanged: tabFocusChanged(before, after, targetTabId, {
-        activatedTabs,
-        childTabs,
-        focusedWindows,
-      }),
-      browserFocusChanged: windowFocusChanged(before, after, targetWindowId, focusedWindows),
-    };
-  } finally {
-    chrome.tabs.onActivated.removeListener(onTab);
-    chrome.tabs.onCreated.removeListener(onCreated);
-    chrome.windows.onFocusChanged.removeListener(onWindow);
-  }
 }
 
 /**
@@ -508,7 +419,11 @@ async function open(step) {
   if (tab.id === undefined) {
     return failure("unknown_outcome", "Browser did not return the new tab ID.");
   }
-  return navigationResult(tab.id, step);
+  const [reply] = await Promise.all([
+    navigationResult(tab.id, step),
+    rememberTab(tab.id, window.id),
+  ]);
+  return reply;
 }
 
 /** @param {number} tabId @param {Exclude<Action,{type:"page_open"}>} step */
@@ -516,6 +431,9 @@ async function run(tabId, step) {
   const tab = await chrome.tabs.get(tabId).catch(() => undefined);
   if (!tab) {
     return failure("target_not_found", "Tab not found. List browser tabs again.");
+  }
+  if (step.type === "page_show" || step.type === "page_return") {
+    return moveTab(tabId, step);
   }
   if (step.type === "page_close") {
     if (tab.active) {
@@ -573,6 +491,9 @@ function preflightReply(tab, step) {
   if (!webURL(tab.url)) {
     return failure("permission_denied", "Page actions require an http or https page.");
   }
+  if (step.type === "page_enter_code" && new URL(tab.url).origin !== step.origin) {
+    return failure("target_changed", "The tab origin changed before code entry.");
+  }
   if (restrictedGalleryURL(tab.url)) {
     return failure(
       "permission_denied",
@@ -593,6 +514,26 @@ function frameError(frame) {
     return frame.error;
   }
   return;
+}
+
+/** @param {Record<string, unknown>} result @param {string} value */
+function codeReply(result, value) {
+  const { dispatched, verified, unmounted, error } = result;
+  if (typeof dispatched === "boolean") {
+    if (error === undefined && typeof verified === "boolean") {
+      return { dispatched, verified, ...(unmounted === true ? { unmounted } : {}) };
+    }
+    if (
+      record(error) &&
+      typeof error.code === "string" &&
+      typeof error.message === "string" &&
+      !error.code.includes(value) &&
+      !error.message.includes(value)
+    ) {
+      return { ...failure(error.code, error.message, dispatched), verified: false };
+    }
+  }
+  return missingReply({ type: "page_enter_code" });
 }
 
 /** @param {chrome.tabs.Tab} tab @param {number} tabId @param {PageStep | {type:"page_eval", expression:string}} step */
@@ -622,10 +563,10 @@ async function inject(tab, tabId, step) {
   if (!record(frame?.result)) {
     return missingReply(step);
   }
-  if (step.type === "page_read" || step.type === "page_wait") {
-    return { ...frame.result, tab: meta };
+  if (step.type === "page_enter_code") {
+    return codeReply(frame.result, step.value);
   }
-  return frame.result;
+  return isReadStep(step) ? { ...frame.result, tab: meta } : frame.result;
 }
 
 /** @param {unknown} step */
@@ -640,6 +581,10 @@ function missingReply(step) {
 
 /** @param {unknown} error @param {Action} step @param {string | undefined} tabURL */
 function classifyScriptError(error, step, tabURL) {
+  if (step.type === "page_enter_code") {
+    // A rejected injection or frame error can include script arguments.
+    return missingReply(step);
+  }
   const message = error instanceof Error ? error.message : String(error);
   if (
     restrictedGalleryURL(tabURL) ||
@@ -912,6 +857,8 @@ function connect(reconnecting = false) {
   });
 }
 
+chrome.tabs.onRemoved.addListener(forgetTab);
+chrome.tabs.onReplaced.addListener((_id, oldId) => forgetTab(oldId));
 chrome.runtime.onConnect.addListener((port) => {
   popups.add(port);
   port.onDisconnect.addListener(() => popups.delete(port));

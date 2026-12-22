@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- When [a hidden page stalls](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#check-a-stalled-page), linked Chrome and Brave profiles can move a tab opened by Macuse to an unfocused window (`page_show`) and back inactive (`page_return`). `page_read` reports `visibilityState` and `documentHasFocus` separately. For [authorized sign-in](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#sign-in-on-a-linked-tab), interactive Pi can fill a numeric one-time code via `page_enter_code` without asking for it in chat. Check the running profile’s `supportedActions` before use.
 - Clarified when agents may briefly bring an app forward. Background access remains the default (MAC-263).
 - Linked Chrome and Brave tabs now check the live document for readiness when navigation finishes late or reloads the same URL. [Troubleshooting](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#troubleshooting) distinguishes a missing Brave renderer after an update from an outdated extension worker (MAC-262).
 - `macuse_list` shows which actions each linked Chrome or Brave profile supports and its running extension version when known. If an action is unsupported, `macuse_act` stops before running any step. [Update the extension](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#helper-installation-and-updates) and list again. Sites can upload files as soon as `page_upload` attaches them.

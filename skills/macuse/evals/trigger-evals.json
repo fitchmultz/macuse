@@ -75,9 +75,19 @@
     "reason": "Debugging the helper build doesn’t require operating a Mac app."
   },
   {
-    "query": "Check my signed-in Okta dashboard in my linked Chrome profile without re-authenticating or interrupting my typing.",
+    "query": "Check my signed-in dashboard in my linked Chrome profile without re-authenticating or interrupting my typing.",
     "should_trigger": true,
     "reason": "Reuses an existing signed-in SSO session in a linked Chrome profile via Macuse page_* actions in the background."
+  },
+  {
+    "query": "Help me sign in on my Mac in the Brave tab you opened. There’s a passkey chooser outside the page. Keep my current tab selected.",
+    "should_trigger": true,
+    "reason": "Uses a linked tab for the site and native Accessibility for the software chooser."
+  },
+  {
+    "query": "Design a passkey chooser and a private numeric verification field for our web app. Just review the component code.",
+    "should_trigger": false,
+    "reason": "Design and code review don’t require operating any browser or Mac UI."
   },
   {
     "query": "Launch /Applications/Demo.app in the background with --profile test without stealing focus.",

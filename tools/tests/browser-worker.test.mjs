@@ -105,7 +105,14 @@ nodeTest(
         runtime,
         tabs,
         windows,
-        storage: { local: { get: () => ({ enabled }) } },
+        storage: {
+          local: { get: () => ({ enabled }) },
+          session: {
+            set: async () => {
+              throw new Error("Session storage unavailable");
+            },
+          },
+        },
         scripting: {
           /** @param {{injectImmediately?:boolean}} injection */
           executeScript: (injection) =>
@@ -161,16 +168,12 @@ nodeTest(
         browserTabChanged: true,
       },
     ]);
-    for (const signal of [
-      onActivated,
-      onFocusChanged,
-      tabs.onCreated,
-      onUpdated,
-      tabs.onRemoved,
-      tabs.onReplaced,
-    ]) {
+    for (const signal of [onActivated, onFocusChanged, tabs.onCreated, onUpdated]) {
       assert.equal(signal.listeners.size, 0);
     }
+    // Only permanent cleanup listeners remain after navigation.
+    assert.equal(tabs.onRemoved.listeners.size, 1);
+    assert.equal(tabs.onReplaced.listeners.size, 1);
     targetTab = old;
     onMessage.fire({
       id: "same",
@@ -228,11 +231,13 @@ nodeTest(
       step: { type: "page_navigate", url: old.url, timeoutMs: 5000 },
     });
     assert.partialDeepStrictEqual(cached, [{ id: "cached", verified: true, title: "Cached" }]);
+    // A failed session write must not strand or replay the new tab.
     const opened = await reply({ id: "new", step: { type: "page_open", url, timeoutMs: 5000 } });
     assert.partialDeepStrictEqual(opened, [
       { tabId: "9", verified: true, browserTabChanged: false },
     ]);
     assert.deepEqual(create.mock.calls[0]?.arguments, [{ active: false, windowId: 1, url }]);
+    assert.equal(create.mock.callCount(), 1);
     const close = await reply({ id: "close", tabId: "5", step: { type: "page_close" } });
     assert.partialDeepStrictEqual(close, [
       { error: { code: "focus_required" }, dispatched: false },

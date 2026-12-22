@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buffer } from "node:stream/consumers";
 import { isDeepStrictEqual, parseArgs } from "node:util";
-import { pageActions } from "../lib/browser-actions.mjs";
+import { originalPageActions } from "../lib/browser-link.mjs";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { MacuseSession } from "../lib/macuse-session.mjs";
 
@@ -364,11 +364,8 @@ function checkAdvertisement({ supported, installation, pageEvalAvailable }) {
   if (installation === "store") {
     assert.equal(supported.has("page_eval"), false, "Store extension advertised custom scripts");
   }
-  for (const { title } of pageActions) {
-    assert.ok(typeof title === "string");
-    if (!["page_scroll", "page_press", "page_upload", "page_eval"].includes(title)) {
-      assert.ok(supported.has(title), `Missing original action: ${title}`);
-    }
+  for (const title of originalPageActions) {
+    assert.ok(supported.has(title), `Missing original action: ${title}`);
   }
 }
 

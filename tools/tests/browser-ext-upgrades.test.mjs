@@ -166,7 +166,7 @@ function createEvent() {
   };
 }
 
-/** @param {string} caseName @param {{lastError?: {message?: string}, userScriptsDescriptor?: PropertyDescriptor}} [options] */
+/** @param {string} caseName @param {{lastError?: {message?: string}, userScriptsDescriptor?: PropertyDescriptor, session?:Map<string,unknown>}} [options] */
 async function loadWorkerFixture(caseName, options = {}) {
   const onStartup = createEvent();
   const onInstalled = createEvent();
@@ -228,6 +228,8 @@ async function loadWorkerFixture(caseName, options = {}) {
   const windowsState = {
     list: [{ id: 1, focused: false }],
   };
+  /** @type {Map<string,unknown>} */
+  const session = new Map(options.session);
   /** @type {(args: Record<string, unknown>) => unknown} */
   let scriptImpl = () => [{ result: { dispatched: true, verified: true } }];
   /** @type {(args: {js:[{code:string}]}) => Promise<unknown[]>} */
@@ -237,7 +239,18 @@ async function loadWorkerFixture(caseName, options = {}) {
   };
   const chromeMock = {
     runtime,
-    storage: { local: { get: async () => ({ enabled: true }) } },
+    storage: {
+      local: { get: async () => ({ enabled: true }) },
+      session: {
+        get: async (/** @type {string} */ key) => ({ [key]: session.get(key) }),
+        set: async (/** @type {Record<string,unknown>} */ entries) => {
+          for (const [key, value] of Object.entries(entries)) {
+            session.set(key, structuredClone(value));
+          }
+        },
+        remove: async (/** @type {string} */ key) => session.delete(key),
+      },
+    },
     tabs: {
       TAB_ID_NONE: -1,
       onUpdated,
@@ -245,8 +258,12 @@ async function loadWorkerFixture(caseName, options = {}) {
       onReplaced,
       onActivated,
       onCreated,
-      query: async (/** @type {{active?: boolean}} */ filter = {}) =>
-        [...tabMap.values()].filter((tab) => (filter.active === true ? tab.active === true : true)),
+      query: async (/** @type {{active?: boolean, windowId?: number}} */ filter = {}) =>
+        [...tabMap.values()].filter(
+          (tab) =>
+            (filter.active !== true || tab.active === true) &&
+            (filter.windowId === undefined || tab.windowId === filter.windowId),
+        ),
       get: async (/** @type {number} */ id) => tabMap.get(id),
       update: async (/** @type {number} */ id, /** @type {Record<string, unknown>} */ props) => {
         const current = tabMap.get(id);
@@ -289,6 +306,8 @@ async function loadWorkerFixture(caseName, options = {}) {
     ports,
     posted,
     tabs: chromeMock.tabs,
+    windows: chromeMock.windows,
+    session,
     tabMap,
     windowsState,
     runtime,
@@ -309,6 +328,243 @@ async function loadWorkerFixture(caseName, options = {}) {
     flush,
   };
 }
+
+/** @param {Awaited<ReturnType<typeof loadWorkerFixture>>} fx @param {string | undefined} tabId @param {Record<string,unknown>} step */
+async function workerReply(fx, tabId, step) {
+  fx.ports[0]?.onMessage.fire({ id: "request", tabId, step });
+  await fx.flush();
+  assert.equal(fx.posted.length, 1);
+  return fx.posted.pop();
+}
+
+nodeTest(
+  "only an opened background tab can move out and back across worker restarts",
+  async (t) => {
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+    const fx = await loadWorkerFixture("show-tab");
+    const url = "https://example.org/start";
+    const tab = { id: 9, windowId: 1, index: 2, active: false, url };
+    fx.tabMap.set(9, tab);
+    fx.setScriptImpl(() => [{ documentId: "new", result: { state: "complete" } }]);
+    const create = t.mock.fn(async () => {
+      fx.tabMap.set(9, { ...tab, windowId: 4, index: 0, active: true });
+      fx.windowsState.list.push({ id: 4, focused: false });
+      return { id: 4, focused: false };
+    });
+    Object.assign(fx.windows, { create });
+    const bounds = { left: -800, top: 20, width: 720, height: 600 };
+    const show = { type: "page_show", bounds, timeoutMs: 500 };
+    const back = { type: "page_return" };
+    const unchanged = { dispatched: false, error: { code: "target_changed" } };
+    assert.partialDeepStrictEqual(await workerReply(fx, "8", show), unchanged);
+    const open = { type: "page_open", url, timeoutMs: 500 };
+    assert.partialDeepStrictEqual(await workerReply(fx, undefined, open), { tabId: "9" });
+    assert.deepEqual([...fx.session.values()], [{ windowId: 1 }]);
+    assert.partialDeepStrictEqual(await workerReply(fx, "9", back), unchanged);
+    fx.tabMap.set(9, { ...tab, active: true });
+    assert.partialDeepStrictEqual(await workerReply(fx, "9", show), {
+      dispatched: false,
+      error: { code: "focus_required" },
+    });
+    fx.tabMap.set(9, { ...tab, windowId: 3 });
+    assert.partialDeepStrictEqual(await workerReply(fx, "9", show), unchanged);
+    assert.equal(create.mock.callCount(), 0);
+
+    // Capture the live index at detachment, not the one at page_open.
+    fx.tabMap.set(9, { ...tab, index: 1 });
+    const moved = {
+      id: "request",
+      tabId: "9",
+      browserTabChanged: true,
+      browserFocusChanged: false,
+      dispatched: true,
+      verified: true,
+    };
+    assert.deepEqual(await workerReply(fx, "9", show), { ...moved, browserWindowId: 4 });
+    assert.deepEqual(create.mock.calls[0]?.arguments, [{ tabId: 9, focused: false, ...bounds }]);
+    assert.partialDeepStrictEqual(await workerReply(fx, "9", show), unchanged);
+    assert.equal(create.mock.callCount(), 1);
+    assert.deepEqual([...fx.session.values()], [{ windowId: 1, shown: { windowId: 4, index: 1 } }]);
+
+    const resumed = await loadWorkerFixture("return-tab", { session: fx.session });
+    resumed.windowsState.list = [{ id: 4, focused: true }];
+    const dedicated = { ...tab, windowId: 4, index: 0, active: true };
+    const move = t.mock.fn(async () => {
+      resumed.tabMap.set(9, { ...tab, index: 1 });
+      resumed.windowsState.list = [{ id: 1, focused: true }];
+    });
+    Object.assign(resumed.tabs, { move });
+    resumed.tabMap.set(9, { ...dedicated, windowId: 7 });
+    assert.partialDeepStrictEqual(await workerReply(resumed, "9", back), unchanged);
+    resumed.tabMap.set(9, dedicated);
+    resumed.tabMap.set(11, { ...dedicated, id: 11, active: false });
+    assert.partialDeepStrictEqual(await workerReply(resumed, "9", back), unchanged);
+    resumed.tabMap.delete(11);
+    resumed.tabMap.delete(5);
+    resumed.tabMap.delete(8);
+    assert.partialDeepStrictEqual(await workerReply(resumed, "9", back), unchanged);
+    assert.equal(move.mock.callCount(), 0);
+
+    // The selected tab in the destination changed while away. The dedicated window
+    // was focused outside the worker; returning its only tab transfers browser focus.
+    resumed.windowsState.list.push({ id: 1, focused: false });
+    resumed.tabMap.set(8, { ...tab, id: 8, active: true, index: 0 });
+    assert.deepEqual(await workerReply(resumed, "9", back), {
+      ...moved,
+      browserWindowId: 1,
+      browserFocusChanged: true,
+    });
+    assert.deepEqual(move.mock.calls[0]?.arguments, [9, { windowId: 1, index: 1 }]);
+    assert.deepEqual([...resumed.session.values()], [{ windowId: 1 }]);
+    resumed.tabs.onRemoved.fire(9);
+    assert.equal(resumed.session.size, 0);
+    assert.partialDeepStrictEqual(
+      await workerReply(resumed, "9", { type: "page_show" }),
+      unchanged,
+    );
+  },
+);
+
+nodeTest(
+  "the worker reports unconfirmed moves without retrying or changing selection",
+  async (t) => {
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+    const fx = await loadWorkerFixture("uncertain-move");
+    const tab = { id: 9, windowId: 1, index: 2, active: false, url: "https://example.org/" };
+    fx.tabMap.set(9, tab);
+    fx.setScriptImpl(() => [{ documentId: "new", result: { state: "complete" } }]);
+    await workerReply(fx, undefined, { type: "page_open", url: tab.url, timeoutMs: 500 });
+    const bounds = { left: -50, top: 50, width: 800, height: 700 };
+    for (const step of [
+      { type: "page_show", focused: true },
+      { type: "page_show", bounds: { ...bounds, focused: true } },
+      { type: "page_show", bounds: { ...bounds, tabId: 5 } },
+      { type: "page_show", bounds: { ...bounds, width: 0 } },
+      { type: "page_show", bounds: { ...bounds, left: 0.5 } },
+      { type: "page_return", windowId: 1 },
+      { type: "page_return", bounds },
+    ]) {
+      assert.partialDeepStrictEqual(await workerReply(fx, "9", step), {
+        error: { code: "invalid_argument" },
+        dispatched: false,
+      });
+    }
+    const show = { type: "page_show" };
+    const uncertain = { dispatched: true, verified: false, error: { code: "unknown_outcome" } };
+    const create = t.mock.fn(async () => {
+      fx.tabMap.set(9, { ...tab, windowId: 4, index: 0, active: true });
+      return { id: 4 };
+    });
+    create.mock.mockImplementationOnce(async () => {
+      throw new Error("Window closed");
+    });
+    Object.assign(fx.windows, { create });
+    assert.partialDeepStrictEqual(await workerReply(fx, "9", show), uncertain);
+    assert.equal(create.mock.callCount(), 1);
+    assert.deepEqual(create.mock.calls[0]?.arguments, [{ tabId: 9, focused: false }]);
+    assert.partialDeepStrictEqual(await workerReply(fx, "9", show), { verified: true });
+    const update = t.mock.method(fx.tabs, "update");
+    const move = t.mock.fn(async () => {
+      fx.tabMap.set(9, { ...tab, active: true });
+      fx.tabMap.set(5, { ...tab, id: 5, active: false });
+    });
+    Object.assign(fx.tabs, { move });
+    assert.partialDeepStrictEqual(await workerReply(fx, "9", { type: "page_return" }), uncertain);
+    assert.equal(move.mock.callCount(), 1);
+    assert.equal(update.mock.callCount(), 0);
+    fx.tabs.onReplaced.fire(10, 9);
+    assert.equal(fx.session.size, 0);
+
+    // A late window result must not recreate state for a closed tab.
+    fx.tabMap.set(9, tab);
+    fx.tabMap.set(5, { ...tab, id: 5, active: true });
+    await workerReply(fx, undefined, { type: "page_open", url: tab.url, timeoutMs: 500 });
+    create.mock.mockImplementationOnce(async () => {
+      fx.tabMap.delete(9);
+      fx.tabs.onRemoved.fire(9);
+      return { id: 7 };
+    });
+    assert.partialDeepStrictEqual(await workerReply(fx, "9", show), uncertain);
+    assert.equal(fx.session.size, 0);
+  },
+);
+
+nodeTest(
+  "private code injection validates its wire fields, pins the tab and omits inputs",
+  async (t) => {
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+    const fx = await loadWorkerFixture("code-wire");
+    const step = {
+      type: "page_enter_code",
+      timeoutMs: 500,
+      target: { ref: "element" },
+      origin: "https://example.org",
+      value: "001234",
+    };
+    const inject = t.mock.fn(() => [{ result: { dispatched: true, verified: true, ...step } }]);
+    fx.setScriptImpl(inject);
+    for (const extra of [
+      { origin: "https://example.org/path" },
+      { origin: undefined },
+      { target: { ref: "", css: "input" } },
+      { target: { ref: "element", name: "Input" } },
+      { target: { css: "input" } },
+      { label: "Input" },
+      { frame: ["iframe"] },
+      { value: "" },
+      { value: "123x" },
+      { value: 123 },
+    ]) {
+      assert.partialDeepStrictEqual(await workerReply(fx, "5", { ...step, ...extra }), {
+        error: { code: "invalid_argument" },
+        dispatched: false,
+      });
+    }
+    assert.partialDeepStrictEqual(
+      await workerReply(fx, "5", { ...step, origin: "https://other.test" }),
+      {
+        error: { code: "target_changed" },
+        dispatched: false,
+      },
+    );
+    assert.equal(inject.mock.callCount(), 0);
+    assert.deepEqual(await workerReply(fx, "5", step), {
+      id: "request",
+      tabId: "5",
+      dispatched: true,
+      verified: true,
+      browserTabChanged: false,
+      browserFocusChanged: false,
+    });
+    assert.partialDeepStrictEqual(inject.mock.calls[0]?.arguments, [
+      { target: { tabId: 5 }, args: [step] },
+    ]);
+    for (const fail of [
+      () => [{ error: step.value }],
+      () => [
+        { result: { dispatched: true, error: { code: "action_failed", message: step.value } } },
+      ],
+      () => {
+        throw new Error(step.value);
+      },
+    ]) {
+      fx.setScriptImpl(fail);
+      const reply = await workerReply(fx, "5", step);
+      assert.partialDeepStrictEqual(reply, {
+        error: { code: "unknown_outcome" },
+        dispatched: true,
+      });
+      assert.ok(!JSON.stringify(reply).includes(step.value));
+    }
+    assert.equal(fx.session.size, 0);
+  },
+);
 
 nodeTest("worker handles listTabs URL fallback and safe pageEvalAvailable detection", async (t) => {
   t.after(() => {
@@ -1418,6 +1674,8 @@ function createDomFixture() {
     const doc = {
       URL: "https://fixture.test/",
       title: "Fixture",
+      visibilityState: "hidden",
+      hasFocus: () => false,
       documentElement: html,
       body,
       scrollingElement: html,
@@ -1468,6 +1726,10 @@ function createDomFixture() {
     globalThis.SVGAElement = SVGAElement;
     globalThis.document = doc;
     globalThis.window = globalThis;
+    globalThis.top = globalThis;
+    globalThis.location = new URL(doc.URL);
+    globalThis.origin = location.origin;
+    globalThis.isSecureContext = true;
     globalThis.getComputedStyle = (el) => ({ display: el.style.display || "block", visibility: el.style.visibility || "visible" });
     globalThis.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
     doc.defaultView = globalThis;
@@ -1479,15 +1741,7 @@ function createDomFixture() {
     TextEncoder,
     FinalizationRegistry,
     WeakRef,
-    crypto: {
-      getRandomValues(/** @type {Uint32Array} */ arr) {
-        const view = arr;
-        for (let i = 0; i < view.length; i += 1) {
-          view[i] = i + 1;
-        }
-        return view;
-      },
-    },
+    crypto: globalThis.crypto,
   });
   runInContext(code, ctx);
   /** @param {string} expr @returns {unknown} */
@@ -1592,6 +1846,132 @@ nodeTest(
     assert.equal(Object.hasOwn(unmounted, "value"), false);
   },
 );
+
+nodeTest("page_read reports document visibility independently of focus for items and text", () => {
+  const { ctx, run } = createDomFixture();
+  const read = { type: "page_read" };
+  assert.partialDeepStrictEqual(run(read), { visibilityState: "hidden", documentHasFocus: false });
+  runInContext('document.visibilityState = "visible"', ctx);
+  assert.partialDeepStrictEqual(run({ ...read, format: "text" }), {
+    visibilityState: "visible",
+    documentHasFocus: false,
+  });
+  runInContext("document.hasFocus = () => true", ctx);
+  assert.partialDeepStrictEqual(run(read), { visibilityState: "visible", documentHasFocus: true });
+});
+
+function codeFixture() {
+  const fixture = createDomFixture();
+  runInContext(
+    `
+    const input = new mk.HTMLInputElement({ "aria-label": "Code" });
+    const other = new mk.HTMLInputElement({ value: "ordinary" });
+    document.body.append(input, other);
+    let submits = 0;
+    input.form = { requestSubmit() { submits++; } };
+  `,
+    fixture.ctx,
+  );
+  const { items } = fixture.run({ type: "page_read" });
+  assert.ok(isUnknownArray(items) && isObject(items[0]) && typeof items[0].ref === "string");
+  const step = {
+    type: "page_enter_code",
+    target: { ref: items[0].ref },
+    origin: "https://fixture.test",
+    value: "000042",
+  };
+  return { ...fixture, step };
+}
+
+nodeTest("page_enter_code fills only the observed input, without submitting or echoing it", () => {
+  const { ctx, run, step, evalJson } = codeFixture();
+  runInContext(
+    `input.addEventListener("input", () => { input.attrs["aria-label"] = input.value; })`,
+    ctx,
+  );
+  assert.deepEqual(run(step), { dispatched: true, verified: true });
+  assert.equal(evalJson("input.value"), step.value);
+  assert.deepEqual(evalJson("input.events.map(e => e.type)"), ["input", "change"]);
+  assert.equal(evalJson("submits"), 0);
+  const read = { type: "page_read" };
+  const reply = run(read);
+  assert.ok(isUnknownArray(reply.items) && isObject(reply.items[0]));
+  assert.equal(reply.items[0].ref, step.target.ref);
+  assert.equal(Object.hasOwn(reply.items[0], "value"), false);
+  assert.equal(JSON.stringify(reply).includes(step.value), false);
+  assert.partialDeepStrictEqual(reply.items[1], { value: "ordinary" });
+  assert.equal(run({ ...read, query: step.value }).total, 0);
+  runInContext("input.formatter = () => input.value", ctx);
+  const rejected = run({ type: "page_fill", target: step.target, value: "other" });
+  assert.partialDeepStrictEqual(rejected, { error: { code: "verification_failed" } });
+  assert.equal(Object.hasOwn(rejected, "value"), false);
+  runInContext(
+    'delete input.attrs["aria-label"]; input.type = "submit"; input.attrs.type = input.type',
+    ctx,
+  );
+  assert.equal(JSON.stringify(run(read)).includes(step.value), false);
+});
+
+nodeTest("page_enter_code requires digits and a live ref on the same secure page", () => {
+  const { ctx, run, step, evalJson } = codeFixture();
+  for (const override of [
+    { target: { css: "input" } },
+    { target: { ...step.target, name: "Code" } },
+    { value: "1x" },
+    { value: "" },
+    { value: 42 },
+    { frame: ["iframe"] },
+    { origin: "https://fixture.test:1234" },
+  ]) {
+    assert.partialDeepStrictEqual(run({ ...step, ...override }), { dispatched: false });
+  }
+  assert.deepEqual(evalJson("input.events"), []);
+  runInContext(
+    'document.URL = "http://localhost:8080/"; window.location = new URL(document.URL); window.origin = location.origin',
+    ctx,
+  );
+  assert.deepEqual(run({ ...step, origin: "http://localhost:8080" }), {
+    dispatched: true,
+    verified: true,
+  });
+  for (const [change, code] of /** @type {const} */ ([
+    ["window.top = {}", "target_changed"],
+    ["window.isSecureContext = false", "target_changed"],
+    ['window.origin = "null"', "target_changed"],
+    ['window.location.protocol = "http:"', "target_changed"],
+    ["input._connected = false", "stale_snapshot"],
+    ["input.ownerDocument = {}", "stale_snapshot"],
+    ['input.style.display = "none"', "target_not_found"],
+    ['input.type = "file"', "unsupported_action"],
+    ["input.attrs.readonly = true", "action_failed"],
+    ["input.attrs.disabled = true", "action_failed"],
+    ["input.focus = () => { input._connected = false; }", "stale_snapshot"],
+  ])) {
+    const fx = codeFixture();
+    runInContext(change, fx.ctx);
+    const result = fx.run(fx.step);
+    assert.partialDeepStrictEqual(result, { dispatched: false, error: { code } }, change);
+    assert.equal(fx.evalJson("input.value"), "");
+    assert.equal(JSON.stringify(result).includes(step.value), false);
+  }
+});
+
+nodeTest("page_enter_code keeps failed, detached and uncertain writes private", () => {
+  for (const [handler, expected] of /** @type {const} */ ([
+    ['input.value = "changed"', { error: { code: "verification_failed" } }],
+    ["input._connected = false", { unmounted: true, verified: false }],
+    ["throw new Error(input.value)", { error: { code: "unknown_outcome" } }],
+  ])) {
+    const { ctx, run, step } = codeFixture();
+    runInContext(`input.addEventListener("input", () => { ${handler} });`, ctx);
+    const result = run(step);
+    assert.equal(result.dispatched, true);
+    assert.partialDeepStrictEqual(result, expected);
+    assert.equal(Object.hasOwn(result, "value"), false);
+    assert.equal(JSON.stringify(result).includes(step.value), false);
+    assert.equal(JSON.stringify(run({ type: "page_read" })).includes(step.value), false);
+  }
+});
 
 nodeTest("page_fill verifies textarea values with normalized line breaks", () => {
   const { ctx, run } = createDomFixture();
