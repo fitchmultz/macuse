@@ -181,7 +181,7 @@ node tools/macuse.mjs focus
 node tools/macuse.mjs focus --last 10m
 ```
 
-Both write timestamped JSON Lines to standard output on this Mac. This opt-in CLI diagnostic is separate from agent tools and workflow recording. It doesn’t capture keystrokes, control values, titles, URLs, page content, clipboard contents or screenshots.
+Both write timestamped JSON Lines to standard output on this Mac. Redirect to a local file to keep a trace. If the reader falls behind, a `dropped` event counts missed notifications or action markers. This opt-in CLI diagnostic is separate from agent tools and workflow recording. It doesn’t capture keystrokes, control values, window titles, URLs, page content, clipboard contents or screenshots.
 
 - **Live:** `macuse focus` watches until you press Ctrl+C. Without Accessibility access, macOS observations are limited to app activations and the frontmost app. Macuse won’t prompt. With access, compare the keyboard recipient (app, window ID, control role and anonymous sequence number) with the pointer target. Macuse also watches for window and sheet events in the frontmost app and in running Chrome and Brave apps, even in the background. Updated Macuse clients emit separate action markers with their process ID (PID).
 - **History:** `macuse focus --last 10m` reads only WindowServer events from the last ten minutes of the [macOS unified log](https://developer.apple.com/documentation/os/viewing-log-messages). These can show the frontmost app, window ordering and the reason macOS reported. Some events also identify the app receiving keyboard input. Window order alone doesn’t establish keyboard focus. History can’t recover past pointer targets or focused controls.

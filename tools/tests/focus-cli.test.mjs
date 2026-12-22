@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import nodeTest from "node:test";
+import { isObject } from "../../lib/guards.mjs";
 
 const cli = join(import.meta.dirname, "../macuse.mjs");
 const fixture = new URL("./native-stream-fixture.mjs", import.meta.url);
@@ -11,8 +12,25 @@ const native = new URL("../../lib/native-client.mjs", import.meta.url);
 const setup = `
   import assert from 'node:assert/strict';
   import { registerHooks } from 'node:module';
+  import { Writable } from 'node:stream';
   import { gates, methods, mockHelperBundle, sessions } from '${fixture.href}';
   mockHelperBundle();
+  let marker;
+  const backpressure = process.env.TEST_STOP === 'DRAIN';
+  if (backpressure) {
+    const output = process.stdout;
+    Object.defineProperty(process, 'stdout', { value: new Writable({
+      highWaterMark: 1,
+      write(chunk, _, done) { output.write(chunk); done(); },
+    }) });
+  }
+  function flood() {
+    process.stdout.cork();
+    marker();
+    assert.ok(process.stdout.writableNeedDrain);
+    for (let i = 0; i < 100; i++) marker();
+    setImmediate(() => process.stdout.uncork());
+  }
   const { NativeClient } = await import('${native.href}');
   const call = NativeClient.prototype.call;
   NativeClient.prototype.call = async function(method, params, options) {
@@ -21,11 +39,18 @@ const setup = `
     assert.ok(options.signal instanceof AbortSignal);
     if (methods.length === 0) {
       await call.call(this, method, params, options);
+      if (backpressure) flood();
       return { events: [{event: 'initial'}, {event: 'activated'}], ignored: 'fixture-private' };
     }
     gates.set(method, new Promise(() => {}));
     setImmediate(() => {
-      if (process.env.TEST_STOP === 'EPIPE') {
+      if (backpressure) {
+        flood();
+        setImmediate(() => {
+          marker();
+          process.emit('SIGINT', 'SIGINT');
+        });
+      } else if (process.env.TEST_STOP === 'EPIPE') {
         process.stdout.emit('error', Object.assign(new Error(), {code: 'EPIPE'}));
       } else {
         process.emit(process.env.TEST_STOP, process.env.TEST_STOP);
@@ -36,6 +61,7 @@ const setup = `
   let stopped = false;
   export async function listenFocusActions(emit, signal) {
     assert.ok(process.env.TEST_STOP, 'unexpected live connection');
+    marker = () => emit({source: 'macuse', event: 'end'});
     emit({source: 'macuse', event: 'start'});
     return async () => {
       assert.ok(signal.aborted);
@@ -104,6 +130,38 @@ nodeTest("focus --last uses only WindowServer history", () => {
     assert.equal(result.stdout, '{"source":"history","event":"DoDeferredOrdering"}\n');
   }
 });
+
+nodeTest(
+  "focus reports dropped markers on drain before a ready sample and during a pending poll",
+  () => {
+    const result = run(["focus"], "DRAIN");
+    assert.equal(result.stderr, "");
+    assert.equal(result.status, 130);
+    const rows = result.stdout
+      .trim()
+      .split("\n")
+      .map((line) => {
+        const row = /** @type {unknown} */ (JSON.parse(line));
+        assert.ok(isObject(row));
+        if (row.event === "dropped") {
+          assert.ok(typeof row.at === "string" && Number.isFinite(Date.parse(row.at)));
+          delete row.at;
+        }
+        return row;
+      });
+    const dropped = { source: "macuse", event: "dropped", count: 100 };
+    assert.deepEqual(rows, [
+      { source: "macuse", event: "start" },
+      { source: "macuse", event: "end" },
+      dropped,
+      { event: "initial" },
+      { event: "activated" },
+      { source: "macuse", event: "end" },
+      dropped,
+      { source: "macuse", event: "end" },
+    ]);
+  },
+);
 
 nodeTest("focus options reject invalid input without echoing it", () => {
   for (const args of [

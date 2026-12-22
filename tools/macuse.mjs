@@ -50,6 +50,10 @@ function print(value, pretty = false) {
 
 /** @param {unknown} row @param {AbortSignal} signal */
 async function printLine(row, signal) {
+  // A live action marker can fill stdout while a native sample is in flight.
+  while (process.stdout.writableNeedDrain) {
+    await once(process.stdout, "drain", { signal });
+  }
   if (!print(row)) {
     await once(process.stdout, "drain", { signal });
   }
@@ -125,14 +129,29 @@ async function streamFocus(signal) {
   const { NativeClient } = await import("../lib/native-client.mjs");
   const { listenFocusActions } = await import("../lib/focus-actions.mjs");
   const client = new NativeClient({ promptOnFirstUse: false });
-  const stop = await listenFocusActions((row) => {
+  let dropped = 0;
+  const reportDrops = () => {
     if (!signal.aborted) {
-      print(row);
+      print({ source: "macuse", event: "dropped", count: dropped, at: new Date().toISOString() });
     }
+    dropped = 0;
+  };
+  const stop = await listenFocusActions((row) => {
+    if (signal.aborted) {
+      return;
+    }
+    if (process.stdout.writableNeedDrain) {
+      dropped++;
+      if (dropped === 1) {
+        process.stdout.once("drain", reportDrops);
+      }
+      return;
+    }
+    print(row);
   }, signal);
   try {
     while (!signal.aborted) {
-      if (process.stdout.writableNeedDrain) {
+      while (process.stdout.writableNeedDrain) {
         await once(process.stdout, "drain", { signal });
       }
       const reply = await client.call("focus_next", { promptAccessibility: false }, { signal });
@@ -144,6 +163,7 @@ async function streamFocus(signal) {
       }
     }
   } finally {
+    process.stdout.off("drain", reportDrops);
     try {
       await stop();
     } finally {

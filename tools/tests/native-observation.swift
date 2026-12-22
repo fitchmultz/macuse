@@ -836,6 +836,33 @@ import Carbon.HIToolbox
     precondition(FocusNotice("AXCustomNotification", element: second) == nil)
     precondition(FocusTarget(role: "AXCustomRole").json["role"] is NSNull)
 
+    // A stalled reader must retain only the newest subjects, even across multiple wraps.
+    var pending = FocusNotice.Buffer()
+    let capacity = FocusNotice.Buffer.capacity
+    let elements = (0..<(2 * capacity + 3)).map { AXUIElementCreateApplication(pid_t(2000 + $0)) }
+    for (i, element) in elements.enumerated() {
+      let event = i.isMultiple(of: 2)
+        ? kAXFocusedWindowChangedNotification : kAXFocusedUIElementChangedNotification
+      pending.append(FocusNotice(event, element: element, at: at.addingTimeInterval(Double(i)))!)
+    }
+    var resolved = [AXUIElement]()
+    let burst = pending.drain().map { notice in
+      notice.row { element in
+        resolved.append(element)
+        return empty
+      }
+    }
+    precondition(burst.count == capacity + 1 && resolved == Array(elements.suffix(capacity)))
+    let loss = burst[0]
+    precondition(Set(loss.keys) == ["source", "event", "at", "count"])
+    precondition(loss["source"] as? String == "focus" && loss["event"] as? String == "dropped")
+    precondition(loss["count"] as? Int == elements.count - capacity)
+    precondition(loss["at"] as? String == initial["at"] as? String)
+    precondition(JSONSerialization.isValidJSONObject(burst) && pending.drain().isEmpty)
+    pending.append(notice)
+    let recovered = pending.drain().map { $0.row { _ in sheet } }
+    precondition(recovered.count == 1 && recovered[0]["event"] as? String == kAXSheetCreatedNotification)
+
     let hovered = log.sample(focus(first), keyboard: field, pointer: sheet)!
     precondition((hovered["keyboard"] as? Object)?["recipient"] as? Int == 1)
     let moved = log.sample(focus(second), keyboard: field, pointer: sheet)!

@@ -78,8 +78,8 @@ struct FocusNotice {
     kAXWindowCreatedNotification, kAXSheetCreatedNotification,
     kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification,
   ]
-  private enum Subject: Equatable {
-    case element(AXUIElement), app(FocusTarget)
+  private enum Subject {
+    case element(AXUIElement), app(FocusTarget), dropped(Int)
   }
   private let at: Date
   private let name: String
@@ -98,8 +98,40 @@ struct FocusNotice {
     subject = .app(activated)
   }
 
-  func repeats(_ other: Self) -> Bool {
-    name == other.name && subject == other.subject
+  private init(dropped: Int, at: Date) {
+    self.at = at
+    name = "dropped"
+    subject = .dropped(dropped)
+  }
+
+  struct Buffer {
+    // Allow a burst of eight sets of all four AX notices, bounding both retained
+    // elements and the number of lookups a slow reader can trigger on its next pull.
+    static let capacity = 32
+    private var notices = [FocusNotice]()
+    private var dropped = 0
+    private var firstDroppedAt: Date?
+
+    mutating func append(_ note: FocusNotice) {
+      if notices.count < Self.capacity {
+        notices.append(note)
+        return
+      }
+      let oldest = dropped % Self.capacity
+      if dropped == 0 { firstDroppedAt = notices[oldest].at }
+      notices[oldest] = note
+      dropped += 1
+    }
+
+    mutating func drain() -> [FocusNotice] {
+      defer { self = Self() }
+      guard let firstDroppedAt else { return notices }
+      let oldest = dropped % Self.capacity
+      var result = [FocusNotice(dropped: dropped, at: firstDroppedAt)]
+      result.append(contentsOf: notices[oldest...])
+      result.append(contentsOf: notices[..<oldest])
+      return result
+    }
   }
 
   // Only the event subject was seen at callback time. Never backdate a later focus sample.
@@ -108,6 +140,7 @@ struct FocusNotice {
     switch subject {
     case .app(let target): row["changed"] = target.json
     case .element(let element): row["changed"] = resolve(element).json
+    case .dropped(let count): row["count"] = count
     }
     return row
   }
@@ -165,24 +198,18 @@ private actor FocusProbe {
 @MainActor final class FocusTrace {
   private let wake = AXWake()
   private let probe = FocusProbe()
-  private var pending = [FocusNotice]()
+  private var pending = FocusNotice.Buffer()
   private var waiting = false
 
   init() {
     wake.onNotification = { [weak self] element, notification in
-      if let note = FocusNotice(notification, element: element) { self?.receive(note) }
+      if let note = FocusNotice(notification, element: element) { self?.pending.append(note) }
     }
     wake.onActivation = { [weak self] app in
       let target = FocusTarget(pid: app.processIdentifier, app: app.localizedName)
-      self?.receive(FocusNotice(activated: target))
+      self?.pending.append(FocusNotice(activated: target))
     }
     wake.watchWorkspaceLifecycle(pid: nil)
-  }
-
-  private func receive(_ note: FocusNotice) {
-    // When the output sink stalls, keep transitions but collapse repeated identical notices.
-    if !waiting, let last = pending.last, note.repeats(last) { return }
-    pending.append(note)
   }
 
   func next() async throws -> Object {
@@ -191,8 +218,7 @@ private actor FocusProbe {
     defer { waiting = false }
     while true {
       try Task.checkCancellation()
-      let seen = wake.revision, notices = pending
-      pending.removeAll()
+      let seen = wake.revision, notices = pending.drain()
       let rows = try await probe.sample(wake, notices: notices)
       try Task.checkCancellation()
       if !rows.isEmpty { return ["events": rows] }
