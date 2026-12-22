@@ -428,6 +428,10 @@ nodeTest(
 // Compile examples against the declarations the model received, without running them.
 /** @param {string} dir @param {string} results @param {string} prefix */
 async function checkDiscovery(dir, results, prefix) {
+  assert.ok(
+    !results.includes("Warning: truncated output"),
+    `${prefix}macuse discovery was truncated`,
+  );
   const lines = results.split("\n");
   const types = new Set(lines.filter((line) => line.startsWith("type ")));
   const signatures = lines
