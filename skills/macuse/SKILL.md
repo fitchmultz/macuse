@@ -32,10 +32,10 @@ Never copy profiles, export sessions or open debugging ports.
 
 `macuse_list({ includeBrowserTabs: true, query: "Jobs" })`. Missing link? Omit `query`; check `unavailable[]`. Never mix routes:
 
-- **Linked Chrome/Brave (even minimized):** `browsers[].browserId` (omit if 1 link) + string `tabs[].tabId`. `app` filters by browser; `pid` excludes links. Relist after reconnects; never use `browserWindowId` as `windowId`.
-- **Apple Events (unlinked Chrome/Brave or Safari):** `windows[].windowId` + scripted `tabId` (on-screen Chromium) or 1-based `tabIndex` (`browser.tabs[].index`, never filtered position). Recheck after tabs move. **Existing tabs only**; open/navigate/close need a link.
+- **Linked Chrome/Brave (even minimized):** `browsers[].browserId` (optional for 1 link) + string `tabs[].tabId`. `app` filters; `pid` excludes links. Relist on reconnect. `browserWindowId` ≠ `windowId`.
+- **Apple Events (unlinked Chrome/Brave or Safari):** `windows[].windowId` + scripted `tabId` (on-screen Chromium) or 1-based `tabIndex` (`browser.tabs[].index`, never filtered position). Recheck after moves. Existing tabs only.
 
-Check `supportedActions` before `page_scroll`, `page_press` or `page_upload`. Missing support blocks the whole batch (`unsupported_action`, `dispatched: false`). For missing built-ins, check `installation`: ask for a Store update or unpacked **Reload**, then relist. `extensionVersion: null` means unknown; trust `supportedActions`, not files on disk.
+Missing `page_scroll`, `page_press` or `page_upload` in `supportedActions`? `unsupported_action` blocks the batch (`dispatched: false`). Check `installation`: request a Store update or unpacked **Reload**, then relist. Trust live actions, not disk; `extensionVersion: null` means unknown.
 
 **Background web:** `page_*` only. No `snapshotId`, `observeAfter` or native `wait`.
 
@@ -61,19 +61,21 @@ return await tools.macuse_act({
 - Verify clicks with `page_wait`: exactly one of `target`, `text` or `url` (last two substring match), optional `timeoutMs`, `state: "present"|"absent"`.
 - `page_eval`: one JS `expression` → `steps[i].result` (JSON). Apple Events is synchronous. Linked (promises OK): requires `browsers[].pageEvalAvailable === true` (unpacked + **Allow User Scripts**; never Store).
 
-### Open, navigate or close a linked tab
+### Linked navigation
 
-`macuse_act({ browserId, action: { type: "page_open", url } })` opens an inactive tab and returns `tabId` (omit `browserId` if 1 link; put `page_open` first, omit `tabId`).
+`page_open` first (omit `tabId`) returns the new inactive tab’s ID. `page_navigate` targets a pinned tab. Both take absolute HTTP(S) `url`; set `timeoutMs` on `macuse_act`, not the step. `page_wait` accepts its own. `page_close` last, inactive only.
 
-For `target="_blank"`, `page_click` returns `focus_required` before dispatch: read `steps[i].href` or `page_read` (`format: "links"`), then `page_open` the verified URL.
+`target="_blank"`: `page_click` returns `focus_required` before dispatch. Verify `steps[i].href` or `page_read` links, then `page_open`.
 
-`page_navigate` takes `url` on a pinned linked tab (absolute HTTP(S) URLs only). `page_close` goes last, inactive tabs only.
+`unknown_outcome`: first `page_read` the returned `tabId` on the same link. Never auto-retry, switch tabs or take focus. Verify content, not a requested/pending URL or browser error page. Never bypass site protections.
+
+Confirmed missing renderer after a Brave update on macOS? Ask the user to save work and fully quit/reopen Brave (not just reload Macuse). Relist and inspect.
 
 ### When page scripting is unavailable
 
-**Blocked or minimized without a link?** Stop and [check access](#reliability-safety-and-macos-permissions). Never unminimize, switch tabs, press New Tab or fall back to `navigate_url`, `open_url`, `window_focus`, scripts or shortcuts. Never `app_activate` to restore focus.
+**Blocked or minimized without a link?** Stop and [check access](#reliability-safety-and-macos-permissions). No unminimizing, tab switches, New Tab, `navigate_url`, `open_url`, `window_focus`, scripts or shortcuts. Never `app_activate` to restore focus.
 
-Sites can move focus or open windows; protected pages, frozen/discarded tabs, cross-origin frames and trusted gestures can block actions. **WebAuthn/passkey (`challenge/pk`) prompts** on inactive tabs need a visible active tab and user approval — don't loop in the background; activate only when user approval is needed, or ask the user to complete it first.
+Sites can shift focus or open windows. Protected pages, frozen/discarded tabs, cross-origin frames and trusted gestures can block actions. **WebAuthn/passkey (`challenge/pk`)** needs a visible active tab and user approval. Don't loop; activate only for approval or ask the user to complete it.
 
 For an **already selected** page, try `macuse_observe({ windowId, role: "AXWebArea" })` and pass its ref as `rootRef` with `windowId`, `snapshotId` and `query`. Verify AX actions separately.
 
