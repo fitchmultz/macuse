@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Macuse",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Let your coding agent on this Mac list tabs, read pages and fill forms in the background. Pause access for this profile anytime.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmcz9civZ0znek8NIPWu6BgYgbpCoHAp4Twz6/X9SBMF/OK4D3Wn+Z0e06kzAgDifXJrTDN/gTqDpVhoNWbnYnWeMR4RqboJPdw5QYuL7Np1CxybEzbVH09wdgtLq7ym/Tf7qlFhyRmpV0pcXaz7MnD0lnK30VRsxexxUVhUZbsD7V5n9TOc3LaGd/Nr+4fPKhGNcExNx1OLNPrzOCsNP4o0lxqIgsqPT/bS1rT9URZbsYUqmyBlFC0yuFUA2gg/fgDybYP+wp4cayvBYozlMAZO5LwAhP662x5bTQd6O6zQNMYGCj8v63tiK0Q+OEpfYiRSLLFL3CNCQwN8TWromGQIDAQAB",
   "icons": {

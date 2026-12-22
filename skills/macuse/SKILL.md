@@ -13,10 +13,10 @@ If `macuse_*` tools are deferred, load them via `tool_search({ query: "macuse" }
 - [Apps, file dialogs and toolbars](#core-loop): Accessibility (AX), [OCR](#drag-and-verify) for painted UI, or background `.app` launching ([`launch_app`](#windows-and-apps)).
 - [Clipboard](#clipboard) and [workflow recording](#record-a-workflow) (AX steps, no screen capture).
 
-**2-call background tab open/read/act recipe:**
+**Open and read in two calls:**
 
-1. `macuse_list({ includeBrowserTabs: true, includeWindows: false, includeApps: false })` — fast linked Chrome/Brave list (`browsers[]`). Omit `browserId` if 1 link; check `browsers[].pageEvalAvailable` before `page_eval`.
-2. `macuse_act({ actions: [{ type: "page_open", url }, { type: "page_read" }] })` — opens an inactive tab and reads controls in 1 call (pass `browserId` if multiple profiles are linked).
+1. `macuse_list({ includeBrowserTabs: true, includeWindows: false, includeApps: false })` — linked Chrome/Brave only. Check `browsers[].supportedActions` for the whole batch.
+2. `macuse_act({ actions: [{ type: "page_open", url }, { type: "page_read" }] })` — inactive tab + controls. Pass `browserId` for multiple links.
 
 **`macuse_act` works in the background by default.** On `focus_required`, try AX or window events, or stop. Never enable `allowFocus: true` automatically. Reserve it for requested foreground work. Pass one `action` or 1–200 ordered `actions`. `allowMutating`, `safetyNote` and `allowRecording` are optional. Examples use Pi codemode.
 
@@ -30,10 +30,12 @@ Check `isError`, `steps`, `completedCount`, `dispatched` and `outcome`. Never au
 
 Never copy profiles, export sessions or open debugging ports.
 
-Match tabs with `macuse_list({ includeBrowserTabs: true, query: "Jobs" })`. Missing link? Omit `query` and check `unavailable[]`. Never mix routes:
+`macuse_list({ includeBrowserTabs: true, query: "Jobs" })`. Missing link? Omit `query`; check `unavailable[]`. Never mix routes:
 
-- **Linked Chrome/Brave (even minimized):** `browsers[].browserId` (omit if 1 link) + string `tabs[].tabId`. `app` filters by browser; `pid` excludes links. Links only: `includeWindows: false, includeApps: false`. Relist after reconnects; never pass `browserWindowId` as `windowId`.
-- **Unlinked Chrome/Brave or Safari (Apple Events):** `windows[].windowId` + scripted `tabId` (on-screen Chromium) or 1-based `tabIndex` (`browser.tabs[].index`, never filtered position). Recheck after tabs move. **Existing-tab reads/actions only** — opening, navigating or closing inactive tabs needs a linked Chrome/Brave profile.
+- **Linked Chrome/Brave (even minimized):** `browsers[].browserId` (omit if 1 link) + string `tabs[].tabId`. `app` filters by browser; `pid` excludes links. Relist after reconnects; never use `browserWindowId` as `windowId`.
+- **Apple Events (unlinked Chrome/Brave or Safari):** `windows[].windowId` + scripted `tabId` (on-screen Chromium) or 1-based `tabIndex` (`browser.tabs[].index`, never filtered position). Recheck after tabs move. **Existing tabs only**; open/navigate/close need a link.
+
+Check `supportedActions` before `page_scroll`, `page_press` or `page_upload`. Missing support blocks the whole batch (`unsupported_action`, `dispatched: false`). For missing built-ins, check `installation`: ask for a Store update or unpacked **Reload**, then relist. `extensionVersion: null` means unknown; trust `supportedActions`, not files on disk.
 
 **Background web:** `page_*` only. No `snapshotId`, `observeAfter` or native `wait`.
 
@@ -55,9 +57,9 @@ return await tools.macuse_act({
 
 - `page_read` puts controls (default), links, rows or frames in `steps[i].items` (`steps[i].text` for `format: "text"`). Narrow via `css` or case-insensitive `query`. Default cap: 50 records / 12,000 UTF-16 units (`count` overrides both; `count: 1` for an oversized first record). Transport limits can shorten pages or reject records. While `hasMore`, advance 0-based `start` by items or UTF-16 units returned.
 - Take `target: { ref: "…" }` from `page_read` controls (not AX), or combine `css`, `role`, `name` and `text` for one match (all must match; role/name/text exact after whitespace normalization). Reread replaced nodes/documents. Same-origin iframes: `frame: ["iframe#editor"]`, outer first.
-- Actions: `page_fill` (`value`), `page_check` (`checked`), `page_select` (`value`: label or value; `<select multiple>` adds without clearing others; reselecting is a no-op), `page_press` (`key` e.g. `Enter`/`Escape`/`ArrowDown`/`Tab`, optional `target`, `modifiers`: `"alt"|"control"|"meta"|"shift"`), `page_scroll` (at least one of `target`, `dx`, `dy`, `to: "top"|"bottom"|"center"` — scrolls viewport, container or `target` into view), `page_upload` (`target` + `path` or `paths` — attaches local file(s) to `<input type="file">` in an inactive tab without a file dialog, max 25 MiB total).
+- `page_fill` (`value`), `page_check` (`checked`), `page_select` (`value`: label or value; `<select multiple>` adds; reselecting does nothing), `page_press` (`key` e.g. `Enter`/`Escape`/`ArrowDown`/`Tab`, optional `target`, `modifiers`: `"alt"|"control"|"meta"|"shift"`), `page_scroll` (viewport/container: `dx`, `dy`, `to: "top"|"bottom"|"center"` or `target` into view), `page_upload` (`target` + `path` or `paths` for `<input type="file">`, no dialog, 25 MiB total; sites may upload immediately).
 - Verify clicks with `page_wait`: exactly one of `target`, `text` or `url` (last two substring match), optional `timeoutMs`, `state: "present"|"absent"`.
-- `page_eval` runs one JS `expression` → `steps[i].result` (JSON). Apple Events is synchronous. Linked profiles allow promises only when `browsers[].pageEvalAvailable === true` (unpacked extension + **Allow User Scripts**; Store installs support bundled `page_*` actions only).
+- `page_eval`: one JS `expression` → `steps[i].result` (JSON). Apple Events is synchronous. Linked (promises OK): requires `browsers[].pageEvalAvailable === true` (unpacked + **Allow User Scripts**; never Store).
 
 ### Open, navigate or close a linked tab
 

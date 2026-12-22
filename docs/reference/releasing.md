@@ -68,9 +68,17 @@ Remove the temporary staging directory after verifying the release and deploymen
 
 ## Chrome Web Store extension
 
+### Check a running extension
+
+With a [linked Chrome or Brave profile](local-install.md#link-chrome-or-brave), run `node tools/validate-browser-live.mjs` on a Mac. If several profiles are linked, pass `--browser-id <browserId>` from `macuse_list({ includeBrowserTabs: true })`. Leave the selected tabs and frontmost app unchanged during the run.
+
+The fixture opens one inactive loopback tab, checks controls, scroll offset, key events and byte-for-byte uploads (including a file over 1 MiB), then closes its inactive tab and removes the files. Check the reported actions: on older workers, missing actions are tested for refusal before any batch step runs, not counted as working. Run against both editions: Store must refuse `page_eval`; unpacked should execute it with **Allow User Scripts** enabled.
+
 ### Build the ZIP
 
-Increase `version` in [`browser/manifest.json`](../../browser/manifest.json) for every extension update, including any change to `worker.js` or `page.js`. From the repository root, run:
+For each Store update, increase `storeVersion` in [`lib/browser-install.mjs`](../../lib/browser-install.mjs). The ZIP uses that value for its manifest version. Separately, increase `version` in [`browser/manifest.json`](../../browser/manifest.json) for each unpacked update, including any change to `worker.js` or `page.js`.
+
+From the repository root, run:
 
 ```sh
 node tools/package-browser-extension.mjs /tmp/macuse-extension.zip
@@ -83,12 +91,12 @@ The deterministic ZIP puts `manifest.json` and the other `browser/` assets at th
 - **Unlisted Chrome Web Store item:** `nbjndgjgnjgibbdkofmeppjoakpfdjhl` (`https://chromewebstore.google.com/detail/macuse/nbjndgjgnjgibbdkofmeppjoakpfdjhl`)
 - **Unpacked development ID:** `hgifihkifpfjeiikcjdopoohnckhfmma` (derived from `browser/manifest.json#key`)
 
-[`lib/browser-install.mjs`](../../lib/browser-install.mjs) includes both IDs in `extensionIds`, so `/macuse-setup` and `node tools/macuse.mjs browser install` register `chrome-extension://<id>/` in `allowed_origins` for Chrome and Brave automatically. If a new Store item is ever created, update `extensionIds` and ship the host registration before directing anyone to the new listing.
+[`lib/browser-install.mjs`](../../lib/browser-install.mjs) takes both IDs from [`lib/browser-wire.mjs`](../../lib/browser-wire.mjs). `/macuse-setup` and `node tools/macuse.mjs browser install` register `chrome-extension://<id>/` in `allowed_origins` for Chrome and Brave automatically. If a new Store item is ever created, update its ID in `lib/browser-wire.mjs` and ship the host registration before directing anyone to the new listing.
 
 ### Prepare the listing and submit for review
 
 - **Store listing:** Describe the single purpose: connect a browser profile to a local Macuse client so it can find and operate tabs on request, with a toolbar popup to view connection status and pause access per profile. Explain that Macuse must also be installed on the Mac. Upload a `128x128` store icon (96×96 artwork with 16px transparent padding) and at least one `1280x800` (or `640x400`) screenshot showing the connected popup.
-- **[Privacy practices](https://developer.chrome.com/docs/webstore/cws-dashboard-privacy):** Use `https://github.com/fitchmultz/macuse/blob/main/PRIVACY.md` as the public privacy policy URL. Check that the policy and disclosures agree on what data passes through the host to the client, including tab titles, URLs, page content and form input, how it is used, shared and retained, and certify [Limited Use](https://developer.chrome.com/docs/webstore/program-policies/limited-use) compliance.
+- **[Privacy practices](https://developer.chrome.com/docs/webstore/cws-dashboard-privacy):** Use `https://github.com/fitchmultz/macuse/blob/main/PRIVACY.md` as the public privacy policy URL. Align the disclosures with the policy on use, sharing and retention of tab titles, URLs, page content and form input. Include agent-requested uploads: the selected website receives file names and contents and may upload them immediately. Certify [Limited Use](https://developer.chrome.com/docs/webstore/program-policies/limited-use) compliance.
 - **Permission justifications:** `tabs` lists open tab titles and URLs; `scripting` runs bundled `page.js` actions; `nativeMessaging` connects to the local `com.fitchmultz.macuse` host; `storage` saves the profile's **Allow Macuse in this profile** pause switch locally. Explain why `host_permissions` covers HTTP and HTTPS: users choose which sites their local agent works on, including background tabs.
 - **Remote code declaration:** Because `tools/package-browser-extension.mjs` removes `userScripts` and `evaluate.js` from the Store ZIP, every script executed by the Store edition is packaged inside the extension. Answer **No, I am not using Remote code** under the [Manifest V3 policy](https://developer.chrome.com/docs/webstore/program-policies/mv3-requirements). Custom `page_eval` expressions remain unpacked-only.
 - **Reviewer instructions:** Provide the [Mac prerequisites and installation steps](local-install.md#install-and-reload). Have reviewers run `node tools/macuse.mjs browser install` from the checkout to register the host, use the submitted extension instead of loading an unpacked copy, then [verify the link](local-install.md#link-chrome-or-brave) with a public page such as `https://example.org/`.

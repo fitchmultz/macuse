@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import nodeTest from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { Script } from "node:vm";
+import manifest from "../../browser/manifest.json" with { type: "json" };
+import { pageActions } from "../../lib/browser-actions.mjs";
 
 function event() {
   /** @type {Set<(...args:unknown[]) => void>} */
@@ -67,6 +69,7 @@ nodeTest(
     const remove = t.mock.fn();
     const runtime = {
       connectNative,
+      getManifest: () => manifest,
       onStartup,
       onConnect,
       lastError: { message: "Native messaging host not found." },
@@ -187,6 +190,7 @@ nodeTest(
     for (const step of [
       { type: "page_tabs" },
       { type: "page_tabs", browser: "Chrome" },
+      { type: "page_tabs", capabilitiesOnly: true },
       { type: "page_close" },
     ]) {
       const paused = await reply({ id: step.type, tabId: "8", step });
@@ -251,6 +255,34 @@ nodeTest(
       },
     ]);
     supportsExecute = true;
+    const inventory = await reply({ id: "list", step: { type: "page_tabs" } });
+    const actions = pageActions.map(({ title }) => title);
+    const profile = {
+      browser: "Chrome",
+      extensionVersion: manifest.version,
+      installation: "unpacked",
+    };
+    assert.partialDeepStrictEqual(inventory, [
+      { ...profile, pageEvalAvailable: true, supportedActions: actions, tabs: [{ tabId: "5" }] },
+    ]);
+    const beforeProbe = query.mock.callCount();
+    for (const allowed of [false, true]) {
+      permitted = allowed;
+      const probe = await reply({
+        id: "probe",
+        step: { type: "page_tabs", capabilitiesOnly: true },
+      });
+      assert.deepEqual(probe, [
+        {
+          ...profile,
+          id: "probe",
+          pageEvalAvailable: allowed,
+          supportedActions: actions.filter((type) => allowed || type !== "page_eval"),
+          tabs: [],
+        },
+      ]);
+    }
+    assert.equal(query.mock.callCount(), beforeProbe);
     const value = await reply({
       id: "run",
       tabId: "8",

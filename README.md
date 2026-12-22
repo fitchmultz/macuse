@@ -32,6 +32,7 @@ If you need custom `page_eval` expressions, load the unpacked extension instead:
 1. Open `chrome://extensions` or `brave://extensions`.
 2. Turn on **Developer mode** and choose **Load unpacked**.
 3. Press **⌘⇧G**, paste `~/Library/Application Support/macuse/browser`, press Return and select the folder.
+4. In **Macuse → Details**, turn on **Allow User Scripts** for `page_eval`.
 
 **Safari:** Open Safari, choose **Safari** in `/macuse-setup` and allow Macuse Helper to control Safari. In **Safari → Settings → Advanced**, turn on **Show features for web developers**. Then go to **Settings → Developer** and enable **Allow JavaScript from Apple Events**.
 
@@ -54,7 +55,7 @@ You can also inspect notifications and the clipboard, run a Shortcut or record a
 
 Macuse stays in the background by default. For Mac apps, automatic focus changes and foreground input are off unless a call explicitly opts in with `allowFocus: true`. If a background action needs focus, Macuse stops with `focus_required` instead of interrupting your typing. Browser page actions never switch to foreground input. Apps, websites, dialogs and explicit focus, navigation or script actions can still change focus themselves.
 
-Your sign-in stays in the browser. What the agent reads, including tab titles, URLs, page text, screenshots and clipboard contents, can become part of the conversation sent to your model provider.
+Your sign-in stays in the browser. What the agent reads, including tab titles, URLs, page text, screenshots and clipboard contents, can become part of the conversation sent to your model provider. When the agent attaches a file, the site can upload it immediately.
 
 To pause new requests through the Chrome or Brave extension, open its toolbar popup and turn off **Allow Macuse in this profile**. See the [browser extension privacy policy](PRIVACY.md).
 
@@ -69,7 +70,7 @@ pi update git:github.com/fitchmultz/macuse
 pi
 ```
 
-Macuse updates the helper when it’s next needed. It also refreshes the extension files the next time you use a linked browser. You don’t need to link your profiles again. To use a changed extension right away, click **Reload** for Macuse on the profile’s extensions page after the files refresh.
+Macuse updates the helper when it’s next needed. Chrome and Brave update **Store** extensions separately. For **unpacked** installs, use a linked browser to refresh the files, then click **Reload** for Macuse on the profile’s extensions page. Ask Pi to list the [actions the running extension supports](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#check-browser-tabs-from-the-cli).
 
 ## More docs
 

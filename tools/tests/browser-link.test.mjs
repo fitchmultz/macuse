@@ -6,9 +6,11 @@ import { join } from "node:path";
 import nodeTest from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { pageActionNames } from "../../lib/browser-actions.mjs";
 import { listBrowsers, sendBrowserStep } from "../../lib/browser-link.mjs";
-import { fromBrowser, linkDirectory } from "../../lib/browser-wire.mjs";
+import { extensionIdsByInstallation, fromBrowser, linkDirectory } from "../../lib/browser-wire.mjs";
 import { isObject } from "../../lib/guards.mjs";
+import { MacuseSession } from "../../lib/macuse-session.mjs";
 
 const host = fileURLToPath(new URL("../macuse-browser-host.mjs", import.meta.url));
 const tab = {
@@ -21,6 +23,22 @@ const tab = {
 };
 const click = { type: "page_click", target: { name: "☀️" } };
 const signal = () => AbortSignal.timeout(5_000);
+const legacy = {
+  extensionVersion: null,
+  versionSkew: null,
+  installation: "unknown",
+  supportedActions: [
+    "page_open",
+    "page_navigate",
+    "page_close",
+    "page_read",
+    "page_click",
+    "page_fill",
+    "page_select",
+    "page_check",
+    "page_wait",
+  ],
+};
 
 /** @param {unknown} message */
 function frame(message) {
@@ -88,9 +106,10 @@ async function fixture(t, longHome = false) {
       await rmdir(dir);
     }
   });
-  const launch = async () => {
+  /** @param {string} [origin] */
+  const launch = async (origin) => {
     const names = new Set(await readdir(dir).catch(() => []));
-    const child = spawn(process.execPath, [host], {
+    const child = spawn(process.execPath, origin === undefined ? [host] : [host, origin], {
       cwd: home,
       env: { ...process.env, TMPDIR: home },
     });
@@ -126,10 +145,149 @@ nodeTest(
       frame({ id: (await next()).id, browser: "Chrome", pageEvalAvailable: false, tabs: [tab] }),
     );
     assert.deepEqual(await listing, {
-      browsers: [{ browserId, browser: "Chrome", pageEvalAvailable: false, tabs: [tab] }],
+      browsers: [
+        {
+          browserId,
+          browser: "Chrome",
+          pageEvalAvailable: false,
+          tabs: [tab],
+          extensionVersion: null,
+          versionSkew: null,
+          installation: "unknown",
+          supportedActions: pageActionNames.filter((name) => name !== "page_eval"),
+        },
+      ],
       connected: new Set(["Chrome"]),
       unavailable: [],
     });
+  },
+);
+
+nodeTest(
+  "the host identifies legacy installations only from registered launch origins",
+  { timeout: 10_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const unpacked = await launch(`chrome-extension://${extensionIdsByInstallation.unpacked}/`);
+    const store = await launch(`chrome-extension://${extensionIdsByInstallation.store}/`);
+    const other = await launch(`chrome-extension://${extensionIdsByInstallation.store}/other`);
+    const listing = listBrowsers({}, signal());
+    for (const { child, next } of [unpacked, store, other]) {
+      child.stdin.write(frame({ id: (await next()).id, browser: "Chrome", tabs: [tab] }));
+    }
+    const { browsers } = await listing;
+    assert.deepEqual(
+      new Set(browsers),
+      new Set([
+        {
+          browserId: unpacked.browserId,
+          browser: "Chrome",
+          tabs: [tab],
+          ...legacy,
+          installation: "unpacked",
+        },
+        {
+          browserId: store.browserId,
+          browser: "Chrome",
+          tabs: [tab],
+          ...legacy,
+          installation: "store",
+        },
+        { browserId: other.browserId, browser: "Chrome", tabs: [tab], ...legacy },
+      ]),
+    );
+    const session = new MacuseSession();
+    for (const { child, browserId, next } of [store, unpacked]) {
+      const pending = session.callTool("macuse_act", {
+        browserId,
+        tabId: tab.tabId,
+        action: { type: "page_scroll", dy: 100 },
+      });
+      const request = await next();
+      assert.deepEqual(request.step, { type: "page_tabs", capabilitiesOnly: true });
+      child.stdin.write(frame({ id: request.id, browser: "Chrome", tabs: [tab] }));
+      const { structuredContent: result } = await pending;
+      assert.equal(result.error?.code, "unsupported_action");
+      assert.match(
+        result.error.message,
+        browserId === store.browserId ? /update.*Store/iu : /reload.*unpacked/iu,
+      );
+    }
+  },
+);
+
+nodeTest(
+  "a probe pins the sole port before another connects; losing it cannot redirect a mutation",
+  { timeout: 10_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const { child, browserId, next, socket } = await launch();
+    const session = new MacuseSession();
+    const input = { tabId: tab.tabId, action: click };
+    const pending = session.callTool("macuse_act", input);
+    const listed = await next();
+    assert.deepEqual(listed.step, { type: "page_tabs", capabilitiesOnly: true });
+    const other = await launch();
+    const inventory = {
+      browser: "Chrome",
+      tabs: [],
+      browserId: other.browserId,
+      tabId: "wrong",
+      supportedActions: ["page_click"],
+    };
+    child.stdin.write(frame({ id: listed.id, ...inventory }));
+    const request = await next();
+    assert.equal(request.tabId, tab.tabId);
+    assert.partialDeepStrictEqual(request.step, click);
+    child.stdin.write(
+      frame({ id: request.id, tabId: tab.tabId, dispatched: true, verified: true }),
+    );
+    assert.partialDeepStrictEqual((await pending).structuredContent, {
+      browserId,
+      tabId: tab.tabId,
+      completedCount: 1,
+    });
+    assert.equal(
+      (await session.callTool("macuse_act", input)).structuredContent.error?.code,
+      "ambiguous_target",
+    );
+    const pinned = session.callTool("macuse_act", { ...input, browserId });
+    const probe = await next();
+    await rm(socket);
+    child.stdin.write(frame({ id: probe.id, ...inventory }));
+    const failure = (await pinned).structuredContent;
+    assert.equal(failure.browserId, browserId);
+    assert.equal(failure.dispatched, false);
+    assert.equal(failure.outcome, "not_dispatched");
+    assert.equal(failure.error?.code, "target_not_found");
+  },
+);
+
+nodeTest(
+  "preflight shares the caller's deadline and cancellation without dispatch",
+  { timeout: 5_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const { next } = await launch();
+    const session = new MacuseSession();
+    for (const cancel of [false, true]) {
+      const controller = new AbortController();
+      const pending = session.callTool(
+        "macuse_act",
+        { tabId: tab.tabId, action: click },
+        { timeoutMs: cancel ? 2_000 : 300, signal: controller.signal },
+      );
+      assert.deepEqual((await next()).step, { type: "page_tabs", capabilitiesOnly: true });
+      if (cancel) {
+        controller.abort();
+      }
+      assert.partialDeepStrictEqual((await pending).structuredContent, {
+        outcome: "not_dispatched",
+        dispatched: false,
+        completedCount: 0,
+        error: { code: cancel ? "action_failed" : "timeout" },
+      });
+    }
   },
 );
 
@@ -162,7 +320,7 @@ nodeTest(
     child.stdin.write(replies.subarray(2, 20));
     child.stdin.write(replies.subarray(20));
     assert.deepEqual(await listing, {
-      browsers: [{ browserId, browser: "Brave", tabs: [tab] }],
+      browsers: [{ browserId, browser: "Brave", tabs: [tab], ...legacy }],
       connected: new Set(["Brave"]),
       unavailable: [],
     });
@@ -175,7 +333,8 @@ nodeTest(
       const list = listBrowsers({ query, matchMode: "exact" }, signal());
       child.stdin.write(frame({ id: (await next()).id, browser: "Brave", tabs }));
       assert.deepEqual(await list, {
-        browsers: expected.length > 0 ? [{ browserId, browser: "Brave", tabs: expected }] : [],
+        browsers:
+          expected.length > 0 ? [{ browserId, browser: "Brave", tabs: expected, ...legacy }] : [],
         connected: new Set(["Brave"]),
         unavailable: [],
       });
@@ -217,7 +376,9 @@ nodeTest(
       }),
     );
     const { browsers, unavailable } = await listing;
-    assert.deepEqual(browsers, [{ browserId: good.browserId, browser: "Chrome", tabs: [tab] }]);
+    assert.deepEqual(browsers, [
+      { browserId: good.browserId, browser: "Chrome", tabs: [tab], ...legacy },
+    ]);
     assert.equal(unavailable.length, 4);
     const failures = new Map(unavailable.map((entry) => [entry.browserId, entry.error]));
     assert.deepEqual(failures.get(refused.browserId), error);
@@ -243,7 +404,9 @@ nodeTest(
     const { id } = await next();
     await delay(1_650);
     child.stdin.write(frame({ id, browser: "Chrome", tabs: [tab] }));
-    assert.deepEqual((await listing).browsers, [{ browserId, browser: "Chrome", tabs: [tab] }]);
+    assert.deepEqual((await listing).browsers, [
+      { browserId, browser: "Chrome", tabs: [tab], ...legacy },
+    ]);
   },
 );
 
@@ -285,7 +448,7 @@ nodeTest(
     const list = listBrowsers({}, signal());
     first.child.stdin.write(frame({ id: (await first.next()).id, browser: "Chrome", tabs: [] }));
     assert.deepEqual(await list, {
-      browsers: [{ browserId: first.browserId, browser: "Chrome", tabs: [] }],
+      browsers: [{ browserId: first.browserId, browser: "Chrome", tabs: [], ...legacy }],
       connected: new Set(["Chrome"]),
       unavailable: [],
     });

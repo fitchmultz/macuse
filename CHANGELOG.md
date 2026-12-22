@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `macuse_list` shows which actions each linked Chrome or Brave profile supports and its running extension version when known. If an action is unsupported, `macuse_act` stops before running any step. [Update the extension](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#helper-installation-and-updates) and list again. Sites can upload files as soon as `page_upload` attaches them.
 - `macuse_act` now stays in the background by default (`allowFocus` defaults to `false`), returning `focus_required` instead of falling back to focus changes or session input unless you pass `allowFocus: true` (MAC-260).
 
 - Pi skips Macuse outside macOS. On Mac, image restoration can share Pi’s read-only conversation history.
@@ -9,7 +10,7 @@
 - Pause or resume browser access per profile from the Macuse toolbar popup, which also shows local host connection status and open web tab count. Added extension icons, the [browser extension privacy policy](PRIVACY.md) and Chrome Web Store release packaging (MAC-258).
 - Keep linked Chrome and Brave profiles visible in `macuse_list` when filtered by `app`, explain background recovery when an unlinked Chromium window is minimized and guide agents to default to `allowFocus: false` and `launch_app` without stealing focus (MAC-258).
 - Start using Macuse in Pi without a setup step. To grant access in advance or connect a browser, run `/macuse-setup` and choose Mac apps, screenshots and OCR, Chrome, Brave or Safari (MAC-256).
-- Load the Macuse extension once per Chrome or Brave profile. After `pi update git:github.com/fitchmultz/macuse`, restart Pi. Macuse refreshes the extension files the next time it looks for or uses a linked browser. To apply changes immediately in an open profile, click Reload on the browser’s extensions page (MAC-256).
+- Load the Macuse extension once per Chrome or Brave profile. After `pi update git:github.com/fitchmultz/macuse`, restart Pi. Macuse refreshes the unpacked extension files the next time it looks for or uses a linked browser. To apply changes immediately in an open profile, click Reload on the browser’s extensions page (MAC-256).
 - Macuse installs and verifies the signed, notarized Macuse Helper on first native use and updates it when the package includes a new helper release. Native automation requires Apple Silicon. Only source builds need Xcode Command Line Tools and local signing (MAC-243, PEA-243).
 - Pi, Antigravity, CLI and MCP clients request Accessibility, Screen Recording and per-browser Automation access only as needed. Installation and permission checks don’t prompt you. The helper keeps the same location across builds so macOS can remember Screen Recording approval (MAC-242, MAC-217).
 - Read pages, fill forms and click controls in a signed-in tab without selecting it. Sites can still move focus. Linked Chrome and Brave profiles also let you open inactive tabs, navigate and close inactive tabs. For Safari, grant Macuse Helper Automation access to Safari and enable **Allow JavaScript from Apple Events** in Safari’s Developer settings (MAC-254).

@@ -46,6 +46,7 @@ async function checkout(home, revision) {
   }
   await copyFile(join(repo, "lib/browser-install.mjs"), join(root, "lib/browser-install.mjs"));
   await copyFile(join(repo, "lib/browser-link.mjs"), join(root, "lib/browser-link.mjs"));
+  await symlink(join(repo, "lib/browser-actions.mjs"), join(root, "lib/browser-actions.mjs"));
   await symlink(join(repo, "lib/request-queue.mjs"), join(root, "lib/request-queue.mjs"));
   await copyFile(join(repo, "tools/macuse.mjs"), join(root, "tools/macuse.mjs"));
   await symlink(join(repo, "lib/tools.mjs"), join(root, "lib/tools.mjs"));

@@ -4,9 +4,12 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import manifest from "../../browser/manifest.json" with { type: "json" };
-import { browserFiles } from "../../lib/browser-install.mjs";
+import { pageActions } from "../../lib/browser-actions.mjs";
+import { browserFiles, storeVersion } from "../../lib/browser-install.mjs";
 
 const exec = promisify(execFile);
 
@@ -42,8 +45,12 @@ nodeTest("store ZIP is reproducible and ships only packaged page actions", async
   const { key, ...common } = manifest;
   assert.notEqual(key, "");
   assert.ok(manifest.permissions.includes("userScripts"));
-  assert.deepEqual(JSON.parse(await readFile(join(directory, "manifest.json"), "utf8")), {
+  const store = /** @type {unknown} */ (
+    JSON.parse(await readFile(join(directory, "manifest.json"), "utf8"))
+  );
+  assert.deepEqual(store, {
     ...common,
+    version: storeVersion,
     permissions: ["tabs", "scripting", "nativeMessaging", "storage"],
   });
   for (const file of browserFiles) {
@@ -72,4 +79,47 @@ nodeTest("store ZIP is reproducible and ships only packaged page actions", async
       assert.deepEqual(data, await readFile(join(import.meta.dirname, "../../browser", file)));
     }
   }
+
+  const event = { addListener: t.mock.fn() };
+  const postMessage = t.mock.fn();
+  /** @type {((message: object) => void) | undefined} */
+  let receive;
+  const onMessage = {
+    /** @param {(message: object) => void} listener */
+    addListener(listener) {
+      receive = listener;
+    },
+  };
+  Object.defineProperty(globalThis, "chrome", {
+    configurable: true,
+    value: {
+      runtime: {
+        getManifest: () => store,
+        onConnect: event,
+        onStartup: event,
+        connectNative: () => ({ onMessage, onDisconnect: event, postMessage }),
+      },
+      storage: { local: { get: () => ({ enabled: true }) } },
+    },
+  });
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "chrome");
+  });
+  await import(pathToFileURL(join(directory, manifest.background.service_worker)).href);
+  assert.ok(receive);
+  receive({ id: "probe", step: { type: "page_tabs", capabilitiesOnly: true } });
+  await nextTurn();
+  assert.deepEqual(postMessage.mock.calls[0]?.arguments, [
+    {
+      id: "probe",
+      browser: "Chrome",
+      extensionVersion: storeVersion,
+      installation: "store",
+      pageEvalAvailable: false,
+      supportedActions: pageActions
+        .map(({ title }) => title)
+        .filter((type) => type !== "page_eval"),
+      tabs: [],
+    },
+  ]);
 });

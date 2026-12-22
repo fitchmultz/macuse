@@ -5,6 +5,23 @@ import { runPage } from "./page.js";
 /** @typedef {{type:"page_open",url:string,timeoutMs:number} | {type:"page_navigate",url:string,timeoutMs:number}} Navigation */
 /** @typedef {PageStep | Navigation | {type:"page_close"} | {type:"page_eval",expression:string}} Action */
 
+/** @type {Action["type"][]} */
+const actionTypes = [
+  "page_open",
+  "page_navigate",
+  "page_close",
+  "page_read",
+  "page_click",
+  "page_fill",
+  "page_select",
+  "page_check",
+  "page_press",
+  "page_scroll",
+  "page_upload",
+  "page_wait",
+  "page_eval",
+];
+
 /** @param {unknown} value @returns {value is Record<string,unknown>} */
 function record(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -18,7 +35,7 @@ function webURL(url) {
 // The host validates the action schema. Check the routing envelope and script sources here.
 /** @param {unknown} step @returns {step is Action} */
 function isAction(step) {
-  if (!record(step)) {
+  if (!record(step) || !actionTypes.some((type) => type === step.type)) {
     return false;
   }
   switch (step.type) {
@@ -27,19 +44,8 @@ function isAction(step) {
       return webURL(step.url) && typeof step.timeoutMs === "number" && step.timeoutMs > 0;
     case "page_eval":
       return typeof step.expression === "string" && step.expression.trim() !== "";
-    case "page_read":
-    case "page_wait":
-    case "page_click":
-    case "page_fill":
-    case "page_check":
-    case "page_select":
-    case "page_press":
-    case "page_scroll":
-    case "page_upload":
-    case "page_close":
-      return true;
     default:
-      return false;
+      return true;
   }
 }
 
@@ -78,13 +84,19 @@ function displayURL(tab) {
   return tab.pendingUrl ?? "";
 }
 
-async function listTabs() {
+/** @param {boolean} capabilitiesOnly */
+async function listTabs(capabilitiesOnly) {
+  // The Store stub omits the probe. The unpacked build keeps it even when access is off.
+  const available = evaluate.available;
   const [tabs, pageEvalAvailable] = await Promise.all([
-    chrome.tabs.query({}),
-    typeof evaluate.available === "function" ? evaluate.available() : Promise.resolve(false),
+    capabilitiesOnly ? [] : chrome.tabs.query({}),
+    available?.() ?? false,
   ]);
   return {
     browser: currentBrowser(),
+    extensionVersion: chrome.runtime.getManifest().version,
+    installation: available === undefined ? "store" : "unpacked",
+    supportedActions: actionTypes.filter((type) => type !== "page_eval" || pageEvalAvailable),
     pageEvalAvailable,
     tabs: tabs.flatMap((tab) =>
       tab.id === undefined || tab.id === chrome.tabs.TAB_ID_NONE
@@ -606,7 +618,7 @@ async function respond({ step, tabId }) {
     );
   }
   if (isTabList) {
-    return listTabs();
+    return listTabs(step.capabilitiesOnly === true);
   }
   if (!isAction(step)) {
     return failure("invalid_argument", "Invalid browser step.");

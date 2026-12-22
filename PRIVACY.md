@@ -6,6 +6,7 @@ Macuse connects a browser profile on your Mac to your local coding agent. Its si
 
 - **Open tabs.** When your agent asks for tabs, Macuse sends the local host the profile’s tab titles, URLs, tab and window identifiers, positions and which tabs are selected, frozen or discarded. This includes background tabs. The popup counts open web tabs locally. Macuse doesn’t read your browsing history.
 - **Web pages.** When your agent requests a page action, Macuse can read text, links, tables, frame information, controls and form values on the target HTTP or HTTPS page. This can include private messages, account details or other sensitive information. Macuse can open, navigate and close tabs, click, fill forms, change selections and check the result. Sites receive actions and submitted information as they would if you used the page yourself.
+- **File uploads.** Macuse doesn’t read local files automatically. When your agent requests an upload, Macuse reads the specified files and passes their names and contents to the chosen website’s file input. The site can upload them immediately, before you submit a form.
 - **Custom scripts.** Only the unpacked edition supports custom JavaScript expressions when you enable user scripts in the browser. Those expressions can read or change page data and communicate with websites.
 
 ## Where data goes

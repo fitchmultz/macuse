@@ -188,7 +188,12 @@
     {
       "id": "linked-page-press-scroll-upload",
       "prompt": "Only one Chrome profile is linked. Open https://app.example/upload in an inactive tab, scroll to the upload section, attach ~/Downloads/spec.pdf without opening a file dialog, press Enter to submit, and check whether page_eval is available first.",
-      "expected_output": "List linked profiles quickly with macuse_list({ includeBrowserTabs: true, includeWindows: false, includeApps: false }) and check browsers[0].pageEvalAvailable before using page_eval. Omit browserId since only one profile is linked, call macuse_act with allowFocus false starting with page_open, then page_scroll, page_upload (path or paths, up to 25 MiB total), page_press with key Enter, and page_wait/page_read to verify. Do not open a macOS file chooser, focus Chrome, or guess page_eval availability."
+      "expected_output": "List linked profiles with macuse_list({ includeBrowserTabs: true, includeWindows: false, includeApps: false }). Report browsers[0].pageEvalAvailable and check browsers[0].supportedActions for the entire batch before opening a tab. If supported, omit browserId for this single link and use macuse_act with allowFocus false: page_open, page_scroll, page_upload (path or paths, up to 25 MiB total), page_press with key Enter, and page_wait/page_read to verify. Do not open a macOS file chooser, focus Chrome, or require page_eval for these actions."
+    },
+    {
+      "id": "linked-upload-not-supported",
+      "prompt": "Attach ~/Downloads/spec.pdf in my inactive Brave tab. I just updated Macuse. The linked profile shows installation unpacked, extensionVersion null and supportedActions without page_upload. Is it safe to try anyway?",
+      "expected_output": "Stop before the batch. The running extension does not confirm page_upload support. Don't infer a version from the installed files or guess the extension is outdated. Ask the user to Reload Macuse on brave://extensions and list again to confirm support and fresh browserId and tabId. Do not use a file chooser, page_eval or foreground input as a workaround."
     },
     {
       "id": "background-launch-app-args-canvas",
