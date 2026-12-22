@@ -443,6 +443,10 @@ nodeTest(
     await inventory(url);
     const promptSignal = await opened.promise;
     assert.equal(promptSignal.aborted, false);
+    const overlapping = await Promise.race([ask(), once(child.stdout, "readable")]);
+    assert.ok("structuredContent" in overlapping, "a second prompt must not probe the browser");
+    refused(overlapping, /already|busy/iu);
+    assert.equal(cancel.mock.callCount(), 1);
     await session.reset();
     assert.equal(promptSignal.aborted, true);
     answer.resolve("01234");
