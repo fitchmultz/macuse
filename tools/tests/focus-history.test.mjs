@@ -1,0 +1,160 @@
+import assert from "node:assert/strict";
+import nodeTest from "node:test";
+import { historyRows } from "../../lib/focus-history.mjs";
+
+const timestamp = "2026-03-18 10:28:32.847910-0700";
+const at = "2026-03-18T17:28:32.847Z";
+const policy = `cafe01[DoDeferredOrdering]: [DeferringManager] Updating policy {
+    advicePolicy: .frontmost;
+    frontmostProcess: 0x0-0xabca0 (Example Browser) mainConnectionID: CAFE01;
+} for reason: updated frontmost process`;
+const order = "cafe01[DoDeferredOrdering]: order window: 1be op: 1 relative: 0";
+const grab = `001fca[StealKeyFocusReturningID]: [DeferringManager] Updating policy {
+    advicePolicy: .keyThief;
+    frontmostProcess: 0x0-0xbeeb1 (Example App) mainConnectionID: 0088AB;
+    keyThiefConnectionID: 001FCA;
+} for reason: key thief updated 001fca 0x0-0xfe100 (Example Utility)`;
+const during = `cafe03[SetFrontProcessWithInfo]: [DeferringManager] Updating policy {
+    advicePolicy: .keyThief;
+    frontmostProcess: 0x0-0xabca0 (Example Browser) mainConnectionID: CAFE01;
+    keyThiefConnectionID: 001FCA;
+} for reason: updated frontmost process`;
+const release = `001fca[ReleaseKeyFocusWithID]: [DeferringManager] Updating policy {
+    advicePolicy: .frontmost;
+    frontmostProcess: 0x0-0xabca0 (Example Browser) mainConnectionID: CAFE01;
+} for reason: key thief updated 0`;
+
+/** @param {string} eventMessage @param {string} [time] */
+function focus(eventMessage, time = timestamp) {
+  return JSON.stringify({
+    timestamp: time,
+    threadID: 12,
+    subsystem: "com.apple.SkyLight.processes",
+    category: "Focus",
+    eventMessage,
+  });
+}
+
+/** @param {string} [eventMessage] @param {number} [threadID] @param {string} [time] */
+function ordered(eventMessage = order, threadID = 12, time = "2026-03-18 10:28:32.847259-0700") {
+  return JSON.stringify({
+    timestamp: time,
+    threadID,
+    subsystem: "com.apple.SkyLight",
+    category: "packages",
+    eventMessage,
+  });
+}
+
+const browser = { app: "Example Browser" };
+const utility = { app: "Example Utility" };
+const change = { at, source: "history", event: "DoDeferredOrdering", frontmost: browser };
+
+/** @param {string[]} lines */
+async function collect(lines) {
+  const rows = [];
+  for await (const row of historyRows(lines)) {
+    rows.push(row);
+  }
+  return rows;
+}
+
+nodeTest(
+  "history reports only observed ordering and skips repeated frontmost policy updates",
+  async () => {
+    const lines = [ordered(), focus(policy), focus(policy, "2026-03-18 10:28:33.000000-0700")];
+    assert.deepEqual(await collect(lines), [{ ...change, orderedWindowId: 0x1be }]);
+  },
+);
+
+nodeTest(
+  "history does not infer an ordered window across gaps or from subsequent orders",
+  async () => {
+    for (const lines of [
+      [ordered(), "not JSON", focus(policy)],
+      [ordered(order, 13), focus(policy)],
+      [ordered(order.replace("cafe01", "cafe02")), focus(policy)],
+      [ordered(order.replace("op: 1", "op: 0")), focus(policy)],
+      [ordered(order.replace("DoDeferredOrdering", "SetFrontProcessWithInfo")), focus(policy)],
+      [ordered(order, 12, "2026-03-18 10:28:31.847259-0700"), focus(policy)],
+      [focus(policy), ordered()],
+    ]) {
+      assert.deepEqual(await collect(lines), [change]);
+    }
+  },
+);
+
+nodeTest(
+  "temporary handoffs and returns are visible even when the frontmost app never changes",
+  async () => {
+    const sameAppGrab = grab.replace("beeb1", "abca0").replace("Example App", "Example Browser");
+    const rows = await collect([focus(policy), focus(sameAppGrab), focus(release)]);
+    assert.deepEqual(rows, [
+      change,
+      { ...change, event: "StealKeyFocusReturningID", keyboardRecipient: utility },
+      { ...change, event: "ReleaseKeyFocusWithID", keyboardRecipient: browser },
+    ]);
+  },
+);
+
+nodeTest(
+  "a temporary recipient survives a frontmost change until the explicit return",
+  async () => {
+    const lines = [
+      focus(grab),
+      focus(during, "2026-03-18 10:28:33.000000-0700"),
+      focus(release, "2026-03-18 10:28:34.000000-0700"),
+    ];
+    assert.deepEqual(await collect(lines), [
+      {
+        at,
+        source: "history",
+        event: "StealKeyFocusReturningID",
+        frontmost: { app: "Example App" },
+        keyboardRecipient: utility,
+      },
+      {
+        ...change,
+        event: "SetFrontProcessWithInfo",
+        at: "2026-03-18T17:28:33.000Z",
+        keyboardRecipient: utility,
+      },
+      {
+        ...change,
+        event: "ReleaseKeyFocusWithID",
+        at: "2026-03-18T17:28:34.000Z",
+        keyboardRecipient: browser,
+      },
+    ]);
+  },
+);
+
+nodeTest("unobserved, released or mismatched grabs never supply a recipient", async () => {
+  for (const lines of [
+    [focus(during)],
+    [focus(grab), focus(during.replace("001FCA", "001FCB"))],
+    [focus(grab), focus(release), focus(during.replace("abca0", "abca1"))],
+    [focus(grab.replace("001FCA", "001FCB")), focus(during)],
+  ]) {
+    const rows = await collect(lines);
+    assert.deepEqual(rows.at(-1), { ...change, event: "SetFrontProcessWithInfo" });
+  }
+});
+
+nodeTest(
+  "history filters unrelated or redacted records and never copies arbitrary event text",
+  async () => {
+    const lines = [
+      "malformed",
+      "{}",
+      focus(policy, "invalid time"),
+      focus(policy).replace("SkyLight.processes", "other"),
+      focus(policy).replace("Focus", "other"),
+      focus(policy.replace("Example Browser", "<private>")),
+      focus(policy.replace("Example Browser", "https://example.invalid/")),
+      focus(policy.replace("updated frontmost process", "unrelated update")),
+      focus(policy.replace("DoDeferredOrdering", "Arbitrary value")),
+    ];
+    assert.deepEqual(await collect(lines), [{ ...change, event: "unclassified" }]);
+  },
+);

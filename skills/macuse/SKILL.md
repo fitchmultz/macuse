@@ -19,12 +19,12 @@ Check `isError`, `steps`, `completedCount`, `dispatched` and `outcome`. Never au
 
 ### Pin one tab
 
-Reuse existing sessions. Never copy profiles, export sessions or open debugging ports. `macuse_list({ includeBrowserTabs: true, query: "Jobs" })`: omit `query` if missing, check `unavailable[]`. Never mix routes:
+Reuse sessions. Never copy profiles, export sessions or open debugging ports. `macuse_list({includeBrowserTabs:true, query:"Jobs"})`: retry without `query`; check `unavailable[]`. Don’t mix routes:
 
 - **Linked Chrome/Brave (even minimized):** `browsers[].browserId` (optional for 1 link) + string `tabs[].tabId`. `app` filters; `pid` excludes links. Relist on reconnect. `browserWindowId` ≠ `windowId`.
 - **Apple Events (unlinked Chrome/Brave or Safari):** `windows[].windowId` + scripted `tabId` (on-screen Chromium) or 1-based `tabIndex` (`browser.tabs[].index`, never filtered position). Recheck after moves. Existing tabs only.
 
-Check live `browsers[].supportedActions` for the whole batch, not disk or version. `unsupported_action` blocks dispatch. Check `installation`: update Store or **Reload** unpacked Macuse, then relist.
+Check live `browsers[].supportedActions` for the batch. `unsupported_action` blocks dispatch. Per `installation`, update Store or **Reload** unpacked Macuse, then relist.
 
 **Background web:** `page_*` only. No `snapshotId`, `observeAfter` or native `wait`. Never substitute the selected tab or foreground input.
 
@@ -38,16 +38,18 @@ Check live `browsers[].supportedActions` for the whole batch, not disk or versio
 
 ### Linked navigation
 
-1. `macuse_list({ includeBrowserTabs: true, includeWindows: false, includeApps: false })` — links only.
-2. `macuse_act({ actions: [{ type: "page_open", url }, { type: "page_read" }] })` — new inactive tab + controls. Pass `browserId` for multiple links.
+1. Links: `macuse_list({includeBrowserTabs:true,includeWindows:false,includeApps:false})`.
+2. Inactive: `macuse_act({browserId,actions:[{type:"page_open",url},{type:"page_read"}]})`.
 
 `page_open` first (omit `tabId`); `page_navigate` on a pinned tab. Both take absolute HTTP(S) `url`; set `timeoutMs` on `macuse_act`, not the step. `page_wait` accepts its own. `page_close` last, inactive only.
 
-`target="_blank"`: `page_click` returns `focus_required` before dispatch. Verify `steps[i].href` or `page_read` links, then `page_open`.
+`target="_blank"`: `page_click` refuses before dispatch. Verify `steps[i].href` or `page_read` links, then `page_open`.
+
+Avoid the blocked-pop-ups toolbar: even a background press can steal focus and open a document in another window. Prefer a direct link or in-page download.
 
 `unknown_outcome`: `page_read` the returned `tabId` on the same link first. Verify content, not a pending URL or browser error page. Never bypass site protections.
 
-Confirmed missing renderer after a Brave update on macOS? Ask the user to save work and fully quit/reopen Brave (not just reload Macuse). Relist and inspect.
+Missing renderer after a Brave update? Have the user save work and quit/reopen Brave. Relist and inspect.
 
 ### Stalled page or missing data
 
@@ -290,7 +292,8 @@ Use `macuse_record_start`, `macuse_record_status` and `macuse_record_stop` in on
 
 ## Reliability, safety, and macOS permissions
 
-- `userFocusChanged` tracks frontmost app, window and keyboard recipient; `focusChanged` also includes the target app's focused window (`userFocusChanged: false` + `focusChanged: true` = background-only change). Check `browserTabChanged` and `browserFocusChanged` separately; missing/`null` = unknown.
+- `userFocusChanged`: frontmost app, window or keyboard recipient. `focusChanged` adds target window focus (false/true = background only). Check `browserTabChanged` and `browserFocusChanged` separately. Missing/`null` = unknown.
+- CLI: `macuse focus` (live; Ctrl+C stops) or `macuse focus --last 10m` (WindowServer history).
 - On `permission_denied`, check with `macuse_list({ includeWindows: false })` or `node tools/macuse-doctor.mjs --json`. Ask the user to grant access via Pi's `/macuse-setup` or System Settings → Privacy & Security (Accessibility, Screen Recording, Automation). Never edit TCC databases.
 - **Allow JavaScript from Apple Events**: Safari Settings → Developer; Chromium View → Developer. Missing Chrome/Brave link? Check profile, extension and site access; reload Macuse or ask the user to [link the profile](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#browser-setup) via `/macuse-setup`, then relist.
 - `macuse_reset` clears snapshots without undoing actions. If Screen Recording still fails after approval, `macuse_reset({ restart: true })` restarts `MacuseHelper.app` and ends recording; observe again.

@@ -172,6 +172,26 @@ Each request returns one JSON result. The second reads the document into `struct
 
 A client disconnects after five idle minutes unless it’s recording, then reconnects on the next request. Set `MACUSE_IDLE_TIMEOUT_MS` to change the timeout or `0` to disable it. A disconnect clears that session’s snapshots and ends its recording. Restarting the shared helper with `macuse_reset({ restart: true })` affects all connected clients. For a separate process per client, set `MACUSE_ISOLATED_HELPER=1`.
 
+### Diagnose focus changes
+
+Run either command from a [checkout](#install-and-reload), or replace `node tools/macuse.mjs` with `macuse` if it’s on your `PATH`:
+
+```bash
+node tools/macuse.mjs focus
+node tools/macuse.mjs focus --last 10m
+```
+
+Both write timestamped JSON Lines to standard output on this Mac. Redirect to a local file to keep a trace. If the reader falls behind, a `dropped` event counts missed notifications or action markers. This opt-in CLI diagnostic is separate from agent tools and workflow recording. It doesn’t capture keystrokes, control values, window titles, URLs, page content, clipboard contents or screenshots.
+
+- **Live:** `macuse focus` watches until you press Ctrl+C. Without Accessibility access, macOS observations are limited to app activations and the frontmost app. Macuse won’t prompt. With access, compare the keyboard recipient (app, window ID, control role and anonymous sequence number) with the pointer target. Macuse also watches for window and sheet events in the frontmost app and in running Chrome and Brave apps, even in the background. Updated Macuse clients emit separate action markers with their process ID (PID).
+- **History:** `macuse focus --last 10m` reads only WindowServer events from the last ten minutes of the [macOS unified log](https://developer.apple.com/documentation/os/viewing-log-messages). These can show the frontmost app, window ordering and the reason macOS reported. Some events also identify the app receiving keyboard input. Window order alone doesn’t establish keyboard focus. History can’t recover past pointer targets or focused controls.
+
+For example, if dictation lands in the wrong app:
+
+1. In history, find `StealKeyFocusReturningID` and `ReleaseKeyFocusWithID`. A dictation utility can temporarily receive keyboard input while another app stays frontmost. Did `frontmost.app` change before the utility released the keyboard?
+2. For a live trace, compare `keyboard` and `pointer` in `initial` and `sample` rows. An `AXSheetCreated` event identifies the app that opened a dialog. A background Save dialog alone doesn’t mean the browser took the keyboard.
+3. Match Macuse `start` and `end` rows by `clientPid` and `batchId`. Check what happened **after** the action too: pressing a browser toolbar button can open a popover and move focus after the call returns. Timing alone doesn’t prove cause. `null` or a gap means unknown, not unchanged.
+
 ### Target a window or control
 
 - **By title:** `windowTitle` matches exactly. Use `windowTitleMatchMode: "prefix"` or `"contains"` for a unique, case-sensitive partial match. After a tab switch, Macuse rechecks a previously seen window by title or `windowId` without switching back. An unseen inactive tab may be inaccessible.

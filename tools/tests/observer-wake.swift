@@ -125,11 +125,36 @@ import Foundation
     precondition(order == ["first", "read", "clear"], "Reset overtook a queued read")
   }
 
+  @MainActor private static func checkFocusQueue() async {
+    let queue = RPCQueue(), wake = AXWake()
+    defer { wake.invalidate() }
+    var cancelled = false
+    await withCheckedContinuation { started in
+      queue.enqueue(id: "focus", request: RPCRequest("focus_next")) {
+        started.resume()
+        do {
+          try await wake.wait(after: wake.revision, until: .now + .seconds(3))
+          preconditionFailure("Focus monitoring blocked a mutation")
+        } catch is CancellationError { cancelled = true }
+        catch { preconditionFailure("Unexpected focus failure") }
+      }
+    }
+    await withCheckedContinuation { done in
+      queue.enqueue(id: "write", request: RPCRequest("act", ["action": "press"])) {
+        precondition(!cancelled)
+        done.resume()
+      }
+    }
+    for task in queue.cancelAll() { await task.value }
+    precondition(cancelled, "Disconnected focus read was left running")
+  }
+
   @MainActor static func main() async throws {
     try checkActions()
     checkStepFailures()
     await checkParallelReads()
     await checkQueuedReadOrder()
+    await checkFocusQueue()
     let clock = ContinuousClock()
     let barrier = RPCQueue.Barrier()
     let queue = RPCQueue(barrier: barrier)

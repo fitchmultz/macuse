@@ -61,6 +61,8 @@ You can also inspect notifications and the clipboard, run a Shortcut or record a
 
 Macuse stays in the background by default. For Mac apps, automatic focus changes and foreground input are off unless a call explicitly opts in with `allowFocus: true`. If a background action needs focus, Macuse stops with `focus_required` instead of interrupting your typing. Browser page actions never switch to foreground input. Apps, websites, dialogs and explicit focus, navigation or script actions can still change focus themselves.
 
+If typing or dictation goes to the wrong place, [watch focus changes](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#diagnose-focus-changes) with `macuse focus` or check recent window activity with `macuse focus --last 10m`. Both commands print local events without capturing what you type.
+
 What the agent reads, including tab titles, URLs, page text, screenshots and clipboard contents, can become part of the conversation sent to your model provider. A private prompt doesn’t prevent a website from displaying a code elsewhere or a later screenshot or script from capturing it. When the agent attaches a file, the site can upload it immediately.
 
 To pause new requests through the Chrome or Brave extension, open its toolbar popup and turn off **Allow Macuse in this profile**. See the [browser extension privacy policy](PRIVACY.md).

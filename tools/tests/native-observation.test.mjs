@@ -39,6 +39,7 @@ nodeTest(
       repoPath("../../native/BrowserMetadata.swift"),
       repoPath("../../native/BrowserScripting.swift"),
       repoPath("../../native/Observer.swift"),
+      repoPath("../../native/FocusTrace.swift"),
       repoPath("../../native/ClipboardWorkspace.swift"),
       repoPath("../../native/Input.swift"),
       repoPath("../../native/TextEditing.swift"),

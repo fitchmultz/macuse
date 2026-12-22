@@ -16,6 +16,8 @@ The extension exchanges requests and results with the Macuse host on this Mac th
 
 Your agent may include results in its conversation, save them in logs or send them to the model provider you use. Private entry does not protect against later observations: a site can repeat a code elsewhere on the page, a screenshot can capture it, and a custom `page_eval` expression can read form data. Your agent’s and provider’s settings and policies govern what they retain and how to delete it. The extension does not contact a model provider directly.
 
+The optional `macuse focus` command runs locally, separate from the browser extension. It prints event times, app names, process and macOS window IDs, control roles, anonymous sequence numbers and Macuse action markers. It excludes keystrokes, field values, window titles, URLs, page content, browser profile and tab IDs, clipboard contents and screenshots. `--last` reads available WindowServer events from macOS, not browser history.
+
 ## Your controls
 
 Access is on by default in each profile where you install the extension. Open the Macuse toolbar popup and switch off **Allow Macuse in this profile** to block new requests through this extension, including tab lists. This doesn’t undo actions, delete earlier results or control separate Mac automation tools. You can also restrict site access in the browser’s extension settings.

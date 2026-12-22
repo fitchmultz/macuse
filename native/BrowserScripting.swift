@@ -29,6 +29,7 @@ final class BundleLookup<Value> {
 enum BrowserFamily {
   case chromium, safari
 
+  static let linkedBundleIDs: Set<String> = ["com.brave.Browser", "com.google.Chrome"]
   private static let cache = BundleLookup<BrowserFamily?>()
 
   init?(app: NativeApp) {
@@ -38,11 +39,11 @@ enum BrowserFamily {
 
   private static func detect(id: String?, url: URL?) -> Self? {
     if id == "com.apple.Safari" || id == "com.apple.SafariTechnologyPreview" { return .safari }
-    let chromiumIDs: Set<String> = [
-      "com.brave.Browser", "com.brave.Browser.nightly", "com.google.Chrome",
+    let chromiumIDs = linkedBundleIDs.union([
+      "com.brave.Browser.nightly",
       "com.google.Chrome.canary", "com.microsoft.edgemac", "com.vivaldi.Vivaldi",
       "company.thebrowser.Browser", "com.operasoftware.Opera",
-    ]
+    ])
     if let id, chromiumIDs.contains(id) { return .chromium }
     guard let url, let bundle = Bundle(url: url),
       let definitions = bundle.urls(forResourcesWithExtension: "sdef", subdirectory: nil),

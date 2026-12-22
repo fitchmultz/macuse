@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- [Diagnose focus changes](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#diagnose-focus-changes) with `macuse focus` for live keyboard and pointer targets or `macuse focus --last 10m` for recent WindowServer events. Both print local JSON Lines without recording input.
 - When [a hidden page stalls](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#check-a-stalled-page), linked Chrome and Brave profiles can move a tab opened by Macuse to an unfocused window (`page_show`) and back inactive (`page_return`). `page_read` reports `visibilityState` and `documentHasFocus` separately. For [authorized sign-in](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#sign-in-on-a-linked-tab), interactive Pi can fill a numeric one-time code via `page_enter_code` without asking for it in chat. Check the running profile’s `supportedActions` before use.
 - Clarified when agents may briefly bring an app forward. Background access remains the default (MAC-263).
 - Linked Chrome and Brave tabs now check the live document for readiness when navigation finishes late or reloads the same URL. [Troubleshooting](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#troubleshooting) distinguishes a missing Brave renderer after an update from an outdated extension worker (MAC-262).
