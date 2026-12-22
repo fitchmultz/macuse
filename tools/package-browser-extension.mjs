@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import manifest from "../browser/manifest.json" with { type: "json" };
-import { browserFiles } from "../lib/browser-install.mjs";
+import { browserFiles, storeVersion } from "../lib/browser-install.mjs";
 
 const output = process.argv[2];
 if (output === undefined || output === "") {
@@ -14,7 +14,11 @@ if (output === undefined || output === "") {
 // The dashboard assigns the item ID. Only the unpacked build uses the development key.
 // Agent expressions aren't user-provided scripts: omit both the API and the implementation.
 const { key: _key, permissions, ...common } = manifest;
-const store = { ...common, permissions: permissions.filter((name) => name !== "userScripts") };
+const store = {
+  ...common,
+  version: storeVersion,
+  permissions: permissions.filter((name) => name !== "userScripts"),
+};
 const denied = `export async function evaluate() {
   return {
     error: {

@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import manifest from "../../browser/manifest.json" with { type: "json" };
 import { pageActions } from "../../lib/browser-actions.mjs";
-import { browserFiles } from "../../lib/browser-install.mjs";
+import { browserFiles, storeVersion } from "../../lib/browser-install.mjs";
 
 const exec = promisify(execFile);
 
@@ -50,6 +50,7 @@ nodeTest("store ZIP is reproducible and ships only packaged page actions", async
   );
   assert.deepEqual(store, {
     ...common,
+    version: storeVersion,
     permissions: ["tabs", "scripting", "nativeMessaging", "storage"],
   });
   for (const file of browserFiles) {
@@ -112,7 +113,7 @@ nodeTest("store ZIP is reproducible and ships only packaged page actions", async
     {
       id: "probe",
       browser: "Chrome",
-      extensionVersion: manifest.version,
+      extensionVersion: storeVersion,
       installation: "store",
       pageEvalAvailable: false,
       supportedActions: pageActions
