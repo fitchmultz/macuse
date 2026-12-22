@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Clarified when agents may briefly bring an app forward. Background access remains the default (MAC-263).
 - Linked Chrome and Brave tabs now check the live document for readiness when navigation finishes late or reloads the same URL. [Troubleshooting](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#troubleshooting) distinguishes a missing Brave renderer after an update from an outdated extension worker (MAC-262).
 - `macuse_list` shows which actions each linked Chrome or Brave profile supports and its running extension version when known. If an action is unsupported, `macuse_act` stops before running any step. [Update the extension](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#helper-installation-and-updates) and list again. Sites can upload files as soon as `page_upload` attaches them.
 - `macuse_act` now stays in the background by default (`allowFocus` defaults to `false`), returning `focus_required` instead of falling back to focus changes or session input unless you pass `allowFocus: true` (MAC-260).

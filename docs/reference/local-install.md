@@ -194,9 +194,11 @@ Pi exposes five tools by default. The CLI, Antigravity and MCP also expose all t
 
 - `macuse_list` finds apps, windows, sheets, popovers, tabs and displays and reports permissions.
 - `macuse_observe` inspects a window, menu, menu bar extra, Dock, notification, display or clipboard. It can return Accessibility data, screenshots, OCR, changes since a previous observation or clipboard types.
-- `macuse_act` runs up to 200 ordered actions and stays in the background by default (`allowFocus: false`). Keep page actions on one tab and separate from native actions. Pass `allowFocus: true` only when you want foreground input, activation or focus fallback; apps, dialogs, `focus_element`, `navigate_url` and scripts can still change focus on their own.
+- `macuse_act` runs up to 200 ordered actions. By default, `allowFocus: false` blocks native focus fallback and foreground input. Apps, dialogs, `focus_element`, `navigate_url` and scripts can still change focus. A focus change alone isn’t a failure. Verify the result and continue.
 - `macuse_wait` waits up to ten minutes for a window, title, URL, sheet, popover or element. Combine alternatives with `anyOf`. Inside an action batch, put `{ type: "wait", condition }` before the dependent step, optionally with `timeoutMs` and `intervalMs`. A timeout returns `verification_failed` and skips later steps.
 - `macuse_reset` clears snapshots without undoing app changes.
+
+Keep `page_*` actions pinned to one tab. Never switch tabs or substitute foreground input. Use a separate native call for browser controls such as **Reload** on the extensions page.
 
 In Pi, use `tool_search`, `codemode` or explicit tool selection for `macuse_record_start`, `macuse_record_status` and `macuse_record_stop`. Recording saves Accessibility steps locally with password redaction, not video. `maxDurationSec` defaults to 1800 (30 minutes) and allows up to 86400 (24 hours). Recordings, screenshots and clipboard reads can still include private content.
 
@@ -219,7 +221,7 @@ Host allowlists, exclusions, `defaultTools` and `toolExposure` still apply. If y
 
 - **Helper download failed:** Check access to [GitHub Releases](https://github.com/fitchmultz/macuse/releases). Retry a read-only request in Pi or run `node tools/macuse-doctor.mjs` from your checkout.
 - **`permission_denied`:** Check [the permission for your task](#granting-macos-permissions). For a scripted page, check [the browser’s JavaScript setting](#use-apple-events-without-an-extension) too. A tab list can come from Accessibility even when scripting is off.
-- **`focus_required`:** `macuse_act` stays in the background by default. Try Accessibility or window-targeted alternatives first, or stop and report the error instead of retrying with `allowFocus: true`.
+- **`focus_required`:** For native controls, try Accessibility or window-targeted events first. If you’ve ruled out focus changes, stay in the background. Otherwise, an agent can set `allowFocus: true` at the top level of `macuse_act` without asking separately when authorized work needs brief foreground access.
 - **`unknown_outcome` after `page_open` or `page_navigate`:** Inspect the returned `tabId` with `page_read` on the same link before doing anything else. Don’t automatically retry, switch tabs or take focus. Verify the expected page content. Neither a requested or pending URL nor a browser error page proves the site loaded. Never bypass site protections. Set navigation `timeoutMs` on `macuse_act`, not on the navigation step. `page_wait` accepts its own `timeoutMs`.
 - **New Brave tabs stay blank but existing tabs work:** A [Brave update on macOS](https://github.com/brave/brave-browser/issues/59560) can remove the running version’s framework, preventing new renderer processes from starting. A timeout alone doesn’t establish this. If confirmed, save your work, fully quit Brave and reopen it. Reloading the extension won’t restore the renderer. List tabs again and inspect the restored tab if present.
 - **Missing extension actions:** Check `supportedActions` and `extensionVersion` in `macuse_list`, not the toolbar icon. A `null` version means unknown. For an older worker, [update or reload the extension](#helper-installation-and-updates) and list again.
