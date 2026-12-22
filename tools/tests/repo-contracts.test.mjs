@@ -166,7 +166,18 @@ nodeTest(
       assert.equal(schema.properties.safetyNote?.type, "string");
     }
     const act = tools.find((spec) => spec.name === "macuse_act");
-    assert.equal(act?.inputSchema.properties.allowFocus?.default, false);
+    assert.ok(act);
+    assert.equal(act.inputSchema.properties.allowFocus?.default, false);
+    for (const instruction of [
+      "background AX/window events first (default allowFocus: false)",
+      "Honor no-focus requests",
+      "If authorized work needs brief focus, set top-level allowFocus: true without asking again",
+      "A focus change alone isn't a failure; verify the result and continue",
+      "Never switch tabs or substitute foreground input",
+      "reloading an extension in settings is native",
+    ]) {
+      assert.ok(act.description.includes(instruction), instruction);
+    }
     const list = tools.find((spec) => spec.name === "macuse_list");
     assert.equal(list?.inputSchema.properties.includeOffSpace?.default, false);
   },
