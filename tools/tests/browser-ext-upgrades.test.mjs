@@ -183,6 +183,7 @@ async function loadWorkerFixture(caseName, options = {}) {
   const posted = [];
   const runtime = {
     lastError: options.lastError,
+    getManifest: () => ({ version: "9.8.7" }),
     onStartup,
     onInstalled,
     onConnect,
@@ -327,7 +328,11 @@ nodeTest("worker handles listTabs URL fallback and safe pageEvalAvailable detect
     fx.ports[0]?.onMessage.fire({ id: "list-1", step: { type: "page_tabs" } });
     await fx.flush();
     const reply = fx.posted.at(-1);
-    assert.partialDeepStrictEqual(reply, { id: "list-1", pageEvalAvailable: true });
+    assert.partialDeepStrictEqual(reply, {
+      id: "list-1",
+      extensionVersion: "9.8.7",
+      pageEvalAvailable: true,
+    });
     assert.ok(isObject(reply) && isUnknownArray(reply.tabs));
     const pending = reply.tabs.find((tab) => isObject(tab) && tab.tabId === "12");
     assert.partialDeepStrictEqual(pending, { url: "https://pending.example/" });
@@ -726,16 +731,25 @@ nodeTest(
     const fx = await loadWorkerFixture("eval-session");
     const session = new MacuseSession();
     t.after(() => session.stop());
+    async function relay() {
+      const { message } = await next();
+      fx.ports[0]?.onMessage.fire(message);
+      await fx.flush();
+      child.stdin.write(encodeFrame(fx.posted.at(-1)));
+      assert.ok(isObject(message) && isObject(message.step));
+      return message.step;
+    }
     /** @param {string} expression */
     async function evaluate(expression) {
       const pending = session.callTool("macuse_act", {
         tabId: "8",
         action: { type: "page_eval", expression },
       });
-      const { message } = await next();
-      fx.ports[0]?.onMessage.fire(message);
-      await fx.flush();
-      child.stdin.write(encodeFrame(fx.posted.at(-1)));
+      const first = await relay();
+      if (first.type === "page_tabs") {
+        assert.equal(first.capabilitiesOnly, true);
+        await relay();
+      }
       return (await pending).structuredContent;
     }
     const runtime = await evaluate(
