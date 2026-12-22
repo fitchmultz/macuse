@@ -287,10 +287,13 @@ function navigationError(message, tab, step, previousURL) {
   if (/^Frame with ID 0 is showing error page\.?$/u.test(message)) {
     return "error_page";
   }
-  // Require an actual scripting denial, not a restriction inferred from the URL.
+  // A scripting denial can mask an error page. Report the completed tab change
+  // without claiming that the requested document was verified.
   const denied =
     classifyScriptError(new Error(message), step, undefined).error.code === "permission_denied";
-  return denied && tab.status === "complete" && tab.url !== previousURL ? tab : undefined;
+  return denied && tab.status === "complete" && tab.url !== previousURL
+    ? { ...transportTab(tab), verified: false }
+    : undefined;
 }
 
 /**
@@ -305,34 +308,35 @@ function navigationVerdict(probe, tab, { step, previousURL, previousId }) {
   if (probe.ready !== true) {
     return;
   }
+  const ready = { ...transportTab(tab), verified: true };
   if (tab.url === previousURL) {
     return previousId !== undefined &&
       probe.documentId !== undefined &&
       probe.documentId !== previousId
-      ? tab
+      ? ready
       : undefined;
   }
   if (previousId !== undefined && probe.documentId === previousId) {
     // Only an intentional fragment change may keep the original document.
-    return fragmentChange(tab, previousURL, step.url);
+    return fragmentChange(tab, previousURL, step.url) ? ready : undefined;
   }
-  return tab;
+  return ready;
 }
 
 /** @param {chrome.tabs.Tab} tab @param {string|undefined} previous @param {string} requested */
 function fragmentChange(tab, previous, requested) {
-  return tab.url === new URL(requested).href && tab.url.split("#")[0] === previous?.split("#")[0]
-    ? tab
-    : undefined;
+  return tab.url === new URL(requested).href && tab.url.split("#")[0] === previous?.split("#")[0];
 }
+
+/** @typedef {(ReturnType<typeof transportTab> & { verified: boolean }) | "error_page" | undefined} NavigationResult */
 
 /** @param {number} tabId @param {Navigation} step @param {string|undefined} previousURL */
 async function loaded(tabId, step, previousURL) {
   let revision = 0;
   let settled = false;
-  /** @type {PromiseWithResolvers<chrome.tabs.Tab | "error_page" | undefined>} */
+  /** @type {PromiseWithResolvers<NavigationResult>} */
   const { promise, resolve } = Promise.withResolvers();
-  /** @param {chrome.tabs.Tab | "error_page" | undefined} value */
+  /** @param {NavigationResult} value */
   function finish(value) {
     settled = true;
     resolve(value);
@@ -430,7 +434,7 @@ async function navigationResult(tabId, step, previousURL) {
     };
   }
   const result = tab
-    ? { dispatched: true, verified: true, url: tab.url, title: tab.title ?? "" }
+    ? { dispatched: true, ...tab }
     : failure(
         "unknown_outcome",
         "Could not confirm navigation before the tab closed, changed or timed out.",

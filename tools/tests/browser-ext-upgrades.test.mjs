@@ -686,7 +686,15 @@ nodeTest(
       } else if (id === "store-removed") {
         assert.partialDeepStrictEqual(reply, { id, error: { code: "unknown_outcome" } });
       } else {
-        assert.partialDeepStrictEqual(reply, { id, tabId: "9", dispatched: true, verified: true });
+        assert.partialDeepStrictEqual(reply, {
+          id,
+          tabId: "9",
+          dispatched: true,
+          verified: false,
+          url,
+          title: errorPage,
+        });
+        assert.ok(isObject(reply) && !Object.hasOwn(reply, "error"));
       }
       assert.equal(execute.mock.callCount(), navigate ? 2 : 1);
     }
