@@ -253,13 +253,9 @@ async function observeFocus(act, knownTabId) {
  * The tab URL can stay the same across a reload or a redirect back. The main
  * frame's documentId, unlike its frameId, distinguishes those from the old page.
  * @param {number} tabId
- * @param {string|undefined} url
  * @param {boolean} waitForDOM
  */
-async function navigationDocument(tabId, url, waitForDOM) {
-  if (restrictedGalleryURL(url)) {
-    return { restricted: true };
-  }
+async function navigationDocument(tabId, waitForDOM) {
   try {
     const [frame] = await chrome.scripting.executeScript({
       target: { tabId },
@@ -284,16 +280,16 @@ async function navigationDocument(tabId, url, waitForDOM) {
   }
 }
 
-/** @param {string|undefined} message @param {chrome.tabs.Tab} tab @param {Navigation} step @param {string|undefined} previousURL */
+/** @param {string} message @param {chrome.tabs.Tab} tab @param {Navigation} step @param {string|undefined} previousURL */
 function navigationError(message, tab, step, previousURL) {
-  // A TLS interstitial can present the requested URL and a complete tab.
-  if (message !== undefined && /frame with id 0 is showing error page/iu.test(message)) {
+  // Chrome's scripting API exposes a message, not a structured network error.
+  // Even a Store URL can show an error document with a complete tab status.
+  if (/^Frame with ID 0 is showing error page\.?$/u.test(message)) {
     return "error_page";
   }
-  // Restricted pages cannot be probed but still report normal load completion.
+  // Require an actual scripting denial, not a restriction inferred from the URL.
   const denied =
-    message === undefined ||
-    classifyScriptError(new Error(message), step, tab.url).error.code === "permission_denied";
+    classifyScriptError(new Error(message), step, undefined).error.code === "permission_denied";
   return denied && tab.status === "complete" && tab.url !== previousURL ? tab : undefined;
 }
 
@@ -303,7 +299,7 @@ function navigationError(message, tab, step, previousURL) {
  * @param {{step: Navigation, previousURL: string|undefined, previousId: string|undefined}} ctx
  */
 function navigationVerdict(probe, tab, { step, previousURL, previousId }) {
-  if (probe.error !== undefined || probe.restricted === true) {
+  if (probe.error !== undefined) {
     return navigationError(probe.error, tab, step, previousURL);
   }
   if (probe.ready !== true) {
@@ -350,7 +346,7 @@ async function loaded(tabId, step, previousURL) {
     if (!active(commit) || tab.pendingUrl !== undefined || !webURL(tab.url)) {
       return;
     }
-    const probe = await navigationDocument(tabId, tab.url, true);
+    const probe = await navigationDocument(tabId, true);
     if (!active(commit)) {
       return;
     }
@@ -384,7 +380,7 @@ async function loaded(tabId, step, previousURL) {
   try {
     if (webURL(previousURL)) {
       const before = await Promise.race([
-        navigationDocument(tabId, previousURL, false),
+        navigationDocument(tabId, false),
         promise.then(() => undefined),
       ]);
       if (before === undefined) {

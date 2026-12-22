@@ -630,16 +630,22 @@ nodeTest(
       Reflect.deleteProperty(globalThis, "chrome");
     });
     const fx = await loadWorkerFixture("nav-browser-errors");
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const errorPage = "Frame with ID 0 is showing error page";
     for (const [id, message] of /** @type {const} */ ([
-      ["error", "Frame with ID 0 is showing error page"],
-      ["frame-error", "Frame with ID 0 is showing error page."],
+      ["error", errorPage],
+      ["frame-error", `${errorPage}.`],
       ["denied", "Cannot access contents of the page. Extension manifest must request permission."],
+      ["store-error", errorPage],
       ["store", "The extensions gallery cannot be scripted."],
+      ["store-removed", "Frame with ID 0 was removed."],
     ])) {
-      const url = id === "store" ? "https://chromewebstore.google.com/" : "https://app.example/";
+      const url = id.startsWith("store")
+        ? "https://chromewebstore.google.com/"
+        : "https://app.example/";
       const navigate = id === "frame-error";
       const tabId = navigate ? 8 : 9;
-      const committed = { id: tabId, windowId: 1, status: "complete", url };
+      const committed = { id: tabId, windowId: 1, status: "complete", url, title: errorPage };
       if (!navigate) {
         fx.tabMap.set(tabId, committed);
       }
@@ -663,22 +669,26 @@ nodeTest(
         fx.onUpdated.fire(tabId, { status: "complete" }, committed);
         await fx.flush();
       }
+      t.mock.timers.tick(120);
+      await fx.flush();
       const reply = fx.posted.pop();
-      if (id === "store") {
-        assert.equal(execute.mock.callCount(), 0);
-      }
-      if (id === "error" || id === "frame-error") {
+      if (id.endsWith("error")) {
         assert.partialDeepStrictEqual(reply, {
           id,
           tabId: String(tabId),
           dispatched: true,
           verified: false,
-          error: { code: "action_failed" },
+          error: {
+            code: "action_failed",
+            message: "The browser displayed an error page instead of the requested page.",
+          },
         });
-        assert.match(JSON.stringify(reply), /error page/iu);
+      } else if (id === "store-removed") {
+        assert.partialDeepStrictEqual(reply, { id, error: { code: "unknown_outcome" } });
       } else {
         assert.partialDeepStrictEqual(reply, { id, tabId: "9", dispatched: true, verified: true });
       }
+      assert.equal(execute.mock.callCount(), navigate ? 2 : 1);
     }
   },
 );
