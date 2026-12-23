@@ -1509,6 +1509,12 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
   fromRef: StoredElement?, toRef: StoredElement?, toWindow: NativeWindow? = nil, menuBar: Bool = false,
   visual: VisualPointer? = nil, liveDrag: ResolvedDrag? = nil,
   frameOf: (AXUIElement) -> CGRect? = axFrame,
+  resolveDrop: @MainActor (pid_t, CGWindowID) async throws -> NativeWindow = { pid, id in
+    try await AXWorker.run { try Discovery().resolveWindow(["pid": pid, "windowId": id]) }
+  },
+  raiseWindow: @MainActor (NativeWindow, ActionDispatch) async throws -> Void = {
+    try await focusWindow($0, $1, raise: true)
+  },
   pressButton: (AXUIElement, ActionDispatch) throws -> Bool = { el, dispatch in
     guard actionNames(el).contains(kAXPressAction) else { return false }
     try dispatch.performAX(el, kAXPressAction)
@@ -1531,7 +1537,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
       return true
     }
     guard let toRef else { return false }
-    return remoteHostPID(for: window, element: toRef.el, checkFocusedElement: false) != nil
+    return remoteHostPID(for: toWindow ?? window, element: toRef.el, checkFocusedElement: false) != nil
   }
   let allow = try p.flag("allowFocus", true)
   let flags = try modifiers(p)
@@ -1584,13 +1590,6 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     ? (toWindow ?? window).flatMap { $0.frame?.contains(to) == true ? $0 : nil }
     : toWindow
   let backgroundCrossing = !session && dragging && destination?.id != window?.id
-  func backgroundDropVisible() -> Bool {
-    guard backgroundCrossing, let destination else { return true }
-    guard let hit = dragHit(to), hit.onScreen, hit.id == destination.id, hit.pid == destination.pid,
-      hit.frame == (destination.cg?.frame ?? destination.frame)
-    else { return false }
-    return (try? processBirthToken(pid: hit.pid)) == destination.birth
-  }
   func validateTargets() async throws {
     if let visual {
       try dispatch.checkBeforeInput()
@@ -1601,18 +1600,38 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
       try await AXWorker.run { try liveDrag.validate(from: from, to: to) }
     }
   }
+  func ensureBackgroundDrop() async throws {
+    guard backgroundCrossing, let destination else { return }
+    var hit = dragHit(to)
+    if !dispatch.sent, delivery == .auto, allow, let id = destination.id, hit?.id != id {
+      // Only an obstruction can be fixed by raising. Never follow a moved or replaced window.
+      func checkPin() async throws {
+        let live = try await resolveDrop(destination.pid, id)
+        guard sameOCRWindow(live, destination) else {
+          throw RPCError(.targetChanged, "Drag destination changed before input.")
+        }
+      }
+      try await checkPin()
+      try await raiseWindow(destination, dispatch)
+      try await validateTargets()
+      try await checkPin()
+      hit = dragHit(to)
+    }
+    guard let hit, hit.onScreen, hit.id == destination.id, hit.pid == destination.pid,
+      hit.frame == (destination.cg?.frame ?? destination.frame),
+      (try? processBirthToken(pid: hit.pid)) == destination.birth
+    else { throw RPCError(.targetChanged, "Drag destination changed or is obscured.") }
+  }
   func preparePointer() async throws {
     // Raising a window can move a control, replace a sheet or navigate.
     try await validateTargets()
-    guard backgroundDropVisible() else {
-      throw RPCError(.targetChanged, "Drag destination changed or is obscured.")
-    }
+    try await ensureBackgroundDrop()
     guard session, window != nil || destination != nil else { return }
     var windows = CGEntry.inventory(onlyOnScreen: true)
     func ensureVisible(_ point: CGPoint, _ w: NativeWindow) async throws {
       if sessionPointVisible(point, in: w, windows: windows) { return }
       guard allow else { throw RPCError(.focusRequired, "Target window is obscured.") }
-      try await focusWindow(w, dispatch, raise: true)
+      try await raiseWindow(w, dispatch)
       try await validateTargets()
       windows = CGEntry.inventory(onlyOnScreen: true)
       guard sessionPointVisible(point, in: w, windows: windows), axFrame(w.el) == w.frame else {
@@ -1704,9 +1723,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
         if duration > 0 {
           try await Task.sleep(until: began + .milliseconds(Double(duration) * t), clock: .continuous)
         }
-        if i == steps, !backgroundDropVisible() {
-          throw RPCError(.targetChanged, "Drag destination changed or is obscured.")
-        }
+        if i == steps { try await ensureBackgroundDrop() }
         if session, i == steps, let destination,
           !sessionPointVisible(to, in: destination, windows: CGEntry.inventory(onlyOnScreen: true))
         {

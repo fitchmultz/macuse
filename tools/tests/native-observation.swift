@@ -1251,7 +1251,8 @@ import Carbon.HIToolbox
 
   @MainActor private static func checkBackgroundDrags() async throws {
     let source = NativeWindow(
-      app: NativeApp(pid: .max), birth: "source", el: AXUIElementCreateApplication(.max),
+      app: NativeApp(pid: getppid()), birth: try processBirthToken(pid: getppid()),
+      el: AXUIElementCreateApplication(getppid()),
       id: 7, cg: nil, role: kAXWindowRole, title: nil, document: nil,
       frame: CGRect(x: 300, y: 500, width: 100, height: 200),
       minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
@@ -1281,15 +1282,26 @@ import Carbon.HIToolbox
 
     let frame = CGRect(x: 410, y: 500, width: 300, height: 200)
     let receiver = CGEntry(id: 8, pid: getpid(), frame: frame, layer: 0, zOrder: nil, onScreen: true, name: nil)
-    let destination = NativeWindow(
-      app: NativeApp(pid: receiver.pid), birth: try processBirthToken(pid: receiver.pid),
-      el: AXUIElementCreateApplication(receiver.pid), id: receiver.id, cg: receiver,
-      role: kAXWindowRole, title: nil, document: nil, frame: frame,
-      minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    let birth = try processBirthToken(pid: receiver.pid)
+    func receivingWindow(_ entry: CGEntry, birthToken: String) -> NativeWindow {
+      NativeWindow(
+        app: NativeApp(pid: entry.pid), birth: birthToken,
+        el: AXUIElementCreateApplication(entry.pid), id: entry.id, cg: entry,
+        role: kAXWindowRole, title: nil, document: nil, frame: entry.frame,
+        minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    }
+    let destination = receivingWindow(receiver, birthToken: birth)
     var drop = params
     drop["toX"] = 210
     drop["toY"] = 10
     let end = CGPoint(x: 620, y: 510)
+    var births = [pid_t: String?]()
+    func ref(_ window: NativeWindow) -> StoredElement {
+      StoredElement(el: window.el, role: kAXApplicationRole, enabled: true, secure: false,
+        inWebArea: false, hostPid: window.pid, remoteBirths: &births)
+    }
+    let fromRef = ref(source), toRef = ref(destination)
+    precondition(fromRef.pid == source.pid && toRef.pid == destination.pid && fromRef.pid != toRef.pid)
     for delivery in [nil, "background"] {
       drop["delivery"] = delivery
       var events = [CGEvent]()
@@ -1304,6 +1316,24 @@ import Carbon.HIToolbox
         })
       precondition(result["delivery"] as? String == "background" && result["verified"] as? Bool == false)
       precondition(events.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseDragged, .leftMouseUp])
+      precondition(events.map(\.location) == [CGPoint(x: 320, y: 530), CGPoint(x: 470, y: 520), end, end])
+
+      // Each AX ref belongs to its own host, not a remote view embedded in the other app.
+      var refs: Object = ["allowFocus": false, "steps": 2, "durationMs": 0]
+      refs["delivery"] = delivery
+      events.removeAll()
+      let byRef = try await pointer(
+        "drag", refs, ActionDispatch(), dragHit: { point in point == end ? receiver : nil },
+        window: source, fromRef: fromRef, toRef: toRef, toWindow: destination,
+        frameOf: { el in
+          el == source.el ? CGRect(x: 310, y: 520, width: 20, height: 20)
+            : CGRect(x: 610, y: 500, width: 20, height: 20)
+        },
+        post: { event, pid in
+          precondition(pid == source.pid)
+          events.append(event)
+        })
+      precondition(byRef["delivery"] as? String == "background")
       precondition(events.map(\.location) == [CGPoint(x: 320, y: 530), CGPoint(x: 470, y: 520), end, end])
     }
 
@@ -1335,6 +1365,54 @@ import Carbon.HIToolbox
     let moved = CGEntry(id: 8, pid: getpid(), frame: frame.offsetBy(dx: 10, dy: 0),
       layer: 0, zOrder: nil, onScreen: true, name: nil)
     let covered = CGEntry(id: 9, pid: getpid(), frame: frame, layer: 0, zOrder: nil, onScreen: true, name: nil)
+    enum Obstruction: CaseIterable { case before, strict, noFocus, moved, replaced, movedOnRaise, during }
+    for obstruction in Obstruction.allCases {
+      var action = drop
+      action["allowFocus"] = obstruction != .noFocus
+      action["delivery"] = obstruction == .strict ? "background" : "auto"
+      var hit = obstruction == .during ? receiver : covered
+      var raises = 0
+      var events = [CGEvent]()
+      let dispatch = ActionDispatch()
+      do {
+        let result = try await pointer(
+          "drag", action, dispatch, dragHit: { _ in hit },
+          window: source, fromRef: nil, toRef: nil, toWindow: destination,
+          resolveDrop: { pid, id in
+            precondition(pid == receiver.pid && id == receiver.id)
+            if obstruction == .moved || (obstruction == .movedOnRaise && raises > 0) {
+              return receivingWindow(moved, birthToken: birth)
+            }
+            if obstruction == .replaced { return receivingWindow(receiver, birthToken: "replacement") }
+            return destination
+          },
+          raiseWindow: { window, dispatch in
+            precondition(sameWindow(window, destination) && !dispatch.sent)
+            raises += 1
+            dispatch.sent = true
+            hit = receiver
+          },
+          post: { event, pid in
+            precondition(pid == source.pid)
+            events.append(event)
+            if obstruction == .during && event.type == .leftMouseDragged { hit = covered }
+          })
+        precondition(obstruction == .before && raises == 1 && result["delivery"] as? String == "background")
+        precondition(events.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseDragged, .leftMouseUp])
+        precondition(events.last?.location == end)
+      } catch let error as RPCError {
+        precondition(obstruction != .before && error.code == .targetChanged)
+        precondition(raises == (obstruction == .movedOnRaise ? 1 : 0))
+        if obstruction == .movedOnRaise {
+          precondition(dispatch.sent && events.isEmpty)
+        } else if obstruction == .during {
+          precondition(dispatch.sent && events.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseUp])
+          precondition(events.last?.location == CGPoint(x: 320, y: 530))
+        } else {
+          precondition(!dispatch.sent && events.isEmpty)
+        }
+      }
+    }
     for initial in [covered, receiver] {
       var hit = initial
       let dispatch = ActionDispatch()
