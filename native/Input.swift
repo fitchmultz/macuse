@@ -1488,8 +1488,17 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
   return isDescendant(hit, of: window.el)
 }
 
+@MainActor private func dragWindow(at point: CGPoint) -> CGEntry? {
+  // AppKit hit testing skips mouse-transparent windows such as the drag image.
+  let screen = CGPoint(x: point.x, y: CGDisplayBounds(CGMainDisplayID()).height - point.y)
+  let number = NSWindow.windowNumber(at: screen, belowWindowWithWindowNumber: 0)
+  guard number > 0, let id = CGWindowID(exactly: number) else { return nil }
+  return CGEntry.pinned(id)
+}
+
 @MainActor func pointer(
-  _ action: String, _ p: Object, _ dispatch: ActionDispatch, window: NativeWindow?,
+  _ action: String, _ p: Object, _ dispatch: ActionDispatch,
+  dragHit: @MainActor (CGPoint) -> CGEntry? = dragWindow(at:), window: NativeWindow?,
   fromRef: StoredElement?, toRef: StoredElement?, toWindow: NativeWindow? = nil, menuBar: Bool = false,
   visual: VisualPointer? = nil, liveDrag: ResolvedDrag? = nil,
   post: (CGEvent, pid_t?) -> Void = postInput
@@ -1542,10 +1551,9 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
       "Referenced element has no bounds. Use scroll_to_visible, press, or page_click.")
   }
   let local = window.flatMap(PointerTarget.init)
-  let crossWindow = dragging && (toWindow.map { $0.id != window?.id } == true
-    || window?.frame?.contains(to) == false)
+  // The source tracks the entire drag, even when its screen coordinates leave the window.
   let session = try delivery.session(
-    required: local == nil || crossWindow || (delivery != .session && remote()), allowFocus: allow)
+    required: local == nil || (delivery != .session && remote()), allowFocus: allow)
   let target = session ? nil : local
   let result: Object = ["verified": false, "delivery": session ? "session" : "background"]
   if let window, !allow,
@@ -1559,6 +1567,13 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
   let destination = allowOutside
     ? (toWindow ?? window).flatMap { $0.frame?.contains(to) == true ? $0 : nil }
     : toWindow
+  func backgroundDropVisible() -> Bool {
+    guard !session, dragging, let destination, destination.id != window?.id else { return true }
+    guard let hit = dragHit(to), hit.onScreen, hit.id == destination.id, hit.pid == destination.pid,
+      hit.frame == (destination.cg?.frame ?? destination.frame)
+    else { return false }
+    return (try? processBirthToken(pid: hit.pid)) == destination.birth
+  }
   func validateTargets() async throws {
     if let visual {
       try dispatch.checkBeforeInput()
@@ -1572,6 +1587,9 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
   func preparePointer() async throws {
     // Raising a window can move a control, replace a sheet or navigate.
     try await validateTargets()
+    guard backgroundDropVisible() else {
+      throw RPCError(.targetChanged, "Drag destination changed or is obscured.")
+    }
     guard session, window != nil || destination != nil else { return }
     var windows = CGEntry.inventory(onlyOnScreen: true)
     func ensureVisible(_ point: CGPoint, _ w: NativeWindow) async throws {
@@ -1667,6 +1685,11 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
         let t = Double(i) / Double(steps)
         if duration > 0 {
           try await Task.sleep(until: began + .milliseconds(Double(duration) * t), clock: .continuous)
+        }
+        if i == steps, !backgroundDropVisible() {
+          // The previous point may already be over the replacement window. Release at the source.
+          last = from
+          throw RPCError(.targetChanged, "Drag destination changed or is obscured.")
         }
         if session, i == steps, let destination,
           !sessionPointVisible(to, in: destination, windows: CGEntry.inventory(onlyOnScreen: true))

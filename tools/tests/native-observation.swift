@@ -9,6 +9,7 @@ import Carbon.HIToolbox
     try checkApplicationURLs()
     try checkAppFiltersAndLaunches()
     try await checkInputRouting()
+    try await checkBackgroundDrags()
     try await checkShortcutCancellation()
     checkDisplayRects()
     try checkWindowTiles()
@@ -1097,6 +1098,107 @@ import Carbon.HIToolbox
     expectRPCError(.targetChanged, "Never rebind a dead launch to another running copy") {
       var target: Object = ["app": "Test"]
       try BatchLaunch.bind(&target, from: launches)
+    }
+  }
+
+  @MainActor private static func checkBackgroundDrags() async throws {
+    let source = NativeWindow(
+      app: NativeApp(pid: .max), birth: "source", el: AXUIElementCreateApplication(.max),
+      id: 7, cg: nil, role: kAXWindowRole, title: nil, document: nil,
+      frame: CGRect(x: 300, y: 500, width: 100, height: 200),
+      minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    let params: Object = [
+      "fromX": 20, "fromY": 30, "toX": 220, "toY": -10,
+      "allowFocus": false, "durationMs": 0, "steps": 2,
+    ]
+    for delivery in [nil, "background"] {
+      var action = params
+      action["delivery"] = delivery
+      let dispatch = ActionDispatch()
+      var points = [CGPoint]()
+      let result = try await pointer(
+        "drag", action, dispatch, dragHit: { _ in preconditionFailure("A tear-off has no pinned destination") },
+        window: source, fromRef: nil, toRef: nil
+      ) { event, pid in
+        precondition(pid == source.pid && event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
+        points.append(event.location)
+      }
+      precondition(dispatch.sent && result["delivery"] as? String == "background")
+      precondition(result["verified"] as? Bool == false)
+      precondition(points == [
+        CGPoint(x: 320, y: 530), CGPoint(x: 420, y: 510),
+        CGPoint(x: 520, y: 490), CGPoint(x: 520, y: 490),
+      ])
+    }
+
+    let frame = CGRect(x: 410, y: 500, width: 300, height: 200)
+    let receiver = CGEntry(id: 8, pid: getpid(), frame: frame, layer: 0, zOrder: nil, onScreen: true, name: nil)
+    let destination = NativeWindow(
+      app: NativeApp(pid: receiver.pid), birth: try processBirthToken(pid: receiver.pid),
+      el: AXUIElementCreateApplication(receiver.pid), id: receiver.id, cg: receiver,
+      role: kAXWindowRole, title: nil, document: nil, frame: frame,
+      minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    var drop = params
+    drop["toX"] = 210
+    drop["toY"] = 10
+    let end = CGPoint(x: 620, y: 510)
+    for delivery in [nil, "background"] {
+      drop["delivery"] = delivery
+      var events = [CGEvent]()
+      let result = try await pointer(
+        "drag", drop, ActionDispatch(), dragHit: { point in point == end ? receiver : nil },
+        window: source, fromRef: nil, toRef: nil, toWindow: destination
+      ) { event, pid in
+        precondition(pid == source.pid)
+        precondition(event.getIntegerValueField(.eventTargetUnixProcessID) == Int64(source.pid))
+        precondition(event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
+        events.append(event)
+      }
+      precondition(result["delivery"] as? String == "background" && result["verified"] as? Bool == false)
+      precondition(events.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseDragged, .leftMouseUp])
+      precondition(events.map(\.location) == [CGPoint(x: 320, y: 530), CGPoint(x: 470, y: 520), end, end])
+    }
+
+    // The first motion crosses into the destination, which can move before the final motion.
+    let moved = CGEntry(id: 8, pid: getpid(), frame: frame.offsetBy(dx: 10, dy: 0),
+      layer: 0, zOrder: nil, onScreen: true, name: nil)
+    let covered = CGEntry(id: 9, pid: getpid(), frame: frame, layer: 0, zOrder: nil, onScreen: true, name: nil)
+    for initial in [covered, receiver] {
+      var hit = initial
+      let dispatch = ActionDispatch()
+      var events = [CGEvent]()
+      do {
+        _ = try await pointer(
+          "drag", drop, dispatch, dragHit: { _ in hit },
+          window: source, fromRef: nil, toRef: nil, toWindow: destination
+        ) { event, pid in
+          precondition(pid == source.pid)
+          events.append(event)
+          if event.type == .leftMouseDragged { hit = moved }
+        }
+        preconditionFailure("Dropped onto an obscured or moved destination")
+      } catch let error as RPCError {
+        precondition(error.code == .targetChanged)
+      }
+      if initial.id == covered.id {
+        precondition(!dispatch.sent && events.isEmpty)
+      } else {
+        precondition(dispatch.sent && events.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseUp])
+        precondition(events.last?.location == CGPoint(x: 320, y: 530))
+      }
+    }
+    for window in [source, nil] {
+      var action = params
+      if window != nil { action["delivery"] = "session" }
+      let dispatch = ActionDispatch()
+      do {
+        _ = try await pointer("drag", action, dispatch, window: window, fromRef: nil, toRef: nil) { _, _ in
+          preconditionFailure("Session drag posted without allowFocus")
+        }
+        preconditionFailure("Session drag accepted without allowFocus")
+      } catch let error as RPCError {
+        precondition(error.code == .focusRequired && !dispatch.sent)
+      }
     }
   }
 
