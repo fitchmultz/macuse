@@ -111,6 +111,17 @@ struct RecorderSteps {
     steps.append(down)
   }
 
+  private func sameScrollTarget(_ a: Object, _ b: Object) -> Bool {
+    if a["locator"] == nil && b["locator"] == nil {
+      return a["location"] as? [String: Double] == b["location"] as? [String: Double]
+    }
+    guard var first = a["locator"] as? Object, var next = b["locator"] as? Object else { return false }
+    // The fallback point follows the cursor, not the identity of the AX control.
+    first.removeValue(forKey: "fallbackWindowPoint")
+    next.removeValue(forKey: "fallbackWindowPoint")
+    return (first as NSDictionary).isEqual(to: next)
+  }
+
   mutating func accept(_ event: Object, at time: Double) {
     flushIdle(at: time)
     let kind = event["kind"] as? String
@@ -118,9 +129,8 @@ struct RecorderSteps {
       flushMenuClicks()
       if var current = pending, current["kind"] as? String == kind,
         current["pid"] as? pid_t == event["pid"] as? pid_t,
-        current["direction"] as? String == event["direction"] as? String,
-        current["locator"] as? NSDictionary == event["locator"] as? NSDictionary,
-        current["location"] as? [String: Double] == event["location"] as? [String: Double]
+        kind != "scroll" || (current["direction"] as? String == event["direction"] as? String
+          && sameScrollTarget(current, event))
       {
         current["timestamp"] = time
         if let text = event["text"] as? String { pendingText.append(contentsOf: text) }

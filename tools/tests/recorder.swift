@@ -123,19 +123,25 @@ import Foundation
 
   private static func checkScrollTargets() {
     var steps = RecorderSteps()
-    func scroll(_ time: Double, _ amount: Double, _ window: CGWindowID, _ pane: String) {
-      let locator: Object = ["windowId": window, "identifier": pane]
+    func scroll(_ time: Double, _ amount: Double, _ window: CGWindowID, _ pane: String, x: Double) {
+      let locator: Object = [
+        "windowId": window, "identifier": pane, "fallbackWindowPoint": ["x": x - 10, "y": 50.0],
+      ]
       steps.accept([
         "kind": "scroll", "pid": pid_t(42), "timestamp": time, "direction": "down",
-        "amount": amount, "locator": locator,
+        "amount": amount, "locator": locator, "location": ["x": x, "y": 75.0],
       ], at: time)
     }
-    scroll(0, 10, 11, "list")
-    scroll(0.75, 20, 22, "list")
-    scroll(1, 3, 22, "detail")
-    scroll(1.1, 4, 22, "detail")
+    scroll(0, 10, 11, "list", x: 20)
+    scroll(0.75, 20, 22, "list", x: 20)
+    scroll(1, 3, 22, "detail", x: 20)
+    scroll(1.1, 4, 22, "detail", x: 35)
+    steps.accept([
+      "kind": "scroll", "pid": pid_t(42), "direction": "down", "amount": 5.0,
+      "location": ["x": 20.0, "y": 75.0],
+    ], at: 1.2)
     let result = steps.finish()
-    precondition(result.compactMap { $0["amount"] as? Double } == [10, 20, 7])
+    precondition(result.compactMap { $0["amount"] as? Double } == [10, 20, 7, 5])
     let targets = result.compactMap { $0["locator"] as? Object }
     precondition(targets.compactMap { $0["windowId"] as? CGWindowID } == [11, 22, 22])
     precondition(targets.compactMap { $0["identifier"] as? String } == ["list", "list", "detail"])
