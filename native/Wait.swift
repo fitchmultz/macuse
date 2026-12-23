@@ -96,8 +96,8 @@ private func waitWatches(_ kind: String, pid: pid_t, window: NativeWindow?, ref:
 }
 
 enum WaitPostMatch {
-  case surface(scope: SurfaceScope, params: Object, scan: SurfaceObservation?, element: AXUIElement?)
-  case window(window: NativeWindow, target: Object, childRole: String?, element: AXUIElement?)
+  case surface(scope: SurfaceScope, params: Object, scan: SurfaceObservation?, element: WaitElement?)
+  case window(window: NativeWindow, target: Object, childRole: String?, element: WaitElement?)
   case change(window: NativeWindow, pending: PendingObservation)
   case visual(window: NativeWindow, page: OCRPage)
 }
@@ -156,26 +156,45 @@ struct WaitProbe {
     }
   }
 
-  mutating func attach(_ pending: PendingObservation, element: AXUIElement?, store: SnapshotStore)
+  mutating func attach(_ pending: PendingObservation, element: WaitElement?, store: SnapshotStore)
     throws
   {
+    var pending = pending
+    if let element, let record = pending.waitRecord(for: element, witness: observation["element"] as? Object) {
+      observation["element"] = record
+    }
     let fresh = try pending.retain(in: store)
     observation.merge(fresh) { _, new in new }
-    guard let element, let snapshot = pending.snapshot,
-      let records = fresh["elements"] as? [Object]
-    else { return }
+  }
+}
+
+private extension PendingObservation {
+  // A predicate walk can reach past the preview. Keep its actual handle and process pin
+  // without expanding the projected records (which also form the baseline for later diffs).
+  mutating func waitRecord(for element: WaitElement, witness: Object?) -> Object? {
+    guard let records = fields["elements"] as? [Object], let current = snapshot else { return nil }
     for record in records {
-      guard let ref = record["ref"] as? String else { continue }
+      guard let key = record["ref"] as? String else { continue }
       let actual: AXUIElement?
-      switch snapshot {
-      case .window(let s): actual = s.elements[ref]?.el
-      case .surface(let s): actual = s.elements[ref]?.stored.el
+      switch current {
+      case .window(let window): actual = window.elements[key]?.el
+      case .surface(let surface): actual = surface.elements[key]?.stored.el
       }
-      if let actual, CFEqual(actual, element) {
-        observation["element"] = record
-        return
-      }
+      if actual == element.el { return record }
     }
+    guard var witness else { return nil }
+    let ref = "e\(records.count + 1)"
+    switch (current, element) {
+    case (.window(var window), .window(let stored, let menuBar)) where window.menuBar == menuBar:
+      window.elements[ref] = stored
+      snapshot = .window(window)
+    case (.surface(var surface), .surface(let item)):
+      surface.elements[ref] = item
+      snapshot = .surface(surface)
+    default: return nil
+    }
+    witness["ref"] = ref
+    return witness
   }
 }
 
@@ -309,7 +328,7 @@ func surfaceWaitProbe(
         reuseScan = nil
       }
       probe.postMatch = .surface(
-        scope: scope, params: observeParams, scan: reuseScan, element: winner.match.el)
+        scope: scope, params: observeParams, scan: reuseScan, element: winner.match.element)
     }
     return probe
   }
@@ -780,7 +799,7 @@ struct WindowWaitState {
     {
       if win.branch.childRole == nil { probe.waitPrefix = treeResult?.prefix }
       probe.postMatch = .window(
-        window: window, target: target, childRole: win.branch.childRole, element: win.match?.el)
+        window: window, target: target, childRole: win.branch.childRole, element: win.match?.element)
     }
     return probe
   }

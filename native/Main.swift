@@ -308,7 +308,7 @@ private let actionChanges =
           let filter: pid_t? = try p["pid"] == nil ? nil : p.integer("pid")
           @MainActor func resolve(_ ref: String) async throws -> SurfaceItem {
             let item = try await lookup {
-              try surface.resolve(ref, pidFilter: filter, enabledRequired: requiresEnabledElement(kind))
+              try surface.resolve(ref, pidFilter: filter, access: ElementAccess(kind))
             }
             if let app = p["app"] {
               _ = try Discovery().resolveApp(["app": app, "pid": item.owner.pid])

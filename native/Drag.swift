@@ -257,7 +257,7 @@ struct ResolvedDrag {
       else { throw RPCError(.targetChanged, "Drag target changed before input.") }
       if let element {
         try WindowSnapshot.validateElement(
-          element, live, enabledRequired: true, selector: selector, deadline: deadline)
+          element, live, selector: selector, deadline: deadline)
         guard let bounds = axFrame(element.el), !bounds.isEmpty,
           point == CGPoint(x: bounds.midX, y: bounds.midY)
         else { throw RPCError(.targetChanged, "Drag element moved before input.") }

@@ -2171,7 +2171,7 @@ private func resolveSelectedRows(
   if let w, liveMatch == nil { try prior?.validate(w) }
   let snapshotReference: @Sendable (String) throws -> StoredElement = { key in
     guard let prior, let w else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }
-    return try prior.resolve(p.string(key), w, enabledRequired: requiresEnabledElement(kind))
+    return try prior.resolve(p.string(key), w, access: ElementAccess(kind))
   }
   func reference(_ key: String) throws -> StoredElement {
     if case .element(let liveElement) = liveMatch {
@@ -2331,7 +2331,7 @@ private func resolveSelectedRows(
           w.document == nil || current.document == w.document
         else { throw RPCError(.targetChanged, "Window or document changed while resolving rows.") }
         try WindowSnapshot.validateElement(
-          tableRef, current, menuBar: prior?.menuBar, enabledRequired: true, selector: selector,
+          tableRef, current, menuBar: prior?.menuBar, selector: selector,
           deadline: browserScanDeadline(from: requestDeadline))
       }
       return selection

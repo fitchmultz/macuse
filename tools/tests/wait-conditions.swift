@@ -7,6 +7,13 @@ import AppKit
 }
 
 enum WaitConditionsTest {
+  private static func waitElement(_ el: AXUIElement, _ role: String) -> WaitElement {
+    var births = [pid_t: String?]()
+    return .window(StoredElement(
+      el: el, role: role, enabled: true, secure: false, inWebArea: false,
+      hostPid: axPid(el) ?? 0, remoteBirths: &births))
+  }
+
   @MainActor static func run() async throws {
     try checkWindowTitleAndURLPredicates()
     try checkInternationalURLs()
@@ -17,6 +24,7 @@ enum WaitConditionsTest {
     try await checkOCRWaits()
     try await checkMixedOCRWaits()
     try checkScopedElements()
+    try await checkWaitWinnerRefs()
     try await checkUIChanged()
     try await checkWindowReadiness()
     try await checkRefAbsence()
@@ -429,7 +437,8 @@ enum WaitConditionsTest {
           var hits = [Int: WaitMatch]()
           if let axHit {
             precondition(entries.contains { $0.index == axHit })
-            hits[axHit] = WaitMatch(fields: ["role": "AXButton"], el: window.el)
+            hits[axHit] = WaitMatch(
+              fields: ["role": "AXButton"], element: waitElement(window.el, kAXButtonRole))
           }
           return MultiWaitResult(
             matches: hits, eliminated: [], truncated: false, truncatedReasons: [], visitedCount: 3,
@@ -651,6 +660,84 @@ enum WaitConditionsTest {
     } catch {
       preconditionFailure("Expected RPCError for \(label), got \(error)")
     }
+  }
+
+  @MainActor static func checkWaitWinnerRefs() async throws {
+    let pid = Int32.max
+    let window = NativeWindow(
+      app: NativeApp(pid: pid), birth: "fixture", el: AXUIElementCreateApplication(pid - 1),
+      id: 7, cg: nil, role: kAXWindowRole, title: nil, document: nil, frame: nil, minimized: false,
+      focused: false, main: true, parentWindowId: nil, parentEl: nil)
+    let store = SnapshotStore()
+    let condition = try ParsedWaitCondition([
+      "kind": "element_present", "role": kAXButtonRole, "title": "Run",
+    ])
+    let branches = condition.branches.map { ResolvedWaitBranch(parsed: $0, expected: nil) }
+    let preview = try AXProjection([:])
+    let search = try AXProjection(["compact": false], defaultFilteredDepth: true)
+    func check(depth: Int, count: Int, reason: TruncationReason?, includeAx: Bool = true) async throws {
+      let button = AXUIElementCreateApplication(pid)
+      let nodes = (1..<count).map { AXUIElementCreateApplication(pid - pid_t($0)) } + [button]
+      var attrs = [AXUIElement: AXBatch]()
+      for (index, node) in nodes.enumerated() {
+        let children: [AXUIElement] = index >= depth ? []
+          : index == depth - 1 ? Array(nodes[depth...]) : [nodes[index + 1]]
+        let role = node == button ? kAXButtonRole : (index == 1 && depth > 1 ? "AXWebArea" : kAXGroupRole)
+        var batch = AXBatch(node, [])
+        batch.merge(AXBatch.identity + [kAXChildrenAttribute] + AXBatch.labels
+          + [kAXValueAttribute, kAXFocusedAttribute], [
+            role as CFString, NSNull(), children as CFArray,
+            (node == button ? "Run" : "Group") as CFString, NSNull(), NSNull(), NSNull(),
+            kCFBooleanTrue!, NSNull(), kCFBooleanFalse!,
+          ])
+        attrs[node] = batch
+      }
+      var target: Object = ["windowId": 7, "includeAx": includeAx]
+      var state = WindowWaitState()
+      var probe = try await windowWaitProbe(
+        target: &target, branches: branches, state: &state, deadline: nil,
+        resolveWindow: { _, _, _ in window }, scanTree: { predicates, _, _, _ in
+          var tree = Tree(projection: search, focused: nil, menu: false, renderLines: false,
+            markWindow: nil, hostPid: window.pid, waitPredicates: predicates)
+          tree.cachedPrefix = attrs
+          tree.waitPrefix = [:]
+          tree.walk(window.el, depth: 0, indent: 0, web: false)
+          return tree.multiWaitResult()
+        })
+      precondition(probe.matched)
+      if !includeAx {
+        precondition(probe.postMatch == nil && probe.observation["snapshotId"] == nil)
+        precondition((probe.observation["element"] as? Object)?["ref"] == nil)
+        return
+      }
+      guard case .window(_, _, _, let element) = probe.postMatch else {
+        throw RPCError(.actionFailed, "Missing matched window")
+      }
+      var tree = Tree(projection: preview, focused: nil, menu: false, renderLines: false,
+        markWindow: nil, hostPid: window.pid)
+      tree.cachedPrefix = probe.waitPrefix!
+      tree.walk(window.el, depth: 0, indent: 0, web: false)
+      precondition(tree.truncatedReasons == [reason].compactMap { $0 })
+      let pending = windowObservation(
+        window, wid: 7, tree: tree, menuRoot: nil, entry: nil, baseline: nil)
+      try probe.attach(pending, element: element, store: store)
+      let snapshot = try store.get(probe.observation.string("snapshotId")).requireWindow()
+      let returned = probe.observation["element"] as! Object
+      precondition(returned["title"] as? String == "Run")
+      guard let ref = returned["ref"] as? String, let stored = snapshot.elements[ref], stored.el == button else {
+        throw RPCError(.actionFailed, "Winner missing from snapshot at depth \(depth), count \(count)")
+      }
+      try stored.validateState(attrs[button]!, hostPid: snapshot.pid, access: .requireEnabled)
+      precondition(stored.inWebArea == (depth > 1))
+      precondition(snapshot.records.count == tree.records.count)
+      precondition(snapshot.elements.count == tree.records.count + (reason == nil ? 0 : 1))
+      precondition(tree.records.allSatisfy { snapshot.elements[$0.ref]?.el == $0.stored.el })
+    }
+    try await check(depth: preview.maxDepth, count: preview.maxDepth + 1, reason: nil)
+    try await check(depth: preview.maxDepth + 1, count: preview.maxDepth + 2, reason: .maxDepth)
+    try await check(depth: 1, count: preview.maxElements, reason: nil)
+    try await check(depth: 1, count: preview.maxElements + 1, reason: .maxElements)
+    try await check(depth: 1, count: 2, reason: nil, includeAx: false)
   }
 
   private static func checkScopedElements() throws {
@@ -2388,7 +2475,7 @@ enum WaitConditionsTest {
     for _ in 0..<64 { _ = store.retain(other) }
     precondition((try? store.get(snapIdB)) == nil)
     var probe = WaitProbe(observation: [:])
-    try probe.attach(pending, element: elB, store: store)
+    try probe.attach(pending, element: waitElement(elB, kAXButtonRole), store: store)
     precondition((probe.observation["element"] as? Object)?["ref"] as? String == "e1")
     let delivered = try store.get(probe.observation.string("snapshotId")).requireWindow()
     precondition(delivered.windowId == 202)
@@ -2810,7 +2897,8 @@ enum WaitConditionsTest {
           case 3:
             // Probe 3 (t=3800ms): AXWebArea materialized after 2.5s and still-present Spinner appears!
             return MultiWaitResult(
-              matches: [0: WaitMatch(fields: ["role": "AXStaticText", "title": "Spinner"], el: dummyEl)],
+              matches: [0: WaitMatch(fields: ["role": "AXStaticText", "title": "Spinner"],
+                element: waitElement(dummyEl, kAXStaticTextRole))],
               eliminated: [0], truncated: false, truncatedReasons: [], visitedCount: 12,
               lazyWebPending: false)
           default:

@@ -66,8 +66,12 @@ struct VisualPointer {
   }
 }
 
-func requiresEnabledElement(_ kind: String) -> Bool {
-  kind != "hover" && !isReadAction(kind)
+enum ElementAccess {
+  case read, allowDisabled, requireEnabled
+
+  init(_ kind: String) {
+    self = isReadAction(kind) ? .read : (kind == "hover" ? .allowDisabled : .requireEnabled)
+  }
 }
 
 func isAXTableRole(_ role: String) -> Bool {
@@ -88,7 +92,8 @@ struct LiveActionRef {
   }
   let query: Query
   let childRole: String?
-  let enabledRequired: Bool
+  let access: ElementAccess
+  var enabledRequired: Bool { access == .requireEnabled }
   var within: AXWithin? {
     if case .element(let predicate) = query { return predicate.within }
     return nil
@@ -99,7 +104,7 @@ struct LiveActionRef {
     if kind != "drag", action["fromRef"] is Object || action["toRef"] is Object {
       throw RPCError(.invalidArgument, "fromRef and toRef are only supported for drag.")
     }
-    enabledRequired = requiresEnabledElement(kind)
+    access = ElementAccess(kind)
     if action["ref"] == nil, kind == "read_rows" || kind == "select_rows" {
       query = .outerTable
       childRole = nil
@@ -133,7 +138,7 @@ struct LiveActionRef {
 
   init(cropRef: Object) throws {
     childRole = nil
-    enabledRequired = false
+    access = .allowDisabled
     query = .element(try Self.axPredicate(cropRef))
   }
 
@@ -327,7 +332,7 @@ struct LiveActionRef {
               childRole == nil || current.parentEl == base.el
             else { throw RPCError(.targetChanged, "Window changed during live ref lookup.") }
             try WindowSnapshot.validateElement(
-              match, current, enabledRequired: enabledRequired, selector: self, deadline: deadline)
+              match, current, access: access, selector: self, deadline: deadline)
             return current
           }
           try Task.checkCancellation()

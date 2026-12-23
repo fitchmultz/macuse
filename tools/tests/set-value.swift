@@ -981,7 +981,42 @@ enum SetValueTest {
     try preflight(false)
   }
 
+  static func checkRetainedReadState() throws {
+    let pid = Int32.max
+    let el = AXUIElementCreateApplication(pid)
+    var births = [pid_t: String?]()
+    let ref = StoredElement(
+      el: el, role: kAXCheckBoxRole, enabled: true, secure: false, inWebArea: false,
+      hostPid: pid, remoteBirths: &births)
+    var disabled = AXBatch(el, [])
+    disabled.merge(AXBatch.identity + [kAXEnabledAttribute, kAXValueAttribute], [
+      kAXCheckBoxRole as CFString, NSNull(), kCFBooleanFalse!, NSNumber(value: 1),
+    ])
+    for kind in ["read_value", "read_text", "find_text", "read_rows"] {
+      try ref.validateState(disabled, hostPid: pid, access: ElementAccess(kind))
+    }
+    let value = try readScalarValue(ref) { _, key in disabled[key] }
+    precondition(value as? Int == 1)
+
+    func reject(_ attrs: AXBatch, _ kind: String, owner: pid_t = Int32.max) throws {
+      do {
+        try ref.validateState(attrs, hostPid: owner, access: ElementAccess(kind))
+        preconditionFailure("Unexpectedly accepted changed \(kind) target")
+      } catch let error as RPCError { precondition(error.code == .targetChanged) }
+    }
+    try reject(disabled, "set_checked")
+    try reject(disabled, "hover")
+    try reject(disabled, "read_value", owner: pid - 1)
+    var changed = disabled
+    changed.merge([kAXRoleAttribute], [kAXButtonRole as CFString])
+    try reject(changed, "read_value")
+    changed = disabled
+    changed.merge([kAXSubroleAttribute], [kAXSecureTextFieldSubrole as CFString])
+    try reject(changed, "read_value")
+  }
+
   @MainActor private static func checkControlValues() async throws {
+    try checkRetainedReadState()
     let pid = getpid()
     let el = AXUIElementCreateApplication(pid)
     var births = [pid_t: String?]()
@@ -990,7 +1025,7 @@ enum SetValueTest {
       hostPid: pid, remoteBirths: &births)
     let read = try LiveActionRef(["type": "read_value", "ref": ["role": kAXCheckBoxRole]])!
     precondition(!read.enabledRequired && isPassiveStep("read_value"))
-    precondition(requiresEnabledElement("set_checked") && !isPassiveStep("set_checked"))
+    precondition(ElementAccess("set_checked") == .requireEnabled && !isPassiveStep("set_checked"))
 
     var role = kAXCheckBoxRole
     var subrole: String?
