@@ -348,9 +348,6 @@ private func captureRaster(
   screenRegion: CGRect? = nil
 ) async throws -> (ScreenshotRaster, Int) {
   let maxSize = try p.int("maxImageDimension", Screenshot.defaultMaxDimension)
-  guard (1...8192).contains(maxSize) else {
-    throw RPCError(.invalidArgument, "maxImageDimension must be 1...8192.")
-  }
   let cursor = try p.flag("showsCursor", showsCursor)
   let display: CGDirectDisplayID =
     try p["displayId"] == nil ? CGMainDisplayID() : p.integer("displayId")

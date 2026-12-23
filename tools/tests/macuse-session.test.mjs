@@ -1274,7 +1274,7 @@ nodeTest(
     for (const input of [
       { allowRecording: 1 },
       { safetyNote: false },
-      ...[0, 86401, 1.5, "1"].map((maxDurationSec) => ({ maxDurationSec })),
+      ...[0, 9_223_372_037, 1.5, "1"].map((maxDurationSec) => ({ maxDurationSec })),
     ]) {
       const result = await session.callTool("macuse_record_start", input);
       assert.equal(result.isError, true);
@@ -1282,7 +1282,12 @@ nodeTest(
     }
     assert.deepEqual(calls, []);
     assert.equal((await session.callTool("macuse_record_start")).isError, false);
-    assert.deepEqual(calls, [{ method: "record_start", params: {} }]);
+    const long = { maxDurationSec: 30 * 24 * 60 * 60 };
+    assert.equal((await session.callTool("macuse_record_start", long)).isError, false);
+    assert.deepEqual(calls, [
+      { method: "record_start", params: {} },
+      { method: "record_start", params: long },
+    ]);
   },
 );
 
@@ -2467,6 +2472,19 @@ nodeTest(
     assert.deepEqual(await readFile(join(cwd, "waited-bare.png")), Buffer.from(data, "base64"));
   },
 );
+nodeTest("image limits allow thumbnails and native sizes across capture tools", () => {
+  for (const maxImageDimension of [1, 128, 8193, Number.MAX_SAFE_INTEGER]) {
+    for (const [tool, params] of /** @type {const} */ ([
+      ["macuse_observe", { windowId: 7, screenshot: true }],
+      ["macuse_act", { ...pressRequest, screenshotAfter: true }],
+      ["macuse_wait", { windowId: 7, condition: { kind: "window_present" }, screenshot: true }],
+    ])) {
+      const input = validatedInput(tool, { ...params, maxImageDimension });
+      assert.equal(input.maxImageDimension, maxImageDimension);
+    }
+  }
+});
+
 nodeTest(
   "wait rejects window_absent capture/export and invalid screenshot options upfront",
   async () => {
@@ -2480,8 +2498,11 @@ nodeTest(
       { windowId: 7, condition: { kind: "window_present" }, screenshotFormat: "webp" },
       { windowId: 7, condition: { kind: "window_present" }, screenshotQuality: 0 },
       { windowId: 7, condition: { kind: "window_present" }, screenshotQuality: 1.1 },
-      { windowId: 7, condition: { kind: "window_present" }, maxImageDimension: 128 },
-      { windowId: 7, condition: { kind: "window_present" }, maxImageDimension: 8193 },
+      ...[0, 1.5, Number.MAX_SAFE_INTEGER + 1].map((maxImageDimension) => ({
+        windowId: 7,
+        condition: { kind: "window_present" },
+        maxImageDimension,
+      })),
     ]) {
       const result = await session.callTool("macuse_wait", invalid);
       assert.equal(result.isError, true, JSON.stringify(invalid));

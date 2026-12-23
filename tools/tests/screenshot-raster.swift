@@ -32,6 +32,20 @@ import ImageIO
       UnsafeBufferPointer(start: context.data!.assumingMemoryBound(to: UInt8.self), count: 4))
   }
 
+  static func testDimensionLimits() async throws {
+    let raster = ScreenshotRaster(
+      image: canvas(10_000, 10).makeImage()!,
+      logicalRect: CGRect(x: 0, y: 0, width: 5000, height: 5))
+    for (limit, width, height) in [(1, 1, 1), (9000, 9000, 9), (9_007_199_254_740_991, 10_000, 10)] {
+      let p: Object = ["maxImageDimension": limit, "format": "png"]
+      try p.validateImageLimits()
+      let result = try await raster.result(p, crop: nil, maxDimension: limit, marks: nil)
+      let image = decode(result)
+      precondition(image.width == width && image.height == height)
+      precondition(result["logicalWidth"] as? CGFloat == 5000 && result["logicalHeight"] as? CGFloat == 5)
+    }
+  }
+
   static func testSampling() async throws {
     // Unequal x/y sampling exposes accidental use of one pixel scale for both axes.
     let context = canvas(400, 300)
@@ -276,6 +290,7 @@ import ImageIO
   }
 
   static func main() async throws {
+    try await testDimensionLimits()
     try await testSampling()
     try await testMarksAndOCR()
     try testOCRScope()

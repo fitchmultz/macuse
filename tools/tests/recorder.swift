@@ -3,6 +3,20 @@ import Foundation
 
 @main struct RecorderTests {
   static func main() throws {
+    let defaultDuration = try Object().recordingDurationSec()
+    precondition(defaultDuration == 1800)
+    for seconds in [1, 86_401, 9_223_372_036] {
+      let duration = try ["maxDurationSec": seconds].recordingDurationSec()
+      precondition(duration == seconds && .now() + Double(duration) != DispatchTime.distantFuture)
+    }
+    for value: Any in [0, 1.5, 9_223_372_037] {
+      do {
+        _ = try ["maxDurationSec": value].recordingDurationSec()
+        preconditionFailure("Accepted an invalid recording duration.")
+      } catch let error as RPCError {
+        precondition(error.code == .invalidArgument)
+      }
+    }
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: root) }

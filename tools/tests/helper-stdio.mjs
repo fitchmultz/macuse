@@ -422,7 +422,7 @@ export async function checkStdio(binary) {
   assert.equal(result.completedCount, 1);
   assert.equal(result.settle, undefined);
   const outOfBounds = await runStdioRpc(binary, [
-    ...[255, 8193].map((maxImageDimension) => ({
+    ...[0, Number.MAX_SAFE_INTEGER + 1].map((maxImageDimension) => ({
       method: "observe",
       params: { maxImageDimension, diffFromSnapshotId: "missing" },
     })),
@@ -430,7 +430,7 @@ export async function checkStdio(binary) {
       method: "wait",
       params: { timeoutMs, condition: { kind: "window_present" }, snapshotId: "missing" },
     })),
-    { method: "record_start", params: { maxDurationSec: 86_401 } },
+    { method: "record_start", params: { maxDurationSec: 0 } },
   ]);
   for (const response of outOfBounds) {
     assert.ok(response.ok === false && isObject(response.error));

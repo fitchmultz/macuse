@@ -429,8 +429,18 @@ extension Dictionary where Key == String, Value == Any {
     try validateInteger("maxElements", in: 1...10_000)
   }
 
+  func recordingDurationSec() throws -> Int {
+    let duration = try int("maxDurationSec", 1800)
+    // DispatchTime + Double converts larger intervals to .distantFuture.
+    let maximum = Int(Int64.max / 1_000_000_000)
+    guard (1...maximum).contains(duration) else {
+      throw RPCError(.invalidArgument, "maxDurationSec must be an integer from 1 to \(maximum).")
+    }
+    return duration
+  }
+
   func validateImageLimits() throws {
-    try validateInteger("maxImageDimension", in: 256...8192)
+    try validateInteger("maxImageDimension", in: 1...9_007_199_254_740_991)
     if self["screenshotQuality"] != nil, try !(0.1...1).contains(number("screenshotQuality")) {
       throw RPCError(.invalidArgument, "screenshotQuality must be 0.1...1.")
     }

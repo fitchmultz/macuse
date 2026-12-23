@@ -654,10 +654,7 @@ private func windowInventory(
       throw CancellationError()
     }
   case "record_start":
-    let duration = try params.int("maxDurationSec", 1800)
-    guard (1...86_400).contains(duration) else {
-      throw RPCError(.invalidArgument, "maxDurationSec must be an integer from 1 to 86400.")
-    }
+    let duration = try params.recordingDurationSec()
     try requireAX()
     return try WorkflowRecorder.shared.start(maxDurationSec: duration, owner: session.recording)
   case "record_status": return WorkflowRecorder.shared.status(owner: session.recording)
