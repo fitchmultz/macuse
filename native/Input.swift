@@ -2014,8 +2014,8 @@ enum GlobalAction: String {
   }
 }
 
-private func actionURL(_ p: Object) throws -> URL {
-  guard let url = try URL(string: p.string("url"), encodingInvalidCharacters: false),
+func actionURL(_ p: Object) throws -> URL {
+  guard let url = try parseInternationalURL(p.string("url")),
     let scheme = url.scheme?.lowercased(),
     !["http", "https"].contains(scheme) || url.host?.isEmpty == false
   else { throw RPCError(.invalidArgument, "Expected an absolute URL.") }

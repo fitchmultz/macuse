@@ -19,10 +19,27 @@ struct BrowserURLResult {
   }
 }
 
+func parseInternationalURL(_ text: String) -> URL? {
+  if text.unicodeScalars.allSatisfy(\.isASCII) {
+    return URL(string: text, encodingInvalidCharacters: false)
+  }
+  // Foundation's automatic repair also accepts malformed escapes and can double-encode
+  // existing escapes alongside Unicode. Encode only non-ASCII, then parse strictly.
+  let ascii = CharacterSet(charactersIn: "\u{0}"..."\u{7f}")
+  guard text.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+    let encoded = text.addingPercentEncoding(withAllowedCharacters: ascii),
+    var components = URLComponents(string: encoded, encodingInvalidCharacters: false)
+  else { return nil }
+  if let host = components.host, !host.unicodeScalars.allSatisfy(\.isASCII) {
+    components.host = host // Apply Foundation's IDNA encoding to the decoded hostname.
+  }
+  return components.url
+}
+
 private func absoluteAXURL(_ raw: CFTypeRef?) -> String? {
   // Use the relative string to reject even CFURLs that would resolve against a base URL.
   guard let text = (raw as? URL)?.relativeString ?? (raw as? String),
-    let url = URL(string: text, encodingInvalidCharacters: false), let scheme = url.scheme
+    let url = parseInternationalURL(text), let scheme = url.scheme
   else { return nil }
   if ["http", "https"].contains(scheme.lowercased()), url.host()?.isEmpty != false { return nil }
   return url.absoluteString

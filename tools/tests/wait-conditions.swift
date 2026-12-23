@@ -9,6 +9,7 @@ import AppKit
 enum WaitConditionsTest {
   @MainActor static func run() async throws {
     try checkWindowTitleAndURLPredicates()
+    try checkInternationalURLs()
     try checkBrowserActiveURL()
     try checkAnyOfParsingAndValidation()
     try checkOCRConditions()
@@ -829,6 +830,31 @@ enum WaitConditionsTest {
       { _ = try WaitPredicate([:], kind: "title_contains") }, "title_contains missing text")
     expectInvalidArg(
       { _ = try WaitPredicate([:], kind: "document_contains") }, "document_contains missing text")
+  }
+
+  static func checkInternationalURLs() throws {
+    let scan = BrowserScan(maxDepth: 1)
+    for (raw, expected) in [
+      ("https://bücher.example/", "https://xn--bcher-kva.example/"),
+      ("https://example.org/café?q=東京", "https://example.org/caf%C3%A9?q=%E6%9D%B1%E4%BA%AC"),
+      ("https://bücher.example/é%2F?q=%20ñ#é", "https://xn--bcher-kva.example/%C3%A9%2F?q=%20%C3%B1#%C3%A9"),
+      ("file:///tmp/résumé.html", "file:///tmp/r%C3%A9sum%C3%A9.html"),
+      ("custom:already%20encoded", "custom:already%20encoded"),
+    ] {
+      let action = try actionURL(["url": raw])
+      precondition(action.absoluteString == expected, "Unexpected action URL for \(raw)")
+      let metadata = scan.resolveURL(document: raw)
+      precondition(metadata.url == expected && metadata.source == "AXDocument", "Unexpected AX URL for \(raw)")
+    }
+    for raw in [
+      "/café", "https:///café", "https://bücher.example/a b", "https://example.org/é\u{a0}",
+      "https://example.org/é\n", "https://example.org/é\u{80}", "https://example.org/é%xx",
+      "https://example.org/é]", "https://example.org/bad%", "https://exa\u{200b}mple.org/",
+      "https://bücher.example:bad/",
+    ] {
+      expectInvalidArg({ _ = try actionURL(["url": raw]) }, "Invalid action URL \(raw.debugDescription)")
+      precondition(scan.resolveURL(document: raw).url == nil, "Invalid AX URL \(raw.debugDescription)")
+    }
   }
 
   private static func checkBrowserActiveURL() throws {
