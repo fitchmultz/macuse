@@ -2314,6 +2314,13 @@ import Carbon.HIToolbox
     precondition(
       browserWorkBudgetMs(
         prompt: false, requestDeadline: requestWorkDeadline(10_000, now: t0), now: t0) == 9_500)
+    // AESendMessage takes 60 ticks per second; zero would disable its timeout.
+    precondition(browserTimeoutTicks(until: t0 - .milliseconds(1), now: t0) == 1)
+    precondition(browserTimeoutTicks(until: t0 + .milliseconds(1), now: t0) == 1)
+    precondition(browserTimeoutTicks(until: t0 + .milliseconds(999), now: t0) == 59)
+    precondition(browserTimeoutTicks(until: t0 + .milliseconds(1_250), now: t0) == 75)
+    let distant = requestWorkDeadline((1 << 53) - 1, now: t0)!
+    precondition(browserTimeoutTicks(until: distant, now: t0) == 1_106_804_643_822)
     let (expiredResult, expiredSent) = await browserWork(
       requestDeadline: DispatchTime.now() - .milliseconds(10)
     ) { _ in

@@ -214,6 +214,14 @@ func browserWorkBudgetMs(
   return prompt ? min(baseMs, remainingMs) : remainingMs
 }
 
+func browserTimeoutTicks(until deadline: DispatchTime, now: DispatchTime = .now()) -> Int {
+  let end = deadline.uptimeNanoseconds, start = now.uptimeNanoseconds
+  let nanos = end > start ? end - start : 0
+  // A distant deadline fits in ticks, but its nanoseconds times 60 can overflow UInt64.
+  let ticks = UInt64(1_000_000_000).dividingFullWidth(nanos.multipliedFullWidth(by: 60)).quotient
+  return max(1, Int(ticks))
+}
+
 func browserWork<T>(
   prompt: Bool = false, requestDeadline: DispatchTime? = nil,
   _ work: @escaping @Sendable (BrowserOperation) throws -> T
@@ -355,9 +363,7 @@ private struct BrowserConnection {
 
   func send(_ event: Descriptor, mutating: Bool, page: BrowserFamily? = nil) throws -> Descriptor {
     var reply = AppleEvent()
-    let remaining = op.deadline.uptimeNanoseconds
-    let now = DispatchTime.now().uptimeNanoseconds
-    let ticks = max(1, Int((remaining > now ? remaining - now : 0) * 60 / 1_000_000_000))
+    let ticks = browserTimeoutTicks(until: op.deadline)
     try op.checkTarget(pid: pid, birth: birth, mutating: mutating)
     let status = AESendMessage(
       event.aeDesc, &reply,
