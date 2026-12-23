@@ -43,15 +43,6 @@ export function runPage(step) {
     return (text ?? "").replace(/\s+/gu, " ").trim();
   }
 
-  /** @param {Document | ShadowRoot} root @param {string} css */
-  function select(root, css) {
-    try {
-      return root.querySelectorAll(css);
-    } catch {
-      throw new PageError("invalid_argument", "Invalid CSS selector.");
-    }
-  }
-
   /** @param {string} text @param {number} max */
   function capText(text, max) {
     return text.length > max ? `${text.slice(0, max - 1)}…` : text;
@@ -90,23 +81,30 @@ export function runPage(step) {
     return first;
   }
 
-  /** @param {Document} root @param {string} css */
-  function enterFrame(root, css) {
-    const frame = unique(select(root, css), "frame");
-    if (!(frame instanceof (root.defaultView ?? window).HTMLIFrameElement)) {
-      throw new PageError("invalid_argument", "Frame selector must identify an iframe.");
-    }
-    if (frame.contentDocument === null) {
-      throw new PageError("unsupported_action", "Cross-origin or inaccessible frame.");
-    }
-    return frame.contentDocument;
-  }
-
   const refKey = Symbol.for("macuse.page.refs");
   /** @type {Document & {[refKey]?: Registry}} */
   let doc = document;
   const topDocument = doc;
   let view = window;
+
+  function enterFrames() {
+    for (const css of step.frame ?? []) {
+      const frames = Array.from(selectAcrossShadows(css));
+      if (frames.length === 0 && step.type === "page_wait" && step.state !== "absent") {
+        return false;
+      }
+      const frame = unique(frames, "frame");
+      if (!(frame instanceof view.HTMLIFrameElement)) {
+        throw new PageError("invalid_argument", "Frame selector must identify an iframe.");
+      }
+      if (frame.contentDocument === null) {
+        throw new PageError("unsupported_action", "Cross-origin or inaccessible frame.");
+      }
+      doc = frame.contentDocument;
+      view = doc.defaultView ?? window;
+    }
+    return true;
+  }
 
   // Keep refs out of markup. A new document gets a new registry, and neither index
   // keeps removed nodes alive. A re-render is never permission to pick a replacement.
@@ -431,46 +429,40 @@ export function runPage(step) {
     return allowHidden || visible(node) ? [node] : [];
   }
 
-  /** @param {string} css @returns {Element[]} */
-  function selectAcrossShadows(css) {
-    const direct = Array.from(select(doc, css));
-    if (direct.length > 0) {
-      return direct;
+  /** @param {string} css */
+  function* selectAcrossShadows(css) {
+    try {
+      yield* doc.querySelectorAll(css);
+    } catch {
+      throw new PageError("invalid_argument", "Invalid CSS selector.");
     }
-    /** @type {Element[]} */
-    const nested = [];
     for (const element of tree(doc.documentElement)) {
       if (element.shadowRoot) {
-        nested.push(...Array.from(select(element.shadowRoot, css)));
+        yield* element.shadowRoot.querySelectorAll(css);
       }
     }
-    return nested;
   }
 
-  /** @param {Target} target @param {boolean} [allowHidden] @param {number} [limit] */
-  function locate(target, allowHidden = false, limit = 2) {
+  /** @param {Target} target @param {boolean} [allowHidden] */
+  function* locate(target, allowHidden = false) {
     if (target.ref !== undefined) {
-      return fromRef(target.ref, allowHidden);
+      yield* fromRef(target.ref, allowHidden);
+      return;
     }
     const nodes =
       target.css === undefined ? tree(doc.documentElement) : selectAcrossShadows(target.css);
-    const found = [];
     for (const element of nodes) {
       if (matches(element, target, allowHidden)) {
-        found.push(element);
-        if (found.length === limit) {
-          break;
-        }
+        yield element;
       }
     }
-    return found;
   }
 
   /** @param {Target} target @param {boolean} [allowHidden] */
   function locateUnique(target, allowHidden = false) {
-    const found = locate(target, allowHidden, Infinity);
+    const found = Array.from(locate(target, allowHidden));
     const hiddenCount =
-      found.length === 0 && !allowHidden ? locate(target, true, Infinity).length : 0;
+      found.length === 0 && !allowHidden ? Array.from(locate(target, true)).length : 0;
     return unique(found, allowHidden ? "element" : "visible element", hiddenCount);
   }
 
@@ -537,7 +529,7 @@ export function runPage(step) {
   function controlRecord(element) {
     const states = {
       role: role(element),
-      name: capText(name(element), 240),
+      name: name(element),
       value: fieldValue(element),
       checked: checked(element),
       selected: booleanState(element, "aria-selected"),
@@ -602,7 +594,7 @@ export function runPage(step) {
     const roots =
       request.css === undefined
         ? [doc.querySelector("body") ?? doc.documentElement]
-        : Array.from(select(doc, request.css)).filter(visible);
+        : Array.from(selectAcrossShadows(request.css)).filter(visible);
     const query = normalize(request.query ?? "").toLowerCase();
     if (request.format === "text") {
       const start = request.start ?? 0;
@@ -727,6 +719,9 @@ export function runPage(step) {
     const fits = itemBudget(request, result);
     for (const element of nodes) {
       const item = record(element, request.format);
+      if ((request.format ?? "controls") === "controls" && item.name !== undefined) {
+        item.name = capText(item.name, 240);
+      }
       if (item.role !== undefined) {
         item.ref = reference(element);
       }
@@ -745,7 +740,7 @@ export function runPage(step) {
       return doc.URL.includes(request.url);
     }
     if (request.target) {
-      return locate(request.target).length > 0;
+      return locate(request.target).next().done !== true;
     }
     return normalize(textOf([doc.querySelector("body") ?? doc.documentElement])).includes(
       normalize(request.text ?? ""),
@@ -1400,8 +1395,9 @@ export function runPage(step) {
     if (step.type === "page_enter_code") {
       return enterCode(step);
     }
-    doc = (step.frame ?? []).reduce(enterFrame, document);
-    view = doc.defaultView ?? window;
+    if (!enterFrames()) {
+      return { matched: false };
+    }
     const page = { url: doc.URL, title: doc.title };
     if (step.type === "page_read") {
       const { visibilityState } = doc;

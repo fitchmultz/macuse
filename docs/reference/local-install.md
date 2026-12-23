@@ -198,6 +198,8 @@ For example, if dictation lands in the wrong app:
 - **From an observation:** Use `window.windowId` and pass `snapshotId` at the top level of `macuse_act` for a string reference like `ref: "e2"`. Image-only observations (`includeAx: false`) don’t provide snapshots or Accessibility references. If a reference is stale or mismatched, [observe again](../../skills/macuse/SKILL.md#core-loop).
 - **As controls appear:** Use a live reference like `ref: { role: "AXButton", text: "Save" }`. For a label drawn on screen, `action: { type: "click", ref: { ocr: "Continue" } }` requires Screen Recording. Check the result with `ocrAfter: true` or a fresh observation.
 - **In a row:** Add `within: { role: "AXRow", text: "Staging" }` to a button reference and the `element_*` condition that checks it. A neighboring cell can supply the row name. If `read_rows` found Staging at index 23, `select_rows` with `rowRefs: [{ index: 23, text: "Staging" }]` checks that position before selecting. Omit the index to find a unique name. Omit `ref` for a single outer table or outline; specify it for nested or multiple tables. See [repeated controls and tables](../../skills/macuse/SKILL.md#repeated-controls-and-tables).
+- **Blank or missing cells:** `where: [{ column: "Owner", text: "" }]` matches an explicitly empty value, never a missing or redacted one. If a table omits its width and you didn’t request specific columns, a sparse row can return `columnIndices`. Pair each `cells[i]` with `columnIndices[i]` for its original zero-based column.
+- **Between windows:** Pin the source with `windowId` and set `toWindowId` on the [drag](../../skills/macuse/SKILL.md#drag-and-verify). Each endpoint uses its own window’s coordinates. Without a separate destination, `toX` and `toY` can extend beyond the source. When Macuse can route events to the source window, `auto` tries the drag in the background without moving your pointer. Some apps ignore it or take focus themselves. Check the destination and `userFocusChanged` before deciding what to do next. For an intentional foreground drag, use `delivery: "session"` with top-level `allowFocus: true`.
 
 ### Check browser tabs from the CLI
 
@@ -210,6 +212,10 @@ node tools/macuse.mjs call macuse_list '{"includeBrowserTabs":true,"includeWindo
 Replace `example.org` with part of a tab’s title or URL, or omit `query` to list all linked tabs. In `structuredContent.browsers[]`, pair `browserId` with the matching `tabs[].tabId`. List again after reconnecting: `browserId` identifies a connection, not a permanent profile. Only linked profiles support `page_open` (opens an inactive tab), `page_navigate` and `page_close` (inactive tabs only).
 
 Check that profile’s `supportedActions` before batching steps, especially `page_scroll`, `page_press` and `page_upload`. A site can upload attached files immediately. If support is missing or unconfirmed, Macuse returns `unsupported_action` before any step runs.
+
+For a same-origin iframe, include `frame: ["iframe#editor"]` on each step that targets its contents, including `page_wait`, `page_scroll`, `page_press` and `page_upload`. If the frame loads late, wait for a control inside it before acting.
+
+Attach multiple files to one input with `paths` in a single `page_upload`. A second call replaces the selection. On links that support splitting requests, large fills and uploads can span multiple [Chrome native messages](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging). The local link accepts up to 64 MiB per encoded request, including JSON and base64. That leaves **less than 48 MiB** for file contents. Older extensions without this support must fit the request into one 1 MiB message. Sites and clients can impose smaller limits.
 
 `extensionVersion` is the running extension’s reported version. `versionSkew` is `true` if it differs from the expected release for that `installation`, `false` if it matches and `null` if either version or the edition is unknown. The Store extension, unpacked extension and Macuse package have separate release versions. `versionSkew` is informational; only `supportedActions` determines which actions the profile supports.
 
@@ -230,13 +236,15 @@ Pi exposes five tools by default. The CLI, Antigravity and MCP also expose all t
 
 - `macuse_list` finds apps, windows, sheets, popovers, tabs and displays and reports permissions.
 - `macuse_observe` inspects a window, menu, menu bar extra, Dock, notification, display or clipboard. It can return Accessibility data, screenshots, OCR, changes since a previous observation or clipboard types.
-- `macuse_act` runs up to 200 ordered actions. By default, `allowFocus: false` blocks native focus fallback and foreground input. Apps, dialogs, `focus_element`, `navigate_url` and scripts can still change focus. A focus change alone isn’t a failure. Verify the result and continue.
-- `macuse_wait` waits up to ten minutes for a window, title, URL, sheet, popover or element. Combine alternatives with `anyOf`. Inside an action batch, put `{ type: "wait", condition }` before the dependent step, optionally with `timeoutMs` and `intervalMs`. A timeout returns `verification_failed` and skips later steps.
+- `macuse_act` runs actions in order. By default, `allowFocus: false` blocks native focus fallback and foreground input. Apps, dialogs, `focus_element`, `navigate_url` and scripts can still change focus. A focus change alone isn’t a failure. Verify the result and continue.
+- `macuse_wait` waits for a window, title, URL, sheet, popover or element. Set `timeoutMs` (default 10 seconds) and optionally `intervalMs`. Combine alternatives with `anyOf` in priority order. Inside a batch, put `{ type: "wait", condition }` before the dependent step. A timed-out step returns `verification_failed` and skips later steps.
 - `macuse_reset` clears snapshots without undoing app changes.
+
+For screenshots on observe, act or wait, set `showsCursor: true` to include the pointer. `maxImageDimension` limits the longest side (default 1920 pixels). If you wait for an error or a window closing, Macuse can capture the error. If `window_absent` wins, there’s no screenshot, OCR result or file to save.
 
 Keep `page_*` actions pinned to one tab. Don’t substitute the selected tab or foreground input. Use a separate native call for browser controls such as **Reload** on the extensions page or a [sign-in chooser](#sign-in-on-a-linked-tab).
 
-In Pi, use `tool_search`, `codemode` or explicit tool selection for `macuse_record_start`, `macuse_record_status` and `macuse_record_stop`. Recording saves Accessibility steps locally with password redaction, not video. `maxDurationSec` defaults to 1800 (30 minutes) and allows up to 86400 (24 hours). Recordings, screenshots and clipboard reads can still include private content.
+In Pi, use `tool_search`, `codemode` or explicit tool selection for `macuse_record_start`, `macuse_record_status` and `macuse_record_stop`. Recording saves Accessibility steps locally with password redaction, not video. `maxDurationSec` defaults to 1800 (30 minutes). Recordings, screenshots and clipboard reads can still include private content.
 
 Older callers can still pass `allowMutating`, `safetyNote` and `allowRecording`; none is required. If a check fails after an action, inspect `dispatched`, `outcome` and the current app state. Don’t automatically repeat a dispatched action or one with `unknown_outcome`.
 

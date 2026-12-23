@@ -1,10 +1,41 @@
-import CoreGraphics
+import AppKit
 import Darwin
 import Foundation
 
 struct RecorderApp: Equatable {
   let pid: pid_t, name: String?, bundleId: String?
   var json: Object { ["pid": pid, "app": nullable(name), "bundleId": nullable(bundleId)] }
+}
+
+struct RecorderPointer {
+  enum Phase: String {
+    case down = "pointer_down", dragged = "pointer_dragged", up = "pointer_up"
+  }
+
+  private static let phases: [NSEvent.EventType: Phase] = [
+    .leftMouseDown: .down, .leftMouseDragged: .dragged, .leftMouseUp: .up,
+    .rightMouseDown: .down, .rightMouseDragged: .dragged, .rightMouseUp: .up,
+    .otherMouseDown: .down, .otherMouseDragged: .dragged, .otherMouseUp: .up,
+  ]
+  static let mask = phases.keys.reduce(into: NSEvent.EventTypeMask()) {
+    $0.insert(.init(type: $1))
+  }
+
+  let phase: Phase, button: String, clickCount: Int
+
+  init?(_ event: NSEvent) {
+    guard let phase = Self.phases[event.type] else { return nil }
+    self.phase = phase
+    switch event.buttonNumber {
+    case 0: button = "left"
+    case 1: button = "right"
+    case 2: button = "middle"
+    default: return nil
+    }
+    clickCount = event.clickCount
+  }
+
+  var fields: Object { ["kind": phase.rawValue, "button": button, "clickCount": clickCount] }
 }
 
 enum FocusPrivacy: Equatable { case unchecked, normal, secure }
@@ -64,7 +95,7 @@ struct RecorderSteps {
       let to = event["location"] as? [String: Double]
     else { return }
     let distance = hypot((to["x"] ?? 0) - (from["x"] ?? 0), (to["y"] ?? 0) - (from["y"] ?? 0))
-    if button == "left", down.removeValue(forKey: "dragged") != nil, distance >= 6 {
+    if down.removeValue(forKey: "dragged") != nil, distance >= 6 {
       down["kind"] = "drag"
       down["toLocation"] = to
       down["toLocator"] = event["locator"]
@@ -80,6 +111,17 @@ struct RecorderSteps {
     steps.append(down)
   }
 
+  private func sameScrollTarget(_ a: Object, _ b: Object) -> Bool {
+    if a["locator"] == nil && b["locator"] == nil {
+      return a["location"] as? [String: Double] == b["location"] as? [String: Double]
+    }
+    guard var first = a["locator"] as? Object, var next = b["locator"] as? Object else { return false }
+    // The fallback point follows the cursor, not the identity of the AX control.
+    first.removeValue(forKey: "fallbackWindowPoint")
+    next.removeValue(forKey: "fallbackWindowPoint")
+    return (first as NSDictionary).isEqual(to: next)
+  }
+
   mutating func accept(_ event: Object, at time: Double) {
     flushIdle(at: time)
     let kind = event["kind"] as? String
@@ -87,7 +129,8 @@ struct RecorderSteps {
       flushMenuClicks()
       if var current = pending, current["kind"] as? String == kind,
         current["pid"] as? pid_t == event["pid"] as? pid_t,
-        current["direction"] as? String == event["direction"] as? String
+        kind != "scroll" || (current["direction"] as? String == event["direction"] as? String
+          && sameScrollTarget(current, event))
       {
         current["timestamp"] = time
         if let text = event["text"] as? String { pendingText.append(contentsOf: text) }
@@ -113,10 +156,11 @@ struct RecorderSteps {
     if kind == "value_changed" { return }  // Never read or retain AXValue.
     flushPending()
     switch kind {
-    case "pointer_down":
+    case RecorderPointer.Phase.down.rawValue:
       if let button = event["button"] as? String { buttons[button] = event }
-    case "pointer_dragged": buttons["left"]?["dragged"] = true
-    case "pointer_up":
+    case RecorderPointer.Phase.dragged.rawValue:
+      if let button = event["button"] as? String { buttons[button]?["dragged"] = true }
+    case RecorderPointer.Phase.up.rawValue:
       if let button = event["button"] as? String { pointerUp(event, button: button) }
     case "select_menu":
       menuClicks.removeAll()

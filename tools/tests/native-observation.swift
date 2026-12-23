@@ -8,11 +8,14 @@ import Carbon.HIToolbox
     try await checkPermissionPrompts()
     try checkApplicationURLs()
     try checkAppFiltersAndLaunches()
+    try checkLaunchBundles()
     try await checkInputRouting()
+    try await checkBackgroundDrags()
     try await checkShortcutCancellation()
     checkDisplayRects()
     try checkWindowTiles()
     checkWindowVisibility()
+    try checkNestedSurfaces()
     try checkListQuery()
     try checkInactiveWindowHandles()
     checkFocusSampling()
@@ -170,6 +173,52 @@ import Carbon.HIToolbox
     }
     try checkScopes()
 
+    func checkEmptyCells() throws {
+      let unassigned = node(kAXTextFieldRole, [kAXValueAttribute: ""])
+      let owner = node(kAXCellRole, [
+        kAXColumnIndexRangeAttribute: column(1), kAXChildrenAttribute: [unassigned],
+      ])
+      let empty: Object = ["column": 1, "text": ""]
+      let named: Object = ["column": "Owner", "text": "", "matchMode": "exact"]
+      nodes[blank]?[kAXTitleAttribute] = "Owner"
+      nodes[c]?["AXCells"] = [owner]
+      defer {
+        nodes[blank]?[kAXTitleAttribute] = nil
+        nodes[c]?["AXCells"] = nil
+      }
+      // A has a secure value and B has no such cell. Both render as "", but only C is empty.
+      let page = try reader.read(["where": [named], "columns": [1]])
+      let hits = page["rows"] as! [Object]
+      precondition(hits.map { $0["index"] as! Int } == [2] && hits[0]["cells"] as? [String] == [""])
+      let guards = try reader.resolve([["where": [empty]], ["index": 2, "where": [named]]])
+      precondition(guards.map(\.el) == [c, c])
+      try reader.recheck(guards)
+      nodes[unassigned]?[kAXValueAttribute] = nil
+      expectRPCError(.targetChanged, "an empty value disappeared before selection") {
+        try reader.recheck(guards)
+      }
+      expectRPCError(.targetNotFound, "no value or labels is not an explicit empty value") {
+        _ = try reader.resolve([["where": [empty]]])
+      }
+      nodes[owner]?[kAXChildrenAttribute] = [secret]
+      nodes[owner]?[kAXValueAttribute] = ""
+      expectRPCError(.targetNotFound, "a redacted child is not an empty cell") {
+        _ = try reader.resolve([["where": [named]]])
+      }
+      nodes[owner]?[kAXChildrenAttribute] = nil
+      let direct = try reader.resolve([["where": [named]]])
+      precondition(direct.map(\.el) == [c])
+      let another = node(kAXCellRole, [
+        kAXColumnIndexRangeAttribute: column(1), kAXValueAttribute: "",
+      ])
+      nodes[b]?["AXCells"] = [last, first, another]
+      expectRPCError(.ambiguousTarget, "two unassigned rows need an index or another predicate") {
+        _ = try reader.resolve([["where": [empty]]])
+      }
+      nodes[b]?["AXCells"] = [last, first]
+    }
+    try checkEmptyCells()
+
     func checkQueries() throws {
       let stage: Object = ["column": "Name", "text": "Stag", "matchMode": "prefix"]
       let pin: Object = ["column": "State", "text": "in", "matchMode": "contains"]
@@ -266,8 +315,19 @@ import Carbon.HIToolbox
     try checkQueries()
 
     nodes[table]?[kAXColumnsAttribute] = nil
-    nodes[table]?[kAXColumnCountAttribute] = 3
     nodes[table]?[kAXColumnHeaderUIElementsAttribute] = [header]
+    nodes[table]?[kAXColumnCountAttribute] = 5
+    nodes[last]?[kAXColumnIndexRangeAttribute] = column(3)
+    let knownWidth = try reader.read(["start": 1, "count": 1])
+    let dense = (knownWidth["rows"] as! [Object])[0]
+    precondition(knownWidth["columns"] as? [String] == ["Name", "", "", "", ""])
+    precondition(dense["cells"] as? [String] == [long, "", "", "Pin", ""] && dense["columnIndices"] == nil)
+    nodes[table]?[kAXColumnCountAttribute] = nil
+    let unknownWidth = try reader.read(["start": 1, "count": 1])
+    let compact = (unknownWidth["rows"] as! [Object])[0]
+    precondition(compact["cells"] as? [String] == ["Pin", long] && compact["columnIndices"] as? [Int] == [3, 0])
+    nodes[table]?[kAXColumnCountAttribute] = 3
+    nodes[last]?[kAXColumnIndexRangeAttribute] = column(2)
     nodes[b]?["AXCells"] = [last]
     let sparse = try reader.read(["start": 1, "count": 1])
     precondition(sparse["columns"] as? [String] == ["Name", "", ""])
@@ -275,7 +335,8 @@ import Carbon.HIToolbox
     let merged = node(kAXCellRole, [
       kAXColumnIndexRangeAttribute: column(0, span: 2), kAXValueAttribute: "A",
     ])
-    nodes[b]?["AXCells"] = [merged, button]
+    // A merged cell can be exposed once per column it spans.
+    nodes[b]?["AXCells"] = [merged, merged, button]
     nodes[c]?[kAXTitleAttribute] = nil
     let withSpacer = try reader.read(["start": 1])
     let tail = withSpacer["rows"] as! [Object]
@@ -287,6 +348,15 @@ import Carbon.HIToolbox
     let afterSpan = spanning["rows"] as! [Object]
     precondition(afterSpan.count == 1 && afterSpan[0]["index"] as? Int == 1)
     precondition(afterSpan[0]["cells"] as? [String] == ["", "A"])
+    let byName: Object = ["index": 1, "where": [["column": "Name", "text": "A"]]]
+    try reader.recheck(reader.resolve([byName]))
+    nodes[b]?["AXCells"] = [first, merged, button]
+    for page: Object in [["start": 1], ["start": 1, "columns": ["Name"]]] {
+      expectRPCError(.targetChanged, "distinct cells claim the same column") { _ = try reader.read(page) }
+    }
+    expectRPCError(.targetChanged, "conflicting cells cannot guard selection") {
+      _ = try reader.resolve([byName])
+    }
     nodes[b]?["AXCells"] = [live, secret, button, text]
     expectRPCError(.targetChanged, "extra cells must not silently widen an exposed table") {
       _ = try reader.read(["start": 1, "count": 1])
@@ -295,7 +365,28 @@ import Carbon.HIToolbox
     let onlyHeaders = try reader.read(["start": 0, "count": 1])
     precondition(onlyHeaders["columns"] as? [String] == ["Name", "", ""])
     precondition((onlyHeaders["rows"] as! [Object])[0]["cells"] as? [String] == ["Staging", "", "Pin"])
+    nodes[b]?["AXCells"] = [last]
+    let sparsePin: Object = ["column": 2, "text": "Pin"]
+    let byPosition = try reader.read([
+      "start": 1, "count": 1, "columns": [2, "Name", 2], "where": [sparsePin],
+    ])
+    let hit = byPosition["rows"] as! [Object]
+    precondition(hit.count == 1 && hit[0]["cells"] as? [String] == ["Pin", "", "Pin"])
+    precondition(hit[0]["columnIndices"] == nil && byPosition["columns"] as? [String] == ["", "Name", ""])
+    expectRPCError(.targetNotFound, "sparse State must not masquerade as Name") {
+      _ = try reader.resolve([["where": [["column": "Name", "text": "Pin"]]]])
+    }
+    let pinGuards = try reader.resolve([["index": 1, "where": [sparsePin]]])
+    try reader.recheck(pinGuards)
+    nodes[last]?[kAXColumnIndexRangeAttribute] = column(0)
+    expectRPCError(.targetChanged, "same text moved to another column") {
+      try reader.recheck(pinGuards)
+    }
+    nodes[last]?[kAXColumnIndexRangeAttribute] = column(2)
     nodes[table]?[kAXColumnHeaderUIElementsAttribute] = nil
+    let noWidth = try reader.read(["start": 1, "where": [sparsePin]])["rows"] as! [Object]
+    precondition(noWidth.count == 1 && noWidth[0]["cells"] as? [String] == ["Pin"])
+    precondition(noWidth[0]["columnIndices"] as? [Int] == [2])
     let invalidPosition = node(kAXCellRole, [
       kAXColumnIndexRangeAttribute: column(Int.max - 1), kAXValueAttribute: "B",
     ])
@@ -303,6 +394,7 @@ import Carbon.HIToolbox
     let noLayout = try reader.read(["start": 1])
     let unknown = noLayout["rows"] as! [Object]
     precondition(unknown[0]["cells"] as? [String] == ["B"])
+    precondition(unknown[0]["columnIndices"] as? [Int] == [Int.max - 1])
     precondition(unknown[1]["cells"] as? [String] == [])
     // A page's cell strings should be usable verbatim as guards, even when
     // their presentation is composed from more than one AX value.
@@ -358,6 +450,7 @@ import Carbon.HIToolbox
     precondition(full["columns"] == nil && all.count == 3)
     precondition(all[0]["cells"] as? [String] == ["Staging", "", "Pin"])
     precondition(all[1]["cells"] as? [String] == ["Pin", long])
+    precondition(all[1]["columnIndices"] as? [Int] == [2, 0] && all[0]["columnIndices"] == nil)
     precondition(all[0]["selected"] as? Bool == false && all[2]["selected"] == nil)
     precondition(all[2]["cells"] as? [String] == ["Staging UK"])
     ranges.removeAll()
@@ -590,7 +683,7 @@ import Carbon.HIToolbox
       windowCaptureBlockReason(visibility: hidden, cg: visible, frame: frame, isOnDisplay: true)
         == "app_hidden")
 
-    // Exclude untitled backing stores even when their other CG attributes match.
+    // An AX inventory may be incomplete without throwing an error.
     let untitled = entry(12, onScreen: true, store: 0, name: nil)
     let discovery = Discovery(
       inventory: [
@@ -605,10 +698,15 @@ import Carbon.HIToolbox
     let pin = discovery.pinnedWindow(2) { _ in nil }
     precondition(pin?.id == 2 && pin?.pid == pid && pin?.zOrder == 2 && pin?.onScreen == false)
     precondition(discovery.pinnedWindow(99) { _ in nil } == nil)
+    let partial = discovery.cgOnlyWindows(
+      apps: [app], existingWindowIds: [8, 17], includeOffSpace: false)
+    precondition(partial.map { $0["windowId"] as? CGWindowID } == [1, 12])
+    precondition(partial[0]["axAccessible"] as? Bool == false)
+    precondition(partial[0]["visibility"] as? String == "on_screen")
     let records = discovery.cgOnlyWindows(
-      apps: [app], existingWindowIds: [8], includeOffSpace: true, unavailablePids: [])
-    precondition(records.count == 1 && records[0]["windowId"] as? CGWindowID == 2)
-    let offSpace = records[0]
+      apps: [app], existingWindowIds: [8], includeOffSpace: true)
+    precondition(records.map { $0["windowId"] as? CGWindowID } == [1, 2, 12, 17])
+    let offSpace = records[1]
     precondition(offSpace["title"] as? String == "Fixture")
     precondition(offSpace["displayId"] as? CGDirectDisplayID == 42)
     precondition(offSpace["visibility"] as? String == "off_space")
@@ -617,12 +715,8 @@ import Carbon.HIToolbox
     precondition(offSpace["isLikelyCapturable"] as? Bool == false)
     precondition(offSpace["captureBlockReason"] as? String == "off_space")
 
-    // An AX failure exposes only visible windows of the affected process, even without a title.
-    let fallback = discovery.cgOnlyWindows(
-      apps: [app, NativeApp(pid: Int32.max)], existingWindowIds: [8, 17], includeOffSpace: false,
-      unavailablePids: [pid])
-    precondition(fallback.map { $0["windowId"] as? CGWindowID } == [1, 12])
-    let record = fallback[1]
+    // WindowServer can omit the title of a visible window.
+    let record = partial[1]
     precondition(record["title"] is NSNull && record["axAccessible"] as? Bool == false)
     precondition(record["visibility"] as? String == "on_screen")
     precondition(record["displayId"] as? CGDirectDisplayID == 42)
@@ -630,9 +724,49 @@ import Carbon.HIToolbox
     let single = untitled.windowJSON(
       app: app, birth: try? processBirthToken(pid: pid), displays: discovery.displays)
     precondition(NSDictionary(dictionary: record).isEqual(to: single))
-    let combined = discovery.cgOnlyWindows(
-      apps: [app], existingWindowIds: [8, 17], includeOffSpace: true, unavailablePids: [pid])
-    precondition(combined.map { $0["windowId"] as? CGWindowID } == [1, 2, 12])
+    let empty = discovery.cgOnlyWindows(apps: [app], existingWindowIds: [], includeOffSpace: false)
+    precondition(empty.map { $0["windowId"] as? CGWindowID } == [1, 12, 17])
+  }
+
+  private static func checkNestedSurfaces() throws {
+    let nodes = (0...640).map { AXUIElementCreateApplication(pid_t(20_000 + $0)) }
+    let root = nodes[0], popup = nodes[639]
+    let index = Dictionary(uniqueKeysWithValues: nodes.enumerated().map { ($1, $0) })
+    var reads = Set<AXUIElement>()
+    var found = false
+    let complete = try scanNestedSurfaces(
+      windows: [root], statusItems: [], unmatched: [77], deadline: nil,
+      role: { $0 == root ? kAXWindowRole : $0 == popup ? kAXPopoverRole : kAXGroupRole },
+      children: { node in
+        precondition(reads.insert(node).inserted, "Cycle or shared node revisited")
+        let i = index[node]!
+        if i == 0 { return Array(nodes[1...601]) }
+        if i < 601 { return [root] }
+        return [root, nodes[i + 1]]
+      },
+      add: { node, role, owner in
+        precondition(node == popup && role == kAXPopoverRole && owner == root)
+        found = true
+        return 77
+      })
+    precondition(complete && found && reads.count == 639, "Stop at the last unmatched window")
+    let expired = try scanNestedSurfaces(
+      windows: [root], statusItems: [], unmatched: [77], deadline: .now,
+      role: { _ in preconditionFailure("No AX reads after the deadline") },
+      children: { _ in [] }, add: { _, _, _ in nil })
+    precondition(!expired)
+    do {
+      var checks = 0
+      _ = try scanNestedSurfaces(
+        windows: [root], statusItems: [], unmatched: [77], deadline: nil,
+        check: {
+          checks += 1
+          if checks == 3 { throw CancellationError() }
+        },
+        role: { _ in kAXWindowRole }, children: { _ in [root, root] },
+        add: { _, _, _ in nil })
+      preconditionFailure("Cancellation cannot mean there were no popovers")
+    } catch is CancellationError {}
   }
 
   private static func checkListQuery() throws {
@@ -1044,6 +1178,21 @@ import Carbon.HIToolbox
     precondition(installedApplicationURL("Calculat*r") == nil)
   }
 
+  private static func checkLaunchBundles() throws {
+    let a = URL(fileURLWithPath: "/Applications/Fixture.app")
+    let b = URL(fileURLWithPath: "/Other/Fixture.app")
+    let selected = try launchBundleURL([a, a], newInstance: true)
+    precondition(selected == a)
+    expectRPCError(.ambiguousTarget, "A running process is still ambiguous") {
+      _ = try launchBundleURL([a, a], newInstance: false)
+    }
+    for choices: [URL?] in [[a, b], [a, nil], [nil, nil]] {
+      expectRPCError(.ambiguousTarget, "New instances still need a unique application bundle") {
+        _ = try launchBundleURL(choices, newInstance: true)
+      }
+    }
+  }
+
   private static func checkAppFiltersAndLaunches() throws {
     // Two disposable command-line processes provide a real shared name and distinct birth tokens.
     let processes = [Process(), Process()]
@@ -1100,7 +1249,222 @@ import Carbon.HIToolbox
     }
   }
 
+  @MainActor private static func checkBackgroundDrags() async throws {
+    let source = NativeWindow(
+      app: NativeApp(pid: getppid()), birth: try processBirthToken(pid: getppid()),
+      el: AXUIElementCreateApplication(getppid()),
+      id: 7, cg: nil, role: kAXWindowRole, title: nil, document: nil,
+      frame: CGRect(x: 300, y: 500, width: 100, height: 200),
+      minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    let params: Object = [
+      "fromX": 20, "fromY": 30, "toX": 220, "toY": -10,
+      "allowFocus": false, "durationMs": 0, "steps": 2,
+    ]
+    for delivery in [nil, "background"] {
+      var action = params
+      action["delivery"] = delivery
+      let dispatch = ActionDispatch()
+      var points = [CGPoint]()
+      let result = try await pointer(
+        "drag", action, dispatch, dragHit: { _ in preconditionFailure("A tear-off has no pinned destination") },
+        window: source, fromRef: nil, toRef: nil,
+        post: { event, pid in
+          precondition(pid == source.pid && event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
+          points.append(event.location)
+        })
+      precondition(dispatch.sent && result["delivery"] as? String == "background")
+      precondition(result["verified"] as? Bool == false)
+      precondition(points == [
+        CGPoint(x: 320, y: 530), CGPoint(x: 420, y: 510),
+        CGPoint(x: 520, y: 490), CGPoint(x: 520, y: 490),
+      ])
+    }
+
+    let frame = CGRect(x: 410, y: 500, width: 300, height: 200)
+    let receiver = CGEntry(id: 8, pid: getpid(), frame: frame, layer: 0, zOrder: nil, onScreen: true, name: nil)
+    let birth = try processBirthToken(pid: receiver.pid)
+    func receivingWindow(_ entry: CGEntry, birthToken: String) -> NativeWindow {
+      NativeWindow(
+        app: NativeApp(pid: entry.pid), birth: birthToken,
+        el: AXUIElementCreateApplication(entry.pid), id: entry.id, cg: entry,
+        role: kAXWindowRole, title: nil, document: nil, frame: entry.frame,
+        minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    }
+    let destination = receivingWindow(receiver, birthToken: birth)
+    var drop = params
+    drop["toX"] = 210
+    drop["toY"] = 10
+    let end = CGPoint(x: 620, y: 510)
+    var births = [pid_t: String?]()
+    func ref(_ window: NativeWindow) -> StoredElement {
+      StoredElement(el: window.el, role: kAXApplicationRole, enabled: true, secure: false,
+        inWebArea: false, hostPid: window.pid, remoteBirths: &births)
+    }
+    let fromRef = ref(source), toRef = ref(destination)
+    precondition(fromRef.pid == source.pid && toRef.pid == destination.pid && fromRef.pid != toRef.pid)
+    for delivery in [nil, "background"] {
+      drop["delivery"] = delivery
+      var events = [CGEvent]()
+      let result = try await pointer(
+        "drag", drop, ActionDispatch(), dragHit: { point in point == end ? receiver : nil },
+        window: source, fromRef: nil, toRef: nil, toWindow: destination,
+        post: { event, pid in
+          precondition(pid == source.pid)
+          precondition(event.getIntegerValueField(.eventTargetUnixProcessID) == Int64(source.pid))
+          precondition(event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
+          events.append(event)
+        })
+      precondition(result["delivery"] as? String == "background" && result["verified"] as? Bool == false)
+      precondition(events.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseDragged, .leftMouseUp])
+      precondition(events.map(\.location) == [CGPoint(x: 320, y: 530), CGPoint(x: 470, y: 520), end, end])
+
+      // Each AX ref belongs to its own host, not a remote view embedded in the other app.
+      var refs: Object = ["allowFocus": false, "steps": 2, "durationMs": 0]
+      refs["delivery"] = delivery
+      events.removeAll()
+      let byRef = try await pointer(
+        "drag", refs, ActionDispatch(), dragHit: { point in point == end ? receiver : nil },
+        window: source, fromRef: fromRef, toRef: toRef, toWindow: destination,
+        frameOf: { el in
+          el == source.el ? CGRect(x: 310, y: 520, width: 20, height: 20)
+            : CGRect(x: 610, y: 500, width: 20, height: 20)
+        },
+        post: { event, pid in
+          precondition(pid == source.pid)
+          events.append(event)
+        })
+      precondition(byRef["delivery"] as? String == "background")
+      precondition(events.map(\.location) == [CGPoint(x: 320, y: 530), CGPoint(x: 470, y: 520), end, end])
+    }
+
+    // Cancel over another window, both with a pinned drop and with an unclaimed tear-off.
+    for target in [destination, nil] {
+      try await Task {
+        var action = target == nil ? params : drop
+        if target == nil { action["durationMs"] = 10 }
+        let dispatch = ActionDispatch()
+        var events = [CGEvent]()
+        do {
+          _ = try await pointer(
+            "drag", action, dispatch, dragHit: { _ in receiver },
+            window: source, fromRef: nil, toRef: nil, toWindow: target,
+            post: { event, pid in
+              precondition(pid == source.pid && event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
+              events.append(event)
+              if event.type == .leftMouseDragged { withUnsafeCurrentTask { $0?.cancel() } }
+            })
+          preconditionFailure("Drag ignored cancellation")
+        } catch is CancellationError {}
+        precondition(dispatch.sent && events.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseUp])
+        precondition(frame.contains(events[1].location))
+        precondition(events[2].location == CGPoint(x: 320, y: 530), "Cancelled drag released outside the source")
+      }.value
+    }
+
+    // The first motion crosses into the destination, which can move before the final motion.
+    let moved = CGEntry(id: 8, pid: getpid(), frame: frame.offsetBy(dx: 10, dy: 0),
+      layer: 0, zOrder: nil, onScreen: true, name: nil)
+    let covered = CGEntry(id: 9, pid: getpid(), frame: frame, layer: 0, zOrder: nil, onScreen: true, name: nil)
+    enum Obstruction: CaseIterable { case before, strict, noFocus, moved, replaced, movedOnRaise, during }
+    for obstruction in Obstruction.allCases {
+      var action = drop
+      action["allowFocus"] = obstruction != .noFocus
+      action["delivery"] = obstruction == .strict ? "background" : "auto"
+      var hit = obstruction == .during ? receiver : covered
+      var raises = 0
+      var events = [CGEvent]()
+      let dispatch = ActionDispatch()
+      do {
+        let result = try await pointer(
+          "drag", action, dispatch, dragHit: { _ in hit },
+          window: source, fromRef: nil, toRef: nil, toWindow: destination,
+          resolveDrop: { pid, id in
+            precondition(pid == receiver.pid && id == receiver.id)
+            if obstruction == .moved || (obstruction == .movedOnRaise && raises > 0) {
+              return receivingWindow(moved, birthToken: birth)
+            }
+            if obstruction == .replaced { return receivingWindow(receiver, birthToken: "replacement") }
+            return destination
+          },
+          raiseWindow: { window, dispatch in
+            precondition(sameWindow(window, destination) && !dispatch.sent)
+            raises += 1
+            dispatch.sent = true
+            hit = receiver
+          },
+          post: { event, pid in
+            precondition(pid == source.pid)
+            events.append(event)
+            if obstruction == .during && event.type == .leftMouseDragged { hit = covered }
+          })
+        precondition(obstruction == .before && raises == 1 && result["delivery"] as? String == "background")
+        precondition(events.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseDragged, .leftMouseUp])
+        precondition(events.last?.location == end)
+      } catch let error as RPCError {
+        precondition(obstruction != .before && error.code == .targetChanged)
+        precondition(raises == (obstruction == .movedOnRaise ? 1 : 0))
+        if obstruction == .movedOnRaise {
+          precondition(dispatch.sent && events.isEmpty)
+        } else if obstruction == .during {
+          precondition(dispatch.sent && events.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseUp])
+          precondition(events.last?.location == CGPoint(x: 320, y: 530))
+        } else {
+          precondition(!dispatch.sent && events.isEmpty)
+        }
+      }
+    }
+    for initial in [covered, receiver] {
+      var hit = initial
+      let dispatch = ActionDispatch()
+      var events = [CGEvent]()
+      do {
+        _ = try await pointer(
+          "drag", drop, dispatch, dragHit: { _ in hit },
+          window: source, fromRef: nil, toRef: nil, toWindow: destination,
+          post: { event, pid in
+            precondition(pid == source.pid)
+            events.append(event)
+            if event.type == .leftMouseDragged { hit = moved }
+          })
+        preconditionFailure("Dropped onto an obscured or moved destination")
+      } catch let error as RPCError {
+        precondition(error.code == .targetChanged)
+      }
+      if initial.id == covered.id {
+        precondition(!dispatch.sent && events.isEmpty)
+      } else {
+        precondition(dispatch.sent && events.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseUp])
+        precondition(events.last?.location == CGPoint(x: 320, y: 530))
+      }
+    }
+    for window in [source, nil] {
+      var action = params
+      if window != nil { action["delivery"] = "session" }
+      let dispatch = ActionDispatch()
+      do {
+        _ = try await pointer(
+          "drag", action, dispatch, window: window, fromRef: nil, toRef: nil,
+          post: { _, _ in preconditionFailure("Session drag posted without allowFocus") })
+        preconditionFailure("Session drag accepted without allowFocus")
+      } catch let error as RPCError {
+        precondition(error.code == .focusRequired && !dispatch.sent)
+      }
+    }
+  }
+
   @MainActor private static func checkInputRouting() async throws {
+    for (left, right, flag): (Int, Int, CGEventFlags) in [
+      (kVK_Shift, kVK_RightShift, .maskShift), (kVK_Command, kVK_RightCommand, .maskCommand),
+      (kVK_Control, kVK_RightControl, .maskControl), (kVK_Option, kVK_RightOption, .maskAlternate),
+    ] {
+      for code in [left, right] {
+        let (down, up) = try keyboardEvents(CGKeyCode(code), flags: .function)
+        precondition(down.type == .flagsChanged && up.type == .flagsChanged)
+        precondition([down, up].allSatisfy { $0.getIntegerValueField(.keyboardEventKeycode) == code })
+        precondition(down.flags == [.maskSecondaryFn, flag] && up.flags == .maskSecondaryFn,
+          "Modifier \(code) must be present only on key down")
+      }
+    }
     precondition(systemKeyCode(["key": "volume_up"]) != nil)
     precondition(systemKeyCode(["key": "volume_up", "keyCode": 0]) == nil)
     // Without a window, recipient preparation would refuse session input. Invalid
@@ -1145,21 +1509,46 @@ import Carbon.HIToolbox
     var events = [CGEventType]()
     _ = try await pointer(
       "click", ["delivery": "background", "x": 5, "y": 8], ActionDispatch(),
-      window: window, fromRef: nil, toRef: nil
-    ) { event, recipient in
-      precondition(recipient == pid && event.location == CGPoint(x: 305, y: 508))
-      precondition(event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
-      events.append(event.type)
-    }
+      window: window, fromRef: nil, toRef: nil,
+      post: { event, recipient in
+        precondition(recipient == pid && event.location == CGPoint(x: 305, y: 508))
+        precondition(event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
+        events.append(event.type)
+      })
     precondition(events == [.mouseMoved, .leftMouseDown, .leftMouseUp])
     var births = [pid_t: String?]()
-    let noBounds = StoredElement(el: window.el, role: kAXButtonRole, enabled: true, secure: false,
+    let button = StoredElement(el: window.el, role: kAXButtonRole, enabled: true, secure: false,
       inWebArea: false, hostPid: pid, remoteBirths: &births)
+    let clipped = CGRect(x: frame.minX, y: frame.maxY - 5, width: 100, height: 30)
+    var presses = 0
+    func clippedClick(_ input: Object, advertised: Bool) async throws -> Object {
+      try await pointer(
+        "click", input, ActionDispatch(), window: window, fromRef: button, toRef: nil,
+        frameOf: { _ in clipped },
+        pressButton: { el, _ in
+          precondition(el == button.el)
+          if advertised { presses += 1 }
+          return advertised
+        },
+        post: { _, _ in preconditionFailure("Posted a mouse event outside the window") })
+    }
+    let click = try await clippedClick(["allowFocus": false], advertised: true)
+    precondition(click["method"] as? String == kAXPressAction && presses == 1)
+    for (params, advertised): (Object, Bool) in [
+      (["delivery": "background"], true), (["clickCount": 2], true), ([:], false),
+    ] {
+      do {
+        _ = try await clippedClick(params, advertised: advertised)
+        preconditionFailure("Accepted a clipped pointer click")
+      } catch let error as RPCError {
+        precondition(error.code == .invalidArgument && presses == 1)
+      }
+    }
     do {
       _ = try await pointer(
         "click", ["delivery": "background"], ActionDispatch(), window: window,
-        fromRef: noBounds, toRef: nil
-      ) { _, _ in preconditionFailure("Posted a click without a target point") }
+        fromRef: button, toRef: nil,
+        post: { _, _ in preconditionFailure("Posted a click without a target point") })
       preconditionFailure("Missing bounds accepted for pointer delivery")
     } catch let error as RPCError {
       precondition(error.code == .targetChanged && error.message.contains("scroll_to_visible, press, or page_click"))
@@ -2003,6 +2392,13 @@ import Carbon.HIToolbox
     precondition(
       browserWorkBudgetMs(
         prompt: false, requestDeadline: requestWorkDeadline(10_000, now: t0), now: t0) == 9_500)
+    // AESendMessage takes 60 ticks per second; zero would disable its timeout.
+    precondition(browserTimeoutTicks(until: t0 - .milliseconds(1), now: t0) == 1)
+    precondition(browserTimeoutTicks(until: t0 + .milliseconds(1), now: t0) == 1)
+    precondition(browserTimeoutTicks(until: t0 + .milliseconds(999), now: t0) == 59)
+    precondition(browserTimeoutTicks(until: t0 + .milliseconds(1_250), now: t0) == 75)
+    let distant = requestWorkDeadline((1 << 53) - 1, now: t0)!
+    precondition(browserTimeoutTicks(until: distant, now: t0) == 1_106_804_643_822)
     let (expiredResult, expiredSent) = await browserWork(
       requestDeadline: DispatchTime.now() - .milliseconds(10)
     ) { _ in
@@ -2962,7 +3358,8 @@ import Carbon.HIToolbox
     }
     for bad: Any in [
       [], criteria[0], [["column": "Name"]], [["text": "Prod"]], [["column": true, "text": "x"]],
-      [["column": -1, "text": "x"]], [["column": "", "text": "x"]], [["column": 0, "text": ""]],
+      [["column": -1, "text": "x"]], [["column": "", "text": "x"]],
+      [["column": 0, "text": "", "matchMode": "prefix"]], [["column": 1, "text": "", "matchMode": "contains"]],
       [["column": 1, "text": "x", "matchMode": "regex"]],
       [criteria[0], ["column": 0, "text": "x", "role": "AXCell"]],
     ] {

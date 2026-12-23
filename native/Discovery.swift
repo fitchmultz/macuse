@@ -698,17 +698,69 @@ struct ListQuery {
   }
 }
 
+private let surfaceRoles: Set<String> = [kAXWindowRole, kAXSheetRole, kAXPopoverRole]
+
+struct WindowDiscoveryTimeout: LocalizedError {
+  var partial: [NativeWindow] = []
+  var errorDescription: String? { "Window discovery timed out." }
+}
+
+// Popovers can hang from controls deep in the view hierarchy. Scan only while
+// WindowServer still has unaccounted-for windows, without a tree preview limit.
+func scanNestedSurfaces(
+  windows: [AXUIElement], statusItems: [AXUIElement], unmatched: Set<CGWindowID>,
+  deadline: ContinuousClock.Instant?, check: () throws -> Void = Task.checkCancellation,
+  role: (AXUIElement) throws -> String?, children: (AXUIElement) throws -> [AXUIElement],
+  add: (AXUIElement, String, AXUIElement?) throws -> CGWindowID?
+) throws -> Bool {
+  let deadline = deadline ?? .now + .milliseconds(AXWalkDefaults.observeScanBudgetMs)
+  var remaining = unmatched
+  let skipRoles: Set<String> = ["AXWebArea", kAXMenuBarRole, kAXTableRole, kAXOutlineRole]
+  var visited = Set<AXUIElement>()
+  var queue: [(AXUIElement, AXUIElement?)] = []
+  for window in windows where visited.insert(window).inserted { queue.append((window, window)) }
+  for item in statusItems where visited.insert(item).inserted { queue.append((item, nil)) }
+  let roots = queue.count
+  var head = 0
+  while head < queue.count && !remaining.isEmpty {
+    try check()
+    guard ContinuousClock.now < deadline else { return false }
+    let (node, owner) = queue[head]
+    head += 1
+    let nodeRole = try role(node)
+    if head > roots, let nodeRole {
+      if surfaceRoles.contains(nodeRole), let id = try add(node, nodeRole, owner) {
+        remaining.remove(id)
+        if remaining.isEmpty { return true }
+      }
+      if skipRoles.contains(nodeRole) { continue }
+    }
+    let nextOwner = nodeRole == kAXWindowRole ? node : owner
+    for child in try children(node) {
+      try check()
+      guard ContinuousClock.now < deadline else { return false }
+      if visited.insert(child).inserted { queue.append((child, nextOwner)) }
+    }
+  }
+  return true
+}
+
 /// Per-request inventory. AX work never runs while the inventory lock is held.
 final class Discovery {
   private let lock = NSLock()
   private var inventory: [CGEntry]?
   private var applications: [NativeApp]?
   private var activeDisplays: [ActiveDisplay]?
+  private let deadline: ContinuousClock.Instant?
 
-  init(inventory: [CGEntry]? = nil, displays: [ActiveDisplay]? = nil, applications: [NativeApp]? = nil) {
+  init(
+    inventory: [CGEntry]? = nil, displays: [ActiveDisplay]? = nil, applications: [NativeApp]? = nil,
+    deadline: ContinuousClock.Instant? = nil
+  ) {
     self.inventory = inventory
     self.activeDisplays = displays
     self.applications = applications
+    self.deadline = deadline
   }
 
   var displays: [ActiveDisplay] {
@@ -802,8 +854,13 @@ final class Discovery {
   func windows(for targets: [NativeApp], includeOffSpace: Bool = false, targeted: Bool = false)
     -> [Result<[NativeWindow], Error>]
   {
+    let cancelled = AXWorker.cancellationCheck
     func inventory(_ app: NativeApp) -> Result<[NativeWindow], Error> {
-      Result { try windows(app, retained: includeOffSpace ? .listing : nil, targeted: targeted) }
+      Result {
+        try windows(app, retained: includeOffSpace ? .listing : nil, targeted: targeted) {
+          if cancelled() { throw CancellationError() }
+        }
+      }
     }
     guard targets.count > 1 else { return targets.map(inventory) }
     let cgPids = Set(cg.map(\.pid))
@@ -823,18 +880,21 @@ final class Discovery {
 
   func windows(
     _ app: NativeApp, pinned: CGEntry? = nil, retained: WindowHandles.Lookup? = nil, targeted: Bool = true,
-    check: () throws -> Void = Task.checkCancellation
+    check checkCancellation: () throws -> Void = Task.checkCancellation
   ) throws
     -> [NativeWindow]
   {
-    // Dispatch workers can supply a cancellation/deadline check for each blocking read.
+    func check() throws {
+      try checkCancellation()
+      if let deadline, ContinuousClock.now >= deadline {
+        throw WindowDiscoveryTimeout()
+      }
+    }
     func checked<T>(_ read: @autoclosure () -> T) throws -> T {
       try check()
       return read()
     }
-    // Align fallback surface scan bounds with Tree.walk's documented defaults (maxDepth: 24, maxElements: 600).
-    let maxBfsDepth = 24
-    let maxBfsNodes = 600
+    try check()
     let pid = app.processIdentifier
     let a = appAX(pid)
     let birth = try processBirthToken(pid: pid)
@@ -846,7 +906,6 @@ final class Discovery {
       guard rc == .success, let items = raw as? [AXUIElement] else { return [] }
       return items
     }
-    let surfaceRoles: Set<String> = [kAXWindowRole, kAXSheetRole, kAXPopoverRole]
     let childSurfaceRoles: Set<String> = [kAXSheetRole, kAXPopoverRole]
     let extrasChildRoles: Set<String> = [kAXWindowRole, kAXPopoverRole]
 
@@ -953,45 +1012,27 @@ final class Discovery {
     ).subtracting(knownIds)
 
     if let pinned { unmatchedCG.formIntersection([pinned.id]) }
+    var complete = true
     if !unmatchedCG.isEmpty {
-      let skipRoles: Set<String> = ["AXWebArea", kAXMenuBarRole, kAXTableRole, kAXOutlineRole]
-      var visited = Set<AXUIElement>()
-      var queue: [(el: AXUIElement, depth: Int, ownerWindow: AXUIElement?)] = []
-      for win in topWindows where visited.insert(win).inserted {
-        queue.append((win, 0, win))
-      }
-      for item in statusItems where visited.insert(item).inserted {
-        queue.append((item, 0, nil))
-      }
-      var head = 0
-      while head < queue.count && !unmatchedCG.isEmpty {
-        let (node, depth, ownerWindow) = queue[head]
-        head += 1
-        let nodeRole = try indices[node].flatMap { candidates[$0].role }
-          ?? checked(ax(node, kAXRoleAttribute)) as? String
-        if depth > 0 {
-          if let nodeRole, surfaceRoles.contains(nodeRole) {
-            try addCandidate(node, role: nodeRole, parentEl: ownerWindow)
-            if let idx = indices[node], let wid = candidates[idx].id {
-              unmatchedCG.remove(wid)
-              if unmatchedCG.isEmpty { break }
-            }
+      complete = try scanNestedSurfaces(
+        windows: topWindows, statusItems: statusItems, unmatched: unmatchedCG,
+        deadline: deadline, check: checkCancellation,
+        role: { node in
+          try indices[node].flatMap { candidates[$0].role }
+            ?? checked(ax(node, kAXRoleAttribute)) as? String
+        },
+        children: { node in
+          var children = try readOptionalList(node, kAXChildrenAttribute)
+          if let index = indices[node], candidates[index].role == kAXWindowRole {
+            children += try readOptionalList(node, "AXSheets")
           }
-          if let nodeRole, skipRoles.contains(nodeRole) { continue }
-        }
-        if depth >= maxBfsDepth { continue }
-        let nextOwner = nodeRole == kAXWindowRole ? node : ownerWindow
-        var nextChildren = try readOptionalList(node, kAXChildrenAttribute)
-        if nodeRole == kAXWindowRole {
-          nextChildren += try readOptionalList(node, "AXSheets")
-        }
-        for child in nextChildren {
-          if visited.count >= maxBfsNodes { break }
-          if visited.insert(child).inserted {
-            queue.append((child, depth + 1, nextOwner))
-          }
-        }
-      }
+          return children
+        },
+        add: { node, role, owner in
+          try addCandidate(node, role: role, parentEl: owner)
+          return try lookup(node)
+        })
+      try check()
     }
 
     let knownWindows = candidates.filter { $0.role == kAXWindowRole }.map(\.el)
@@ -1099,6 +1140,9 @@ final class Discovery {
         results.append(window)
       }
     }
+    // Listing can show already discovered windows, but selection cannot infer
+    // uniqueness or absence from a partial scan.
+    guard complete else { throw WindowDiscoveryTimeout(partial: results) }
     return results
   }
   func dockApp() throws -> NativeApp {
@@ -1142,10 +1186,8 @@ final class Discovery {
     return targets
   }
   func cgOnlyWindows(
-    apps: [NativeApp], existingWindowIds: Set<CGWindowID>, includeOffSpace: Bool,
-    unavailablePids: Set<pid_t>
+    apps: [NativeApp], existingWindowIds: Set<CGWindowID>, includeOffSpace: Bool
   ) -> [Object] {
-    guard includeOffSpace || !unavailablePids.isEmpty else { return [] }
     let appsByPid = Dictionary(
       apps.map { ($0.processIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
     let cachedDisplays = self.displays
@@ -1159,9 +1201,9 @@ final class Discovery {
         entry.alpha > 0,
         let app = appsByPid[entry.pid]
       else { continue }
-      if entry.onScreen {
-        guard unavailablePids.contains(entry.pid) else { continue }
-      } else {
+      // AXWindows may omit a visible window even when the rest of the app is accessible.
+      // Keep the stricter opt-in filter for ordered-out windows and backing stores.
+      if !entry.onScreen {
         guard includeOffSpace, (entry.storeType ?? 0) != 0, entry.windowTitle != nil else { continue }
       }
       let birth: String?

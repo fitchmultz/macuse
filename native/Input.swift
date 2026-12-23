@@ -1093,6 +1093,8 @@ private let namedKeys: [String: Int] = [
 private let modifierKeys: [(Int, NSEvent.ModifierFlags)] = [
   (kVK_Command, .command), (kVK_Option, .option), (kVK_Control, .control),
   (kVK_Shift, .shift), (kVK_Function, .function), (kVK_CapsLock, .capsLock),
+  (kVK_RightCommand, .command), (kVK_RightOption, .option),
+  (kVK_RightControl, .control), (kVK_RightShift, .shift),
 ]
 private let systemKeys: [String: Int32] = [
   "volume_up": NX_KEYTYPE_SOUND_UP, "volume_down": NX_KEYTYPE_SOUND_DOWN,
@@ -1196,6 +1198,27 @@ private enum KeyboardInput {
   }
 }
 
+func keyboardEvents(
+  _ code: CGKeyCode, flags: NSEvent.ModifierFlags, text: Character? = nil
+) throws -> (down: CGEvent, up: CGEvent) {
+  guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+    let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
+  else { throw RPCError(.actionFailed, "Cannot construct key event.") }
+  let modifier = modifierKeys.first { $0.0 == Int(code) }?.1 ?? []
+  if !modifier.isEmpty {
+    down.type = .flagsChanged
+    up.type = .flagsChanged
+  }
+  down.flags = CGEventFlags(rawValue: UInt64(flags.union(modifier).rawValue))
+  up.flags = CGEventFlags(rawValue: UInt64(flags.subtracting(modifier).rawValue))
+  if let text {
+    let units = Array(text.utf16)
+    down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+    up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+  }
+  return (down, up)
+}
+
 @MainActor private struct KeyboardTarget {
   let pid: pid_t?
   let checkFocus: () throws -> Void
@@ -1216,21 +1239,7 @@ private enum KeyboardInput {
     _ code: CGKeyCode, _ dispatch: ActionDispatch, flags: NSEvent.ModifierFlags = [],
     text: Character? = nil, duration: Int = 0
   ) async throws {
-    guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
-      let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
-    else { throw RPCError(.actionFailed, "Cannot construct key event.") }
-    let modifier = modifierKeys.first { $0.0 == Int(code) }?.1 ?? []
-    if !modifier.isEmpty {
-      down.type = .flagsChanged
-      up.type = .flagsChanged
-    }
-    down.flags = CGEventFlags(rawValue: UInt64(flags.union(modifier).rawValue))
-    up.flags = CGEventFlags(rawValue: UInt64(flags.subtracting(modifier).rawValue))
-    if let text {
-      let units = Array(text.utf16)
-      down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-      up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-    }
+    let (down, up) = try keyboardEvents(code, flags: flags, text: text)
     try await send(down, up, dispatch, duration: duration)
   }
 
@@ -1442,11 +1451,12 @@ private struct PointerTarget {
 }
 
 private func pointerPoint(
-  _ p: Object, prefix: String, ref: StoredElement?, window: NativeWindow?, allowOutside: Bool
+  _ p: Object, prefix: String, ref: StoredElement?, window: NativeWindow?,
+  frameOf: (AXUIElement) -> CGRect?
 ) throws -> CGPoint? {
   let point: CGPoint
   if let ref {
-    guard let rect = axFrame(ref.el), !rect.isEmpty else { return nil }
+    guard let rect = frameOf(ref.el), !rect.isEmpty else { return nil }
     point = CGPoint(x: rect.midX, y: rect.midY)
   } else {
     var origin = CGPoint.zero
@@ -1465,9 +1475,6 @@ private func pointerPoint(
     point = try CGPoint(
       x: origin.x + p.number(prefix.isEmpty ? "x" : prefix + "X"),
       y: origin.y + p.number(prefix.isEmpty ? "y" : prefix + "Y"))
-  }
-  if !allowOutside, let frame = window?.frame, !frame.contains(point) {
-    throw RPCError(.invalidArgument, "Pointer point is outside target window.")
   }
   return point
 }
@@ -1488,18 +1495,40 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
   return isDescendant(hit, of: window.el)
 }
 
+@MainActor private func dragWindow(at point: CGPoint) -> CGEntry? {
+  // AppKit hit testing skips mouse-transparent windows such as the drag image.
+  let screen = CGPoint(x: point.x, y: CGDisplayBounds(CGMainDisplayID()).height - point.y)
+  let number = NSWindow.windowNumber(at: screen, belowWindowWithWindowNumber: 0)
+  guard number > 0, let id = CGWindowID(exactly: number) else { return nil }
+  return CGEntry.pinned(id)
+}
+
 @MainActor func pointer(
-  _ action: String, _ p: Object, _ dispatch: ActionDispatch, window: NativeWindow?,
+  _ action: String, _ p: Object, _ dispatch: ActionDispatch,
+  dragHit: @MainActor (CGPoint) -> CGEntry? = dragWindow(at:), window: NativeWindow?,
   fromRef: StoredElement?, toRef: StoredElement?, toWindow: NativeWindow? = nil, menuBar: Bool = false,
   visual: VisualPointer? = nil, liveDrag: ResolvedDrag? = nil,
+  frameOf: (AXUIElement) -> CGRect? = axFrame,
+  resolveDrop: @MainActor (pid_t, CGWindowID) async throws -> NativeWindow = { pid, id in
+    try await AXWorker.run { try Discovery().resolveWindow(["pid": pid, "windowId": id]) }
+  },
+  raiseWindow: @MainActor (NativeWindow, ActionDispatch) async throws -> Void = {
+    try await focusWindow($0, $1, raise: true)
+  },
+  pressButton: (AXUIElement, ActionDispatch) throws -> Bool = { el, dispatch in
+    guard actionNames(el).contains(kAXPressAction) else { return false }
+    try dispatch.performAX(el, kAXPressAction)
+    return true
+  },
   post: (CGEvent, pid_t?) -> Void = postInput
 ) async throws -> Object {
   let dragging = action == "drag"
   let from = try pointerPoint(
-    p, prefix: dragging ? "from" : "", ref: fromRef, window: window, allowOutside: false)
+    p, prefix: dragging ? "from" : "", ref: fromRef, window: window, frameOf: frameOf)
+  let sourceOutside = from.map { window?.frame?.contains($0) == false } ?? false
   let allowOutside = liveDrag.map { !$0.explicitDestination && $0.to.selector == nil } ?? (toWindow == nil)
   let to = try dragging
-    ? pointerPoint(p, prefix: "to", ref: toRef, window: toWindow ?? window, allowOutside: allowOutside)
+    ? pointerPoint(p, prefix: "to", ref: toRef, window: toWindow ?? window, frameOf: frameOf)
     : from
   let delivery = try InputDelivery(p)
   func remote() -> Bool {
@@ -1508,7 +1537,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
       return true
     }
     guard let toRef else { return false }
-    return remoteHostPID(for: window, element: toRef.el, checkFocusedElement: false) != nil
+    return remoteHostPID(for: toWindow ?? window, element: toRef.el, checkFocusedElement: false) != nil
   }
   let allow = try p.flag("allowFocus", true)
   let flags = try modifiers(p)
@@ -1530,22 +1559,23 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     p["x"] == nil, p["y"] == nil, let window, !menuBar, let ref = fromRef, ref.role == kAXButtonRole,
     // Resolution rejected disabled buttons and permits false → true. Only unknown remains to exclude.
     ref.enabled != nil,
-    from == nil || NSWorkspace.shared.frontmostApplication?.processIdentifier != window.pid
+    from == nil || sourceOutside || NSWorkspace.shared.frontmostApplication?.processIdentifier != window.pid
       || !hasKeyFocus(window, in: appAX(window.pid)),
-    actionNames(ref.el).contains(kAXPressAction)
+    try pressButton(ref.el, dispatch)
   {
-    try dispatch.performAX(ref.el, kAXPressAction)
     return ["verified": false, "delivery": "background", "method": kAXPressAction]
   }
   guard let from, let to else {
     throw RPCError(.targetChanged,
       "Referenced element has no bounds. Use scroll_to_visible, press, or page_click.")
   }
+  if sourceOutside || (!allowOutside && (toWindow ?? window)?.frame?.contains(to) == false) {
+    throw RPCError(.invalidArgument, "Pointer point is outside target window.")
+  }
   let local = window.flatMap(PointerTarget.init)
-  let crossWindow = dragging && (toWindow.map { $0.id != window?.id } == true
-    || window?.frame?.contains(to) == false)
+  // The source tracks the entire drag, even when its screen coordinates leave the window.
   let session = try delivery.session(
-    required: local == nil || crossWindow || (delivery != .session && remote()), allowFocus: allow)
+    required: local == nil || (delivery != .session && remote()), allowFocus: allow)
   let target = session ? nil : local
   let result: Object = ["verified": false, "delivery": session ? "session" : "background"]
   if let window, !allow,
@@ -1559,6 +1589,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
   let destination = allowOutside
     ? (toWindow ?? window).flatMap { $0.frame?.contains(to) == true ? $0 : nil }
     : toWindow
+  let backgroundCrossing = !session && dragging && destination?.id != window?.id
   func validateTargets() async throws {
     if let visual {
       try dispatch.checkBeforeInput()
@@ -1569,15 +1600,38 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
       try await AXWorker.run { try liveDrag.validate(from: from, to: to) }
     }
   }
+  func ensureBackgroundDrop() async throws {
+    guard backgroundCrossing, let destination else { return }
+    var hit = dragHit(to)
+    if !dispatch.sent, delivery == .auto, allow, let id = destination.id, hit?.id != id {
+      // Only an obstruction can be fixed by raising. Never follow a moved or replaced window.
+      func checkPin() async throws {
+        let live = try await resolveDrop(destination.pid, id)
+        guard sameOCRWindow(live, destination) else {
+          throw RPCError(.targetChanged, "Drag destination changed before input.")
+        }
+      }
+      try await checkPin()
+      try await raiseWindow(destination, dispatch)
+      try await validateTargets()
+      try await checkPin()
+      hit = dragHit(to)
+    }
+    guard let hit, hit.onScreen, hit.id == destination.id, hit.pid == destination.pid,
+      hit.frame == (destination.cg?.frame ?? destination.frame),
+      (try? processBirthToken(pid: hit.pid)) == destination.birth
+    else { throw RPCError(.targetChanged, "Drag destination changed or is obscured.") }
+  }
   func preparePointer() async throws {
     // Raising a window can move a control, replace a sheet or navigate.
     try await validateTargets()
+    try await ensureBackgroundDrop()
     guard session, window != nil || destination != nil else { return }
     var windows = CGEntry.inventory(onlyOnScreen: true)
     func ensureVisible(_ point: CGPoint, _ w: NativeWindow) async throws {
       if sessionPointVisible(point, in: w, windows: windows) { return }
       guard allow else { throw RPCError(.focusRequired, "Target window is obscured.") }
-      try await focusWindow(w, dispatch, raise: true)
+      try await raiseWindow(w, dispatch)
       try await validateTargets()
       windows = CGEntry.inventory(onlyOnScreen: true)
       guard sessionPointVisible(point, in: w, windows: windows), axFrame(w.el) == w.frame else {
@@ -1649,7 +1703,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
       ? mouse(.mouseMoved, from, 0) : nil
     let start = try mouse(down, from, n)
     let end = try mouse(up, to, n)
-    var last = from
+    var release = from
     try dispatch.checkBeforeInput()
     // Session delivery can already have raised a window, but the drag hasn't begun.
     if let liveDrag, ContinuousClock.now >= liveDrag.deadline {
@@ -1659,15 +1713,17 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     send(start, at: from)
     defer {
       end.timestamp = DispatchTime.now().uptimeNanoseconds
-      send(end, at: last)
+      send(end, at: release)
     }
     if dragging {
+      var last = from
       let began = ContinuousClock.now
       for i in 1...steps {
         let t = Double(i) / Double(steps)
         if duration > 0 {
           try await Task.sleep(until: began + .milliseconds(Double(duration) * t), clock: .continuous)
         }
+        if i == steps { try await ensureBackgroundDrop() }
         if session, i == steps, let destination,
           !sessionPointVisible(to, in: destination, windows: CGEntry.inventory(onlyOnScreen: true))
         {
@@ -1680,6 +1736,8 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
         try Task.checkCancellation()
         send(event, at: point)
         last = point
+        // Never release a cancelled background drag over an unchecked intermediate window.
+        if !backgroundCrossing || i == steps { release = point }
       }
     } else if duration > 0 {
       try await delay(ms: duration)
@@ -1698,16 +1756,27 @@ private func isApplicationPath(_ selector: String) -> Bool {
   selector.contains("/") || selector.hasPrefix("~")
 }
 
-func applicationURL(_ selector: String, cwd: String? = nil) throws -> URL {
+func launchBundleURL(
+  _ urls: [URL?], newInstance: Bool, candidates: @autoclosure () -> [Object] = []
+) throws -> URL? {
+  guard urls.count > 1 else { return urls.first ?? nil }
+  // A new instance targets an installation, not any of its running processes.
+  if newInstance, let first = urls[0], urls.dropFirst().allSatisfy({ $0 == first }) {
+    return first
+  }
+  throw RPCError(.ambiguousTarget, "Multiple applications match. Specify the application path.", candidates())
+}
+
+func applicationURL(_ selector: String, cwd: String? = nil, newInstance: Bool = false) throws -> URL {
   var url: URL?
   if isApplicationPath(selector) {
     url = try localPath(selector, cwd: cwd)
   } else {
-    do { url = try Discovery().resolveApp(["app": selector]).bundleURL } catch let e as RPCError
-      where e.code == .targetNotFound
-    {
-      url = installedApplicationURL(selector)
-    }
+    let discovery = Discovery()
+    let matches = try discovery.listApps(["app": selector])
+    url = matches.isEmpty ? installedApplicationURL(selector)
+      : try launchBundleURL(matches.map(\.bundleURL), newInstance: newInstance,
+        candidates: matches.map(discovery.appCandidate))
   }
   guard let url, url.pathExtension == "app", Bundle(url: url)?.executableURL != nil else {
     throw RPCError(.targetNotFound, "Cannot resolve application bundle.")
@@ -1727,7 +1796,8 @@ func launchConfiguration(_ p: Object) throws -> NSWorkspace.OpenConfiguration {
 
 private func launch(_ p: Object, _ dispatch: ActionDispatch) async throws -> Object {
   let config = try launchConfiguration(p)
-  let url = try applicationURL(p.string("app"), cwd: p["cwd"] as? String)
+  let url = try applicationURL(p.string("app"), cwd: p["cwd"] as? String,
+    newInstance: config.createsNewApplicationInstance)
   dispatch.sent = true
   let running = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
   return [
@@ -1947,7 +2017,7 @@ enum GlobalAction: String {
     switch self {
     case .launchApp: return try await launch(p, evidence)
     case .sleep:
-      try await delay(ms: min(60_000, max(0, try p.integer("ms"))))
+      try await delay(ms: p.milliseconds("ms"))
       return [:]
     case .appActivate, .appHide, .appUnhide, .appQuit:
       let app = try Discovery().resolveApp(p)
@@ -2014,8 +2084,8 @@ enum GlobalAction: String {
   }
 }
 
-private func actionURL(_ p: Object) throws -> URL {
-  guard let url = try URL(string: p.string("url"), encodingInvalidCharacters: false),
+func actionURL(_ p: Object) throws -> URL {
+  guard let url = try parseInternationalURL(p.string("url")),
     let scheme = url.scheme?.lowercased(),
     !["http", "https"].contains(scheme) || url.host?.isEmpty == false
   else { throw RPCError(.invalidArgument, "Expected an absolute URL.") }
@@ -2132,7 +2202,7 @@ private func resolveSelectedRows(
   if let w, liveMatch == nil { try prior?.validate(w) }
   let snapshotReference: @Sendable (String) throws -> StoredElement = { key in
     guard let prior, let w else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }
-    return try prior.resolve(p.string(key), w, enabledRequired: requiresEnabledElement(kind))
+    return try prior.resolve(p.string(key), w, access: ElementAccess(kind))
   }
   func reference(_ key: String) throws -> StoredElement {
     if case .element(let liveElement) = liveMatch {
@@ -2292,7 +2362,7 @@ private func resolveSelectedRows(
           w.document == nil || current.document == w.document
         else { throw RPCError(.targetChanged, "Window or document changed while resolving rows.") }
         try WindowSnapshot.validateElement(
-          tableRef, current, menuBar: prior?.menuBar, enabledRequired: true, selector: selector,
+          tableRef, current, menuBar: prior?.menuBar, selector: selector,
           deadline: browserScanDeadline(from: requestDeadline))
       }
       return selection

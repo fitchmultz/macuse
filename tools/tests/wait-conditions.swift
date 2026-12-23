@@ -7,8 +7,16 @@ import AppKit
 }
 
 enum WaitConditionsTest {
+  private static func waitElement(_ el: AXUIElement, _ role: String) -> WaitElement {
+    var births = [pid_t: String?]()
+    return .window(StoredElement(
+      el: el, role: role, enabled: true, secure: false, inWebArea: false,
+      hostPid: axPid(el) ?? 0, remoteBirths: &births))
+  }
+
   @MainActor static func run() async throws {
     try checkWindowTitleAndURLPredicates()
+    try checkInternationalURLs()
     try checkBrowserActiveURL()
     try checkAnyOfParsingAndValidation()
     try checkOCRConditions()
@@ -16,10 +24,11 @@ enum WaitConditionsTest {
     try await checkOCRWaits()
     try await checkMixedOCRWaits()
     try checkScopedElements()
+    try await checkWaitWinnerRefs()
     try await checkUIChanged()
     try await checkWindowReadiness()
     try await checkRefAbsence()
-    try checkScopedMenuRefAbsence()
+    try checkScopedMenuRefs()
     try await checkWindowTitleSelection()
     try await checkWaitSteps()
     try await checkClipboardWaits()
@@ -318,10 +327,23 @@ enum WaitConditionsTest {
       space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     let raster = ScreenshotRaster(
       image: bitmap.makeImage()!, logicalRect: CGRect(origin: .zero, size: window.frame!.size))
+    let visualOrClosed: Object = [
+      "pid": window.pid, "condition": ["kind": "anyOf", "conditions": [present, ["kind": "window_absent"]]],
+      "ocr": true, "saveImagePath": "error.png", "showsCursor": true,
+    ]
+    let closed = try await waitFor(
+      visualOrClosed, store, barrier: RPCQueue.Barrier(),
+      readOCR: { _, _ in preconditionFailure("Cannot capture an absent window") },
+      resolveWindow: { _, _, _ in throw RPCError(.targetNotFound, "Closed") })
+    precondition(closed["matchedIndex"] as? Int == 1 && closed["screenshot"] == nil)
+    precondition((closed["matchedCondition"] as? Object)?["kind"] as? String == "window_absent")
     let full = try await waitFor(
-      ["windowId": 7, "condition": present, "ocr": true],
-      store, barrier: RPCQueue.Barrier(), readOCR: { _, _ in OCRPage(lines: after, raster: raster) },
+      visualOrClosed, store, barrier: RPCQueue.Barrier(), readOCR: { _, options in
+        precondition(options["showsCursor"] as? Bool == true && options["screenshot"] as? Bool == true)
+        return OCRPage(lines: after, raster: raster)
+      },
       resolveWindow: { _, _, _ in window })
+    precondition(full["matchedIndex"] as? Int == 0)
     let observation = full["observation"] as? Object
     precondition((full["screenshot"] as? Object)?["width"] as? Int == 400)
     precondition((observation?["ocr"] as? [Object])?.count == after.count)
@@ -415,7 +437,8 @@ enum WaitConditionsTest {
           var hits = [Int: WaitMatch]()
           if let axHit {
             precondition(entries.contains { $0.index == axHit })
-            hits[axHit] = WaitMatch(fields: ["role": "AXButton"], el: window.el)
+            hits[axHit] = WaitMatch(
+              fields: ["role": "AXButton"], element: waitElement(window.el, kAXButtonRole))
           }
           return MultiWaitResult(
             matches: hits, eliminated: [], truncated: false, truncatedReasons: [], visitedCount: 3,
@@ -639,6 +662,84 @@ enum WaitConditionsTest {
     }
   }
 
+  @MainActor static func checkWaitWinnerRefs() async throws {
+    let pid = Int32.max
+    let window = NativeWindow(
+      app: NativeApp(pid: pid), birth: "fixture", el: AXUIElementCreateApplication(pid - 1),
+      id: 7, cg: nil, role: kAXWindowRole, title: nil, document: nil, frame: nil, minimized: false,
+      focused: false, main: true, parentWindowId: nil, parentEl: nil)
+    let store = SnapshotStore()
+    let condition = try ParsedWaitCondition([
+      "kind": "element_present", "role": kAXButtonRole, "title": "Run",
+    ])
+    let branches = condition.branches.map { ResolvedWaitBranch(parsed: $0, expected: nil) }
+    let preview = try AXProjection([:])
+    let search = try AXProjection(["compact": false], defaultFilteredDepth: true)
+    func check(depth: Int, count: Int, reason: TruncationReason?, includeAx: Bool = true) async throws {
+      let button = AXUIElementCreateApplication(pid)
+      let nodes = (1..<count).map { AXUIElementCreateApplication(pid - pid_t($0)) } + [button]
+      var attrs = [AXUIElement: AXBatch]()
+      for (index, node) in nodes.enumerated() {
+        let children: [AXUIElement] = index >= depth ? []
+          : index == depth - 1 ? Array(nodes[depth...]) : [nodes[index + 1]]
+        let role = node == button ? kAXButtonRole : (index == 1 && depth > 1 ? "AXWebArea" : kAXGroupRole)
+        var batch = AXBatch(node, [])
+        batch.merge(AXBatch.identity + [kAXChildrenAttribute] + AXBatch.labels
+          + [kAXValueAttribute, kAXFocusedAttribute], [
+            role as CFString, NSNull(), children as CFArray,
+            (node == button ? "Run" : "Group") as CFString, NSNull(), NSNull(), NSNull(),
+            kCFBooleanTrue!, NSNull(), kCFBooleanFalse!,
+          ])
+        attrs[node] = batch
+      }
+      var target: Object = ["windowId": 7, "includeAx": includeAx]
+      var state = WindowWaitState()
+      var probe = try await windowWaitProbe(
+        target: &target, branches: branches, state: &state, deadline: nil,
+        resolveWindow: { _, _, _ in window }, scanTree: { predicates, _, _, _ in
+          var tree = Tree(projection: search, focused: nil, menu: false, renderLines: false,
+            markWindow: nil, hostPid: window.pid, waitPredicates: predicates)
+          tree.cachedPrefix = attrs
+          tree.waitPrefix = [:]
+          tree.walk(window.el, depth: 0, indent: 0, web: false)
+          return tree.multiWaitResult()
+        })
+      precondition(probe.matched)
+      if !includeAx {
+        precondition(probe.postMatch == nil && probe.observation["snapshotId"] == nil)
+        precondition((probe.observation["element"] as? Object)?["ref"] == nil)
+        return
+      }
+      guard case .window(_, _, _, let element) = probe.postMatch else {
+        throw RPCError(.actionFailed, "Missing matched window")
+      }
+      var tree = Tree(projection: preview, focused: nil, menu: false, renderLines: false,
+        markWindow: nil, hostPid: window.pid)
+      tree.cachedPrefix = probe.waitPrefix!
+      tree.walk(window.el, depth: 0, indent: 0, web: false)
+      precondition(tree.truncatedReasons == [reason].compactMap { $0 })
+      let pending = windowObservation(
+        window, wid: 7, tree: tree, menuRoot: nil, entry: nil, baseline: nil)
+      try probe.attach(pending, element: element, store: store)
+      let snapshot = try store.get(probe.observation.string("snapshotId")).requireWindow()
+      let returned = probe.observation["element"] as! Object
+      precondition(returned["title"] as? String == "Run")
+      guard let ref = returned["ref"] as? String, let stored = snapshot.elements[ref], stored.el == button else {
+        throw RPCError(.actionFailed, "Winner missing from snapshot at depth \(depth), count \(count)")
+      }
+      try stored.validateState(attrs[button]!, hostPid: snapshot.pid, access: .requireEnabled)
+      precondition(stored.inWebArea == (depth > 1))
+      precondition(snapshot.records.count == tree.records.count)
+      precondition(snapshot.elements.count == tree.records.count + (reason == nil ? 0 : 1))
+      precondition(tree.records.allSatisfy { snapshot.elements[$0.ref]?.el == $0.stored.el })
+    }
+    try await check(depth: preview.maxDepth, count: preview.maxDepth + 1, reason: nil)
+    try await check(depth: preview.maxDepth + 1, count: preview.maxDepth + 2, reason: .maxDepth)
+    try await check(depth: 1, count: preview.maxElements, reason: nil)
+    try await check(depth: 1, count: preview.maxElements + 1, reason: .maxElements)
+    try await check(depth: 1, count: 2, reason: nil, includeAx: false)
+  }
+
   private static func checkScopedElements() throws {
     let root = AXUIElementCreateApplication(0)
     let production = AXUIElementCreateApplication(1), staging = AXUIElementCreateApplication(2)
@@ -831,6 +932,31 @@ enum WaitConditionsTest {
       { _ = try WaitPredicate([:], kind: "document_contains") }, "document_contains missing text")
   }
 
+  static func checkInternationalURLs() throws {
+    let scan = BrowserScan(maxDepth: 1)
+    for (raw, expected) in [
+      ("https://bücher.example/", "https://xn--bcher-kva.example/"),
+      ("https://example.org/café?q=東京", "https://example.org/caf%C3%A9?q=%E6%9D%B1%E4%BA%AC"),
+      ("https://bücher.example/é%2F?q=%20ñ#é", "https://xn--bcher-kva.example/%C3%A9%2F?q=%20%C3%B1#%C3%A9"),
+      ("file:///tmp/résumé.html", "file:///tmp/r%C3%A9sum%C3%A9.html"),
+      ("custom:already%20encoded", "custom:already%20encoded"),
+    ] {
+      let action = try actionURL(["url": raw])
+      precondition(action.absoluteString == expected, "Unexpected action URL for \(raw)")
+      let metadata = scan.resolveURL(document: raw)
+      precondition(metadata.url == expected && metadata.source == "AXDocument", "Unexpected AX URL for \(raw)")
+    }
+    for raw in [
+      "/café", "https:///café", "https://bücher.example/a b", "https://example.org/é\u{a0}",
+      "https://example.org/é\n", "https://example.org/é\u{80}", "https://example.org/é%xx",
+      "https://example.org/é]", "https://example.org/bad%", "https://exa\u{200b}mple.org/",
+      "https://bücher.example:bad/",
+    ] {
+      expectInvalidArg({ _ = try actionURL(["url": raw]) }, "Invalid action URL \(raw.debugDescription)")
+      precondition(scan.resolveURL(document: raw).url == nil, "Invalid AX URL \(raw.debugDescription)")
+    }
+  }
+
   private static func checkBrowserActiveURL() throws {
     let dummyEl = AXUIElementCreateApplication(0)
     let birth = try processBirthToken(pid: getpid())
@@ -892,7 +1018,7 @@ enum WaitConditionsTest {
   }
 
   private static func checkAnyOfParsingAndValidation() throws {
-    // Valid 2-branch and 10-branch anyOf.
+    // Accept two or more leaves.
     let twoBranch = try ParsedWaitCondition([
       "kind": "anyOf",
       "conditions": [
@@ -901,16 +1027,16 @@ enum WaitConditionsTest {
       ],
     ])
     precondition(twoBranch.isAnyOf && twoBranch.branches.count == 2)
-    precondition(!twoBranch.containsWindowAbsent && !twoBranch.allElementKinds)
+    precondition(!twoBranch.allElementKinds)
 
-    let tenLeaves: [Object] = (0..<10).map { i in
+    let leaves: [Object] = (0..<11).map { i in
       ["kind": "element_present", "role": "AXButton", "title": "Button \(i)"]
     }
-    let tenBranch = try ParsedWaitCondition(["kind": "anyOf", "conditions": tenLeaves])
-    precondition(tenBranch.isAnyOf && tenBranch.branches.count == 10 && tenBranch.allElementKinds)
-    try tenBranch.validateSurfaceScope(.menus, target: ["scope": "menus", "pid": pid_t(42)])
+    let many = try ParsedWaitCondition(["kind": "anyOf", "conditions": leaves])
+    precondition(many.isAnyOf && many.branches.count == leaves.count && many.allElementKinds)
+    try many.validateSurfaceScope(.menus, target: ["scope": "menus", "pid": pid_t(42)])
 
-    // Reject < 2 and > 10 conditions.
+    // Reject fewer than two conditions.
     expectInvalidArg(
       { _ = try ParsedWaitCondition(["kind": "anyOf"]) }, "anyOf missing conditions")
     expectInvalidArg(
@@ -924,12 +1050,6 @@ enum WaitConditionsTest {
         ])
       },
       "anyOf single condition")
-    let elevenLeaves: [Object] = (0..<11).map { i in
-      ["kind": "element_present", "title": "Item \(i)"]
-    }
-    expectInvalidArg(
-      { _ = try ParsedWaitCondition(["kind": "anyOf", "conditions": elevenLeaves]) },
-      "anyOf > 10 conditions")
 
     // Reject nested anyOf.
     expectInvalidArg(
@@ -1033,29 +1153,25 @@ enum WaitConditionsTest {
         "surface scope with \(windowSub["kind"] ?? "?") inside anyOf")
     }
 
-    // Reject window_absent + capture/export inside anyOf.
-    let absentAnyOf = try ParsedWaitCondition([
+    let mixed = try ParsedWaitCondition([
       "kind": "anyOf",
       "conditions": [
         ["kind": "element_present", "title": "Error"],
         ["kind": "window_absent"],
       ],
     ])
-    precondition(absentAnyOf.containsWindowAbsent)
-    expectInvalidArg(
-      { _ = try absentAnyOf.validateCaptureArgs(["screenshot": true]) },
-      "anyOf containing window_absent with screenshot")
-    expectInvalidArg(
-      { _ = try absentAnyOf.validateCaptureArgs(["ocr": true]) },
-      "anyOf containing window_absent with ocr")
-    expectInvalidArg(
-      { _ = try absentAnyOf.validateCaptureArgs(["ocr": "text"]) },
-      "anyOf containing window_absent with text-only OCR")
-    expectInvalidArg(
-      { _ = try absentAnyOf.validateCaptureArgs(["saveImagePath": "out.png"]) },
-      "anyOf containing window_absent with saveImagePath")
-    // Allowed when capture is disabled.
-    _ = try absentAnyOf.validateCaptureArgs(["screenshot": false, "ocr": false])
+    let absent: Object = ["kind": "window_absent"]
+    let onlyAbsent = try ParsedWaitCondition([
+      "kind": "anyOf", "conditions": [absent, ["kind": "window_absent", "role": "AXSheet"]],
+    ])
+    let standalone = try ParsedWaitCondition(absent)
+    for capture: Object in [["screenshot": true], ["ocr": true], ["ocr": "text"], ["saveImagePath": "out.png"]] {
+      _ = try mixed.validateCaptureArgs(capture)
+      for condition in [standalone, onlyAbsent] {
+        expectInvalidArg({ _ = try condition.validateCaptureArgs(capture) }, "No branch can supply a window")
+      }
+    }
+    _ = try onlyAbsent.validateCaptureArgs(["screenshot": false, "ocr": false])
   }
 
   @MainActor private static func checkUIChanged() async throws {
@@ -1405,6 +1521,33 @@ enum WaitConditionsTest {
       precondition(unreadable.settle(deadline: end, waitEnd: end, now: end, isAnyOf: true))
     }
 
+    // A deadline reached during child discovery must not satisfy window_absent.
+    let missingChild = try ParsedWaitCondition(["kind": "window_absent", "role": "AXPopover"])
+    var probeTime = start
+    let expired = try await windowWaitProbe(
+      target: &target, branches: missingChild.branches.map { ResolvedWaitBranch(parsed: $0, expected: nil) },
+      state: &state, deadline: end, now: { probeTime },
+      resolveWindow: { _, _, _ in
+        probeTime = end
+        _ = try Discovery(inventory: [], displays: [], deadline: start).windows(NativeApp(pid: Int32.max))
+        preconditionFailure("An expired inventory must stop before any AX lookup")
+      })
+    precondition(expired.timedOut && !expired.matched)
+    precondition(expired.observation["truncatedReasons"] as? [String] == ["timeout"])
+
+    probeTime = start
+    do {
+      _ = try await windowWaitProbe(
+        target: &target, branches: branches, state: &state, deadline: end, now: { probeTime },
+        resolveWindow: { _, _, _ in
+          probeTime = end
+          throw RPCError(.actionFailed, "Malformed AX inventory", axError: .failure)
+        })
+      preconditionFailure("A failed AX read at the deadline must not become an ordinary timeout")
+    } catch let error as RPCError {
+      precondition(error.code == .actionFailed && error.axError == .failure)
+    }
+
     // A zero-timeout probe has no retry budget. Other errors propagate even with time left.
     for (error, deadline): (RPCError, ContinuousClock.Instant?) in [
       (busy, nil),
@@ -1496,7 +1639,7 @@ enum WaitConditionsTest {
     }
   }
 
-  private static func checkScopedMenuRefAbsence() throws {
+  private static func checkScopedMenuRefs() throws {
     let pid = getpid(), birth = try processBirthToken(pid: pid)
     let item = appAX(pid), menu = appAX(0), group = appAX(1), other = appAX(2)
     let window = NativeWindow(
@@ -1523,17 +1666,19 @@ enum WaitConditionsTest {
         kAXMenuRole as CFString, NSNull(), "Staging" as CFString, NSNull(), NSNull(), NSNull(),
         kCFBooleanTrue!, NSNull(), [item] as CFArray,
       ])
-      func evaluate(currentMenu: AXUIElement = menu) throws -> WaitMatch {
+      var live = AXBatch(item, [])
+      live.merge(AXBatch.identity + AXBatch.labels + [kAXValueAttribute, kAXParentAttribute], [
+        kAXMenuItemRole as CFString, NSNull(), "Restart" as CFString, NSNull(), NSNull(), NSNull(),
+        kCFBooleanTrue!, NSNull(), group,
+      ])
+      func evaluate(_ predicate: WaitPredicate = absent, currentMenu: AXUIElement = menu) throws -> WaitMatch {
         var parentReads = 0
-        let result = try ref.evaluate(absent, window: window, readAttributes: { el, keys in
+        let result = try ref.evaluate(predicate, window: window, readAttributes: { el, keys in
           var attrs = AXBatch(el, [])
           if keys.contains(kAXMenuBarAttribute) || keys.contains(kAXExtrasMenuBarAttribute) {
             attrs.merge(keys, [currentMenu])
           } else if el == item {
-            attrs.merge(AXBatch.identity + AXBatch.labels + [kAXValueAttribute, kAXParentAttribute], [
-              kAXMenuItemRole as CFString, NSNull(), "Restart" as CFString, NSNull(), NSNull(), NSNull(),
-              kCFBooleanTrue!, NSNull(), group,
-            ])
+            return live
           } else if el == group {
             parentReads += 1
             return parent
@@ -1560,6 +1705,49 @@ enum WaitConditionsTest {
       parent.merge([kAXParentAttribute], nil, status: .invalidUIElement)
       let gone = try evaluate()
       precondition(gone.satisfiesRef(absent))
+
+      // A retained ref can match beyond the new preview. The new ref must describe
+      // the state that won, without weakening the original ref's mutation guard.
+      parent.merge([kAXParentAttribute], [menu])
+      live.merge([kAXEnabledAttribute, kAXValueAttribute, kAXSubroleAttribute], [
+        kCFBooleanFalse!, "Done" as CFString, "AXStatus" as CFString,
+      ])
+      let within = ["role": kAXMenuRole, "text": "Staging"]
+      let changed = try evaluate(WaitPredicate(["value": "Done", "within": within], kind: "element_value"))
+      precondition(changed.fields?["enabled"] as? Bool == false)
+      var preview = snapshot
+      preview.elements = [:]
+      let target: Snapshot = if case .window = ref { .window(preview) }
+        else { .surface(SurfaceSnapshot(scope: .extras, elements: [:])) }
+      let pending = PendingObservation(
+        fields: ["elements": [Object](), "truncated": true], snapshot: target)
+      var probe = WaitProbe(observation: ["element": changed.fields!])
+      let store = SnapshotStore()
+      try probe.attach(pending, element: changed.element, store: store)
+      let key = try (probe.observation["element"] as! Object).string("ref")
+      let fresh: StoredElement
+      switch try store.get(probe.observation.string("snapshotId")) {
+      case .window(let s):
+        precondition(s.menuBar == menu)
+        fresh = try s.element(key)
+      case .surface(let s):
+        let updated = s.elements[key]!
+        precondition(updated.owner.root == menu && updated.owner.birth == birth)
+        precondition(updated.subrole == "AXStatus")
+        fresh = updated.stored
+      }
+      try fresh.validateState(live, hostPid: pid, access: .allowDisabled)
+      precondition(fresh.el == item && fresh.pid == stored.pid && fresh.enabled == false)
+      precondition(stored.enabled == true && entry.subrole == nil)
+
+      live.merge([kAXSubroleAttribute], [kAXSecureTextFieldSubrole as CFString])
+      let secure = try evaluate(WaitPredicate(["within": within], kind: "element_present"))
+      precondition(secure.fields?["value"] == nil)
+      switch secure.element {
+      case .window(let current, _): precondition(current.secure)
+      case .surface(let current): precondition(current.stored.secure)
+      case nil: preconditionFailure("Missing secure wait witness")
+      }
     }
   }
 
@@ -1735,9 +1923,8 @@ enum WaitConditionsTest {
       "saveImagePath": "/unused", "observeAfter": true,
     ]
     let ready: Object = ["kind": "window_title", "text": "Saved"]
-    let either: Object = ["kind": "anyOf", "conditions": [
-      ["kind": "window_title", "text": "Error"], ready,
-    ]]
+    let errors: [Object] = (0..<10).map { ["kind": "window_title", "text": "Error \($0)"] }
+    let either: Object = ["kind": "anyOf", "conditions": errors + [ready]]
     for invalid: Object in [
       ["condition": ready, "timeoutMs": 0], ["condition": ready, "intervalMs": 49],
       ["condition": ["kind": "element_value"]], ["condition": ["kind": "anyOf"]],
@@ -1747,13 +1934,15 @@ enum WaitConditionsTest {
         { _ = try WaitPlan(invalid, store: store, batchTarget: selected) },
         "Invalid wait step must fail during preflight")
     }
+    let longMs = 9_007_199_254_740_991
     let plan = try WaitPlan(
-      ["condition": either, "intervalMs": 50], store: store, batchTarget: selected)
+      ["condition": either, "intervalMs": 50, "timeoutMs": longMs], store: store, batchTarget: selected)
+    precondition(plan.timeoutMs == longMs)
     var pin: NativeWindow?
     var details: Object = [:]
     var probes = 0
     try await plan.runStep(
-      target: selected, pinned: &pin, requestDeadline: nil, details: &details
+      target: selected, pinned: &pin, requestDeadline: requestWorkDeadline(longMs), details: &details
     ) { params, _, matches in
       probes += 1
       precondition(params["includeAx"] as? Bool == false && params["saveImagePath"] == nil)
@@ -1765,7 +1954,7 @@ enum WaitConditionsTest {
       return window("Saved")
     }
     precondition(probes == 2 && pin?.title == "Saved" && store.clear() == 0)
-    precondition(details["matched"] as? Bool == true && details["matchedIndex"] as? Int == 1)
+    precondition(details["matched"] as? Bool == true && details["matchedIndex"] as? Int == errors.count)
     precondition(details["matchedCondition"] == nil && details["elapsedMs"] is Int64)
     let observed = details["observation"] as? Object
     precondition((observed?["window"] as? Object)?["title"] as? String == "Saved")
@@ -1952,7 +2141,7 @@ enum WaitConditionsTest {
     let discovery = Discovery(
       inventory: [orderedOut], displays: [ActiveDisplay(id: 42, bounds: frame)])
     let records = discovery.cgOnlyWindows(
-      apps: [NativeApp(pid: pid)], existingWindowIds: [], includeOffSpace: true, unavailablePids: [])
+      apps: [NativeApp(pid: pid)], existingWindowIds: [], includeOffSpace: true)
     precondition(records.count == 1 && records[0]["visibility"] as? String == "off_space")
     let probe = try await windowWaitProbe(
       target: &target, branches: branches, state: &state, deadline: nil,
@@ -2353,7 +2542,7 @@ enum WaitConditionsTest {
     for _ in 0..<64 { _ = store.retain(other) }
     precondition((try? store.get(snapIdB)) == nil)
     var probe = WaitProbe(observation: [:])
-    try probe.attach(pending, element: elB, store: store)
+    try probe.attach(pending, element: waitElement(elB, kAXButtonRole), store: store)
     precondition((probe.observation["element"] as? Object)?["ref"] as? String == "e1")
     let delivered = try store.get(probe.observation.string("snapshotId")).requireWindow()
     precondition(delivered.windowId == 202)
@@ -2775,7 +2964,8 @@ enum WaitConditionsTest {
           case 3:
             // Probe 3 (t=3800ms): AXWebArea materialized after 2.5s and still-present Spinner appears!
             return MultiWaitResult(
-              matches: [0: WaitMatch(fields: ["role": "AXStaticText", "title": "Spinner"], el: dummyEl)],
+              matches: [0: WaitMatch(fields: ["role": "AXStaticText", "title": "Spinner"],
+                element: waitElement(dummyEl, kAXStaticTextRole))],
               eliminated: [0], truncated: false, truncatedReasons: [], visitedCount: 12,
               lazyWebPending: false)
           default:

@@ -6,7 +6,7 @@ import { createConnection } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { isObject, isUnknownArray } from "../../lib/guards.mjs";
+import { isObject } from "../../lib/guards.mjs";
 
 /** @param {import("node:readline").Interface} lines */
 function reader(lines) {
@@ -45,8 +45,8 @@ async function runStdioRpc(binary, requests) {
   return responses;
 }
 
-/** @param {unknown} window @param {boolean} includeOffSpace @param {unknown} unavailable */
-function checkListedWindow(window, includeOffSpace, unavailable) {
+/** @param {unknown} window @param {boolean} includeOffSpace */
+function checkListedWindow(window, includeOffSpace) {
   assert.ok(isObject(window));
   assert.equal(typeof window.visibility, "string");
   assert.equal(typeof window.isLikelyCapturable, "boolean");
@@ -60,8 +60,7 @@ function checkListedWindow(window, includeOffSpace, unavailable) {
   assert.equal(window.layer, 0);
   assert.ok(typeof window.alpha === "number" && window.alpha > 0);
   if (window.isOnScreen === true) {
-    assert.ok(isUnknownArray(unavailable));
-    assert.ok(unavailable.some((item) => isObject(item) && item.pid === window.pid));
+    assert.equal(typeof window.windowId, "number");
     return;
   }
   assert.equal(includeOffSpace, true);
@@ -92,7 +91,7 @@ async function checkWindowInventory(binary) {
     assert.equal(ok, true);
     assert.ok(isObject(result) && Array.isArray(result.windows));
     for (const window of /** @type {unknown[]} */ (result.windows)) {
-      checkListedWindow(window, options[index]?.includeOffSpace === true, result.unavailable);
+      checkListedWindow(window, options[index]?.includeOffSpace === true);
     }
   }
 }
@@ -248,22 +247,22 @@ export async function checkStdio(binary) {
   /** @type {Array<{ params: Record<string, unknown>, code: string }>} */
   const expectedFailures = [
     {
-      params: { action: sleep, settleMs: 30_001 },
+      params: { action: sleep, settleMs: -1 },
       code: "invalid_argument",
     },
     {
-      params: { actions: Array.from({ length: 201 }, () => sleep) },
+      params: { actions: [] },
       code: "invalid_argument",
     },
     {
-      params: { action: { type: "sleep", ms: 60_001 }, snapshotId: "missing" },
+      params: { action: { type: "sleep", ms: -1 }, snapshotId: "missing" },
       code: "invalid_argument",
     },
     {
       params: {
-        actions: Array.from({ length: 200 }, () => ({ type: "sleep", ms: 60_000 })),
+        actions: Array.from({ length: 201 }, () => ({ type: "sleep", ms: 60_001 })),
         snapshotId: "missing",
-        settleMs: 30_000,
+        settleMs: 30_001,
         observeOptions: { maxDepth: 120, maxElements: 10_000 },
         maxImageDimension: 8192,
       },
@@ -422,15 +421,15 @@ export async function checkStdio(binary) {
   assert.equal(result.completedCount, 1);
   assert.equal(result.settle, undefined);
   const outOfBounds = await runStdioRpc(binary, [
-    ...[255, 8193].map((maxImageDimension) => ({
+    ...[0, Number.MAX_SAFE_INTEGER + 1].map((maxImageDimension) => ({
       method: "observe",
       params: { maxImageDimension, diffFromSnapshotId: "missing" },
     })),
-    ...[0, 600_001].map((timeoutMs) => ({
+    ...[0, Number.MAX_SAFE_INTEGER + 1].map((timeoutMs) => ({
       method: "wait",
       params: { timeoutMs, condition: { kind: "window_present" }, snapshotId: "missing" },
     })),
-    { method: "record_start", params: { maxDurationSec: 86_401 } },
+    { method: "record_start", params: { maxDurationSec: 0 } },
   ]);
   for (const response of outOfBounds) {
     assert.ok(response.ok === false && isObject(response.error));

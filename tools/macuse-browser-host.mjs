@@ -6,13 +6,11 @@ import {
   fromBrowser,
   linkDirectory,
   readFrames,
+  toBrowser,
 } from "../lib/browser-wire.mjs";
 import { isObject } from "../lib/guards.mjs";
 
-// Chrome caps native-messaging frames from host -> extension at 1 MiB.
-const chunkThresholdBytes = 700_000;
 const chunkSliceChars = 600_000;
-const maxChromeFrameBytes = 950_000;
 
 /** @param {Buffer} body @param {import("node:stream").Writable} [output] */
 function writeFrame(body, output = process.stdout) {
@@ -39,8 +37,8 @@ function slicePayload(text, chunkId) {
     // Guard against JSON escaping or multi-byte UTF-8 inflating a slice past 1 MiB.
     while (
       slice.length > 1 &&
-      Buffer.byteLength(JSON.stringify({ __macuseChunk: chunkId, index: 0, total: 999, slice })) >
-        maxChromeFrameBytes
+      Buffer.byteLength(JSON.stringify({ __macuseChunk: chunkId, index: 999, total: 999, slice })) >
+        toBrowser
     ) {
       const nextLength = Math.max(1, Math.floor(slice.length / 2));
       end = offset + nextLength;
@@ -58,7 +56,8 @@ function slicePayload(text, chunkId) {
 
 /** @param {Buffer} body */
 function writePayload(body) {
-  if (body.length <= chunkThresholdBytes) {
+  // Older workers accept full native frames but ignore chunk envelopes.
+  if (body.length <= toBrowser) {
     writeFrame(body);
     return;
   }

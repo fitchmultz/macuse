@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { join } from "node:path";
 import nodeTest from "node:test";
@@ -96,16 +96,19 @@ nodeTest(
       return client;
     };
 
-    const smallPayload = {
-      id: "small-1",
+    // A 1.1 worker only understands complete messages, including at Chrome's exact limit.
+    const single = {
+      id: "single",
       tabId: "7",
-      step: { type: "page_read" },
+      step: { type: "page_fill", value: "" },
     };
-    const smallClient = await sendSocket(smallPayload);
-    const smallFrame = await next();
-    assert.deepEqual(smallFrame.message, smallPayload);
-    child.stdin.write(encodeFrame({ id: "small-1", items: [] }));
-    await once(smallClient, "close");
+    single.step.value = "x".repeat(toBrowser - Buffer.byteLength(JSON.stringify(single)));
+    const singleClient = await sendSocket(single);
+    const whole = await next();
+    assert.equal(whole.bytes, toBrowser);
+    assert.deepEqual(whole.message, single);
+    child.stdin.write(encodeFrame({ id: single.id, dispatched: true, verified: true }));
+    await once(singleClient, "close");
 
     for (const [id, value] of /** @type {const} */ ([
       ["large-b64", "A".repeat(1_300_000)],
@@ -686,13 +689,62 @@ nodeTest(
   },
 );
 
+/** @param {import("node:test").TestContext} t */
+function mockNavigationTimers(t) {
+  // Node's built-in AbortSignal.timeout bypasses the test runner's virtual clock.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(AbortSignal, "timeout", (/** @type {number} */ ms) => {
+    const deadline = new AbortController();
+    setTimeout(() => deadline.abort(), ms);
+    return deadline.signal;
+  });
+}
+
+nodeTest("long navigation and eval stay pending until the browser deadline", async (t) => {
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "chrome");
+  });
+  const fx = await loadWorkerFixture("long-deadlines");
+  const timeoutMs = 2 ** 31;
+  // Browser AbortSignal.timeout supports safe integers; Node's version overflows.
+  const deadline = new AbortController();
+  t.mock.method(AbortSignal, "timeout", (/** @type {number} */ ms) => {
+    assert.equal(ms, timeoutMs);
+    return deadline.signal;
+  });
+  const url = "https://app.example/";
+  fx.tabMap.set(9, { id: 9, windowId: 1, active: false, pendingUrl: url, status: "loading" });
+  const execute = t.mock.fn(() => Promise.withResolvers().promise);
+  fx.setEvalImpl(execute);
+  const port = fx.ports[0];
+  assert.ok(port);
+  port.onMessage.fire({ id: "open", step: { type: "page_open", url, timeoutMs } });
+  port.onMessage.fire({
+    id: "eval",
+    tabId: "8",
+    step: { type: "page_eval", expression: "42", timeoutMs },
+  });
+  await fx.flush();
+  await delay(10);
+  assert.equal(execute.mock.callCount(), 1);
+  assert.deepEqual(fx.posted, []);
+  deadline.abort(new DOMException("Timed out", "TimeoutError"));
+  await fx.flush();
+  assert.equal(fx.posted.length, 2);
+  for (const reply of fx.posted) {
+    assert.partialDeepStrictEqual(reply, { dispatched: true, error: { code: "unknown_outcome" } });
+  }
+  assert.equal(fx.onUpdated.listeners.size, 0);
+  assert.equal(execute.mock.callCount(), 1);
+});
+
 nodeTest(
   "navigation observes a late commit and DOM readiness without waiting for load",
   async (t) => {
     t.after(() => {
       Reflect.deleteProperty(globalThis, "chrome");
     });
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+    mockNavigationTimers(t);
     const fx = await loadWorkerFixture("nav-late-commit");
     const old = "https://app.example/";
     const next = "https://other.example/";
@@ -771,7 +823,7 @@ nodeTest("navigation distinguishes a missing document from a resumed or unknown 
   t.after(() => {
     Reflect.deleteProperty(globalThis, "chrome");
   });
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  mockNavigationTimers(t);
   const fx = await loadWorkerFixture("nav-recovered-document");
   const update = t.mock.method(fx.tabs, "update");
   t.mock.method(performance, "now", () => 100);
@@ -866,7 +918,7 @@ nodeTest("navigation never dispatches after its initial document check expires",
   t.after(() => {
     Reflect.deleteProperty(globalThis, "chrome");
   });
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  mockNavigationTimers(t);
   const fx = await loadWorkerFixture("nav-old-document-unavailable");
   const update = t.mock.method(fx.tabs, "update");
   for (const id of ["timeout", "closed", "replaced"]) {
@@ -904,7 +956,7 @@ nodeTest("navigation rejects an unchanged document, but preserves fragment chang
   t.after(() => {
     Reflect.deleteProperty(globalThis, "chrome");
   });
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  mockNavigationTimers(t);
   const fx = await loadWorkerFixture("nav-old-document");
   const old = { id: 8, windowId: 1, url: "https://app.example/", status: "complete" };
   fx.setScriptImpl(() => [{ documentId: "original", result: { state: "complete" } }]);
@@ -950,7 +1002,7 @@ nodeTest("navigation rechecks the active document after an outstanding DOM probe
   t.after(() => {
     Reflect.deleteProperty(globalThis, "chrome");
   });
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  mockNavigationTimers(t);
   const fx = await loadWorkerFixture("nav-probe-redirect");
   const url = "https://slow.example/app";
   const destination = "https://next.example/";
@@ -1002,7 +1054,7 @@ nodeTest(
       Reflect.deleteProperty(globalThis, "chrome");
     });
     const fx = await loadWorkerFixture("nav-browser-errors");
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+    mockNavigationTimers(t);
     const errorPage = "Frame with ID 0 is showing error page";
     for (const [id, message] of /** @type {const} */ ([
       ["error", errorPage],
@@ -1778,6 +1830,138 @@ function createDomFixture() {
   return { ctx, run, evalJson };
 }
 
+nodeTest("CSS considers matching controls in the document and every open shadow root", () => {
+  const { ctx, run, evalJson } = createDomFixture();
+  runInContext(
+    `
+    const outer = new HTMLButtonElement();
+    outer.textContent = "Cancel";
+    const host = new HTMLElement("x-panel");
+    document.body.append(outer, host);
+    const nested = new HTMLElement("x-actions");
+    host.attachShadow().append(nested);
+    const inner = new HTMLButtonElement();
+    inner.textContent = "Send";
+    nested.attachShadow().append(inner);
+    `,
+    ctx,
+  );
+  const target = { css: "button", name: "Send" };
+  assert.equal(run({ type: "page_wait", target }).matched, true);
+  assert.equal(run({ type: "page_read", css: "button" }).total, 2);
+  assert.equal(run({ type: "page_click", target }).dispatched, true);
+  assert.deepEqual(evalJson("[outer.clicked, inner.clicked]"), [0, 1]);
+  runInContext('outer.textContent = "Send"', ctx);
+  assert.partialDeepStrictEqual(run({ type: "page_click", target }), {
+    error: { code: "ambiguous_target" },
+    dispatched: false,
+  });
+  assert.deepEqual(evalJson("[outer.clicked, inner.clicked]"), [0, 1]);
+  runInContext('outer.style.display = "none"', ctx);
+  assert.equal(run({ type: "page_click", target: { css: "button" } }).dispatched, true);
+  assert.deepEqual(evalJson("[outer.clicked, inner.clicked]"), [0, 2]);
+});
+
+nodeTest("page_read searches full control names before clipping previews", () => {
+  const { ctx, run } = createDomFixture();
+  runInContext(
+    `
+    for (const suffix of ["Keep", "Remove"]) {
+      document.body.append(new HTMLButtonElement({ "aria-label": "X".repeat(300) + suffix }));
+    }
+    `,
+    ctx,
+  );
+  const result = run({ type: "page_read", query: "remove" });
+  assert.partialDeepStrictEqual(result, {
+    total: 1,
+    hasMore: false,
+    items: [{ name: `${"X".repeat(239)}…` }],
+  });
+  assert.equal(run({ type: "page_read", query: "…" }).total, 0);
+});
+
+nodeTest("only a presence wait treats a missing frame in the path as pending", () => {
+  const { ctx, run } = createDomFixture();
+  const panel = createDomFixture();
+  const editor = createDomFixture();
+  ctx.panelDoc = /** @type {unknown} */ (panel.ctx.document);
+  panel.ctx.editorDoc = /** @type {unknown} */ (editor.ctx.document);
+  runInContext(
+    `
+    const panel = new HTMLIFrameElement({ id: "panel" });
+    panel.contentDocument = panelDoc;
+    document.body.append(panel);
+    `,
+    ctx,
+  );
+  const frame = ["#panel", "#editor"];
+  const wait = { type: "page_wait", frame, target: { css: "#save" } };
+  assert.equal(run(wait).matched, false);
+  assert.partialDeepStrictEqual(run({ ...wait, state: "absent" }), {
+    error: { code: "target_not_found" },
+  });
+  assert.partialDeepStrictEqual(run({ ...wait, type: "page_click" }), {
+    error: { code: "target_not_found" },
+    dispatched: false,
+  });
+  runInContext(
+    `
+    const editor = new HTMLIFrameElement({ id: "editor" });
+    const host = new HTMLElement("x-editor");
+    document.body.append(host);
+    host.attachShadow().append(editor);
+    `,
+    panel.ctx,
+  );
+  assert.partialDeepStrictEqual(run(wait), { error: { code: "unsupported_action" } });
+  runInContext("editor.contentDocument = editorDoc", panel.ctx);
+  runInContext('document.body.append(new HTMLButtonElement({ id: "save" }))', editor.ctx);
+  assert.equal(run(wait).matched, true);
+  runInContext('document.body.append(new HTMLIFrameElement({ id: "editor" }))', panel.ctx);
+  assert.partialDeepStrictEqual(run(wait), { error: { code: "ambiguous_target" } });
+});
+
+nodeTest("a linked fill spanning native frames reaches the pinned textarea once", async (t) => {
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "chrome");
+  });
+  const { child, next } = await spawnHost(t);
+  const fx = await loadWorkerFixture("chunked-fill");
+  const { ctx, run, evalJson } = createDomFixture();
+  runInContext('const box = new HTMLTextAreaElement({id:"box"}); document.body.append(box)', ctx);
+  fx.setScriptImpl(({ args, target }) => {
+    assert.deepEqual(target, { tabId: 8 });
+    assert.ok(isUnknownArray(args) && isObject(args[0]));
+    return [{ result: run(args[0]) }];
+  });
+  const value = '字"\\🎨'.repeat(120_000);
+  const session = new MacuseSession();
+  const pending = session.callTool("macuse_act", {
+    tabId: "8",
+    action: { type: "page_fill", target: { css: "#box" }, value },
+  });
+  const relay = async () => {
+    const { bytes, message } = await next();
+    assert.ok(bytes <= toBrowser);
+    fx.ports[0]?.onMessage.fire(message);
+    await fx.flush();
+    const reply = fx.posted.shift();
+    if (reply !== undefined) {
+      child.stdin.write(encodeFrame(reply));
+    }
+    return reply;
+  };
+  assert.notEqual(await relay(), undefined); // Live capability probe.
+  while ((await Promise.race([relay(), pending])) === undefined) {
+    // The worker only replies after the last frame.
+  }
+  const result = await pending;
+  assert.equal(result.isError, false, result.structuredContent.error?.message);
+  assert.equal(evalJson("box.value"), value);
+  assert.deepEqual(evalJson("box.events.map(e => e.type)"), ["input", "change"]);
+});
+
 nodeTest("page_read paginates before adding escaped UTF-8 tab metadata", async (t) => {
   t.after(() => {
     Reflect.deleteProperty(globalThis, "chrome");
@@ -2048,6 +2232,59 @@ nodeTest(
     }
   },
 );
+
+nodeTest("press, scroll and upload stay in the chosen same-origin frame", async (t) => {
+  const cwd = await mkdtemp("/tmp/macuse-frame-");
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(join(cwd, "report.txt"), "abc");
+  const root = createDomFixture();
+  const child = createDomFixture();
+  for (const { ctx } of [root, child]) {
+    runInContext(
+      `const subject = new HTMLInputElement({ id: "subject" });
+       const file = new HTMLInputElement({ id: "file", type: "file" });
+       document.body.append(subject, file);`,
+      ctx,
+    );
+  }
+  root.ctx.nested = /** @type {unknown} */ (child.ctx.document);
+  runInContext(
+    `const editor = new HTMLIFrameElement({ id: "editor" });
+     editor.contentDocument = nested;
+     document.body.append(editor);`,
+    root.ctx,
+  );
+  const session = new MacuseSession({
+    cwd,
+    nativeClient: {
+      async call(method, params) {
+        assert.equal(method, "browser_page");
+        assert.ok(typeof params.script === "string");
+        const reply = /** @type {unknown} */ (runInContext(params.script, root.ctx));
+        return { reply, tabIndex: 1 };
+      },
+      async reset() {
+        return {};
+      },
+      stop: async () => undefined,
+      status: () => ({ running: false, activeRequests: 0 }),
+    },
+  });
+  const frame = ["iframe#editor"];
+  const result = await session.callTool("macuse_act", {
+    windowId: 7,
+    tabIndex: 1,
+    actions: [
+      { type: "page_press", frame, target: { css: "#subject" }, key: "Escape" },
+      { type: "page_scroll", frame, dy: 125 },
+      { type: "page_upload", frame, target: { css: "#file" }, path: "report.txt" },
+    ],
+  });
+  assert.equal(result.isError, false, result.structuredContent.error?.message);
+  const state = `[subject.events.map(e => e.type), document.scrollingElement.scrollTop, file.files?.[0]?.name]`;
+  assert.deepEqual(child.evalJson(state), [["keydown", "keyup"], 125, "report.txt"]);
+  assert.deepEqual(root.evalJson(state), [[], 0, null]);
+});
 
 nodeTest(
   "runPage executes page_press, page_scroll, and page_upload synchronously and self-contained",

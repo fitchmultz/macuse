@@ -33,7 +33,7 @@ const linkedRequest = `
   const signal = AbortSignal.timeout(5000);
   const request = () => process.argv[1] === "list"
     ? listBrowsers({}, signal)
-    : sendBrowserStep("missing", "1", { type: "page_read" }, signal);
+    : sendBrowserStep({ browserId: "missing", tabId: "1" }, { type: "page_read" }, signal);
   await Promise.all([request(), request()]);
   if (process.argv[2]) {
     await copyFile(process.argv[2], "browser/icons/48.png");
@@ -51,6 +51,7 @@ async function checkout(home, revision) {
   await copyFile(join(repo, "lib/browser-install.mjs"), join(root, "lib/browser-install.mjs"));
   await copyFile(join(repo, "lib/browser-link.mjs"), join(root, "lib/browser-link.mjs"));
   await symlink(join(repo, "lib/browser-actions.mjs"), join(root, "lib/browser-actions.mjs"));
+  await symlink(join(repo, "lib/request-budget.mjs"), join(root, "lib/request-budget.mjs"));
   await symlink(join(repo, "lib/request-queue.mjs"), join(root, "lib/request-queue.mjs"));
   await copyFile(join(repo, "tools/macuse.mjs"), join(root, "tools/macuse.mjs"));
   await symlink(join(repo, "lib/tools.mjs"), join(root, "lib/tools.mjs"));

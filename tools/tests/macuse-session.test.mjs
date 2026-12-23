@@ -1274,7 +1274,7 @@ nodeTest(
     for (const input of [
       { allowRecording: 1 },
       { safetyNote: false },
-      ...[0, 86401, 1.5, "1"].map((maxDurationSec) => ({ maxDurationSec })),
+      ...[0, 9_223_372_037, 1.5, "1"].map((maxDurationSec) => ({ maxDurationSec })),
     ]) {
       const result = await session.callTool("macuse_record_start", input);
       assert.equal(result.isError, true);
@@ -1282,7 +1282,12 @@ nodeTest(
     }
     assert.deepEqual(calls, []);
     assert.equal((await session.callTool("macuse_record_start")).isError, false);
-    assert.deepEqual(calls, [{ method: "record_start", params: {} }]);
+    const long = { maxDurationSec: 30 * 24 * 60 * 60 };
+    assert.equal((await session.callTool("macuse_record_start", long)).isError, false);
+    assert.deepEqual(calls, [
+      { method: "record_start", params: {} },
+      { method: "record_start", params: long },
+    ]);
   },
 );
 
@@ -1390,12 +1395,12 @@ nodeTest(
 nodeTest("act forwards the quiet window and retains the helper's settle evidence", async () => {
   const settle = { reason: "deadline", elapsedMs: 10000 };
   const { session, calls } = fixture({ settle });
-  for (const settleMs of [-1, 30_001, 1.5, "50", null, true]) {
+  for (const settleMs of [-1, Number.MAX_SAFE_INTEGER + 1, 1.5, "50", null, true]) {
     const invalid = await session.callTool("macuse_act", { ...pressRequest, settleMs });
     assert.equal(invalid.details.macuse.outcome, "not_dispatched");
   }
   assert.equal(calls.length, 0);
-  for (const settleMs of [0, 30_000]) {
+  for (const settleMs of [0, 30_001, Number.MAX_SAFE_INTEGER]) {
     const result = await session.callTool("macuse_act", {
       ...pressRequest,
       settleMs,
@@ -2407,10 +2412,12 @@ nodeTest(
     const acted = await session.callTool("macuse_act", {
       windowId: 7,
       ...pressRequest,
+      showsCursor: true,
       saveImagePath: "after.png",
     });
     assert.equal(acted.isError, false);
     assert.equal(calls[1]?.params.screenshotAfter, true);
+    assert.equal(calls[1].params.showsCursor, true);
     assert.deepEqual(await readFile(join(cwd, "after.png")), Buffer.from(data, "base64"));
     assert.equal(structured.savedImage.sha256, hash("sha256", Buffer.from(data, "base64")));
     await writeFile(path, "previous");
@@ -2435,12 +2442,14 @@ nodeTest(
       screenshotFormat: "png",
       screenshotQuality: 0.9,
       maxImageDimension: 1024,
+      showsCursor: true,
       saveImagePath: "waited.png",
     });
     assert.equal(waited.isError, false, JSON.stringify(waited.content));
     const [firstWaitCall] = waitFixture.calls;
     assert.ok(firstWaitCall !== undefined);
     assert.equal(firstWaitCall.params.screenshot, true);
+    assert.equal(firstWaitCall.params.showsCursor, true);
     assert.equal(firstWaitCall.params.snapshotId, "win-snap-1");
     assert.equal(firstWaitCall.params.screenshotFormat, "png");
     assert.equal(firstWaitCall.params.screenshotQuality, 0.9);
@@ -2467,6 +2476,51 @@ nodeTest(
     assert.deepEqual(await readFile(join(cwd, "waited-bare.png")), Buffer.from(data, "base64"));
   },
 );
+nodeTest("image limits allow thumbnails and native sizes across capture tools", () => {
+  for (const maxImageDimension of [1, 128, 8193, Number.MAX_SAFE_INTEGER]) {
+    for (const [tool, params] of /** @type {const} */ ([
+      ["macuse_observe", { windowId: 7, screenshot: true }],
+      ["macuse_act", { ...pressRequest, screenshotAfter: true }],
+      ["macuse_wait", { windowId: 7, condition: { kind: "window_present" }, screenshot: true }],
+    ])) {
+      const input = validatedInput(tool, { ...params, maxImageDimension });
+      assert.equal(input.maxImageDimension, maxImageDimension);
+    }
+  }
+});
+
+nodeTest("a mixed wait exports only when the winning condition has a window", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "macuse-wait-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const visible = { kind: "element_present", title: "Error" };
+  const absent = { kind: "window_absent" };
+  const request = {
+    pid: 42,
+    condition: { kind: "anyOf", conditions: [visible, absent] },
+    ocr: "text",
+    saveImagePath: "error.png",
+  };
+  const image = { base64: screenshotData, mimeType: "image/png", width: 1, height: 1 };
+  const found = fixture({ matched: true, matchedCondition: visible, screenshot: image }, cwd);
+  const saved = assertStructured(await found.session.callTool("macuse_wait", request));
+  assert.equal(saved.isError, false, saved.error?.message);
+  assert.equal(found.calls[0]?.params.screenshot, true);
+  assert.equal(found.calls[0].params.ocr, "text");
+  const path = join(cwd, "error.png");
+  assert.equal(saved.savedImage?.path, path);
+  const closed = fixture(
+    { matched: true, matchedCondition: absent, observation: { window: null } },
+    cwd,
+  );
+  const skipped = assertStructured(await closed.session.callTool("macuse_wait", request));
+  assert.equal(skipped.isError, false, skipped.error?.message);
+  assert.equal(skipped.savedImage, null);
+  assert.deepEqual(await readFile(path), Buffer.from(screenshotData, "base64"));
+  const missing = fixture({ matched: true, matchedCondition: visible }, cwd);
+  const failed = await missing.session.callTool("macuse_wait", request);
+  assert.equal(failed.isError, true, "Missing evidence for a visible winner must still fail");
+});
+
 nodeTest(
   "wait rejects window_absent capture/export and invalid screenshot options upfront",
   async () => {
@@ -2480,8 +2534,11 @@ nodeTest(
       { windowId: 7, condition: { kind: "window_present" }, screenshotFormat: "webp" },
       { windowId: 7, condition: { kind: "window_present" }, screenshotQuality: 0 },
       { windowId: 7, condition: { kind: "window_present" }, screenshotQuality: 1.1 },
-      { windowId: 7, condition: { kind: "window_present" }, maxImageDimension: 128 },
-      { windowId: 7, condition: { kind: "window_present" }, maxImageDimension: 8193 },
+      ...[0, 1.5, Number.MAX_SAFE_INTEGER + 1].map((maxImageDimension) => ({
+        windowId: 7,
+        condition: { kind: "window_present" },
+        maxImageDimension,
+      })),
     ]) {
       const result = await session.callTool("macuse_wait", invalid);
       assert.equal(result.isError, true, JSON.stringify(invalid));
@@ -2990,7 +3047,7 @@ nodeTest(
     const read = { type: "read_rows", ref, start: 1, count: 2 };
     const rows = [
       { index: 1, cells: ["Staging", "🦉".repeat(3000)], selected: false },
-      { index: 2, cells: ["Production", ""] },
+      { index: 2, cells: ["Production", ""], columnIndices: [0, 3] },
     ];
     const steps = [
       { type: "read_rows", rows, rowCount: 25, columns: ["Name", "Notes"], dispatched: false },
@@ -3074,6 +3131,8 @@ nodeTest("table queries preserve source positions, column order and cell guards"
     { column: "Name", text: "Prod", matchMode: "prefix" },
     { column: 0, text: "West" },
     { column: "1", text: "Live", matchMode: "contains" },
+    { column: "Owner", text: "" },
+    { column: 2, text: "", matchMode: "exact" },
   ];
   const actions = [
     ...["all", "selected", "visible"].map((rowScope) => ({
@@ -3103,7 +3162,8 @@ nodeTest("invalid column queries refuse the whole batch before dispatch", async 
     cell,
     [cell, { text: "Dev" }],
     [{ column: 0 }],
-    [{ ...cell, text: "" }],
+    [{ ...cell, text: "", matchMode: "prefix" }],
+    [{ ...cell, text: "", matchMode: "contains" }],
     [{ ...cell, matchMode: "regex" }],
     ...invalidColumns.map((column) => [{ column, text: cell.text }]),
   ];
@@ -3831,7 +3891,7 @@ nodeTest(
     const conditionsSchema = conditionSchema.properties.conditions;
     assert.ok(isObject(conditionsSchema) && isObject(conditionsSchema.items));
     assert.equal(conditionsSchema.minItems, 2);
-    assert.equal(conditionsSchema.maxItems, 10);
+    assert.equal(conditionsSchema.maxItems, undefined);
     const leafProps = isObject(conditionsSchema.items.properties)
       ? conditionsSchema.items.properties
       : undefined;
@@ -3988,14 +4048,32 @@ nodeTest(
   },
 );
 
+nodeTest("long waits and large ordered batches survive validation intact", () => {
+  const condition = {
+    kind: "anyOf",
+    conditions: Array.from({ length: 11 }, (_, index) => ({
+      kind: "element_present",
+      title: `Item ${index}`,
+    })),
+  };
+  const wait = { condition, timeoutMs: Number.MAX_SAFE_INTEGER };
+  const input = { windowId: 7, ...wait };
+  assert.deepEqual(validatedInput("macuse_wait", input), input);
+  const actions = [
+    ...Array.from({ length: 200 }, (_, index) => ({ type: "sleep", ms: 60_001 + index })),
+    { type: "wait", ...wait },
+  ];
+  assert.deepEqual(validatedInput("macuse_act", { windowId: 7, actions }).actions, actions);
+  for (const ms of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => validatedInput("macuse_act", { action: { type: "sleep", ms } }));
+    assert.throws(() => validatedInput("macuse_wait", { ...input, timeoutMs: ms }));
+  }
+});
+
 nodeTest(
   "wait refuses invalid window_title, window_url, and anyOf inputs before dispatch",
   async () => {
     const { session, calls } = fixture({});
-    const elevenLeaves = Array.from({ length: 11 }, (_, index) => ({
-      kind: "element_present",
-      title: `Item ${index}`,
-    }));
     for (const invalid of [
       { windowId: 7, condition: { kind: "window_title" } },
       { windowId: 7, condition: { kind: "window_title", text: "" } },
@@ -4010,7 +4088,6 @@ nodeTest(
       { windowId: 7, condition: { kind: "anyOf" } },
       { windowId: 7, condition: { kind: "anyOf", conditions: [] } },
       { windowId: 7, condition: { kind: "anyOf", conditions: [{ kind: "window_present" }] } },
-      { windowId: 7, condition: { kind: "anyOf", conditions: elevenLeaves } },
       {
         windowId: 7,
         condition: {
@@ -4069,23 +4146,7 @@ nodeTest(
         pid: 42,
         condition: {
           kind: "anyOf",
-          conditions: [{ kind: "element_present", title: "Done" }, { kind: "window_absent" }],
-        },
-        screenshot: true,
-      },
-      {
-        pid: 42,
-        condition: {
-          kind: "anyOf",
-          conditions: [{ kind: "element_present", title: "Done" }, { kind: "window_absent" }],
-        },
-        ocr: true,
-      },
-      {
-        pid: 42,
-        condition: {
-          kind: "anyOf",
-          conditions: [{ kind: "element_present", title: "Done" }, { kind: "window_absent" }],
+          conditions: [{ kind: "window_absent", role: "AXSheet" }, { kind: "window_absent" }],
         },
         saveImagePath: "absent.png",
       },

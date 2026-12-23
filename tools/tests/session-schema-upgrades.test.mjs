@@ -55,15 +55,19 @@ nodeTest("launch and open resolve only path-shaped applications, leaving argv in
 });
 
 nodeTest("published and session schemas agree on page controls, modifiers and upload paths", () => {
+  const frame = ["iframe#editor"];
   for (const action of [
     press,
-    { ...press, target, modifiers: ["alt", "control", "meta", "shift"] },
+    { ...press, target, frame, modifiers: ["alt", "control", "meta", "shift"] },
     scroll,
+    { ...scroll, frame },
     { type: "page_scroll", dx: 0 },
     { type: "page_scroll", target },
     { type: "page_scroll", to: "center" },
     { ...upload, path: "note.txt" },
     { ...upload, paths: ["foo.pdf", "bar.png"] },
+    { ...upload, frame, path: "note.txt" },
+    { ...upload, frame, paths: ["foo.pdf", "bar.png"] },
   ]) {
     for (const route of [{ tabId }, { windowId: 5, tabIndex: 1 }]) {
       const input = { ...route, action };
@@ -76,15 +80,19 @@ nodeTest("published and session schemas agree on page controls, modifiers and up
   for (const action of [
     { ...press, key: "" },
     { ...press, modifiers: ["cmd"] },
+    { ...press, frame: [""] },
     { type: "page_scroll" },
+    { type: "page_scroll", frame },
     { ...scroll, to: "middle" },
     { ...scroll, dx: "10" },
     { type: "page_upload", path: "document" },
     upload,
+    { ...upload, frame },
     { ...upload, path: "" },
     { ...upload, paths: [] },
     { ...upload, paths: [""] },
     { ...upload, path: "one", paths: ["two"] },
+    { ...upload, frame, path: "one", paths: ["two"] },
   ]) {
     const input = { tabId, action };
     assert.equal(validate(input).valid, false, JSON.stringify(action));
@@ -202,15 +210,38 @@ nodeTest(
   },
 );
 
+nodeTest("one file input can receive multiple files totaling more than 25 MiB", async (t) => {
+  const { session, steps, cwd } = await linkedSession(t);
+  const paths = ["a", "b"];
+  const size = 13 * 1024 * 1024;
+  for (const name of paths) {
+    await writeFile(join(cwd, name), name);
+    await truncate(join(cwd, name), size);
+  }
+  const result = await session.callTool("macuse_act", { tabId, action: { ...upload, paths } });
+  assert.equal(result.isError, false, result.structuredContent.error?.message);
+  assert.equal(steps.length, 2);
+  const files = steps[1]?.files;
+  assert.ok(Array.isArray(files));
+  assert.equal(files.length, paths.length);
+  for (const [index, file] of files.entries()) {
+    assert.ok(isObject(file) && typeof file.base64 === "string");
+    assert.equal(file.name, paths[index]);
+    assert.equal(file.base64.length, 4 * Math.ceil(size / 3));
+    assert.equal(file.base64.slice(0, 4), index === 0 ? "YQAA" : "YgAA");
+  }
+});
+
 nodeTest("missing and collectively oversized uploads fail before dispatch", async (t) => {
   const { session, steps, cwd } = await linkedSession(t);
   const file = join(cwd, "big");
   await writeFile(file, "");
-  await truncate(file, 25 * 1024 * 1024);
+  // The data alone fits; names, selectors, JSON and per-file base64 padding must fit too.
+  await truncate(file, (fromBrowser / 4) * 3 - 4);
   await writeFile(join(cwd, "small"), "1");
   for (const [paths, reason] of /** @type {const} */ ([
     [["missing"], /missing/u],
-    [["small", "big"], /25 MiB/u],
+    [["small", "big"], /64 MiB/u],
   ])) {
     const { structuredContent: result } = await session.callTool("macuse_act", {
       tabId,
@@ -222,6 +253,23 @@ nodeTest("missing and collectively oversized uploads fail before dispatch", asyn
   }
   assert.deepEqual(steps, [probe, probe]);
 });
+
+nodeTest(
+  "older links refuse oversized text before dispatch, even with a new version label",
+  async (t) => {
+    const { session, steps } = await linkedSession(t, {
+      extensionVersion: manifest.version,
+      supportedActions: ["page_open", "page_fill"],
+    });
+    const { structuredContent: result } = await session.callTool("macuse_act", {
+      actions: [open, { type: "page_fill", target, value: "é".repeat(524_288) }],
+    });
+    assert.equal(result.outcome, "not_dispatched");
+    assert.equal(result.error?.code, "unsupported_action");
+    assert.match(result.error.message, /1 MiB/u);
+    assert.deepEqual(steps, [probe]);
+  },
+);
 
 nodeTest(
   "all linked steps reserve time for the worker to reply before socket expiry",
@@ -249,6 +297,58 @@ nodeTest(
     assert.ok(typeof wait?.timeoutMs === "number" && wait.timeoutMs <= 850);
   },
 );
+
+nodeTest("long list, batch and nested page deadlines survive linked dispatch", async (t) => {
+  const { session, steps } = await linkedSession(t, {
+    supportedActions: ["page_open", "page_wait", "page_eval"],
+    pageEvalAvailable: true,
+  });
+  const timeoutMs = Number.MAX_SAFE_INTEGER;
+  const listing = await session.callTool(
+    "macuse_list",
+    { includeBrowserTabs: true, includeApps: false, includeWindows: false },
+    { timeoutMs },
+  );
+  assert.partialDeepStrictEqual(listing.structuredContent, {
+    isError: false,
+    browsers: [{ browserId: "aaaaaaaaaaaaaaaa", browser: "Chrome" }],
+  });
+  const wait = { type: "page_wait", url: open.url, timeoutMs: 2 ** 32 };
+  const result = await session.callTool("macuse_act", {
+    timeoutMs,
+    actions: [open, wait, evaluate],
+  });
+  assert.equal(result.isError, false, result.structuredContent.error?.message);
+  assert.deepEqual(
+    steps.map(({ type }) => type),
+    ["page_tabs", "page_tabs", "page_open", "page_wait", "page_eval"],
+  );
+  for (const step of steps.slice(2)) {
+    const budget = step.type === "page_wait" ? wait.timeoutMs : timeoutMs;
+    assert.ok(
+      typeof step.timeoutMs === "number" && step.timeoutMs > budget / 2 && step.timeoutMs < budget,
+    );
+  }
+});
+
+nodeTest("more navigation time never shortens the linked worker's deadline", async (t) => {
+  const { session, steps } = await linkedSession(t);
+  // Freeze elapsed preflight time so adjacent request budgets are comparable.
+  t.mock.method(performance, "now", () => 100);
+  let previous = 0;
+  for (const timeoutMs of [500, 1_499, 1_500, 1_501, 1_600, 2_000, 10_000, 30_000]) {
+    const result = await session.callTool("macuse_act", { action: open, timeoutMs });
+    assert.equal(result.isError, false, result.structuredContent.error?.message);
+    const step = steps.at(-1);
+    assert.ok(step?.type === "page_open" && typeof step.timeoutMs === "number");
+    assert.ok(
+      step.timeoutMs >= previous,
+      `${timeoutMs} ms reduced ${previous} to ${step.timeoutMs}`,
+    );
+    assert.ok(step.timeoutMs > timeoutMs / 2 && step.timeoutMs < timeoutMs);
+    previous = step.timeoutMs;
+  }
+});
 
 nodeTest(
   "a legacy profile refuses the entire batch before opening a tab or reading files",

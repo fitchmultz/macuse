@@ -134,17 +134,16 @@ struct AXTableRows {
     var width = columns.names.count
     let result: [Object] = try elements.compactMap { index, el in
       var row = try readRow(el, columns: columns, selecting: false, sparse: sparse)
-      if sparse {
-        guard try query.matches({ try load(&row, at: $0) }) else { return nil }
-        if let projection = query.projection {
-          for column in projection { _ = try load(&row, at: column) }
-        } else {
-          for column in row.cells.indices { _ = try load(&row, at: column) }
-        }
+      guard try query.matches({ try load(&row, at: $0) }) else { return nil }
+      var entry: Object = ["index": index]
+      if let indices = query.projection ?? row.columnIndices {
+        entry["cells"] = try indices.map { try load(&row, at: $0) ?? "" }
+        if query.projection == nil { entry["columnIndices"] = indices }
+      } else {
+        entry["cells"] = try (0..<row.width).map { try load(&row, at: $0) ?? "" }
+        width = max(width, row.width)
       }
-      var entry: Object = ["index": index, "cells": query.project(row.cells)]
       entry["selected"] = row.selected
-      width = max(width, row.cells.count)
       return entry
     }
     try check()
@@ -281,31 +280,6 @@ struct AXTableRows {
 
   fileprivate struct Columns: Equatable {
     let count: Int?, names: [String]
-
-    func arrange<Value>(_ cells: [(value: Value, span: CFRange?)], empty: Value) throws -> [Value] {
-      // Header labels alone don't establish a width. If positions aren't backed
-      // by the exposed shape, preserve AX order rather than expanding to a bogus index.
-      let extent = max(names.count, cells.count)
-      if count == nil, cells.contains(where: { cell in
-        guard let span = cell.span else { return false }
-        return span.location >= extent || span.length > extent - span.location
-      }) {
-        return cells.map(\.value) + Array(repeating: empty, count: extent - cells.count)
-      }
-      var values = Array(repeating: empty, count: names.count)
-      var next = 0
-      for (value, span) in cells {
-        let index = span?.location ?? next
-        let length = span?.length ?? 1
-        if let count, index >= count || length > count - index {
-          throw RPCError(.targetChanged, "The cell is outside the table's columns.")
-        }
-        next = index + length
-        if next > values.count { values += Array(repeating: empty, count: next - values.count) }
-        values[index] = value
-      }
-      return values
-    }
   }
 
   private func columnLayout() throws -> Columns {
@@ -353,9 +327,12 @@ struct AXTableRows {
   }
 
   private struct RowData {
-    var cells = [String]()
+    // Only actual values participate in predicates. Pad missing cells at output, never at lookup.
+    var cells = [Int: String]()
     var strings = [String?]()
-    var pending = [AXBatch?]()
+    var pending = [Int: AXBatch]()
+    var width = 0
+    var columnIndices: [Int]?
     var selected: Bool?
     var enabled = true
   }
@@ -363,8 +340,7 @@ struct AXTableRows {
   // Resolve positions before fetching any projected text. AXCells may be sparse,
   // out of order or merged; the offset in AXChildren alone isn't a column index.
   private func load(_ row: inout RowData, at index: Int) throws -> String? {
-    guard row.cells.indices.contains(index) else { return nil }
-    if row.pending.indices.contains(index), var cell = row.pending[index] {
+    if var cell = row.pending.removeValue(forKey: index) {
       try check()
       // Fetch child handles in the same IPC as selectorText's missing labels and safe value.
       if !cell.secure {
@@ -372,7 +348,6 @@ struct AXTableRows {
       }
       var strings = [String?]()
       row.cells[index] = try cellText(&cell, strings: &strings)
-      row.pending[index] = nil
     }
     return row.cells[index]
   }
@@ -387,54 +362,83 @@ struct AXTableRows {
     var children = try attrs.elements("AXCells")
     if children.isEmpty { children = try attrs.elements(kAXChildrenAttribute) }
     if names || (children.isEmpty && !sparse) { row.strings = try attrs.selectorText() }
-    var cells = [(value: String, span: CFRange?)]()
-    var pending = [(value: AXBatch?, span: CFRange?)]()
+    var indices = [Int]()
     if children.isEmpty {
-      if sparse { pending.append((attrs, nil)) }
-      else if let own = display(attrs), !own.isEmpty { cells.append((own, nil)) }
+      if sparse {
+        row.pending[0] = attrs
+        indices.append(0)
+      } else if let own = display(attrs) {
+        row.cells[0] = own
+        indices.append(0)
+      }
     }
     var keys = sparse ? [] : [kAXChildrenAttribute]
     if columns != nil { keys.append(kAXColumnIndexRangeAttribute) }
-    for child in children {
+    var next = 0
+    // AXCells may repeat the same merged cell for each covered column.
+    var seen = Set<AXUIElement>()
+    var occupied = Set<Int>()
+    for child in children where seen.insert(child).inserted {
       var cell = try attributes(child, keys, labels: !sparse)
       if cell.role == kAXDisclosureTriangleRole { continue }
       let range = try columns == nil ? nil : axRange(cell.checked(kAXColumnIndexRangeAttribute))
       let span = range.flatMap { $0.location != NSNotFound && $0.length > 0 ? $0 : nil }
-      if sparse { pending.append((cell, span)) }
-      else { cells.append((try cellText(&cell, strings: &row.strings), span)) }
+      let index = span?.location ?? next
+      let length = span?.length ?? 1
+      guard length <= (columns?.count ?? Int.max) - index else {
+        throw RPCError(.targetChanged, "The cell is outside the table's columns.")
+      }
+      guard occupied.insert(index).inserted else {
+        throw RPCError(.targetChanged, "Multiple cells occupy column \(index).")
+      }
+      next = index + length
+      indices.append(index)
+      if sparse {
+        row.pending[index] = cell
+      } else {
+        row.cells[index] = try cellText(&cell, strings: &row.strings)
+      }
     }
     // A displayed cell is also a valid guard, independently of its individual AX labels.
     if names {
-      for cell in cells where !cell.value.isEmpty { row.strings.append(cell.value) }
+      for index in indices {
+        if let value = row.cells[index], !value.isEmpty { row.strings.append(value) }
+      }
     }
     if let columns {
-      if sparse {
-        row.pending = try columns.arrange(pending, empty: nil)
-        row.cells = [String](repeating: "", count: row.pending.count)
-      } else {
-        row.cells = try columns.arrange(cells, empty: "")
-      }
+      // Never allocate padding out to an unverified AXColumnIndexRange. Keep AX order
+      // and return its source indices when the exposed shape can't represent a gap.
+      row.width = columns.count ?? max(columns.names.count, indices.count)
+      if columns.count == nil, indices.contains(where: { $0 >= row.width }) { row.columnIndices = indices }
     }
     row.selected = try attrs.checked(kAXSelectedAttribute) as? Bool
     row.enabled = try attrs.checked(kAXEnabledAttribute) as? Bool != false
     return row
   }
 
-  private func cellText(_ cell: inout AXBatch, strings: inout [String?]) throws -> String {
+  private func cellText(_ cell: inout AXBatch, strings: inout [String?]) throws -> String? {
     strings += try cell.selectorText()
-    if cell.secure { return "" }
+    if cell.secure { return nil }
     var parts = [String]()
+    var explicitEmpty = false, redacted = false
     var seen: Set<AXUIElement> = [cell.el]
     var pending = try Array(cell.elements(kAXChildrenAttribute).reversed())
     while let el = pending.popLast() {
       guard seen.insert(el).inserted else { continue }
       var attrs = try attributes(el, [kAXChildrenAttribute])
       strings += try attrs.selectorText()
-      if attrs.secure || attrs.role == kAXDisclosureTriangleRole { continue }
-      if let value = display(attrs), !value.isEmpty { parts.append(value) }
+      if attrs.secure { redacted = true; continue }
+      if attrs.role == kAXDisclosureTriangleRole { continue }
+      if let value = display(attrs) {
+        if value.isEmpty { explicitEmpty = true } else { parts.append(value) }
+      }
       pending += try attrs.elements(kAXChildrenAttribute).reversed()
     }
-    if cell.role == kAXCellRole && !parts.isEmpty { return parts.joined(separator: " ") }
-    return display(cell) ?? parts.joined(separator: " ")
+    let own = display(cell)
+    if !parts.isEmpty, cell.role == kAXCellRole || own?.isEmpty != false {
+      return parts.joined(separator: " ")
+    }
+    if let own, !own.isEmpty { return own }
+    return !redacted && (own == "" || explicitEmpty) ? "" : nil
   }
 }

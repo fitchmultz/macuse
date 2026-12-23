@@ -284,8 +284,28 @@ struct StoredElement {
     }
   }
 
+  // Reuse the verified process pin rather than looking up a new birth token after the wait.
+  fileprivate init(refreshing previous: Self, role: String, enabled: Bool?, secure: Bool) {
+    el = previous.el
+    pid = previous.pid
+    birthToken = previous.birthToken
+    inWebArea = previous.inWebArea
+    self.role = role
+    self.enabled = enabled
+    self.secure = secure
+  }
+
   fileprivate func hasLiveProcess(hostPid: pid_t) -> Bool {
     axPid(el) == pid && (pid == hostPid || birthToken.map { processAlive(pid, birth: $0) } == true)
+  }
+
+  func validateState(_ live: AXBatch, hostPid: pid_t, access: ElementAccess) throws {
+    let current = live[kAXEnabledAttribute] as? Bool
+    guard hasLiveProcess(hostPid: hostPid), live.role == role, live.secure == secure,
+      access == .read || current == enabled || (enabled == false && current == true)
+    else {
+      throw RPCError(.targetChanged, "Element process, role, security or enabled state changed.")
+    }
   }
 }
 extension CGRect {
@@ -417,7 +437,8 @@ struct ObservedElement {
 struct WindowSnapshot {
   let pid: pid_t, birthToken: String, windowId: CGWindowID,
     windowDocument: String?, windowFrame: CGRect?
-  let windowElement: AXUIElement, menuBar: AXUIElement?, elements: [String: StoredElement]
+  let windowElement: AXUIElement, menuBar: AXUIElement?
+  var elements: [String: StoredElement]
   let root: AXUIElement, projection: AXProjection, records: [ObservedElement],
     truncated: Bool, truncatedReasons: [TruncationReason]
   // A filtered subtree can omit its own root from records. Keep its process and web
@@ -564,29 +585,23 @@ struct WindowSnapshot {
       throw RPCError(.targetChanged, "Element no longer belongs to the observed target.")
     }
   }
-  func resolve(_ ref: String, _ w: NativeWindow, enabledRequired: Bool = true) throws
+  func resolve(_ ref: String, _ w: NativeWindow, access: ElementAccess = .requireEnabled) throws
     -> StoredElement
   {
     try validate(w)
     let e = try element(ref)
-    try Self.validateElement(e, w, menuBar: menuBar, enabledRequired: enabledRequired)
+    try Self.validateElement(e, w, menuBar: menuBar, access: access)
     return e
   }
   static func validateElement(
-    _ e: StoredElement, _ w: NativeWindow, menuBar: AXUIElement? = nil, enabledRequired: Bool,
+    _ e: StoredElement, _ w: NativeWindow, menuBar: AXUIElement? = nil, access: ElementAccess = .requireEnabled,
     selector: LiveActionRef? = nil, deadline: ContinuousClock.Instant? = nil
   ) throws {
     var live = AXBatch(e.el, AXBatch.identity + [kAXEnabledAttribute])
     try selector?.recheck(&live, root: w.el, deadline: deadline)
-    let enabled = live[kAXEnabledAttribute] as? Bool
-    guard e.hasLiveProcess(hostPid: w.pid), live.role == e.role,
-      enabled == e.enabled || (e.enabled == false && enabled == true),
-      live.secure == e.secure
-    else {
-      throw RPCError(.targetChanged, "Element process, role, security or enabled state changed.")
-    }
+    try e.validateState(live, hostPid: w.pid, access: access)
     try validateMembership(e.el, w, menuBar: menuBar)
-    if enabledRequired && enabled == false {
+    if access == .requireEnabled && live[kAXEnabledAttribute] as? Bool == false {
       throw RPCError(.unsupportedAction, "Element is disabled.")
     }
   }
@@ -600,7 +615,7 @@ struct WindowSnapshot {
       throw RPCError(
         .targetChanged, "Window frame changed since the cropRef snapshot. Observe again.")
     }
-    _ = try resolve(ref, w, enabledRequired: false)
+    _ = try resolve(ref, w, access: .allowDisabled)
   }
   func cropBounds(_ ref: String, _ w: NativeWindow) throws -> CGRect {
     try validateCropRefPreDispatch(ref, w)
@@ -647,7 +662,7 @@ extension SurfaceOwner {
 }
 struct SurfaceSnapshot {
   let scope: SurfaceScope
-  let elements: [String: SurfaceItem]
+  var elements: [String: SurfaceItem]
   let owners: [SurfaceOwner]
 
   init(scope: SurfaceScope, elements: [String: SurfaceItem], owners: [SurfaceOwner] = []) {
@@ -704,7 +719,7 @@ struct SurfaceSnapshot {
     return []
   }
 
-  func resolve(_ ref: String, pidFilter: pid_t?, enabledRequired: Bool = true) throws -> SurfaceItem {
+  func resolve(_ ref: String, pidFilter: pid_t?, access: ElementAccess = .requireEnabled) throws -> SurfaceItem {
     guard let item = elements[ref] else {
       throw RPCError(.staleSnapshot, "Unknown \(scope.rawValue) ref \(ref).")
     }
@@ -713,14 +728,12 @@ struct SurfaceSnapshot {
     let entry = item.stored
     let live = AXBatch(entry.el, AXBatch.identity + [kAXEnabledAttribute])
     let enabled = try live.optional(kAXEnabledAttribute) as? Bool
-    guard entry.hasLiveProcess(hostPid: owner.pid),
-      try live.checked(kAXRoleAttribute) as? String == entry.role,
-      try live.optional(kAXSubroleAttribute) as? String == item.subrole,
-      enabled == entry.enabled || (entry.enabled == false && enabled == true),
-      live.secure == entry.secure
+    _ = try live.checked(kAXRoleAttribute)
+    guard try live.optional(kAXSubroleAttribute) as? String == item.subrole
     else { throw RPCError(.targetChanged, "Surface element identity or state changed.") }
+    try entry.validateState(live, hostPid: owner.pid, access: access)
     try validateMembership(item)
-    if enabledRequired && enabled == false {
+    if access == .requireEnabled && enabled == false {
       throw RPCError(.unsupportedAction, "Surface element is disabled.")
     }
     return item
@@ -802,7 +815,7 @@ enum Snapshot {
 // delivered observations should occupy a slot in the shared snapshot store.
 struct PendingObservation {
   var fields: Object
-  let snapshot: Snapshot?
+  var snapshot: Snapshot?
 
   func withAXText() -> Self {
     var result = self
@@ -1142,10 +1155,6 @@ struct ParsedWaitCondition {
   let branches: [ParsedWaitBranch]
   let clipboard: ClipboardWait?
 
-  var containsWindowAbsent: Bool {
-    branches.contains { $0.predicate.kind == "window_absent" }
-  }
-
   var containsOCR: Bool {
     branches.contains { $0.predicate.ocr != nil }
   }
@@ -1170,9 +1179,9 @@ struct ParsedWaitCondition {
       guard let rawConditions = condition["conditions"] as? [Any] else {
         throw RPCError(.invalidArgument, "condition.kind: \"anyOf\" requires a conditions array.")
       }
-      guard (2...10).contains(rawConditions.count) else {
+      guard rawConditions.count >= 2 else {
         throw RPCError(
-          .invalidArgument, "condition.kind: \"anyOf\" requires 2 to 10 leaf conditions.")
+          .invalidArgument, "condition.kind: \"anyOf\" requires at least two leaf conditions.")
       }
       var parsed = [ParsedWaitBranch]()
       parsed.reserveCapacity(rawConditions.count)
@@ -1211,14 +1220,10 @@ struct ParsedWaitCondition {
       throw RPCError(.invalidArgument, "saveImagePath must be non-empty.")
     }
     let capture = try CaptureRequest(p)
-    if containsWindowAbsent && capture.requested {
-      let subject =
-        isAnyOf
-        ? "condition.kind: \"anyOf\" containing \"window_absent\""
-        : "condition.kind: \"window_absent\""
+    if capture.requested && branches.allSatisfy({ $0.predicate.kind == "window_absent" }) {
       throw RPCError(
         .invalidArgument,
-        "\(subject) does not support screenshot, ocr, or saveImagePath.")
+        "Capture requires at least one condition other than window_absent.")
     }
     return savePath
   }
@@ -1249,18 +1254,12 @@ struct MultiWaitResult {
     for entry in entries {
       if entry.predicate.kind == "element_absent" {
         if !eliminated.contains(entry.index) && !truncated && !lazyWebPending {
-          return (
-            entry.index,
-            WaitMatch(
-              fields: nil, el: nil, truncated: false, truncatedReasons: [],
-              visitedCount: visitedCount))
+          return (entry.index, WaitMatch(visitedCount: visitedCount))
         }
       } else if let hit = matches[entry.index] {
         return (
           entry.index,
-          WaitMatch(
-            fields: hit.fields, el: hit.el, truncated: false, truncatedReasons: [],
-            visitedCount: visitedCount))
+          WaitMatch(fields: hit.fields, element: hit.element, visitedCount: visitedCount))
       }
     }
     return nil
@@ -1778,7 +1777,7 @@ struct Tree {
       }
       records.append(ObservedElement(ref: ref, stored: stored, fields: item))
       if !matchedEntries.isEmpty {
-        let hit = WaitMatch(fields: item, el: el, visitedCount: visitedCount)
+        let hit = WaitMatch(fields: item, element: .window(stored), visitedCount: visitedCount)
         for entry in matchedEntries {
           waitMatches[entry.index] = hit
           if entry.predicate.kind == "element_absent" {
@@ -1928,7 +1927,7 @@ extension Tree {
   mutating func waitMatchResult() -> WaitMatch {
     if let first = records.first {
       return WaitMatch(
-        fields: first.fields, el: first.stored.el, truncated: truncated,
+        fields: first.fields, element: .window(first.stored), truncated: truncated,
         truncatedReasons: truncatedReasons, visitedCount: visitedCount)
     }
     if let deadline, now() >= deadline {
@@ -1955,19 +1954,32 @@ extension Tree {
   }
 }
 
+enum WaitElement {
+  case window(StoredElement, menuBar: AXUIElement? = nil)
+  case surface(SurfaceItem)
+
+  var el: AXUIElement {
+    switch self {
+    case .window(let stored, _): return stored.el
+    case .surface(let item): return item.stored.el
+    }
+  }
+}
+
 struct WaitMatch {
   let fields: Object?
-  let el: AXUIElement?
+  let element: WaitElement?
+  var el: AXUIElement? { element?.el }
   let truncated: Bool
   let truncatedReasons: [TruncationReason]
   let visitedCount: Int?
 
   init(
-    fields: Object? = nil, el: AXUIElement? = nil, truncated: Bool = false,
+    fields: Object? = nil, element: WaitElement? = nil, truncated: Bool = false,
     truncatedReasons: [TruncationReason] = [], visitedCount: Int? = nil
   ) {
     self.fields = fields
-    self.el = el
+    self.element = element
     self.truncated = truncated
     self.truncatedReasons = truncatedReasons
     self.visitedCount = visitedCount
@@ -2099,7 +2111,14 @@ enum WaitRef {
     fields["identifier"] = id
     fields["value"] = value
     fields["enabled"] = enabled
-    return WaitMatch(fields: fields, el: element)
+    let current = StoredElement(refreshing: stored, role: role, enabled: enabled, secure: secure)
+    switch self {
+    case .window(let snapshot, _):
+      return WaitMatch(fields: fields, element: .window(current, menuBar: snapshot.menuBar))
+    case .surface(_, let item):
+      let updated = SurfaceItem(owner: item.owner, stored: current, subrole: subrole)
+      return WaitMatch(fields: fields, element: .surface(updated))
+    }
   }
 
   private func missing(_ predicate: WaitPredicate, attributes: AXBatch, checking keys: [String])
@@ -2152,7 +2171,7 @@ enum WaitRef {
     [IndexedWaitPredicate(index: 0, predicate: predicate)], in: w, deadline: deadline)
   let hit = result.matches[0]
   return WaitMatch(
-    fields: hit?.fields, el: hit?.el, truncated: result.truncated,
+    fields: hit?.fields, element: hit?.element, truncated: result.truncated,
     truncatedReasons: result.truncatedReasons, visitedCount: result.visitedCount)
 }
 
@@ -2328,7 +2347,7 @@ struct SurfaceObservation {
           fields.removeValue(forKey: "ref")  // Refs are returned only with a retained observation.
           fields["value"] = value
           matches[entry.index] = WaitMatch(
-            fields: fields, el: item.stored.el, visitedCount: visitedCount)
+            fields: fields, element: .surface(item), visitedCount: visitedCount)
           if pred.kind == "element_absent" {
             eliminated.insert(entry.index)
           } else {
@@ -3051,7 +3070,7 @@ func windowReferenceSnapshot(
         try old.validateDiffTarget(w, menuRoot: menuRoot)
         entry = try old.element(ref)
       } else {
-        entry = try old.resolve(ref, w, enabledRequired: false)
+        entry = try old.resolve(ref, w, access: .read)
         guard menu == (old.menuBar != nil) else {
           throw RPCError(.targetChanged, "Root scope changed.")
         }
@@ -3099,7 +3118,7 @@ func windowReferenceSnapshot(
   return result
 }
 
-private func windowObservation(
+func windowObservation(
   _ w: NativeWindow, wid: CGWindowID, tree: Tree, menuRoot: AXUIElement?, entry: StoredElement?,
   baseline: (id: String, snapshot: WindowSnapshot)?
 ) -> PendingObservation {
@@ -3180,7 +3199,7 @@ extension LiveActionRef {
         throw RPCError(.targetChanged, "Window, document or bounds changed while resolving cropRef.")
       }
       try WindowSnapshot.validateElement(
-        entry, live, enabledRequired: false, selector: self, deadline: deadline)
+        entry, live, access: .allowDisabled, selector: self, deadline: deadline)
       let bounds = try entry.cropBounds(in: live)
       guard ContinuousClock.now < deadline else {
         throw RPCError(.actionFailed, "Timed out verifying cropRef bounds.")
@@ -3197,7 +3216,7 @@ func readTextSlice(
     throw RPCError(.invalidArgument, "textRange cannot use a menu bar snapshot.")
   }
   guard let wid = w.id else { throw RPCError(.targetChanged, "No verified window ID.") }
-  let entry = try prior.resolve(ref, w, enabledRequired: false)
+  let entry = try prior.resolve(ref, w, access: .read)
   guard !entry.secure && !isSecure(entry.el) else {
     throw RPCError(.permissionDenied, "Cannot read text range from a secure field.")
   }
@@ -3516,7 +3535,7 @@ struct ActObservePlan {
       }
       let entry: StoredElement
       if let pinned {
-        entry = try prior.resolve(textRange.rootRef, pinned, enabledRequired: false)
+        entry = try prior.resolve(textRange.rootRef, pinned, access: .read)
       } else {
         try prior.validatePreDispatchTarget(target: target, priorWindow: priorWindow, pinned: nil)
         entry = try prior.element(textRange.rootRef)
@@ -3552,7 +3571,7 @@ struct ActObservePlan {
           try prior.validateMembership(entry.el, pinned)
           rootEntry = entry
         } else {
-          rootEntry = try prior.resolve(rootRef, pinned, enabledRequired: false)
+          rootEntry = try prior.resolve(rootRef, pinned, access: .read)
         }
       } else {
         try prior.validatePreDispatchTarget(target: target, priorWindow: priorWindow, pinned: nil)

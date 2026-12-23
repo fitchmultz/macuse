@@ -91,6 +91,17 @@ function offlineMcpTransport() {
         };
       }
       if (method !== "observe") throw new Error("Unexpected native call: " + method);
+      if (params.textRange) {
+        const text = "é".repeat(params.textRange.length);
+        return {
+          snapshotId: "text-slice",
+          axText: "Document tree\\n[e4] AXTextArea\\n" + text,
+          textSlice: { text, range: params.textRange },
+          ...(params.screenshot ? {
+            screenshot: { base64: "A".repeat(${STDIO_DEFAULT_MAX_BUFFER_SIZE}), mimeType: "image/png" }
+          } : {}),
+        };
+      }
       if (params.scope === "clipboard") {
         return {
           scope: "clipboard", format: "text",
@@ -162,6 +173,28 @@ async function checkMcpClipboard(client) {
     } else {
       assert.ok(inlineClipboard === undefined, "Large clipboard data was also returned inline");
       assert.ok(text.some((block) => block.includes("structuredContent")));
+    }
+  }
+}
+
+/** @param {Client} client */
+async function checkMcpTextSlice(client) {
+  // Two-byte characters: one copy fits, two exceed the SDK's stdio buffer.
+  for (const screenshot of [false, true]) {
+    const textRange = { location: 0, length: Math.ceil(STDIO_DEFAULT_MAX_BUFFER_SIZE / 4) };
+    const result = await client.callTool({
+      name: "macuse_observe",
+      arguments: { windowId: 7, snapshotId: "prior", rootRef: "e4", textRange, screenshot },
+    });
+    assert.equal(result.isError, false);
+    const evidence = result.structuredContent;
+    assert.ok(isObject(evidence) && isObject(evidence.textSlice), "Missing text slice");
+    assert.ok(evidence.textSlice.text === "é".repeat(textRange.length), "Incomplete slice");
+    assert.deepEqual(evidence.textSlice.range, textRange);
+    assert.equal(evidence.axText, "Document tree\n[e4] AXTextArea");
+    assert.equal(evidence.snapshotId, "text-slice");
+    if (screenshot) {
+      assert.match(String(evidence.mcpNotice), /screenshot.*omitted/iu);
     }
   }
 }
@@ -277,6 +310,7 @@ async function offlineMcp() {
       bytes: Buffer.byteLength(image.data, "base64"),
     });
     await checkMcpClipboard(client);
+    await checkMcpTextSlice(client);
     await checkNearLimitCapture(client);
     await checkOversizeAction(client);
     const unexpected = await client.callTool({ name: "macuse_reset" });

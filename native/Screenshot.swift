@@ -305,7 +305,9 @@ func screenshot(
   let keepImage = try CaptureRequest(options).image
   let raster: ScreenshotRaster
   do {
-    (raster, _) = try await captureRaster(["maxImageDimension": dimension], CaptureWindow(window))
+    (raster, _) = try await captureRaster(
+      ["maxImageDimension": dimension], CaptureWindow(window),
+      showsCursor: keepImage && options.flag("showsCursor"))
   } catch let change as CaptureWindowChanged {
     // A reused inventory pin may detect the movement before Vision even runs.
     try await checkOCRPresentation(window, current: { _ in change.current })
@@ -348,9 +350,6 @@ private func captureRaster(
   screenRegion: CGRect? = nil
 ) async throws -> (ScreenshotRaster, Int) {
   let maxSize = try p.int("maxImageDimension", Screenshot.defaultMaxDimension)
-  guard (1...8192).contains(maxSize) else {
-    throw RPCError(.invalidArgument, "maxImageDimension must be 1...8192.")
-  }
   let cursor = try p.flag("showsCursor", showsCursor)
   let display: CGDirectDisplayID =
     try p["displayId"] == nil ? CGMainDisplayID() : p.integer("displayId")
