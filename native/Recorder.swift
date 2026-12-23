@@ -10,13 +10,10 @@ private extension RecorderApp {
 }
 
 private struct RecorderEvent {
-  static let mask: NSEvent.EventTypeMask = [
-    .keyDown, .leftMouseDown, .leftMouseDragged, .leftMouseUp,
-    .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .scrollWheel,
-  ]
+  static let mask: NSEvent.EventTypeMask = [.keyDown, RecorderPointer.mask, .scrollWheel]
 
   let type: NSEvent.EventType, time: Double, app: RecorderApp?, flags: NSEvent.ModifierFlags
-  let location: CGPoint, button: String?, clickCount: Int?, targetPid: pid_t?
+  let location: CGPoint, pointer: RecorderPointer?, targetPid: pid_t?
   let scrollX: Double, scrollY: Double, secureInput: Bool
 
   init(_ event: NSEvent, _ cg: CGEvent?, app: RecorderApp?) {
@@ -27,13 +24,7 @@ private struct RecorderEvent {
     let point = event.locationInWindow
     location = cg?.location ?? CGPoint(x: point.x, y: CGDisplayBounds(CGMainDisplayID()).height - point.y)
     targetPid = cg.flatMap { pid_t(exactly: $0.getIntegerValueField(.eventTargetUnixProcessID)) }
-    switch type {
-    case .leftMouseDown, .leftMouseDragged, .leftMouseUp: button = "left"
-    case .rightMouseDown, .rightMouseUp: button = "right"
-    case .otherMouseDown, .otherMouseUp: button = event.buttonNumber == 2 ? "middle" : nil
-    default: button = nil
-    }
-    clickCount = button == nil ? nil : event.clickCount
+    pointer = RecorderPointer(event)
     scrollX = type == .scrollWheel ? event.scrollingDeltaX : 0
     scrollY = type == .scrollWheel ? event.scrollingDeltaY : 0
     secureInput = type == .keyDown && IsSecureEventInputEnabled()
@@ -240,19 +231,23 @@ private final class RecordingCapture: @unchecked Sendable {
   }
 
   private func recordPointer(_ raw: RecorderEvent) {
-    let pinned: RecorderApp?
-    switch raw.type {
-    case .leftMouseUp, .rightMouseUp, .otherMouseUp:
-      pinned = raw.button.flatMap { pointerApps.removeValue(forKey: $0) }
-    case .leftMouseDragged: pinned = pointerApps["left"]
-    default: pinned = nil
+    guard raw.pointer != nil || raw.type == .scrollWheel else { return }
+    let pinned = raw.pointer.flatMap { pointer -> RecorderApp? in
+      switch pointer.phase {
+      case .down: return nil
+      case .dragged: return pointerApps[pointer.button]
+      case .up: return pointerApps.removeValue(forKey: pointer.button)
+      }
     }
     let recipient = raw.targetPid.flatMap { $0 > 0 ? RecorderApp(NSRunningApplication(processIdentifier: $0)) : nil }
-    let hit = raw.type == .leftMouseDragged ? nil : recorderHit(at: raw.location, in: pinned)
+    let hit = raw.pointer?.phase == .dragged ? nil : recorderHit(at: raw.location, in: pinned)
     guard let app = pinned ?? hit?.app ?? recipient ?? raw.app else { return }
-    var fields: Object = ["location": pointJSON(raw.location)]
+    var fields = raw.pointer?.fields ?? [:]
+    fields["location"] = pointJSON(raw.location)
     fields["locator"] = hit?.locator
-    if raw.type == .scrollWheel {
+    if let pointer = raw.pointer {
+      if pointer.phase == .down { pointerApps[pointer.button] = app }
+    } else {
       let horizontal = abs(raw.scrollX) > abs(raw.scrollY)
       let delta = horizontal ? raw.scrollX : raw.scrollY
       guard delta != 0, delta.isFinite else { return }
@@ -261,17 +256,6 @@ private final class RecordingCapture: @unchecked Sendable {
       fields["amount"] = abs(delta)
       fields["deltaX"] = raw.scrollX
       fields["deltaY"] = raw.scrollY
-    } else {
-      guard let button = raw.button else { return }
-      fields["button"] = button
-      fields["clickCount"] = raw.clickCount
-      switch raw.type {
-      case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-        pointerApps[button] = app
-        fields["kind"] = "pointer_down"
-      case .leftMouseDragged: fields["kind"] = "pointer_dragged"
-      default: fields["kind"] = "pointer_up"
-      }
     }
     append(fields, app: app, at: raw.time)
   }

@@ -1,4 +1,4 @@
-import CoreGraphics
+import AppKit
 import Foundation
 
 @main struct RecorderTests {
@@ -17,6 +17,7 @@ import Foundation
         precondition(error.code == .invalidArgument)
       }
     }
+    checkScrollTargets()
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -61,9 +62,23 @@ import Foundation
     }
     precondition(uncertain["kind"] as? String == "type" && uncertain["text"] as? String == "fixture")
     let first = ["x": 100.0, "y": 110.0], last = ["x": 108.0, "y": 110.0]
-    try append("pointer_down", 2.6, ["button": "left", "location": first])
-    try append("pointer_dragged", 2.7)
-    try append("pointer_up", 2.8, ["button": "left", "location": last])
+    let gestures: [(button: CGMouseButton, types: [CGEventType])] = [
+      (.left, [.leftMouseDown, .leftMouseDragged, .leftMouseUp]),
+      (.right, [.rightMouseDown, .rightMouseDragged, .rightMouseUp]),
+      (.center, [.otherMouseDown, .otherMouseDragged, .otherMouseUp]),
+    ]
+    for (i, gesture) in gestures.enumerated() {
+      for (j, type) in gesture.types.enumerated() {
+        let point = j == 0 ? first : last
+        let cg = CGEvent(mouseEventSource: nil, mouseType: type,
+          mouseCursorPosition: CGPoint(x: point["x"]!, y: point["y"]!), mouseButton: gesture.button)!
+        let event = NSEvent(cgEvent: cg)!
+        precondition(RecorderPointer.mask.contains(.init(type: event.type)))
+        var fields = RecorderPointer(event)!.fields
+        fields["location"] = point
+        try artifacts.append(fields, app: app, at: time + 2.6 + Double(i) * 0.1 + Double(j) * 0.03)
+      }
+    }
     try append("scroll", 2.9, ["direction": "down", "amount": 4.0])
     try append("scroll", 3.0, ["direction": "down", "amount": 6.0])
     try append("pointer_down", 3.1, ["button": "left", "location": first, "locator": ["role": "AXMenuBarItem"]])
@@ -79,12 +94,20 @@ import Foundation
     precondition(workflow["version"] as? Int == 1)
     precondition(steps.compactMap { $0["kind"] as? String } == [
       "type", "type", "type", "key", "redacted_input", "redacted_input", "redacted_input",
-      "drag", "scroll", "select_menu", "type",
+      "drag", "drag", "drag", "scroll", "select_menu", "type",
     ])
     precondition(steps[0]["text"] as? String == "Hi!" && steps[0]["characters"] == nil)
-    precondition(steps[7]["toLocation"] as? [String: Double] == last)
-    precondition(steps[8]["amount"] as? Double == 10)
-    precondition(steps[9]["path"] as? [String] == ["File", "Export…"])
+    let buttons = ["left", "right", "middle"]
+    let rawDrags = try events.split(separator: "\n").compactMap { line -> String? in
+      let event = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! Object
+      return event["kind"] as? String == "pointer_dragged" ? event["button"] as? String : nil
+    }
+    precondition(rawDrags == buttons)
+    let drags = steps.filter { $0["kind"] as? String == "drag" }
+    precondition(drags.compactMap { $0["button"] as? String } == buttons)
+    precondition(drags.allSatisfy { $0["toLocation"] as? [String: Double] == last })
+    precondition(steps[10]["amount"] as? Double == 10)
+    precondition(steps[11]["path"] as? [String] == ["File", "Export…"])
     precondition(metadata["state"] as? String == "stopped" && metadata["redactedCount"] as? Int == 3)
     precondition(metadata["stepCount"] as? Int == steps.count)
     precondition(metadata["eventCount"] as? Int == events.split(separator: "\n").count)
@@ -96,6 +119,36 @@ import Foundation
       precondition(info[.posixPermissions] as? Int == (key == "directory" ? 0o700 : 0o600))
     }
     print("Passed recorder coalescing, secure redaction, synthetic filtering, and private export")
+  }
+
+  private static func checkScrollTargets() {
+    var steps = RecorderSteps()
+    func scroll(_ time: Double, _ amount: Double, _ window: CGWindowID, _ pane: String) {
+      let locator: Object = ["windowId": window, "identifier": pane]
+      steps.accept([
+        "kind": "scroll", "pid": pid_t(42), "timestamp": time, "direction": "down",
+        "amount": amount, "locator": locator,
+      ], at: time)
+    }
+    scroll(0, 10, 11, "list")
+    scroll(0.75, 20, 22, "list")
+    scroll(1, 3, 22, "detail")
+    scroll(1.1, 4, 22, "detail")
+    let result = steps.finish()
+    precondition(result.compactMap { $0["amount"] as? Double } == [10, 20, 7])
+    let targets = result.compactMap { $0["locator"] as? Object }
+    precondition(targets.compactMap { $0["windowId"] as? CGWindowID } == [11, 22, 22])
+    precondition(targets.compactMap { $0["identifier"] as? String } == ["list", "list", "detail"])
+
+    // Without an AX hit, the pointer location is the only target evidence.
+    var unlocated = RecorderSteps()
+    for x in [20.0, 20.0, 300.0] {
+      unlocated.accept([
+        "kind": "scroll", "pid": pid_t(42), "direction": "down", "amount": 1.0,
+        "location": ["x": x, "y": 75.0],
+      ], at: 0)
+    }
+    precondition(unlocated.finish().compactMap { $0["amount"] as? Double } == [2, 1])
   }
 
   private static func object(_ result: Object, path: String) throws -> Object {
