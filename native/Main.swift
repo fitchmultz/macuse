@@ -519,24 +519,29 @@ private let actionChanges =
     }) else { throw CancellationError() }
     for (app, inventory) in zip(apps, inventories) {
       try Task.checkCancellation()
+      let siblings: [NativeWindow]
       do {
-        let siblings = try inventory.get()
-        allAxWindowIds.formUnion(siblings.compactMap(\.id))
-        let shown = siblings.filter {
-          (minimized || !$0.minimized) && (includeOffSpace || !$0.isLikelyOffSpace)
-        }
-        windows += shown
-        if includeBrowserTabs, !shown.isEmpty, BrowserFamily(app: app) != nil {
-          browserApps.append((app.processIdentifier, shown))
-        }
+        siblings = try inventory.get()
+      } catch let timeout as WindowDiscoveryTimeout {
+        unavailable.append((app.processIdentifier, errorFor(timeout)))
+        siblings = timeout.partial
       } catch let e as RPCError {
         if !singleTarget, discovery.isSilentSystemDaemon(app, axError: e.axError) { continue }
         unavailable.append((app.processIdentifier, e))
+        continue
+      }
+      allAxWindowIds.formUnion(siblings.compactMap(\.id))
+      let shown = siblings.filter {
+        (minimized || !$0.minimized) && (includeOffSpace || !$0.isLikelyOffSpace)
+      }
+      windows += shown
+      if includeBrowserTabs, !shown.isEmpty, BrowserFamily(app: app) != nil {
+        browserApps.append((app.processIdentifier, shown))
       }
     }
     let cgOnly = discovery.cgOnlyWindows(
       apps: apps, existingWindowIds: allAxWindowIds, includeOffSpace: includeOffSpace)
-    if singleTarget, let failure = unavailable.first,
+    if singleTarget, windows.isEmpty, let failure = unavailable.first,
       failure.error.axError == nil
         || !cgOnly.contains(where: { $0["visibility"] as? String == WindowVisibility.onScreen.rawValue })
     {

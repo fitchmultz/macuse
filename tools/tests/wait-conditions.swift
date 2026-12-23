@@ -1535,6 +1535,19 @@ enum WaitConditionsTest {
     precondition(expired.timedOut && !expired.matched)
     precondition(expired.observation["truncatedReasons"] as? [String] == ["timeout"])
 
+    probeTime = start
+    do {
+      _ = try await windowWaitProbe(
+        target: &target, branches: branches, state: &state, deadline: end, now: { probeTime },
+        resolveWindow: { _, _, _ in
+          probeTime = end
+          throw RPCError(.actionFailed, "Malformed AX inventory", axError: .failure)
+        })
+      preconditionFailure("A failed AX read at the deadline must not become an ordinary timeout")
+    } catch let error as RPCError {
+      precondition(error.code == .actionFailed && error.axError == .failure)
+    }
+
     // A zero-timeout probe has no retry budget. Other errors propagate even with time left.
     for (error, deadline): (RPCError, ContinuousClock.Instant?) in [
       (busy, nil),

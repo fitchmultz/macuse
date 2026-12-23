@@ -700,13 +700,19 @@ struct ListQuery {
 
 private let surfaceRoles: Set<String> = [kAXWindowRole, kAXSheetRole, kAXPopoverRole]
 
+struct WindowDiscoveryTimeout: LocalizedError {
+  var partial: [NativeWindow] = []
+  var errorDescription: String? { "Window discovery timed out." }
+}
+
 // Popovers can hang from controls deep in the view hierarchy. Scan only while
 // WindowServer still has unaccounted-for windows, without a tree preview limit.
 func scanNestedSurfaces(
   windows: [AXUIElement], statusItems: [AXUIElement], unmatched: Set<CGWindowID>,
+  deadline: ContinuousClock.Instant, check: () throws -> Void = Task.checkCancellation,
   role: (AXUIElement) throws -> String?, children: (AXUIElement) throws -> [AXUIElement],
   add: (AXUIElement, String, AXUIElement?) throws -> CGWindowID?
-) throws {
+) throws -> Bool {
   var remaining = unmatched
   let skipRoles: Set<String> = ["AXWebArea", kAXMenuBarRole, kAXTableRole, kAXOutlineRole]
   var visited = Set<AXUIElement>()
@@ -716,21 +722,26 @@ func scanNestedSurfaces(
   let roots = queue.count
   var head = 0
   while head < queue.count && !remaining.isEmpty {
+    try check()
+    guard ContinuousClock.now < deadline else { return false }
     let (node, owner) = queue[head]
     head += 1
     let nodeRole = try role(node)
     if head > roots, let nodeRole {
       if surfaceRoles.contains(nodeRole), let id = try add(node, nodeRole, owner) {
         remaining.remove(id)
-        if remaining.isEmpty { return }
+        if remaining.isEmpty { return true }
       }
       if skipRoles.contains(nodeRole) { continue }
     }
     let nextOwner = nodeRole == kAXWindowRole ? node : owner
-    for child in try children(node) where visited.insert(child).inserted {
-      queue.append((child, nextOwner))
+    for child in try children(node) {
+      try check()
+      guard ContinuousClock.now < deadline else { return false }
+      if visited.insert(child).inserted { queue.append((child, nextOwner)) }
     }
   }
+  return true
 }
 
 /// Per-request inventory. AX work never runs while the inventory lock is held.
@@ -740,6 +751,7 @@ final class Discovery {
   private var applications: [NativeApp]?
   private var activeDisplays: [ActiveDisplay]?
   private let deadline: ContinuousClock.Instant?
+  private let surfaceDeadline: ContinuousClock.Instant
 
   init(
     inventory: [CGEntry]? = nil, displays: [ActiveDisplay]? = nil, applications: [NativeApp]? = nil,
@@ -749,6 +761,8 @@ final class Discovery {
     self.activeDisplays = displays
     self.applications = applications
     self.deadline = deadline
+    // Share the normal AX scan budget across apps for an otherwise untimed list.
+    surfaceDeadline = deadline ?? .now + .milliseconds(AXWalkDefaults.observeScanBudgetMs)
   }
 
   var displays: [ActiveDisplay] {
@@ -875,7 +889,7 @@ final class Discovery {
     func check() throws {
       try checkCancellation()
       if let deadline, ContinuousClock.now >= deadline {
-        throw RPCError(.actionFailed, "Window discovery timed out.")
+        throw WindowDiscoveryTimeout()
       }
     }
     func checked<T>(_ read: @autoclosure () -> T) throws -> T {
@@ -1000,9 +1014,11 @@ final class Discovery {
     ).subtracting(knownIds)
 
     if let pinned { unmatchedCG.formIntersection([pinned.id]) }
+    var complete = true
     if !unmatchedCG.isEmpty {
-      try scanNestedSurfaces(
+      complete = try scanNestedSurfaces(
         windows: topWindows, statusItems: statusItems, unmatched: unmatchedCG,
+        deadline: surfaceDeadline, check: checkCancellation,
         role: { node in
           try indices[node].flatMap { candidates[$0].role }
             ?? checked(ax(node, kAXRoleAttribute)) as? String
@@ -1126,6 +1142,9 @@ final class Discovery {
         results.append(window)
       }
     }
+    // Listing can show already discovered windows, but selection cannot infer
+    // uniqueness or absence from a partial scan.
+    guard complete else { throw WindowDiscoveryTimeout(partial: results) }
     return results
   }
   func dockApp() throws -> NativeApp {

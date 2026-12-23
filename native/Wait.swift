@@ -581,12 +581,13 @@ struct WindowWaitState {
           winner = WindowBranchWin(branch: branch, window: childWin, match: nil, urlResult: nil)
         }
       }
-    } catch let error as RPCError where error.isTransientAXReadFailure
-      || (error.code == .actionFailed && deadline.map { now() >= $0 } == true)
-    {
+    } catch is WindowDiscoveryTimeout {
+      probe.timedOut = true
+      break
+    } catch let error as RPCError where error.isTransientAXReadFailure {
       guard let deadline else { throw error }
       // Unreadable isn't absent. Let the normal watches and fallback poll re-probe.
-      inventoryUnreadable = error.isTransientAXReadFailure
+      inventoryUnreadable = true
       probe.timedOut = now() >= deadline
       break
     }
