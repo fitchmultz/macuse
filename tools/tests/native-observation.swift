@@ -1307,6 +1307,30 @@ import Carbon.HIToolbox
       precondition(events.map(\.location) == [CGPoint(x: 320, y: 530), CGPoint(x: 470, y: 520), end, end])
     }
 
+    // Cancel over another window, both with a pinned drop and with an unclaimed tear-off.
+    for target in [destination, nil] {
+      try await Task {
+        var action = target == nil ? params : drop
+        if target == nil { action["durationMs"] = 10 }
+        let dispatch = ActionDispatch()
+        var events = [CGEvent]()
+        do {
+          _ = try await pointer(
+            "drag", action, dispatch, dragHit: { _ in receiver },
+            window: source, fromRef: nil, toRef: nil, toWindow: target,
+            post: { event, pid in
+              precondition(pid == source.pid && event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
+              events.append(event)
+              if event.type == .leftMouseDragged { withUnsafeCurrentTask { $0?.cancel() } }
+            })
+          preconditionFailure("Drag ignored cancellation")
+        } catch is CancellationError {}
+        precondition(dispatch.sent && events.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseUp])
+        precondition(frame.contains(events[1].location))
+        precondition(events[2].location == CGPoint(x: 320, y: 530), "Cancelled drag released outside the source")
+      }.value
+    }
+
     // The first motion crosses into the destination, which can move before the final motion.
     let moved = CGEntry(id: 8, pid: getpid(), frame: frame.offsetBy(dx: 10, dy: 0),
       layer: 0, zOrder: nil, onScreen: true, name: nil)

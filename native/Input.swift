@@ -1583,8 +1583,9 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
   let destination = allowOutside
     ? (toWindow ?? window).flatMap { $0.frame?.contains(to) == true ? $0 : nil }
     : toWindow
+  let backgroundCrossing = !session && dragging && destination?.id != window?.id
   func backgroundDropVisible() -> Bool {
-    guard !session, dragging, let destination, destination.id != window?.id else { return true }
+    guard backgroundCrossing, let destination else { return true }
     guard let hit = dragHit(to), hit.onScreen, hit.id == destination.id, hit.pid == destination.pid,
       hit.frame == (destination.cg?.frame ?? destination.frame)
     else { return false }
@@ -1683,7 +1684,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
       ? mouse(.mouseMoved, from, 0) : nil
     let start = try mouse(down, from, n)
     let end = try mouse(up, to, n)
-    var last = from
+    var release = from
     try dispatch.checkBeforeInput()
     // Session delivery can already have raised a window, but the drag hasn't begun.
     if let liveDrag, ContinuousClock.now >= liveDrag.deadline {
@@ -1693,9 +1694,10 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     send(start, at: from)
     defer {
       end.timestamp = DispatchTime.now().uptimeNanoseconds
-      send(end, at: last)
+      send(end, at: release)
     }
     if dragging {
+      var last = from
       let began = ContinuousClock.now
       for i in 1...steps {
         let t = Double(i) / Double(steps)
@@ -1703,8 +1705,6 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
           try await Task.sleep(until: began + .milliseconds(Double(duration) * t), clock: .continuous)
         }
         if i == steps, !backgroundDropVisible() {
-          // The previous point may already be over the replacement window. Release at the source.
-          last = from
           throw RPCError(.targetChanged, "Drag destination changed or is obscured.")
         }
         if session, i == steps, let destination,
@@ -1719,6 +1719,8 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
         try Task.checkCancellation()
         send(event, at: point)
         last = point
+        // Never release a cancelled background drag over an unchecked intermediate window.
+        if !backgroundCrossing || i == steps { release = point }
       }
     } else if duration > 0 {
       try await delay(ms: duration)
