@@ -3047,7 +3047,7 @@ nodeTest(
     const read = { type: "read_rows", ref, start: 1, count: 2 };
     const rows = [
       { index: 1, cells: ["Staging", "🦉".repeat(3000)], selected: false },
-      { index: 2, cells: ["Production", ""] },
+      { index: 2, cells: ["Production", ""], columnIndices: [0, 3] },
     ];
     const steps = [
       { type: "read_rows", rows, rowCount: 25, columns: ["Name", "Notes"], dispatched: false },
@@ -3131,6 +3131,8 @@ nodeTest("table queries preserve source positions, column order and cell guards"
     { column: "Name", text: "Prod", matchMode: "prefix" },
     { column: 0, text: "West" },
     { column: "1", text: "Live", matchMode: "contains" },
+    { column: "Owner", text: "" },
+    { column: 2, text: "", matchMode: "exact" },
   ];
   const actions = [
     ...["all", "selected", "visible"].map((rowScope) => ({
@@ -3160,7 +3162,8 @@ nodeTest("invalid column queries refuse the whole batch before dispatch", async 
     cell,
     [cell, { text: "Dev" }],
     [{ column: 0 }],
-    [{ ...cell, text: "" }],
+    [{ ...cell, text: "", matchMode: "prefix" }],
+    [{ ...cell, text: "", matchMode: "contains" }],
     [{ ...cell, matchMode: "regex" }],
     ...invalidColumns.map((column) => [{ column, text: cell.text }]),
   ];

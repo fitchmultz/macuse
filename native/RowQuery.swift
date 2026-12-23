@@ -36,13 +36,17 @@ struct RowQuery {
         throw RPCError(.invalidArgument, "where must be a nonempty array of column conditions.")
       }
       return try conditions.map { condition in
-        guard let column = condition["column"], let text = condition["text"] as? String, !text.isEmpty,
+        guard let column = condition["column"], let text = condition["text"] as? String,
           condition.keys.allSatisfy({ ["column", "text", "matchMode"].contains($0) })
         else {
           throw RPCError(.invalidArgument,
-            "Each where condition requires column and nonempty text, with optional matchMode.")
+            "Each where condition requires column and text, with optional matchMode.")
         }
-        return try (Column(column), text, TextMatchMode(condition["matchMode"] ?? "exact"))
+        let mode = try TextMatchMode(condition["matchMode"] ?? "exact")
+        guard !text.isEmpty || mode == .exact else {
+          throw RPCError(.invalidArgument, "Empty cell text requires exact matching.")
+        }
+        return try (Column(column), text, mode)
       }
     } ?? []
   }
@@ -84,6 +88,7 @@ struct ResolvedRowQuery {
   func matches(_ cell: (Int) throws -> String?) rethrows -> Bool {
     try predicates.allSatisfy { predicate in
       guard let text = try cell(predicate.column) else { return false }
+      if predicate.text.isEmpty { return text.isEmpty }
       return matchesText([text], query: predicate.text, mode: predicate.mode, caseSensitive: true)
     }
   }

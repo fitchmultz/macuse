@@ -171,6 +171,49 @@ import Carbon.HIToolbox
     }
     try checkScopes()
 
+    func checkEmptyCells() throws {
+      let unassigned = node(kAXTextFieldRole, [kAXValueAttribute: ""])
+      let owner = node(kAXCellRole, [
+        kAXColumnIndexRangeAttribute: column(1), kAXChildrenAttribute: [unassigned],
+      ])
+      let empty: Object = ["column": 1, "text": ""]
+      let named: Object = ["column": "Owner", "text": "", "matchMode": "exact"]
+      nodes[blank]?[kAXTitleAttribute] = "Owner"
+      nodes[c]?["AXCells"] = [owner]
+      defer {
+        nodes[blank]?[kAXTitleAttribute] = nil
+        nodes[c]?["AXCells"] = nil
+      }
+      // A has a secure value and B has no such cell. Both render as "", but only C is empty.
+      let page = try reader.read(["where": [named], "columns": [1]])
+      let hits = page["rows"] as! [Object]
+      precondition(hits.map { $0["index"] as! Int } == [2] && hits[0]["cells"] as? [String] == [""])
+      let guards = try reader.resolve([["where": [empty]], ["index": 2, "where": [named]]])
+      precondition(guards.map(\.el) == [c, c])
+      try reader.recheck(guards)
+      nodes[unassigned]?[kAXValueAttribute] = nil
+      expectRPCError(.targetChanged, "an empty value disappeared before selection") {
+        try reader.recheck(guards)
+      }
+      nodes[owner]?[kAXChildrenAttribute] = [secret]
+      nodes[owner]?[kAXValueAttribute] = ""
+      expectRPCError(.targetNotFound, "a redacted child is not an empty cell") {
+        _ = try reader.resolve([["where": [named]]])
+      }
+      nodes[owner]?[kAXChildrenAttribute] = nil
+      let direct = try reader.resolve([["where": [named]]])
+      precondition(direct.map(\.el) == [c])
+      let another = node(kAXCellRole, [
+        kAXColumnIndexRangeAttribute: column(1), kAXValueAttribute: "",
+      ])
+      nodes[b]?["AXCells"] = [last, first, another]
+      expectRPCError(.ambiguousTarget, "two unassigned rows need an index or another predicate") {
+        _ = try reader.resolve([["where": [empty]]])
+      }
+      nodes[b]?["AXCells"] = [last, first]
+    }
+    try checkEmptyCells()
+
     func checkQueries() throws {
       let stage: Object = ["column": "Name", "text": "Stag", "matchMode": "prefix"]
       let pin: Object = ["column": "State", "text": "in", "matchMode": "contains"]
@@ -267,8 +310,19 @@ import Carbon.HIToolbox
     try checkQueries()
 
     nodes[table]?[kAXColumnsAttribute] = nil
-    nodes[table]?[kAXColumnCountAttribute] = 3
     nodes[table]?[kAXColumnHeaderUIElementsAttribute] = [header]
+    nodes[table]?[kAXColumnCountAttribute] = 5
+    nodes[last]?[kAXColumnIndexRangeAttribute] = column(3)
+    let knownWidth = try reader.read(["start": 1, "count": 1])
+    let dense = (knownWidth["rows"] as! [Object])[0]
+    precondition(knownWidth["columns"] as? [String] == ["Name", "", "", "", ""])
+    precondition(dense["cells"] as? [String] == [long, "", "", "Pin", ""] && dense["columnIndices"] == nil)
+    nodes[table]?[kAXColumnCountAttribute] = nil
+    let unknownWidth = try reader.read(["start": 1, "count": 1])
+    let compact = (unknownWidth["rows"] as! [Object])[0]
+    precondition(compact["cells"] as? [String] == ["Pin", long] && compact["columnIndices"] as? [Int] == [3, 0])
+    nodes[table]?[kAXColumnCountAttribute] = 3
+    nodes[last]?[kAXColumnIndexRangeAttribute] = column(2)
     nodes[b]?["AXCells"] = [last]
     let sparse = try reader.read(["start": 1, "count": 1])
     precondition(sparse["columns"] as? [String] == ["Name", "", ""])
@@ -296,7 +350,28 @@ import Carbon.HIToolbox
     let onlyHeaders = try reader.read(["start": 0, "count": 1])
     precondition(onlyHeaders["columns"] as? [String] == ["Name", "", ""])
     precondition((onlyHeaders["rows"] as! [Object])[0]["cells"] as? [String] == ["Staging", "", "Pin"])
+    nodes[b]?["AXCells"] = [last]
+    let sparsePin: Object = ["column": 2, "text": "Pin"]
+    let byPosition = try reader.read([
+      "start": 1, "count": 1, "columns": [2, "Name", 2], "where": [sparsePin],
+    ])
+    let hit = byPosition["rows"] as! [Object]
+    precondition(hit.count == 1 && hit[0]["cells"] as? [String] == ["Pin", "", "Pin"])
+    precondition(hit[0]["columnIndices"] == nil && byPosition["columns"] as? [String] == ["", "Name", ""])
+    expectRPCError(.targetNotFound, "sparse State must not masquerade as Name") {
+      _ = try reader.resolve([["where": [["column": "Name", "text": "Pin"]]]])
+    }
+    let pinGuards = try reader.resolve([["index": 1, "where": [sparsePin]]])
+    try reader.recheck(pinGuards)
+    nodes[last]?[kAXColumnIndexRangeAttribute] = column(0)
+    expectRPCError(.targetChanged, "same text moved to another column") {
+      try reader.recheck(pinGuards)
+    }
+    nodes[last]?[kAXColumnIndexRangeAttribute] = column(2)
     nodes[table]?[kAXColumnHeaderUIElementsAttribute] = nil
+    let noWidth = try reader.read(["start": 1, "where": [sparsePin]])["rows"] as! [Object]
+    precondition(noWidth.count == 1 && noWidth[0]["cells"] as? [String] == ["Pin"])
+    precondition(noWidth[0]["columnIndices"] as? [Int] == [2])
     let invalidPosition = node(kAXCellRole, [
       kAXColumnIndexRangeAttribute: column(Int.max - 1), kAXValueAttribute: "B",
     ])
@@ -304,6 +379,7 @@ import Carbon.HIToolbox
     let noLayout = try reader.read(["start": 1])
     let unknown = noLayout["rows"] as! [Object]
     precondition(unknown[0]["cells"] as? [String] == ["B"])
+    precondition(unknown[0]["columnIndices"] as? [Int] == [Int.max - 1])
     precondition(unknown[1]["cells"] as? [String] == [])
     // A page's cell strings should be usable verbatim as guards, even when
     // their presentation is composed from more than one AX value.
@@ -359,6 +435,7 @@ import Carbon.HIToolbox
     precondition(full["columns"] == nil && all.count == 3)
     precondition(all[0]["cells"] as? [String] == ["Staging", "", "Pin"])
     precondition(all[1]["cells"] as? [String] == ["Pin", long])
+    precondition(all[1]["columnIndices"] as? [Int] == [2, 0] && all[0]["columnIndices"] == nil)
     precondition(all[0]["selected"] as? Bool == false && all[2]["selected"] == nil)
     precondition(all[2]["cells"] as? [String] == ["Staging UK"])
     ranges.removeAll()
@@ -3101,7 +3178,8 @@ import Carbon.HIToolbox
     }
     for bad: Any in [
       [], criteria[0], [["column": "Name"]], [["text": "Prod"]], [["column": true, "text": "x"]],
-      [["column": -1, "text": "x"]], [["column": "", "text": "x"]], [["column": 0, "text": ""]],
+      [["column": -1, "text": "x"]], [["column": "", "text": "x"]],
+      [["column": 0, "text": "", "matchMode": "prefix"]], [["column": 1, "text": "", "matchMode": "contains"]],
       [["column": 1, "text": "x", "matchMode": "regex"]],
       [criteria[0], ["column": 0, "text": "x", "role": "AXCell"]],
     ] {
