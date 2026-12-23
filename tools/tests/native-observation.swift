@@ -1118,11 +1118,11 @@ import Carbon.HIToolbox
       var points = [CGPoint]()
       let result = try await pointer(
         "drag", action, dispatch, dragHit: { _ in preconditionFailure("A tear-off has no pinned destination") },
-        window: source, fromRef: nil, toRef: nil
-      ) { event, pid in
-        precondition(pid == source.pid && event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
-        points.append(event.location)
-      }
+        window: source, fromRef: nil, toRef: nil,
+        post: { event, pid in
+          precondition(pid == source.pid && event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
+          points.append(event.location)
+        })
       precondition(dispatch.sent && result["delivery"] as? String == "background")
       precondition(result["verified"] as? Bool == false)
       precondition(points == [
@@ -1147,13 +1147,13 @@ import Carbon.HIToolbox
       var events = [CGEvent]()
       let result = try await pointer(
         "drag", drop, ActionDispatch(), dragHit: { point in point == end ? receiver : nil },
-        window: source, fromRef: nil, toRef: nil, toWindow: destination
-      ) { event, pid in
-        precondition(pid == source.pid)
-        precondition(event.getIntegerValueField(.eventTargetUnixProcessID) == Int64(source.pid))
-        precondition(event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
-        events.append(event)
-      }
+        window: source, fromRef: nil, toRef: nil, toWindow: destination,
+        post: { event, pid in
+          precondition(pid == source.pid)
+          precondition(event.getIntegerValueField(.eventTargetUnixProcessID) == Int64(source.pid))
+          precondition(event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
+          events.append(event)
+        })
       precondition(result["delivery"] as? String == "background" && result["verified"] as? Bool == false)
       precondition(events.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseDragged, .leftMouseUp])
       precondition(events.map(\.location) == [CGPoint(x: 320, y: 530), CGPoint(x: 470, y: 520), end, end])
@@ -1170,12 +1170,12 @@ import Carbon.HIToolbox
       do {
         _ = try await pointer(
           "drag", drop, dispatch, dragHit: { _ in hit },
-          window: source, fromRef: nil, toRef: nil, toWindow: destination
-        ) { event, pid in
-          precondition(pid == source.pid)
-          events.append(event)
-          if event.type == .leftMouseDragged { hit = moved }
-        }
+          window: source, fromRef: nil, toRef: nil, toWindow: destination,
+          post: { event, pid in
+            precondition(pid == source.pid)
+            events.append(event)
+            if event.type == .leftMouseDragged { hit = moved }
+          })
         preconditionFailure("Dropped onto an obscured or moved destination")
       } catch let error as RPCError {
         precondition(error.code == .targetChanged)
@@ -1192,9 +1192,9 @@ import Carbon.HIToolbox
       if window != nil { action["delivery"] = "session" }
       let dispatch = ActionDispatch()
       do {
-        _ = try await pointer("drag", action, dispatch, window: window, fromRef: nil, toRef: nil) { _, _ in
-          preconditionFailure("Session drag posted without allowFocus")
-        }
+        _ = try await pointer(
+          "drag", action, dispatch, window: window, fromRef: nil, toRef: nil,
+          post: { _, _ in preconditionFailure("Session drag posted without allowFocus") })
         preconditionFailure("Session drag accepted without allowFocus")
       } catch let error as RPCError {
         precondition(error.code == .focusRequired && !dispatch.sent)
