@@ -375,7 +375,10 @@ struct AXTableRows {
     var keys = sparse ? [] : [kAXChildrenAttribute]
     if columns != nil { keys.append(kAXColumnIndexRangeAttribute) }
     var next = 0
-    for child in children {
+    // AXCells may repeat the same merged cell for each covered column.
+    var seen = Set<AXUIElement>()
+    var occupied = Set<Int>()
+    for child in children where seen.insert(child).inserted {
       var cell = try attributes(child, keys, labels: !sparse)
       if cell.role == kAXDisclosureTriangleRole { continue }
       let range = try columns == nil ? nil : axRange(cell.checked(kAXColumnIndexRangeAttribute))
@@ -385,12 +388,13 @@ struct AXTableRows {
       guard length <= (columns?.count ?? Int.max) - index else {
         throw RPCError(.targetChanged, "The cell is outside the table's columns.")
       }
+      guard occupied.insert(index).inserted else {
+        throw RPCError(.targetChanged, "Multiple cells occupy column \(index).")
+      }
       next = index + length
       indices.append(index)
       if sparse {
-        guard row.pending.updateValue(cell, forKey: index) == nil else {
-          throw RPCError(.targetChanged, "Multiple cells occupy column \(index).")
-        }
+        row.pending[index] = cell
       } else {
         row.cells[index] = try cellText(&cell, strings: &row.strings)
       }

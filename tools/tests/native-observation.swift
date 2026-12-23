@@ -195,6 +195,9 @@ import Carbon.HIToolbox
       expectRPCError(.targetChanged, "an empty value disappeared before selection") {
         try reader.recheck(guards)
       }
+      expectRPCError(.targetNotFound, "no value or labels is not an explicit empty value") {
+        _ = try reader.resolve([["where": [empty]]])
+      }
       nodes[owner]?[kAXChildrenAttribute] = [secret]
       nodes[owner]?[kAXValueAttribute] = ""
       expectRPCError(.targetNotFound, "a redacted child is not an empty cell") {
@@ -330,7 +333,8 @@ import Carbon.HIToolbox
     let merged = node(kAXCellRole, [
       kAXColumnIndexRangeAttribute: column(0, span: 2), kAXValueAttribute: "A",
     ])
-    nodes[b]?["AXCells"] = [merged, button]
+    // A merged cell can be exposed once per column it spans.
+    nodes[b]?["AXCells"] = [merged, merged, button]
     nodes[c]?[kAXTitleAttribute] = nil
     let withSpacer = try reader.read(["start": 1])
     let tail = withSpacer["rows"] as! [Object]
@@ -342,6 +346,15 @@ import Carbon.HIToolbox
     let afterSpan = spanning["rows"] as! [Object]
     precondition(afterSpan.count == 1 && afterSpan[0]["index"] as? Int == 1)
     precondition(afterSpan[0]["cells"] as? [String] == ["", "A"])
+    let byName: Object = ["index": 1, "where": [["column": "Name", "text": "A"]]]
+    try reader.recheck(reader.resolve([byName]))
+    nodes[b]?["AXCells"] = [first, merged, button]
+    for page: Object in [["start": 1], ["start": 1, "columns": ["Name"]]] {
+      expectRPCError(.targetChanged, "distinct cells claim the same column") { _ = try reader.read(page) }
+    }
+    expectRPCError(.targetChanged, "conflicting cells cannot guard selection") {
+      _ = try reader.resolve([byName])
+    }
     nodes[b]?["AXCells"] = [live, secret, button, text]
     expectRPCError(.targetChanged, "extra cells must not silently widen an exposed table") {
       _ = try reader.read(["start": 1, "count": 1])
