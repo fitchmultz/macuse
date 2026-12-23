@@ -250,6 +250,25 @@ nodeTest(
   },
 );
 
+nodeTest("more navigation time never shortens the linked worker's deadline", async (t) => {
+  const { session, steps } = await linkedSession(t);
+  // Freeze elapsed preflight time so adjacent request budgets are comparable.
+  t.mock.method(performance, "now", () => 100);
+  let previous = 0;
+  for (const timeoutMs of [500, 1_499, 1_500, 1_501, 1_600, 2_000, 10_000, 30_000]) {
+    const result = await session.callTool("macuse_act", { action: open, timeoutMs });
+    assert.equal(result.isError, false, result.structuredContent.error?.message);
+    const step = steps.at(-1);
+    assert.ok(step?.type === "page_open" && typeof step.timeoutMs === "number");
+    assert.ok(
+      step.timeoutMs >= previous,
+      `${timeoutMs} ms reduced ${previous} to ${step.timeoutMs}`,
+    );
+    assert.ok(step.timeoutMs > timeoutMs / 2 && step.timeoutMs < timeoutMs);
+    previous = step.timeoutMs;
+  }
+});
+
 nodeTest(
   "a legacy profile refuses the entire batch before opening a tab or reading files",
   async (t) => {

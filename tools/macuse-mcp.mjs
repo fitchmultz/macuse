@@ -7,6 +7,7 @@ import {
   STDIO_DEFAULT_MAX_BUFFER_SIZE,
 } from "@modelcontextprotocol/sdk/shared/stdio.js";
 import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { isObject } from "../lib/guards.mjs";
 import { focusGuidance, tools } from "../lib/tools.mjs";
 import { VERSION } from "./macuse-utils.mjs";
 
@@ -131,6 +132,34 @@ function evidenceOnly(result, id, notice) {
   );
 }
 
+/**
+ * @param {StructuredContent} result
+ * @param {RequestId} id
+ * @param {string} notice
+ * @param {Extract<Content, { type: "image" }>[]} [images]
+ */
+function fitCompactReply(result, id, notice, images) {
+  const reply = compactReply(result, notice, images);
+  if (fitsReply(reply, id)) {
+    return reply;
+  }
+  // Native appends the exact text slice to its AX description. Keep the tree,
+  // slice header and structured slice before giving up any unique evidence.
+  const { axText, ...rest } = result;
+  const text = isObject(rest.textSlice) ? rest.textSlice.text : undefined;
+  if (
+    typeof axText !== "string" ||
+    typeof text !== "string" ||
+    text === "" ||
+    (axText !== text && !axText.endsWith(`\n${text}`))
+  ) {
+    return;
+  }
+  const evidence = axText === text ? rest : { ...rest, axText: axText.slice(0, -text.length - 1) };
+  const single = compactReply(evidence, notice, images);
+  return fitsReply(single, id) ? single : undefined;
+}
+
 /** @param {import("../lib/macuse-session.mjs").MacuseResult} result @param {RequestId} id */
 function boundedReply(result, id) {
   const { content, isError, details, structuredContent } = result;
@@ -150,12 +179,13 @@ function boundedReply(result, id) {
     if (fitsReply(reply, id)) {
       return reply;
     }
-    const compact = compactReply(
+    const compact = fitCompactReply(
       structuredContent,
+      id,
       "Read tool evidence in structuredContent.",
       images,
     );
-    if (fitsReply(compact, id)) {
+    if (compact !== undefined) {
       return compact;
     }
   }
@@ -167,8 +197,8 @@ function boundedReply(result, id) {
       : "";
   if (images.length > 0) {
     const notice = `${screenshotNotice}Read tool evidence in structuredContent.${replayNotice}`;
-    const withoutImage = compactReply({ ...structuredContent, mcpNotice: notice }, notice);
-    if (fitsReply(withoutImage, id)) {
+    const withoutImage = fitCompactReply({ ...structuredContent, mcpNotice: notice }, id, notice);
+    if (withoutImage !== undefined) {
       return withoutImage;
     }
   }
