@@ -198,7 +198,7 @@ func browserScanDeadline(
   let nowNs = now.uptimeNanoseconds
   let endNs = requestDeadline.uptimeNanoseconds
   guard endNs > nowNs else { return ContinuousClock.now }
-  return ContinuousClock.now + .nanoseconds(Int64(bitPattern: endNs - nowNs))
+  return ContinuousClock.now + .nanoseconds(endNs - nowNs)
 }
 
 func browserMetadata(

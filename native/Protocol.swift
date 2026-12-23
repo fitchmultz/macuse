@@ -41,12 +41,12 @@ struct RPCRequest {
       } else {
         throw RPCError(.invalidArgument, "Expected actions.")
       }
-      guard (1...200).contains(steps.count) else {
-        throw RPCError(.invalidArgument, "Expected 1...200 actions.")
+      guard !steps.isEmpty else {
+        throw RPCError(.invalidArgument, "Expected at least one action.")
       }
       return try steps.map { step in
         let kind = try step.string("type")
-        if kind == "sleep" { try step.validateInteger("ms", in: 0...60_000) }
+        if kind == "sleep" { _ = try step.milliseconds("ms") }
         return (kind, step)
       }
     }
@@ -418,6 +418,14 @@ extension Dictionary where Key == String, Value == Any {
   func int(_ key: String, _ fallback: Int) throws -> Int {
     try self[key] == nil ? fallback : integer(key)
   }
+  func milliseconds(_ key: String, minimum: Int = 0) throws -> Int {
+    // The JSON client and NSNumber parser must agree on the exact number of milliseconds.
+    let ms: Int = try integer(key)
+    guard ms >= minimum, ms < 1 << 53 else {
+      throw RPCError(.invalidArgument, "\(key) must be a safe integer of at least \(minimum).")
+    }
+    return ms
+  }
   func validateInteger(_ key: String, in range: ClosedRange<Int>) throws {
     if self[key] != nil, try !range.contains(integer(key)) {
       throw RPCError(.invalidArgument, "\(key) must be \(range.lowerBound)...\(range.upperBound).")
@@ -463,9 +471,7 @@ func delay(ms: Int) async throws { try await Task.sleep(for: .milliseconds(ms)) 
 
 func optionalTimeoutMs(_ p: Object) throws -> Int? {
   guard p["timeoutMs"] != nil else { return nil }
-  let ms = try p.integer("timeoutMs", as: Int.self)
-  guard ms >= 1 else { throw RPCError(.invalidArgument, "timeoutMs must be at least 1.") }
-  return ms
+  return try p.milliseconds("timeoutMs", minimum: 1)
 }
 
 func requestWorkBudgetMs(_ timeoutMs: Int) -> Int {

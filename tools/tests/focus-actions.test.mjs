@@ -92,14 +92,21 @@ nodeTest(
     await session.callTool("macuse_act", { action: { type: "private" } });
     await session.callTool("macuse_list");
     hold = true;
-    const pending = session.callTool("macuse_act", input);
+    // The action names alone exceed the old 8 KiB focus frame.
+    const actions = Array.from({ length: 750 }, () => input.action);
+    const pending = session.callTool("macuse_act", { windowId: 42, allowFocus: true, actions });
     await watcher.started;
     gate.resolve(undefined);
     assert.equal((await pending).isError, false);
     await watcher.ended;
     assertBatch(
       watcher.rows,
-      { clientPid: process.pid, windowId: 42, actions: ["set_value"], allowFocus: true },
+      {
+        clientPid: process.pid,
+        windowId: 42,
+        actions: actions.map((a) => a.type),
+        allowFocus: true,
+      },
       false,
     );
     watcher.controller.abort();

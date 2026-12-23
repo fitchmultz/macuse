@@ -1168,9 +1168,9 @@ struct ParsedWaitCondition {
       guard let rawConditions = condition["conditions"] as? [Any] else {
         throw RPCError(.invalidArgument, "condition.kind: \"anyOf\" requires a conditions array.")
       }
-      guard (2...10).contains(rawConditions.count) else {
+      guard rawConditions.count >= 2 else {
         throw RPCError(
-          .invalidArgument, "condition.kind: \"anyOf\" requires 2 to 10 leaf conditions.")
+          .invalidArgument, "condition.kind: \"anyOf\" requires at least two leaf conditions.")
       }
       var parsed = [ParsedWaitBranch]()
       parsed.reserveCapacity(rawConditions.count)

@@ -1018,7 +1018,7 @@ enum WaitConditionsTest {
   }
 
   private static func checkAnyOfParsingAndValidation() throws {
-    // Valid 2-branch and 10-branch anyOf.
+    // Accept two or more leaves.
     let twoBranch = try ParsedWaitCondition([
       "kind": "anyOf",
       "conditions": [
@@ -1029,14 +1029,14 @@ enum WaitConditionsTest {
     precondition(twoBranch.isAnyOf && twoBranch.branches.count == 2)
     precondition(!twoBranch.allElementKinds)
 
-    let tenLeaves: [Object] = (0..<10).map { i in
+    let leaves: [Object] = (0..<11).map { i in
       ["kind": "element_present", "role": "AXButton", "title": "Button \(i)"]
     }
-    let tenBranch = try ParsedWaitCondition(["kind": "anyOf", "conditions": tenLeaves])
-    precondition(tenBranch.isAnyOf && tenBranch.branches.count == 10 && tenBranch.allElementKinds)
-    try tenBranch.validateSurfaceScope(.menus, target: ["scope": "menus", "pid": pid_t(42)])
+    let many = try ParsedWaitCondition(["kind": "anyOf", "conditions": leaves])
+    precondition(many.isAnyOf && many.branches.count == leaves.count && many.allElementKinds)
+    try many.validateSurfaceScope(.menus, target: ["scope": "menus", "pid": pid_t(42)])
 
-    // Reject < 2 and > 10 conditions.
+    // Reject fewer than two conditions.
     expectInvalidArg(
       { _ = try ParsedWaitCondition(["kind": "anyOf"]) }, "anyOf missing conditions")
     expectInvalidArg(
@@ -1050,12 +1050,6 @@ enum WaitConditionsTest {
         ])
       },
       "anyOf single condition")
-    let elevenLeaves: [Object] = (0..<11).map { i in
-      ["kind": "element_present", "title": "Item \(i)"]
-    }
-    expectInvalidArg(
-      { _ = try ParsedWaitCondition(["kind": "anyOf", "conditions": elevenLeaves]) },
-      "anyOf > 10 conditions")
 
     // Reject nested anyOf.
     expectInvalidArg(
@@ -1857,9 +1851,8 @@ enum WaitConditionsTest {
       "saveImagePath": "/unused", "observeAfter": true,
     ]
     let ready: Object = ["kind": "window_title", "text": "Saved"]
-    let either: Object = ["kind": "anyOf", "conditions": [
-      ["kind": "window_title", "text": "Error"], ready,
-    ]]
+    let errors: [Object] = (0..<10).map { ["kind": "window_title", "text": "Error \($0)"] }
+    let either: Object = ["kind": "anyOf", "conditions": errors + [ready]]
     for invalid: Object in [
       ["condition": ready, "timeoutMs": 0], ["condition": ready, "intervalMs": 49],
       ["condition": ["kind": "element_value"]], ["condition": ["kind": "anyOf"]],
@@ -1869,13 +1862,15 @@ enum WaitConditionsTest {
         { _ = try WaitPlan(invalid, store: store, batchTarget: selected) },
         "Invalid wait step must fail during preflight")
     }
+    let longMs = 9_007_199_254_740_991
     let plan = try WaitPlan(
-      ["condition": either, "intervalMs": 50], store: store, batchTarget: selected)
+      ["condition": either, "intervalMs": 50, "timeoutMs": longMs], store: store, batchTarget: selected)
+    precondition(plan.timeoutMs == longMs)
     var pin: NativeWindow?
     var details: Object = [:]
     var probes = 0
     try await plan.runStep(
-      target: selected, pinned: &pin, requestDeadline: nil, details: &details
+      target: selected, pinned: &pin, requestDeadline: requestWorkDeadline(longMs), details: &details
     ) { params, _, matches in
       probes += 1
       precondition(params["includeAx"] as? Bool == false && params["saveImagePath"] == nil)
@@ -1887,7 +1882,7 @@ enum WaitConditionsTest {
       return window("Saved")
     }
     precondition(probes == 2 && pin?.title == "Saved" && store.clear() == 0)
-    precondition(details["matched"] as? Bool == true && details["matchedIndex"] as? Int == 1)
+    precondition(details["matched"] as? Bool == true && details["matchedIndex"] as? Int == errors.count)
     precondition(details["matchedCondition"] == nil && details["elapsedMs"] is Int64)
     let observed = details["observation"] as? Object
     precondition((observed?["window"] as? Object)?["title"] as? String == "Saved")

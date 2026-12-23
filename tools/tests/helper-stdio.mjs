@@ -248,22 +248,22 @@ export async function checkStdio(binary) {
   /** @type {Array<{ params: Record<string, unknown>, code: string }>} */
   const expectedFailures = [
     {
-      params: { action: sleep, settleMs: 30_001 },
+      params: { action: sleep, settleMs: -1 },
       code: "invalid_argument",
     },
     {
-      params: { actions: Array.from({ length: 201 }, () => sleep) },
+      params: { actions: [] },
       code: "invalid_argument",
     },
     {
-      params: { action: { type: "sleep", ms: 60_001 }, snapshotId: "missing" },
+      params: { action: { type: "sleep", ms: -1 }, snapshotId: "missing" },
       code: "invalid_argument",
     },
     {
       params: {
-        actions: Array.from({ length: 200 }, () => ({ type: "sleep", ms: 60_000 })),
+        actions: Array.from({ length: 201 }, () => ({ type: "sleep", ms: 60_001 })),
         snapshotId: "missing",
-        settleMs: 30_000,
+        settleMs: 30_001,
         observeOptions: { maxDepth: 120, maxElements: 10_000 },
         maxImageDimension: 8192,
       },
@@ -426,7 +426,7 @@ export async function checkStdio(binary) {
       method: "observe",
       params: { maxImageDimension, diffFromSnapshotId: "missing" },
     })),
-    ...[0, 600_001].map((timeoutMs) => ({
+    ...[0, Number.MAX_SAFE_INTEGER + 1].map((timeoutMs) => ({
       method: "wait",
       params: { timeoutMs, condition: { kind: "window_present" }, snapshotId: "missing" },
     })),

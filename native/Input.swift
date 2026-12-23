@@ -1986,7 +1986,7 @@ enum GlobalAction: String {
     switch self {
     case .launchApp: return try await launch(p, evidence)
     case .sleep:
-      try await delay(ms: min(60_000, max(0, try p.integer("ms"))))
+      try await delay(ms: p.milliseconds("ms"))
       return [:]
     case .appActivate, .appHide, .appUnhide, .appQuit:
       let app = try Discovery().resolveApp(p)

@@ -998,9 +998,8 @@ struct WaitPlan {
   init(_ p: Object, store: SnapshotStore, batchTarget: Object? = nil, priorWindow: WindowSnapshot? = nil)
     throws
   {
-    try p.validateInteger("timeoutMs", in: 1...600_000)
+    timeoutMs = try optionalTimeoutMs(p) ?? 10_000
     try p.validateInteger("intervalMs", in: 50...5000)
-    timeoutMs = try p.int("timeoutMs", 10_000)
     explicitInterval = p["intervalMs"] != nil
     interval = .milliseconds(try p.int("intervalMs", 150))
     guard let condition = p["condition"] as? Object else {

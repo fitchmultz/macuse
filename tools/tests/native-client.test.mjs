@@ -15,7 +15,6 @@ import {
   terminateHelperPid as terminatePid,
 } from "../../lib/helper-bundle.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
-import { maxActions } from "../../lib/tool-schema.mjs";
 import {
   ensureHelperBundle as fixtureBundle,
   gates,
@@ -520,7 +519,7 @@ nodeTest("pure action reads overlap and cancellation preserves snapshots", async
   ];
   const batches = [
     { actions },
-    { actions: Array.from({ length: maxActions }, () => read) },
+    { actions: Array.from({ length: 201 }, () => read) },
     { action: read },
     { action: "read_rows" },
   ];
@@ -559,7 +558,7 @@ nodeTest("a non-read or malformed batch on the wire fences later reads", async (
   for (const params of [
     { actions: [] },
     { actions: [null] },
-    { actions: Array.from({ length: maxActions + 1 }, () => read) },
+    { actions: [...Array.from({ length: 200 }, () => read), press] },
     { actions: [read], action: read },
     { actions: [read], action: null },
     { actions: null, action: read },
@@ -634,6 +633,31 @@ nodeTest(
     assert.equal(sessions.closed - before.closed, 2);
   },
 );
+nodeTest("a long request deadline spans Node timers without repeating the action", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const client = new NativeClient();
+  t.after(() => client.stop());
+  const start = methods.length;
+  const chunk = 2 ** 31 - 1;
+  const pending = assert.rejects(client.call("act", {}, { timeoutMs: chunk * 2 + 25 }), {
+    code: "unknown_outcome",
+    details: { dispatched: true, outcome: "unknown" },
+  });
+  await nextTurn();
+  for (const elapsed of [chunk, chunk, 24]) {
+    now += elapsed;
+    t.mock.timers.tick(elapsed);
+    await nextTurn();
+    assert.equal(client.status().activeRequests, 1);
+  }
+  now++;
+  t.mock.timers.tick(1);
+  await pending;
+  assert.deepEqual(methods.slice(start), ["act"]);
+});
+
 nodeTest(
   "queued abort is not dispatched; active timeout reports unknown mutation and closes the transport",
   async (t) => {

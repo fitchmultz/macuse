@@ -136,10 +136,7 @@ private let actionChanges =
 @MainActor private func act(_ request: RPCRequest, _ sessionStore: SnapshotStore) async throws -> Object {
   let p = request.params
   let allowFocus = try p.flag("allowFocus", true)
-  let settleMs = try p.int("settleMs", 0)
-  guard (0...30_000).contains(settleMs) else {
-    throw RPCError(.invalidArgument, "settleMs must be 0...30000.")
-  }
+  let settleMs = try p["settleMs"] == nil ? 0 : p.milliseconds("settleMs")
   let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(p))
   let observePlan = try ActObservePlan(p)
   try observePlan.options.validateWalkLimits()

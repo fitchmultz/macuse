@@ -1395,12 +1395,12 @@ nodeTest(
 nodeTest("act forwards the quiet window and retains the helper's settle evidence", async () => {
   const settle = { reason: "deadline", elapsedMs: 10000 };
   const { session, calls } = fixture({ settle });
-  for (const settleMs of [-1, 30_001, 1.5, "50", null, true]) {
+  for (const settleMs of [-1, Number.MAX_SAFE_INTEGER + 1, 1.5, "50", null, true]) {
     const invalid = await session.callTool("macuse_act", { ...pressRequest, settleMs });
     assert.equal(invalid.details.macuse.outcome, "not_dispatched");
   }
   assert.equal(calls.length, 0);
-  for (const settleMs of [0, 30_000]) {
+  for (const settleMs of [0, 30_001, Number.MAX_SAFE_INTEGER]) {
     const result = await session.callTool("macuse_act", {
       ...pressRequest,
       settleMs,
@@ -3888,7 +3888,7 @@ nodeTest(
     const conditionsSchema = conditionSchema.properties.conditions;
     assert.ok(isObject(conditionsSchema) && isObject(conditionsSchema.items));
     assert.equal(conditionsSchema.minItems, 2);
-    assert.equal(conditionsSchema.maxItems, 10);
+    assert.equal(conditionsSchema.maxItems, undefined);
     const leafProps = isObject(conditionsSchema.items.properties)
       ? conditionsSchema.items.properties
       : undefined;
@@ -4045,14 +4045,32 @@ nodeTest(
   },
 );
 
+nodeTest("long waits and large ordered batches survive validation intact", () => {
+  const condition = {
+    kind: "anyOf",
+    conditions: Array.from({ length: 11 }, (_, index) => ({
+      kind: "element_present",
+      title: `Item ${index}`,
+    })),
+  };
+  const wait = { condition, timeoutMs: Number.MAX_SAFE_INTEGER };
+  const input = { windowId: 7, ...wait };
+  assert.deepEqual(validatedInput("macuse_wait", input), input);
+  const actions = [
+    ...Array.from({ length: 200 }, (_, index) => ({ type: "sleep", ms: 60_001 + index })),
+    { type: "wait", ...wait },
+  ];
+  assert.deepEqual(validatedInput("macuse_act", { windowId: 7, actions }).actions, actions);
+  for (const ms of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => validatedInput("macuse_act", { action: { type: "sleep", ms } }));
+    assert.throws(() => validatedInput("macuse_wait", { ...input, timeoutMs: ms }));
+  }
+});
+
 nodeTest(
   "wait refuses invalid window_title, window_url, and anyOf inputs before dispatch",
   async () => {
     const { session, calls } = fixture({});
-    const elevenLeaves = Array.from({ length: 11 }, (_, index) => ({
-      kind: "element_present",
-      title: `Item ${index}`,
-    }));
     for (const invalid of [
       { windowId: 7, condition: { kind: "window_title" } },
       { windowId: 7, condition: { kind: "window_title", text: "" } },
@@ -4067,7 +4085,6 @@ nodeTest(
       { windowId: 7, condition: { kind: "anyOf" } },
       { windowId: 7, condition: { kind: "anyOf", conditions: [] } },
       { windowId: 7, condition: { kind: "anyOf", conditions: [{ kind: "window_present" }] } },
-      { windowId: 7, condition: { kind: "anyOf", conditions: elevenLeaves } },
       {
         windowId: 7,
         condition: {

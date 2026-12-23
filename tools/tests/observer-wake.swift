@@ -13,7 +13,12 @@ import Foundation
       precondition(parsed[0].1["type"] as? String == parsed[0].0 && parsed[0].1["ref"] as? String == "e1")
     }
     precondition(RPCRequest("act", ["actions": reads]).isRead)
-    for kind in ["wait", "sleep", "click", "select_text", "set_checked", "unknown"] {
+    let many = Array(repeating: reads[0], count: 201)
+    precondition(RPCRequest("act", ["actions": many]).isRead)
+    let delayed = RPCRequest("act", ["actions": (many as [Object]) + [["type": "sleep", "ms": 60_001]]])
+    let parsedDelay = try delayed.actions.get()
+    precondition(!delayed.isRead && parsedDelay.last?.1["ms"] as? Int == 60_001)
+    for kind in ["wait", "click", "select_text", "set_checked", "unknown"] {
       let params: Object = ["actions": reads + [["type": kind]], "readOnly": true]
       let mixed = RPCRequest("act", params)
       let steps = try mixed.actions.get()
@@ -24,7 +29,8 @@ import Foundation
       ["actions": [NSNull()], "action": ["type": "press"]],
       ["actions": NSNull(), "action": "read_text"],
       ["actions": reads, "action": NSNull()], ["actions": reads, "action": reads[0]],
-      ["actions": Array(repeating: reads[0], count: 201)],
+      ["action": ["type": "sleep", "ms": -1]],
+      ["action": ["type": "sleep"]],
     ]
     for invalid in invalidBatches {
       let rpc = RPCRequest("act", invalid)
@@ -226,6 +232,16 @@ import Foundation
     let unsupported = try await isolated.settle(milliseconds: 25)
     precondition(unsupported["reason"] as? String == "timer_only")
     precondition((unsupported["elapsedMs"] as? Int64 ?? 0) >= 25)
+
+    let longSettle = Task { @MainActor in
+      _ = try await isolated.settle(milliseconds: 9_007_199_254_740_991)
+    }
+    try await clock.sleep(for: .milliseconds(10))
+    longSettle.cancel()
+    do {
+      try await longSettle.value
+      preconditionFailure("A long settle must stay pending until cancelled")
+    } catch is CancellationError {}
 
     // Leave room for the main actor to deliver the signal on a busy CI runner.
     let quietMs = 500
