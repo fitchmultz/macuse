@@ -53,12 +53,12 @@ import Darwin
     !includeBrowserMetadata, !annotate, pinned == nil, prior == nil, baseline == nil,
     textRange == nil, p["snapshotId"] == nil, geometry?.cropRef == nil
   {
-    let capture = try await AXWorker.run { try Discovery().resolveCaptureWindow(p) }
+    let capture = try await AXWorker.run { try Discovery(deadline: deadline).resolveCaptureWindow(p) }
     var result = PendingObservation(fields: ["window": capture.json], snapshot: nil)
     result.attachScreenshot(try await screenshot(p, capture.window, crop: geometry?.cropRect, deadline: deadline))
     return result
   }
-  let w = try await AXWorker.run { try Discovery().resolveWindow(p) }
+  let w = try await AXWorker.run { try Discovery(deadline: deadline).resolveWindow(p) }
   if let pinned, !sameWindow(w, pinned) {
     throw RPCError(.targetChanged, "Post-action window or process identity changed.")
   }
@@ -138,6 +138,7 @@ private let actionChanges =
   let allowFocus = try p.flag("allowFocus", true)
   let settleMs = try p["settleMs"] == nil ? 0 : p.milliseconds("settleMs")
   let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(p))
+  let windowDeadline = browserScanDeadline(from: requestDeadline)
   let observePlan = try ActObservePlan(p)
   try observePlan.options.validateWalkLimits()
   let captureAfter = observePlan.captureAfter
@@ -167,7 +168,7 @@ private let actionChanges =
     return result
   }
   @MainActor func resolveActionWindow(_ target: Object) async throws -> NativeWindow {
-    try await lookup { try Discovery().resolveWindow(target) }
+    try await lookup { try Discovery(deadline: windowDeadline).resolveWindow(target) }
   }
   @MainActor func sampleFocus(_ pid: pid_t?) async throws -> FocusState {
     try await lookup { focusState(pid) }
@@ -328,14 +329,17 @@ private let actionChanges =
         var liveDrag: ResolvedDrag?
         if let drag = drags[steps.count] {
           let deadline = dispatch.beginLiveLookup(kind, requestDeadline: requestDeadline)
-          let found = try await drag.resolve(target: target, pinned: pinned, deadline: deadline)
+          let found = try await drag.resolve(
+            target: target, pinned: pinned, deadline: deadline,
+            resolveWindow: { try Discovery(deadline: deadline).resolveWindow($0, childRole: $1) })
           pinned = found.from.parent
           w = found.from.window
           liveDrag = found
         } else if let liveRef {
           let deadline = dispatch.beginLiveLookup(kind, requestDeadline: requestDeadline)
           let found = try await liveRef.resolve(
-            target: target, pinned: pinned, prior: priorWindow, deadline: deadline)
+            target: target, pinned: pinned, prior: priorWindow, deadline: deadline,
+            resolveWindow: { try Discovery(deadline: deadline).resolveWindow($0, childRole: $1) })
           pinned = found.parent
           w = found.window
           liveMatch = found.match
@@ -358,7 +362,7 @@ private let actionChanges =
         let keyboardChild = try keyboardRecipient.followUp(
           kind, action, liveChild: liveRef?.childRole == nil ? nil : w
         ) { role in
-          try Discovery().resolveWindow(target, childRole: role)
+          try Discovery(deadline: windowDeadline).resolveWindow(target, childRole: role)
         }
         if let w = keyboardChild ?? w, let pinned {
           pid = w.pid
@@ -435,7 +439,7 @@ private let actionChanges =
           arm(pinned.pid, windowClosed ? [appAX(pinned.pid)] : [pinned.el, appAX(pinned.pid)])
         } else if !displayTarget && launchTarget == nil && !windowClosed {
           // A sleep-only or global-action batch has no pinned window yet; pin and watch the requested target.
-          let live = try Discovery().resolveWindow(target)
+          let live = try Discovery(deadline: windowDeadline).resolveWindow(target)
           pinned = live
           target["windowId"] = live.id
           target["pid"] = live.pid
@@ -479,19 +483,10 @@ private let actionChanges =
   return report(completed: steps.count).merging(result) { a, _ in a }
 }
 
-// Run the blocking AX fan-out on the generic executor, preserving task cancellation.
-private func windowInventory(
-  _ discovery: Discovery, _ apps: [NativeApp], includeOffSpace: Bool, targeted: Bool
-) async
-  -> [Result<[NativeWindow], Error>]
-{
-  discovery.windows(for: apps, includeOffSpace: includeOffSpace, targeted: targeted)
-}
-
 @MainActor func list(_ p: Object) async throws -> Object {
   let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(p))
   let query = try ListQuery(p)
-  let discovery = Discovery()
+  let discovery = Discovery(deadline: browserScanDeadline(from: requestDeadline))
   let kind = p["kind"] as? String
   let apps = try discovery.listApps(p)
   let targeted = p["app"] != nil || p["pid"] != nil
@@ -519,8 +514,9 @@ private func windowInventory(
     var allAxWindowIds = Set<CGWindowID>()
     var unavailable = [(pid: pid_t, error: RPCError)]()
     var browserApps = [(pid: pid_t, windows: [NativeWindow])]()
-    let inventories = await windowInventory(
-      discovery, apps, includeOffSpace: includeOffSpace, targeted: targeted)
+    guard let inventories = await AXWorker.run({
+      discovery.windows(for: apps, includeOffSpace: includeOffSpace, targeted: targeted)
+    }) else { throw CancellationError() }
     for (app, inventory) in zip(apps, inventories) {
       try Task.checkCancellation()
       do {
@@ -539,10 +535,10 @@ private func windowInventory(
       }
     }
     let cgOnly = discovery.cgOnlyWindows(
-      apps: apps, existingWindowIds: allAxWindowIds, includeOffSpace: includeOffSpace,
-      unavailablePids: Set(unavailable.compactMap { $0.error.axError == nil ? nil : $0.pid }))
+      apps: apps, existingWindowIds: allAxWindowIds, includeOffSpace: includeOffSpace)
     if singleTarget, let failure = unavailable.first,
-      !cgOnly.contains(where: { $0["visibility"] as? String == WindowVisibility.onScreen.rawValue })
+      failure.error.axError == nil
+        || !cgOnly.contains(where: { $0["visibility"] as? String == WindowVisibility.onScreen.rawValue })
     {
       throw failure.error
     }
@@ -626,13 +622,15 @@ private func windowInventory(
       return try await scanSurfaceAsync(surface, params, deadline: deadline).observation.retain(in: store)
     }
     let prior = try windowReferenceSnapshot(params, store, baseline: baseline)
-    let window = try await AXWorker.run { try Discovery().resolveWindow(params) }
+    let window = try await AXWorker.run { try Discovery(deadline: deadline).resolveWindow(params) }
     return try await snapshot(params, window, prior: prior, baseline: baseline, deadline: deadline)
       .retain(in: store)
   case "screenshot":
     let deadline = browserScanDeadline(from: requestWorkDeadline(try optionalTimeoutMs(params)))
     let display = params["scope"] as? String == "display" || params["displayId"] != nil
-    let w = try await display ? nil : AXWorker.run { try Discovery().resolveCaptureWindow(params).window }
+    let w = try await display ? nil : AXWorker.run {
+      try Discovery(deadline: deadline).resolveCaptureWindow(params).window
+    }
     return try await screenshot(params, w, deadline: deadline)
   case "act":
     if request.isRead { return try await act(request, store) }

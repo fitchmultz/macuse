@@ -8,12 +8,14 @@ import Carbon.HIToolbox
     try await checkPermissionPrompts()
     try checkApplicationURLs()
     try checkAppFiltersAndLaunches()
+    try checkLaunchBundles()
     try await checkInputRouting()
     try await checkBackgroundDrags()
     try await checkShortcutCancellation()
     checkDisplayRects()
     try checkWindowTiles()
     checkWindowVisibility()
+    try checkNestedSurfaces()
     try checkListQuery()
     try checkInactiveWindowHandles()
     checkFocusSampling()
@@ -681,7 +683,7 @@ import Carbon.HIToolbox
       windowCaptureBlockReason(visibility: hidden, cg: visible, frame: frame, isOnDisplay: true)
         == "app_hidden")
 
-    // Exclude untitled backing stores even when their other CG attributes match.
+    // An AX inventory may be incomplete without throwing an error.
     let untitled = entry(12, onScreen: true, store: 0, name: nil)
     let discovery = Discovery(
       inventory: [
@@ -696,10 +698,15 @@ import Carbon.HIToolbox
     let pin = discovery.pinnedWindow(2) { _ in nil }
     precondition(pin?.id == 2 && pin?.pid == pid && pin?.zOrder == 2 && pin?.onScreen == false)
     precondition(discovery.pinnedWindow(99) { _ in nil } == nil)
+    let partial = discovery.cgOnlyWindows(
+      apps: [app], existingWindowIds: [8, 17], includeOffSpace: false)
+    precondition(partial.map { $0["windowId"] as? CGWindowID } == [1, 12])
+    precondition(partial[0]["axAccessible"] as? Bool == false)
+    precondition(partial[0]["visibility"] as? String == "on_screen")
     let records = discovery.cgOnlyWindows(
-      apps: [app], existingWindowIds: [8], includeOffSpace: true, unavailablePids: [])
-    precondition(records.count == 1 && records[0]["windowId"] as? CGWindowID == 2)
-    let offSpace = records[0]
+      apps: [app], existingWindowIds: [8], includeOffSpace: true)
+    precondition(records.map { $0["windowId"] as? CGWindowID } == [1, 2, 12, 17])
+    let offSpace = records[1]
     precondition(offSpace["title"] as? String == "Fixture")
     precondition(offSpace["displayId"] as? CGDirectDisplayID == 42)
     precondition(offSpace["visibility"] as? String == "off_space")
@@ -708,12 +715,8 @@ import Carbon.HIToolbox
     precondition(offSpace["isLikelyCapturable"] as? Bool == false)
     precondition(offSpace["captureBlockReason"] as? String == "off_space")
 
-    // An AX failure exposes only visible windows of the affected process, even without a title.
-    let fallback = discovery.cgOnlyWindows(
-      apps: [app, NativeApp(pid: Int32.max)], existingWindowIds: [8, 17], includeOffSpace: false,
-      unavailablePids: [pid])
-    precondition(fallback.map { $0["windowId"] as? CGWindowID } == [1, 12])
-    let record = fallback[1]
+    // WindowServer can omit the title of a visible window.
+    let record = partial[1]
     precondition(record["title"] is NSNull && record["axAccessible"] as? Bool == false)
     precondition(record["visibility"] as? String == "on_screen")
     precondition(record["displayId"] as? CGDirectDisplayID == 42)
@@ -721,9 +724,39 @@ import Carbon.HIToolbox
     let single = untitled.windowJSON(
       app: app, birth: try? processBirthToken(pid: pid), displays: discovery.displays)
     precondition(NSDictionary(dictionary: record).isEqual(to: single))
-    let combined = discovery.cgOnlyWindows(
-      apps: [app], existingWindowIds: [8, 17], includeOffSpace: true, unavailablePids: [pid])
-    precondition(combined.map { $0["windowId"] as? CGWindowID } == [1, 2, 12])
+    let empty = discovery.cgOnlyWindows(apps: [app], existingWindowIds: [], includeOffSpace: false)
+    precondition(empty.map { $0["windowId"] as? CGWindowID } == [1, 12, 17])
+  }
+
+  private static func checkNestedSurfaces() throws {
+    let nodes = (0...640).map { AXUIElementCreateApplication(pid_t(20_000 + $0)) }
+    let root = nodes[0], popup = nodes[639]
+    let index = Dictionary(uniqueKeysWithValues: nodes.enumerated().map { ($1, $0) })
+    var reads = Set<AXUIElement>()
+    var found = false
+    try scanNestedSurfaces(
+      windows: [root], statusItems: [], unmatched: [77],
+      role: { $0 == root ? kAXWindowRole : $0 == popup ? kAXPopoverRole : kAXGroupRole },
+      children: { node in
+        precondition(reads.insert(node).inserted, "Cycle or shared node revisited")
+        let i = index[node]!
+        if i == 0 { return Array(nodes[1...601]) }
+        if i < 601 { return [root] }
+        return [root, nodes[i + 1]]
+      },
+      add: { node, role, owner in
+        precondition(node == popup && role == kAXPopoverRole && owner == root)
+        found = true
+        return 77
+      })
+    precondition(found && reads.count == 639, "Find a deep popup and stop at the last unmatched window")
+    do {
+      try scanNestedSurfaces(
+        windows: [root], statusItems: [], unmatched: [77],
+        role: { _ in kAXWindowRole }, children: { _ in throw CancellationError() },
+        add: { _, _, _ in nil })
+      preconditionFailure("Cancellation cannot mean there were no popovers")
+    } catch is CancellationError {}
   }
 
   private static func checkListQuery() throws {
@@ -1133,6 +1166,21 @@ import Carbon.HIToolbox
     }
     precondition(installedApplicationURL("calculator.app") == installedApplicationURL("Calculator"))
     precondition(installedApplicationURL("Calculat*r") == nil)
+  }
+
+  private static func checkLaunchBundles() throws {
+    let a = URL(fileURLWithPath: "/Applications/Fixture.app")
+    let b = URL(fileURLWithPath: "/Other/Fixture.app")
+    let selected = try launchBundleURL([a, a], newInstance: true)
+    precondition(selected == a)
+    expectRPCError(.ambiguousTarget, "A running process is still ambiguous") {
+      _ = try launchBundleURL([a, a], newInstance: false)
+    }
+    for choices: [URL?] in [[a, b], [a, nil], [nil, nil]] {
+      expectRPCError(.ambiguousTarget, "New instances still need a unique application bundle") {
+        _ = try launchBundleURL(choices, newInstance: true)
+      }
+    }
   }
 
   private static func checkAppFiltersAndLaunches() throws {

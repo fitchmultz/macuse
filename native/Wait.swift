@@ -441,7 +441,7 @@ struct WindowWaitState {
   scanTree: (([IndexedWaitPredicate], NativeWindow, Int, ContinuousClock.Instant?) async throws -> MultiWaitResult)? = nil,
   captureChange: ((NativeWindow, (id: String, snapshot: WindowSnapshot)?, ContinuousClock.Instant?) async throws -> PendingObservation)? = nil
 ) async throws -> WaitProbe {
-  let discovery = Discovery()
+  let discovery = Discovery(deadline: deadline)
   var visiblePinnedWindow = false
   let selectParent = target["windowTitle"] != nil || (state.isStep && target["windowId"] != nil)
   let includeChildren = (state.isStep || selectParent) && branches.contains { $0.childRole != nil }
@@ -581,10 +581,12 @@ struct WindowWaitState {
           winner = WindowBranchWin(branch: branch, window: childWin, match: nil, urlResult: nil)
         }
       }
-    } catch let error as RPCError where error.isTransientAXReadFailure {
+    } catch let error as RPCError where error.isTransientAXReadFailure
+      || (error.code == .actionFailed && deadline.map { now() >= $0 } == true)
+    {
       guard let deadline else { throw error }
       // Unreadable isn't absent. Let the normal watches and fallback poll re-probe.
-      inventoryUnreadable = true
+      inventoryUnreadable = error.isTransientAXReadFailure
       probe.timedOut = now() >= deadline
       break
     }

@@ -1737,16 +1737,27 @@ private func isApplicationPath(_ selector: String) -> Bool {
   selector.contains("/") || selector.hasPrefix("~")
 }
 
-func applicationURL(_ selector: String, cwd: String? = nil) throws -> URL {
+func launchBundleURL(
+  _ urls: [URL?], newInstance: Bool, candidates: @autoclosure () -> [Object] = []
+) throws -> URL? {
+  guard urls.count > 1 else { return urls.first ?? nil }
+  // A new instance targets an installation, not any of its running processes.
+  if newInstance, let first = urls[0], urls.dropFirst().allSatisfy({ $0 == first }) {
+    return first
+  }
+  throw RPCError(.ambiguousTarget, "Multiple applications match. Specify the application path.", candidates())
+}
+
+func applicationURL(_ selector: String, cwd: String? = nil, newInstance: Bool = false) throws -> URL {
   var url: URL?
   if isApplicationPath(selector) {
     url = try localPath(selector, cwd: cwd)
   } else {
-    do { url = try Discovery().resolveApp(["app": selector]).bundleURL } catch let e as RPCError
-      where e.code == .targetNotFound
-    {
-      url = installedApplicationURL(selector)
-    }
+    let discovery = Discovery()
+    let matches = try discovery.listApps(["app": selector])
+    url = matches.isEmpty ? installedApplicationURL(selector)
+      : try launchBundleURL(matches.map(\.bundleURL), newInstance: newInstance,
+        candidates: matches.map(discovery.appCandidate))
   }
   guard let url, url.pathExtension == "app", Bundle(url: url)?.executableURL != nil else {
     throw RPCError(.targetNotFound, "Cannot resolve application bundle.")
@@ -1766,7 +1777,8 @@ func launchConfiguration(_ p: Object) throws -> NSWorkspace.OpenConfiguration {
 
 private func launch(_ p: Object, _ dispatch: ActionDispatch) async throws -> Object {
   let config = try launchConfiguration(p)
-  let url = try applicationURL(p.string("app"), cwd: p["cwd"] as? String)
+  let url = try applicationURL(p.string("app"), cwd: p["cwd"] as? String,
+    newInstance: config.createsNewApplicationInstance)
   dispatch.sent = true
   let running = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
   return [

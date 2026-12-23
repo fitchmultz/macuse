@@ -1521,6 +1521,20 @@ enum WaitConditionsTest {
       precondition(unreadable.settle(deadline: end, waitEnd: end, now: end, isAnyOf: true))
     }
 
+    // A deadline reached during child discovery must not satisfy window_absent.
+    let missingChild = try ParsedWaitCondition(["kind": "window_absent", "role": "AXPopover"])
+    var probeTime = start
+    let expired = try await windowWaitProbe(
+      target: &target, branches: missingChild.branches.map { ResolvedWaitBranch(parsed: $0, expected: nil) },
+      state: &state, deadline: end, now: { probeTime },
+      resolveWindow: { _, _, _ in
+        probeTime = end
+        _ = try Discovery(inventory: [], displays: [], deadline: start).windows(NativeApp(pid: Int32.max))
+        preconditionFailure("An expired inventory must stop before any AX lookup")
+      })
+    precondition(expired.timedOut && !expired.matched)
+    precondition(expired.observation["truncatedReasons"] as? [String] == ["timeout"])
+
     // A zero-timeout probe has no retry budget. Other errors propagate even with time left.
     for (error, deadline): (RPCError, ContinuousClock.Instant?) in [
       (busy, nil),
@@ -2069,7 +2083,7 @@ enum WaitConditionsTest {
     let discovery = Discovery(
       inventory: [orderedOut], displays: [ActiveDisplay(id: 42, bounds: frame)])
     let records = discovery.cgOnlyWindows(
-      apps: [NativeApp(pid: pid)], existingWindowIds: [], includeOffSpace: true, unavailablePids: [])
+      apps: [NativeApp(pid: pid)], existingWindowIds: [], includeOffSpace: true)
     precondition(records.count == 1 && records[0]["visibility"] as? String == "off_space")
     let probe = try await windowWaitProbe(
       target: &target, branches: branches, state: &state, deadline: nil,
