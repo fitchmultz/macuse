@@ -1142,10 +1142,6 @@ struct ParsedWaitCondition {
   let branches: [ParsedWaitBranch]
   let clipboard: ClipboardWait?
 
-  var containsWindowAbsent: Bool {
-    branches.contains { $0.predicate.kind == "window_absent" }
-  }
-
   var containsOCR: Bool {
     branches.contains { $0.predicate.ocr != nil }
   }
@@ -1211,14 +1207,10 @@ struct ParsedWaitCondition {
       throw RPCError(.invalidArgument, "saveImagePath must be non-empty.")
     }
     let capture = try CaptureRequest(p)
-    if containsWindowAbsent && capture.requested {
-      let subject =
-        isAnyOf
-        ? "condition.kind: \"anyOf\" containing \"window_absent\""
-        : "condition.kind: \"window_absent\""
+    if capture.requested && branches.allSatisfy({ $0.predicate.kind == "window_absent" }) {
       throw RPCError(
         .invalidArgument,
-        "\(subject) does not support screenshot, ocr, or saveImagePath.")
+        "Capture requires at least one condition other than window_absent.")
     }
     return savePath
   }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { join } from "node:path";
 import nodeTest from "node:test";
@@ -2140,6 +2140,59 @@ nodeTest(
     }
   },
 );
+
+nodeTest("press, scroll and upload stay in the chosen same-origin frame", async (t) => {
+  const cwd = await mkdtemp("/tmp/macuse-frame-");
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(join(cwd, "report.txt"), "abc");
+  const root = createDomFixture();
+  const child = createDomFixture();
+  for (const { ctx } of [root, child]) {
+    runInContext(
+      `const subject = new HTMLInputElement({ id: "subject" });
+       const file = new HTMLInputElement({ id: "file", type: "file" });
+       document.body.append(subject, file);`,
+      ctx,
+    );
+  }
+  root.ctx.nested = /** @type {unknown} */ (child.ctx.document);
+  runInContext(
+    `const editor = new HTMLIFrameElement({ id: "editor" });
+     editor.contentDocument = nested;
+     document.body.append(editor);`,
+    root.ctx,
+  );
+  const session = new MacuseSession({
+    cwd,
+    nativeClient: {
+      async call(method, params) {
+        assert.equal(method, "browser_page");
+        assert.ok(typeof params.script === "string");
+        const reply = /** @type {unknown} */ (runInContext(params.script, root.ctx));
+        return { reply, tabIndex: 1 };
+      },
+      async reset() {
+        return {};
+      },
+      stop: async () => undefined,
+      status: () => ({ running: false, activeRequests: 0 }),
+    },
+  });
+  const frame = ["iframe#editor"];
+  const result = await session.callTool("macuse_act", {
+    windowId: 7,
+    tabIndex: 1,
+    actions: [
+      { type: "page_press", frame, target: { css: "#subject" }, key: "Escape" },
+      { type: "page_scroll", frame, dy: 125 },
+      { type: "page_upload", frame, target: { css: "#file" }, path: "report.txt" },
+    ],
+  });
+  assert.equal(result.isError, false, result.structuredContent.error?.message);
+  const state = `[subject.events.map(e => e.type), document.scrollingElement.scrollTop, file.files?.[0]?.name]`;
+  assert.deepEqual(child.evalJson(state), [["keydown", "keyup"], 125, "report.txt"]);
+  assert.deepEqual(root.evalJson(state), [[], 0, null]);
+});
 
 nodeTest(
   "runPage executes page_press, page_scroll, and page_upload synchronously and self-contained",

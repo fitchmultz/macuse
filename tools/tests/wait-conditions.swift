@@ -319,10 +319,23 @@ enum WaitConditionsTest {
       space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     let raster = ScreenshotRaster(
       image: bitmap.makeImage()!, logicalRect: CGRect(origin: .zero, size: window.frame!.size))
+    let visualOrClosed: Object = [
+      "pid": window.pid, "condition": ["kind": "anyOf", "conditions": [present, ["kind": "window_absent"]]],
+      "ocr": true, "saveImagePath": "error.png", "showsCursor": true,
+    ]
+    let closed = try await waitFor(
+      visualOrClosed, store, barrier: RPCQueue.Barrier(),
+      readOCR: { _, _ in preconditionFailure("Cannot capture an absent window") },
+      resolveWindow: { _, _, _ in throw RPCError(.targetNotFound, "Closed") })
+    precondition(closed["matchedIndex"] as? Int == 1 && closed["screenshot"] == nil)
+    precondition((closed["matchedCondition"] as? Object)?["kind"] as? String == "window_absent")
     let full = try await waitFor(
-      ["windowId": 7, "condition": present, "ocr": true],
-      store, barrier: RPCQueue.Barrier(), readOCR: { _, _ in OCRPage(lines: after, raster: raster) },
+      visualOrClosed, store, barrier: RPCQueue.Barrier(), readOCR: { _, options in
+        precondition(options["showsCursor"] as? Bool == true && options["screenshot"] as? Bool == true)
+        return OCRPage(lines: after, raster: raster)
+      },
       resolveWindow: { _, _, _ in window })
+    precondition(full["matchedIndex"] as? Int == 0)
     let observation = full["observation"] as? Object
     precondition((full["screenshot"] as? Object)?["width"] as? Int == 400)
     precondition((observation?["ocr"] as? [Object])?.count == after.count)
@@ -927,7 +940,7 @@ enum WaitConditionsTest {
       ],
     ])
     precondition(twoBranch.isAnyOf && twoBranch.branches.count == 2)
-    precondition(!twoBranch.containsWindowAbsent && !twoBranch.allElementKinds)
+    precondition(!twoBranch.allElementKinds)
 
     let tenLeaves: [Object] = (0..<10).map { i in
       ["kind": "element_present", "role": "AXButton", "title": "Button \(i)"]
@@ -1059,29 +1072,25 @@ enum WaitConditionsTest {
         "surface scope with \(windowSub["kind"] ?? "?") inside anyOf")
     }
 
-    // Reject window_absent + capture/export inside anyOf.
-    let absentAnyOf = try ParsedWaitCondition([
+    let mixed = try ParsedWaitCondition([
       "kind": "anyOf",
       "conditions": [
         ["kind": "element_present", "title": "Error"],
         ["kind": "window_absent"],
       ],
     ])
-    precondition(absentAnyOf.containsWindowAbsent)
-    expectInvalidArg(
-      { _ = try absentAnyOf.validateCaptureArgs(["screenshot": true]) },
-      "anyOf containing window_absent with screenshot")
-    expectInvalidArg(
-      { _ = try absentAnyOf.validateCaptureArgs(["ocr": true]) },
-      "anyOf containing window_absent with ocr")
-    expectInvalidArg(
-      { _ = try absentAnyOf.validateCaptureArgs(["ocr": "text"]) },
-      "anyOf containing window_absent with text-only OCR")
-    expectInvalidArg(
-      { _ = try absentAnyOf.validateCaptureArgs(["saveImagePath": "out.png"]) },
-      "anyOf containing window_absent with saveImagePath")
-    // Allowed when capture is disabled.
-    _ = try absentAnyOf.validateCaptureArgs(["screenshot": false, "ocr": false])
+    let absent: Object = ["kind": "window_absent"]
+    let onlyAbsent = try ParsedWaitCondition([
+      "kind": "anyOf", "conditions": [absent, ["kind": "window_absent", "role": "AXSheet"]],
+    ])
+    let standalone = try ParsedWaitCondition(absent)
+    for capture: Object in [["screenshot": true], ["ocr": true], ["ocr": "text"], ["saveImagePath": "out.png"]] {
+      _ = try mixed.validateCaptureArgs(capture)
+      for condition in [standalone, onlyAbsent] {
+        expectInvalidArg({ _ = try condition.validateCaptureArgs(capture) }, "No branch can supply a window")
+      }
+    }
+    _ = try onlyAbsent.validateCaptureArgs(["screenshot": false, "ocr": false])
   }
 
   @MainActor private static func checkUIChanged() async throws {

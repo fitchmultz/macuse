@@ -55,15 +55,19 @@ nodeTest("launch and open resolve only path-shaped applications, leaving argv in
 });
 
 nodeTest("published and session schemas agree on page controls, modifiers and upload paths", () => {
+  const frame = ["iframe#editor"];
   for (const action of [
     press,
-    { ...press, target, modifiers: ["alt", "control", "meta", "shift"] },
+    { ...press, target, frame, modifiers: ["alt", "control", "meta", "shift"] },
     scroll,
+    { ...scroll, frame },
     { type: "page_scroll", dx: 0 },
     { type: "page_scroll", target },
     { type: "page_scroll", to: "center" },
     { ...upload, path: "note.txt" },
     { ...upload, paths: ["foo.pdf", "bar.png"] },
+    { ...upload, frame, path: "note.txt" },
+    { ...upload, frame, paths: ["foo.pdf", "bar.png"] },
   ]) {
     for (const route of [{ tabId }, { windowId: 5, tabIndex: 1 }]) {
       const input = { ...route, action };
@@ -76,15 +80,19 @@ nodeTest("published and session schemas agree on page controls, modifiers and up
   for (const action of [
     { ...press, key: "" },
     { ...press, modifiers: ["cmd"] },
+    { ...press, frame: [""] },
     { type: "page_scroll" },
+    { type: "page_scroll", frame },
     { ...scroll, to: "middle" },
     { ...scroll, dx: "10" },
     { type: "page_upload", path: "document" },
     upload,
+    { ...upload, frame },
     { ...upload, path: "" },
     { ...upload, paths: [] },
     { ...upload, paths: [""] },
     { ...upload, path: "one", paths: ["two"] },
+    { ...upload, frame, path: "one", paths: ["two"] },
   ]) {
     const input = { tabId, action };
     assert.equal(validate(input).valid, false, JSON.stringify(action));

@@ -2412,10 +2412,12 @@ nodeTest(
     const acted = await session.callTool("macuse_act", {
       windowId: 7,
       ...pressRequest,
+      showsCursor: true,
       saveImagePath: "after.png",
     });
     assert.equal(acted.isError, false);
     assert.equal(calls[1]?.params.screenshotAfter, true);
+    assert.equal(calls[1].params.showsCursor, true);
     assert.deepEqual(await readFile(join(cwd, "after.png")), Buffer.from(data, "base64"));
     assert.equal(structured.savedImage.sha256, hash("sha256", Buffer.from(data, "base64")));
     await writeFile(path, "previous");
@@ -2440,12 +2442,14 @@ nodeTest(
       screenshotFormat: "png",
       screenshotQuality: 0.9,
       maxImageDimension: 1024,
+      showsCursor: true,
       saveImagePath: "waited.png",
     });
     assert.equal(waited.isError, false, JSON.stringify(waited.content));
     const [firstWaitCall] = waitFixture.calls;
     assert.ok(firstWaitCall !== undefined);
     assert.equal(firstWaitCall.params.screenshot, true);
+    assert.equal(firstWaitCall.params.showsCursor, true);
     assert.equal(firstWaitCall.params.snapshotId, "win-snap-1");
     assert.equal(firstWaitCall.params.screenshotFormat, "png");
     assert.equal(firstWaitCall.params.screenshotQuality, 0.9);
@@ -2483,6 +2487,38 @@ nodeTest("image limits allow thumbnails and native sizes across capture tools", 
       assert.equal(input.maxImageDimension, maxImageDimension);
     }
   }
+});
+
+nodeTest("a mixed wait exports only when the winning condition has a window", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "macuse-wait-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const visible = { kind: "element_present", title: "Error" };
+  const absent = { kind: "window_absent" };
+  const request = {
+    pid: 42,
+    condition: { kind: "anyOf", conditions: [visible, absent] },
+    ocr: "text",
+    saveImagePath: "error.png",
+  };
+  const image = { base64: screenshotData, mimeType: "image/png", width: 1, height: 1 };
+  const found = fixture({ matched: true, matchedCondition: visible, screenshot: image }, cwd);
+  const saved = assertStructured(await found.session.callTool("macuse_wait", request));
+  assert.equal(saved.isError, false, saved.error?.message);
+  assert.equal(found.calls[0]?.params.screenshot, true);
+  assert.equal(found.calls[0].params.ocr, "text");
+  const path = join(cwd, "error.png");
+  assert.equal(saved.savedImage?.path, path);
+  const closed = fixture(
+    { matched: true, matchedCondition: absent, observation: { window: null } },
+    cwd,
+  );
+  const skipped = assertStructured(await closed.session.callTool("macuse_wait", request));
+  assert.equal(skipped.isError, false, skipped.error?.message);
+  assert.equal(skipped.savedImage, null);
+  assert.deepEqual(await readFile(path), Buffer.from(screenshotData, "base64"));
+  const missing = fixture({ matched: true, matchedCondition: visible }, cwd);
+  const failed = await missing.session.callTool("macuse_wait", request);
+  assert.equal(failed.isError, true, "Missing evidence for a visible winner must still fail");
 });
 
 nodeTest(
@@ -4090,23 +4126,7 @@ nodeTest(
         pid: 42,
         condition: {
           kind: "anyOf",
-          conditions: [{ kind: "element_present", title: "Done" }, { kind: "window_absent" }],
-        },
-        screenshot: true,
-      },
-      {
-        pid: 42,
-        condition: {
-          kind: "anyOf",
-          conditions: [{ kind: "element_present", title: "Done" }, { kind: "window_absent" }],
-        },
-        ocr: true,
-      },
-      {
-        pid: 42,
-        condition: {
-          kind: "anyOf",
-          conditions: [{ kind: "element_present", title: "Done" }, { kind: "window_absent" }],
+          conditions: [{ kind: "window_absent", role: "AXSheet" }, { kind: "window_absent" }],
         },
         saveImagePath: "absent.png",
       },

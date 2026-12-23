@@ -305,7 +305,9 @@ func screenshot(
   let keepImage = try CaptureRequest(options).image
   let raster: ScreenshotRaster
   do {
-    (raster, _) = try await captureRaster(["maxImageDimension": dimension], CaptureWindow(window))
+    (raster, _) = try await captureRaster(
+      ["maxImageDimension": dimension], CaptureWindow(window),
+      showsCursor: keepImage && options.flag("showsCursor"))
   } catch let change as CaptureWindowChanged {
     // A reused inventory pin may detect the movement before Vision even runs.
     try await checkOCRPresentation(window, current: { _ in change.current })
