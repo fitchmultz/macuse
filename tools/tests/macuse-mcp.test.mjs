@@ -36,7 +36,7 @@ nodeTest("macuse-mcp publishes concise client-neutral instructions on initialize
       "page_press",
       "page_scroll",
       "page_upload",
-      "25 MiB",
+      "64 MiB after base64 and JSON encoding",
       "browsers[].pageEvalAvailable",
       "Keep page actions on one pinned tab",
       "Never substitute the selected tab",

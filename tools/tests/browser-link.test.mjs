@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { constants } from "node:buffer";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { lstat, mkdir, mkdtemp, readdir, rm, rmdir, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, rm, rmdir, truncate, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import nodeTest from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -183,8 +184,7 @@ nodeTest(
     /** @param {typeof brave} profile @param {string} type @param {Record<string,unknown>} reply */
     const send = async ({ child, browserId, next }, type, reply) => {
       const result = sendBrowserStep(
-        browserId,
-        type === "page_open" ? undefined : tab.tabId,
+        { browserId, tabId: type === "page_open" ? undefined : tab.tabId },
         { type },
         signal(),
       );
@@ -308,7 +308,7 @@ nodeTest(
         tabs: [{ ...tab, tabId: "9", selected: true, url: "https://other.test" }, tab],
       }),
     );
-    assert.deepEqual(await pending, { browserId, url: tab.url });
+    assert.deepEqual(await pending, { browserId, url: tab.url, supportsChunks: true });
   },
 );
 
@@ -346,6 +346,39 @@ nodeTest(
       child.stdin.write(frame({ id: request.id, tabId: tab.tabId, dispatched: false, ...body }));
     }
     assert.equal((await pending).isError, false);
+  },
+);
+
+nodeTest(
+  "Apple Events uploads use the native RPC string budget, not the link socket",
+  async (t) => {
+    const { home } = await fixture(t);
+    const path = join(home, "file.bin");
+    await writeFile(path, "");
+    const action = { type: "page_upload", path, target: { css: "#file" } };
+    const input = { windowId: 1, tabId: tab.tabId, action };
+    let calls = 0;
+    const session = new MacuseSession({
+      nativeClient: {
+        ...nativeClient,
+        async call(method, params) {
+          calls += 1;
+          assert.equal(method, "browser_page");
+          assert.ok(typeof params.script === "string" && params.script.length > fromBrowser);
+          return { tabId: tab.tabId, reply: JSON.stringify({ dispatched: true, verified: true }) };
+        },
+      },
+    });
+    // Base64 alone fits, but the script wrapping it cannot be serialized.
+    await truncate(path, Math.floor(constants.MAX_STRING_LENGTH / 4) * 3);
+    const refused = await session.callTool("macuse_act", input);
+    assert.equal(refused.structuredContent.outcome, "not_dispatched");
+    assert.match(refused.structuredContent.error?.message ?? "", /string limit/u);
+    assert.equal(calls, 0);
+    await truncate(path, (fromBrowser / 4) * 3);
+    const allowed = await session.callTool("macuse_act", input);
+    assert.equal(allowed.isError, false, allowed.structuredContent.error?.message);
+    assert.equal(calls, 1);
   },
 );
 
@@ -703,7 +736,7 @@ nodeTest(
     const { child, browserId, next, socket } = await launch();
     assert.equal((await lstat(dir)).mode & 0o777, 0o700);
     assert.equal((await lstat(socket)).mode & 0o077, 0);
-    const action = sendBrowserStep(undefined, tab.tabId, click, signal());
+    const action = sendBrowserStep({ tabId: tab.tabId }, click, signal());
     const first = await next();
     assert.deepEqual(first, { id: first.id, tabId: tab.tabId, step: click });
     const listing = listBrowsers({ query: "ång", matchMode: "prefix" }, signal());
@@ -817,20 +850,23 @@ nodeTest(
     const first = await launch();
     const other = await launch();
     for (const id of [undefined, "../nope"]) {
-      const result = await sendBrowserStep(id, tab.tabId, click, signal());
+      const result = await sendBrowserStep({ browserId: id, tabId: tab.tabId }, click, signal());
       assert.equal(result.dispatched, false);
       assert.ok(isObject(result.error));
       assert.equal(result.error.code, id === undefined ? "ambiguous_target" : "target_not_found");
     }
     const large = await sendBrowserStep(
-      first.browserId,
-      tab.tabId,
+      { browserId: first.browserId, tabId: tab.tabId },
       { type: "page_fill", value: "é".repeat(524_288) },
       signal(),
     );
     assert.equal(large.dispatched, false);
-    assert.ok(isObject(large.error) && large.error.code === "invalid_argument");
-    const pinned = sendBrowserStep(first.browserId, tab.tabId, click, signal());
+    assert.ok(isObject(large.error) && large.error.code === "unsupported_action");
+    const pinned = sendBrowserStep(
+      { browserId: first.browserId, tabId: tab.tabId },
+      click,
+      signal(),
+    );
     const refused = {
       error: { code: "target_not_found", message: "Tab no longer exists." },
       dispatched: false,
@@ -840,7 +876,7 @@ nodeTest(
     other.child.kill("SIGKILL");
     await once(other.child, "exit");
     const tabId = "137123456";
-    const result = sendBrowserStep(undefined, tabId, { type: "page_read" }, signal());
+    const result = sendBrowserStep({ tabId }, { type: "page_read" }, signal());
     const text = "x".repeat(1_048_577);
     first.child.stdin.write(pageReply(await first.next(), tabId, text));
     assert.equal((await result).text, text);
@@ -862,22 +898,21 @@ nodeTest(
     const { launch } = await fixture(t);
     const { next, child, browserId } = await launch();
     const abort = new AbortController();
-    const cancelled = sendBrowserStep(browserId, tab.tabId, click, abort.signal);
+    const cancelled = sendBrowserStep({ browserId, tabId: tab.tabId }, click, abort.signal);
     const late = await next();
     abort.abort();
     assert.equal(
-      (await sendBrowserStep(browserId, tab.tabId, click, abort.signal)).dispatched,
+      (await sendBrowserStep({ browserId, tabId: tab.tabId }, click, abort.signal)).dispatched,
       false,
     );
-    const invalid = sendBrowserStep(browserId, tab.tabId, click, signal());
+    const invalid = sendBrowserStep({ browserId, tabId: tab.tabId }, click, signal());
     const request = await next();
     child.stdin.write(frame({ id: late.id, tabId: tab.tabId, dispatched: true }));
     child.stdin.write(frame({ id: request.id, tabId: "wrong", dispatched: false }));
-    const read = sendBrowserStep(browserId, tab.tabId, { type: "page_read" }, signal());
+    const read = sendBrowserStep({ browserId, tabId: tab.tabId }, { type: "page_read" }, signal());
     pageReply(await next(), tab.tabId, "not delivered");
     const lost = sendBrowserStep(
-      browserId,
-      tab.tabId,
+      { browserId, tabId: tab.tabId },
       { type: "page_read", toJSON: () => ({ type: "page_eval", expression: "1" }) },
       signal(),
     );

@@ -33,7 +33,7 @@ const linkedRequest = `
   const signal = AbortSignal.timeout(5000);
   const request = () => process.argv[1] === "list"
     ? listBrowsers({}, signal)
-    : sendBrowserStep("missing", "1", { type: "page_read" }, signal);
+    : sendBrowserStep({ browserId: "missing", tabId: "1" }, { type: "page_read" }, signal);
   await Promise.all([request(), request()]);
   if (process.argv[2]) {
     await copyFile(process.argv[2], "browser/icons/48.png");

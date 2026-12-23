@@ -210,15 +210,38 @@ nodeTest(
   },
 );
 
+nodeTest("one file input can receive multiple files totaling more than 25 MiB", async (t) => {
+  const { session, steps, cwd } = await linkedSession(t);
+  const paths = ["a", "b"];
+  const size = 13 * 1024 * 1024;
+  for (const name of paths) {
+    await writeFile(join(cwd, name), name);
+    await truncate(join(cwd, name), size);
+  }
+  const result = await session.callTool("macuse_act", { tabId, action: { ...upload, paths } });
+  assert.equal(result.isError, false, result.structuredContent.error?.message);
+  assert.equal(steps.length, 2);
+  const files = steps[1]?.files;
+  assert.ok(Array.isArray(files));
+  assert.equal(files.length, paths.length);
+  for (const [index, file] of files.entries()) {
+    assert.ok(isObject(file) && typeof file.base64 === "string");
+    assert.equal(file.name, paths[index]);
+    assert.equal(file.base64.length, 4 * Math.ceil(size / 3));
+    assert.equal(file.base64.slice(0, 4), index === 0 ? "YQAA" : "YgAA");
+  }
+});
+
 nodeTest("missing and collectively oversized uploads fail before dispatch", async (t) => {
   const { session, steps, cwd } = await linkedSession(t);
   const file = join(cwd, "big");
   await writeFile(file, "");
-  await truncate(file, 25 * 1024 * 1024);
+  // The data alone fits; names, selectors, JSON and per-file base64 padding must fit too.
+  await truncate(file, (fromBrowser / 4) * 3 - 4);
   await writeFile(join(cwd, "small"), "1");
   for (const [paths, reason] of /** @type {const} */ ([
     [["missing"], /missing/u],
-    [["small", "big"], /25 MiB/u],
+    [["small", "big"], /64 MiB/u],
   ])) {
     const { structuredContent: result } = await session.callTool("macuse_act", {
       tabId,
@@ -230,6 +253,23 @@ nodeTest("missing and collectively oversized uploads fail before dispatch", asyn
   }
   assert.deepEqual(steps, [probe, probe]);
 });
+
+nodeTest(
+  "older links refuse oversized text before dispatch, even with a new version label",
+  async (t) => {
+    const { session, steps } = await linkedSession(t, {
+      extensionVersion: manifest.version,
+      supportedActions: ["page_open", "page_fill"],
+    });
+    const { structuredContent: result } = await session.callTool("macuse_act", {
+      actions: [open, { type: "page_fill", target, value: "é".repeat(524_288) }],
+    });
+    assert.equal(result.outcome, "not_dispatched");
+    assert.equal(result.error?.code, "unsupported_action");
+    assert.match(result.error.message, /1 MiB/u);
+    assert.deepEqual(steps, [probe]);
+  },
+);
 
 nodeTest(
   "all linked steps reserve time for the worker to reply before socket expiry",

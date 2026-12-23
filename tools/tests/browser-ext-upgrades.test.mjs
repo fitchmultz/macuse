@@ -96,16 +96,19 @@ nodeTest(
       return client;
     };
 
-    const smallPayload = {
-      id: "small-1",
+    // A 1.1 worker only understands complete messages, including at Chrome's exact limit.
+    const single = {
+      id: "single",
       tabId: "7",
-      step: { type: "page_read" },
+      step: { type: "page_fill", value: "" },
     };
-    const smallClient = await sendSocket(smallPayload);
-    const smallFrame = await next();
-    assert.deepEqual(smallFrame.message, smallPayload);
-    child.stdin.write(encodeFrame({ id: "small-1", items: [] }));
-    await once(smallClient, "close");
+    single.step.value = "x".repeat(toBrowser - Buffer.byteLength(JSON.stringify(single)));
+    const singleClient = await sendSocket(single);
+    const whole = await next();
+    assert.equal(whole.bytes, toBrowser);
+    assert.deepEqual(whole.message, single);
+    child.stdin.write(encodeFrame({ id: single.id, dispatched: true, verified: true }));
+    await once(singleClient, "close");
 
     for (const [id, value] of /** @type {const} */ ([
       ["large-b64", "A".repeat(1_300_000)],
@@ -1868,6 +1871,46 @@ nodeTest("only a presence wait treats a missing frame in the path as pending", (
   assert.equal(run(wait).matched, true);
   runInContext('document.body.append(new HTMLIFrameElement({ id: "editor" }))', panel.ctx);
   assert.partialDeepStrictEqual(run(wait), { error: { code: "ambiguous_target" } });
+});
+
+nodeTest("a linked fill spanning native frames reaches the pinned textarea once", async (t) => {
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "chrome");
+  });
+  const { child, next } = await spawnHost(t);
+  const fx = await loadWorkerFixture("chunked-fill");
+  const { ctx, run, evalJson } = createDomFixture();
+  runInContext('const box = new HTMLTextAreaElement({id:"box"}); document.body.append(box)', ctx);
+  fx.setScriptImpl(({ args, target }) => {
+    assert.deepEqual(target, { tabId: 8 });
+    assert.ok(isUnknownArray(args) && isObject(args[0]));
+    return [{ result: run(args[0]) }];
+  });
+  const value = '字"\\🎨'.repeat(120_000);
+  const session = new MacuseSession();
+  const pending = session.callTool("macuse_act", {
+    tabId: "8",
+    action: { type: "page_fill", target: { css: "#box" }, value },
+  });
+  const relay = async () => {
+    const { bytes, message } = await next();
+    assert.ok(bytes <= toBrowser);
+    fx.ports[0]?.onMessage.fire(message);
+    await fx.flush();
+    const reply = fx.posted.shift();
+    if (reply !== undefined) {
+      child.stdin.write(encodeFrame(reply));
+    }
+    return reply;
+  };
+  assert.notEqual(await relay(), undefined); // Live capability probe.
+  while ((await Promise.race([relay(), pending])) === undefined) {
+    // The worker only replies after the last frame.
+  }
+  const result = await pending;
+  assert.equal(result.isError, false, result.structuredContent.error?.message);
+  assert.equal(evalJson("box.value"), value);
+  assert.deepEqual(evalJson("box.events.map(e => e.type)"), ["input", "change"]);
 });
 
 nodeTest("page_read paginates before adding escaped UTF-8 tab metadata", async (t) => {
