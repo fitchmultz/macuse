@@ -298,6 +298,39 @@ nodeTest(
   },
 );
 
+nodeTest("long list, batch and nested page deadlines survive linked dispatch", async (t) => {
+  const { session, steps } = await linkedSession(t, {
+    supportedActions: ["page_open", "page_wait", "page_eval"],
+    pageEvalAvailable: true,
+  });
+  const timeoutMs = Number.MAX_SAFE_INTEGER;
+  const listing = await session.callTool(
+    "macuse_list",
+    { includeBrowserTabs: true, includeApps: false, includeWindows: false },
+    { timeoutMs },
+  );
+  assert.partialDeepStrictEqual(listing.structuredContent, {
+    isError: false,
+    browsers: [{ browserId: "aaaaaaaaaaaaaaaa", browser: "Chrome" }],
+  });
+  const wait = { type: "page_wait", url: open.url, timeoutMs: 2 ** 32 };
+  const result = await session.callTool("macuse_act", {
+    timeoutMs,
+    actions: [open, wait, evaluate],
+  });
+  assert.equal(result.isError, false, result.structuredContent.error?.message);
+  assert.deepEqual(
+    steps.map(({ type }) => type),
+    ["page_tabs", "page_tabs", "page_open", "page_wait", "page_eval"],
+  );
+  for (const step of steps.slice(2)) {
+    const budget = step.type === "page_wait" ? wait.timeoutMs : timeoutMs;
+    assert.ok(
+      typeof step.timeoutMs === "number" && step.timeoutMs > budget / 2 && step.timeoutMs < budget,
+    );
+  }
+});
+
 nodeTest("more navigation time never shortens the linked worker's deadline", async (t) => {
   const { session, steps } = await linkedSession(t);
   // Freeze elapsed preflight time so adjacent request budgets are comparable.

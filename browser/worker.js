@@ -346,7 +346,10 @@ async function loaded(tabId, step, initial) {
   };
   chrome.tabs.onRemoved.addListener(removed);
   chrome.tabs.onReplaced.addListener(replaced);
-  const timer = setTimeout(() => finish(undefined), step.timeoutMs);
+  // Unlike setTimeout, a browser timeout signal accepts delays beyond signed 32-bit.
+  const deadline = AbortSignal.timeout(step.timeoutMs);
+  const expire = () => finish(undefined);
+  deadline.addEventListener("abort", expire);
   try {
     if (initial) {
       previous = await Promise.race([
@@ -374,7 +377,7 @@ async function loaded(tabId, step, initial) {
     return await promise;
   } finally {
     settled = true;
-    clearTimeout(timer);
+    deadline.removeEventListener("abort", expire);
     chrome.tabs.onUpdated.removeListener(updated);
     chrome.tabs.onRemoved.removeListener(removed);
     chrome.tabs.onReplaced.removeListener(replaced);

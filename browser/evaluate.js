@@ -102,20 +102,19 @@ async function executeExpression(tabId, expression, deadline) {
 async function runEvaluate(tabId, expression, timeoutMs) {
   /** @type {PromiseWithResolvers<never>} */
   const deadline = Promise.withResolvers();
-  const timer =
+  const timeout =
     timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0
-      ? setTimeout(
-          () =>
-            deadline.reject(
-              new DOMException("page_eval timed out before returning a result.", "TimeoutError"),
-            ),
-          timeoutMs,
-        )
+      ? AbortSignal.timeout(timeoutMs)
       : undefined;
+  const expire = () =>
+    deadline.reject(
+      new DOMException("page_eval timed out before returning a result.", "TimeoutError"),
+    );
+  timeout?.addEventListener("abort", expire);
   try {
     return await executeExpression(tabId, expression, deadline.promise);
   } finally {
-    clearTimeout(timer);
+    timeout?.removeEventListener("abort", expire);
   }
 }
 

@@ -664,7 +664,7 @@ nodeTest(
     const c = new NativeClient();
     t.after(() => c.stop());
     const keepAlive = setInterval(() => {
-      /* In-memory streams do not keep AbortSignal.timeout alive. */
+      /* In-memory streams do not keep the unreferenced deadline timer alive. */
     }, 1000);
     t.after(() => clearInterval(keepAlive));
     const timeout = assert.rejects(c.call("act", {}, { timeoutMs: 100 }), {

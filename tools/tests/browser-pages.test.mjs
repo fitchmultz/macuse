@@ -190,6 +190,7 @@ nodeTest(
       [mark, { type: "page_wait" }],
       [mark, { ...wait, text: "Ready" }],
       [mark, { ...wait, timeoutMs: 0 }],
+      [mark, { ...wait, timeoutMs: Number.MAX_SAFE_INTEGER + 1 }],
       [mark, { ...mark, expression: "" }],
     ]) {
       const result = await session.callTool("macuse_act", { ...pinned, actions });

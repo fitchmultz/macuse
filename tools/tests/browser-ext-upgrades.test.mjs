@@ -689,13 +689,62 @@ nodeTest(
   },
 );
 
+/** @param {import("node:test").TestContext} t */
+function mockNavigationTimers(t) {
+  // Node's built-in AbortSignal.timeout bypasses the test runner's virtual clock.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(AbortSignal, "timeout", (/** @type {number} */ ms) => {
+    const deadline = new AbortController();
+    setTimeout(() => deadline.abort(), ms);
+    return deadline.signal;
+  });
+}
+
+nodeTest("long navigation and eval stay pending until the browser deadline", async (t) => {
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "chrome");
+  });
+  const fx = await loadWorkerFixture("long-deadlines");
+  const timeoutMs = 2 ** 31;
+  // Browser AbortSignal.timeout supports safe integers; Node's version overflows.
+  const deadline = new AbortController();
+  t.mock.method(AbortSignal, "timeout", (/** @type {number} */ ms) => {
+    assert.equal(ms, timeoutMs);
+    return deadline.signal;
+  });
+  const url = "https://app.example/";
+  fx.tabMap.set(9, { id: 9, windowId: 1, active: false, pendingUrl: url, status: "loading" });
+  const execute = t.mock.fn(() => Promise.withResolvers().promise);
+  fx.setEvalImpl(execute);
+  const port = fx.ports[0];
+  assert.ok(port);
+  port.onMessage.fire({ id: "open", step: { type: "page_open", url, timeoutMs } });
+  port.onMessage.fire({
+    id: "eval",
+    tabId: "8",
+    step: { type: "page_eval", expression: "42", timeoutMs },
+  });
+  await fx.flush();
+  await delay(10);
+  assert.equal(execute.mock.callCount(), 1);
+  assert.deepEqual(fx.posted, []);
+  deadline.abort(new DOMException("Timed out", "TimeoutError"));
+  await fx.flush();
+  assert.equal(fx.posted.length, 2);
+  for (const reply of fx.posted) {
+    assert.partialDeepStrictEqual(reply, { dispatched: true, error: { code: "unknown_outcome" } });
+  }
+  assert.equal(fx.onUpdated.listeners.size, 0);
+  assert.equal(execute.mock.callCount(), 1);
+});
+
 nodeTest(
   "navigation observes a late commit and DOM readiness without waiting for load",
   async (t) => {
     t.after(() => {
       Reflect.deleteProperty(globalThis, "chrome");
     });
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+    mockNavigationTimers(t);
     const fx = await loadWorkerFixture("nav-late-commit");
     const old = "https://app.example/";
     const next = "https://other.example/";
@@ -774,7 +823,7 @@ nodeTest("navigation distinguishes a missing document from a resumed or unknown 
   t.after(() => {
     Reflect.deleteProperty(globalThis, "chrome");
   });
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  mockNavigationTimers(t);
   const fx = await loadWorkerFixture("nav-recovered-document");
   const update = t.mock.method(fx.tabs, "update");
   t.mock.method(performance, "now", () => 100);
@@ -869,7 +918,7 @@ nodeTest("navigation never dispatches after its initial document check expires",
   t.after(() => {
     Reflect.deleteProperty(globalThis, "chrome");
   });
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  mockNavigationTimers(t);
   const fx = await loadWorkerFixture("nav-old-document-unavailable");
   const update = t.mock.method(fx.tabs, "update");
   for (const id of ["timeout", "closed", "replaced"]) {
@@ -907,7 +956,7 @@ nodeTest("navigation rejects an unchanged document, but preserves fragment chang
   t.after(() => {
     Reflect.deleteProperty(globalThis, "chrome");
   });
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  mockNavigationTimers(t);
   const fx = await loadWorkerFixture("nav-old-document");
   const old = { id: 8, windowId: 1, url: "https://app.example/", status: "complete" };
   fx.setScriptImpl(() => [{ documentId: "original", result: { state: "complete" } }]);
@@ -953,7 +1002,7 @@ nodeTest("navigation rechecks the active document after an outstanding DOM probe
   t.after(() => {
     Reflect.deleteProperty(globalThis, "chrome");
   });
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  mockNavigationTimers(t);
   const fx = await loadWorkerFixture("nav-probe-redirect");
   const url = "https://slow.example/app";
   const destination = "https://next.example/";
@@ -1005,7 +1054,7 @@ nodeTest(
       Reflect.deleteProperty(globalThis, "chrome");
     });
     const fx = await loadWorkerFixture("nav-browser-errors");
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+    mockNavigationTimers(t);
     const errorPage = "Frame with ID 0 is showing error page";
     for (const [id, message] of /** @type {const} */ ([
       ["error", errorPage],
