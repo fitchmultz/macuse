@@ -1639,7 +1639,7 @@ enum WaitConditionsTest {
     }
   }
 
-  static func checkScopedMenuRefs() throws {
+  private static func checkScopedMenuRefs() throws {
     let pid = getpid(), birth = try processBirthToken(pid: pid)
     let item = appAX(pid), menu = appAX(0), group = appAX(1), other = appAX(2)
     let window = NativeWindow(
