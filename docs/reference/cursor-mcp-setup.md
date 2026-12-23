@@ -122,6 +122,8 @@ You should get a list of apps without a permission prompt. This first native cal
 
 For signed-in tabs, follow [browser setup](local-install.md#browser-setup) on the same Mac, then ask the agent to call `macuse_list` with `includeBrowserTabs: true`. The same server handles [page actions](../../skills/macuse/SKILL.md#signed-in-browser-tabs) through `macuse_act`. If [sign-in](local-install.md#sign-in-on-a-linked-tab) needs a code, enter it directly on the verified site, never in chat. The private `page_enter_code` prompt requires interactive Pi and isn’t available over MCP.
 
+When using `macuse_observe` with `textRange`, read `structuredContent.textSlice.text`. Macuse can omit a duplicate `axText` preview to fit the MCP SDK’s 10 MiB stdio buffer. If the result still doesn’t fit, request a smaller range.
+
 ## Update Macuse
 
 From the Macuse checkout:

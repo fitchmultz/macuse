@@ -6,6 +6,11 @@
       "expected_output": "Use macuse_list with includeBrowserTabs true and query Jobs. Resolve one matching linked browserId and tabId, clarifying if needed. Inspect controls if unclear. Use macuse_act with allowFocus false on those IDs with page_fill, page_click, page_wait for Showing Staging, then page_read rows. Verify completion and inspect available browser and focus evidence. Report failed builds only. No tab switch, native keyboard, profile copy or new browser."
     },
     {
+      "id": "shadow-button-ambiguity",
+      "prompt": "Send only the draft in the editor on my linked tab. There’s a Send button inside the editor’s open shadow root and another on the outer page. Is css button with name Send enough?",
+      "expected_output": "No. Both buttons count. Inspect page_read controls on the pinned tab and identify a unique editor button by context before using its fresh ref. If still ambiguous, stop. Don't click the first match, use foreground input or send twice. Verify the intended draft was sent."
+    },
+    {
       "id": "hidden-dashboard-list",
       "prompt": "I’m signed in already. The dashboard in my background tab only shows one project, but I’m expecting more. List all the projects without taking focus or interrupting my typing.",
       "expected_output": "Check the pinned page and visibilityState with page_read. Look for the site’s full project list or another first-party view. If hidden and stalled, check live supportedActions. For a tab Macuse didn’t open, use a fresh page_open on the same linked profile for an authorized read-only view if appropriate. On the inactive task tab, page_show, then page_read on the same browserId and tabId to check visibility and the actual project list, including any pagination. Selection or a successful move doesn’t prove completeness. Use page_return to move it back inactive and check focus evidence. Never ask the user to switch tabs, take focus, replay a mutation or report a partial list as complete."
@@ -61,6 +66,11 @@
       "expected_output": "One read_rows action without ref: start 20, count 10, rowScope selected, where [{ column: 'Environment', text: 'Staging' }, { column: 'Status', text: 'Failed', matchMode: 'prefix' }], columns ['Owner', 'Name'] if those headers are known. Use rows[].index + 1 for row numbers and rowCount for the unfiltered total. Don't repaginate matches, read all cells, infer selection from visibility or substitute all rows if AX selection is unavailable."
     },
     {
+      "id": "unassigned-sparse-rows",
+      "prompt": "In the only table in window 418, list jobs whose Owner cell is explicitly empty. A previous unfiltered row had cells ['Build', 'Paid'] with columnIndices [0, 2]. Owner is column 1. Does that row qualify?",
+      "expected_output": "Use read_rows without ref with where [{ column: 1, text: '' }] and exact matching. Pair cells with columnIndices when present. Paid belongs to column 2. Column 1 was missing, not explicitly empty, so that evidence does not qualify the row. Never count missing or redacted values as blanks."
+    },
+    {
       "id": "guarded-duplicate-job",
       "prompt": "Select the job we just read at zero-based index 23 in window 418’s only table, but only if Name is still Build and Region is still East. Other rows have those same values. Don’t follow the job if it moves. Keep my typing active.",
       "expected_output": "Use macuse_act with allowFocus false and select_rows, rowRefs [{ index: 23, where: [{ column: 'Name', text: 'Build' }, { column: 'Region', text: 'East' }] }]. No ref, bare index, joined label or whole-table lookup. If verification fails or the row changes, inspect before deciding what happened; don't retry by name or drop the guard. Check userFocusChanged."
@@ -111,9 +121,19 @@
       "expected_output": "No coordinates, no OCR. Use macuse_act with windowId 418, top-level snapshotId 's9' and allowFocus false. Drag fromRef { role: 'AXButton', text: 'Draft', within: { role: 'AXRow', text: 'Staging' } } toRef 'e7'. Check dispatch and userFocusChanged; don't claim the app accepted a drop from dispatch alone."
     },
     {
+      "id": "background-drag-between-windows",
+      "prompt": "Drag Draft from window 418 to the Archive tray we just observed as e7 in snapshot s9 of window 419. Keep my mouse and keyboard free. How will you know it worked?",
+      "expected_output": "Use macuse_act on windowId 418 with allowFocus false, drag fromRef { text: 'Draft' }, toWindowId 419, toSnapshotId 's9', toRef 'e7'. Use auto or background, never session. Inspect userFocusChanged and verify Draft in the Archive tray in window 419. Dispatch alone does not prove a drop. Don't retry a dispatched drag or take focus if the app ignores it."
+    },
+    {
       "id": "visual-absence-or-ax-error",
       "prompt": "In native window 418, wait until the painted progress label starting with ‘Syncing’ disappears beside Staging or the accessible Retry button appears. If both happen together, report Retry. Staging can briefly scroll out of view. Don't send input.",
       "expected_output": "Use macuse_wait with anyOf in order: element_present for AXButton Retry with exact text, then ocr_absent with text Syncing, matchMode prefix and sameRowAs Staging. The anchor stays exact. Check matchedIndex. A missing Staging line, ambiguous anchor, capture error or timeout does not prove completion. Don't poll screenshots or click Retry."
+    },
+    {
+      "id": "capture-error-or-closure",
+      "prompt": "Wait up to 15 minutes for window 418 to show the accessible label ‘Export failed’ or close. If it fails, save a screenshot with the pointer to error.png. Don't capture anything else.",
+      "expected_output": "Use one macuse_wait on windowId 418 with timeoutMs 900000, anyOf conditions element_present for the exact label then window_absent, top-level showsCursor true, screenshot true and saveImagePath 'error.png'. Check matched and matchedIndex. On index 0 verify savedImage; on index 1 expect no image or export. A timeout is neither outcome. Don't start a second wait or capture another window."
     },
     {
       "id": "repeated-row-button",
@@ -217,8 +237,8 @@
     },
     {
       "id": "linked-page-press-scroll-upload",
-      "prompt": "Only one Chrome profile is linked. Open https://app.example/upload in an inactive tab, scroll to the upload section, attach ~/Downloads/spec.pdf without opening a file dialog, press Enter to submit, and check whether page_eval is available first.",
-      "expected_output": "List linked profiles with macuse_list({ includeBrowserTabs: true, includeWindows: false, includeApps: false }). Report browsers[0].pageEvalAvailable and check browsers[0].supportedActions for the entire batch before opening a tab. If supported, omit browserId for this single link and use macuse_act with allowFocus false: page_open, page_scroll, page_upload (path or paths, up to 25 MiB total), page_press with key Enter, and page_wait/page_read to verify. Do not open a macOS file chooser, focus Chrome, or require page_eval for these actions."
+      "prompt": "Only one Chrome profile is linked. Check whether page_eval is available, then open https://app.example/upload in an inactive tab. The same-origin iframe#editor loads late. Scroll to its multiple-file input, attach ~/Downloads/a.pdf and ~/Downloads/b.pdf (15 MiB each) together without a dialog, then press Enter on Submit and verify ‘Received’ inside the frame.",
+      "expected_output": "List linked profiles with includeBrowserTabs true, includeWindows false, includeApps false. Report pageEvalAvailable and check supportedActions for the whole batch. With this single link, page_open inactive without tabId. Keep that tab pinned. Use frame: ['iframe#editor'] on page_wait for the input, page_scroll, one page_upload with both paths, page_press with key Enter on Submit and page_wait for Received. Large requests need chunk support and must fit the encoded link limit. Don't split the selection, switch tabs, open a dialog, require page_eval or replay uncertain input."
     },
     {
       "id": "linked-upload-not-supported",
