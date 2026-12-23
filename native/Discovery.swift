@@ -709,10 +709,11 @@ struct WindowDiscoveryTimeout: LocalizedError {
 // WindowServer still has unaccounted-for windows, without a tree preview limit.
 func scanNestedSurfaces(
   windows: [AXUIElement], statusItems: [AXUIElement], unmatched: Set<CGWindowID>,
-  deadline: ContinuousClock.Instant, check: () throws -> Void = Task.checkCancellation,
+  deadline: ContinuousClock.Instant?, check: () throws -> Void = Task.checkCancellation,
   role: (AXUIElement) throws -> String?, children: (AXUIElement) throws -> [AXUIElement],
   add: (AXUIElement, String, AXUIElement?) throws -> CGWindowID?
 ) throws -> Bool {
+  let deadline = deadline ?? .now + .milliseconds(AXWalkDefaults.observeScanBudgetMs)
   var remaining = unmatched
   let skipRoles: Set<String> = ["AXWebArea", kAXMenuBarRole, kAXTableRole, kAXOutlineRole]
   var visited = Set<AXUIElement>()
@@ -751,7 +752,6 @@ final class Discovery {
   private var applications: [NativeApp]?
   private var activeDisplays: [ActiveDisplay]?
   private let deadline: ContinuousClock.Instant?
-  private let surfaceDeadline: ContinuousClock.Instant
 
   init(
     inventory: [CGEntry]? = nil, displays: [ActiveDisplay]? = nil, applications: [NativeApp]? = nil,
@@ -761,8 +761,6 @@ final class Discovery {
     self.activeDisplays = displays
     self.applications = applications
     self.deadline = deadline
-    // Share the normal AX scan budget across apps for an otherwise untimed list.
-    surfaceDeadline = deadline ?? .now + .milliseconds(AXWalkDefaults.observeScanBudgetMs)
   }
 
   var displays: [ActiveDisplay] {
@@ -1018,7 +1016,7 @@ final class Discovery {
     if !unmatchedCG.isEmpty {
       complete = try scanNestedSurfaces(
         windows: topWindows, statusItems: statusItems, unmatched: unmatchedCG,
-        deadline: surfaceDeadline, check: checkCancellation,
+        deadline: deadline, check: checkCancellation,
         role: { node in
           try indices[node].flatMap { candidates[$0].role }
             ?? checked(ax(node, kAXRoleAttribute)) as? String

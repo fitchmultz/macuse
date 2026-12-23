@@ -734,9 +734,8 @@ import Carbon.HIToolbox
     let index = Dictionary(uniqueKeysWithValues: nodes.enumerated().map { ($1, $0) })
     var reads = Set<AXUIElement>()
     var found = false
-    let deadline = ContinuousClock.now + .milliseconds(AXWalkDefaults.observeScanBudgetMs)
     let complete = try scanNestedSurfaces(
-      windows: [root], statusItems: [], unmatched: [77], deadline: deadline,
+      windows: [root], statusItems: [], unmatched: [77], deadline: nil,
       role: { $0 == root ? kAXWindowRole : $0 == popup ? kAXPopoverRole : kAXGroupRole },
       children: { node in
         precondition(reads.insert(node).inserted, "Cycle or shared node revisited")
@@ -759,7 +758,7 @@ import Carbon.HIToolbox
     do {
       var checks = 0
       _ = try scanNestedSurfaces(
-        windows: [root], statusItems: [], unmatched: [77], deadline: deadline,
+        windows: [root], statusItems: [], unmatched: [77], deadline: nil,
         check: {
           checks += 1
           if checks == 3 { throw CancellationError() }
