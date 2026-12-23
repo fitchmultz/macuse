@@ -28,7 +28,7 @@ enum WaitConditionsTest {
     try await checkUIChanged()
     try await checkWindowReadiness()
     try await checkRefAbsence()
-    try checkScopedMenuRefAbsence()
+    try checkScopedMenuRefs()
     try await checkWindowTitleSelection()
     try await checkWaitSteps()
     try await checkClipboardWaits()
@@ -1639,7 +1639,7 @@ enum WaitConditionsTest {
     }
   }
 
-  private static func checkScopedMenuRefAbsence() throws {
+  static func checkScopedMenuRefs() throws {
     let pid = getpid(), birth = try processBirthToken(pid: pid)
     let item = appAX(pid), menu = appAX(0), group = appAX(1), other = appAX(2)
     let window = NativeWindow(
@@ -1666,17 +1666,19 @@ enum WaitConditionsTest {
         kAXMenuRole as CFString, NSNull(), "Staging" as CFString, NSNull(), NSNull(), NSNull(),
         kCFBooleanTrue!, NSNull(), [item] as CFArray,
       ])
-      func evaluate(currentMenu: AXUIElement = menu) throws -> WaitMatch {
+      var live = AXBatch(item, [])
+      live.merge(AXBatch.identity + AXBatch.labels + [kAXValueAttribute, kAXParentAttribute], [
+        kAXMenuItemRole as CFString, NSNull(), "Restart" as CFString, NSNull(), NSNull(), NSNull(),
+        kCFBooleanTrue!, NSNull(), group,
+      ])
+      func evaluate(_ predicate: WaitPredicate = absent, currentMenu: AXUIElement = menu) throws -> WaitMatch {
         var parentReads = 0
-        let result = try ref.evaluate(absent, window: window, readAttributes: { el, keys in
+        let result = try ref.evaluate(predicate, window: window, readAttributes: { el, keys in
           var attrs = AXBatch(el, [])
           if keys.contains(kAXMenuBarAttribute) || keys.contains(kAXExtrasMenuBarAttribute) {
             attrs.merge(keys, [currentMenu])
           } else if el == item {
-            attrs.merge(AXBatch.identity + AXBatch.labels + [kAXValueAttribute, kAXParentAttribute], [
-              kAXMenuItemRole as CFString, NSNull(), "Restart" as CFString, NSNull(), NSNull(), NSNull(),
-              kCFBooleanTrue!, NSNull(), group,
-            ])
+            return live
           } else if el == group {
             parentReads += 1
             return parent
@@ -1703,6 +1705,49 @@ enum WaitConditionsTest {
       parent.merge([kAXParentAttribute], nil, status: .invalidUIElement)
       let gone = try evaluate()
       precondition(gone.satisfiesRef(absent))
+
+      // A retained ref can match beyond the new preview. The new ref must describe
+      // the state that won, without weakening the original ref's mutation guard.
+      parent.merge([kAXParentAttribute], [menu])
+      live.merge([kAXEnabledAttribute, kAXValueAttribute, kAXSubroleAttribute], [
+        kCFBooleanFalse!, "Done" as CFString, "AXStatus" as CFString,
+      ])
+      let within = ["role": kAXMenuRole, "text": "Staging"]
+      let changed = try evaluate(WaitPredicate(["value": "Done", "within": within], kind: "element_value"))
+      precondition(changed.fields?["enabled"] as? Bool == false)
+      var preview = snapshot
+      preview.elements = [:]
+      let target: Snapshot = if case .window = ref { .window(preview) }
+        else { .surface(SurfaceSnapshot(scope: .extras, elements: [:])) }
+      let pending = PendingObservation(
+        fields: ["elements": [Object](), "truncated": true], snapshot: target)
+      var probe = WaitProbe(observation: ["element": changed.fields!])
+      let store = SnapshotStore()
+      try probe.attach(pending, element: changed.element, store: store)
+      let key = try (probe.observation["element"] as! Object).string("ref")
+      let fresh: StoredElement
+      switch try store.get(probe.observation.string("snapshotId")) {
+      case .window(let s):
+        precondition(s.menuBar == menu)
+        fresh = try s.element(key)
+      case .surface(let s):
+        let updated = s.elements[key]!
+        precondition(updated.owner.root == menu && updated.owner.birth == birth)
+        precondition(updated.subrole == "AXStatus")
+        fresh = updated.stored
+      }
+      try fresh.validateState(live, hostPid: pid, access: .allowDisabled)
+      precondition(fresh.el == item && fresh.pid == stored.pid && fresh.enabled == false)
+      precondition(stored.enabled == true && entry.subrole == nil)
+
+      live.merge([kAXSubroleAttribute], [kAXSecureTextFieldSubrole as CFString])
+      let secure = try evaluate(WaitPredicate(["within": within], kind: "element_present"))
+      precondition(secure.fields?["value"] == nil)
+      switch secure.element {
+      case .window(let current, _): precondition(current.secure)
+      case .surface(let current): precondition(current.stored.secure)
+      case nil: preconditionFailure("Missing secure wait witness")
+      }
     }
   }
 

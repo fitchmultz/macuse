@@ -284,6 +284,17 @@ struct StoredElement {
     }
   }
 
+  // Reuse the verified process pin rather than looking up a new birth token after the wait.
+  fileprivate init(refreshing previous: Self, role: String, enabled: Bool?, secure: Bool) {
+    el = previous.el
+    pid = previous.pid
+    birthToken = previous.birthToken
+    inWebArea = previous.inWebArea
+    self.role = role
+    self.enabled = enabled
+    self.secure = secure
+  }
+
   fileprivate func hasLiveProcess(hostPid: pid_t) -> Bool {
     axPid(el) == pid && (pid == hostPid || birthToken.map { processAlive(pid, birth: $0) } == true)
   }
@@ -2100,11 +2111,13 @@ enum WaitRef {
     fields["identifier"] = id
     fields["value"] = value
     fields["enabled"] = enabled
+    let current = StoredElement(refreshing: stored, role: role, enabled: enabled, secure: secure)
     switch self {
-    case .window(let snapshot, let stored):
-      return WaitMatch(fields: fields, element: .window(stored, menuBar: snapshot.menuBar))
+    case .window(let snapshot, _):
+      return WaitMatch(fields: fields, element: .window(current, menuBar: snapshot.menuBar))
     case .surface(_, let item):
-      return WaitMatch(fields: fields, element: .surface(item))
+      let updated = SurfaceItem(owner: item.owner, stored: current, subrole: subrole)
+      return WaitMatch(fields: fields, element: .surface(updated))
     }
   }
 
