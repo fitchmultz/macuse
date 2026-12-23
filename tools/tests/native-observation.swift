@@ -1203,6 +1203,18 @@ import Carbon.HIToolbox
   }
 
   @MainActor private static func checkInputRouting() async throws {
+    for (left, right, flag): (Int, Int, CGEventFlags) in [
+      (kVK_Shift, kVK_RightShift, .maskShift), (kVK_Command, kVK_RightCommand, .maskCommand),
+      (kVK_Control, kVK_RightControl, .maskControl), (kVK_Option, kVK_RightOption, .maskAlternate),
+    ] {
+      for code in [left, right] {
+        let (down, up) = try keyboardEvents(CGKeyCode(code), flags: .function)
+        precondition(down.type == .flagsChanged && up.type == .flagsChanged)
+        precondition([down, up].allSatisfy { $0.getIntegerValueField(.keyboardEventKeycode) == code })
+        precondition(down.flags == [.maskSecondaryFn, flag] && up.flags == .maskSecondaryFn,
+          "Modifier \(code) must be present only on key down")
+      }
+    }
     precondition(systemKeyCode(["key": "volume_up"]) != nil)
     precondition(systemKeyCode(["key": "volume_up", "keyCode": 0]) == nil)
     // Without a window, recipient preparation would refuse session input. Invalid
@@ -1247,21 +1259,46 @@ import Carbon.HIToolbox
     var events = [CGEventType]()
     _ = try await pointer(
       "click", ["delivery": "background", "x": 5, "y": 8], ActionDispatch(),
-      window: window, fromRef: nil, toRef: nil
-    ) { event, recipient in
-      precondition(recipient == pid && event.location == CGPoint(x: 305, y: 508))
-      precondition(event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
-      events.append(event.type)
-    }
+      window: window, fromRef: nil, toRef: nil,
+      post: { event, recipient in
+        precondition(recipient == pid && event.location == CGPoint(x: 305, y: 508))
+        precondition(event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
+        events.append(event.type)
+      })
     precondition(events == [.mouseMoved, .leftMouseDown, .leftMouseUp])
     var births = [pid_t: String?]()
-    let noBounds = StoredElement(el: window.el, role: kAXButtonRole, enabled: true, secure: false,
+    let button = StoredElement(el: window.el, role: kAXButtonRole, enabled: true, secure: false,
       inWebArea: false, hostPid: pid, remoteBirths: &births)
+    let clipped = CGRect(x: frame.minX, y: frame.maxY - 5, width: 100, height: 30)
+    var presses = 0
+    func clippedClick(_ input: Object, advertised: Bool) async throws -> Object {
+      try await pointer(
+        "click", input, ActionDispatch(), window: window, fromRef: button, toRef: nil,
+        frameOf: { _ in clipped },
+        pressButton: { el, _ in
+          precondition(el == button.el)
+          if advertised { presses += 1 }
+          return advertised
+        },
+        post: { _, _ in preconditionFailure("Posted a mouse event outside the window") })
+    }
+    let click = try await clippedClick(["allowFocus": false], advertised: true)
+    precondition(click["method"] as? String == kAXPressAction && presses == 1)
+    for (params, advertised): (Object, Bool) in [
+      (["delivery": "background"], true), (["clickCount": 2], true), ([:], false),
+    ] {
+      do {
+        _ = try await clippedClick(params, advertised: advertised)
+        preconditionFailure("Accepted a clipped pointer click")
+      } catch let error as RPCError {
+        precondition(error.code == .invalidArgument && presses == 1)
+      }
+    }
     do {
       _ = try await pointer(
         "click", ["delivery": "background"], ActionDispatch(), window: window,
-        fromRef: noBounds, toRef: nil
-      ) { _, _ in preconditionFailure("Posted a click without a target point") }
+        fromRef: button, toRef: nil,
+        post: { _, _ in preconditionFailure("Posted a click without a target point") })
       preconditionFailure("Missing bounds accepted for pointer delivery")
     } catch let error as RPCError {
       precondition(error.code == .targetChanged && error.message.contains("scroll_to_visible, press, or page_click"))

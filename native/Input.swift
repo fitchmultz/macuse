@@ -1093,6 +1093,8 @@ private let namedKeys: [String: Int] = [
 private let modifierKeys: [(Int, NSEvent.ModifierFlags)] = [
   (kVK_Command, .command), (kVK_Option, .option), (kVK_Control, .control),
   (kVK_Shift, .shift), (kVK_Function, .function), (kVK_CapsLock, .capsLock),
+  (kVK_RightCommand, .command), (kVK_RightOption, .option),
+  (kVK_RightControl, .control), (kVK_RightShift, .shift),
 ]
 private let systemKeys: [String: Int32] = [
   "volume_up": NX_KEYTYPE_SOUND_UP, "volume_down": NX_KEYTYPE_SOUND_DOWN,
@@ -1196,6 +1198,27 @@ private enum KeyboardInput {
   }
 }
 
+func keyboardEvents(
+  _ code: CGKeyCode, flags: NSEvent.ModifierFlags, text: Character? = nil
+) throws -> (down: CGEvent, up: CGEvent) {
+  guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+    let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
+  else { throw RPCError(.actionFailed, "Cannot construct key event.") }
+  let modifier = modifierKeys.first { $0.0 == Int(code) }?.1 ?? []
+  if !modifier.isEmpty {
+    down.type = .flagsChanged
+    up.type = .flagsChanged
+  }
+  down.flags = CGEventFlags(rawValue: UInt64(flags.union(modifier).rawValue))
+  up.flags = CGEventFlags(rawValue: UInt64(flags.subtracting(modifier).rawValue))
+  if let text {
+    let units = Array(text.utf16)
+    down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+    up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+  }
+  return (down, up)
+}
+
 @MainActor private struct KeyboardTarget {
   let pid: pid_t?
   let checkFocus: () throws -> Void
@@ -1216,21 +1239,7 @@ private enum KeyboardInput {
     _ code: CGKeyCode, _ dispatch: ActionDispatch, flags: NSEvent.ModifierFlags = [],
     text: Character? = nil, duration: Int = 0
   ) async throws {
-    guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
-      let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
-    else { throw RPCError(.actionFailed, "Cannot construct key event.") }
-    let modifier = modifierKeys.first { $0.0 == Int(code) }?.1 ?? []
-    if !modifier.isEmpty {
-      down.type = .flagsChanged
-      up.type = .flagsChanged
-    }
-    down.flags = CGEventFlags(rawValue: UInt64(flags.union(modifier).rawValue))
-    up.flags = CGEventFlags(rawValue: UInt64(flags.subtracting(modifier).rawValue))
-    if let text {
-      let units = Array(text.utf16)
-      down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-      up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-    }
+    let (down, up) = try keyboardEvents(code, flags: flags, text: text)
     try await send(down, up, dispatch, duration: duration)
   }
 
@@ -1442,11 +1451,12 @@ private struct PointerTarget {
 }
 
 private func pointerPoint(
-  _ p: Object, prefix: String, ref: StoredElement?, window: NativeWindow?, allowOutside: Bool
+  _ p: Object, prefix: String, ref: StoredElement?, window: NativeWindow?,
+  frameOf: (AXUIElement) -> CGRect?
 ) throws -> CGPoint? {
   let point: CGPoint
   if let ref {
-    guard let rect = axFrame(ref.el), !rect.isEmpty else { return nil }
+    guard let rect = frameOf(ref.el), !rect.isEmpty else { return nil }
     point = CGPoint(x: rect.midX, y: rect.midY)
   } else {
     var origin = CGPoint.zero
@@ -1465,9 +1475,6 @@ private func pointerPoint(
     point = try CGPoint(
       x: origin.x + p.number(prefix.isEmpty ? "x" : prefix + "X"),
       y: origin.y + p.number(prefix.isEmpty ? "y" : prefix + "Y"))
-  }
-  if !allowOutside, let frame = window?.frame, !frame.contains(point) {
-    throw RPCError(.invalidArgument, "Pointer point is outside target window.")
   }
   return point
 }
@@ -1501,14 +1508,21 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
   dragHit: @MainActor (CGPoint) -> CGEntry? = dragWindow(at:), window: NativeWindow?,
   fromRef: StoredElement?, toRef: StoredElement?, toWindow: NativeWindow? = nil, menuBar: Bool = false,
   visual: VisualPointer? = nil, liveDrag: ResolvedDrag? = nil,
+  frameOf: (AXUIElement) -> CGRect? = axFrame,
+  pressButton: (AXUIElement, ActionDispatch) throws -> Bool = { el, dispatch in
+    guard actionNames(el).contains(kAXPressAction) else { return false }
+    try dispatch.performAX(el, kAXPressAction)
+    return true
+  },
   post: (CGEvent, pid_t?) -> Void = postInput
 ) async throws -> Object {
   let dragging = action == "drag"
   let from = try pointerPoint(
-    p, prefix: dragging ? "from" : "", ref: fromRef, window: window, allowOutside: false)
+    p, prefix: dragging ? "from" : "", ref: fromRef, window: window, frameOf: frameOf)
+  let sourceOutside = from.map { window?.frame?.contains($0) == false } ?? false
   let allowOutside = liveDrag.map { !$0.explicitDestination && $0.to.selector == nil } ?? (toWindow == nil)
   let to = try dragging
-    ? pointerPoint(p, prefix: "to", ref: toRef, window: toWindow ?? window, allowOutside: allowOutside)
+    ? pointerPoint(p, prefix: "to", ref: toRef, window: toWindow ?? window, frameOf: frameOf)
     : from
   let delivery = try InputDelivery(p)
   func remote() -> Bool {
@@ -1539,16 +1553,18 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     p["x"] == nil, p["y"] == nil, let window, !menuBar, let ref = fromRef, ref.role == kAXButtonRole,
     // Resolution rejected disabled buttons and permits false → true. Only unknown remains to exclude.
     ref.enabled != nil,
-    from == nil || NSWorkspace.shared.frontmostApplication?.processIdentifier != window.pid
+    from == nil || sourceOutside || NSWorkspace.shared.frontmostApplication?.processIdentifier != window.pid
       || !hasKeyFocus(window, in: appAX(window.pid)),
-    actionNames(ref.el).contains(kAXPressAction)
+    try pressButton(ref.el, dispatch)
   {
-    try dispatch.performAX(ref.el, kAXPressAction)
     return ["verified": false, "delivery": "background", "method": kAXPressAction]
   }
   guard let from, let to else {
     throw RPCError(.targetChanged,
       "Referenced element has no bounds. Use scroll_to_visible, press, or page_click.")
+  }
+  if sourceOutside || (!allowOutside && (toWindow ?? window)?.frame?.contains(to) == false) {
+    throw RPCError(.invalidArgument, "Pointer point is outside target window.")
   }
   let local = window.flatMap(PointerTarget.init)
   // The source tracks the entire drag, even when its screen coordinates leave the window.
