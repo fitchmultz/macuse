@@ -7,6 +7,7 @@ import nodeTest from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { pageActionNames } from "../../lib/browser-actions.mjs";
+import { storeVersion } from "../../lib/browser-install.mjs";
 import { listBrowsers, preflightBrowser, sendBrowserStep } from "../../lib/browser-link.mjs";
 import { runBrowserPages } from "../../lib/browser-pages.mjs";
 import { extensionIdsByInstallation, fromBrowser, linkDirectory } from "../../lib/browser-wire.mjs";
@@ -287,7 +288,7 @@ nodeTest(
           id: probe.id,
           browser: "Chrome",
           tabs: [],
-          extensionVersion: "1.3.0",
+          extensionVersion: storeVersion,
           pageEvalAvailable: true,
           supportedActions: ["page_open", "page_fill"],
         }),
@@ -325,6 +326,28 @@ const nativeClient = {
   },
   status: () => ({ running: false, activeRequests: 0 }),
 };
+
+nodeTest(
+  "page_wait keeps polling a frame not yet mounted on a legacy link",
+  { timeout: 5_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const { child, browserId, next } = await launch();
+    const session = new MacuseSession({ nativeClient });
+    const action = { type: "page_wait", frame: ["#editor"], text: "Ready", timeoutMs: 2_000 };
+    const pending = session.callTool("macuse_act", { browserId, tabId: tab.tabId, action });
+    child.stdin.write(frame({ id: (await next()).id, browser: "Chrome", tabs: [], ...legacy }));
+    const missing = { error: { code: "target_not_found", message: "No matching frame." } };
+    for (const body of [missing, { matched: true }]) {
+      const request = await Promise.race([next(), pending]);
+      assert.ok(!("isError" in request), "Wait ended before frame mounted");
+      assert.equal(request.tabId, tab.tabId);
+      assert.partialDeepStrictEqual(request.step, { type: "page_wait", frame: action.frame });
+      child.stdin.write(frame({ id: request.id, tabId: tab.tabId, dispatched: false, ...body }));
+    }
+    assert.equal((await pending).isError, false);
+  },
+);
 
 nodeTest(
   "presentation keeps the opened tab pinned and reports visibility separately from focus",

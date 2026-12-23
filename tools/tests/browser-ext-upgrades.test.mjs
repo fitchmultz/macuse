@@ -1778,6 +1778,98 @@ function createDomFixture() {
   return { ctx, run, evalJson };
 }
 
+nodeTest("CSS considers matching controls in the document and every open shadow root", () => {
+  const { ctx, run, evalJson } = createDomFixture();
+  runInContext(
+    `
+    const outer = new HTMLButtonElement();
+    outer.textContent = "Cancel";
+    const host = new HTMLElement("x-panel");
+    document.body.append(outer, host);
+    const nested = new HTMLElement("x-actions");
+    host.attachShadow().append(nested);
+    const inner = new HTMLButtonElement();
+    inner.textContent = "Send";
+    nested.attachShadow().append(inner);
+    `,
+    ctx,
+  );
+  const target = { css: "button", name: "Send" };
+  assert.equal(run({ type: "page_wait", target }).matched, true);
+  assert.equal(run({ type: "page_read", css: "button" }).total, 2);
+  assert.equal(run({ type: "page_click", target }).dispatched, true);
+  assert.deepEqual(evalJson("[outer.clicked, inner.clicked]"), [0, 1]);
+  runInContext('outer.textContent = "Send"', ctx);
+  assert.partialDeepStrictEqual(run({ type: "page_click", target }), {
+    error: { code: "ambiguous_target" },
+    dispatched: false,
+  });
+  assert.deepEqual(evalJson("[outer.clicked, inner.clicked]"), [0, 1]);
+  runInContext('outer.style.display = "none"', ctx);
+  assert.equal(run({ type: "page_click", target: { css: "button" } }).dispatched, true);
+  assert.deepEqual(evalJson("[outer.clicked, inner.clicked]"), [0, 2]);
+});
+
+nodeTest("page_read searches full control names before clipping previews", () => {
+  const { ctx, run } = createDomFixture();
+  runInContext(
+    `
+    for (const suffix of ["Keep", "Remove"]) {
+      document.body.append(new HTMLButtonElement({ "aria-label": "X".repeat(300) + suffix }));
+    }
+    `,
+    ctx,
+  );
+  const result = run({ type: "page_read", query: "remove" });
+  assert.partialDeepStrictEqual(result, {
+    total: 1,
+    hasMore: false,
+    items: [{ name: `${"X".repeat(239)}…` }],
+  });
+  assert.equal(run({ type: "page_read", query: "…" }).total, 0);
+});
+
+nodeTest("only a presence wait treats a missing frame in the path as pending", () => {
+  const { ctx, run } = createDomFixture();
+  const panel = createDomFixture();
+  const editor = createDomFixture();
+  ctx.panelDoc = /** @type {unknown} */ (panel.ctx.document);
+  panel.ctx.editorDoc = /** @type {unknown} */ (editor.ctx.document);
+  runInContext(
+    `
+    const panel = new HTMLIFrameElement({ id: "panel" });
+    panel.contentDocument = panelDoc;
+    document.body.append(panel);
+    `,
+    ctx,
+  );
+  const frame = ["#panel", "#editor"];
+  const wait = { type: "page_wait", frame, target: { css: "#save" } };
+  assert.equal(run(wait).matched, false);
+  assert.partialDeepStrictEqual(run({ ...wait, state: "absent" }), {
+    error: { code: "target_not_found" },
+  });
+  assert.partialDeepStrictEqual(run({ ...wait, type: "page_click" }), {
+    error: { code: "target_not_found" },
+    dispatched: false,
+  });
+  runInContext(
+    `
+    const editor = new HTMLIFrameElement({ id: "editor" });
+    const host = new HTMLElement("x-editor");
+    document.body.append(host);
+    host.attachShadow().append(editor);
+    `,
+    panel.ctx,
+  );
+  assert.partialDeepStrictEqual(run(wait), { error: { code: "unsupported_action" } });
+  runInContext("editor.contentDocument = editorDoc", panel.ctx);
+  runInContext('document.body.append(new HTMLButtonElement({ id: "save" }))', editor.ctx);
+  assert.equal(run(wait).matched, true);
+  runInContext('document.body.append(new HTMLIFrameElement({ id: "editor" }))', panel.ctx);
+  assert.partialDeepStrictEqual(run(wait), { error: { code: "ambiguous_target" } });
+});
+
 nodeTest("page_read paginates before adding escaped UTF-8 tab metadata", async (t) => {
   t.after(() => {
     Reflect.deleteProperty(globalThis, "chrome");
