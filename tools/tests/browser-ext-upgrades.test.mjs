@@ -1830,6 +1830,58 @@ function createDomFixture() {
   return { ctx, run, evalJson };
 }
 
+nodeTest("page reads and targets use reflected labels and support older ID references", () => {
+  const { ctx, run } = createDomFixture();
+  runInContext(
+    `
+    const host = new HTMLElement("x-address");
+    const label = new HTMLElement("span");
+    label.textContent = "Delivery";
+    document.body.append(label, host);
+    const root = host.attachShadow();
+    const street = new HTMLElement("span", { id: "street" });
+    street.textContent = "Street";
+    const input = new HTMLInputElement({ "aria-labelledby": "" });
+    // Assigning element references clears the attribute, even for labels outside this root.
+    input.ariaLabelledByElements = [label, street];
+    root.append(street);
+    root.append(input);
+    root.append(new HTMLInputElement({ "aria-labelledby": "street" }));
+    `,
+    ctx,
+  );
+  assert.partialDeepStrictEqual(run({ type: "page_read" }), {
+    items: [{ name: "Delivery Street" }, { name: "Street" }],
+    total: 2,
+  });
+  const target = { role: "textbox", name: "Delivery Street" };
+  assert.equal(run({ type: "page_wait", target }).matched, true);
+  assert.equal(run({ type: "page_fill", target, value: "Broadway" }).verified, true);
+});
+
+nodeTest("implicit page_press follows focus through nested open shadow roots", () => {
+  const { ctx, run, evalJson } = createDomFixture();
+  runInContext(
+    `
+    const host = new HTMLElement("x-address");
+    const picker = new HTMLElement("x-picker");
+    const field = new HTMLInputElement();
+    document.body.append(host);
+    host.attachShadow().append(picker);
+    picker.attachShadow().append(field);
+    document.activeElement = host;
+    host.shadowRoot.activeElement = picker;
+    picker.shadowRoot.activeElement = field;
+    `,
+    ctx,
+  );
+  assert.equal(run({ type: "page_press", key: "ArrowDown" }).dispatched, true);
+  assert.deepEqual(evalJson("field.events.map(e => [e.type, e.key])"), [
+    ["keydown", "ArrowDown"],
+    ["keyup", "ArrowDown"],
+  ]);
+});
+
 nodeTest("CSS considers matching controls in the document and every open shadow root", () => {
   const { ctx, run, evalJson } = createDomFixture();
   runInContext(

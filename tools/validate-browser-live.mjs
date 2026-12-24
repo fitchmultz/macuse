@@ -65,11 +65,19 @@ const pages = new Map([
     <button id="measure" onclick="record('scroll:' + Math.round(window.scrollY))">Read offset</button>
     <input id="key" aria-label="Key listener">
     <input id="upload" type="file">
+    <span id="destination-label">Destination</span><div id="picker"></div>
     <script>
       record("loaded");
       const key = document.getElementById("key");
+      const picker = document.getElementById("picker").attachShadow({ mode: "open" });
+      const inner = picker.appendChild(document.createElement("div")).attachShadow({ mode: "open" });
+      const field = inner.appendChild(document.createElement("input"));
+      const label = document.getElementById("destination-label");
+      if ("ariaLabelledByElements" in field) field.ariaLabelledByElements = [label];
+      else field.setAttribute("aria-label", label.textContent);
       for (const type of ["keydown", "keyup"]) {
         key.addEventListener(type, event => record(type + ":" + event.key));
+        field.addEventListener(type, event => record(type + ":" + field.value + ":" + event.key));
       }
       document.getElementById("upload").addEventListener("change", async event => {
         const [file] = event.target.files;
@@ -349,6 +357,7 @@ async function profile(session, requested) {
   return {
     browserId,
     extensionVersion,
+    currentWorker: found.versionSkew === false,
     installation,
     pageEvalAvailable,
     supported: new Set(supportedActions),
@@ -402,8 +411,8 @@ function probeInTab(session, { browserId, supported }, tabId) {
   };
 }
 
-/** @param {ReturnType<typeof inTab>} act @param {ReturnType<typeof probeInTab>} probe @param {Map<string, Buffer>} files */
-async function checkCapabilities(act, probe, files) {
+/** @param {ReturnType<typeof inTab>} act @param {ReturnType<typeof probeInTab>} probe @param {Map<string, Buffer>} files @param {boolean} currentWorker */
+async function checkCapabilities(act, probe, files, currentWorker) {
   const expected = ["ready", "loaded"];
   const scroll = await probe("page_scroll", { to: "top", dy: 320 });
   if (scroll !== null) {
@@ -415,6 +424,13 @@ async function checkCapabilities(act, probe, files) {
   const press = await probe("page_press", { key: "ArrowDown", target: { css: "#key" } });
   if (press !== null) {
     expected.push("keydown:ArrowDown", "keyup:ArrowDown");
+    // Older workers advertise page_press but don't follow focus into shadow roots.
+    if (currentWorker) {
+      const target = { role: "textbox", name: "Destination" };
+      await act({ type: "page_fill", target, value: "Paris" });
+      await act({ type: "page_press", key: "ArrowDown" });
+      expected.push("keydown:Paris:ArrowDown", "keyup:Paris:ArrowDown");
+    }
   }
   await using dir = await mkdtempDisposable(join(tmpdir(), "macuse-upload-"));
   for (const [name, bytes] of files) {
@@ -474,7 +490,7 @@ async function validate(session, browser, url, { files, lateNavigation }) {
     assert.equal(opened.isError, false, opened.error?.message);
     unchanged(opened);
     assert.equal(opened.steps[0]?.url, `${url}capabilities`);
-    await checkCapabilities(act, probeInTab(session, browser, tabId), files);
+    await checkCapabilities(act, probeInTab(session, browser, tabId), files, browser.currentWorker);
     await act({ type: "page_navigate", url });
     await checkControls(act, url);
     if (lateNavigation) {
