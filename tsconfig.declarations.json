@@ -1,10 +1,8 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "skipLibCheck": false,
     "allowJs": false,
-    "checkJs": false,
-    "lib": ["ES2024", "DOM"]
+    "checkJs": false
   },
   "include": ["lib/**/*.d.mts", "tools/*.d.mts"]
 }

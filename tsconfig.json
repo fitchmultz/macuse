@@ -16,7 +16,7 @@
     "noCheck": false,
     "allowJs": true,
     "checkJs": true,
-    "skipLibCheck": true,
+    "skipLibCheck": false,
     "noEmit": true,
     "types": ["node", "chrome"],
     "erasableSyntaxOnly": true,
