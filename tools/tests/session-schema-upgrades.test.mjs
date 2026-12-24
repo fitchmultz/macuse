@@ -5,7 +5,7 @@ import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
-import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/ajv";
 import manifest from "../../browser/manifest.json" with { type: "json" };
 import { storeVersion } from "../../lib/browser-install.mjs";
 import { fromBrowser, linkDirectory, readFrames } from "../../lib/browser-wire.mjs";

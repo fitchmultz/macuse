@@ -5,9 +5,12 @@ import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { Client } from "@modelcontextprotocol/sdk/client";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { STDIO_DEFAULT_MAX_BUFFER_SIZE } from "@modelcontextprotocol/sdk/shared/stdio.js";
+import {
+  Client,
+  SERVER_INFO_META_KEY,
+  STDIO_DEFAULT_MAX_BUFFER_SIZE,
+} from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { NativeClient, NativeRpcError } from "../lib/native-client.mjs";
 import { tools } from "../lib/tools.mjs";
@@ -154,7 +157,6 @@ async function checkMcpClipboard(client) {
           clipboard: { format: "text", itemIndex },
         },
       },
-      undefined,
       { timeout: 5_000 },
     );
     assert.equal(result.isError, false);
@@ -200,14 +202,20 @@ async function checkMcpTextSlice(client) {
 }
 
 /** @param {Client} client */
+function protocolMetadata(client) {
+  return client.getProtocolEra() === "modern"
+    ? { [SERVER_INFO_META_KEY]: { name: "macuse", version: VERSION } }
+    : undefined;
+}
+
+/** @param {Client} client */
 async function checkNearLimitCapture(client) {
   const result = await client.callTool(
     { name: "macuse_observe", arguments: { windowId: 8, screenshot: true } },
-    undefined,
     { timeout: 5_000 },
   );
   assert.equal(result.isError, false);
-  assert.equal(result._meta, undefined);
+  assert.deepEqual(result._meta, protocolMetadata(client));
   assert.ok(isObject(result.structuredContent));
   assert.equal(result.structuredContent.snapshotId, "near-stdio-limit");
   assert.ok(result.structuredContent.axText === "x".repeat(nearLimitAxLength), "AX text changed");
@@ -232,7 +240,6 @@ async function checkOversizeAction(client) {
         screenshotAfter: true,
       },
     },
-    undefined,
     { timeout: 5_000 },
   );
   assert.equal(result.isError, false);
@@ -260,19 +267,25 @@ async function checkOversizeAction(client) {
   assert.deepEqual(result.content, [{ type: "text", text: result.structuredContent.mcpNotice }]);
 }
 
-async function offlineMcp() {
-  const client = new Client({ name: "macuse-validation", version: VERSION });
+/** @param {import("@modelcontextprotocol/client").ProtocolEra} era */
+async function offlineMcp(era) {
+  // Pin discovery so a fallback to initialize cannot hide a broken modern server.
+  const client = new Client(
+    { name: "macuse-validation", version: VERSION },
+    { versionNegotiation: { mode: era === "modern" ? { pin: "2026-07-28" } : "legacy" } },
+  );
   try {
     await client.connect(offlineMcpTransport());
+    assert.equal(client.getProtocolEra(), era);
     const list = await client.listTools();
     assert.deepEqual(
-      list.tools.map((t) => [t.name, t.inputSchema, t.outputSchema]),
-      tools.map((t) => [t.name, t.inputSchema, t.outputSchema]),
+      list.tools,
+      tools.map(({ exposure: _exposure, ...spec }) => spec),
     );
     for (const name of ["macuse_act", "macuse_unknown"]) {
       const r = await client.callTool({ name, arguments: {} });
       assert.equal(r.isError, true);
-      assert.equal(r._meta, undefined);
+      assert.deepEqual(r._meta, protocolMetadata(client));
       assert.ok(isObject(r.structuredContent));
       assert.equal(r.structuredContent.isError, true);
       assert.equal(r.structuredContent.dispatched, false);
@@ -283,12 +296,11 @@ async function offlineMcp() {
       arguments: { scope: "display", includeBrowserMetadata: true },
     });
     assert.equal(browserOnDisplay.isError, true);
-    assert.equal(browserOnDisplay._meta, undefined);
+    assert.deepEqual(browserOnDisplay._meta, protocolMetadata(client));
     assert.ok(isObject(browserOnDisplay.structuredContent));
     assert.equal(browserOnDisplay.structuredContent.dispatched, false);
     const capture = await client.callTool(
       { name: "macuse_observe", arguments: { windowId: 7, screenshot: true } },
-      undefined,
       { timeout: 5_000 },
     );
     assert.equal(capture.isError, false);
@@ -329,7 +341,7 @@ async function offlineMcp() {
       totalCount: null,
       savedImage: null,
     });
-    return list.tools.length;
+    return client.getInstructions();
   } finally {
     await client.close();
   }
@@ -416,7 +428,8 @@ async function main() {
   }
   switch (mode) {
     case "extension": {
-      const count = await offlineMcp();
+      const instructions = await offlineMcp("legacy");
+      assert.equal(await offlineMcp("modern"), instructions);
       if (values["mcp-only"] !== true) {
         const cli = execFileSync(process.execPath, [script("./macuse.mjs"), "tools"], {
           encoding: "utf8",
@@ -435,7 +448,7 @@ async function main() {
           execFileSync(process.execPath, [script("./validate-pi-host.mjs")], { stdio: "inherit" });
         }
       }
-      console.log({ mode, tools: count });
+      console.log({ mode, tools: tools.length });
       break;
     }
     case "quick":

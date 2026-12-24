@@ -9,8 +9,8 @@ import {
   formatDimensionNote,
   resizeImage as resize,
 } from "@earendil-works/pi-coding-agent";
-import { Client } from "@modelcontextprotocol/sdk/client";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { terminateHelperPid } from "../../lib/helper-bundle.mjs";
 import { macuseImageIndex, restoreMacuseImages } from "../../lib/pi-images.mjs";
 
@@ -265,7 +265,7 @@ nodeTest(
   },
 );
 
-nodeTest("macuse-mcp defers MacuseSession import until CallToolRequestSchema", async () => {
+nodeTest("macuse-mcp defers MacuseSession import until tools/call", async () => {
   const mcpSource = await readFile(new URL("../macuse-mcp.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(
     mcpSource,
