@@ -6,6 +6,7 @@ import { join } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { helperSwiftArgs } from "../../lib/helper-build.mjs";
 
 const exec = promisify(execFile);
 /** @param {string} relative */
@@ -19,8 +20,7 @@ nodeTest(
     t.after(() => rm(dir, { recursive: true, force: true }));
     const binary = join(dir, "clipboard-workspace-test");
     await exec("xcrun", [
-      "swiftc",
-      "-warnings-as-errors",
+      ...helperSwiftArgs,
       "-framework",
       "AppKit",
       repoPath("../../native/Protocol.swift"),

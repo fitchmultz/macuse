@@ -6,6 +6,7 @@ import { join } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { helperSwiftArgs } from "../../lib/helper-build.mjs";
 
 const exec = promisify(execFile);
 const mac = { skip: process.platform !== "darwin" };
@@ -17,8 +18,7 @@ nodeTest("native screenshot raster cropping, marks, and OCR pass offline", mac, 
   const binary = join(dir, "screenshot-raster-test");
   try {
     await exec("xcrun", [
-      "swiftc",
-      "-warnings-as-errors",
+      ...helperSwiftArgs,
       "-framework",
       "CoreGraphics",
       "-framework",

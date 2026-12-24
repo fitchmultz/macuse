@@ -6,6 +6,7 @@ import { join } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { helperSwiftArgs } from "../../lib/helper-build.mjs";
 import { isObject } from "../../lib/guards.mjs";
 import { observeOptionProperties } from "../../lib/tools.mjs";
 
@@ -21,11 +22,7 @@ nodeTest(
     t.after(() => rm(dir, { recursive: true, force: true }));
     const binary = join(dir, "native-observation-test");
     await exec("xcrun", [
-      "swiftc",
-      "-warnings-as-errors",
-      "-parse-as-library",
-      "-target",
-      "arm64-apple-macosx14.0",
+      ...helperSwiftArgs,
       "-import-objc-header",
       repoPath("../../native/ApplicationName.h"),
       repoPath("../../native/Protocol.swift"),

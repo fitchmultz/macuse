@@ -6,6 +6,7 @@ import { join } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { helperSwiftArgs } from "../../lib/helper-build.mjs";
 
 const exec = promisify(execFile);
 /** @param {string} relative */
@@ -21,11 +22,7 @@ nodeTest(
     const binary = join(dir, "recorder-test");
     try {
       await exec("xcrun", [
-        "swiftc",
-        "-warnings-as-errors",
-        "-parse-as-library",
-        "-target",
-        "arm64-apple-macosx14.0",
+        ...helperSwiftArgs,
         repoPath("../../native/Protocol.swift"),
         repoPath("../../native/RecorderArtifacts.swift"),
         repoPath("./recorder.swift"),
