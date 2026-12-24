@@ -14,7 +14,7 @@ export interface NativeStatus {
 export class NativeRpcError extends Error {
   readonly code: string;
   readonly details: unknown;
-  constructor(code: string, message: string, details?: unknown);
+  constructor(code: string, message: string, details?: unknown, options?: ErrorOptions);
 }
 export class NativeClient {
   readonly stdio: boolean;
