@@ -24,6 +24,7 @@ const release = {
   tag: `helper-${"a".repeat(64)}`,
   sha256: hash("sha256", archive),
   cdhash: "b".repeat(40),
+  buildTag: "c".repeat(64),
 };
 const appName = "MacuseHelper.app";
 const executable = join("Contents", "MacOS", "MacuseHelper");
@@ -93,6 +94,7 @@ function checkRequirements(args, nested) {
     assert.ok(args.includes("--deep"));
     assert.ok(requirement.includes(`identifier "${HELPER_BUNDLE_ID}"`));
     assert.ok(requirement.includes(`cdhash H"${release.cdhash}"`));
+    assert.ok(requirement.includes(`info[MacuseBuildTag] = "${release.buildTag}"`));
   }
 }
 
@@ -165,7 +167,7 @@ async function fixture(t, options = {}) {
         const [staged] = args;
         assert.ok(staged !== undefined);
         assert.equal(file, join(staged, installer));
-        assert.deepEqual(args, [staged, app, release.sha256, "--replace"]);
+        assert.deepEqual(args, [staged, app, release.buildTag, "--replace"]);
         if (options.loseRace !== true) {
           await cp(staged, app, { recursive: true });
         }
@@ -189,14 +191,14 @@ nodeTest("cancelling a download removes the partial archive before returning", a
 });
 
 nodeTest(
-  "verify the download before running the installer, then reuse the verified app offline",
+  "verify the download, then reuse the same signed build offline even if the ZIP changes",
   async (t) => {
-    const { app, home, events, install } = await fixture(t);
+    const { app, home, manifest, events, install } = await fixture(t);
     const result = {
       appPath: app,
       bundleId: HELPER_BUNDLE_ID,
       signingMode: "release",
-      buildTag: release.sha256,
+      buildTag: release.buildTag,
     };
     assert.deepEqual(await install(), result);
     assert.deepEqual(events, [
@@ -210,6 +212,7 @@ nodeTest(
     ]);
     assert.deepEqual(await readdir(home), [appName]);
     events.length = 0;
+    await writeFile(manifest, JSON.stringify({ ...release, sha256: hash("sha256", "repacked") }));
     assert.deepEqual(await install(), result);
     assert.deepEqual(events, []);
   },
@@ -262,11 +265,22 @@ nodeTest("never return a stale winner even if the installer succeeded", async (t
 
 nodeTest("reject malformed pins before invoking platform tools", async (t) => {
   const { manifest, events, install } = await fixture(t);
-  for (const invalid of [{ tag: "helper-../main" }, { sha256: "" }, { cdhash: '" or always' }]) {
+  for (const invalid of [
+    { tag: "helper-../main" },
+    { sha256: "" },
+    { cdhash: '" or always' },
+    { buildTag: undefined },
+    { buildTag: '" or always' },
+  ]) {
     await writeFile(manifest, JSON.stringify({ ...release, ...invalid }));
     await assert.rejects(install(), /Invalid Macuse Helper release manifest/u);
   }
-  await assert.rejects(verify("unused", '" or always'), /Invalid Macuse Helper CDHash/u);
+  for (const invalid of [{ cdhash: '" or always' }, { buildTag: '" or always' }]) {
+    await assert.rejects(
+      verify("unused", { ...release, ...invalid }),
+      /Invalid Macuse Helper build pin/u,
+    );
+  }
   assert.deepEqual(events, []);
 });
 

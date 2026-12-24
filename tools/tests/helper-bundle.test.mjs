@@ -87,7 +87,13 @@ nodeTest(
         "com.fitchmultz.macuse.build-hash",
         appPath,
       ]);
-      assert.equal(parsed.buildTag, stamp.trim(), "Source build tag must match the daemon hello");
+      assert.equal(parsed.buildTag, stamp.trim(), "Source build tag must match the install stamp");
+      await execute("/usr/bin/codesign", [
+        "--verify",
+        "--strict",
+        `-R=info[MacuseBuildTag] = "${parsed.buildTag}"`,
+        appPath,
+      ]);
       const installed = await lstat(appPath);
       assert.ok(installed.isDirectory(), "The launch path must be a real app directory");
       return installed.ino;

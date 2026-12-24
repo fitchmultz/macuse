@@ -34,7 +34,7 @@ node tools/release-helper.mjs finish "$stage"
 - If Xcode is still processing the archive, rerun **finish** with the same path.
 - If native inputs changed since submission, start again with **submit** in a new staging directory.
 
-Xcode re-signs the app during submission. Publish only the `MacuseHelper-arm64.zip` that **finish** creates from the exported app. The script extracts the ZIP, validates the stapled ticket, checks Gatekeeper and verifies the signatures. It writes the source tag, ZIP SHA-256 and signed app CDHash to [`lib/helper-release.json`](../../lib/helper-release.json).
+Xcode re-signs the app during submission. Publish only the `MacuseHelper-arm64.zip` that **finish** creates from the exported app. The script extracts the ZIP, validates the stapled ticket, checks Gatekeeper and verifies the signatures. It writes the source tag, ZIP SHA-256, app CDHash and signed `MacuseBuildTag` to [`lib/helper-release.json`](../../lib/helper-release.json). The install stamp and daemon handshake use the build tag derived from the source and signing identity. Repacking the same app can change the ZIP hash without changing that tag.
 
 Run `npm run check:compat` with the new pin.
 
