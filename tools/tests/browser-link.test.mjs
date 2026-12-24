@@ -14,6 +14,7 @@ import { runBrowserPages } from "../../lib/browser-pages.mjs";
 import { extensionIdsByInstallation, fromBrowser, linkDirectory } from "../../lib/browser-wire.mjs";
 import { isObject } from "../../lib/guards.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
+import { NativeRpcError } from "../../lib/native-client.mjs";
 
 const host = fileURLToPath(new URL("../macuse-browser-host.mjs", import.meta.url));
 // Give ps real parent/child relationships and synthetic launch paths without starting a browser.
@@ -774,6 +775,90 @@ nodeTest(
     child.stdin.end();
     await once(child, "exit");
     assert.deepEqual(await readdir(dir), []);
+  },
+);
+
+nodeTest(
+  "mixed discovery keeps matching links when native window access is denied",
+  { timeout: 5_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const good = await launch();
+    const paused = await launch();
+    const denied = new NativeRpcError("permission_denied", "Enable Accessibility.");
+    const call = t.mock.fn(async () => {
+      throw denied;
+    });
+    const session = new MacuseSession({ nativeClient: { ...nativeClient, call } });
+    const pausedError = { code: "permission_denied", message: "Paused in this profile." };
+    /** @param {string} query */
+    const list = async (query) => {
+      const pending = session.callTool("macuse_list", {
+        includeBrowserTabs: true,
+        app: "Chrome",
+        query,
+      });
+      const request = await good.next();
+      assert.deepEqual(request.step, { type: "page_tabs", browser: "Chrome" });
+      good.child.stdin.write(
+        frame({ id: request.id, browser: "Chrome", browserId: "wrong", tabs: [tab] }),
+      );
+      paused.child.stdin.write(
+        frame({ id: (await paused.next()).id, error: pausedError, dispatched: false }),
+      );
+      return pending;
+    };
+    const result = await list("example.org");
+    assert.equal(result.isError, false);
+    const listed = result.structuredContent;
+    assert.equal(listed.error, null);
+    assert.equal(listed.windows, undefined);
+    assert.equal(listed.permissions, undefined);
+    assert.deepEqual(listed.browsers, [
+      { browserId: good.browserId, browser: "Chrome", tabs: [tab], ...legacy },
+    ]);
+    assert.partialDeepStrictEqual(listed.unavailable, [
+      { source: "native", error: { code: denied.code, message: denied.message } },
+      { browserId: paused.browserId, error: pausedError },
+    ]);
+    assert.match(JSON.stringify(result.content), /Native inventory unavailable/u);
+    const missed = await list("missing");
+    assert.equal(missed.isError, true);
+    assert.deepEqual(missed.structuredContent.error, {
+      code: denied.code,
+      message: denied.message,
+    });
+    assert.equal(call.mock.callCount(), 2);
+  },
+);
+
+nodeTest(
+  "a linked reply cannot turn a mixed list deadline into success",
+  { timeout: 5_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const { child, next } = await launch();
+    const session = new MacuseSession({
+      nativeClient: {
+        ...nativeClient,
+        async call(_method, _params, options) {
+          assert.ok(options?.signal);
+          await once(options.signal, "abort");
+          throw new NativeRpcError("unknown_outcome", "Lost list reply.", { dispatched: true });
+        },
+      },
+    });
+    const pending = session.callTool(
+      "macuse_list",
+      { includeBrowserTabs: true },
+      { timeoutMs: 500 },
+    );
+    child.stdin.write(frame({ id: (await next()).id, browser: "Chrome", tabs: [tab] }));
+    assert.partialDeepStrictEqual((await pending).structuredContent, {
+      isError: true,
+      error: { code: "unknown_outcome" },
+      dispatched: true,
+    });
   },
 );
 

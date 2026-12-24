@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import nodeTest from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createContext, runInContext } from "node:vm";
-import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/ajv";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
 import { NativeRpcError } from "../../lib/native-client.mjs";
 import { requestAccess } from "../../lib/request-queue.mjs";

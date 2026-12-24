@@ -1,12 +1,8 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
-    "module": "ESNext",
-    "moduleResolution": "bundler",
-    "skipLibCheck": false,
     "allowJs": false,
-    "checkJs": false,
-    "lib": ["ES2024", "DOM"]
+    "checkJs": false
   },
   "include": ["lib/**/*.d.mts", "tools/*.d.mts"]
 }

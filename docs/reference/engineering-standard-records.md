@@ -11,7 +11,8 @@ Node runs the CLI, MCP server and shared JavaScript directly. Pi loads the erasa
 - [Oxlint](../../.oxlintrc.json) checks the tree with tsrs. Production functions take at most four parameters. Test support under `tools/tests` uses the test limits. Only `tools/tests/*.test.mjs` gets the [Node registration exception](#qx-008-node-test-registration-promises).
 - The integration probes listed in the Oxlint override keep production size limits. They set `checkTypePredicates: false` for `typescript/no-unnecessary-condition` so assertions can narrow values even when the declared types already do.
 - [Oxfmt](../../.oxfmtrc.json) formats supported maintained files. npm generates the lockfile.
-- [NodeNext](../../tsconfig.json) checks implementations and consumers, including hidden CI scripts. Pi provider declarations import JSON without the import attributes NodeNext requires (TS1543). The [declaration project](../../tsconfig.declarations.json) uses bundler resolution and `skipLibCheck: false` to check handwritten declarations and their dependencies without changing runtime imports.
+- Both TypeScript projects use NodeNext and check library declarations (`skipLibCheck: false`). The [main project](../../tsconfig.json) checks implementations and consumers, including hidden CI scripts. The [declaration project](../../tsconfig.declarations.json) checks handwritten declarations independently of the JavaScript implementations.
+- The installer uses Swift 6. The helper and offline tests use Swift 5 with [actor isolation for default values](https://github.com/swiftlang/swift-evolution/blob/main/proposals/0411-isolated-default-values.md) until AX references and untyped RPC payloads can safely cross concurrency boundaries.
 - Swift warnings fail the [helper and installer builds](../../lib/helper-build.mjs) and fixture compilations. The [macOS bundle test](../../tools/tests/helper-bundle.test.mjs) builds the optimized helper from all native sources, including `Main.swift`, then checks its symbols and stdio behavior. The [helper release](releasing.md) tracks native inputs and the build recipe, independent of TypeScript output.
 
 ### Run the checks
@@ -31,19 +32,7 @@ At [daa5616](https://github.com/fitchmultz/macuse/commit/daa561674f2dfe109ffaff0
 
 The [directive manifest](../../configs/engineering-directive-sites.json) lists authorized inline Oxlint directives. The [plugin](../../tools/oxlint-suppressions-plugin.mjs) and [policy check](../../tools/check-engineering-policy.mjs) look for the corresponding `### QX-NNN:` headings below.
 
-Retired IDs remain reserved: `QX-001`, `QX-004`–`QX-007`, `QX-009` and `QX-010`. The lifecycle tests replaced the partial-context casts covered by QX-007 with Pi's command-context factory.
-
-### QX-002: Low-level MCP server
-
-- **Scope:** `typescript/no-deprecated` only on `new Server(...)` in [the MCP server](../../tools/macuse-mcp.mjs).
-- **Reason:** `@modelcontextprotocol/sdk` 1.32.3 reserves the deprecated low-level server for advanced use. `McpServer.registerTool` requires Zod schemas (`server/mcp.d.ts`). Recreating the action unions in Zod would duplicate [the tool definitions](../../lib/tools.mjs).
-- **Verification:** MCP transport tests check the published schemas and calls. Revisit when the SDK accepts raw JSON Schema registration.
-
-### QX-003: MCP protocol close callback
-
-- **Scope:** `unicorn/prefer-add-event-listener` only on `server.onclose = ...` in [the MCP server](../../tools/macuse-mcp.mjs).
-- **Reason:** SDK 1.32.3 exposes `Protocol.onclose` as a replaceable callback (`shared/protocol.d.ts`). The protocol is not an `EventTarget`.
-- **Verification:** Type checking and stdio shutdown tests cover the shared shutdown path. Revisit if the SDK introduces close listeners.
+Retired IDs remain reserved: `QX-001`–`QX-007`, `QX-009` and `QX-010`. The [MCP server](../../tools/macuse-mcp.mjs) retired QX-002 and QX-003 with the SDK's [stdio factory](https://ts.sdk.modelcontextprotocol.io/v2/serving/stdio). `McpServer` exposes request handlers for the shared schemas and closes the session on disconnect. The lifecycle tests replaced the partial-context casts covered by QX-007 with Pi's command-context factory.
 
 ### QX-008: Node test registration promises
 

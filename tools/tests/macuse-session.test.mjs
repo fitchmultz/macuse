@@ -7,7 +7,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/ajv";
 import { pageActionNames } from "../../lib/browser-actions.mjs";
 import { linkDirectory, readFrames, toBrowser } from "../../lib/browser-wire.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";

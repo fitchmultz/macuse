@@ -240,8 +240,43 @@ nodeTest("non-abort helper startup errors keep their original code and message",
     delete sessions.bundleGate;
     return client.stop();
   });
-  await assert.rejects(client.call("act"), (error) => error === failure);
+  await assert.rejects(client.call("act"), (error) => {
+    assert.ok(error instanceof NativeRpcError);
+    assert.equal(error.cause, failure);
+    assert.equal(error.code, failure.code);
+    assert.equal(error.message, failure.message);
+    assert.deepEqual(error.details, { outcome: "not_dispatched", dispatched: false });
+    return true;
+  });
 });
+
+nodeTest(
+  "helper startup failures stop native and Apple Events actions before dispatch",
+  async (t) => {
+    const session = new MacuseSession();
+    const start = methods.length;
+    const opened = sessions.opened;
+    const failure = Object.assign(new Error("Fixture unavailable"), { code: "ENOENT" });
+    sessions.bundleGate = Promise.reject(failure);
+    t.after(() => {
+      delete sessions.bundleGate;
+      return session.stop();
+    });
+    for (const input of [
+      { windowId: 7, action: { type: "press", ref: { role: "AXButton", text: "Fixture" } } },
+      { windowId: 7, tabIndex: 1, action: { type: "page_click", target: { css: "#fixture" } } },
+    ]) {
+      const { structuredContent: result } = await session.callTool("macuse_act", input);
+      assert.equal(result.isError, true);
+      assert.equal(result.outcome, "not_dispatched");
+      assert.equal(result.dispatched, false);
+      assert.equal(result.completedCount, 0);
+      assert.deepEqual(result.error, { code: failure.code, message: failure.message });
+    }
+    assert.equal(sessions.opened, opened);
+    assert.deepEqual(methods.slice(start), []);
+  },
+);
 
 nodeTest("aborting before the write leaves concurrent reads on the same helper", async (t) => {
   const client = new NativeClient();

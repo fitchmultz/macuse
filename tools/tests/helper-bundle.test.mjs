@@ -47,6 +47,9 @@ nodeTest(
     const root = join(dir, "helper home");
     const appPath = join(root, appName);
     await cp(new URL("../../lib/", import.meta.url), lib, { recursive: true });
+    /** @returns {Promise<typeof import("../../lib/helper-build.mjs")>} */
+    const loadBuild = () => import(pathToFileURL(join(lib, "helper-build.mjs")).href);
+    const { helperInputs: fixtureInputs } = await loadBuild();
     await mkdir(native);
 
     // Changing only the imported header must invalidate the cached binary.
@@ -88,6 +91,13 @@ nodeTest(
         appPath,
       ]);
       assert.equal(parsed.buildTag, stamp.trim(), "Source build tag must match the daemon hello");
+      const { digest } = await fixtureInputs();
+      await execute("/usr/bin/codesign", [
+        "--verify",
+        "--strict",
+        `-R=info[MacuseSourceDigest] = "${digest}" and !(info[MacuseBuildTag] exists)`,
+        appPath,
+      ]);
       const installed = await lstat(appPath);
       assert.ok(installed.isDirectory(), "The launch path must be a real app directory");
       return installed.ino;

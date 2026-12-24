@@ -298,18 +298,15 @@ export function runPage(step) {
 
   /** @param {Element} element */
   function labelledBy(element) {
-    const ids = normalize(element.getAttribute("aria-labelledby"));
-    if (ids === "") {
-      return "";
+    // Explicit references can cross shadow boundaries and clear the ID attribute.
+    const labels = element.ariaLabelledByElements;
+    if (labels) {
+      return normalize(labels.map((label) => label.textContent).join(" "));
     }
-    const root = element.getRootNode();
+    const ids = element.getAttribute("aria-labelledby")?.match(/\S+/gu);
+    const root = ids && element.getRootNode();
     const scope = root instanceof view.ShadowRoot ? root : doc;
-    return normalize(
-      ids
-        .split(" ")
-        .map((id) => scope.getElementById(id)?.textContent)
-        .join(" "),
-    );
+    return normalize(ids?.map((id) => scope.getElementById(id)?.textContent).join(" ") ?? "");
   }
 
   // A wrapping label names its input, not every option in the enclosed select.
@@ -870,7 +867,7 @@ export function runPage(step) {
     if (link && targetsOtherContext(link, linkTarget(link))) {
       throw new PageError(
         "focus_required",
-        "This link targets another tab or window. Use page_read with format:links, then page_open with the href to open it in an inactive tab.",
+        "This link targets another tab or window. Use page_open only for a verified HTTP(S) href on a linked profile. Otherwise look for an in-page alternative.",
         linkHref(link),
       );
     }
@@ -1100,7 +1097,11 @@ export function runPage(step) {
       throw new PageError("invalid_argument", "Supply a non-empty key.");
     }
     if (request.target === undefined) {
-      return doc.activeElement ?? doc.body;
+      let active = doc.activeElement ?? doc.body;
+      while (active.shadowRoot?.activeElement) {
+        active = active.shadowRoot.activeElement;
+      }
+      return active;
     }
     const target = locateUnique(request.target);
     if (disabled(target)) {

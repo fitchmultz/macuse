@@ -40,7 +40,7 @@ Run `npm run check:compat` with the new pin.
 
 ### Publish and verify
 
-Commit the pin with its source changes and push the branch. From that commit, publish **before merging** so fresh installs can fetch the pinned binary. Never replace an existing asset. Older package versions depend on its exact bytes.
+Commit the pin with its source changes and push the branch. From that commit, publish **before merging** so fresh installs can fetch the pinned binary. The signed `MacuseSourceDigest` in `Info.plist` gives each source release a distinct CDHash even when the compiler emits identical code. Never replace a published ZIP: clients use its exact SHA-256 for the install stamp and daemon handshake.
 
 ```sh
 tag=$(node -p 'require("./lib/helper-release.json").tag')

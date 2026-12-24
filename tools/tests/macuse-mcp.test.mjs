@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
-import { Client } from "@modelcontextprotocol/sdk/client";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { focusGuidance } from "../../lib/tools.mjs";
 
 const mcpScript = fileURLToPath(new URL("../macuse-mcp.mjs", import.meta.url));

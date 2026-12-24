@@ -1,6 +1,6 @@
 # MCP and Antigravity setup
 
-You can use Macuse without Pi. Your client runs a local MCP server on your Mac and gets all eight Macuse tools over stdio.
+You can use Macuse without Pi. Your client runs a local MCP server on your Mac and gets all eight Macuse tools over stdio. The same command supports [MCP 2026-07-28 and earlier clients](https://ts.sdk.modelcontextprotocol.io/v2/serving/stdio). No protocol setting is needed.
 
 ## Get Macuse
 
