@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempDisposableSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import manifest from "../package.json" with { type: "json" };
 import { buildPackage } from "./build.mjs";
@@ -23,29 +23,26 @@ if (localEsbuild()) {
   await buildPackage(await import("esbuild"));
 } else {
   // Git installs omit dev dependencies. Never install or prune the checkout's dependency tree.
-  const prefix = mkdtempSync(join(tmpdir(), "pi-esbuild-"));
-  try {
-    const args = [
-      "install",
-      "--prefix",
-      prefix,
-      "--no-save",
-      "--no-package-lock",
-      "--ignore-scripts",
-      "--no-audit",
-      "--no-fund",
-      `esbuild@${manifest.devDependencies.esbuild}`,
-    ];
-    const npm = process.env.npm_execpath;
-    if (npm !== undefined && npm.length > 0) {
-      execFileSync(process.execPath, [npm, ...args], { cwd: prefix, stdio: "inherit" });
-    } else {
-      execFileSync("npm", args, { cwd: prefix, stdio: "inherit" });
-    }
-    const require = createRequire(join(prefix, "package.json"));
-    const moduleUrl = pathToFileURL(require.resolve("esbuild")).href;
-    await buildPackage(await loadEsbuild(moduleUrl));
-  } finally {
-    rmSync(prefix, { recursive: true, force: true });
+  using temp = mkdtempDisposableSync(join(tmpdir(), "pi-esbuild-"));
+  const args = [
+    "install",
+    "--prefix",
+    temp.path,
+    "--no-save",
+    "--no-package-lock",
+    "--ignore-scripts",
+    "--no-audit",
+    "--no-fund",
+    `esbuild@${manifest.devDependencies.esbuild}`,
+  ];
+  // Other package managers also set npm_execpath, sometimes to a native executable.
+  const npm = process.env.npm_execpath;
+  if (npm !== undefined && basename(npm) === "npm-cli.js") {
+    execFileSync(process.execPath, [npm, ...args], { cwd: temp.path, stdio: "inherit" });
+  } else {
+    execFileSync("npm", args, { cwd: temp.path, stdio: "inherit" });
   }
+  const require = createRequire(join(temp.path, "package.json"));
+  const moduleUrl = pathToFileURL(require.resolve("esbuild")).href;
+  await buildPackage(await loadEsbuild(moduleUrl));
 }
