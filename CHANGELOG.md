@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Connect with MCP 2026-07-28 or an earlier client using the same command. Pi Git installs also work when Bun runs the build (MAC-271).
+- Keep working in linked tabs when Macuse can’t list native windows. If the helper fails to start, Macuse reports that no action ran and tells you why (MAC-271).
+- Find fields by labels assigned across web components. `page_press` without a target now sends keys to the focused control inside open shadow roots (MAC-271).
+- Reuse the signed helper after an update repackages the same build, without a restart loop (MAC-271).
 - [Drag between windows](skills/macuse/SKILL.md#drag-and-verify) or beyond a window’s edge without moving the pointer when Macuse can target the source window. Verify the drop: some apps ignore background drags (MAC-268).
 - [Wait for a same-origin frame](skills/macuse/SKILL.md#read-act-and-upload), then scroll, press keys and attach files inside it. Searches check full names and include open shadow roots. Increasing a navigation timeout no longer gives the page less time to load.
 - Linked profiles can handle [larger fills and uploads](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#check-browser-tabs-from-the-cli) by splitting requests across messages. Requests that fit in one message stay intact for older extensions.
