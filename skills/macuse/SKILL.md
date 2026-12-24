@@ -44,7 +44,7 @@ Check live `browsers[].supportedActions` for the batch. `unsupported_action` blo
 
 `page_open` first (omit `tabId`); `page_navigate` on a pinned tab. Both take absolute HTTP(S) `url`; set `timeoutMs` on `macuse_act`, not the step. `page_wait` accepts its own. `page_close` last, inactive only.
 
-`target="_blank"`: `page_click` refuses before dispatch. Verify `steps[i].href` or `page_read` links, then `page_open`.
+`target="_blank"`: `page_click` won’t dispatch. Only `page_open` a verified HTTP(S) `steps[i].href` on a linked profile.
 
 Avoid the blocked-pop-ups toolbar: even a background press can steal focus and open a document in another window. Prefer a direct link or in-page download.
 
@@ -70,7 +70,7 @@ Numeric code in interactive Pi: verify top-level site (HTTPS or loopback) and in
 
 [Check access](#reliability-safety-and-macos-permissions). Protected pages, frozen/discarded tabs, cross-origin frames or trusted gestures can block actions. Don’t substitute native navigation, scripts or shortcuts.
 
-For an **already selected** page, try `macuse_observe({ windowId, role: "AXWebArea" })` and pass its ref as `rootRef` with `windowId`, `snapshotId` and `query`. Verify AX actions separately.
+**Already selected** page: `macuse_observe({windowId,role:"AXWebArea",enableManualAX:true})`, then `rootRef` with `windowId`, `snapshotId` and `query`. Verify AX actions.
 
 **Safari can ignore `set_value` without a caret.** For editable `AXTextField`/`AXTextArea`, batch with observed `snapshotId`:
 
