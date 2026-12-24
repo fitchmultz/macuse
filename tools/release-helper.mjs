@@ -17,15 +17,6 @@ const output = join(root, "notarized");
 const appName = "MacuseHelper.app";
 const stamp = join(root, "source-digest");
 
-/** @param {string} app @param {string} key */
-function appValue(app, key) {
-  return execFileSync(
-    "/usr/bin/plutil",
-    ["-extract", key, "raw", "-expect", "string", "-n", join(app, "Contents", "Info.plist")],
-    { encoding: "utf8" },
-  );
-}
-
 /** @param {string} path @param {object} data */
 function plist(path, data) {
   execFileSync("/usr/bin/plutil", ["-convert", "xml1", "-o", path, "--", "-"], {
@@ -56,14 +47,23 @@ async function submit() {
   const apps = join(archive, "Products", "Applications");
   await mkdir(apps, { recursive: true });
   execFileSync("/usr/bin/ditto", [appPath, join(apps, appName)]);
+  /** @param {string} key */
+  const value = (key) =>
+    execFileSync(
+      "/usr/bin/plutil",
+      ["-extract", key, "raw", join(appPath, "Contents", "Info.plist")],
+      {
+        encoding: "utf8",
+      },
+    ).trim();
   const info = join(archive, "Info.plist");
   plist(info, {
     ApplicationProperties: {
       ApplicationPath: `Applications/${appName}`,
       Architectures: ["arm64"],
       CFBundleIdentifier: HELPER_BUNDLE_ID,
-      CFBundleShortVersionString: appValue(appPath, "CFBundleShortVersionString"),
-      CFBundleVersion: appValue(appPath, "CFBundleVersion"),
+      CFBundleShortVersionString: value("CFBundleShortVersionString"),
+      CFBundleVersion: value("CFBundleVersion"),
       SigningIdentity: identity,
       Team: HELPER_TEAM_ID,
     },
@@ -132,12 +132,11 @@ async function finish() {
   if (cdhash === undefined) {
     throw new Error("No CDHash on exported app.");
   }
-  const buildTag = appValue(app, "MacuseBuildTag");
-  await verify(app, { cdhash, buildTag });
+  await verify(app, cdhash);
   const sha256 = createHash("sha256")
     .update(await readFile(zip))
     .digest("hex");
-  const release = { tag: `helper-${digest}`, sha256, cdhash, buildTag };
+  const release = { tag: `helper-${digest}`, sha256, cdhash };
   await writeFile(
     new URL("../lib/helper-release.json", import.meta.url),
     `${JSON.stringify(release, null, 2)}\n`,
