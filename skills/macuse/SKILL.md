@@ -19,7 +19,7 @@ Check `isError`, `steps`, `completedCount`, `dispatched` and `outcome`. Never au
 
 ### Pin one tab
 
-Reuse sessions. Never copy profiles, export sessions or open debugging ports. `macuse_list({includeBrowserTabs:true, query:"Jobs"})`: retry without `query`; check `unavailable[]`. Don’t mix routes:
+Reuse sessions. Never copy profiles, export sessions or open debugging ports. `macuse_list({includeBrowserTabs:true,query:"Jobs"})`: retry without `query`. Check `unavailable[]`; `source:"native"` doesn’t block links. Don’t mix routes:
 
 - **Linked Chrome/Brave (even minimized):** `browsers[].browserId` (optional for 1 link) + string `tabs[].tabId`. `app` filters; `pid` excludes links. Relist on reconnect. `browserWindowId` ≠ `windowId`.
 - **Apple Events (unlinked Chrome/Brave or Safari):** `windows[].windowId` + scripted `tabId` (on-screen Chromium) or 1-based `tabIndex` (`browser.tabs[].index`, never filtered position). Recheck after moves. Existing tabs only.
