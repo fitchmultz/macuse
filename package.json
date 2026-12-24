@@ -75,7 +75,7 @@
   },
   "dependencies": {
     "@earendil-works/pi-schema": "1.11.0",
-    "@modelcontextprotocol/sdk": "1.32.3",
+    "@modelcontextprotocol/server": "2.6.0",
     "jsonc-parser": "3.3.1",
     "write-file-atomic": "8.0.0"
   },
@@ -83,7 +83,8 @@
     "@earendil-works/pi-ai": "1.11.0",
     "@earendil-works/pi-coding-agent": "1.11.0",
     "@earendil-works/pi-tui": "1.11.0",
-    "@oxlint/plugins": "1.98.0",
+    "@modelcontextprotocol/client": "2.6.0",
+    "@oxlint/plugins": "1.99.0",
     "@types/chrome": "0.3.10",
     "@types/node": "24.19.5",
     "@types/semver": "7.8.0",
@@ -92,11 +93,11 @@
     "github-slugger": "2.0.0",
     "mdast-util-from-markdown": "2.1.0",
     "mdast-util-to-string": "4.0.0",
-    "oxfmt": "0.83.0",
-    "oxlint": "1.98.0",
+    "oxfmt": "0.84.0",
+    "oxlint": "1.99.0",
     "semver": "7.8.6",
-    "tsrs": "7.1.0-rc.5",
-    "typebox": "1.4.10",
+    "tsrs": "7.1.0",
+    "typebox": "1.4.12",
     "typescript": "7.1.2",
     "unist-util-visit": "5.2.0",
     "yaml": "2.9.1"
@@ -122,9 +123,10 @@
     }
   },
   "overrides": {
-    "@stablelib/ed25519": "2.1.2",
-    "cross-spawn": "7.1.2",
-    "minimatch": "11.0.15"
+    "@earendil-works/pi-coding-agent": {
+      "minimatch": "11.0.22",
+      "semver": "$semver"
+    }
   },
   "engines": {
     "node": ">=24.22.3 <25 || >=26.13.1"
