@@ -31,19 +31,7 @@ At [daa5616](https://github.com/fitchmultz/macuse/commit/daa561674f2dfe109ffaff0
 
 The [directive manifest](../../configs/engineering-directive-sites.json) lists authorized inline Oxlint directives. The [plugin](../../tools/oxlint-suppressions-plugin.mjs) and [policy check](../../tools/check-engineering-policy.mjs) look for the corresponding `### QX-NNN:` headings below.
 
-Retired IDs remain reserved: `QX-001`, `QX-004`–`QX-007`, `QX-009` and `QX-010`. The lifecycle tests replaced the partial-context casts covered by QX-007 with Pi's command-context factory.
-
-### QX-002: Low-level MCP server
-
-- **Scope:** `typescript/no-deprecated` only on `new Server(...)` in [the MCP server](../../tools/macuse-mcp.mjs).
-- **Reason:** `@modelcontextprotocol/sdk` 1.32.3 reserves the deprecated low-level server for advanced use. `McpServer.registerTool` requires Zod schemas (`server/mcp.d.ts`). Recreating the action unions in Zod would duplicate [the tool definitions](../../lib/tools.mjs).
-- **Verification:** MCP transport tests check the published schemas and calls. Revisit when the SDK accepts raw JSON Schema registration.
-
-### QX-003: MCP protocol close callback
-
-- **Scope:** `unicorn/prefer-add-event-listener` only on `server.onclose = ...` in [the MCP server](../../tools/macuse-mcp.mjs).
-- **Reason:** SDK 1.32.3 exposes `Protocol.onclose` as a replaceable callback (`shared/protocol.d.ts`). The protocol is not an `EventTarget`.
-- **Verification:** Type checking and stdio shutdown tests cover the shared shutdown path. Revisit if the SDK introduces close listeners.
+Retired IDs remain reserved: `QX-001`–`QX-007`, `QX-009` and `QX-010`. The [MCP server](../../tools/macuse-mcp.mjs) retired QX-002 and QX-003 with the SDK's [stdio factory](https://ts.sdk.modelcontextprotocol.io/v2/serving/stdio). `McpServer` exposes request handlers for the shared schemas and closes the session on disconnect. The lifecycle tests replaced the partial-context casts covered by QX-007 with Pi's command-context factory.
 
 ### QX-008: Node test registration promises
 
