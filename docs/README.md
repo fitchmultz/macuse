@@ -4,7 +4,7 @@
 
 - [Start with Pi](../README.md#install-and-start) and try a first task in Finder. Already installed? [Update Macuse](../README.md#update-macuse).
 - [Connect a browser](reference/local-install.md#browser-setup) to work in signed-in tabs in Chrome, Brave or Safari.
-- [Install from a checkout](reference/local-install.md#install-and-reload) to run the CLI or [set up Antigravity, Cursor, Claude Desktop or another MCP client](reference/cursor-mcp-setup.md).
+- [Install from a checkout](reference/local-install.md#install-and-reload) to run the CLI or [set up Antigravity, Cursor, Claude Desktop, Claude Code, Codex or another MCP client](reference/cursor-mcp-setup.md).
 - [Check permissions and troubleshoot](reference/local-install.md) if a Mac app, screenshot or browser tab is out of reach.
 - [See what changed](../CHANGELOG.md) in each release.
 

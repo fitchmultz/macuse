@@ -6,7 +6,7 @@ Macuse lets your coding agent work in Mac apps and browser tabs where you’re a
 
 You’ll need an Apple Silicon Mac running macOS 14.0+ and arm64 Node.js `24.22.3+` (24.x) or `26.13.1+`.
 
-Using [Antigravity, Cursor, Claude Desktop or another MCP client](https://github.com/fitchmultz/macuse/blob/main/docs/reference/cursor-mcp-setup.md)? You can skip Pi and connect your client directly.
+Using [Antigravity, Cursor, Claude Desktop, Claude Code, Codex or another MCP client](https://github.com/fitchmultz/macuse/blob/main/docs/reference/cursor-mcp-setup.md)? You can skip Pi and connect your client directly.
 
 For [Pi](https://github.com/earendil-works/pi) or [Fitch Pi](https://github.com/fitchmultz/pi) 1.10.0 or later, run these commands in Terminal:
 
@@ -82,5 +82,5 @@ Macuse updates the helper when it’s next needed. Chrome and Brave update **Sto
 
 ## More docs
 
-- [Command line, permissions and troubleshooting](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md) · [Antigravity, Cursor, Claude Desktop and other MCP clients](https://github.com/fitchmultz/macuse/blob/main/docs/reference/cursor-mcp-setup.md)
+- [Command line, permissions and troubleshooting](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md) · [Antigravity, Cursor, Claude Desktop, Claude Code, Codex and other MCP clients](https://github.com/fitchmultz/macuse/blob/main/docs/reference/cursor-mcp-setup.md)
 - [Macuse skill for agents](skills/macuse/SKILL.md) · [Documentation index](https://github.com/fitchmultz/macuse/blob/main/docs/README.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)

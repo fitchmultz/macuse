@@ -135,7 +135,7 @@ npm ci --omit=dev --ignore-scripts
 
 Run the `node` commands in this guide from that `macuse` folder.
 
-To print a client configuration, run `node tools/macuse-config.mjs cursor --pretty`. Substitute `antigravity`, `claude-desktop` or `generic` as needed. See [MCP and Antigravity setup](cursor-mcp-setup.md) to merge it with your existing configuration.
+To print a client configuration, run `node tools/macuse-config.mjs cursor --pretty`. Substitute `antigravity`, `claude-desktop`, `claude-code`, `codex` or `generic` as needed. See [MCP and Antigravity setup](cursor-mcp-setup.md) to merge it with your existing configuration.
 
 To use this checkout in Pi instead of the Git package, run `node scripts/prepare.mjs` to build the extension, then `pi install "$PWD"` from that folder and start `pi`.
 
