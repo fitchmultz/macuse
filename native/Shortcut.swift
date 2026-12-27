@@ -34,6 +34,7 @@ enum Shortcut {
     private var buffer = [UInt8](repeating: 0, count: 64 * 1024)
     private var data = Data()
     private var truncated = false
+    private var eof = false
 
     init(_ handle: FileHandle) {
       self.handle = handle
@@ -56,11 +57,12 @@ enum Shortcut {
               return
             }
             if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { return }
+            if count == 0 { eof = true }
             source.cancel()
           }
           source.setCancelHandler { [self] in
             try? handle.close()
-            continuation.resume(returning: (String(decoding: data, as: UTF8.self), truncated))
+            continuation.resume(returning: (String(decoding: data, as: UTF8.self), truncated || !eof))
           }
           source.activate()
         }
