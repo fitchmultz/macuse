@@ -5,22 +5,27 @@ import os
 enum Shortcut {
   private static let lifecycle = DispatchQueue(label: "com.fitchmultz.macuse.shortcut")
   private static let postExitDrainGraceMs = 250
-  private static var active: (Process, StagedArtifact?)?
+  private static var active: (Process, StagedArtifact?, ExitWaiter)?
 
   // Process.waitUntilExit() pumps RunLoop.current and can hang after isRunning becomes false.
   private final class ExitWaiter: @unchecked Sendable {
     private let state = OSAllocatedUnfairLock<
       (exited: Bool, continuation: CheckedContinuation<Void, Never>?)
     >(initialState: (false, nil))
+    private let semaphore = DispatchSemaphore(value: 0)
 
     func markExited() {
-      let continuation = state.withLock { state -> CheckedContinuation<Void, Never>? in
+      let (first, continuation) = state.withLock {
+        state -> (Bool, CheckedContinuation<Void, Never>?) in
+        guard !state.exited else { return (false, nil) }
         state.exited = true
         let pending = state.continuation
         state.continuation = nil
-        return pending
+        return (true, pending)
       }
+      guard first else { return }
       continuation?.resume()
+      semaphore.signal()
     }
 
     func wait() async {
@@ -33,17 +38,24 @@ enum Shortcut {
         if alreadyExited { continuation.resume() }
       }
     }
+
+    func waitSync() {
+      semaphore.wait()
+      semaphore.signal()
+    }
   }
 
   static func terminateAndExit() -> Never {
-    lifecycle.sync {
-      if let (child, stage) = active {
-        if child.isRunning { kill(child.processIdentifier, SIGKILL) }
-        child.waitUntilExit()
-        stage?.clean()
-      }
-      exit(0)
+    let current = lifecycle.sync { () -> (Process, StagedArtifact?, ExitWaiter)? in
+      guard let active else { return nil }
+      if active.0.isRunning { kill(active.0.processIdentifier, SIGKILL) }
+      return active
     }
+    if let (_, stage, exitWaiter) = current {
+      exitWaiter.waitSync()
+      lifecycle.sync { stage?.clean() }
+    }
+    exit(0)
   }
 
   private static func setNonBlocking(_ handle: FileHandle) throws {
@@ -160,7 +172,7 @@ enum Shortcut {
       try setNonBlocking(stderr.fileHandleForReading)
       child.terminationHandler = { _ in exitWaiter.markExited() }
       try child.run()
-      active = (child, stage)
+      active = (child, stage, exitWaiter)
     }
     let outCapture = PipeCapture(stdout.fileHandleForReading)
     let errCapture = PipeCapture(stderr.fileHandleForReading)
