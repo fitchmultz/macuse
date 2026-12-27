@@ -274,6 +274,46 @@ private let actionChanges =
     ]
   }
   var keyboardRecipient = KeyboardRecipient()
+  var pendingFocusCheck:
+    (stepIndex: Int, pid: pid_t?, before: FocusState, revision: UInt64, deadline: ContinuousClock.Instant)?
+  func applyFocusUpdate(_ sampled: FocusState, toStep index: Int, before: FocusState) {
+    let change = before.change(to: sampled)
+    steps[index]["focusAfter"] = sampled.json
+    steps[index]["focusChanged"] = nullable(change.any)
+    steps[index]["userFocusChanged"] = nullable(change.user)
+  }
+  @MainActor func awaitPendingFocus(
+    pid: pid_t?, before: FocusState, revision startRevision: UInt64,
+    deadline end: ContinuousClock.Instant
+  ) async throws -> FocusState? {
+    guard let focusWake else { return nil }
+    var revision = startRevision
+    let requestDeadline = browserScanDeadline(from: requestDeadline)
+    let deadline = min(requestDeadline ?? end, end)
+    var latest: FocusState?
+    while !Task.isCancelled && ContinuousClock.now < deadline {
+      do { try await focusWake.wait(after: revision, until: deadline) }
+      catch is CancellationError { break }
+      revision = focusWake.revision
+      let sampled = try await sampleFocus(pid)
+      latest = sampled
+      if before.change(to: sampled).user == true { break }
+    }
+    return latest
+  }
+  @MainActor func flushPendingFocus() async {
+    guard let pending = pendingFocusCheck, focus.change?.user != true,
+      let delayed = try? await awaitPendingFocus(
+        pid: pending.pid, before: pending.before, revision: pending.revision,
+        deadline: pending.deadline)
+    else { return }
+    // A background event can activate its recipient shortly after postToPid returns.
+    // Waiting at most once at batch exit avoids stalling every step in a multi-step batch.
+    _ = focus.record(nil, delayed)
+    if pending.stepIndex == steps.count - 1 {
+      applyFocusUpdate(delayed, toStep: pending.stepIndex, before: pending.before)
+    }
+  }
   for ((kind, input), liveRef) in zip(typedActions, liveRefs) {
     var action = input
     try Task.checkCancellation()
@@ -283,25 +323,12 @@ private let actionChanges =
     var before: FocusState?
     var details: Object = [:]
     var focusRev: UInt64?
-    @MainActor func afterInput(sent: Bool) async throws -> FocusState {
-      var after = try await sampleFocus(pid)
-      guard sent, let focusWake, var revision = focusRev, let before, before.pid != pid,
+    func isPendingBackgroundInput(sent: Bool, after: FocusState?) -> Bool {
+      guard sent, focusWake != nil, focusRev != nil, let before, let after, before.pid != pid,
         details["method"] == nil,
-        details["delivery"] as? String == "background" || dispatch.postedBackgroundInput,
-        before.change(to: after).user != true
-      else { return after }
-      // A background event can activate its recipient after postToPid returns.
-      let end = ContinuousClock.now + .milliseconds(40)
-      let requestDeadline = browserScanDeadline(from: requestDeadline)
-      let deadline = min(requestDeadline ?? end, end)
-      while !Task.isCancelled && ContinuousClock.now < deadline {
-        do { try await focusWake.wait(after: revision, until: deadline) }
-        catch is CancellationError { break }
-        revision = focusWake.revision
-        after = try await sampleFocus(pid)
-        if before.change(to: after).user == true { break }
-      }
-      return after
+        details["delivery"] as? String == "background" || dispatch.postedBackgroundInput
+      else { return false }
+      return before.change(to: after).user != true
     }
     do {
       if !launches.isEmpty, kind != "launch_app", action["windowId"] == nil {
@@ -415,8 +442,13 @@ private let actionChanges =
         }
       }
       let sent = dispatch.sent || details["dispatched"] as? Bool == true
-      let after = try await afterInput(sent: sent)
+      let after = try await sampleFocus(pid)
       let change = focus.record(before, after)
+      if isPendingBackgroundInput(sent: sent, after: after), let before, let rev = focusRev {
+        pendingFocusCheck = (
+          steps.count, pid, before, rev, ContinuousClock.now + .milliseconds(40)
+        )
+      }
       dispatched = dispatched || sent
       steps.append(
         details.merging([
@@ -428,8 +460,13 @@ private let actionChanges =
       let e = errorFor(error)
       let step = e.stepFailure(sent: dispatch.sent || details["dispatched"] as? Bool == true)
       // A cancelled focus lookup must not replace the action's error or dispatch evidence.
-      let after = try? await afterInput(sent: step.dispatched)
+      let after = try? await sampleFocus(pid)
       let change = after.flatMap { focus.record(before, $0) }
+      if isPendingBackgroundInput(sent: step.dispatched, after: after), let before, let rev = focusRev {
+        pendingFocusCheck = (
+          steps.count, pid, before, rev, ContinuousClock.now + .milliseconds(40)
+        )
+      }
       var failure: Object = [
         "type": kind, "status": step.status, "dispatched": step.dispatched, "error": e.json,
         "focusBefore": nullable(before?.json), "focusAfter": nullable(after?.json),
@@ -438,6 +475,7 @@ private let actionChanges =
       failure.merge(details) { existing, _ in existing }
       dispatched = dispatched || step.dispatched
       steps.append(failure)
+      await flushPendingFocus()
       var result = report(completed: steps.count - 1).merging([
         "isError": true, "error": e.json, "summary": e.message,
       ]) { a, _ in a }
@@ -505,7 +543,14 @@ private let actionChanges =
     // The app may take focus after dispatch, even if the follow-up observation failed.
     if let after = try? await sampleFocus(focus.last?.target) {
       _ = focus.record(nil, after)
+      if let pending = pendingFocusCheck, pending.stepIndex == steps.count - 1,
+        pending.before.change(to: after).user == true
+      {
+        applyFocusUpdate(after, toStep: pending.stepIndex, before: pending.before)
+      }
     }
+  } else {
+    await flushPendingFocus()
   }
   return report(completed: steps.count).merging(result) { a, _ in a }
 }
