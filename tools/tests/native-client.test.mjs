@@ -862,3 +862,29 @@ nodeTest(
     assert.equal(sessions.opened - before.opened, 2);
   },
 );
+
+nodeTest(
+  "preserves unknown_outcome when an id:'' framing error arrives with multiple pending requests",
+  async (t) => {
+    const release = hold(t, "list");
+    const c = new NativeClient({ stdio: true });
+    t.after(() => c.stop());
+    const before = { ...sessions };
+    const first = c.call("list");
+    await nextTurn();
+    const second = c.call("observe", { frameError: true });
+    const [r1, r2] = await Promise.allSettled([first, second]);
+    release();
+    for (const settled of [r1, r2]) {
+      assert.equal(settled.status, "rejected");
+      assert.ok(settled.reason instanceof NativeRpcError);
+      assert.equal(settled.reason.code, "unknown_outcome");
+      assert.match(settled.reason.message, /maximum size/u);
+      assert.deepEqual(settled.reason.details, { outcome: "unknown", dispatched: true });
+    }
+    assert.equal(c.status().running, false);
+    assert.equal(sessions.closed - before.closed, 1);
+    assert.deepEqual(await c.call("ping"), { pid: 123 });
+    assert.equal(sessions.opened - before.opened, 2);
+  },
+);

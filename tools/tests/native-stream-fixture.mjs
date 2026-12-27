@@ -95,7 +95,10 @@ export async function launchHelperSession(_appPath, options) {
           details: { snapshotId: "expired" },
         },
       };
-    } else if (req.method === "frame_error") {
+    } else if (
+      req.method === "frame_error" ||
+      (isObject(req.params) && req.params.frameError === true)
+    ) {
       reply = {
         id: "",
         ok: false,
