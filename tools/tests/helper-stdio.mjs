@@ -313,12 +313,16 @@ async function checkDaemonSignalsAndIdleReplacement(binary) {
     const dir = await mkdtemp(`/tmp/macuse-${mode}-`);
     const path = join(dir, "helper.sock");
     const env = mode === "idle" ? { ...process.env, MACUSE_DAEMON_IDLE_MS: "150" } : process.env;
-    const { child, exited } = await startDaemon(binary, path, env);
+    /** @type {import("node:child_process").ChildProcess | undefined} */
+    let child;
+    /** @type {Promise<unknown[]> | undefined} */
+    let exited;
     /** @type {import("node:net").Server | undefined} */
     let replacement;
     /** @type {import("node:net").Socket | undefined} */
     let client;
     try {
+      ({ child, exited } = await startDaemon(binary, path, env));
       const initialIno = (await stat(path)).ino;
       client = createConnection(path);
       const read = reader(createInterface({ input: client }));
@@ -336,8 +340,8 @@ async function checkDaemonSignalsAndIdleReplacement(binary) {
     } finally {
       client?.destroy();
       replacement?.close();
-      child.kill();
-      await exited.catch(() => null);
+      child?.kill();
+      await exited?.catch(() => null);
       await rm(dir, { recursive: true, force: true });
     }
   }
@@ -389,12 +393,24 @@ function waitForClose(socket, timeoutMs) {
 async function checkOversizedDaemonFrame(binary) {
   const dir = await mkdtemp("/tmp/macuse-frame-");
   const path = join(dir, "helper.sock");
-  const { child, exited } = await startDaemon(binary, path);
-  const abuser = createConnection(path);
-  const peer = createConnection(path);
-  const abuserLines = createInterface({ input: abuser });
-  const peerLines = createInterface({ input: peer });
+  /** @type {import("node:child_process").ChildProcess | undefined} */
+  let child;
+  /** @type {Promise<unknown[]> | undefined} */
+  let exited;
+  /** @type {import("node:net").Socket | undefined} */
+  let abuser;
+  /** @type {import("node:net").Socket | undefined} */
+  let peer;
+  /** @type {import("node:readline").Interface | undefined} */
+  let abuserLines;
+  /** @type {import("node:readline").Interface | undefined} */
+  let peerLines;
   try {
+    ({ child, exited } = await startDaemon(binary, path));
+    abuser = createConnection(path);
+    peer = createConnection(path);
+    abuserLines = createInterface({ input: abuser });
+    peerLines = createInterface({ input: peer });
     const readPeer = reader(peerLines);
     const helloNext = await abuserLines[Symbol.asyncIterator]().next();
     assert.equal(helloNext.done, false);
@@ -423,12 +439,12 @@ async function checkOversizedDaemonFrame(binary) {
     assert.equal((await readPeer()).ok, true);
     assert.deepEqual(await exited, [0, null]);
   } finally {
-    abuserLines.close();
-    peerLines.close();
-    abuser.destroy();
-    peer.destroy();
-    child.kill();
-    await exited.catch(() => null);
+    abuserLines?.close();
+    peerLines?.close();
+    abuser?.destroy();
+    peer?.destroy();
+    child?.kill();
+    await exited?.catch(() => null);
     await rm(dir, { recursive: true, force: true });
   }
 }
