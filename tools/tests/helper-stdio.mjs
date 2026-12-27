@@ -322,6 +322,24 @@ async function checkOversizedStdioFrame(binary, delimited) {
   }
 }
 
+/** @param {import("node:net").Socket} socket @param {number} timeoutMs */
+function waitForClose(socket, timeoutMs) {
+  if (socket.closed) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const onClose = () => {
+      clearTimeout(timer);
+      resolve(undefined);
+    };
+    const timer = setTimeout(() => {
+      socket.off("close", onClose);
+      reject(new Error(`Socket did not close within ${timeoutMs}ms.`));
+    }, timeoutMs);
+    socket.once("close", onClose);
+  });
+}
+
 /** @param {string} binary */
 async function checkOversizedDaemonFrame(binary) {
   const dir = await mkdtemp("/tmp/macuse-frame-");
@@ -343,7 +361,7 @@ async function checkOversizedDaemonFrame(binary) {
     abuser.on("error", () => {
       /* Expected reset or close when the daemon rejects the frame. */
     });
-    const abuserClosed = once(abuser, "close", { signal: AbortSignal.timeout(5_000) });
+    const abuserClosed = waitForClose(abuser, 5_000);
     await writeOversized(abuser, MAX_RPC_FRAME_BYTES + 1, ONE_MIB_CHUNK);
     await abuserClosed;
     for (const line of replies) {
