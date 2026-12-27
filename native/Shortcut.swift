@@ -1,55 +1,16 @@
 import Darwin
 import Foundation
-import os
 
 enum Shortcut {
   private static let lifecycle = DispatchQueue(label: "com.fitchmultz.macuse.shortcut")
   private static let postExitDrainGraceMs = 250
-  private static var active: (Process, StagedArtifact?, ExitWaiter)?
-
-  // Process.waitUntilExit() pumps RunLoop.current and can hang after isRunning becomes false.
-  private final class ExitWaiter: @unchecked Sendable {
-    private let state = OSAllocatedUnfairLock<
-      (exited: Bool, continuation: CheckedContinuation<Void, Never>?)
-    >(initialState: (false, nil))
-    private let semaphore = DispatchSemaphore(value: 0)
-
-    func markExited() {
-      let (first, continuation) = state.withLock {
-        state -> (Bool, CheckedContinuation<Void, Never>?) in
-        guard !state.exited else { return (false, nil) }
-        state.exited = true
-        let pending = state.continuation
-        state.continuation = nil
-        return (true, pending)
-      }
-      guard first else { return }
-      continuation?.resume()
-      semaphore.signal()
-    }
-
-    func wait() async {
-      await withCheckedContinuation { continuation in
-        let alreadyExited = state.withLock { state -> Bool in
-          if state.exited { return true }
-          state.continuation = continuation
-          return false
-        }
-        if alreadyExited { continuation.resume() }
-      }
-    }
-
-    func waitSync() {
-      semaphore.wait()
-      semaphore.signal()
-    }
-  }
+  private static var active: (Process, StagedArtifact?, DispatchGroup)?
 
   static func terminateAndExit() -> Never {
     lifecycle.sync {
-      if let (child, stage, exitWaiter) = active {
+      if let (child, stage, exited) = active {
         if child.isRunning { kill(child.processIdentifier, SIGKILL) }
-        exitWaiter.waitSync()
+        exited.wait()
         stage?.clean()
       }
       exit(0)
@@ -159,7 +120,7 @@ enum Shortcut {
         if active?.0 === child { active = nil }
       }
     }
-    let exitWaiter = ExitWaiter()
+    let exited = DispatchGroup()
     try lifecycle.sync {
       defer {
         try? stdout.fileHandleForWriting.close()
@@ -168,16 +129,26 @@ enum Shortcut {
       try Task.checkCancellation()
       try setNonBlocking(stdout.fileHandleForReading)
       try setNonBlocking(stderr.fileHandleForReading)
-      child.terminationHandler = { _ in exitWaiter.markExited() }
-      try child.run()
-      active = (child, stage, exitWaiter)
+      // Process.waitUntilExit() pumps RunLoop.current and can hang after isRunning becomes false.
+      child.terminationHandler = { _ in exited.leave() }
+      exited.enter()
+      do {
+        try child.run()
+      } catch {
+        child.terminationHandler = nil
+        exited.leave()
+        throw error
+      }
+      active = (child, stage, exited)
     }
     let outCapture = PipeCapture(stdout.fileHandleForReading)
     let errCapture = PipeCapture(stderr.fileHandleForReading)
     var result: Object = await withTaskCancellationHandler {
       async let output = outCapture.read()
       async let errors = errCapture.read()
-      await exitWaiter.wait()
+      await withCheckedContinuation { continuation in
+        exited.notify(queue: .global()) { continuation.resume() }
+      }
       // Stop waiting for EOF if a background descendant inherited stdout or stderr.
       let drainTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
       drainTimer.schedule(deadline: .now() + .milliseconds(postExitDrainGraceMs))
