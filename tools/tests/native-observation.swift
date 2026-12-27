@@ -1638,16 +1638,18 @@ import Carbon.HIToolbox
     let elapsed = clock.now - started
     let pidText = try String(contentsOf: pidFile, encoding: .utf8)
       .trimmingCharacters(in: .whitespacesAndNewlines)
-    let pid = pid_t(pidText)
-    descendantPid = pid
-    precondition(pid != nil, "Missing background descendant PID")
-    if let pid {
-      precondition(kill(pid, 0) == 0, "Descendant exited before post-exit drain finished")
+    guard let pid = pid_t(pidText) else {
+      throw RPCError(.verificationFailed, "Missing background descendant PID")
     }
-    precondition(elapsed < .seconds(2), "Shortcut hung waiting for open descendant pipes: \(elapsed)")
-    precondition(result["exitStatus"] as? Int32 == 0)
-    precondition(result["stdout"] as? String == "buffered-out\n")
-    precondition(result["stderr"] as? String == "buffered-err\n")
+    descendantPid = pid
+    func require(_ condition: Bool, _ message: String) throws {
+      guard condition else { throw RPCError(.verificationFailed, message) }
+    }
+    try require(kill(pid, 0) == 0, "Descendant exited before post-exit drain finished")
+    try require(elapsed < .seconds(2), "Shortcut hung waiting for open descendant pipes: \(elapsed)")
+    try require(result["exitStatus"] as? Int32 == 0, "Expected exit status 0")
+    try require(result["stdout"] as? String == "buffered-out\n", "Unexpected stdout")
+    try require(result["stderr"] as? String == "buffered-err\n", "Unexpected stderr")
     print("Passed shortcut post-exit pipe drain with open descendant")
   }
 
