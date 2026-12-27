@@ -418,9 +418,10 @@ async function checkOversizedDaemonFrame(binary) {
     abuser.on("error", () => {
       /* Expected reset or close when the daemon rejects the frame. */
     });
-    const abuserClosed = waitForClose(abuser, 5_000);
-    await writeOversized(abuser, MAX_RPC_FRAME_BYTES + 1, ONE_MIB_CHUNK);
-    await abuserClosed;
+    await Promise.all([
+      writeOversized(abuser, MAX_RPC_FRAME_BYTES + 1, ONE_MIB_CHUNK),
+      waitForClose(abuser, 5_000),
+    ]);
     for (const line of replies) {
       const parsed = /** @type {unknown} */ (JSON.parse(line));
       assert.ok(isObject(parsed) && parsed.ok === false && isObject(parsed.error));
