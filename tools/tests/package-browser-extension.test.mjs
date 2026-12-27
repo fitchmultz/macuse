@@ -100,7 +100,7 @@ nodeTest("store ZIP is reproducible and ships only packaged page actions", async
         onStartup: event,
         connectNative: () => ({ onMessage, onDisconnect: event, postMessage }),
       },
-      storage: { local: { get: () => ({ enabled: true }) } },
+      storage: { onChanged: event, local: { get: () => ({ enabled: true }) } },
       tabs: { onRemoved: event, onReplaced: event },
     },
   });

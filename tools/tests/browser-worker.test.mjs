@@ -97,8 +97,9 @@ nodeTest(
       getAll: () => [{ id: 1, focused: false, tabs: [current, old] }],
       getLastFocused: () => Promise.resolve({ id: 1 }),
     };
-    /** @type {boolean | undefined} */
-    let enabled;
+    const onChanged = event();
+    const settings = Promise.withResolvers();
+    const getSettings = t.mock.fn(() => settings.promise);
     Object.defineProperty(globalThis, "chrome", {
       configurable: true,
       value: {
@@ -106,7 +107,8 @@ nodeTest(
         tabs,
         windows,
         storage: {
-          local: { get: () => ({ enabled }) },
+          onChanged,
+          local: { get: getSettings },
           session: {
             set: async () => {
               throw new Error("Session storage unavailable");
@@ -129,6 +131,7 @@ nodeTest(
       Reflect.deleteProperty(globalThis, "chrome");
     });
     await import("../../browser/worker.js");
+    assert.equal(getSettings.mock.callCount(), 1);
     onStartup.fire();
     /** @type {boolean[]} */
     const states = [];
@@ -142,6 +145,10 @@ nodeTest(
       tabId: "8",
       step: { type: "page_navigate", url, timeoutMs: 5000 },
     });
+    await nextTurn();
+    assert.equal(update.mock.callCount(), 0);
+    onChanged.fire({ enabled: { newValue: true } }, "local");
+    settings.resolve({ enabled: false });
     await nextTurn();
     assert.deepEqual(update.mock.calls[0]?.arguments, [8, { url }]);
     assert.equal(postMessage.mock.callCount(), 0);
@@ -200,7 +207,9 @@ nodeTest(
       assert.equal(postMessage.mock.callCount(), count + 1);
       return postMessage.mock.calls[count]?.arguments;
     }
-    enabled = false;
+    onChanged.fire({ enabled: { newValue: false } }, "local");
+    onChanged.fire({ enabled: { newValue: true } }, "session");
+    onChanged.fire({ other: { newValue: true } }, "local");
     const queries = query.mock.callCount();
     const skipped = await reply({ id: "skip", step: { type: "page_tabs", browser: "Brave" } });
     assert.partialDeepStrictEqual(skipped, [{ id: "skip", browser: "Chrome", skipped: true }]);
@@ -218,7 +227,8 @@ nodeTest(
     }
     assert.equal(query.mock.callCount(), queries);
     assert.equal(remove.mock.callCount(), 0);
-    enabled = true;
+    assert.equal(getSettings.mock.callCount(), 1);
+    onChanged.fire({ enabled: { oldValue: false } }, "local");
     update.mock.mockImplementationOnce(() => {
       documentId = "cached";
       targetTab = { ...old, title: "Cached" };
