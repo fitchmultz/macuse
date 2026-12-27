@@ -112,8 +112,12 @@ async function fixture(t, options = {}) {
   function started(event, signal) {
     events.push(event);
     if (options.cancelAt === event) {
-      assert.equal(signal, cancel.signal);
       cancel.abort();
+      if (event === "install") {
+        assert.equal(signal, undefined);
+        return;
+      }
+      assert.equal(signal, cancel.signal);
       signal.throwIfAborted();
     }
   }
@@ -188,25 +192,35 @@ async function fixture(t, options = {}) {
   };
 }
 
-nodeTest("cancellation reaches every release subprocess and clears staging", async (t) => {
-  for (const cancelAt of [
-    "download",
-    "extract",
-    "staged app",
-    "staged installer",
-    "install",
-    "installed app",
-    "installed installer",
-  ]) {
-    await t.test(cancelAt, async (s) => {
-      const { home, events, install } = await fixture(s, { cancelAt });
-      await assert.rejects(install(), { name: "AbortError" });
-      assert.ok(events.includes(cancelAt));
-      const installed = cancelAt.startsWith("installed");
-      assert.deepEqual(await readdir(home), installed ? [appName] : []);
-      assert.equal(events.includes("install"), installed || cancelAt === "install");
-    });
-  }
+nodeTest(
+  "cancellation stops download, extraction and verification and clears staging",
+  async (t) => {
+    for (const cancelAt of [
+      "download",
+      "extract",
+      "staged app",
+      "staged installer",
+      "installed app",
+      "installed installer",
+    ]) {
+      await t.test(cancelAt, async (s) => {
+        const { home, events, install } = await fixture(s, { cancelAt });
+        await assert.rejects(install(), { name: "AbortError" });
+        assert.ok(events.includes(cancelAt));
+        const installed = cancelAt.startsWith("installed");
+        assert.deepEqual(await readdir(home), installed ? [appName] : []);
+        assert.equal(events.includes("install"), installed);
+      });
+    }
+  },
+);
+
+nodeTest("cancellation during atomic install waits for publication before returning", async (t) => {
+  const { app, home, events, install } = await fixture(t, { cancelAt: "install" });
+  await assert.rejects(install(), { name: "AbortError" });
+  assert.equal(events.at(-1), "install");
+  assert.equal(await readFile(join(app, executable), "utf8"), release.cdhash);
+  assert.deepEqual(await readdir(home), [appName]);
 });
 
 nodeTest("cancelling verification of an existing app never starts a replacement", async (t) => {

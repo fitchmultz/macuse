@@ -164,24 +164,22 @@ for (const reason of ["abort", "timeout"]) {
     },
   );
 
-  nodeTest(`daemon ${reason} kills open and closes a late socket`, { timeout: 4000 }, async (t) => {
-    const { launch, opened, deadline } = await fixture(t, false);
-    const caller = new AbortController();
-    const failed = assert.rejects(
-      launch(caller.signal),
-      reason === "abort" ? { name: "AbortError" } : AggregateError,
-    );
-    const { child, path } = await opened;
-    (reason === "abort" ? caller : deadline).abort();
-    await t.waitFor(() => assert.notEqual(child.signalCode, null));
-    const server = createServer();
-    t.after(() => {
-      server.close();
-    });
-    server.listen(path);
-    const [peer] = /** @type {unknown[]} */ (await once(server, "connection"));
-    assert.ok(peer instanceof Socket);
-    await once(peer, "close");
-    await failed;
-  });
+  nodeTest(
+    `daemon ${reason} kills open and stops probing the socket`,
+    { timeout: 4000 },
+    async (t) => {
+      const { launch, opened, deadline } = await fixture(t, false);
+      const caller = new AbortController();
+      const failed = assert.rejects(
+        launch(caller.signal),
+        reason === "abort" ? { name: "AbortError" } : AggregateError,
+      );
+      const { child } = await opened;
+      const connect = t.mock.method(Socket.prototype, "connect");
+      (reason === "abort" ? caller : deadline).abort();
+      await t.waitFor(() => assert.notEqual(child.signalCode, null));
+      await failed;
+      assert.equal(connect.mock.callCount(), 0);
+    },
+  );
 }
