@@ -32,7 +32,7 @@ function reader(lines) {
  * @returns {Promise<Array<Record<string, unknown>>>}
  */
 async function runStdioRpc(binary, requests) {
-  const child = spawn(binary, ["--stdio"], { timeout: 10_000 });
+  const child = spawn(binary, ["--stdio"], { timeout: 10_000, killSignal: "SIGKILL" });
   /** @type {Array<Record<string, unknown>>} */
   const responses = [];
   const lines = createInterface({ input: child.stdout });
@@ -165,6 +165,7 @@ async function waitForDaemonReady(path, child, signal) {
 async function startDaemon(binary, path, env) {
   const child = spawn(binary, ["--daemon-socket", path], {
     timeout: 15_000,
+    killSignal: "SIGKILL",
     ...(env === undefined ? {} : { env }),
   });
   const exited = once(child, "exit");
@@ -400,7 +401,7 @@ async function checkDaemonSignalsAndIdleReplacement(binary) {
 
 /** @param {string} binary @param {boolean} delimited */
 async function checkOversizedStdioFrame(binary, delimited) {
-  const child = spawn(binary, ["--stdio"], { timeout: 10_000 });
+  const child = spawn(binary, ["--stdio"], { timeout: 10_000, killSignal: "SIGKILL" });
   const lines = createInterface({ input: child.stdout });
   const read = reader(lines);
   const exited = once(child, "exit");
@@ -506,7 +507,10 @@ async function checkDaemon(binary) {
   // Keep the path within Darwin's sockaddr_un even under a long TMPDIR.
   const dir = await mkdtemp("/tmp/macuse-rpc-");
   const path = join(dir, "helper.sock");
-  const child = spawn(binary, ["--daemon-socket", path], { timeout: 10_000 });
+  const child = spawn(binary, ["--daemon-socket", path], {
+    timeout: 10_000,
+    killSignal: "SIGKILL",
+  });
   const exited = once(child, "exit");
   try {
     while (
