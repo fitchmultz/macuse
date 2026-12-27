@@ -906,6 +906,15 @@ final class Discovery {
       guard rc == .success, let items = raw as? [AXUIElement] else { return [] }
       return items
     }
+    // Reuse direct roles, but reread lists: AX can publish a sheet or child
+    // between the initial inventory and the scan for unmatched windows.
+    var directRoles = [AXUIElement: String]()
+    func directRole(_ el: AXUIElement) throws -> String? {
+      if let cached = directRoles[el] { return cached }
+      let role = try checked(ax(el, kAXRoleAttribute)) as? String
+      directRoles[el] = role
+      return role
+    }
     let childSurfaceRoles: Set<String> = [kAXSheetRole, kAXPopoverRole]
     let extrasChildRoles: Set<String> = [kAXWindowRole, kAXPopoverRole]
 
@@ -957,7 +966,7 @@ final class Discovery {
     for el in appWindows { try addCandidate(el) }
     try check()
     for el in try childrenAX(a) where indices[el] == nil {
-      if let role = try checked(ax(el, kAXRoleAttribute)) as? String, surfaceRoles.contains(role) {
+      if let role = try directRole(el), surfaceRoles.contains(role) {
         try addCandidate(el, role: role)
       }
     }
@@ -977,7 +986,7 @@ final class Discovery {
     if hasPotentialExtraSurfaces {
       for win in topWindows {
         for child in try readOptionalList(win, kAXChildrenAttribute) {
-          if let role = try checked(ax(child, kAXRoleAttribute)) as? String,
+          if let role = try directRole(child),
             childSurfaceRoles.contains(role)
           {
             try addCandidate(child, role: role, parentEl: win)
@@ -994,7 +1003,7 @@ final class Discovery {
       statusItems = items
       for item in items {
         for child in try readOptionalList(item, kAXChildrenAttribute) {
-          if let role = try checked(ax(child, kAXRoleAttribute)) as? String,
+          if let role = try directRole(child),
             extrasChildRoles.contains(role)
           {
             try addCandidate(child, role: role)
@@ -1018,7 +1027,7 @@ final class Discovery {
         windows: topWindows, statusItems: statusItems, unmatched: unmatchedCG,
         deadline: deadline, check: checkCancellation,
         role: { node in
-          try indices[node].flatMap { candidates[$0].role }
+          try indices[node].flatMap { candidates[$0].role } ?? directRoles[node]
             ?? checked(ax(node, kAXRoleAttribute)) as? String
         },
         children: { node in

@@ -1561,7 +1561,9 @@ struct Tree {
         sawPopulatedWebArea = true
       }
     }
-    let tableSelectable = liveRef == nil && isTableOrOutline && isSettable(el, kAXSelectedRowsAttribute)
+    // Tables and rows aren't compact wrappers. Only filters and marks need their selectability.
+    let tableSelectable = liveRef == nil && isTableOrOutline
+      && (projection.interactiveOnly || markWindow != nil) && isSettable(el, kAXSelectedRowsAttribute)
     let childSelectableRows = isTableOrOutline ? tableSelectable : selectableRows
     let visible = project(
       el, role: role, inWeb: inWeb, childCount: children.count, indent: indent,
@@ -1695,23 +1697,21 @@ struct Tree {
     if base != nil && expired() { return false }
     let settable = !passive && isSettable(el, kAXValueAttribute)
     if base != nil && expired() { return false }
-    let rowInteractive = isRowOrCell
-      && (isSettable(el, kAXSelectedAttribute) || (role == kAXRowRole && selectableRows)
-        || isSettable(el, kAXDisclosingAttribute))
-    let interactive =
-      !actions.isEmpty || settable || secure || isTextElement || rowInteractive || tableSelectable
-      || Self.interactiveRoles.contains(role)
-      || (!passive && isSettable(el, kAXFocusedAttribute))
     let notificationContainer = subrole?.hasPrefix("AXNotificationCenter") == true
-    let wrapper =
-      projection.compact && childCount == 1 && anonymous && !interactive && !isFocused
-      && !notificationContainer
-      && Self.wrapperRoles.contains(role)
-    let visible = !wrapper && (!projection.interactiveOnly || interactive)
+    let compactCandidate = projection.compact && childCount == 1 && anonymous && !isFocused
+      && !notificationContainer && Self.wrapperRoles.contains(role)
+    let markCandidate = markWindow.flatMap { CFEqual(el, $0.root) ? nil : $0.origin }
+    let needsInteraction = projection.interactiveOnly || compactCandidate || markCandidate != nil
+    let interactive = needsInteraction && (
+      !actions.isEmpty || settable || secure || isTextElement || tableSelectable
+      || Self.interactiveRoles.contains(role)
+      || (isRowOrCell && ((role == kAXRowRole && selectableRows)
+        || isSettable(el, kAXSelectedAttribute) || isSettable(el, kAXDisclosingAttribute)))
+      || (!passive && isSettable(el, kAXFocusedAttribute)))
+    let visible = interactive || (!compactCandidate && !projection.interactiveOnly)
     if visible {
       let ref = "e\(refOffset + records.count + 1)"
-      let markOrigin: CGPoint? =
-        interactive ? markWindow.flatMap { CFEqual(el, $0.root) ? nil : $0.origin } : nil
+      let markOrigin = interactive ? markCandidate : nil
       let frame = projection.includeBounds || markOrigin != nil ? attrs.frame : nil
       let stored = StoredElement(
         el: el, role: role, enabled: enabled, secure: secure, inWebArea: inWeb,

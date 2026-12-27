@@ -3916,6 +3916,23 @@ import Carbon.HIToolbox
       dummyEl, role: kAXRowRole, inWeb: false, childCount: 0, indent: 0, selectableRows: true)
     precondition(hit && queryTree.projectedCount == 1 && queryTree.records.first?.ref == "e1")
 
+    // Annotation alone needs interactivity, even with no filter or compact wrappers.
+    var annotated = try Tree(
+      projection: AXProjection(["compact": false]), focused: nil, menu: false, renderLines: false,
+      markWindow: (AXUIElementCreateSystemWide(), .zero), hostPid: getpid())
+    var row = AXBatch(dummyEl, [])
+    var point = CGPoint(x: 8, y: 12)
+    var size = CGSize(width: 80, height: 22)
+    row.merge(AXBatch.geometry, [AXValueCreate(.cgPoint, &point)!, AXValueCreate(.cgSize, &size)!])
+    for selectable in [false, true] {
+      let visible = annotated.project(
+        dummyEl, role: kAXRowRole, inWeb: false, childCount: 0, indent: 0,
+        selectableRows: selectable, base: row)
+      precondition(visible && annotated.records.last?.fields["settable"] as? Bool == false)
+      precondition(annotated.records.last?.fields["actions"] as? [String] == [])
+    }
+    precondition(annotated.marks.map(\.ref) == ["e2"])
+
     // Tree.walk records max_elements, visit_limit, timeout, and ax_error accurately.
     var maxElTree = Tree(
       projection: unfiltered, focused: nil, menu: false, renderLines: false, markWindow: nil,

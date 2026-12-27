@@ -2,7 +2,17 @@ import assert from "node:assert/strict";
 import { constants } from "node:buffer";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { lstat, mkdir, mkdtemp, readdir, rm, rmdir, truncate, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  rmdir,
+  symlink,
+  truncate,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, join } from "node:path";
 import nodeTest from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -931,10 +941,12 @@ nodeTest(
   "missing, ambiguous and oversized requests never dispatch; stale sockets do not shadow live profiles",
   { timeout: 10_000 },
   async (t) => {
-    const { launch } = await fixture(t);
+    const { dir, launch } = await fixture(t);
     const first = await launch();
     const other = await launch();
-    for (const id of [undefined, "../nope"]) {
+    const alias = "0123456789abcdef";
+    await symlink(first.socket, join(dir, `${alias}.sock`));
+    for (const id of [undefined, "../nope", alias, "ffffffffffffffff"]) {
       const result = await sendBrowserStep({ browserId: id, tabId: tab.tabId }, click, signal());
       assert.equal(result.dispatched, false);
       assert.ok(isObject(result.error));
@@ -960,6 +972,13 @@ nodeTest(
     assert.deepEqual(await pinned, { browserId: first.browserId, ...refused });
     other.child.kill("SIGKILL");
     await once(other.child, "exit");
+    const stale = await sendBrowserStep(
+      { browserId: other.browserId, tabId: tab.tabId },
+      click,
+      signal(),
+    );
+    assert.ok(isObject(stale.error) && stale.error.code === "target_not_found");
+    assert.ok((await lstat(other.socket)).isSocket());
     const tabId = "137123456";
     const result = sendBrowserStep({ tabId }, { type: "page_read" }, signal());
     const text = "x".repeat(1_048_577);
@@ -996,6 +1015,22 @@ nodeTest(
     child.stdin.write(frame({ id: request.id, tabId: "wrong", dispatched: false }));
     const read = sendBrowserStep({ browserId, tabId: tab.tabId }, { type: "page_read" }, signal());
     pageReply(await next(), tab.tabId, "not delivered");
+    let reads = 0;
+    const upload = sendBrowserStep(
+      { browserId, tabId: tab.tabId },
+      {
+        get type() {
+          return ++reads === 1 ? "page_upload" : "page_read";
+        },
+        files: [{ name: "文.txt", base64: "eA==", type: "page_read" }],
+      },
+      signal(),
+    );
+    assert.deepEqual((await next()).step, {
+      type: "page_upload",
+      files: [{ name: "文.txt", base64: "eA==", type: "page_read" }],
+    });
+    assert.equal(reads, 1);
     const lost = sendBrowserStep(
       { browserId, tabId: tab.tabId },
       { type: "page_read", toJSON: () => ({ type: "page_eval", expression: "1" }) },
@@ -1006,7 +1041,7 @@ nodeTest(
     header.writeUInt32LE(fromBrowser + 1);
     child.stdin.end(header);
     assert.equal((await read).dispatched, false);
-    for (const result of [await cancelled, await invalid, await lost]) {
+    for (const result of [await cancelled, await invalid, await upload, await lost]) {
       assert.equal(result.browserId, browserId);
       assert.equal(result.dispatched, true);
       assert.ok(isObject(result.error) && result.error.code === "unknown_outcome");
