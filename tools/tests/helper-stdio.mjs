@@ -102,10 +102,22 @@ async function checkWindowInventory(binary) {
   }
 }
 
-/** @param {string} path @param {import("node:child_process").ChildProcess} child */
-async function waitForDaemonReady(path, child) {
+/** @param {AbortSignal} signal */
+const isAborted = (signal) => signal.aborted;
+
+/**
+ * @param {string} path
+ * @param {import("node:child_process").ChildProcess} child
+ * @param {AbortSignal} signal
+ */
+async function waitForDaemonReady(path, child, signal) {
   const deadline = Date.now() + 5_000;
-  while (child.exitCode === null && child.signalCode === null && Date.now() < deadline) {
+  while (
+    !isAborted(signal) &&
+    child.exitCode === null &&
+    child.signalCode === null &&
+    Date.now() < deadline
+  ) {
     /** @type {import("node:net").Socket | undefined} */
     const socket = await new Promise((resolve, reject) => {
       const candidate = createConnection(path);
@@ -131,9 +143,20 @@ async function waitForDaemonReady(path, child) {
       candidate.once("error", onError);
     });
     if (socket !== undefined) {
+      if (isAborted(signal)) {
+        socket.destroy();
+        return;
+      }
       return socket;
     }
-    await delay(10);
+    try {
+      await delay(10, undefined, { signal });
+    } catch {
+      return;
+    }
+  }
+  if (isAborted(signal)) {
+    return;
   }
   throw new Error(`Daemon socket ${path} did not accept connections before exiting or timing out.`);
 }
@@ -145,13 +168,42 @@ async function startDaemon(binary, path, env) {
     ...(env === undefined ? {} : { env }),
   });
   const exited = once(child, "exit");
+  const readyAbort = new AbortController();
+  let settled = false;
+  const earlyExit = exited.then(
+    (result) => {
+      if (settled) {
+        return;
+      }
+      readyAbort.abort();
+      throw new Error(`Daemon exited before becoming ready (${JSON.stringify(result)}).`);
+    },
+    (/** @type {unknown} */ error) => {
+      if (settled) {
+        return;
+      }
+      readyAbort.abort();
+      throw error;
+    },
+  );
   try {
-    const socket = await waitForDaemonReady(path, child);
+    const socket = await Promise.race([
+      waitForDaemonReady(path, child, readyAbort.signal),
+      earlyExit,
+    ]);
+    if (socket === undefined) {
+      throw new Error(`Daemon socket ${path} did not accept connections before exiting.`);
+    }
     return { child, exited, socket };
   } catch (error) {
+    settled = true;
+    readyAbort.abort();
     child.kill();
     await exited.catch(() => null);
     throw error;
+  } finally {
+    settled = true;
+    readyAbort.abort();
   }
 }
 
