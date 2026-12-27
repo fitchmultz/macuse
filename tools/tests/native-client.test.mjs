@@ -842,3 +842,23 @@ nodeTest(
     assert.equal(sessions.closed - before.closed, 1);
   },
 );
+
+nodeTest(
+  "surfaces unassociated id:'' framing errors and reconnects on the next request",
+  async (t) => {
+    const c = new NativeClient({ stdio: true });
+    t.after(() => c.stop());
+    const before = { ...sessions };
+    await assert.rejects(
+      c.call("frame_error"),
+      (/** @type {unknown} */ error) =>
+        error instanceof NativeRpcError &&
+        error.code === "invalid_argument" &&
+        /maximum size/u.test(error.message),
+    );
+    assert.equal(c.status().running, false);
+    assert.equal(sessions.closed - before.closed, 1);
+    assert.deepEqual(await c.call("ping"), { pid: 123 });
+    assert.equal(sessions.opened - before.opened, 2);
+  },
+);

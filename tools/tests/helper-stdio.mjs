@@ -8,9 +8,9 @@ import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { isObject } from "../../lib/guards.mjs";
+import { MAX_RPC_FRAME_BYTES } from "../../lib/native-client.mjs";
 
 const exec = promisify(execFile);
-const MAX_RPC_FRAME_BYTES = 64 * 1024 * 1024;
 const ONE_MIB_CHUNK = Buffer.alloc(1024 * 1024, 0x61);
 const SIXTY_FOUR_KIB_CHUNK = Buffer.alloc(64 * 1024, 0x61);
 
@@ -476,6 +476,7 @@ async function checkOversizedDaemonFrame(binary) {
       writeOversized(abuser, MAX_RPC_FRAME_BYTES + 1, ONE_MIB_CHUNK),
       waitForClose(abuser, 5_000),
     ]);
+    assert.ok(replies.length > 0, "expected oversized-frame error reply before close");
     for (const line of replies) {
       const parsed = /** @type {unknown} */ (JSON.parse(line));
       assert.ok(isObject(parsed) && parsed.ok === false && isObject(parsed.error));

@@ -689,8 +689,9 @@ private func disconnectAndExit() -> Never {
   Shortcut.terminateAndExit()
 }
 
-// Matches the 64 MiB encoded request limit in lib/browser-wire.mjs and local-install docs.
-private let maxRPCFrameBytes = 64 * 1024 * 1024
+// Matches MAX_RPC_FRAME_BYTES in lib/native-client.mjs (above Node's constants.MAX_STRING_LENGTH
+// for Apple Events browser_page payloads in lib/browser-pages.mjs) while bounding untrusted input.
+private let maxRPCFrameBytes = 512 * 1024 * 1024
 
 /// A single serial input source owns the frame buffer. Only the new chunk is
 /// searched for delimiters, even when a request spans many reads.
