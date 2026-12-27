@@ -106,33 +106,32 @@ async function checkWindowInventory(binary) {
 async function waitForDaemonReady(path, child) {
   const deadline = Date.now() + 5_000;
   while (child.exitCode === null && child.signalCode === null && Date.now() < deadline) {
-    /** @type {boolean} */
-    const ready = await new Promise((resolve, reject) => {
-      const socket = createConnection(path);
+    /** @type {import("node:net").Socket | undefined} */
+    const socket = await new Promise((resolve, reject) => {
+      const candidate = createConnection(path);
       const cleanup = () => {
-        socket.off("connect", onConnect);
-        socket.off("error", onError);
+        candidate.off("connect", onConnect);
+        candidate.off("error", onError);
       };
       const onConnect = () => {
         cleanup();
-        socket.destroy();
-        resolve(true);
+        resolve(candidate);
       };
       /** @param {Error} error */
       const onError = (error) => {
         cleanup();
-        socket.destroy();
+        candidate.destroy();
         if ("code" in error && (error.code === "ENOENT" || error.code === "ECONNREFUSED")) {
-          resolve(false);
+          resolve(undefined);
           return;
         }
         reject(error);
       };
-      socket.once("connect", onConnect);
-      socket.once("error", onError);
+      candidate.once("connect", onConnect);
+      candidate.once("error", onError);
     });
-    if (ready) {
-      return;
+    if (socket !== undefined) {
+      return socket;
     }
     await delay(10);
   }
@@ -147,13 +146,13 @@ async function startDaemon(binary, path, env) {
   });
   const exited = once(child, "exit");
   try {
-    await waitForDaemonReady(path, child);
+    const socket = await waitForDaemonReady(path, child);
+    return { child, exited, socket };
   } catch (error) {
     child.kill();
     await exited.catch(() => null);
     throw error;
   }
-  return { child, exited };
 }
 
 /** @param {string} path */
@@ -268,11 +267,10 @@ async function checkDaemonShutdownUnderFlock(binary) {
   let client;
   try {
     const lockerBin = await compileFlockHelper(dir);
-    ({ child, exited } = await startDaemon(binary, path));
+    ({ child, exited, socket: client } = await startDaemon(binary, path));
     locker = spawn(lockerBin, [dir], { stdio: ["pipe", "pipe", "pipe"] });
     lockerExited = once(locker, "exit");
     const initialIno = (await stat(path)).ino;
-    client = createConnection(path);
     const read = reader(createInterface({ input: client }));
     await read();
     const lockerLines = createInterface({ input: locker.stdout });
@@ -322,9 +320,8 @@ async function checkDaemonSignalsAndIdleReplacement(binary) {
     /** @type {import("node:net").Socket | undefined} */
     let client;
     try {
-      ({ child, exited } = await startDaemon(binary, path, env));
+      ({ child, exited, socket: client } = await startDaemon(binary, path, env));
       const initialIno = (await stat(path)).ino;
-      client = createConnection(path);
       const read = reader(createInterface({ input: client }));
       await read();
       const replaced = await bindReplacementServer(path);
@@ -406,8 +403,7 @@ async function checkOversizedDaemonFrame(binary) {
   /** @type {import("node:readline").Interface | undefined} */
   let peerLines;
   try {
-    ({ child, exited } = await startDaemon(binary, path));
-    abuser = createConnection(path);
+    ({ child, exited, socket: abuser } = await startDaemon(binary, path));
     peer = createConnection(path);
     abuserLines = createInterface({ input: abuser });
     peerLines = createInterface({ input: peer });
