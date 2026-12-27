@@ -143,8 +143,12 @@ private let actionChanges =
   let observePlan = try ActObservePlan(p)
   try observePlan.options.validateWalkLimits()
   let captureAfter = observePlan.captureAfter
+  let actions = try request.actions.get()
   let wake = settleMs > 0 ? AXWake() : nil
-  defer { wake?.invalidate() }
+  let watchesFocus = actions.contains { GlobalAction.rawInput.contains($0.0) }
+  let focusWake = watchesFocus ? (wake ?? AXWake()) : nil
+  focusWake?.watchWorkspaceLifecycle(pid: nil)
+  defer { (wake ?? focusWake)?.invalidate() }
   var watches = Set<AXWatch>()
   func arm(_ entries: [(pid: pid_t, elements: [AXUIElement])]) {
     guard let wake else { return }
@@ -159,7 +163,6 @@ private let actionChanges =
   var surfaceOwners = [pid_t: String]()
   var launches = [BatchLaunch]()
   var launchTarget: BatchLaunch?
-  let actions = try request.actions.get()
   let store = sessionStore.actionInputs(for: request, observeOptions: observePlan.options)
   let sharedRead = request.isRead
   @MainActor func lookup<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
@@ -279,6 +282,27 @@ private let actionChanges =
     var pid: pid_t?
     var before: FocusState?
     var details: Object = [:]
+    var focusRev: UInt64?
+    @MainActor func afterInput(sent: Bool) async throws -> FocusState {
+      var after = try await sampleFocus(pid)
+      guard sent, let focusWake, var revision = focusRev, let before, before.pid != pid,
+        details["method"] == nil,
+        details["delivery"] as? String == "background" || dispatch.postedBackgroundInput,
+        before.change(to: after).user != true
+      else { return after }
+      // A background event can activate its recipient after postToPid returns.
+      let end = ContinuousClock.now + .milliseconds(40)
+      let requestDeadline = browserScanDeadline(from: requestDeadline)
+      let deadline = min(requestDeadline ?? end, end)
+      while !Task.isCancelled && ContinuousClock.now < deadline {
+        do { try await focusWake.wait(after: revision, until: deadline) }
+        catch is CancellationError { break }
+        revision = focusWake.revision
+        after = try await sampleFocus(pid)
+        if before.change(to: after).user == true { break }
+      }
+      return after
+    }
     do {
       if !launches.isEmpty, kind != "launch_app", action["windowId"] == nil {
         if GlobalAction.needsWindow(kind, action, target: target) {
@@ -321,6 +345,7 @@ private let actionChanges =
           let item = try await resolve(ref)
           let toItem = try await kind == "drag" && action["toRef"] != nil
             ? resolve(action.string("toRef")) : nil
+          if GlobalAction.rawInput.contains(kind) { focusRev = focusWake?.revision }
           details = try await dispatchSurfaceAction(
             kind, action, item, dispatch, toItem: toItem, requestDeadline: requestDeadline)
         }
@@ -372,6 +397,7 @@ private let actionChanges =
           if wake != nil { arm(w.pid, [w.el, appAX(w.pid)]) }
         }
         before = try await sampleFocus(pid)
+        if GlobalAction.rawInput.contains(kind) { focusRev = focusWake?.revision }
         details = try await dispatchAction(
           kind, action, w, store, dispatch, liveMatch: liveMatch, liveDrag: liveDrag,
           keyboardChild: keyboardChild,
@@ -388,9 +414,9 @@ private let actionChanges =
           }
         }
       }
-      let after = try await sampleFocus(pid)
-      let change = focus.record(before, after)
       let sent = dispatch.sent || details["dispatched"] as? Bool == true
+      let after = try await afterInput(sent: sent)
+      let change = focus.record(before, after)
       dispatched = dispatched || sent
       steps.append(
         details.merging([
@@ -402,7 +428,7 @@ private let actionChanges =
       let e = errorFor(error)
       let step = e.stepFailure(sent: dispatch.sent || details["dispatched"] as? Bool == true)
       // A cancelled focus lookup must not replace the action's error or dispatch evidence.
-      let after = try? await sampleFocus(pid)
+      let after = try? await afterInput(sent: step.dispatched)
       let change = after.flatMap { focus.record(before, $0) }
       var failure: Object = [
         "type": kind, "status": step.status, "dispatched": step.dispatched, "error": e.json,
