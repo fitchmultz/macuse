@@ -217,15 +217,23 @@ async function compileFlockHelper(dir) {
 async function checkDaemonShutdownUnderFlock(binary) {
   const dir = await mkdtemp("/tmp/macuse-flock-");
   const path = join(dir, "helper.sock");
-  const { child, exited } = await startDaemon(binary, path);
-  const lockerBin = await compileFlockHelper(dir);
-  const locker = spawn(lockerBin, [dir], { stdio: ["pipe", "pipe", "pipe"] });
-  const lockerExited = once(locker, "exit");
+  /** @type {import("node:child_process").ChildProcess | undefined} */
+  let child;
+  /** @type {Promise<unknown[]> | undefined} */
+  let exited;
+  /** @type {import("node:child_process").ChildProcessWithoutNullStreams | undefined} */
+  let locker;
+  /** @type {Promise<unknown[]> | undefined} */
+  let lockerExited;
   /** @type {import("node:net").Server | undefined} */
   let replacement;
   /** @type {import("node:net").Socket | undefined} */
   let client;
   try {
+    const lockerBin = await compileFlockHelper(dir);
+    ({ child, exited } = await startDaemon(binary, path));
+    locker = spawn(lockerBin, [dir], { stdio: ["pipe", "pipe", "pipe"] });
+    lockerExited = once(locker, "exit");
     const initialIno = (await stat(path)).ino;
     client = createConnection(path);
     const read = reader(createInterface({ input: client }));
@@ -252,12 +260,12 @@ async function checkDaemonShutdownUnderFlock(binary) {
     await assertReplacementReachable(path, replaced.ino);
   } finally {
     client?.destroy();
-    locker.stdin.end();
-    locker.kill();
-    await lockerExited.catch(() => null);
+    locker?.stdin.end();
+    locker?.kill();
+    await lockerExited?.catch(() => null);
     replacement?.close();
-    child.kill();
-    await exited.catch(() => null);
+    child?.kill();
+    await exited?.catch(() => null);
     await rm(dir, { recursive: true, force: true });
   }
 }
