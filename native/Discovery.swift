@@ -899,18 +899,16 @@ final class Discovery {
     let a = appAX(pid)
     let birth = try processBirthToken(pid: pid)
     let cachedDisplays = self.displays
-    // Reuse successful direct probes if we need a deeper scan. Don't retain the
-    // whole nested tree or turn a transient AX failure into a cached miss.
-    var directLists = [AXUIElement: [String: [AXUIElement]]]()
-    var directRoles = [AXUIElement: String]()
-    func readOptionalList(_ el: AXUIElement, _ key: String, direct: Bool = false) throws -> [AXUIElement] {
+    func readOptionalList(_ el: AXUIElement, _ key: String) throws -> [AXUIElement] {
       try check()
-      if let cached = directLists[el]?[key] { return cached }
       let (rc, raw) = axResult(el, key)
+      if rc == .attributeUnsupported || rc == .noValue { return [] }
       guard rc == .success, let items = raw as? [AXUIElement] else { return [] }
-      if direct { directLists[el, default: [:]][key] = items }
       return items
     }
+    // Reuse direct roles, but reread lists: AX can publish a sheet or child
+    // between the initial inventory and the scan for unmatched windows.
+    var directRoles = [AXUIElement: String]()
     func directRole(_ el: AXUIElement) throws -> String? {
       if let cached = directRoles[el] { return cached }
       let role = try checked(ax(el, kAXRoleAttribute)) as? String
@@ -978,7 +976,7 @@ final class Discovery {
 
     let topWindows = candidates.filter { $0.role == kAXWindowRole }.map(\.el)
     for win in topWindows {
-      for sheet in try readOptionalList(win, "AXSheets", direct: true) {
+      for sheet in try readOptionalList(win, "AXSheets") {
         try addCandidate(sheet, parentEl: win)
       }
     }
@@ -987,7 +985,7 @@ final class Discovery {
     let hasPotentialExtraSurfaces = !allCGIds.subtracting(knownIds).isEmpty
     if hasPotentialExtraSurfaces {
       for win in topWindows {
-        for child in try readOptionalList(win, kAXChildrenAttribute, direct: true) {
+        for child in try readOptionalList(win, kAXChildrenAttribute) {
           if let role = try directRole(child),
             childSurfaceRoles.contains(role)
           {
@@ -1004,7 +1002,7 @@ final class Discovery {
     {
       statusItems = items
       for item in items {
-        for child in try readOptionalList(item, kAXChildrenAttribute, direct: true) {
+        for child in try readOptionalList(item, kAXChildrenAttribute) {
           if let role = try directRole(child),
             extrasChildRoles.contains(role)
           {
