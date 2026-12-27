@@ -1,5 +1,6 @@
 import AppKit
 import Darwin
+import os
 
 @MainActor func observe(
   _ p: Object, _ store: SnapshotStore, geometry: ObserveGeometry? = nil, pinned: NativeWindow? = nil,
@@ -688,6 +689,10 @@ private func disconnectAndExit() -> Never {
   Shortcut.terminateAndExit()
 }
 
+// Matches MAX_RPC_FRAME_BYTES in lib/native-client.mjs (above Node's constants.MAX_STRING_LENGTH
+// for Apple Events browser_page payloads in lib/browser-pages.mjs) while bounding untrusted input.
+private let maxRPCFrameBytes = 512 * 1024 * 1024
+
 /// A single serial input source owns the frame buffer. Only the new chunk is
 /// searched for delimiters, even when a request spans many reads.
 private final class RPCSession: @unchecked Sendable {
@@ -718,10 +723,18 @@ private final class RPCSession: @unchecked Sendable {
       guard n > 0 else { source.cancel(); return }
       var start = 0
       for i in 0..<n where bytes[i] == 10 {
+        if i - start > maxRPCFrameBytes - frame.count {
+          rejectOversizedFrame(source)
+          return
+        }
         frame.append(contentsOf: bytes[start..<i])
         receive(frame)
         frame.removeAll(keepingCapacity: true)
         start = i + 1
+      }
+      if n - start > maxRPCFrameBytes - frame.count {
+        rejectOversizedFrame(source)
+        return
       }
       frame.append(contentsOf: bytes[start..<n])
     }
@@ -737,6 +750,22 @@ private final class RPCSession: @unchecked Sendable {
       }
     }
     source.resume()
+  }
+
+  private func rejectOversizedFrame(_ source: DispatchSourceRead) {
+    frame.removeAll(keepingCapacity: false)
+    source.suspend()
+    let finished = OSAllocatedUnfairLock(initialState: false)
+    let finish = {
+      guard finished.withLock({ let first = !$0; $0 = true; return first }) else { return }
+      source.cancel()
+      source.resume()
+    }
+    let error = RPCError(
+      .invalidArgument,
+      "RPC frame exceeds maximum size of \(maxRPCFrameBytes) bytes.")
+    writer.send(["id": "", "ok": false, "error": error.json], completion: finish)
+    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(100), execute: finish)
   }
 
   private func receive(_ line: Data) {
@@ -776,9 +805,15 @@ private final class RPCSession: @unchecked Sendable {
   }
 }
 
-private func unixSocket(_ path: String, listening: Bool) -> Int32 {
-  let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-  guard fd >= 0 else { exit(1) }
+private struct BoundSocket {
+  let fd: Int32
+  let dev: dev_t
+  let ino: ino_t
+}
+
+private func withUnixAddress<T>(
+  _ path: String, _ body: (UnsafePointer<sockaddr>, socklen_t) -> T
+) -> T {
   var address = sockaddr_un()
   address.sun_family = sa_family_t(AF_UNIX)
   let bytes = Array(path.utf8) + [UInt8(0)]
@@ -786,18 +821,52 @@ private func unixSocket(_ path: String, listening: Bool) -> Int32 {
   withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
   let length = socklen_t(MemoryLayout<sockaddr_un>.size)
   address.sun_len = UInt8(length)
-  withUnsafePointer(to: &address) { pointer in
-    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { addr in
-      guard listening else {
-        guard Darwin.connect(fd, addr, length) == 0 else { exit(1) }
-        return
-      }
-      // Serialize simultaneous launches through bind/listen, including stale
-      // socket recovery. Never replace a regular file or a live endpoint.
-      let parent = URL(fileURLWithPath: path).deletingLastPathComponent()
-      let directory = open(parent.path, O_RDONLY | O_DIRECTORY)
-      guard directory >= 0, flock(directory, LOCK_EX) == 0 else { exit(1) }
-      defer { close(directory) }
+  return withUnsafePointer(to: &address) { pointer in
+    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { body($0, length) }
+  }
+}
+
+private func withParentDirectoryLock<T>(_ path: String, _ body: () -> T) -> T? {
+  let parent = URL(fileURLWithPath: path).deletingLastPathComponent()
+  let directory = open(parent.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+  guard directory >= 0 else { return nil }
+  defer { close(directory) }
+  var result: Int32
+  repeat {
+    result = flock(directory, LOCK_EX)
+  } while result < 0 && errno == EINTR
+  guard result == 0 else { return nil }
+  return body()
+}
+
+private func unlinkSocketIfMatching(_ path: String, dev: dev_t, ino: ino_t) {
+  _ = withParentDirectoryLock(path) {
+    var entry = stat()
+    guard lstat(path, &entry) == 0,
+      entry.st_mode & S_IFMT == S_IFSOCK,
+      entry.st_dev == dev,
+      entry.st_ino == ino
+    else { return }
+    _ = unlink(path)
+  }
+}
+
+private func connectUnixSocket(_ path: String) -> Int32 {
+  let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+  guard fd >= 0 else { exit(1) }
+  withUnixAddress(path) { addr, length in
+    guard Darwin.connect(fd, addr, length) == 0 else { exit(1) }
+  }
+  return fd
+}
+
+private func bindUnixSocket(_ path: String) -> BoundSocket {
+  let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+  guard fd >= 0 else { exit(1) }
+  let identity = withUnixAddress(path) { addr, length in
+    // Serialize simultaneous launches through bind/listen, including stale
+    // socket recovery. Never replace a regular file or a live endpoint.
+    withParentDirectoryLock(path) {
       var entry = stat()
       if lstat(path, &entry) == 0 {
         guard entry.st_mode & S_IFMT == S_IFSOCK else { exit(1) }
@@ -810,17 +879,22 @@ private func unixSocket(_ path: String, listening: Bool) -> Int32 {
       let mask = umask(0o177)
       let bound = Darwin.bind(fd, addr, length)
       umask(mask)
+      var boundStat = stat()
       guard bound == 0, chmod(path, 0o600) == 0, listen(fd, SOMAXCONN) == 0,
-        fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { exit(1) }
+        fcntl(fd, F_SETFL, O_NONBLOCK) == 0,
+        lstat(path, &boundStat) == 0, boundStat.st_mode & S_IFMT == S_IFSOCK
+      else { exit(1) }
+      return (boundStat.st_dev, boundStat.st_ino)
     }
   }
-  return fd
+  guard let identity else { exit(1) }
+  return BoundSocket(fd: fd, dev: identity.0, ino: identity.1)
 }
 
 private final class Daemon: @unchecked Sendable {
   let barrier = RPCQueue.Barrier()
   private let queue = DispatchQueue(label: "macuse.daemon")
-  private let path: String
+  private let cancelGroup = DispatchGroup()
   private let fd: Int32
   private let listener: DispatchSourceRead
   private let idleMs = Int(ProcessInfo.processInfo.environment["MACUSE_DAEMON_IDLE_MS"] ?? "") ?? 300_000
@@ -828,9 +902,11 @@ private final class Daemon: @unchecked Sendable {
   private var clients = 0
 
   init(path: String, info: Object) {
-    self.path = path
-    fd = unixSocket(path, listening: true)
+    let bound = bindUnixSocket(path)
+    fd = bound.fd
     listener = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+    let cancelGroup = self.cancelGroup
+    cancelGroup.enter()
     listener.setEventHandler { [self] in
       let peer = accept(fd, nil, nil)
       guard peer >= 0 else { return }
@@ -843,6 +919,11 @@ private final class Daemon: @unchecked Sendable {
       idle = nil
       clients += 1
       _ = RPCSession(input: peer, output: peer, info: info, daemon: self)
+    }
+    listener.setCancelHandler {
+      close(bound.fd)
+      unlinkSocketIfMatching(path, dev: bound.dev, ino: bound.ino)
+      cancelGroup.leave()
     }
     scheduleIdleExit()
     listener.resume()
@@ -860,21 +941,20 @@ private final class Daemon: @unchecked Sendable {
     guard idleMs > 0, !WorkflowRecorder.shared.isRecording else { return }
     let work = DispatchWorkItem { [self] in
       guard clients == 0, !WorkflowRecorder.shared.isRecording else { return }
-      closeListener()
-      disconnectAndExit()
+      listener.cancel()
+      DispatchQueue.global().async { [self] in
+        cancelGroup.wait()
+        disconnectAndExit()
+      }
     }
     idle = work
     queue.asyncAfter(deadline: .now() + .milliseconds(idleMs), execute: work)
   }
 
-  private func closeListener() {
-    guard !listener.isCancelled else { return }
+  func stop() {
     listener.cancel()
-    close(fd)
-    unlink(path)
+    cancelGroup.wait()
   }
-
-  func stop() { queue.sync { closeListener() } }
 }
 
 @main enum MacuseHelper {
@@ -898,7 +978,7 @@ private final class Daemon: @unchecked Sendable {
       daemon = Daemon(path: args[i + 1], info: info)
     } else if let i = args.firstIndex(of: "--socket"), args.indices.contains(i + 1) {
       daemon = nil
-      let socket = unixSocket(args[i + 1], listening: false)
+      let socket = connectUnixSocket(args[i + 1])
       _ = RPCSession(input: socket, output: socket, info: info)
     } else if args.contains("--stdio") {
       daemon = nil

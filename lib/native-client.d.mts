@@ -1,3 +1,4 @@
+export declare const MAX_RPC_FRAME_BYTES: number;
 export interface NativeCallOptions {
   signal?: AbortSignal;
   timeoutMs?: number;

@@ -83,18 +83,33 @@ export async function launchHelperSession(_appPath, options) {
       input.end();
       return;
     }
-    const reply =
-      req.method === "refuse"
-        ? {
-            id: req.id,
-            ok: false,
-            error: {
-              code: "stale_snapshot",
-              message: "Expired",
-              details: { snapshotId: "expired" },
-            },
-          }
-        : { id: req.id, ok: true, result: resultFor(req.method, req.params) };
+    /** @type {Record<string, unknown>} */
+    let reply;
+    if (req.method === "refuse") {
+      reply = {
+        id: req.id,
+        ok: false,
+        error: {
+          code: "stale_snapshot",
+          message: "Expired",
+          details: { snapshotId: "expired" },
+        },
+      };
+    } else if (
+      req.method === "frame_error" ||
+      (isObject(req.params) && req.params.frameError === true)
+    ) {
+      reply = {
+        id: "",
+        ok: false,
+        error: {
+          code: "invalid_argument",
+          message: "RPC frame exceeds maximum size of 536870912 bytes.",
+        },
+      };
+    } else {
+      reply = { id: req.id, ok: true, result: resultFor(req.method, req.params) };
+    }
     const frame = JSON.stringify(reply);
     const write = () => {
       if (!input.writableEnded) {

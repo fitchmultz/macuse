@@ -1,48 +1,78 @@
+import Darwin
 import Foundation
 
 enum Shortcut {
   private static let lifecycle = DispatchQueue(label: "com.fitchmultz.macuse.shortcut")
-  private static var active: (Process, StagedArtifact?)?
+  private static let postExitDrainGraceMs = 250
+  private static var active: (Process, StagedArtifact?, DispatchGroup)?
 
   static func terminateAndExit() -> Never {
     lifecycle.sync {
-      if let (child, stage) = active {
+      if let (child, stage, exited) = active {
         if child.isRunning { kill(child.processIdentifier, SIGKILL) }
-        child.waitUntilExit()
+        exited.wait()
         stage?.clean()
       }
       exit(0)
     }
   }
 
-  // Keep draining both pipes even after the preview fills so a verbose shortcut cannot block.
-  private static func capture(_ handle: FileHandle) async -> (text: String, truncated: Bool) {
-    let queue = DispatchQueue(label: "com.fitchmultz.macuse.shortcut.pipe", qos: .utility)
-    let source = DispatchSource.makeReadSource(fileDescriptor: handle.fileDescriptor, queue: queue)
-    let limit = 256 * 1024
-    return await withTaskCancellationHandler {
-      await withCheckedContinuation { continuation in
-        var data = Data()
-        var truncated = false
-        source.setEventHandler {
-          guard let chunk = try? handle.read(upToCount: 64 * 1024), !chunk.isEmpty else {
-            source.cancel()
-            return
-          }
-          let remaining = limit - data.count
-          if chunk.count > remaining { truncated = true }
-          if remaining > 0 { data.append(chunk.prefix(remaining)) }
-        }
-        source.setCancelHandler {
-          try? handle.close()
-          continuation.resume(returning: (String(decoding: data, as: UTF8.self), truncated))
-        }
-        source.activate()
-      }
-    } onCancel: {
-      // A descendant can inherit a writer and keep the pipe open after shortcuts exits.
-      source.cancel()
+  private static func setNonBlocking(_ handle: FileHandle) throws {
+    let fd = handle.fileDescriptor
+    let flags = fcntl(fd, F_GETFL)
+    guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+      throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
+  }
+
+  // Keep draining both pipes even after the preview fills so a verbose shortcut cannot block.
+  private final class PipeCapture: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.fitchmultz.macuse.shortcut.pipe", qos: .utility)
+    private let source: DispatchSourceRead
+    private let handle: FileHandle
+    private let limit = 256 * 1024
+    private var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+    private var data = Data()
+    private var truncated = false
+    private var eof = false
+
+    init(_ handle: FileHandle) {
+      self.handle = handle
+      source = DispatchSource.makeReadSource(fileDescriptor: handle.fileDescriptor, queue: queue)
+    }
+
+    func read() async -> (text: String, truncated: Bool) {
+      await withTaskCancellationHandler {
+        await withCheckedContinuation { continuation in
+          source.setEventHandler { [self] in
+            let fd = handle.fileDescriptor
+            var count: Int
+            repeat {
+              count = Darwin.read(fd, &buffer, buffer.count)
+            } while count < 0 && errno == EINTR
+            if count > 0 {
+              let remaining = limit - data.count
+              if count > remaining { truncated = true }
+              if remaining > 0 { data.append(contentsOf: buffer[..<min(count, remaining)]) }
+              return
+            }
+            if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { return }
+            if count == 0 { eof = true }
+            source.cancel()
+          }
+          source.setCancelHandler { [self] in
+            try? handle.close()
+            continuation.resume(returning: (String(decoding: data, as: UTF8.self), truncated || !eof))
+          }
+          source.activate()
+        }
+      } onCancel: {
+        // A descendant can inherit a writer and keep the pipe open after shortcuts exits.
+        cancel()
+      }
+    }
+
+    func cancel() { source.cancel() }
   }
 
   static func run(_ p: Object) async throws -> Object {
@@ -87,29 +117,49 @@ enum Shortcut {
     defer {
       lifecycle.sync {
         stage?.clean()
-        active = nil
+        if active?.0 === child { active = nil }
       }
     }
+    let exited = DispatchGroup()
     try lifecycle.sync {
       defer {
         try? stdout.fileHandleForWriting.close()
         try? stderr.fileHandleForWriting.close()
       }
       try Task.checkCancellation()
-      try child.run()
-      active = (child, stage)
-    }
-    var result: Object = await withTaskCancellationHandler {
-      async let output = capture(stdout.fileHandleForReading)
-      async let errors = capture(stderr.fileHandleForReading)
-      await withCheckedContinuation { continuation in
-        DispatchQueue.global(qos: .utility).async {
-          child.waitUntilExit()
-          continuation.resume()
-        }
+      try setNonBlocking(stdout.fileHandleForReading)
+      try setNonBlocking(stderr.fileHandleForReading)
+      // Process.waitUntilExit() pumps RunLoop.current and can hang after isRunning becomes false.
+      child.terminationHandler = { _ in exited.leave() }
+      exited.enter()
+      do {
+        try child.run()
+      } catch {
+        child.terminationHandler = nil
+        exited.leave()
+        throw error
       }
+      active = (child, stage, exited)
+    }
+    let outCapture = PipeCapture(stdout.fileHandleForReading)
+    let errCapture = PipeCapture(stderr.fileHandleForReading)
+    var result: Object = await withTaskCancellationHandler {
+      async let output = outCapture.read()
+      async let errors = errCapture.read()
+      await withCheckedContinuation { continuation in
+        exited.notify(queue: .global()) { continuation.resume() }
+      }
+      // Stop waiting for EOF if a background descendant inherited stdout or stderr.
+      let drainTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+      drainTimer.schedule(deadline: .now() + .milliseconds(postExitDrainGraceMs))
+      drainTimer.setEventHandler {
+        outCapture.cancel()
+        errCapture.cancel()
+      }
+      drainTimer.resume()
       let out = await output
       let err = await errors
+      drainTimer.cancel()
       var step: Object = [
         "dispatched": true, "verified": false, "exitStatus": child.terminationStatus,
         "stdout": out.text, "stderr": err.text,

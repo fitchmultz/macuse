@@ -390,6 +390,37 @@ nodeTest(
     const allowed = await session.callTool("macuse_act", input);
     assert.equal(allowed.isError, false, allowed.structuredContent.error?.message);
     assert.equal(calls, 1);
+
+    // Measure the exact envelope with a 0-byte upload, then pick a size that fits without
+    // promptOnFirstUse: false (+25 bytes) but exceeds MAX_STRING_LENGTH once NativeClient adds it.
+    /** @type {Record<string, unknown> | undefined} */
+    let emptyParams;
+    const probe = new MacuseSession({
+      nativeClient: {
+        ...nativeClient,
+        async call(method, params) {
+          assert.equal(method, "browser_page");
+          emptyParams = params;
+          return { tabId: tab.tabId, reply: JSON.stringify({ dispatched: true, verified: true }) };
+        },
+      },
+    });
+    await truncate(path, 0);
+    const empty = await probe.callTool("macuse_act", input);
+    assert.equal(empty.isError, false, empty.structuredContent.error?.message);
+    assert.ok(emptyParams !== undefined);
+    const baseLine = JSON.stringify({
+      id: "00000000-0000-0000-0000-000000000000",
+      method: "browser_page",
+      params: { ...emptyParams, timeoutMs: Number.MAX_SAFE_INTEGER },
+    });
+    const maxEncodedWithoutPrompt =
+      Math.floor((constants.MAX_STRING_LENGTH - baseLine.length - 1) / 4) * 4;
+    await truncate(path, (maxEncodedWithoutPrompt / 4) * 3);
+    const boundary = await session.callTool("macuse_act", input);
+    assert.equal(boundary.structuredContent.outcome, "not_dispatched");
+    assert.match(boundary.structuredContent.error?.message ?? "", /string limit/u);
+    assert.equal(calls, 1);
   },
 );
 

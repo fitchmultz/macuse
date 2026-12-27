@@ -51,7 +51,7 @@ nodeTest(
       "-o",
       binary,
     ]);
-    const { stdout } = await exec(binary, { timeout: 15_000 });
+    const { stdout } = await exec(binary, { timeout: 15_000, killSignal: "SIGKILL" });
     assert.match(
       stdout,
       /Passed set_value readback, verify modes, AXWebArea normalization, and secure redaction/u,
@@ -99,5 +99,6 @@ nodeTest(
       /Passed offline walk budgets, truncation reasons, and waitMatch deadline checks/u,
     );
     assert.match(stdout, /Passed offline timed-out AX diff checks/u);
+    assert.match(stdout, /Passed shortcut post-exit pipe drain with open descendant/u);
   },
 );

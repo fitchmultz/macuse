@@ -12,6 +12,7 @@ import Carbon.HIToolbox
     try await checkInputRouting()
     try await checkBackgroundDrags()
     try await checkShortcutCancellation()
+    try await checkShortcutPostExitPipeDrain()
     checkDisplayRects()
     try checkWindowTiles()
     checkWindowVisibility()
@@ -1608,6 +1609,69 @@ import Carbon.HIToolbox
       precondition(!child.isRunning && child.terminationStatus == SIGKILL)
       precondition(kill(child.processIdentifier, 0) == -1 && errno == ESRCH)
     }
+  }
+
+  private static func checkShortcutPostExitPipeDrain() async throws {
+    func require(_ condition: Bool, _ message: String) throws {
+      guard condition else { throw RPCError(.verificationFailed, message) }
+    }
+    func runWithDescendant(
+      _ script: String, stdoutTruncated: Bool, stderrTruncated: Bool
+    ) async throws {
+      let pidFile = FileManager.default.temporaryDirectory
+        .appendingPathComponent("macuse-descendant-\(UUID().uuidString).pid")
+      var descendantPid: pid_t?
+      defer {
+        if let pid = descendantPid
+          ?? (try? String(contentsOf: pidFile, encoding: .utf8))
+          .flatMap({ pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) })
+        {
+          kill(pid, SIGKILL)
+        }
+        try? FileManager.default.removeItem(at: pidFile)
+      }
+      let child = Process()
+      child.executableURL = URL(fileURLWithPath: "/bin/sh")
+      child.arguments = ["-c", script, "test", pidFile.path]
+      let clock = ContinuousClock()
+      let started = clock.now
+      let result = try await Shortcut.execute(child, stage: nil)
+      let elapsed = clock.now - started
+      let pidText = try String(contentsOf: pidFile, encoding: .utf8)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      guard let pid = pid_t(pidText) else {
+        throw RPCError(.verificationFailed, "Missing background descendant PID")
+      }
+      descendantPid = pid
+      try require(kill(pid, 0) == 0, "Descendant exited before post-exit drain finished")
+      try require(elapsed < .seconds(2), "Shortcut hung waiting for open descendant pipes: \(elapsed)")
+      try require(result["exitStatus"] as? Int32 == 0, "Expected exit status 0")
+      try require(result["stdout"] as? String == "buffered-out\n", "Unexpected stdout")
+      try require(result["stderr"] as? String == "buffered-err\n", "Unexpected stderr")
+      try require(
+        (result["stdoutTruncated"] as? Bool == true) == stdoutTruncated,
+        "Unexpected stdoutTruncated: \(String(describing: result["stdoutTruncated"]))")
+      try require(
+        (result["stderrTruncated"] as? Bool == true) == stderrTruncated,
+        "Unexpected stderrTruncated: \(String(describing: result["stderrTruncated"]))")
+    }
+    try await runWithDescendant(
+      #"printf 'buffered-out\n'; printf 'buffered-err\n' >&2; /bin/sleep 10 & echo $! > "$1"; exit 0"#,
+      stdoutTruncated: true,
+      stderrTruncated: true)
+    try await runWithDescendant(
+      #"printf 'buffered-out\n'; printf 'buffered-err\n' >&2; /bin/sleep 10 2>&- & echo $! > "$1"; exit 0"#,
+      stdoutTruncated: true,
+      stderrTruncated: false)
+    let clean = Process()
+    clean.executableURL = URL(fileURLWithPath: "/bin/sh")
+    clean.arguments = ["-c", #"printf 'clean-out\n'; printf 'clean-err\n' >&2; exit 0"#]
+    let cleanResult = try await Shortcut.execute(clean, stage: nil)
+    try require(cleanResult["stdout"] as? String == "clean-out\n", "Unexpected clean stdout")
+    try require(cleanResult["stderr"] as? String == "clean-err\n", "Unexpected clean stderr")
+    try require(cleanResult["stdoutTruncated"] == nil, "Unexpected clean stdoutTruncated")
+    try require(cleanResult["stderrTruncated"] == nil, "Unexpected clean stderrTruncated")
+    print("Passed shortcut post-exit pipe drain with open descendant")
   }
 
   private static func printObserveOptionKeys() throws {
