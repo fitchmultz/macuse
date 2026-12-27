@@ -102,6 +102,43 @@ async function checkWindowInventory(binary) {
   }
 }
 
+/** @param {string} path @param {import("node:child_process").ChildProcess} child */
+async function waitForDaemonReady(path, child) {
+  const deadline = Date.now() + 5_000;
+  while (child.exitCode === null && child.signalCode === null && Date.now() < deadline) {
+    /** @type {boolean} */
+    const ready = await new Promise((resolve, reject) => {
+      const socket = createConnection(path);
+      const cleanup = () => {
+        socket.off("connect", onConnect);
+        socket.off("error", onError);
+      };
+      const onConnect = () => {
+        cleanup();
+        socket.destroy();
+        resolve(true);
+      };
+      /** @param {Error} error */
+      const onError = (error) => {
+        cleanup();
+        socket.destroy();
+        if ("code" in error && (error.code === "ENOENT" || error.code === "ECONNREFUSED")) {
+          resolve(false);
+          return;
+        }
+        reject(error);
+      };
+      socket.once("connect", onConnect);
+      socket.once("error", onError);
+    });
+    if (ready) {
+      return;
+    }
+    await delay(10);
+  }
+  throw new Error(`Daemon socket ${path} did not accept connections before exiting or timing out.`);
+}
+
 /** @param {string} binary @param {string} path @param {NodeJS.ProcessEnv} [env] */
 async function startDaemon(binary, path, env) {
   const child = spawn(binary, ["--daemon-socket", path], {
@@ -109,12 +146,12 @@ async function startDaemon(binary, path, env) {
     ...(env === undefined ? {} : { env }),
   });
   const exited = once(child, "exit");
-  while (
-    child.exitCode === null &&
-    child.signalCode === null &&
-    !(await stat(path).catch(() => null))
-  ) {
-    await delay(10);
+  try {
+    await waitForDaemonReady(path, child);
+  } catch (error) {
+    child.kill();
+    await exited.catch(() => null);
+    throw error;
   }
   return { child, exited };
 }
