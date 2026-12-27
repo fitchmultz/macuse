@@ -175,7 +175,7 @@ function isWindowBState(value) {
  * @param {unknown} value
  * @returns {value is FixtureState}
  */
-export function isFixtureState(value) {
+function isFixtureState(value) {
   return (
     isRecord(value) &&
     typeof value.pid === "number" &&
@@ -193,7 +193,7 @@ export function isFixtureState(value) {
  * @param {string} stateFile
  * @returns {Promise<FixtureState>}
  */
-export async function readFixtureState(stateFile) {
+async function readFixtureState(stateFile) {
   const raw = await readFile(stateFile, "utf8");
   /** @type {unknown} */
   const parsed = JSON.parse(raw);
@@ -363,7 +363,7 @@ function createStopper(getChild, directory) {
  * @param {StartActuatorFixtureOptions} [options]
  * @returns {Promise<ActuatorFixtureHandle>}
  */
-export async function startActuatorFixture(options = {}) {
+async function startActuatorFixture(options = {}) {
   if (process.platform !== "darwin") {
     throw new Error("The actuator fixture requires macOS.");
   }

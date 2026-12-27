@@ -31,12 +31,17 @@ jobs:
       - name: Use the reviewed npm resolver
         working-directory: ${{ runner.temp }}
         run: |
+          set -euo pipefail
           PM="$(node -p 'require(process.env.GITHUB_WORKSPACE + "/package.json").packageManager')"
           npm exec --yes --package="$PM" -- npm install --global "$PM"
       - run: npm ci --ignore-scripts
       - name: Verify fresh dependency resolution without the committed lockfile
         run: |
+          set -euo pipefail
           fresh="$(mktemp -d)"
+          trap 'rm -rf -- "$fresh"' EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
           cp package.json "$fresh/package.json"
           npm install --prefix "$fresh" --ignore-scripts
           npm ls --prefix "$fresh" undici --all
@@ -63,6 +68,7 @@ jobs:
       - name: Use the reviewed npm resolver
         working-directory: ${{ runner.temp }}
         run: |
+          set -euo pipefail
           PM="$(node -p 'require(process.env.GITHUB_WORKSPACE + "/package.json").packageManager')"
           npm exec --yes --package="$PM" -- npm install --global "$PM"
       - run: npm ci --ignore-scripts

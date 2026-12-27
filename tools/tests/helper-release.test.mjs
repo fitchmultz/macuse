@@ -96,7 +96,7 @@ function checkRequirements(args, nested) {
   }
 }
 
-/** @param {import("node:test").TestContext} t @param {{corrupt?:boolean, revision?:string, invalidInstaller?:boolean, loseRace?:boolean, cancel?:AbortController}} [options] */
+/** @param {import("node:test").TestContext} t @param {{corrupt?:boolean, revision?:string, invalidInstaller?:boolean, loseRace?:boolean, cancelAt?:string}} [options] */
 async function fixture(t, options = {}) {
   const dir = await mkdtemp(join(tmpdir(), "macuse-release-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -107,6 +107,20 @@ async function fixture(t, options = {}) {
   await writeFile(manifest, JSON.stringify(release));
   /** @type {string[]} */
   const events = [];
+  const cancel = new AbortController();
+  /** @param {string} event @param {AbortSignal | undefined} signal */
+  function started(event, signal) {
+    events.push(event);
+    if (options.cancelAt === event) {
+      cancel.abort();
+      if (event === "install") {
+        assert.equal(signal, undefined);
+        return;
+      }
+      assert.equal(signal, cancel.signal);
+      signal.throwIfAborted();
+    }
+  }
   const payload = options.corrupt === true ? "damaged" : archive;
   t.mock.method(
     platform,
@@ -114,12 +128,12 @@ async function fixture(t, options = {}) {
     async (
       /** @type {string} */ file,
       /** @type {string[]} */ args,
-      /** @type {{signal?:AbortSignal}} */ config,
+      /** @type {{signal?:AbortSignal} | undefined} */ config,
     ) => {
       const target = args.at(-1);
+      const signal = config?.signal;
       assert.ok(target !== undefined);
       if (file === "/usr/bin/curl") {
-        events.push("download");
         assert.equal(args[0], "-q");
         assert.ok(Number(args[args.indexOf("--max-time") + 1]) > 0);
         assert.ok(args.includes("--fail") && args.includes("--location"));
@@ -131,20 +145,16 @@ async function fixture(t, options = {}) {
         const zip = args[args.indexOf("--output") + 1];
         assert.ok(zip !== undefined);
         await writeFile(zip, payload);
-        if (options.cancel !== undefined) {
-          assert.equal(config.signal, options.cancel.signal);
-          options.cancel.abort();
-          config.signal.throwIfAborted();
-        }
+        started("download", signal);
       } else if (file === "/usr/bin/ditto") {
-        events.push("extract");
+        started("extract", signal);
         assert.deepEqual(args, ["-x", "-k", join(target, "MacuseHelper-arm64.zip"), target]);
         await writeApp(join(target, appName), options.revision ?? release.cdhash);
       } else if (file === "/usr/bin/codesign") {
         const nested = target.endsWith(installer);
         const installed = target === app || target === join(app, installer);
         const location = installed ? "installed" : "staged";
-        events.push(`${location} ${nested ? "installer" : "app"}`);
+        started(`${location} ${nested ? "installer" : "app"}`, signal);
         checkRequirements(args, nested);
         if (nested && options.invalidInstaller === true) {
           throw new Error("Installer signature rejected");
@@ -161,7 +171,7 @@ async function fixture(t, options = {}) {
           }
         }
       } else {
-        events.push("install");
+        started("install", signal);
         const [staged] = args;
         assert.ok(staged !== undefined);
         assert.equal(file, join(staged, installer));
@@ -177,15 +187,48 @@ async function fixture(t, options = {}) {
     home,
     manifest,
     events,
-    install: () => installReleasedHelper(home, options.cancel?.signal),
+    install: () =>
+      installReleasedHelper(home, options.cancelAt === undefined ? undefined : cancel.signal),
   };
 }
 
-nodeTest("cancelling a download removes the partial archive before returning", async (t) => {
-  const { home, events, install } = await fixture(t, { cancel: new AbortController() });
+nodeTest(
+  "cancellation stops download, extraction and verification and clears staging",
+  async (t) => {
+    for (const cancelAt of [
+      "download",
+      "extract",
+      "staged app",
+      "staged installer",
+      "installed app",
+      "installed installer",
+    ]) {
+      await t.test(cancelAt, async (s) => {
+        const { home, events, install } = await fixture(s, { cancelAt });
+        await assert.rejects(install(), { name: "AbortError" });
+        assert.ok(events.includes(cancelAt));
+        const installed = cancelAt.startsWith("installed");
+        assert.deepEqual(await readdir(home), installed ? [appName] : []);
+        assert.equal(events.includes("install"), installed);
+      });
+    }
+  },
+);
+
+nodeTest("cancellation during atomic install waits for publication before returning", async (t) => {
+  const { app, home, events, install } = await fixture(t, { cancelAt: "install" });
   await assert.rejects(install(), { name: "AbortError" });
-  assert.deepEqual(events, ["download"]);
-  assert.deepEqual(await readdir(home), []);
+  assert.equal(events.at(-1), "install");
+  assert.equal(await readFile(join(app, executable), "utf8"), release.cdhash);
+  assert.deepEqual(await readdir(home), [appName]);
+});
+
+nodeTest("cancelling verification of an existing app never starts a replacement", async (t) => {
+  const { app, events, home, install } = await fixture(t, { cancelAt: "installed installer" });
+  await writeApp(app, release.cdhash);
+  await assert.rejects(install(), { name: "AbortError" });
+  assert.deepEqual(events, ["installed app", "installed installer"]);
+  assert.deepEqual(await readdir(home), [appName]);
 });
 
 nodeTest(

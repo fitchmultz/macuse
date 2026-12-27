@@ -59,7 +59,7 @@ export const sanitizeInlineText = (value: string): string =>
   replaceControlCharacters(stripTerminalSequences(value)).trim();
 
 /** Remove terminal escape sequences and C0/C1 control characters while preserving multiline breaks. */
-export const sanitizeMultilineText = (value: string): string =>
+const sanitizeMultilineText = (value: string): string =>
   value
     .replace(/\r\n?/g, "\n")
     .split("\n")
