@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm, stat } from "node:fs/promises";
-import { createConnection } from "node:net";
+import { mkdtemp, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import { isObject } from "../../lib/guards.mjs";
+
+const exec = promisify(execFile);
+const MAX_RPC_FRAME_BYTES = 64 * 1024 * 1024;
+const ONE_MIB_CHUNK = Buffer.alloc(1024 * 1024, 0x61);
+const SIXTY_FOUR_KIB_CHUNK = Buffer.alloc(64 * 1024, 0x61);
 
 /** @param {import("node:readline").Interface} lines */
 function reader(lines) {
@@ -93,6 +99,274 @@ async function checkWindowInventory(binary) {
     for (const window of /** @type {unknown[]} */ (result.windows)) {
       checkListedWindow(window, options[index]?.includeOffSpace === true);
     }
+  }
+}
+
+/** @param {string} binary @param {string} path @param {NodeJS.ProcessEnv} [env] */
+async function startDaemon(binary, path, env) {
+  const child = spawn(binary, ["--daemon-socket", path], {
+    timeout: 15_000,
+    ...(env === undefined ? {} : { env }),
+  });
+  const exited = once(child, "exit");
+  while (
+    child.exitCode === null &&
+    child.signalCode === null &&
+    !(await stat(path).catch(() => null))
+  ) {
+    await delay(10);
+  }
+  return { child, exited };
+}
+
+/** @param {string} path */
+async function bindReplacementServer(path) {
+  await unlink(path);
+  const server = createServer((socket) => {
+    socket.end("replacement-ok\n");
+  });
+  server.listen(path);
+  await once(server, "listening");
+  const info = await stat(path);
+  return { server, ino: info.ino };
+}
+
+/** @param {string} path @param {number} expectedIno */
+async function assertReplacementReachable(path, expectedIno) {
+  const info = await stat(path);
+  assert.equal(info.ino, expectedIno, "daemon teardown unlinked or replaced another socket");
+  const probe = createConnection(path);
+  const line = createInterface({ input: probe });
+  try {
+    const next = await line[Symbol.asyncIterator]().next();
+    assert.equal(next.done, false);
+    assert.equal(next.value, "replacement-ok");
+  } finally {
+    line.close();
+    probe.destroy();
+  }
+}
+
+/** @param {import("node:stream").Writable} stream @param {Buffer} chunk */
+async function writeChunk(stream, chunk) {
+  if (stream.destroyed) {
+    return false;
+  }
+  if (!stream.write(chunk)) {
+    await new Promise((resolve) => {
+      const done = () => {
+        stream.off("drain", done);
+        stream.off("error", done);
+        stream.off("close", done);
+        resolve(undefined);
+      };
+      stream.once("drain", done);
+      stream.once("error", done);
+      stream.once("close", done);
+    });
+  }
+  return !stream.destroyed;
+}
+
+/**
+ * @param {import("node:stream").Writable} stream
+ * @param {number} totalBytes
+ * @param {Buffer} chunk
+ * @param {Buffer} [tail]
+ */
+async function writeOversized(stream, totalBytes, chunk, tail) {
+  stream.on("error", () => {
+    /* Peer may close as soon as the frame limit is exceeded. */
+  });
+  let remaining = totalBytes;
+  while (remaining > 0) {
+    const slice = remaining >= chunk.length ? chunk : chunk.subarray(0, remaining);
+    if (!(await writeChunk(stream, slice))) {
+      return;
+    }
+    remaining -= slice.length;
+  }
+  if (tail !== undefined) {
+    await writeChunk(stream, tail);
+  }
+}
+
+/** @param {string} dir */
+async function compileFlockHelper(dir) {
+  const source = join(dir, "flock-holder.swift");
+  const binary = join(dir, "flock-holder");
+  await writeFile(
+    source,
+    [
+      "import Darwin",
+      "import Foundation",
+      "guard CommandLine.arguments.count == 2 else { exit(2) }",
+      "let fd = open(CommandLine.arguments[1], O_RDONLY | O_DIRECTORY | O_CLOEXEC)",
+      "guard fd >= 0, flock(fd, LOCK_EX) == 0 else { exit(3) }",
+      'FileHandle.standardOutput.write(Data("LOCKED\\n".utf8))',
+      "_ = FileHandle.standardInput.readDataToEndOfFile()",
+      "close(fd)",
+      "",
+    ].join("\n"),
+  );
+  await exec("xcrun", ["swiftc", source, "-o", binary]);
+  return binary;
+}
+
+/** @param {string} binary */
+async function checkDaemonShutdownUnderFlock(binary) {
+  const dir = await mkdtemp("/tmp/macuse-flock-");
+  const path = join(dir, "helper.sock");
+  const { child, exited } = await startDaemon(binary, path);
+  const lockerBin = await compileFlockHelper(dir);
+  const locker = spawn(lockerBin, [dir], { stdio: ["pipe", "pipe", "pipe"] });
+  const lockerExited = once(locker, "exit");
+  /** @type {import("node:net").Server | undefined} */
+  let replacement;
+  /** @type {import("node:net").Socket | undefined} */
+  let client;
+  try {
+    const initialIno = (await stat(path)).ino;
+    client = createConnection(path);
+    const read = reader(createInterface({ input: client }));
+    await read();
+    const lockerLines = createInterface({ input: locker.stdout });
+    const lockNext = await lockerLines[Symbol.asyncIterator]().next();
+    lockerLines.close();
+    assert.equal(lockNext.done, false);
+    assert.equal(lockNext.value, "LOCKED");
+    client.write('{"id":"shut","method":"shutdown","params":{}}\n');
+    const reply = await read();
+    assert.equal(reply.id, "shut");
+    assert.equal(reply.ok, true);
+    client.destroy();
+    await delay(100);
+    assert.equal(child.exitCode, null, "daemon exited while parent directory flock was held");
+    assert.equal((await stat(path)).ino, initialIno, "daemon unlinked socket without flock");
+    const replaced = await bindReplacementServer(path);
+    replacement = replaced.server;
+    assert.notEqual(replaced.ino, initialIno);
+    locker.stdin.end();
+    assert.deepEqual(await lockerExited, [0, null]);
+    assert.deepEqual(await exited, [0, null]);
+    await assertReplacementReachable(path, replaced.ino);
+  } finally {
+    client?.destroy();
+    locker.stdin.end();
+    locker.kill();
+    await lockerExited.catch(() => null);
+    replacement?.close();
+    child.kill();
+    await exited.catch(() => null);
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/** @param {string} binary */
+async function checkDaemonSignalsAndIdleReplacement(binary) {
+  for (const mode of ["sigterm", "idle"]) {
+    const dir = await mkdtemp(`/tmp/macuse-${mode}-`);
+    const path = join(dir, "helper.sock");
+    const env = mode === "idle" ? { ...process.env, MACUSE_DAEMON_IDLE_MS: "150" } : process.env;
+    const { child, exited } = await startDaemon(binary, path, env);
+    /** @type {import("node:net").Server | undefined} */
+    let replacement;
+    /** @type {import("node:net").Socket | undefined} */
+    let client;
+    try {
+      const initialIno = (await stat(path)).ino;
+      client = createConnection(path);
+      const read = reader(createInterface({ input: client }));
+      await read();
+      const replaced = await bindReplacementServer(path);
+      replacement = replaced.server;
+      assert.notEqual(replaced.ino, initialIno);
+      if (mode === "sigterm") {
+        child.kill("SIGTERM");
+      } else {
+        client.destroy();
+      }
+      assert.deepEqual(await exited, [0, null]);
+      await assertReplacementReachable(path, replaced.ino);
+    } finally {
+      client?.destroy();
+      replacement?.close();
+      child.kill();
+      await exited.catch(() => null);
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+}
+
+/** @param {string} binary @param {boolean} delimited */
+async function checkOversizedStdioFrame(binary, delimited) {
+  const child = spawn(binary, ["--stdio"], { timeout: 10_000 });
+  const lines = createInterface({ input: child.stdout });
+  const read = reader(lines);
+  const exited = once(child, "exit");
+  try {
+    const writer = delimited
+      ? writeOversized(child.stdin, MAX_RPC_FRAME_BYTES, SIXTY_FOUR_KIB_CHUNK, Buffer.from("a\n"))
+      : writeOversized(child.stdin, MAX_RPC_FRAME_BYTES + 1, ONE_MIB_CHUNK);
+    const [response] = await Promise.all([read(), writer]);
+    assert.equal(response.ok, false);
+    assert.ok(isObject(response.error));
+    assert.equal(response.error.code, "invalid_argument");
+    assert.match(String(response.error.message), /maximum size/u);
+    assert.deepEqual(await exited, [0, null]);
+  } finally {
+    lines.close();
+    child.stdin.destroy();
+    child.kill();
+    await exited.catch(() => null);
+  }
+}
+
+/** @param {string} binary */
+async function checkOversizedDaemonFrame(binary) {
+  const dir = await mkdtemp("/tmp/macuse-frame-");
+  const path = join(dir, "helper.sock");
+  const { child, exited } = await startDaemon(binary, path);
+  const abuser = createConnection(path);
+  const peer = createConnection(path);
+  const abuserLines = createInterface({ input: abuser });
+  const peerLines = createInterface({ input: peer });
+  try {
+    const readPeer = reader(peerLines);
+    const helloNext = await abuserLines[Symbol.asyncIterator]().next();
+    assert.equal(helloNext.done, false);
+    assert.equal(isObject(JSON.parse(helloNext.value)), true);
+    await readPeer();
+    /** @type {string[]} */
+    const replies = [];
+    abuserLines.on("line", (line) => replies.push(line));
+    abuser.on("error", () => {
+      /* Expected reset or close when the daemon rejects the frame. */
+    });
+    const abuserClosed = once(abuser, "close", { signal: AbortSignal.timeout(5_000) });
+    await writeOversized(abuser, MAX_RPC_FRAME_BYTES + 1, ONE_MIB_CHUNK);
+    await abuserClosed;
+    for (const line of replies) {
+      const parsed = /** @type {unknown} */ (JSON.parse(line));
+      assert.ok(isObject(parsed) && parsed.ok === false && isObject(parsed.error));
+      assert.equal(parsed.error.code, "invalid_argument");
+      assert.match(String(parsed.error.message), /maximum size/u);
+    }
+    peer.write('{"id":"ok","method":"ping","params":{}}\n');
+    const pong = await readPeer();
+    assert.equal(pong.id, "ok");
+    assert.equal(pong.ok, true);
+    peer.write('{"id":"shut","method":"shutdown","params":{}}\n');
+    assert.equal((await readPeer()).ok, true);
+    assert.deepEqual(await exited, [0, null]);
+  } finally {
+    abuserLines.close();
+    peerLines.close();
+    abuser.destroy();
+    peer.destroy();
+    child.kill();
+    await exited.catch(() => null);
+    await rm(dir, { recursive: true, force: true });
   }
 }
 
@@ -437,4 +711,9 @@ export async function checkStdio(binary) {
   }
   await checkWindowInventory(binary);
   await checkDaemon(binary);
+  await checkDaemonShutdownUnderFlock(binary);
+  await checkDaemonSignalsAndIdleReplacement(binary);
+  await checkOversizedStdioFrame(binary, false);
+  await checkOversizedStdioFrame(binary, true);
+  await checkOversizedDaemonFrame(binary);
 }

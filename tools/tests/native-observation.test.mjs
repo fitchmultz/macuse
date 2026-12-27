@@ -99,5 +99,6 @@ nodeTest(
       /Passed offline walk budgets, truncation reasons, and waitMatch deadline checks/u,
     );
     assert.match(stdout, /Passed offline timed-out AX diff checks/u);
+    assert.match(stdout, /Passed shortcut post-exit pipe drain with open descendant/u);
   },
 );

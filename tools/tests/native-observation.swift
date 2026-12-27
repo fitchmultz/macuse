@@ -12,6 +12,7 @@ import Carbon.HIToolbox
     try await checkInputRouting()
     try await checkBackgroundDrags()
     try await checkShortcutCancellation()
+    try await checkShortcutPostExitPipeDrain()
     checkDisplayRects()
     try checkWindowTiles()
     checkWindowVisibility()
@@ -1608,6 +1609,46 @@ import Carbon.HIToolbox
       precondition(!child.isRunning && child.terminationStatus == SIGKILL)
       precondition(kill(child.processIdentifier, 0) == -1 && errno == ESRCH)
     }
+  }
+
+  private static func checkShortcutPostExitPipeDrain() async throws {
+    let pidFile = FileManager.default.temporaryDirectory
+      .appendingPathComponent("macuse-descendant-\(UUID().uuidString).pid")
+    var descendantPid: pid_t?
+    defer {
+      if let pid = descendantPid
+        ?? (try? String(contentsOf: pidFile, encoding: .utf8))
+        .flatMap({ pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) })
+      {
+        kill(pid, SIGKILL)
+      }
+      try? FileManager.default.removeItem(at: pidFile)
+    }
+    let child = Process()
+    child.executableURL = URL(fileURLWithPath: "/bin/sh")
+    child.arguments = [
+      "-c",
+      #"printf 'buffered-out\n'; printf 'buffered-err\n' >&2; /bin/sleep 10 & echo $! > "$1"; exit 0"#,
+      "test",
+      pidFile.path,
+    ]
+    let clock = ContinuousClock()
+    let started = clock.now
+    let result = try await Shortcut.execute(child, stage: nil)
+    let elapsed = clock.now - started
+    let pidText = try String(contentsOf: pidFile, encoding: .utf8)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let pid = pid_t(pidText)
+    descendantPid = pid
+    precondition(pid != nil, "Missing background descendant PID")
+    if let pid {
+      precondition(kill(pid, 0) == 0, "Descendant exited before post-exit drain finished")
+    }
+    precondition(elapsed < .seconds(2), "Shortcut hung waiting for open descendant pipes: \(elapsed)")
+    precondition(result["exitStatus"] as? Int32 == 0)
+    precondition(result["stdout"] as? String == "buffered-out\n")
+    precondition(result["stderr"] as? String == "buffered-err\n")
+    print("Passed shortcut post-exit pipe drain with open descendant")
   }
 
   private static func printObserveOptionKeys() throws {
