@@ -650,22 +650,6 @@ function parseTabId(tabId) {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
-/** @type {boolean | undefined} */
-let enabled;
-chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && changes.enabled !== undefined) {
-    enabled = changes.enabled.newValue !== false;
-  }
-});
-
-async function seedEnabled() {
-  const state = await chrome.storage.local.get("enabled");
-  // A newer change can arrive while the startup read is in flight.
-  enabled ??= state.enabled !== false;
-}
-
-const initialSettings = seedEnabled().catch(() => undefined);
-
 /** @param {Record<string,unknown>} message */
 async function respond({ step, tabId }) {
   const browser = currentBrowser();
@@ -673,11 +657,7 @@ async function respond({ step, tabId }) {
   if (isTabList && typeof step.browser === "string" && step.browser !== browser) {
     return { browser, skipped: true };
   }
-  await initialSettings;
-  if (enabled === undefined) {
-    await seedEnabled();
-  }
-  if (enabled === false) {
+  if ((await chrome.storage.local.get("enabled")).enabled === false) {
     return failure(
       "permission_denied",
       "Macuse is paused in this profile. Open the Macuse popup and turn on “Allow Macuse in this profile”.",

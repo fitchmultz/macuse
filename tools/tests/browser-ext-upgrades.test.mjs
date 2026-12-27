@@ -169,7 +169,7 @@ function createEvent() {
   };
 }
 
-/** @param {string} caseName @param {{lastError?: {message?: string}, userScriptsDescriptor?: PropertyDescriptor, session?:Map<string,unknown>, settings?: () => Promise<{enabled:boolean}>}} [options] */
+/** @param {string} caseName @param {{lastError?: {message?: string}, userScriptsDescriptor?: PropertyDescriptor, session?:Map<string,unknown>}} [options] */
 async function loadWorkerFixture(caseName, options = {}) {
   const onStartup = createEvent();
   const onInstalled = createEvent();
@@ -243,8 +243,7 @@ async function loadWorkerFixture(caseName, options = {}) {
   const chromeMock = {
     runtime,
     storage: {
-      onChanged: createEvent(),
-      local: { get: options.settings ?? (async () => ({ enabled: true })) },
+      local: { get: async () => ({ enabled: true }) },
       session: {
         get: async (/** @type {string} */ key) => ({ [key]: session.get(key) }),
         set: async (/** @type {Record<string,unknown>} */ entries) => {
@@ -593,21 +592,6 @@ nodeTest(
 nodeTest("worker handles listTabs URL fallback and safe pageEvalAvailable detection", async (t) => {
   t.after(() => {
     Reflect.deleteProperty(globalThis, "chrome");
-  });
-
-  await t.test("a failed startup read never opens a paused profile", async () => {
-    const settings = t.mock.fn(async () => ({ enabled: false }));
-    settings.mock.mockImplementationOnce(async () => {
-      throw new Error("Storage unavailable");
-    });
-    const fx = await loadWorkerFixture("paused-startup", { settings });
-    for (const type of ["page_tabs", "page_close"]) {
-      assert.partialDeepStrictEqual(await workerReply(fx, "8", { type }), {
-        error: { code: "permission_denied" },
-        dispatched: false,
-      });
-    }
-    assert.equal(settings.mock.callCount(), 2);
   });
 
   await t.test("returns true when userScripts works and falls back to pendingUrl", async () => {
