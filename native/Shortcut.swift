@@ -6,7 +6,6 @@ enum Shortcut {
   private static let lifecycle = DispatchQueue(label: "com.fitchmultz.macuse.shortcut")
   private static let postExitDrainGraceMs = 250
   private static var active: (Process, StagedArtifact?, ExitWaiter)?
-  private static var shuttingDown = false
 
   // Process.waitUntilExit() pumps RunLoop.current and can hang after isRunning becomes false.
   private final class ExitWaiter: @unchecked Sendable {
@@ -47,18 +46,14 @@ enum Shortcut {
   }
 
   static func terminateAndExit() -> Never {
-    let current = lifecycle.sync { () -> (Process, StagedArtifact?, ExitWaiter)? in
-      shuttingDown = true
-      guard let taken = active else { return nil }
-      active = nil
-      if taken.0.isRunning { kill(taken.0.processIdentifier, SIGKILL) }
-      return taken
+    lifecycle.sync {
+      if let (child, stage, exitWaiter) = active {
+        if child.isRunning { kill(child.processIdentifier, SIGKILL) }
+        exitWaiter.waitSync()
+        stage?.clean()
+      }
+      exit(0)
     }
-    if let (_, stage, exitWaiter) = current {
-      exitWaiter.waitSync()
-      lifecycle.sync { stage?.clean() }
-    }
-    exit(0)
   }
 
   private static func setNonBlocking(_ handle: FileHandle) throws {
@@ -169,9 +164,6 @@ enum Shortcut {
       defer {
         try? stdout.fileHandleForWriting.close()
         try? stderr.fileHandleForWriting.close()
-      }
-      guard !shuttingDown else {
-        throw RPCError(.actionFailed, "Helper is shutting down.")
       }
       try Task.checkCancellation()
       try setNonBlocking(stdout.fileHandleForReading)
