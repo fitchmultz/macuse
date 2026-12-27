@@ -276,6 +276,12 @@ private let actionChanges =
   var keyboardRecipient = KeyboardRecipient()
   var pendingFocusCheck:
     (stepIndex: Int, pid: pid_t?, before: FocusState, revision: UInt64, deadline: ContinuousClock.Instant)?
+  func applyFocusUpdate(_ sampled: FocusState, toStep index: Int, before: FocusState) {
+    let change = before.change(to: sampled)
+    steps[index]["focusAfter"] = sampled.json
+    steps[index]["focusChanged"] = nullable(change.any)
+    steps[index]["userFocusChanged"] = nullable(change.user)
+  }
   @MainActor func awaitPendingFocus(
     pid: pid_t?, before: FocusState, revision startRevision: UInt64,
     deadline end: ContinuousClock.Instant
@@ -294,6 +300,19 @@ private let actionChanges =
       if before.change(to: sampled).user == true { break }
     }
     return latest
+  }
+  @MainActor func flushPendingFocus() async {
+    guard let pending = pendingFocusCheck, focus.change?.user != true,
+      let delayed = try? await awaitPendingFocus(
+        pid: pending.pid, before: pending.before, revision: pending.revision,
+        deadline: pending.deadline)
+    else { return }
+    // A background event can activate its recipient shortly after postToPid returns.
+    // Waiting at most once at batch exit avoids stalling every step in a multi-step batch.
+    _ = focus.record(nil, delayed)
+    if pending.stepIndex == steps.count - 1 {
+      applyFocusUpdate(delayed, toStep: pending.stepIndex, before: pending.before)
+    }
   }
   for ((kind, input), liveRef) in zip(typedActions, liveRefs) {
     var action = input
@@ -441,15 +460,13 @@ private let actionChanges =
       let e = errorFor(error)
       let step = e.stepFailure(sent: dispatch.sent || details["dispatched"] as? Bool == true)
       // A cancelled focus lookup must not replace the action's error or dispatch evidence.
-      var after = try? await sampleFocus(pid)
-      if isPendingBackgroundInput(sent: step.dispatched, after: after), let before, let rev = focusRev,
-        let delayed = try? await awaitPendingFocus(
-          pid: pid, before: before, revision: rev,
-          deadline: ContinuousClock.now + .milliseconds(40))
-      {
-        after = delayed
-      }
+      let after = try? await sampleFocus(pid)
       let change = after.flatMap { focus.record(before, $0) }
+      if isPendingBackgroundInput(sent: step.dispatched, after: after), let before, let rev = focusRev {
+        pendingFocusCheck = (
+          steps.count, pid, before, rev, ContinuousClock.now + .milliseconds(40)
+        )
+      }
       var failure: Object = [
         "type": kind, "status": step.status, "dispatched": step.dispatched, "error": e.json,
         "focusBefore": nullable(before?.json), "focusAfter": nullable(after?.json),
@@ -458,6 +475,7 @@ private let actionChanges =
       failure.merge(details) { existing, _ in existing }
       dispatched = dispatched || step.dispatched
       steps.append(failure)
+      await flushPendingFocus()
       var result = report(completed: steps.count - 1).merging([
         "isError": true, "error": e.json, "summary": e.message,
       ]) { a, _ in a }
@@ -525,21 +543,14 @@ private let actionChanges =
     // The app may take focus after dispatch, even if the follow-up observation failed.
     if let after = try? await sampleFocus(focus.last?.target) {
       _ = focus.record(nil, after)
+      if let pending = pendingFocusCheck, pending.stepIndex == steps.count - 1,
+        pending.before.change(to: after).user == true
+      {
+        applyFocusUpdate(after, toStep: pending.stepIndex, before: pending.before)
+      }
     }
-  } else if let pending = pendingFocusCheck, focus.change?.user != true,
-    let delayed = try? await awaitPendingFocus(
-      pid: pending.pid, before: pending.before, revision: pending.revision,
-      deadline: pending.deadline)
-  {
-    // A background event can activate its recipient shortly after postToPid returns.
-    // Waiting at most once at batch end avoids stalling every step in a multi-step batch.
-    _ = focus.record(nil, delayed)
-    if pending.stepIndex == steps.count - 1 {
-      let change = pending.before.change(to: delayed)
-      steps[pending.stepIndex]["focusAfter"] = delayed.json
-      steps[pending.stepIndex]["focusChanged"] = nullable(change.any)
-      steps[pending.stepIndex]["userFocusChanged"] = nullable(change.user)
-    }
+  } else {
+    await flushPendingFocus()
   }
   return report(completed: steps.count).merging(result) { a, _ in a }
 }
