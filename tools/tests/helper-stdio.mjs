@@ -321,7 +321,9 @@ async function checkDaemonShutdownUnderFlock(binary) {
     const lockerBin = await compileFlockHelper(dir);
     ({ child, exited, socket: client } = await startDaemon(binary, path));
     locker = spawn(lockerBin, [dir], { stdio: ["pipe", "pipe", "pipe"] });
-    lockerExited = once(locker, "exit");
+    const waitLocker = once(locker, "exit");
+    lockerExited = waitLocker;
+    const lockerExit = waitLocker.catch((/** @type {unknown} */ error) => error);
     const initialIno = (await stat(path)).ino;
     const read = reader(createInterface({ input: client }));
     await read();
@@ -342,7 +344,7 @@ async function checkDaemonShutdownUnderFlock(binary) {
     replacement = replaced.server;
     assert.notEqual(replaced.ino, initialIno);
     locker.stdin.end();
-    assert.deepEqual(await lockerExited, [0, null]);
+    assert.deepEqual(await lockerExit, [0, null]);
     assert.deepEqual(await exited, [0, null]);
     await assertReplacementReachable(path, replaced.ino);
   } finally {
