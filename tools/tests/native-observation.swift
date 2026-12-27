@@ -1536,6 +1536,10 @@ import Carbon.HIToolbox
     } catch is CancellationError {}
     precondition(dispatch.sent && dispatch.postedBackgroundInput)
     check(events, presses + releases)
+    for (earlier, later) in zip(events, events.dropFirst()) {
+      precondition(earlier.timestamp <= later.timestamp, "Chord timestamps must be non-decreasing")
+    }
+    precondition(events.last!.timestamp >= events.first!.timestamp)
 
     // Session delivery must preserve the fields Quartz supplied, including a nonzero source PID.
     let fields: [CGEventField] = [.eventSourceUnixProcessID, .eventTargetUnixProcessID, windowField]
@@ -1728,6 +1732,26 @@ import Carbon.HIToolbox
           precondition(posted.last?.getIntegerValueField(.mouseEventClickState) == 2)
         }
       }
+    }
+    // Recheck session visibility after FreeRDP's 16 ms motion primer before pressing.
+    let occluder = CGEntry(
+      id: 99, pid: window.pid - 1, frame: frame, layer: 0, zOrder: 0, onScreen: true, name: nil)
+    var obscured = false
+    var postedAfterMove = [CGEventType]()
+    let obscuredDispatch = ActionDispatch()
+    do {
+      _ = try await pointer(
+        "click", ["delivery": "session", "allowFocus": true, "x": 5, "y": 8], obscuredDispatch,
+        dragHit: { _ in obscured ? occluder : hit }, window: window, fromRef: nil, toRef: nil,
+        frameOf: { _ in frame }, raiseWindow: { _, _ in }, isFreeRDPSDL3: { _ in true },
+        post: { event, _ in
+          postedAfterMove.append(event.type)
+          if event.type == .mouseMoved { obscured = true }
+        })
+      preconditionFailure("Click continued after target became obscured during motion settle")
+    } catch let error as RPCError {
+      precondition(error.code == .targetChanged && obscuredDispatch.sent)
+      precondition(postedAfterMove == [.mouseMoved])
     }
   }
 

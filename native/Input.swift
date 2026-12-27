@@ -1347,6 +1347,7 @@ private func stampTarget(_ event: CGEvent, pid: pid_t, windowId: CGWindowID?) {
   }
 
   private func emit(_ event: CGEvent) {
+    event.timestamp = DispatchTime.now().uptimeNanoseconds
     if let pid { stampTarget(event, pid: pid, windowId: windowId) }
     post(event, pid)
   }
@@ -1985,6 +1986,13 @@ private func pointerPoint(
     try dispatch.checkBeforeInput()
     send(try mouse(.mouseMoved, from, 0), at: from)
     try await delay(ms: motionSettleMs)
+    if let window,
+      !sessionPointVisible(
+        from, in: window, windows: CGEntry.inventory(onlyOnScreen: true), hitWindow: dragHit)
+        || frameOf(window.el) != window.frame
+    {
+      throw RPCError(.targetChanged, "Target window moved or became obscured at the pointer point.")
+    }
   }
   if action == "mouse_down" || action == "mouse_up" {
     try await preparePointer()
