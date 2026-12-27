@@ -101,7 +101,7 @@ const mac = { skip: process.platform !== "darwin" };
  */
 
 /** @param {ReturnType<PiApiMock["getAllTools"]>} [availableTools] */
-export function extensionFixture(availableTools = []) {
+function extensionFixture(availableTools = []) {
   /** @type {string[]} */
   let active = [];
   /** @type {Map<string, RegisteredToolMock>} */

@@ -16,6 +16,19 @@ import { tools } from "../../lib/tools.mjs";
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const externalSchemes = /^(?:https?:|mailto:|tel:|data:)/iu;
 
+nodeTest("the Pi host probe rejects a non-string package version before loading the host", (t) => {
+  const dir = mkdtempSync(resolve(tmpdir(), "macuse-invalid-host-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(resolve(dir, "package.json"), JSON.stringify({ version: 42 }));
+  assert.throws(
+    () =>
+      execFileSync(process.execPath, [resolve(repoRoot, "tools/validate-pi-host.mjs"), dir], {
+        stdio: "pipe",
+      }),
+    /Host package\.json version must be a string/u,
+  );
+});
+
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 function isRecord(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);

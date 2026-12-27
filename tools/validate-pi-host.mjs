@@ -210,6 +210,11 @@ const root =
   process.argv[2] !== undefined && process.argv[2] !== ""
     ? resolve(process.argv[2])
     : dirname(findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url) ?? "");
+const hostPackage = /** @type {unknown} */ (
+  JSON.parse(await readFile(join(root, "package.json"), "utf8"))
+);
+assert.ok(isRecord(hostPackage), "Host package.json must be an object");
+assert.ok(typeof hostPackage.version === "string", "Host package.json version must be a string");
 process.env.PI_PACKAGE_DIR = root;
 const ai = dirname(
   findPackageJSON("@earendil-works/pi-ai", pathToFileURL(join(root, "package.json")).href) ?? "",
@@ -704,10 +709,6 @@ try {
     requests.at(-1),
     "A post-handler retain-none draft cannot restore old images",
   );
-  const hostPackage = /** @type {unknown} */ (
-    JSON.parse(await readFile(join(root, "package.json"), "utf8"))
-  );
-  assert.ok(isRecord(hostPackage), "Host package.json must be an object");
   console.log(
     JSON.stringify({
       host: root,

@@ -661,7 +661,7 @@ async function extrasIdentity(session) {
   return { desktopItems: records(desktop.elements).length, identicalStatusItems: 2 };
 }
 /** @param {number} pid */
-export function assertExited(pid) {
+function assertExited(pid) {
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, `PID ${pid} did not exit`);
 }
 
