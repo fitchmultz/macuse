@@ -274,6 +274,27 @@ private let actionChanges =
     ]
   }
   var keyboardRecipient = KeyboardRecipient()
+  var pendingFocusCheck:
+    (stepIndex: Int, pid: pid_t?, before: FocusState, revision: UInt64, deadline: ContinuousClock.Instant)?
+  @MainActor func awaitPendingFocus(
+    pid: pid_t?, before: FocusState, revision startRevision: UInt64,
+    deadline end: ContinuousClock.Instant
+  ) async throws -> FocusState? {
+    guard let focusWake else { return nil }
+    var revision = startRevision
+    let requestDeadline = browserScanDeadline(from: requestDeadline)
+    let deadline = min(requestDeadline ?? end, end)
+    var latest: FocusState?
+    while !Task.isCancelled && ContinuousClock.now < deadline {
+      do { try await focusWake.wait(after: revision, until: deadline) }
+      catch is CancellationError { break }
+      revision = focusWake.revision
+      let sampled = try await sampleFocus(pid)
+      latest = sampled
+      if before.change(to: sampled).user == true { break }
+    }
+    return latest
+  }
   for ((kind, input), liveRef) in zip(typedActions, liveRefs) {
     var action = input
     try Task.checkCancellation()
@@ -283,25 +304,12 @@ private let actionChanges =
     var before: FocusState?
     var details: Object = [:]
     var focusRev: UInt64?
-    @MainActor func afterInput(sent: Bool) async throws -> FocusState {
-      var after = try await sampleFocus(pid)
-      guard sent, let focusWake, var revision = focusRev, let before, before.pid != pid,
+    func isPendingBackgroundInput(sent: Bool, after: FocusState?) -> Bool {
+      guard sent, focusWake != nil, focusRev != nil, let before, let after, before.pid != pid,
         details["method"] == nil,
-        details["delivery"] as? String == "background" || dispatch.postedBackgroundInput,
-        before.change(to: after).user != true
-      else { return after }
-      // A background event can activate its recipient after postToPid returns.
-      let end = ContinuousClock.now + .milliseconds(40)
-      let requestDeadline = browserScanDeadline(from: requestDeadline)
-      let deadline = min(requestDeadline ?? end, end)
-      while !Task.isCancelled && ContinuousClock.now < deadline {
-        do { try await focusWake.wait(after: revision, until: deadline) }
-        catch is CancellationError { break }
-        revision = focusWake.revision
-        after = try await sampleFocus(pid)
-        if before.change(to: after).user == true { break }
-      }
-      return after
+        details["delivery"] as? String == "background" || dispatch.postedBackgroundInput
+      else { return false }
+      return before.change(to: after).user != true
     }
     do {
       if !launches.isEmpty, kind != "launch_app", action["windowId"] == nil {
@@ -415,8 +423,13 @@ private let actionChanges =
         }
       }
       let sent = dispatch.sent || details["dispatched"] as? Bool == true
-      let after = try await afterInput(sent: sent)
+      let after = try await sampleFocus(pid)
       let change = focus.record(before, after)
+      if isPendingBackgroundInput(sent: sent, after: after), let before, let rev = focusRev {
+        pendingFocusCheck = (
+          steps.count, pid, before, rev, ContinuousClock.now + .milliseconds(40)
+        )
+      }
       dispatched = dispatched || sent
       steps.append(
         details.merging([
@@ -428,7 +441,14 @@ private let actionChanges =
       let e = errorFor(error)
       let step = e.stepFailure(sent: dispatch.sent || details["dispatched"] as? Bool == true)
       // A cancelled focus lookup must not replace the action's error or dispatch evidence.
-      let after = try? await afterInput(sent: step.dispatched)
+      var after = try? await sampleFocus(pid)
+      if isPendingBackgroundInput(sent: step.dispatched, after: after), let before, let rev = focusRev,
+        let delayed = try? await awaitPendingFocus(
+          pid: pid, before: before, revision: rev,
+          deadline: ContinuousClock.now + .milliseconds(40))
+      {
+        after = delayed
+      }
       let change = after.flatMap { focus.record(before, $0) }
       var failure: Object = [
         "type": kind, "status": step.status, "dispatched": step.dispatched, "error": e.json,
@@ -505,6 +525,20 @@ private let actionChanges =
     // The app may take focus after dispatch, even if the follow-up observation failed.
     if let after = try? await sampleFocus(focus.last?.target) {
       _ = focus.record(nil, after)
+    }
+  } else if let pending = pendingFocusCheck, focus.change?.user != true,
+    let delayed = try? await awaitPendingFocus(
+      pid: pending.pid, before: pending.before, revision: pending.revision,
+      deadline: pending.deadline)
+  {
+    // A background event can activate its recipient shortly after postToPid returns.
+    // Waiting at most once at batch end avoids stalling every step in a multi-step batch.
+    _ = focus.record(nil, delayed)
+    if pending.stepIndex == steps.count - 1 {
+      let change = pending.before.change(to: delayed)
+      steps[pending.stepIndex]["focusAfter"] = delayed.json
+      steps[pending.stepIndex]["focusChanged"] = nullable(change.any)
+      steps[pending.stepIndex]["userFocusChanged"] = nullable(change.user)
     }
   }
   return report(completed: steps.count).merging(result) { a, _ in a }
