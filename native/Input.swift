@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import IOKit.hidsystem
+import MachO
 import OSAKit
 
 struct FocusChange: Equatable {
@@ -147,6 +148,8 @@ struct KeyboardRecipient {
 
 final class ActionDispatch {
   var sent = false
+  // An interrupted chord or drag can throw before returning its delivery details.
+  var postedBackgroundInput = false
   var liveDeadline: ContinuousClock.Instant?
 
   func beginLiveLookup(
@@ -1057,7 +1060,7 @@ func remoteViewDescription(role: String?, pid: pid_t) -> String {
     throw RPCError(.unsupportedAction, "Unsupported surface action \(kind).")
   }
 }
-private func modifiers(_ p: Object) throws -> NSEvent.ModifierFlags {
+private func inputModifiers(_ p: Object) throws -> NSEvent.ModifierFlags {
   var flags: NSEvent.ModifierFlags = []
   for name in try p.strings("modifiers") {
     switch name.lowercased() {
@@ -1090,11 +1093,31 @@ private let namedKeys: [String: Int] = [
   "command": kVK_Command, "cmd": kVK_Command, "shift": kVK_Shift, "option": kVK_Option,
   "alt": kVK_Option, "ctrl": kVK_Control, "control": kVK_Control,
 ]
-private let modifierKeys: [(Int, NSEvent.ModifierFlags)] = [
-  (kVK_Command, .command), (kVK_Option, .option), (kVK_Control, .control),
-  (kVK_Shift, .shift), (kVK_Function, .function), (kVK_CapsLock, .capsLock),
-  (kVK_RightCommand, .command), (kVK_RightOption, .option),
-  (kVK_RightControl, .control), (kVK_RightShift, .shift),
+private struct ModifierKey {
+  let code: CGKeyCode
+  let flag: NSEvent.ModifierFlags
+  let deviceMask: UInt64
+  var eventFlag: CGEventFlags { CGEventFlags(rawValue: UInt64(flag.rawValue) | deviceMask) }
+
+  init(_ code: Int, _ flag: NSEvent.ModifierFlags, _ deviceMask: Int32 = 0) {
+    self.code = CGKeyCode(code)
+    self.flag = flag
+    self.deviceMask = UInt64(deviceMask)
+  }
+}
+
+// The first entry for each flag is the side used for an unspecified modifier.
+private let modifierKeys = [
+  ModifierKey(kVK_Command, .command, NX_DEVICELCMDKEYMASK),
+  ModifierKey(kVK_Option, .option, NX_DEVICELALTKEYMASK),
+  ModifierKey(kVK_Control, .control, NX_DEVICELCTLKEYMASK),
+  ModifierKey(kVK_Shift, .shift, NX_DEVICELSHIFTKEYMASK),
+  ModifierKey(kVK_Function, .function),
+  ModifierKey(kVK_CapsLock, .capsLock),
+  ModifierKey(kVK_RightCommand, .command, NX_DEVICERCMDKEYMASK),
+  ModifierKey(kVK_RightOption, .option, NX_DEVICERALTKEYMASK),
+  ModifierKey(kVK_RightControl, .control, NX_DEVICERCTLKEYMASK),
+  ModifierKey(kVK_RightShift, .shift, NX_DEVICERSHIFTKEYMASK),
 ]
 private let systemKeys: [String: Int32] = [
   "volume_up": NX_KEYTYPE_SOUND_UP, "volume_down": NX_KEYTYPE_SOUND_DOWN,
@@ -1122,6 +1145,59 @@ private func typingKeyCode(_ character: Character) -> CGKeyCode? {
   case "\n", "\r", "\r\n": CGKeyCode(kVK_Return)
   case "\t": CGKeyCode(kVK_Tab)
   default: nil
+  }
+}
+
+struct KeyboardLayoutEntry: Equatable {
+  let keyCode: CGKeyCode
+  let modifiers: NSEvent.ModifierFlags
+}
+
+// Keypad events depend on the remote Num Lock state and can shadow shifted main-row keys.
+private let keypadCodes: Set<Int> = [
+  kVK_ANSI_KeypadDecimal, kVK_ANSI_KeypadMultiply, kVK_ANSI_KeypadPlus, kVK_ANSI_KeypadClear,
+  kVK_ANSI_KeypadDivide, kVK_ANSI_KeypadEnter, kVK_ANSI_KeypadMinus, kVK_ANSI_KeypadEquals,
+  kVK_ANSI_Keypad0, kVK_ANSI_Keypad1, kVK_ANSI_Keypad2, kVK_ANSI_Keypad3, kVK_ANSI_Keypad4,
+  kVK_ANSI_Keypad5, kVK_ANSI_Keypad6, kVK_ANSI_Keypad7, kVK_ANSI_Keypad8, kVK_ANSI_Keypad9,
+]
+
+@MainActor func activeKeyboardLayoutMap() -> [Character: KeyboardLayoutEntry] {
+  guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() else { return [:] }
+  let data: Data? = withExtendedLifetime(source) {
+    guard let property = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+    let layout = Unmanaged<CFData>.fromOpaque(property).takeUnretainedValue()
+    guard let bytes = CFDataGetBytePtr(layout) else { return nil }
+    return Data(bytes: bytes, count: CFDataGetLength(layout))
+  }
+  guard let data else { return [:] }
+  return data.withUnsafeBytes { bytes in
+    guard let base = bytes.baseAddress, bytes.count >= MemoryLayout<UCKeyboardLayout>.stride,
+      Int(bitPattern: base).isMultiple(of: MemoryLayout<UCKeyboardLayout>.alignment)
+    else { return [:] }
+    return base.withMemoryRebound(to: UCKeyboardLayout.self, capacity: 1) { layout in
+      let keyboardType = UInt32(LMGetKbdType())
+      var map = [Character: KeyboardLayoutEntry]()
+      var buffer = [UniChar](repeating: 0, count: 255)
+      for (flags, carbon): (NSEvent.ModifierFlags, Int) in [
+        ([], 0), (.shift, shiftKey), (.option, optionKey), ([.shift, .option], shiftKey | optionKey),
+      ] {
+        for code: CGKeyCode in 0..<128 where !keypadCodes.contains(Int(code))
+          && !modifierKeys.contains(where: { $0.code == code }) {
+          var deadKey: UInt32 = 0
+          var length = 0
+          let status = UCKeyTranslate(
+            layout, code, UInt16(kUCKeyActionDown), UInt32(carbon >> 8) & 0xff, keyboardType, 0,
+            &deadKey, buffer.count, &length, &buffer)
+          guard status == noErr, deadKey == 0, length > 0, length <= buffer.count else { continue }
+          let string = String(decoding: buffer.prefix(length), as: UTF16.self)
+          guard string.count == 1, let character = string.first, map[character] == nil,
+            string.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7f })
+          else { continue }
+          map[character] = KeyboardLayoutEntry(keyCode: code, modifiers: flags)
+        }
+      }
+      return map
+    }
   }
 }
 
@@ -1168,6 +1244,7 @@ private enum KeyboardInput {
   case type(String)
   case paste(String, format: String, preserve: Bool)
   case key(CGKeyCode, NSEvent.ModifierFlags, Int)
+  case modifiers(NSEvent.ModifierFlags, Int)
   case system(Int32, NSEvent.ModifierFlags, Int)
 
   init(_ kind: String, _ p: Object) throws {
@@ -1182,15 +1259,15 @@ private enum KeyboardInput {
     default:
       let duration = try p.int("durationMs", 0)
       guard duration >= 0 else { throw RPCError(.invalidArgument, "Negative key duration.") }
-      let flags = try modifiers(p)
+      let flags = try inputModifiers(p)
       if p["keyCode"] != nil {
         self = .key(try p.integer("keyCode"), flags, duration)
       } else if let system = systemKeyCode(p) {
         self = .system(system, flags, duration)
       } else if p["key"] != nil {
         self = .key(try keyCode(p.string("key")), flags, duration)
-      } else if let modifier = modifierKeys.first(where: { flags.contains($0.1) }) {
-        self = .key(CGKeyCode(modifier.0), flags, duration)
+      } else if !flags.isEmpty {
+        self = .modifiers(flags, duration)
       } else {
         throw RPCError(.invalidArgument, "Expected key, keyCode, or modifiers.")
       }
@@ -1198,49 +1275,104 @@ private enum KeyboardInput {
   }
 }
 
-func keyboardEvents(
-  _ code: CGKeyCode, flags: NSEvent.ModifierFlags, text: Character? = nil
-) throws -> (down: CGEvent, up: CGEvent) {
-  guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
-    let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
-  else { throw RPCError(.actionFailed, "Cannot construct key event.") }
-  let modifier = modifierKeys.first { $0.0 == Int(code) }?.1 ?? []
-  if !modifier.isEmpty {
-    down.type = .flagsChanged
-    up.type = .flagsChanged
-  }
-  down.flags = CGEventFlags(rawValue: UInt64(flags.union(modifier).rawValue))
-  up.flags = CGEventFlags(rawValue: UInt64(flags.subtracting(modifier).rawValue))
-  if let text {
-    let units = Array(text.utf16)
-    down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-    up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-  }
-  return (down, up)
+struct KeyboardChord {
+  let source: CGEventSource?
+  let press: [CGEvent]
+  let release: [CGEvent]
 }
 
-@MainActor private struct KeyboardTarget {
+func keyboardChord(
+  keyCode: CGKeyCode?, flags: NSEvent.ModifierFlags, text: Character? = nil, source: CGEventSource? = nil
+) throws -> KeyboardChord {
+  guard let source = source ?? CGEventSource(stateID: .privateState) else {
+    throw RPCError(.actionFailed, "Cannot construct keyboard event source.")
+  }
+  var press = [CGEvent](), release = [CGEvent]()
+  var held = CGEventFlags()
+  func event(_ code: CGKeyCode, down: Bool, modifier: Bool) throws -> CGEvent {
+    guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else {
+      throw RPCError(.actionFailed, "Cannot construct key event.")
+    }
+    if modifier {
+      event.type = .flagsChanged
+    } else if let text {
+      let units = Array(text.utf16)
+      event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+    }
+    event.flags = held
+    return event
+  }
+  func hold(_ key: ModifierKey) throws {
+    // Before pressing this key, held is exactly the state to restore when releasing it.
+    release.append(try event(key.code, down: false, modifier: true))
+    held.formUnion(key.eventFlag)
+    press.append(try event(key.code, down: true, modifier: true))
+  }
+  let primary = modifierKeys.first { $0.code == keyCode }
+  var remaining = flags.subtracting(primary?.flag ?? [])
+  for key in modifierKeys where remaining.remove(key.flag) != nil {
+    try hold(key)
+  }
+  if let primary {
+    try hold(primary)
+  } else if let keyCode {
+    press.append(try event(keyCode, down: true, modifier: false))
+    release.append(try event(keyCode, down: false, modifier: false))
+  }
+  return KeyboardChord(source: source, press: press, release: release.reversed())
+}
+
+private func stampTarget(_ event: CGEvent, pid: pid_t, windowId: CGWindowID?) {
+  event.setIntegerValueField(.eventSourceUnixProcessID, value: Int64(getpid()))
+  event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+  if let windowId, let windowField = CGEventField(rawValue: 51) {
+    event.setIntegerValueField(windowField, value: Int64(windowId))
+  }
+}
+
+@MainActor struct KeyboardTarget {
   let pid: pid_t?
+  let windowId: CGWindowID?
+  let post: (CGEvent, pid_t?) -> Void
   let checkFocus: () throws -> Void
 
-  func send(
-    _ down: CGEvent, _ up: CGEvent, _ dispatch: ActionDispatch, duration: Int
-  ) async throws {
+  init(
+    pid: pid_t?, windowId: CGWindowID?, post: @escaping (CGEvent, pid_t?) -> Void = postInput,
+    checkFocus: @escaping () throws -> Void
+  ) {
+    self.pid = pid
+    self.windowId = windowId
+    self.post = post
+    self.checkFocus = checkFocus
+  }
+
+  private func emit(_ event: CGEvent) {
+    event.timestamp = DispatchTime.now().uptimeNanoseconds
+    if let pid { stampTarget(event, pid: pid, windowId: windowId) }
+    post(event, pid)
+  }
+
+  func send(_ chord: KeyboardChord, _ dispatch: ActionDispatch, duration: Int) async throws {
     try checkFocus()
     try dispatch.checkBeforeInput()
     dispatch.sent = true
-    postInput(down, to: pid)
-    // Always release a pressed key, even on cancellation or if focus moves.
-    defer { postInput(up, to: pid) }
+    if pid != nil { dispatch.postedBackgroundInput = true }
+    for event in chord.press { emit(event) }
+    // Always unwind the entire chord, even on cancellation or if focus moves.
+    defer {
+      withExtendedLifetime(chord.source) {
+        for event in chord.release { emit(event) }
+      }
+    }
     if duration > 0 { try await delay(ms: duration) }
   }
 
   func pair(
-    _ code: CGKeyCode, _ dispatch: ActionDispatch, flags: NSEvent.ModifierFlags = [],
+    _ code: CGKeyCode?, _ dispatch: ActionDispatch, flags: NSEvent.ModifierFlags = [],
     text: Character? = nil, duration: Int = 0
   ) async throws {
-    let (down, up) = try keyboardEvents(code, flags: flags, text: text)
-    try await send(down, up, dispatch, duration: duration)
+    let chord = try keyboardChord(keyCode: code, flags: flags, text: text)
+    try await send(chord, dispatch, duration: duration)
   }
 
   func systemKey(
@@ -1256,7 +1388,8 @@ func keyboardEvents(
       else { throw RPCError(.actionFailed, "Cannot construct system key event.") }
       return cg
     }
-    try await send(event(0xA), event(0xB), dispatch, duration: duration)
+    let chord = try KeyboardChord(source: nil, press: [event(0xA)], release: [event(0xB)])
+    try await send(chord, dispatch, duration: duration)
   }
 }
 
@@ -1306,8 +1439,128 @@ private func referenceFocused(_ ref: StoredElement, window: NativeWindow?) -> Bo
   }
 }
 
-@MainActor private func keyboard(
-  _ kind: String, _ p: Object, _ dispatch: ActionDispatch, window: NativeWindow?, ref: StoredElement?
+// Read only the architecture table and each slice's header and load commands. A universal
+// binary's native slice can be many megabytes beyond the beginning of the file.
+private func machOLinksSDL3(size: Int, read: (Int, Int) throws -> Data) rethrows -> Bool {
+  func thin(offset: Int, length: Int) throws -> Bool {
+    let headerSize = MemoryLayout<mach_header_64>.size
+    guard offset >= 0, length >= headerSize, offset <= size - length else { return false }
+    let header = try read(offset, headerSize)
+    guard header.count == headerSize, header.word(at: 0) == MH_MAGIC_64 else { return false }
+    let count = Int(header.word(at: 16)), bytes = Int(header.word(at: 20))
+    guard bytes <= length - headerSize, bytes <= 1 << 20, count <= bytes / 8 else { return false }
+    let commands = try read(offset + headerSize, bytes)
+    guard commands.count == bytes else { return false }
+    var start = 0, found = false
+    for _ in 0..<count {
+      guard start <= bytes - 8 else { return false }
+      let command = commands.word(at: start), length = Int(commands.word(at: start + 4))
+      guard length >= 8, length.isMultiple(of: 8), length <= bytes - start else { return false }
+      let end = start + length
+      switch command {
+      case UInt32(LC_LOAD_DYLIB), LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, UInt32(LC_LAZY_LOAD_DYLIB):
+        let minimum = MemoryLayout<dylib_command>.size
+        guard length >= minimum else { return false }
+        let name = Int(commands.word(at: start + 8))
+        guard name >= minimum, name < length else { return false }
+        let path = commands[(commands.startIndex + start + name)..<(commands.startIndex + end)]
+        guard let nul = path.firstIndex(of: 0) else { return false }
+        let dylib = String(decoding: path[..<nul], as: UTF8.self)
+        if dylib.contains("libSDL3") || dylib.contains("/SDL3.framework/") { found = true }
+      default: break
+      }
+      start = end
+    }
+    return found && start == bytes
+  }
+
+  guard size >= 8 else { return false }
+  let header = try read(0, 8)
+  guard header.count == 8 else { return false }
+  let magic = header.word(at: 0)
+  if magic == MH_MAGIC_64 { return try thin(offset: 0, length: size) }
+  let wide = magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64
+  guard wide || magic == FAT_MAGIC || magic == FAT_CIGAM else { return false }
+  let swapped = magic == FAT_CIGAM || magic == FAT_CIGAM_64
+  let count = Int(header.word(at: 4, swapped: swapped))
+  let stride = wide ? MemoryLayout<fat_arch_64>.size : MemoryLayout<fat_arch>.size
+  guard count > 0, count <= 64, count * stride <= size - 8 else { return false }
+  let table = try read(8, count * stride)
+  guard table.count == count * stride else { return false }
+  for index in 0..<count {
+    let start = index * stride + 8
+    func field(_ position: Int) -> Int? {
+      if !wide { return Int(table.word(at: position, swapped: swapped)) }
+      let value = table.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: position, as: UInt64.self) }
+      return Int(exactly: swapped ? value.byteSwapped : value)
+    }
+    guard let offset = field(start), let length = field(start + (wide ? 8 : 4)),
+      offset >= 8 + table.count
+    else { continue }
+    if try thin(offset: offset, length: length) { return true }
+  }
+  return false
+}
+
+private extension Data {
+  // Callers validate the complete enclosing record before reading its fields.
+  func word(at offset: Int, swapped: Bool = false) -> UInt32 {
+    let value = withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self) }
+    return swapped ? value.byteSwapped : value
+  }
+}
+
+func machOLinksSDL3(_ data: Data) -> Bool {
+  machOLinksSDL3(size: data.count) { offset, length in
+    data.dropFirst(offset).prefix(length)
+  }
+}
+
+@MainActor private var sdl3Cache = [String: (mtime: Date, size: Int, linked: Bool)]()
+
+private let freeRDPBundle = "com.freerdp.client.sdl3"
+
+@MainActor func isFreeRDPSDL3Process(pid: pid_t) -> Bool {
+  guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
+  if app.bundleIdentifier == freeRDPBundle { return true }
+  guard let rawUrl = app.executableURL else { return false }
+  let names = [rawUrl.lastPathComponent, rawUrl.resolvingSymlinksInPath().lastPathComponent]
+  guard names.contains(where: { $0 == "sdl-freerdp" || $0 == "sdl-freerdp3" }) else { return false }
+  return machOLinksSDL3(at: rawUrl)
+}
+
+@MainActor func isSDL3Process(pid: pid_t) -> Bool {
+  guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
+  if app.bundleIdentifier == freeRDPBundle { return true }
+  guard let rawUrl = app.executableURL else { return false }
+  return machOLinksSDL3(at: rawUrl)
+}
+
+@MainActor func machOLinksSDL3(at rawUrl: URL) -> Bool {
+  let url = rawUrl.resolvingSymlinksInPath()
+  guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+    let mtime = values.contentModificationDate, let size = values.fileSize
+  else { return false }
+  if let cached = sdl3Cache[url.path], cached.mtime == mtime, cached.size == size { return cached.linked }
+  do {
+    let file = try FileHandle(forReadingFrom: url)
+    defer { try? file.close() }
+    let linked = try machOLinksSDL3(size: size) { offset, length in
+      try file.seek(toOffset: UInt64(offset))
+      return try file.read(upToCount: length) ?? Data()
+    }
+    sdl3Cache[url.path] = (mtime, size, linked)
+    return linked
+  } catch {
+    return false
+  }
+}
+
+@MainActor func keyboard(
+  _ kind: String, _ p: Object, _ dispatch: ActionDispatch, window: NativeWindow?, ref: StoredElement?,
+  isSDL3: @MainActor (pid_t) -> Bool = isSDL3Process,
+  frontmostPid: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier },
+  post: @escaping (CGEvent, pid_t?) -> Void = postInput
 ) async throws -> Object {
   let delivery = try InputDelivery(p)
   let allow = try p.flag("allowFocus", true)
@@ -1320,10 +1573,22 @@ private func referenceFocused(_ ref: StoredElement, window: NativeWindow?) -> Bo
   }
   let systemKey = if case .system = input { true } else { false }
   let remote = window.flatMap { remoteHostPID(for: $0, element: ref?.el) }
-  let session = try delivery.session(
-    required: window == nil || remote != nil || systemKey, allowFocus: allow)
+  var required = window == nil || remote != nil || systemKey
+  if let window, !systemKey, isSDL3(window.pid),
+    frontmostPid() != window.pid || !hasKeyFocus(window, in: appAX(window.pid))
+  {
+    guard allow else {
+      throw RPCError(.focusRequired,
+        "Unfocused SDL3 windows drop background keyboard input; pass allowFocus: true for session delivery, or launch sdl-freerdp with /kbd:pipe:<fifo> for text-only background input.")
+    }
+    guard delivery != .background else {
+      throw RPCError(.unsupportedAction, "Unfocused SDL3 windows drop background keyboard input and require session delivery.")
+    }
+    required = true
+  }
+  let session = try delivery.session(required: required, allowFocus: allow)
   let mayFocus = allow && delivery != .background
-  let target = KeyboardTarget(pid: session ? nil : window?.pid) {
+  let target = KeyboardTarget(pid: session ? nil : window?.pid, windowId: session ? nil : window?.id, post: post) {
     if let window, session, !systemKey { try verifyKeyFocus(window, remotePid: remote) }
   }
   if let window, !systemKey {
@@ -1348,12 +1613,17 @@ private func referenceFocused(_ ref: StoredElement, window: NativeWindow?) -> Bo
     result["pasteboardRestored"] = try await paste(text, format, preserve, target, dispatch)
   case .key(let code, let flags, let duration):
     try await target.pair(code, dispatch, flags: flags, duration: duration)
+  case .modifiers(let flags, let duration):
+    try await target.pair(nil, dispatch, flags: flags, duration: duration)
   case .system(let code, let flags, let duration):
     try await target.systemKey(code, flags: flags, duration: duration, dispatch: dispatch)
   case .type(let text):
+    let layout = activeKeyboardLayoutMap()
     for char in text {
       if let code = typingKeyCode(char) {
         try await target.pair(code, dispatch)
+      } else if let mapped = layout[char] {
+        try await target.pair(mapped.keyCode, dispatch, flags: mapped.modifiers, text: char)
       } else {
         try await target.pair(0, dispatch, text: char)
       }
@@ -1439,11 +1709,7 @@ private struct PointerTarget {
 
   func route(_ event: CGEvent, at point: CGPoint) {
     setLocal(event, CGPoint(x: point.x - frame.minX, y: point.y - frame.minY))
-    event.setIntegerValueField(.eventSourceUnixProcessID, value: Int64(getpid()))
-    event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
-    if let windowField = CGEventField(rawValue: 51) {
-      event.setIntegerValueField(windowField, value: Int64(id))
-    }
+    stampTarget(event, pid: pid, windowId: id)
     event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(id))
     event.setIntegerValueField(
       .mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(id))
@@ -1479,9 +1745,12 @@ private func pointerPoint(
   return point
 }
 
-func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CGEntry]) -> Bool {
-  // CGWindowList returns front to back, including other windows of the same app.
-  guard let front = windows.first(where: { $0.onScreen && $0.frame.contains(point) }) else {
+@MainActor func sessionPointVisible(
+  _ point: CGPoint, in window: NativeWindow, windows: [CGEntry],
+  hitWindow: (@MainActor (CGPoint) -> CGEntry?)? = nil
+) -> Bool {
+  // AppKit skips mouse-transparent overlays that CGWindowList still reports as full-screen.
+  guard let front = hitWindow?(point) ?? windows.first(where: { $0.onScreen && $0.frame.contains(point) }) else {
     return false
   }
   if front.id == window.id { return front.pid == window.pid }
@@ -1505,7 +1774,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
 
 @MainActor func pointer(
   _ action: String, _ p: Object, _ dispatch: ActionDispatch,
-  dragHit: @MainActor (CGPoint) -> CGEntry? = dragWindow(at:), window: NativeWindow?,
+  dragHit: @escaping @MainActor (CGPoint) -> CGEntry? = dragWindow(at:), window: NativeWindow?,
   fromRef: StoredElement?, toRef: StoredElement?, toWindow: NativeWindow? = nil, menuBar: Bool = false,
   visual: VisualPointer? = nil, liveDrag: ResolvedDrag? = nil,
   frameOf: (AXUIElement) -> CGRect? = axFrame,
@@ -1520,6 +1789,8 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     try dispatch.performAX(el, kAXPressAction)
     return true
   },
+  isSDL3: @MainActor (pid_t) -> Bool = isSDL3Process,
+  isFreeRDPSDL3: @MainActor (pid_t) -> Bool = isFreeRDPSDL3Process,
   post: (CGEvent, pid_t?) -> Void = postInput
 ) async throws -> Object {
   let dragging = action == "drag"
@@ -1540,7 +1811,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     return remoteHostPID(for: toWindow ?? window, element: toRef.el, checkFocusedElement: false) != nil
   }
   let allow = try p.flag("allowFocus", true)
-  let flags = try modifiers(p)
+  let flags = try inputModifiers(p)
   let button: CGMouseButton
   let down, up, dragged: CGEventType
   switch p["button"] as? String ?? "left" {
@@ -1572,11 +1843,22 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
   if sourceOutside || (!allowOutside && (toWindow ?? window)?.frame?.contains(to) == false) {
     throw RPCError(.invalidArgument, "Pointer point is outside target window.")
   }
+  let needsSession = action != "scroll" && window.map { isFreeRDPSDL3($0.pid) } == true
+  if needsSession {
+    guard allow else {
+      throw RPCError(.focusRequired,
+        "FreeRDP SDL3 windows ignore or self-activate on background pointer input and read the live pointer on macOS 26+; pass allowFocus: true for session delivery.")
+    }
+    guard delivery != .background else {
+      throw RPCError(.unsupportedAction, "FreeRDP SDL3 windows require session delivery for pointer input.")
+    }
+  }
   let local = window.flatMap(PointerTarget.init)
   // The source tracks the entire drag, even when its screen coordinates leave the window.
   let session = try delivery.session(
-    required: local == nil || (delivery != .session && remote()), allowFocus: allow)
+    required: needsSession || local == nil || (delivery != .session && remote()), allowFocus: allow)
   let target = session ? nil : local
+  let skipMotionPrimer = target.map { isSDL3($0.pid) } ?? false
   let result: Object = ["verified": false, "delivery": session ? "session" : "background"]
   if let window, !allow,
     dragging || (button == .left && (action == "click" || action == "mouse_down")),
@@ -1628,20 +1910,23 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     try await ensureBackgroundDrop()
     guard session, window != nil || destination != nil else { return }
     var windows = CGEntry.inventory(onlyOnScreen: true)
-    func ensureVisible(_ point: CGPoint, _ w: NativeWindow) async throws {
-      if sessionPointVisible(point, in: w, windows: windows) { return }
+    func ensureVisible(_ point: CGPoint, _ w: NativeWindow, requireKey: Bool = false) async throws {
+      if sessionPointVisible(point, in: w, windows: windows, hitWindow: dragHit),
+        !requireKey || (NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid
+          && hasKeyFocus(w, in: appAX(w.pid)))
+      { return }
       guard allow else { throw RPCError(.focusRequired, "Target window is obscured.") }
       try await raiseWindow(w, dispatch)
       try await validateTargets()
       windows = CGEntry.inventory(onlyOnScreen: true)
-      guard sessionPointVisible(point, in: w, windows: windows), axFrame(w.el) == w.frame else {
+      guard sessionPointVisible(point, in: w, windows: windows, hitWindow: dragHit), frameOf(w.el) == w.frame else {
         throw RPCError(.targetChanged, "Target window moved or is still obscured at the pointer point.")
       }
     }
     // Raising either end of a cross-window drag can cover the other.
     if dragging, let destination { try await ensureVisible(to, destination) }
-    if let window { try await ensureVisible(from, window) }
-    if dragging, let destination, !sessionPointVisible(to, in: destination, windows: windows) {
+    if let window { try await ensureVisible(from, window, requireKey: needsSession) }
+    if dragging, let destination, !sessionPointVisible(to, in: destination, windows: windows, hitWindow: dragHit) {
       throw RPCError(.targetChanged, "Drag destination is obscured.")
     }
   }
@@ -1651,6 +1936,7 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     event.flags = CGEventFlags(rawValue: UInt64(flags.rawValue))
     target?.route(event, at: point)
     dispatch.sent = true
+    if target != nil { dispatch.postedBackgroundInput = true }
     post(event, target?.pid)
   }
   func mouse(_ type: CGEventType, _ point: CGPoint, _ count: Int) throws -> CGEvent {
@@ -1681,8 +1967,11 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
     else { throw RPCError(.actionFailed, "Cannot construct scroll event.") }
     try await preparePointer()
     try dispatch.checkBeforeInput()
-    send(try mouse(.mouseMoved, from, 0), at: from)
-    try dispatch.checkBeforeInput()
+    // A motion primer can cause SDL3 clients to activate themselves before the wheel event.
+    if !skipMotionPrimer {
+      send(try mouse(.mouseMoved, from, 0), at: from)
+      try dispatch.checkBeforeInput()
+    }
     send(event, at: from)
     return result
   }
@@ -1690,16 +1979,44 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
   guard duration >= 0, count > 0, steps > 0 else {
     throw RPCError(.invalidArgument, "Invalid click count, steps or duration.")
   }
+  // FreeRDP reads the last processed motion position at button edges. Give SDL
+  // one frame to consume the move before pressing or releasing at a new point.
+  let motionSettleMs = 16
+  func primeDown() async throws {
+    try dispatch.checkBeforeInput()
+    send(try mouse(.mouseMoved, from, 0), at: from)
+    try await delay(ms: motionSettleMs)
+    if let window,
+      !sessionPointVisible(
+        from, in: window, windows: CGEntry.inventory(onlyOnScreen: true), hitWindow: dragHit)
+        || frameOf(window.el) != window.frame
+    {
+      throw RPCError(.targetChanged, "Target window moved or became obscured at the pointer point.")
+    }
+  }
   if action == "mouse_down" || action == "mouse_up" {
     try await preparePointer()
+    if needsSession && action == "mouse_up" {
+      let end = try mouse(up, to, count)
+      try dispatch.checkBeforeInput()
+      defer {
+        end.timestamp = DispatchTime.now().uptimeNanoseconds
+        send(end, at: to)
+      }
+      send(try mouse(dragged, to, 0), at: to)
+      try await delay(ms: motionSettleMs)
+      return result
+    }
+    if needsSession { try await primeDown() }
     if action == "mouse_down" || visual != nil { try dispatch.checkBeforeInput() }
     send(try mouse(action == "mouse_down" ? down : up, from, count), at: from)
     return result
   }
   for n in 1...count {
     try await preparePointer()
+    if needsSession { try await primeDown() }
     // Some canvas views hit-test the last motion event rather than the down event's coordinates.
-    let move = try action == "click" && target != nil && down == .leftMouseDown
+    let move = try action == "click" && target != nil && down == .leftMouseDown && !skipMotionPrimer
       ? mouse(.mouseMoved, from, 0) : nil
     let start = try mouse(down, from, n)
     let end = try mouse(up, to, n)
@@ -1725,7 +2042,8 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
         }
         if i == steps { try await ensureBackgroundDrop() }
         if session, i == steps, let destination,
-          !sessionPointVisible(to, in: destination, windows: CGEntry.inventory(onlyOnScreen: true))
+          !sessionPointVisible(
+            to, in: destination, windows: CGEntry.inventory(onlyOnScreen: true), hitWindow: dragHit)
         {
           throw RPCError(.targetChanged, "Drag destination became obscured.")
         }
@@ -1738,6 +2056,10 @@ func sessionPointVisible(_ point: CGPoint, in window: NativeWindow, windows: [CG
         last = point
         // Never release a cancelled background drag over an unchecked intermediate window.
         if !backgroundCrossing || i == steps { release = point }
+      }
+      if needsSession {
+        release = to
+        try await delay(ms: motionSettleMs)
       }
     } else if duration > 0 {
       try await delay(ms: duration)
@@ -1912,11 +2234,15 @@ enum GlobalAction: String {
     ["windowId", "pid", "app", "snapshotId"].contains { target[$0] != nil }
   }
 
+  static let rawInput: Set<String> = [
+    "click", "hover", "mouse_down", "mouse_up", "drag", "scroll", "key", "type", "paste",
+  ]
+
   static func needsWindow(_ kind: String, _ action: Object, target: Object) -> Bool {
     if match(kind, action) != nil { return false }
     switch kind {
     case "wait": return !ClipboardWait.matches(action["condition"])
-    case "click", "hover", "mouse_down", "mouse_up", "drag", "scroll", "key", "type", "paste":
+    case _ where rawInput.contains(kind):
       return action["ref"] is Object || (kind == "drag" && LiveDrag.usesLiveRef(action))
         || hasWindowTarget(target)
     default: return true

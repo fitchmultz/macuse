@@ -1296,6 +1296,13 @@ import Carbon.HIToolbox
     drop["toX"] = 210
     drop["toY"] = 10
     let end = CGPoint(x: 620, y: 510)
+    let overlay = CGEntry(
+      id: 15, pid: Int32.max, frame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+      layer: 23, zOrder: 0, onScreen: true, name: nil)
+    let windows = [overlay, receiver]
+    precondition(sessionPointVisible(end, in: destination, windows: windows, hitWindow: { _ in receiver }))
+    precondition(!sessionPointVisible(end, in: destination, windows: windows, hitWindow: { _ in overlay }))
+    precondition(sessionPointVisible(end, in: destination, windows: [receiver], hitWindow: { _ in nil }))
     var births = [pid_t: String?]()
     func ref(_ window: NativeWindow) -> StoredElement {
       StoredElement(el: window.el, role: kAXApplicationRole, enabled: true, secure: false,
@@ -1453,19 +1460,359 @@ import Carbon.HIToolbox
     }
   }
 
-  @MainActor private static func checkInputRouting() async throws {
-    for (left, right, flag): (Int, Int, CGEventFlags) in [
-      (kVK_Shift, kVK_RightShift, .maskShift), (kVK_Command, kVK_RightCommand, .maskCommand),
-      (kVK_Control, kVK_RightControl, .maskControl), (kVK_Option, kVK_RightOption, .maskAlternate),
-    ] {
-      for code in [left, right] {
-        let (down, up) = try keyboardEvents(CGKeyCode(code), flags: .function)
-        precondition(down.type == .flagsChanged && up.type == .flagsChanged)
-        precondition([down, up].allSatisfy { $0.getIntegerValueField(.keyboardEventKeycode) == code })
-        precondition(down.flags == [.maskSecondaryFn, flag] && up.flags == .maskSecondaryFn,
-          "Modifier \(code) must be present only on key down")
+  @MainActor private static func checkKeyboardChords() async throws {
+    typealias Expected = (CGEventType, Int64, UInt64)
+    func check(_ events: [CGEvent], _ expected: [Expected]) {
+      precondition(events.count == expected.count)
+      for (event, (type, code, flags)) in zip(events, expected) {
+        precondition(event.type == type && event.getIntegerValueField(.keyboardEventKeycode) == code)
+        precondition(event.flags.rawValue == flags, "Key \(code): \(event.flags.rawValue) != \(flags)")
       }
     }
+    let plain = try keyboardChord(keyCode: 0, flags: [])
+    // .privateState requests a new ID; Quartz assigns a concrete ID on creation.
+    let state = plain.source!.sourceStateID
+    precondition(state != .combinedSessionState && state != .hidSystemState)
+    precondition((plain.press + plain.release).allSatisfy { CGEventSource(event: $0)?.sourceStateID == state })
+    check(plain.press, [(.keyDown, 0, 0)])
+    check(plain.release, [(.keyUp, 0, 0)])
+    let controlShift: [Expected] = [(.flagsChanged, 59, 0x40001), (.flagsChanged, 56, 0x60003)]
+    let unwind: [Expected] = [(.flagsChanged, 56, 0x40001), (.flagsChanged, 59, 0)]
+    let chord = try keyboardChord(keyCode: 17, flags: [.control, .shift])
+    let presses = controlShift + [(.keyDown, 17, 0x60003)]
+    let releases: [Expected] = [(.keyUp, 17, 0x60003)] + unwind
+    check(chord.press, presses)
+    check(chord.release, releases)
+    for code: CGKeyCode in [9, 13] {  // Paste and close.
+      let command = try keyboardChord(keyCode: code, flags: .command)
+      check(command.press, [(.flagsChanged, 55, 0x100008), (.keyDown, Int64(code), 0x100008)])
+      check(command.release, [(.keyUp, Int64(code), 0x100008), (.flagsChanged, 55, 0)])
+    }
+    for (code, flag, mask): (CGKeyCode, NSEvent.ModifierFlags, UInt64) in [
+      (55, .command, 0x100008), (54, .command, 0x100010),
+      (58, .option, 0x80020), (61, .option, 0x80040),
+      (59, .control, 0x40001), (62, .control, 0x42000),
+      (56, .shift, 0x20002), (60, .shift, 0x20004),
+      (63, .function, 0x800000), (57, .capsLock, 0x10000),
+    ] {
+      for flags: NSEvent.ModifierFlags in [[], flag] {
+        let single = try keyboardChord(keyCode: code, flags: flags)
+        check(single.press, [(.flagsChanged, Int64(code), mask)])
+        check(single.release, [(.flagsChanged, Int64(code), 0)])
+      }
+    }
+    let right = try keyboardChord(keyCode: 60, flags: [.control, .shift])
+    check(right.press, [(.flagsChanged, 59, 0x40001), (.flagsChanged, 60, 0x60005)])
+    check(right.release, [(.flagsChanged, 60, 0x40001), (.flagsChanged, 59, 0)])
+    let all = try keyboardChord(
+      keyCode: nil, flags: [.shift, .option, .command, .function, .capsLock, .control])
+    precondition(all.press.map { $0.getIntegerValueField(.keyboardEventKeycode) } == [55, 58, 59, 56, 63, 57])
+    var events = [CGEvent]()
+    _ = try await keyboard(
+      "key", ["modifiers": ["shift", "ctrl"], "allowFocus": true], ActionDispatch(), window: nil, ref: nil,
+      post: { event, pid in
+        precondition(pid == nil)
+        events.append(event)
+      })
+    check(events, controlShift + unwind)
+
+    let windowField = CGEventField(rawValue: 51)!
+    events.removeAll()
+    let dispatch = ActionDispatch()
+    let task = Task { @MainActor in
+      let target = KeyboardTarget(pid: 12345, windowId: 7, post: { event, pid in
+        precondition(pid == 12345)
+        precondition(event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid()))
+        precondition(event.getIntegerValueField(.eventTargetUnixProcessID) == 12345)
+        precondition(event.getIntegerValueField(windowField) == 7)
+        events.append(event)
+        if event.type == .keyDown { withUnsafeCurrentTask { $0?.cancel() } }
+      }) {}
+      try await target.send(chord, dispatch, duration: 1000)
+    }
+    do {
+      try await task.value
+      preconditionFailure("Cancelled key hold completed")
+    } catch is CancellationError {}
+    precondition(dispatch.sent && dispatch.postedBackgroundInput)
+    check(events, presses + releases)
+    for (earlier, later) in zip(events, events.dropFirst()) {
+      precondition(earlier.timestamp <= later.timestamp, "Chord timestamps must be non-decreasing")
+    }
+    precondition(events.last!.timestamp >= events.first!.timestamp)
+
+    // Session delivery must preserve the fields Quartz supplied, including a nonzero source PID.
+    let fields: [CGEventField] = [.eventSourceUnixProcessID, .eventTargetUnixProcessID, windowField]
+    for event in plain.press + plain.release {
+      for field in fields { event.setIntegerValueField(field, value: 42) }
+    }
+    events.removeAll()
+    let session = KeyboardTarget(pid: nil, windowId: nil, post: { event, pid in
+      precondition(pid == nil && fields.allSatisfy { event.getIntegerValueField($0) == 42 })
+      events.append(event)
+    }) {}
+    try await session.send(plain, ActionDispatch(), duration: 0)
+    check(events, [(.keyDown, 0, 0), (.keyUp, 0, 0)])
+  }
+
+  @MainActor private static func checkKeyboardLayout() async throws {
+    let map = activeKeyboardLayoutMap()
+    if !map.isEmpty { precondition(map[" "]?.keyCode == CGKeyCode(kVK_Space)) }
+    precondition(map["\n"] == nil && map["\t"] == nil && map["\u{1F4DD}"] == nil)
+    if !map.isEmpty, let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() {
+      withExtendedLifetime(source) {
+        guard let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return }
+        let id = Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+        if id == "com.apple.keylayout.US" || id == "com.apple.keylayout.ABC" {
+          precondition(map["h"] == KeyboardLayoutEntry(keyCode: 4, modifiers: []))
+          precondition(map["!"] == KeyboardLayoutEntry(keyCode: 18, modifiers: .shift))
+          precondition(map["+"] == KeyboardLayoutEntry(keyCode: CGKeyCode(kVK_ANSI_Equal), modifiers: .shift))
+          precondition(map["*"] == KeyboardLayoutEntry(keyCode: CGKeyCode(kVK_ANSI_8), modifiers: .shift))
+          precondition(map["\u{00E5}"] == KeyboardLayoutEntry(keyCode: 0, modifiers: .option))
+          // Option-E starts a composition. It must never be sent alone for a standalone acute.
+          precondition(map["\u{00B4}"] != KeyboardLayoutEntry(keyCode: 14, modifiers: .option))
+        }
+      }
+    }
+    let text = "hello! 123+*\u{00E5}\u{00B4}\u{1F4DD}"
+    var events = [CGEvent]()
+    _ = try await keyboard(
+      "type", ["text": text + "\r\n\t\n\r", "allowFocus": true], ActionDispatch(), window: nil, ref: nil,
+      post: { event, pid in
+        precondition(pid == nil)
+        events.append(event)
+      })
+    for type: CGEventType in [.keyDown, .keyUp] {
+      let keys = events.filter { $0.type == type }
+      precondition(keys.count == text.count + 4)
+      for (char, event) in zip(text, keys) {
+        let mapped = map[char]
+        precondition(event.getIntegerValueField(.keyboardEventKeycode) == Int64(mapped?.keyCode ?? 0))
+        // NSEvent.characters re-translates key-up events from the virtual code.
+        var units = [UniChar](repeating: 0, count: char.utf16.count + 1)
+        var length = 0
+        event.keyboardGetUnicodeString(
+          maxStringLength: units.count, actualStringLength: &length, unicodeString: &units)
+        precondition(units.prefix(length).elementsEqual(char.utf16))
+        precondition(event.flags.contains(.maskShift) == (mapped?.modifiers.contains(.shift) ?? false))
+        precondition(event.flags.contains(.maskAlternate) == (mapped?.modifiers.contains(.option) ?? false))
+      }
+      precondition(keys.suffix(4).map { $0.getIntegerValueField(.keyboardEventKeycode) } == [36, 48, 36, 36])
+    }
+  }
+
+  @MainActor private static func checkMachO() throws {
+    func words(_ values: [UInt32], big: Bool = false) -> Data {
+      values.map { big ? $0.bigEndian : $0.littleEndian }.withUnsafeBytes { Data($0) }
+    }
+    func thin(_ name: String, command: UInt32 = 0xc) -> Data {
+      let path = Data(name.utf8)
+      let size = (24 + path.count + 8) & ~7
+      return words([0xfeedfacf, 0x100000c, 0, 2, 1, UInt32(size), 0, 0])
+        + words([command, UInt32(size), 24, 0, 0, 0]) + path + Data(count: size - 24 - path.count)
+    }
+    let linked = thin("@rpath/libSDL3.0.dylib")
+    let other = thin("/usr/lib/libSystem.B.dylib")
+    precondition(machOLinksSDL3(linked) && !machOLinksSDL3(other))
+    let files = FileManager.default
+    let directory = files.temporaryDirectory.appendingPathComponent("macuse-sdl3-\(UUID().uuidString)")
+    try files.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: directory) }
+    let executable = directory.appendingPathComponent("sdl-freerdp3")
+    let symlink = directory.appendingPathComponent("sdl-freerdp")
+    try linked.write(to: executable)
+    // A short relative link's own size cannot cover even the 64-bit Mach-O header.
+    try files.createSymbolicLink(atPath: symlink.path, withDestinationPath: executable.lastPathComponent)
+    precondition(machOLinksSDL3(at: symlink))
+    for command: UInt32 in [0x80000018, 0x8000001f, 0x20] {
+      precondition(machOLinksSDL3(thin("@rpath/SDL3.framework/Versions/A/SDL3", command: command)))
+    }
+    precondition(!machOLinksSDL3(thin("libSDL3.dylib", command: 0xd)))
+    for big in [true, false] {
+      let fat = words([
+        0xcafebabe, 2, 0x1000007, 3, 48, UInt32(other.count), 0,
+        0x100000c, 0, UInt32(48 + other.count), UInt32(linked.count), 0,
+      ], big: big) + other + linked
+      precondition(machOLinksSDL3(fat))
+      let wide = words([0xcafebabf, 1, 0x100000c, 0], big: big)
+        + [UInt64(40), UInt64(linked.count)].map { big ? $0.bigEndian : $0.littleEndian }
+          .withUnsafeBytes { Data($0) }
+        + words([0, 0]) + linked
+      precondition(machOLinksSDL3(wide))
+      for data in [fat, wide, linked] {
+        for count in 0..<data.count { precondition(!machOLinksSDL3(data.prefix(count))) }
+      }
+      var overflow = wide
+      overflow.replaceSubrange(16..<24, with: Data(repeating: 0xff, count: 8))
+      precondition(!machOLinksSDL3(overflow))
+    }
+    for (offset, value): (Int, UInt32) in [(16, .max), (20, .max), (36, 0), (36, .max), (40, 4), (40, .max)] {
+      var malformed = linked
+      malformed.replaceSubrange(offset..<(offset + 4), with: words([value]))
+      precondition(!machOLinksSDL3(malformed))
+    }
+    var unterminated = linked
+    for i in 56..<unterminated.count where unterminated[i] == 0 { unterminated[i] = 65 }
+    precondition(!machOLinksSDL3(unterminated))
+    precondition(machOLinksSDL3((Data([0]) + linked).dropFirst()))
+  }
+
+  @MainActor private static func checkSessionPointer(_ window: NativeWindow) async throws {
+    let frame = window.frame!
+    let hit = CGEntry(
+      id: window.id!, pid: window.pid, frame: frame, layer: 0, zOrder: 0, onScreen: true, name: nil)
+    let from = CGPoint(x: frame.minX + 5, y: frame.minY + 8)
+    let to = CGPoint(x: frame.minX + 17, y: frame.minY + 10)
+    let mid = CGPoint(x: frame.minX + 11, y: frame.minY + 9)
+    typealias Edge = (CGEventType, CGPoint)
+    let move: Edge = (.mouseMoved, from)
+    let click: [Edge] = [(.leftMouseDown, from), (.leftMouseUp, from)]
+    let drag: [Edge] = [
+      (.leftMouseDown, from), (.leftMouseDragged, mid), (.leftMouseDragged, to), (.leftMouseUp, to),
+    ]
+    let down: [Edge] = [(.rightMouseDown, from)]
+    let up: [Edge] = [(.rightMouseUp, to)]
+    for (kind, normal, primed): (String, [Edge], [Edge]) in [
+      ("click", click, [move] + click),
+      ("mouse_down", down, [move] + down),
+      ("mouse_up", up, [(.rightMouseDragged, to)] + up),
+      ("drag", drag, [move] + drag),
+      ("hover", [move], [move]),
+      ("scroll", [move, (.scrollWheel, from)], [move, (.scrollWheel, from)]),
+    ] {
+      let params: Object = [
+        "delivery": "session", "allowFocus": true, "steps": 2, "durationMs": 0,
+        "clickCount": kind == "mouse_up" ? 2 : 1,
+        "x": kind == "mouse_up" ? 17 : 5, "y": kind == "mouse_up" ? 10 : 8,
+        "fromX": 5, "fromY": 8, "toX": 17, "toY": 10, "direction": "down",
+        "button": kind.hasPrefix("mouse_") ? "right" : "left",
+      ]
+      if kind == "mouse_up" {
+        let expired = ActionDispatch()
+        expired.liveDeadline = .now
+        do {
+          _ = try await pointer(
+            kind, params, expired, dragHit: { _ in hit }, window: window, fromRef: nil, toRef: nil,
+            frameOf: { _ in frame }, raiseWindow: { _, _ in }, isFreeRDPSDL3: { _ in true },
+            post: { _, _ in preconditionFailure("Expired mouse_up posted input") })
+          preconditionFailure("Expired mouse_up accepted")
+        } catch let error as RPCError {
+          precondition(error.code == .targetNotFound && !expired.sent)
+        }
+      }
+      for (freeRDP, cancel) in [(false, false), (true, false), (true, true)] {
+        if cancel && (kind == "hover" || kind == "scroll") { continue }
+        let dispatch = ActionDispatch()
+        var posted = [CGEvent]()
+        let task = Task { @MainActor in
+          let result = try await pointer(
+            kind, params, dispatch, dragHit: { _ in hit }, window: window, fromRef: nil, toRef: nil,
+            frameOf: { _ in frame }, raiseWindow: { _, _ in },
+            isFreeRDPSDL3: { _ in freeRDP },
+            post: { event, pid in
+              precondition(pid == nil)
+              posted.append(event)
+              // Cancel at the start of the hold, before the next button edge.
+              if cancel && (kind == "drag" || kind == "mouse_up" ? event.location == to : event.type == .mouseMoved) {
+                withUnsafeCurrentTask { $0?.cancel() }
+              }
+            })
+          precondition(result["delivery"] as? String == "session")
+        }
+        do {
+          try await task.value
+          precondition(!cancel)
+        } catch is CancellationError { precondition(cancel) }
+        let expected = cancel && (kind == "click" || kind == "mouse_down") ? [move] : (freeRDP ? primed : normal)
+        precondition(dispatch.sent && !dispatch.postedBackgroundInput && posted.count == expected.count)
+        for (event, edge) in zip(posted, expected) {
+          precondition(event.type == edge.0 && event.location == edge.1, kind)
+        }
+        if kind == "mouse_up" {
+          precondition(posted.last?.getIntegerValueField(.mouseEventClickState) == 2)
+        }
+      }
+    }
+    // Recheck session visibility after FreeRDP's 16 ms motion primer before pressing.
+    let occluder = CGEntry(
+      id: 99, pid: window.pid - 1, frame: frame, layer: 0, zOrder: 0, onScreen: true, name: nil)
+    var obscured = false
+    var postedAfterMove = [CGEventType]()
+    let obscuredDispatch = ActionDispatch()
+    do {
+      _ = try await pointer(
+        "click", ["delivery": "session", "allowFocus": true, "x": 5, "y": 8], obscuredDispatch,
+        dragHit: { _ in obscured ? occluder : hit }, window: window, fromRef: nil, toRef: nil,
+        frameOf: { _ in frame }, raiseWindow: { _, _ in }, isFreeRDPSDL3: { _ in true },
+        post: { event, _ in
+          postedAfterMove.append(event.type)
+          if event.type == .mouseMoved { obscured = true }
+        })
+      preconditionFailure("Click continued after target became obscured during motion settle")
+    } catch let error as RPCError {
+      precondition(error.code == .targetChanged && obscuredDispatch.sent)
+      precondition(postedAfterMove == [.mouseMoved])
+    }
+  }
+
+  @MainActor private static func checkSDL3Routing(_ window: NativeWindow) async throws {
+    let pointerKinds = ["click", "hover", "mouse_down", "mouse_up", "drag", "scroll"]
+    let keyboardKinds = ["key", "type", "paste"]
+    for kind in keyboardKinds + pointerKinds {
+      var action: Object = [
+        "key": "a", "text": "a", "direction": "down", "durationMs": 0, "steps": 2,
+        "x": 5, "y": 8, "fromX": 5, "fromY": 8, "toX": 17, "toY": 10,
+      ]
+      for (sdl, freeRDP) in [(false, false), (true, false), (true, true)] {
+        let keyboardAction = keyboardKinds.contains(kind)
+        if keyboardAction && !sdl { continue }  // Non-SDL keyboard uses the normal recipient check below.
+        let blocked = keyboardAction || (freeRDP && kind != "scroll")
+        for (delivery, allow) in [("auto", false), ("background", false), ("background", true), ("session", false)] {
+          if !blocked && delivery == "session" { continue }
+          action["allowFocus"] = allow
+          action["delivery"] = delivery
+          let dispatch = ActionDispatch()
+          var posted = [CGEventType]()
+          func post(_ event: CGEvent, _ pid: pid_t?) {
+            precondition(pid == window.pid)
+            precondition(event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid()))
+            precondition(event.getIntegerValueField(.eventTargetUnixProcessID) == Int64(window.pid))
+            precondition(event.getIntegerValueField(CGEventField(rawValue: 51)!) == 7)
+            posted.append(event.type)
+          }
+          do {
+            let result: Object
+            if keyboardAction {
+              result = try await keyboard(
+                kind, action, dispatch, window: window, ref: nil,
+                isSDL3: { _ in sdl }, frontmostPid: { nil }, post: post)
+            } else {
+              result = try await pointer(
+                kind, action, dispatch, window: window, fromRef: nil, toRef: nil,
+                isSDL3: { _ in sdl }, isFreeRDPSDL3: { _ in freeRDP }, post: post)
+            }
+            precondition(!blocked && dispatch.sent && dispatch.postedBackgroundInput)
+            precondition(result["delivery"] as? String == "background" && !posted.isEmpty)
+            if kind == "scroll" {
+              precondition(posted == (sdl ? [.scrollWheel] : [.mouseMoved, .scrollWheel]))
+            } else if kind == "click" {
+              let click: [CGEventType] = [.leftMouseDown, .leftMouseUp]
+              precondition(posted == (sdl ? click : [.mouseMoved] + click))
+            }
+          } catch let error as RPCError {
+            precondition(blocked && !dispatch.sent && posted.isEmpty, error.message)
+            precondition(error.code == (allow ? .unsupportedAction : .focusRequired), error.message)
+            precondition(error.message.contains("SDL3"))
+          }
+        }
+      }
+    }
+  }
+
+  @MainActor private static func checkInputRouting() async throws {
+    try await checkKeyboardChords()
+    try await checkKeyboardLayout()
+    try checkMachO()
     precondition(systemKeyCode(["key": "volume_up"]) != nil)
     precondition(systemKeyCode(["key": "volume_up", "keyCode": 0]) == nil)
     // Without a window, recipient preparation would refuse session input. Invalid
@@ -1494,6 +1841,8 @@ import Carbon.HIToolbox
       app: NativeApp(pid: pid), birth: "fixture", el: AXUIElementCreateApplication(pid),
       id: 7, cg: nil, role: kAXWindowRole, title: nil, document: nil, frame: frame,
       minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    try await checkSDL3Routing(window)
+    try await checkSessionPointer(window)
     for (kind, params, expected): (String, Object, ErrorCode) in [
       ("key", ["delivery": "background", "key": "a"], .focusRequired),
       ("type", ["delivery": "background", "text": "a"], .focusRequired),
@@ -1531,6 +1880,7 @@ import Carbon.HIToolbox
           if advertised { presses += 1 }
           return advertised
         },
+        isSDL3: { _ in true }, isFreeRDPSDL3: { _ in true },
         post: { _, _ in preconditionFailure("Posted a mouse event outside the window") })
     }
     let click = try await clippedClick(["allowFocus": false], advertised: true)
