@@ -1,10 +1,18 @@
 #!/usr/bin/env node
-import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { NativeClient } from "../lib/native-client.mjs";
-import { firstText, markdownTable, runCommand, VERSION, writeJsonFile } from "./macuse-utils.mjs";
+import {
+  firstText,
+  markdownTable,
+  runCommand,
+  VERSION,
+  withCleanup,
+  withSignals,
+  writeJsonFile,
+  writeAtomic,
+} from "./macuse-utils.mjs";
 
 /** @typedef {{ name: string, status: "pass" | "fail" | "skip", summary: string }} Check */
 
@@ -25,10 +33,10 @@ function commandCheck(name, executable, args) {
   return check(name, result.ok, summary ?? `Exit status ${String(result.status)}.`);
 }
 
-/** @param {NativeClient} native */
-async function pingHelper(native) {
+/** @param {NativeClient} native @param {AbortSignal} signal */
+async function pingHelper(native, signal) {
   try {
-    const reply = await native.call("ping");
+    const reply = await native.call("ping", {}, { signal });
     if (
       !isObject(reply) ||
       reply.pong !== true ||
@@ -97,14 +105,18 @@ function automationChecks({ automation, automationError }) {
   }));
 }
 
-/** @param {NativeClient} native @param {boolean} prompt @param {Check[]} checks */
-async function checkPermissions(native, prompt, checks) {
+/** @param {NativeClient} native @param {boolean} prompt @param {Check[]} checks @param {AbortSignal} signal */
+async function checkPermissions(native, prompt, checks, signal) {
   try {
-    const reply = await native.call("permissions", {
-      promptAccessibility: prompt,
-      promptScreenCapture: prompt,
-      promptAutomation: prompt,
-    });
+    const reply = await native.call(
+      "permissions",
+      {
+        promptAccessibility: prompt,
+        promptScreenCapture: prompt,
+        promptAutomation: prompt,
+      },
+      { signal },
+    );
     if (
       !isObject(reply) ||
       typeof reply.accessibility !== "boolean" ||
@@ -139,14 +151,18 @@ async function checkPermissions(native, prompt, checks) {
   }
 }
 
-/** @param {NativeClient} native @param {boolean} includeWindows @returns {Promise<Check[]>} */
-async function checkDiscovery(native, includeWindows) {
+/** @param {NativeClient} native @param {boolean} includeWindows @param {AbortSignal} signal @returns {Promise<Check[]>} */
+async function checkDiscovery(native, includeWindows, signal) {
   try {
-    const reply = await native.call("list", {
-      includeApps: false,
-      includeDisplays: true,
-      includeWindows,
-    });
+    const reply = await native.call(
+      "list",
+      {
+        includeApps: false,
+        includeDisplays: true,
+        includeWindows,
+      },
+      { signal },
+    );
     if (!isObject(reply) || !Array.isArray(reply.displays)) {
       throw new Error("Macuse Helper returned an invalid discovery reply.");
     }
@@ -171,7 +187,7 @@ async function checkDiscovery(native, includeWindows) {
   }
 }
 
-/** @param {boolean} prompt @returns {Promise<Check[]>} */
+/** @param {boolean} prompt @returns {Promise<Check[] | undefined>} */
 async function nativeChecks(prompt) {
   const isMac = process.platform === "darwin";
   const checks = [
@@ -197,18 +213,23 @@ async function nativeChecks(prompt) {
       return checks;
     }
   }
-  const native = new NativeClient();
-  try {
-    const ping = await pingHelper(native);
-    checks.push(...bundleChecks(native.status()), ping);
-    if (ping.status === "pass") {
-      const trusted = await checkPermissions(native, prompt, checks);
-      checks.push(...(await checkDiscovery(native, trusted)));
-    }
-  } finally {
-    await native.stop();
-  }
-  return checks;
+  return withSignals(async ({ signal }) => {
+    const native = new NativeClient();
+    await withCleanup(
+      async () => {
+        const ping = await pingHelper(native, signal);
+        checks.push(...bundleChecks(native.status()), ping);
+        if (ping.status === "pass") {
+          const trusted = await checkPermissions(native, prompt, checks, signal);
+          signal.throwIfAborted();
+          checks.push(...(await checkDiscovery(native, trusted, signal)));
+        }
+      },
+      () => native.stop(),
+    );
+    signal.throwIfAborted();
+    return checks;
+  });
 }
 
 /** @param {Check[]} checks @param {{ out?: string | undefined, json?: boolean | undefined }} options */
@@ -226,11 +247,11 @@ function reportDoctor(checks, options) {
   const markdown = `# macuse doctor\n\n${report.ok ? "Checks passed." : "Attention required."}\n\n${table}\n`;
   if (options.out !== undefined) {
     writeJsonFile(resolve(options.out, "doctor.json"), report);
-    writeFileSync(resolve(options.out, "doctor.md"), markdown);
+    writeAtomic(resolve(options.out, "doctor.md"), markdown);
   }
   process.stdout.write(options.json === true ? `${JSON.stringify(report, null, 2)}\n` : markdown);
   if (!report.ok) {
-    process.exitCode = 1;
+    process.exitCode ??= 1;
   }
 }
 
@@ -266,7 +287,10 @@ Options:
     );
     return;
   }
-  reportDoctor(await nativeChecks(values.prompt === true), values);
+  const checks = await nativeChecks(values.prompt === true);
+  if (checks !== undefined) {
+    reportDoctor(checks, values);
+  }
 }
 
 if (import.meta.main) {
@@ -274,6 +298,6 @@ if (import.meta.main) {
     await main();
   } catch (error) {
     process.stderr.write(`macuse-doctor: ${errorMessage(error)}\n`);
-    process.exitCode = 1;
+    process.exitCode ??= 1;
   }
 }

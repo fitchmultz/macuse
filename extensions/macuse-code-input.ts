@@ -33,9 +33,10 @@ export async function requestVerificationCode(
       // Input and Editor keep undo history. Only this dialog should hold digits.
       let digits = "";
       const cancel = (): void => done(undefined);
-      signal.addEventListener("abort", cancel, { once: true });
       if (signal.aborted) {
         cancel();
+      } else {
+        signal.addEventListener("abort", cancel, { once: true });
       }
       const dialog = {
         focused: false,

@@ -251,7 +251,7 @@ struct LiveActionRef {
 
   @MainActor func resolve(
     target: Object, pinned: NativeWindow?, prior: WindowSnapshot?, deadline: ContinuousClock.Instant,
-    resolveWindow: @escaping (Object, String?) throws -> NativeWindow = {
+    resolveWindow: @escaping @Sendable (Object, String?) throws -> NativeWindow = {
       try Discovery().resolveWindow($0, childRole: $1)
     },
     ocrLookup: (@MainActor (NativeWindow, NativeWindow, OCRQuery) async throws -> OCRMatch?)? = nil
@@ -270,7 +270,7 @@ struct LiveActionRef {
       try Task.checkCancellation()
       let revision = wake.revision
       do {
-        let base = try await AXWorker.run { [params] in try resolveWindow(params, nil) }
+        let base = try await AXWorker.run { [params = JSONPayload(params)] in try resolveWindow(params.object, nil) }
         if let parent, !sameWindow(base, parent) || (pinDocument && !sameDocument(base, parent)) {
           throw RPCError(.targetChanged, "Target window changed while resolving the live ref.")
         }
@@ -280,7 +280,7 @@ struct LiveActionRef {
         params["windowId"] = base.id
         let window: NativeWindow
         if let childRole {
-          window = try await AXWorker.run { [params] in try resolveWindow(params, childRole) }
+          window = try await AXWorker.run { [params = JSONPayload(params)] in try resolveWindow(params.object, childRole) }
           guard window.parentEl == base.el, window.birth == base.birth,
             child.map({ sameWindow($0, window) && sameDocument(window, $0) }) ?? true
           else { throw RPCError(.targetChanged, "Attached \(childRole) changed.") }
@@ -326,8 +326,8 @@ struct LiveActionRef {
           pinDocument = true
           // Reads may suspend for AX IPC. Check the current window and the actual
           // element again: virtualized rows can reuse a handle with a new label.
-          let live = try await AXWorker.run { [params] in
-            let current = try resolveWindow(params, childRole)
+          let live = try await AXWorker.run { [params = JSONPayload(params)] in
+            let current = try resolveWindow(params.object, childRole)
             guard sameWindow(current, window), sameDocument(current, window),
               childRole == nil || current.parentEl == base.el
             else { throw RPCError(.targetChanged, "Window changed during live ref lookup.") }
@@ -352,8 +352,8 @@ struct LiveActionRef {
       // The action already owns the mutation lease. Only wait for AX events;
       // re-entering the read barrier here would wait on this very action.
       if watchPID == nil, params["app"] != nil {
-        watchPID = try? await AXWorker.run { [params] in
-          try Discovery().resolveApp(params).processIdentifier
+        watchPID = try? await AXWorker.run { [params = JSONPayload(params)] in
+          try Discovery().resolveApp(params.object).processIdentifier
         }
       }
       if let pid = watchPID {

@@ -1,17 +1,34 @@
 import Darwin
 import Foundation
+import os
 
 enum Shortcut {
-  private static let lifecycle = DispatchQueue(label: "com.fitchmultz.macuse.shortcut")
   private static let postExitDrainGraceMs = 250
-  private static var active: (Process, StagedArtifact?, DispatchGroup)?
+  private static let active = OSAllocatedUnfairLock(initialState: [UUID: ActiveRun]())
+
+  private struct ActiveRun: Sendable {
+    let child: Process, exited: DispatchGroup, directory: URL?
+
+    func signal(_ signal: Int32) {
+      guard child.isRunning else { return }
+      let pid = child.processIdentifier
+      if kill(pid, signal) != 0 && errno != ESRCH {
+        let code = errno
+        Logger().error("Cannot signal shortcut process \(pid) with \(signal): errno \(code)")
+      }
+    }
+  }
 
   static func terminateAndExit() -> Never {
-    lifecycle.sync {
-      if let (child, stage, exited) = active {
-        if child.isRunning { kill(child.processIdentifier, SIGKILL) }
-        exited.wait()
-        stage?.clean()
+    // Exclude launches through exit. Termination handlers only leave their groups.
+    active.withLock { runs in
+      for run in runs.values { run.signal(SIGKILL) }
+      let deadline = DispatchTime.now() + .seconds(2)
+      for run in runs.values {
+        if run.exited.wait(timeout: deadline) == .timedOut {
+          Logger().error("Timed out reaping shortcut process \(run.child.processIdentifier)")
+        }
+        if let directory = run.directory { StagedArtifact.clean(directory) }
       }
       exit(0)
     }
@@ -26,44 +43,65 @@ enum Shortcut {
   }
 
   // Keep draining both pipes even after the preview fills so a verbose shortcut cannot block.
-  private final class PipeCapture: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.fitchmultz.macuse.shortcut.pipe", qos: .utility)
+  private final class PipeCapture: Sendable {
+    typealias Output = (text: String, truncated: Bool)
+
+    private struct State: Sendable {
+      var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+      var data = Data()
+      var truncated = false
+      var eof = false
+      var finished = false
+      var continuation: CheckedContinuation<Output, Never>?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
     private let source: DispatchSourceRead
     private let handle: FileHandle
     private let limit = 256 * 1024
-    private var buffer = [UInt8](repeating: 0, count: 64 * 1024)
-    private var data = Data()
-    private var truncated = false
-    private var eof = false
 
     init(_ handle: FileHandle) {
       self.handle = handle
+      let queue = DispatchQueue(label: "com.fitchmultz.macuse.shortcut.pipe", qos: .utility)
       source = DispatchSource.makeReadSource(fileDescriptor: handle.fileDescriptor, queue: queue)
+      source.setEventHandler { [self] in drain() }
+      source.setCancelHandler { [self] in finish() }
     }
 
-    func read() async -> (text: String, truncated: Bool) {
+    private func drain() {
+      state.withLock { state in
+        var count: Int
+        repeat {
+          count = Darwin.read(handle.fileDescriptor, &state.buffer, state.buffer.count)
+        } while count < 0 && errno == EINTR
+        if count > 0 {
+          let remaining = limit - state.data.count
+          if count > remaining { state.truncated = true }
+          state.data.append(contentsOf: state.buffer[..<min(count, remaining)])
+          return
+        }
+        if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { return }
+        state.eof = count == 0
+        source.cancel()
+      }
+    }
+
+    private func finish() {
+      let result = state.withLock { state -> (CheckedContinuation<Output, Never>, Data, Bool)? in
+        guard !state.finished, let continuation = state.continuation else { return nil }
+        state.finished = true
+        state.continuation = nil
+        return (continuation, state.data, state.truncated || !state.eof)
+      }
+      guard let (continuation, data, truncated) = result else { return }
+      close(handle)
+      continuation.resume(returning: (String(decoding: data, as: UTF8.self), truncated))
+    }
+
+    func read() async -> Output {
       await withTaskCancellationHandler {
         await withCheckedContinuation { continuation in
-          source.setEventHandler { [self] in
-            let fd = handle.fileDescriptor
-            var count: Int
-            repeat {
-              count = Darwin.read(fd, &buffer, buffer.count)
-            } while count < 0 && errno == EINTR
-            if count > 0 {
-              let remaining = limit - data.count
-              if count > remaining { truncated = true }
-              if remaining > 0 { data.append(contentsOf: buffer[..<min(count, remaining)]) }
-              return
-            }
-            if count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { return }
-            if count == 0 { eof = true }
-            source.cancel()
-          }
-          source.setCancelHandler { [self] in
-            try? handle.close()
-            continuation.resume(returning: (String(decoding: data, as: UTF8.self), truncated || !eof))
-          }
+          state.withLock { $0.continuation = continuation }
           source.activate()
         }
       } onCancel: {
@@ -75,7 +113,15 @@ enum Shortcut {
     func cancel() { source.cancel() }
   }
 
-  static func run(_ p: Object) async throws -> Object {
+  private static func close(_ handle: FileHandle) {
+    do {
+      try handle.close()
+    } catch {
+      Logger().error("Failed to close a shortcut pipe: \(error)")
+    }
+  }
+
+  @MainActor static func run(_ p: Object) async throws -> Object {
     let name = try p.string("shortcut")
     guard !name.isEmpty, !name.utf8.contains(0) else {
       throw RPCError(.invalidArgument, "Expected a shortcut name or identifier.")
@@ -99,32 +145,44 @@ enum Shortcut {
       }
       options += ["--output-type", type]
     }
-    let stage = try p["outputPath"].map { _ in
-      try StagedArtifact(p.string("outputPath"), cwd: cwd, overwrite: p.flag("overwrite", true))
+    let stage: StagedArtifact?
+    if p["outputPath"] != nil {
+      let artifact = try StagedArtifact(
+        p.string("outputPath"), cwd: cwd, overwrite: p.flag("overwrite", true))
+      options += ["--output-path", artifact.file.path]
+      stage = consume artifact
+    } else {
+      stage = nil
     }
-    if let stage { options += ["--output-path", stage.file.path] }
     child.arguments =
       name.hasPrefix("-")
       ? ["run"] + options + ["--", name] : ["run", name] + options
     return try await execute(child, stage: stage)
   }
 
-  static func execute(_ child: Process, stage: StagedArtifact?) async throws -> Object {
+  @MainActor static func execute(_ child: Process, stage: consuming StagedArtifact?) async throws
+    -> [String: any Sendable]
+  {
     child.standardInput = FileHandle.nullDevice
     let stdout = Pipe(), stderr = Pipe()
     child.standardOutput = stdout
     child.standardError = stderr
-    defer {
-      lifecycle.sync {
-        stage?.clean()
-        if active?.0 === child { active = nil }
-      }
+    let id = UUID()
+    let directory: URL?
+    switch stage {
+    case .some(let artifact): directory = artifact.directory
+    case .none: directory = nil
     }
     let exited = DispatchGroup()
-    try lifecycle.sync {
+    try active.withLock { runs in
       defer {
-        try? stdout.fileHandleForWriting.close()
-        try? stderr.fileHandleForWriting.close()
+        close(stdout.fileHandleForWriting)
+        close(stderr.fileHandleForWriting)
+        // Process retains both pipes even when launch fails before capture takes over.
+        if runs[id] == nil {
+          close(stdout.fileHandleForReading)
+          close(stderr.fileHandleForReading)
+        }
       }
       try Task.checkCancellation()
       try setNonBlocking(stdout.fileHandleForReading)
@@ -139,11 +197,20 @@ enum Shortcut {
         exited.leave()
         throw error
       }
-      active = (child, stage, exited)
+      runs[id] = ActiveRun(child: child, exited: exited, directory: directory)
     }
+    defer { active.withLock { $0[id] = nil } }
+    return try await collect(
+      child, id: id, exited: exited, stdout: stdout, stderr: stderr, stage: stage)
+  }
+
+  private static func collect(
+    _ child: Process, id: UUID, exited: DispatchGroup, stdout: Pipe, stderr: Pipe,
+    stage: consuming StagedArtifact?
+  ) async throws -> [String: any Sendable] {
     let outCapture = PipeCapture(stdout.fileHandleForReading)
     let errCapture = PipeCapture(stderr.fileHandleForReading)
-    var result: Object = await withTaskCancellationHandler {
+    var result: [String: any Sendable] = await withTaskCancellationHandler {
       async let output = outCapture.read()
       async let errors = errCapture.read()
       await withCheckedContinuation { continuation in
@@ -160,7 +227,7 @@ enum Shortcut {
       let out = await output
       let err = await errors
       drainTimer.cancel()
-      var step: Object = [
+      var step: [String: any Sendable] = [
         "dispatched": true, "verified": false, "exitStatus": child.terminationStatus,
         "stdout": out.text, "stderr": err.text,
       ]
@@ -168,12 +235,9 @@ enum Shortcut {
       if err.truncated { step["stderrTruncated"] = true }
       return step
     } onCancel: {
-      lifecycle.async {
-        guard active?.0 === child, child.isRunning else { return }
-        child.terminate()
-        lifecycle.asyncAfter(deadline: .now() + .milliseconds(200)) {
-          if active?.0 === child, child.isRunning { kill(child.processIdentifier, SIGKILL) }
-        }
+      active.withLock { $0[id]?.signal(SIGTERM) }
+      DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(200)) {
+        active.withLock { $0[id]?.signal(SIGKILL) }
       }
     }
     if Task.isCancelled {

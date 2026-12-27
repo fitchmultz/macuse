@@ -15,7 +15,7 @@ func requireWindowLayout(_ window: NativeWindow, _ verb: String) throws {
 
 func windowPositionValue(_ origin: CGPoint) throws -> AXValue {
   var point = origin
-  guard let value = AXValueCreate(.cgPoint, &point) else {
+  guard point.x.isFinite, point.y.isFinite, let value = AXValueCreate(.cgPoint, &point) else {
     throw RPCError(.invalidArgument, "Invalid position.")
   }
   return value
@@ -23,7 +23,8 @@ func windowPositionValue(_ origin: CGPoint) throws -> AXValue {
 
 func windowSizeValue(_ dimensions: CGSize) throws -> AXValue {
   var size = dimensions
-  guard size.width > 0, size.height > 0, let value = AXValueCreate(.cgSize, &size) else {
+  guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
+    let value = AXValueCreate(.cgSize, &size) else {
     throw RPCError(.invalidArgument, "Invalid size.")
   }
   return value

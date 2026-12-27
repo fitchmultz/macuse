@@ -1,8 +1,15 @@
 import AppKit
 import ApplicationServices
 
+// Set the per-element timeout before publishing a handle to the probe. Never
+// set it on the system-wide element, which would change the process default.
+private func focusElement(_ element: AXUIElement) -> AXUIElement {
+  if axPid(element) != nil { AXUIElementSetMessagingTimeout(element, 0.25) }
+  return element
+}
+
 /// Never serialize an AX object or a custom role supplied by an application.
-struct FocusTarget: Equatable {
+struct FocusTarget: Equatable, Sendable {
   private static let roles: Set<String> = [
     kAXApplicationRole, kAXWindowRole, kAXSheetRole, kAXDrawerRole, kAXImageRole,
     kAXButtonRole, kAXRadioButtonRole, kAXCheckBoxRole, kAXPopUpButtonRole, kAXMenuButtonRole,
@@ -30,7 +37,6 @@ struct FocusTarget: Equatable {
   init(_ element: AXUIElement?) {
     guard let element else { self.init(); return }
     let pid = axPid(element)
-    if pid != nil { AXUIElementSetMessagingTimeout(element, 0.25) }
     let window = axWindowId(for: element)
       ?? axElement(element, kAXWindowAttribute).flatMap { axWindowId(for: $0) }
     self.init(
@@ -54,7 +60,7 @@ struct FocusLog {
 
   mutating func sample(
     _ focus: FocusState, keyboard: FocusTarget, pointer: FocusTarget, at: Date = .now
-  ) -> Object? {
+  ) -> sending Object? {
     let moved = previous?.recipient != focus.recipient
     let initial = previous == nil
     guard initial || moved || previous?.pid != focus.pid || previous?.app != focus.app
@@ -73,13 +79,13 @@ struct FocusLog {
   }
 }
 
-struct FocusNotice {
+struct FocusNotice: Sendable {
   static let notifications = [
     kAXWindowCreatedNotification, kAXSheetCreatedNotification,
     kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification,
   ]
-  private enum Subject {
-    case element(AXUIElement), app(FocusTarget), dropped(Int)
+  private enum Subject: Sendable {
+    case element(AXReference), app(FocusTarget), dropped(Int)
   }
   private let at: Date
   private let name: String
@@ -89,7 +95,7 @@ struct FocusNotice {
     guard let name = Self.notifications.first(where: { $0 == notification }) else { return nil }
     self.at = at
     self.name = name
-    subject = .element(element)
+    subject = .element(AXReference(wrappedValue: focusElement(element)))
   }
 
   init(activated: FocusTarget, at: Date = .now) {
@@ -135,11 +141,11 @@ struct FocusNotice {
   }
 
   // Only the event subject was seen at callback time. Never backdate a later focus sample.
-  func row(resolve: (AXUIElement) -> FocusTarget) -> Object {
+  func row(resolve: (AXUIElement) -> FocusTarget) -> sending Object {
     var row = focusRow(at, name)
     switch subject {
     case .app(let target): row["changed"] = target.json
-    case .element(let element): row["changed"] = resolve(element).json
+    case .element(let element): row["changed"] = resolve(element.wrappedValue).json
     case .dropped(let count): row["count"] = count
     }
     return row
@@ -150,12 +156,16 @@ struct FocusNotice {
 private actor FocusProbe {
   nonisolated let executor = DispatchSerialQueue(label: "macuse.focus", qos: .utility)
   nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
-  private let subscriptions = AXSubscriptions()
+  private var subscriptions: AXSubscriptions? = AXSubscriptions()
   private var log = FocusLog()
 
-  func stop(_ wake: AXWake) { subscriptions.setWatches([], wake: wake) }
+  func stop() {
+    subscriptions?.invalidate()
+    subscriptions = nil
+  }
 
-  func sample(_ wake: AXWake, notices: [FocusNotice]) throws -> [Object] {
+  func sample(_ wake: AXWake, notices: [FocusNotice]) throws -> sending [Object] {
+    guard let subscriptions else { throw CancellationError() }
     let system = AXIsProcessTrusted() ? AXUIElementCreateSystemWide() : nil
     var pids = Set<pid_t>()
     if system != nil {
@@ -170,9 +180,10 @@ private actor FocusProbe {
       return AXWatch.on(pid, app, FocusNotice.notifications)
     }, wake: wake)
     try Task.checkCancellation()
-    var rows = try notices.map { note in
+    var rows = [Object]()
+    for note in notices {
       try Task.checkCancellation()
-      return note.row { FocusTarget(system == nil ? nil : $0) }
+      rows.append(note.row { FocusTarget(system == nil ? nil : $0) })
     }
     // Sample again after registration and event resolution, which may have stalled on another app.
     let front = NSWorkspace.shared.frontmostApplication
@@ -183,12 +194,13 @@ private actor FocusProbe {
       AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit)
     }
     try Task.checkCancellation()
-    let keyboard = FocusTarget(element)
+    let keyboard = FocusTarget(element.map(focusElement))
     let focus = FocusState(
       pid: front?.processIdentifier, app: front?.localizedName,
       window: keyboard.pid == front?.processIdentifier ? keyboard.windowId : nil,
       recipient: element, target: nil, targetWindow: nil)
-    if let row = log.sample(focus, keyboard: keyboard, pointer: FocusTarget(hit), at: at) {
+    let pointer = FocusTarget(hit.map(focusElement))
+    if let row = log.sample(focus, keyboard: keyboard, pointer: pointer, at: at) {
       rows.append(row)
     }
     return rows
@@ -218,9 +230,11 @@ private actor FocusProbe {
     defer { waiting = false }
     while true {
       try Task.checkCancellation()
+      guard !wake.invalidated else { throw CancellationError() }
       let seen = wake.revision, notices = pending.drain()
       let rows = try await probe.sample(wake, notices: notices)
       try Task.checkCancellation()
+      guard !wake.invalidated else { throw CancellationError() }
       if !rows.isEmpty { return ["events": rows] }
       try await wake.wait(after: seen, until: .now + .milliseconds(200))
     }
@@ -228,6 +242,8 @@ private actor FocusProbe {
 
   func invalidate() async {
     wake.invalidate()
-    await probe.stop(wake)
+    pending = FocusNotice.Buffer()
+    // Every caller must await the probe, even if another invalidation is in flight.
+    await probe.stop()
   }
 }

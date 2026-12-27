@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import { checkPolicyConfig } from "./engineering-policy-config.mjs";
 import { checkCoverage, projectFiles } from "./engineering-policy-coverage.mjs";
-import { checkDirectives } from "./engineering-policy-directives.mjs";
+import { checkDirectives, loadWaivers } from "./engineering-policy-directives.mjs";
 
 const files = projectFiles();
-checkPolicyConfig();
+const waivers = loadWaivers();
+checkPolicyConfig(waivers);
 checkCoverage(files);
-checkDirectives(files);
-console.log("Engineering policy, project coverage, and directive inventory verified.");
+checkDirectives(files, waivers);
+console.log("Engineering policy, project coverage, waivers, and directive inventory verified.");

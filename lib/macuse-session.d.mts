@@ -71,4 +71,5 @@ export class MacuseSession {
   reset(input?: { restart?: boolean | undefined }): Promise<MacuseResult>;
   status(): { native: ReturnType<SessionNativeClient["status"]> };
   stop(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
 }

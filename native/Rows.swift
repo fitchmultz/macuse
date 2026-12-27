@@ -1,6 +1,6 @@
 import AppKit
 
-struct RowRange {
+struct RowRange: Sendable {
   let start: Int, count: Int
   let scope: RowScope, query: RowQuery
 
@@ -15,12 +15,13 @@ struct RowRange {
   }
 
   func indices(total: Int) -> Range<Int> {
+    guard total > 0 else { return 0..<0 }
     let first = min(start, total)
     return first..<(first + min(count, total - first))
   }
 }
 
-struct RowSelector {
+struct RowSelector: Sendable {
   let index: Int?, text: String?, mode: TextMatchMode
   let query: RowQuery?
 
@@ -44,8 +45,9 @@ func readRows(_ action: Object, table: StoredElement, deadline: DispatchTime? = 
   try AXTableRows(table: table.el, deadline: deadline).read(action)
 }
 
-struct LiveRowMatch {
-  let el: AXUIElement, index: Int, text: String?
+struct LiveRowMatch: Sendable {
+  @AXReference var el: AXUIElement
+  let index: Int, text: String?
   fileprivate let columns: AXTableRows.Columns?, cells: [Int: String]
   var hasCellGuard: Bool { columns != nil }
 }
@@ -67,6 +69,9 @@ private func rowCount(_ table: AXUIElement) throws -> Int {
 }
 
 private func rowSlice(_ table: AXUIElement, _ range: Range<Int>) throws -> [AXUIElement] {
+  guard range.lowerBound >= 0 else {
+    throw RPCError(.invalidArgument, "AXRows range start must be nonnegative.")
+  }
   var raw: CFArray?
   try checkRowsStatus(AXUIElementCopyAttributeValues(
     table, kAXRowsAttribute as CFString, range.lowerBound, range.count, &raw))
@@ -74,10 +79,7 @@ private func rowSlice(_ table: AXUIElement, _ range: Range<Int>) throws -> [AXUI
 }
 
 private func rowElements(_ raw: CFTypeRef?, key: String) throws -> [AXUIElement] {
-  // A conditional cast of a CFArray doesn't validate its members' CF types.
-  guard let elements = raw as? [AXUIElement],
-    elements.allSatisfy({ CFGetTypeID($0) == AXUIElementGetTypeID() })
-  else {
+  guard let elements = checkedAXElements(raw) else {
     throw RPCError(.actionFailed, "\(key) did not contain elements.")
   }
   return elements
@@ -90,18 +92,16 @@ extension AXBatch {
   }
 
   fileprivate func header() throws -> AXUIElement? {
-    guard let raw = try checked(kAXHeaderAttribute), CFGetTypeID(raw) == AXUIElementGetTypeID()
-    else { return nil }
-    return (raw as! AXUIElement)
+    checkedCF(try checked(kAXHeaderAttribute), as: AXUIElement.self)
   }
 }
 
-struct AXTableRows {
-  let table: AXUIElement
+struct AXTableRows: Sendable {
+  @AXReference var table: AXUIElement
   var deadline: DispatchTime?
-  var count = rowCount
-  var slice = rowSlice
-  var batch = AXBatch.init
+  var count: @Sendable (AXUIElement) throws -> Int = rowCount
+  var slice: @Sendable (AXUIElement, Range<Int>) throws -> [AXUIElement] = rowSlice
+  var batch: @Sendable (AXUIElement, [String]) -> AXBatch = AXBatch.init
 
   func check() throws {
     try Task.checkCancellation()
@@ -110,60 +110,127 @@ struct AXTableRows {
     }
   }
 
+  private func validatedRowCount() throws -> Int {
+    let total = try count(table)
+    guard total >= 0 else {
+      throw RPCError(.actionFailed, "AXRows returned a negative row count.")
+    }
+    return total
+  }
+
   func rows(_ indices: Range<Int>) throws -> [AXUIElement] {
     try check()
-    let elements = try indices.isEmpty ? [] : slice(table, indices)
-    guard elements.count == indices.count else {
-      throw RPCError(.targetChanged, "AXRows changed while reading the requested range.")
+    guard indices.lowerBound >= 0 else {
+      throw RPCError(.invalidArgument, "AXRows range start must be nonnegative.")
     }
-    return elements
+    guard !indices.isEmpty else { return [] }
+    var result = [AXUIElement]()
+    var cursor = indices.lowerBound
+    while cursor < indices.upperBound {
+      try check()
+      let step = min(indices.upperBound - cursor, AXWalkDefaults.maxElements)
+      let chunk = cursor..<(cursor + step)
+      let elements = try slice(table, chunk)
+      guard elements.count == chunk.count else {
+        throw RPCError(.targetChanged, "AXRows changed while reading the requested range.")
+      }
+      result.append(contentsOf: elements)
+      cursor += step
+    }
+    return result
   }
 
   private func row(at index: Int) throws -> AXUIElement {
-    try rows(index..<(index + 1))[0]
+    guard index >= 0 else {
+      throw RPCError(.targetNotFound, "Row index \(index) is negative.")
+    }
+    let (end, overflow) = index.addingReportingOverflow(1)
+    guard !overflow else {
+      throw RPCError(.targetNotFound, "Row index \(index) is outside the table's rows.")
+    }
+    guard let element = try rows(index..<end).first else {
+      throw RPCError(.targetChanged, "AXRows changed while reading the requested range.")
+    }
+    return element
   }
 
   func read(_ action: Object) throws -> Object {
     let range = try RowRange(action)
     try check()
-    let total = try count(table)
+    let total = try validatedRowCount()
     let columns = try columnLayout()
-    let query = try range.query.resolve(names: columns.names, count: columns.count)
+    let query = try range.query.resolve(names: columns.names, count: columns.reportedCount)
     let elements = try scopedRows(range.scope, range: range.indices(total: total), total: total)
     let sparse = range.query.hasPredicates || query.projection != nil
-    var width = columns.names.count
-    let result: [Object] = try elements.compactMap { index, el in
+    let deferForLayout = query.projection == nil && columns.isOversized
+    var width = columns.denseWidth() ?? columns.exposedCount
+    var deferred = [(index: Int, row: RowData)]()
+    var result = [Object]()
+    for (index, el) in elements {
       var row = try readRow(el, columns: columns, selecting: false, sparse: sparse)
-      guard try query.matches({ try load(&row, at: $0) }) else { return nil }
-      var entry: Object = ["index": index]
-      if let indices = query.projection ?? row.columnIndices {
-        entry["cells"] = try indices.map { try load(&row, at: $0) ?? "" }
-        if query.projection == nil { entry["columnIndices"] = indices }
+      guard try query.matches({ try load(&row, at: $0) }) else { continue }
+      if deferForLayout {
+        deferred.append((index, row))
       } else {
-        entry["cells"] = try (0..<row.width).map { try load(&row, at: $0) ?? "" }
-        width = max(width, row.width)
+        result.append(try formatRow(index: index, row: &row, projection: query.projection, width: &width))
       }
-      entry["selected"] = row.selected
-      return entry
     }
     try check()
     var page: Object = ["rowCount": total, "rows": result]
-    if columns.names.contains(where: { !$0.isEmpty }) {
-      let headers = columns.names + [String](repeating: "", count: width - columns.names.count)
-      page["columns"] = query.project(headers)
+    if deferForLayout {
+      // Oversized or sparse explicit header indices; compact all exposed AX column
+      // indices (labeled and unlabeled) plus returned cell indices and always emit columns.
+      var positions = columns.exposedIndices
+      for item in deferred {
+        positions.formUnion(item.row.cellIndices)
+      }
+      let sorted = positions.sorted()
+      let (totalCells, overflow) = deferred.count.multipliedReportingOverflow(by: sorted.count)
+      let emitPerRowSparse = overflow || totalCells > 1_000_000
+      result = try deferred.map { index, row in
+        try check()
+        var mutable = row
+        var entry: Object = ["index": index]
+        let indices = emitPerRowSparse ? mutable.cellIndices : sorted
+        entry["cells"] = try indices.map { try load(&mutable, at: $0) ?? "" }
+        entry["columnIndices"] = indices
+        entry["selected"] = mutable.selected
+        return entry
+      }
+      page["columns"] = sorted.map { columns.name(at: $0) }
+      page["columnIndices"] = sorted
+      page["rows"] = result
+    } else if columns.hasNamedHeader {
+      page["columns"] = query.project(header: columns.name(at:))
+        ?? (0..<width).map { columns.name(at: $0) }
     }
     return page
+  }
+
+  private func formatRow(
+    index: Int, row: inout RowData, projection: [Int]?, width: inout Int
+  ) throws -> Object {
+    var entry: Object = ["index": index]
+    if let indices = projection ?? row.columnIndices {
+      entry["cells"] = try indices.map { try load(&row, at: $0) ?? "" }
+      if projection == nil { entry["columnIndices"] = indices }
+    } else {
+      entry["cells"] = try (0..<row.width).map { try load(&row, at: $0) ?? "" }
+      width = max(width, row.width)
+    }
+    entry["selected"] = row.selected
+    return entry
   }
 
   func resolve(_ selectors: [Object]) throws -> [LiveRowMatch] {
     let queries = try selectors.map(RowSelector.init)
     try check()
     guard !queries.isEmpty else { return [] }
-    let total = try count(table)
+    let total = try validatedRowCount()
     var positions = [Int: [Int]](), searches = [Int]()
     for (i, query) in queries.enumerated() {
       if let index = query.index {
-        guard index < total else {
+        guard index >= 0, index < total else {
           throw RPCError(.targetNotFound, "Row index \(index) is outside the table's \(total) rows.")
         }
         positions[index, default: []].append(i)
@@ -174,7 +241,7 @@ struct AXTableRows {
     let columns = try queries.contains { $0.query != nil } ? columnLayout() : nil
     let filters = try queries.map { selector -> ResolvedRowQuery? in
       guard let columns else { return nil }
-      return try selector.query?.resolve(names: columns.names, count: columns.count)
+      return try selector.query?.resolve(names: columns.names, count: columns.reportedCount)
     }
     var matches = [(row: LiveRowMatch, enabled: Bool)?](repeating: nil, count: queries.count)
     func visit(_ el: AXUIElement, index: Int) throws {
@@ -278,8 +345,28 @@ struct AXTableRows {
     return attrs
   }
 
-  fileprivate struct Columns: Equatable {
-    let count: Int?, names: [String]
+  fileprivate struct Columns: Equatable, Sendable {
+    // Keep reportedCount verbatim as bounds metadata; never substitute exposedCount.
+    // Allow dense positional alignment only when backed by exposed AX columns/cells
+    // or within AXWalkDefaults.maxElements so unbacked counts never trigger huge allocations.
+    let reportedCount: Int?
+    let names: [Int: String]
+    let exposedIndices: Set<Int>
+    let exposedCount: Int
+
+    var hasNamedHeader: Bool { names.values.contains { !$0.isEmpty } }
+    var isOversized: Bool {
+      if let reportedCount, reportedCount > AXWalkDefaults.maxElements { return true }
+      if exposedCount > AXWalkDefaults.maxElements { return true }
+      return exposedIndices.contains { $0 >= AXWalkDefaults.maxElements }
+    }
+    func name(at index: Int) -> String { names[index] ?? "" }
+
+    func denseWidth(backedBy cellCount: Int = 0) -> Int? {
+      guard let reportedCount else { return nil }
+      let limit = max(exposedCount, cellCount, AXWalkDefaults.maxElements)
+      return reportedCount <= limit ? reportedCount : nil
+    }
   }
 
   private func columnLayout() throws -> Columns {
@@ -287,22 +374,32 @@ struct AXTableRows {
     let attrs = batch(table, [
       kAXColumnCountAttribute, kAXColumnsAttribute, kAXColumnHeaderUIElementsAttribute, kAXHeaderAttribute,
     ])
+    try check()
     let columns = try attrs.elements(kAXColumnsAttribute)
     let reported = asAXInt(try attrs.checked(kAXColumnCountAttribute))
-    let count = reported.flatMap { $0 > 0 && $0 != NSNotFound ? $0 : nil }
+    if let reported, reported < 0 {
+      throw RPCError(.actionFailed, "AXColumnCount returned a negative column count.")
+    }
+    let reportedCount = reported.flatMap { $0 > 0 && $0 != NSNotFound ? $0 : nil }
       ?? (columns.isEmpty ? nil : columns.count)
     var headers = try attrs.elements(kAXColumnHeaderUIElementsAttribute)
     if headers.isEmpty, let header = try attrs.header() {
       try check()
       headers = try batch(header, [kAXChildrenAttribute]).elements(kAXChildrenAttribute)
     }
-    var names = [String](repeating: "", count: count ?? headers.count)
-    for offset in names.indices {
+    let exposedCount = min(max(columns.count, headers.count), reportedCount ?? max(columns.count, headers.count))
+    // Iterate only over columns/headers returned by AX; never allocate or loop to an unbacked AXColumnCount.
+    var names = [Int: String]()
+    var exposedIndices = Set<Int>()
+    for offset in 0..<exposedCount {
+      try check()
       var index = offset
       var header: AXUIElement?
       if offset < columns.count {
         let column = try attributes(columns[offset], [kAXIndexAttribute, kAXHeaderAttribute])
-        if let position = asAXInt(try column.checked(kAXIndexAttribute)), names.indices.contains(position) {
+        if let position = asAXInt(try column.checked(kAXIndexAttribute)), position >= 0,
+          position != NSNotFound, reportedCount.map({ position < $0 }) ?? true
+        {
           index = position
         }
         header = try column.header()
@@ -312,10 +409,13 @@ struct AXTableRows {
       if let header {
         var label = try attributes(header, [])
         _ = try label.selectorText()
-        names[index] = display(label) ?? names[index]
+        names[index] = display(label) ?? names[index] ?? ""
       }
+      exposedIndices.insert(index)
     }
-    return Columns(count: count, names: names)
+    return Columns(
+      reportedCount: reportedCount, names: names,
+      exposedIndices: exposedIndices, exposedCount: exposedCount)
   }
 
   private func display(_ attrs: AXBatch) -> String? {
@@ -332,6 +432,7 @@ struct AXTableRows {
     var strings = [String?]()
     var pending = [Int: AXBatch]()
     var width = 0
+    var cellIndices = [Int]()
     var columnIndices: [Int]?
     var selected: Bool?
     var enabled = true
@@ -342,9 +443,9 @@ struct AXTableRows {
   private func load(_ row: inout RowData, at index: Int) throws -> String? {
     if var cell = row.pending.removeValue(forKey: index) {
       try check()
-      // Fetch child handles in the same IPC as selectorText's missing labels and safe value.
+      // Fetch missing labels and safe value; cellText fetches bounded children separately.
       if !cell.secure {
-        cell.read(AXBatch.textLabels + [kAXChildrenAttribute] + (cell.canReadValue ? [kAXValueAttribute] : []))
+        cell.read(AXBatch.textLabels + (cell.canReadValue ? [kAXValueAttribute] : []))
       }
       var strings = [String?]()
       row.cells[index] = try cellText(&cell, strings: &strings)
@@ -372,20 +473,23 @@ struct AXTableRows {
         indices.append(0)
       }
     }
-    var keys = sparse ? [] : [kAXChildrenAttribute]
+    var keys = [String]()
     if columns != nil { keys.append(kAXColumnIndexRangeAttribute) }
     var next = 0
     // AXCells may repeat the same merged cell for each covered column.
     var seen = Set<AXUIElement>()
     var occupied = Set<Int>()
-    for child in children where seen.insert(child).inserted {
+    for child in children {
+      try check()
+      guard seen.insert(child).inserted else { continue }
       var cell = try attributes(child, keys, labels: !sparse)
       if cell.role == kAXDisclosureTriangleRole { continue }
       let range = try columns == nil ? nil : axRange(cell.checked(kAXColumnIndexRangeAttribute))
       let span = range.flatMap { $0.location != NSNotFound && $0.length > 0 ? $0 : nil }
       let index = span?.location ?? next
       let length = span?.length ?? 1
-      guard length <= (columns?.count ?? Int.max) - index else {
+      let limit = columns?.reportedCount ?? Int.max
+      guard index >= 0, index <= limit, length > 0, length <= limit - index else {
         throw RPCError(.targetChanged, "The cell is outside the table's columns.")
       }
       guard occupied.insert(index).inserted else {
@@ -405,34 +509,59 @@ struct AXTableRows {
         if let value = row.cells[index], !value.isEmpty { row.strings.append(value) }
       }
     }
+    row.cellIndices = indices
     if let columns {
-      // Never allocate padding out to an unverified AXColumnIndexRange. Keep AX order
-      // and return its source indices when the exposed shape can't represent a gap.
-      row.width = columns.count ?? max(columns.names.count, indices.count)
-      if columns.count == nil, indices.contains(where: { $0 >= row.width }) { row.columnIndices = indices }
+      // Never allocate padding out to an unverified AXColumnIndexRange or a huge
+      // unbacked AXColumnCount. Keep AX order and return source indices instead.
+      let denseWidth = columns.denseWidth(backedBy: indices.count)
+      row.width = denseWidth ?? max(columns.exposedCount, indices.count)
+      if denseWidth == nil, indices.contains(where: { $0 >= row.width }) { row.columnIndices = indices }
     }
-    row.selected = try attrs.checked(kAXSelectedAttribute) as? Bool
-    row.enabled = try attrs.checked(kAXEnabledAttribute) as? Bool != false
+    if selecting {
+      row.enabled = try attrs.checked(kAXEnabledAttribute) as? Bool != false
+    } else {
+      row.selected = try attrs.checked(kAXSelectedAttribute) as? Bool
+    }
     return row
   }
+
+  private static let maxCellDepth = 128
+  private static let maxCellElements = 2_000
 
   private func cellText(_ cell: inout AXBatch, strings: inout [String?]) throws -> String? {
     strings += try cell.selectorText()
     if cell.secure { return nil }
+    let overflow = RPCError(.actionFailed, "Cell text traversal exceeded its safe accessibility limit.")
     var parts = [String]()
     var explicitEmpty = false, redacted = false
     var seen: Set<AXUIElement> = [cell.el]
-    var pending = try Array(cell.elements(kAXChildrenAttribute).reversed())
-    while let el = pending.popLast() {
-      guard seen.insert(el).inserted else { continue }
-      var attrs = try attributes(el, [kAXChildrenAttribute])
+    var pending = [(el: AXUIElement, depth: Int)]()
+    func enqueue(_ children: [AXUIElement], depth: Int) throws {
+      // Reject oversized child slices before deduplication so repeated references
+      // in the prefix cannot hide trailing elements past the slice bound.
+      guard children.count <= Self.maxCellElements else { throw overflow }
+      var fresh = [AXUIElement]()
+      for child in children {
+        try check()
+        guard seen.insert(child).inserted else { continue }
+        if depth > Self.maxCellDepth || seen.count > Self.maxCellElements {
+          throw overflow
+        }
+        fresh.append(child)
+      }
+      pending += fresh.reversed().map { ($0, depth) }
+    }
+    try enqueue(boundedChildren(cell, limit: Self.maxCellElements + 1), depth: 1)
+    while let (el, depth) = pending.popLast() {
+      try check()
+      var attrs = try attributes(el, [])
       strings += try attrs.selectorText()
       if attrs.secure { redacted = true; continue }
       if attrs.role == kAXDisclosureTriangleRole { continue }
       if let value = display(attrs) {
         if value.isEmpty { explicitEmpty = true } else { parts.append(value) }
       }
-      pending += try attrs.elements(kAXChildrenAttribute).reversed()
+      try enqueue(boundedChildren(attrs, limit: Self.maxCellElements + 1), depth: depth + 1)
     }
     let own = display(cell)
     if !parts.isEmpty, cell.role == kAXCellRole || own?.isEmpty != false {
@@ -440,5 +569,21 @@ struct AXTableRows {
     }
     if let own, !own.isEmpty { return own }
     return !redacted && (own == "" || explicitEmpty) ? "" : nil
+  }
+
+  private func boundedChildren(_ attrs: AXBatch, limit: Int) throws -> [AXUIElement] {
+    if attrs.didRead(kAXChildrenAttribute) {
+      return try attrs.elements(kAXChildrenAttribute)
+    }
+    // Live calls omit AXChildren from AXBatch; bound the IPC slice to the remaining walk budget.
+    var raw: CFArray?
+    let status = AXUIElementCopyAttributeValues(
+      attrs.el, kAXChildrenAttribute as CFString, 0, CFIndex(limit), &raw)
+    if status == .attributeUnsupported || status == .noValue { return [] }
+    guard status == .success else {
+      throw RPCError(status == .apiDisabled ? .permissionDenied : .actionFailed,
+        "Reading \(kAXChildrenAttribute) returned AX error \(status.rawValue).", axError: status)
+    }
+    return try rowElements(raw, key: kAXChildrenAttribute)
   }
 }

@@ -35,8 +35,8 @@ function isRecord(value) {
 }
 
 /** @returns {string[]} */
-function shippedMarkdownFiles() {
-  const stdout = execFileSync("npm", ["pack", "--dry-run", "--json"], {
+function packedFiles() {
+  const stdout = execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
     cwd: repoRoot,
     encoding: "utf8",
   });
@@ -52,11 +52,16 @@ function shippedMarkdownFiles() {
   /** @type {string[]} */
   const files = [];
   for (const item of entry.files) {
-    if (isRecord(item) && typeof item.path === "string" && item.path.endsWith(".md")) {
+    if (isRecord(item) && typeof item.path === "string") {
       files.push(item.path);
     }
   }
   return files.sort((left, right) => left.localeCompare(right));
+}
+
+/** @returns {string[]} */
+function shippedMarkdownFiles() {
+  return packedFiles().filter((file) => file.endsWith(".md"));
 }
 
 /** @param {string} absPath @param {Map<string, Set<string>>} cache @returns {Set<string>} */
@@ -201,7 +206,7 @@ nodeTest(
   },
 );
 
-nodeTest("package metadata keeps Pi entrypoints present and docs aligned with engines.node", () => {
+nodeTest("package metadata keeps Pi entrypoints shipped and docs aligned with engines.node", () => {
   const pkg = /** @type {unknown} */ (
     JSON.parse(readFileSync(resolve(repoRoot, "package.json"), "utf8"))
   );
@@ -224,20 +229,30 @@ nodeTest("package metadata keeps Pi entrypoints present and docs aligned with en
     );
   }
 
+  assert.ok(
+    Array.isArray(pkg.pi.extensions) && pkg.pi.extensions.length > 0,
+    "package.json pi.extensions must be a non-empty array",
+  );
+  assert.ok(
+    Array.isArray(pkg.pi.skills) && pkg.pi.skills.length > 0,
+    "package.json pi.skills must be a non-empty array",
+  );
+  const shipped = packedFiles();
+  const shippedSet = new Set(shipped);
   /** @type {string[]} */
   const paths = [];
   for (const field of [pkg.pi.extensions, pkg.pi.skills]) {
-    if (!Array.isArray(field)) {
-      continue;
-    }
     for (const entry of field) {
       assert.ok(typeof entry === "string", "Pi entrypoint must be a string");
       paths.push(entry);
     }
   }
-  assert.ok(paths.length > 0);
   for (const entry of paths) {
     assert.ok(existsSync(resolve(repoRoot, entry)), `Missing Pi entrypoint: ${entry}`);
+    const normalized = entry.replace(/^\.\//u, "").replace(/\/$/u, "");
+    const isShipped =
+      shippedSet.has(normalized) || shipped.some((file) => file.startsWith(`${normalized}/`));
+    assert.ok(isShipped, `Pi entrypoint is missing from npm pack tarball: ${normalized}`);
   }
 });
 

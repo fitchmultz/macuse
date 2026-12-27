@@ -45,27 +45,40 @@ async function* readNativeFrames(stream) {
 /** @param {import('node:test').TestContext} t */
 async function spawnHost(t) {
   const prevHome = process.env.HOME;
-  const home = await mkdtemp("/tmp/macuse-chunk-");
-  process.env.HOME = home;
-  const dir = join(home, "Library", "Application Support", "macuse", "links");
-  const child = spawn(process.execPath, [hostScript], {
-    cwd: home,
-    env: { ...process.env, TMPDIR: home },
-  });
+  /** @type {{home?: string, child?: import('node:child_process').ChildProcessWithoutNullStreams, exited?: Promise<unknown[]>}} */
+  const state = {};
   t.after(async () => {
     if (prevHome === undefined) {
       delete process.env.HOME;
     } else {
       process.env.HOME = prevHome;
     }
-    if (child.exitCode === null && child.signalCode === null) {
-      child.stdin.destroy();
-      child.stdout.destroy();
-      child.kill("SIGKILL");
-      await once(child, "exit");
+    if (
+      state.child !== undefined &&
+      state.child.exitCode === null &&
+      state.child.signalCode === null
+    ) {
+      state.child.stdin.destroy();
+      state.child.stdout.destroy();
+      state.child.kill("SIGKILL");
     }
-    await rm(home, { recursive: true, force: true });
+    if (state.exited !== undefined) {
+      await state.exited;
+    }
+    if (state.home !== undefined) {
+      await rm(state.home, { recursive: true, force: true });
+    }
   });
+  const home = await mkdtemp("/tmp/macuse-chunk-");
+  state.home = home;
+  process.env.HOME = home;
+  const dir = join(home, "Library", "Application Support", "macuse", "links");
+  const child = spawn(process.execPath, [hostScript], {
+    cwd: home,
+    env: { ...process.env, TMPDIR: home },
+  });
+  state.child = child;
+  state.exited = once(child, "exit");
   const sock = await t.waitFor(async () => {
     const entry = (await readdir(dir)).find((name) => name.endsWith(".sock"));
     assert.ok(entry !== undefined);
@@ -2647,6 +2660,221 @@ nodeTest(
         message:
           'Multiple matching visible elements (4 found: button "First", button "Second", button "Third"). Narrow the selector.',
       },
+    });
+  },
+);
+
+nodeTest(
+  "runPage redacts flipped password inputs, revalidates fill on focus, guards prototype roles, empty press, and shadow inert",
+  () => {
+    const ctx = createContext({});
+    runInContext(
+      `
+    class El {
+      constructor(tag) {
+        this.localName = tag;
+        this.attrs = {};
+        this.children = [];
+        this.childNodes = [];
+        this.parentElement = null;
+        this.isConnected = true;
+        this.ownerDocument = document;
+        this.shadowRoot = null;
+        this.assignedSlot = null;
+        this.textContent = "";
+        this.style = { display: "block", visibility: "visible" };
+        this.handlers = {};
+      }
+      getAttribute(k) { return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null; }
+      matches(sel) {
+        return sel.split(",").some((part) => {
+          const s = part.trim();
+          if (s === ":disabled") return this.disabled === true;
+          if (s === "button:disabled") return this.localName === "button" && this.disabled === true;
+          if (s === '[aria-disabled="true"]') return this.attrs["aria-disabled"] === "true";
+          if (s === "[inert]") return Object.hasOwn(this.attrs, "inert");
+          if (s === "[readonly]") return Object.hasOwn(this.attrs, "readonly");
+          if (s === "[aria-readonly=true]") return this.attrs["aria-readonly"] === "true";
+          if (s === "[tabindex]:not([tabindex=\\"-1\\"])") return this.attrs.tabindex !== undefined && this.attrs.tabindex !== "-1";
+          if (s === "input:not([type=hidden])") return this.localName === "input" && this.type !== "hidden";
+          if (s === "#pw") return this.attrs.id === "pw";
+          if (s === "#flip") return this.attrs.id === "flip";
+          if (s === "#hide") return this.attrs.id === "hide";
+          if (s === "#inner-btn") return this.attrs.id === "inner-btn";
+          if (s === "body") return this.localName === "body";
+          return false;
+        });
+      }
+      closest() { return null; }
+      getRootNode() { return this._root ?? document; }
+      dispatchEvent(ev) {
+        const list = this.handlers[ev.type] ?? [];
+        for (const fn of list) fn(ev);
+        return true;
+      }
+      focus() {
+        if (typeof this.onfocus === "function") this.onfocus();
+      }
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (node) => {
+          for (const child of node.children) {
+            if (child.matches(sel)) out.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return out;
+      }
+      querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; }
+    }
+    class HTMLElement extends El {}
+    class HTMLInputElement extends HTMLElement {
+      constructor(id, type) {
+        super("input");
+        this.attrs.id = id;
+        this.type = type;
+        this._value = "";
+      }
+      get value() { return this._value; }
+      set value(v) { this._value = String(v); }
+    }
+    class HTMLTextAreaElement extends HTMLElement {}
+    class HTMLSelectElement extends HTMLElement {}
+    class HTMLButtonElement extends HTMLElement {}
+    class HTMLAnchorElement extends HTMLElement {}
+    class HTMLAreaElement extends HTMLElement {}
+    class HTMLIFrameElement extends HTMLElement {}
+    class HTMLImageElement extends HTMLElement {}
+    class HTMLLabelElement extends HTMLElement {}
+    class Text {}
+    class ShadowRoot {
+      constructor(host) { this.host = host; this.children = []; }
+      querySelectorAll(sel) { return this.children.filter((c) => c.matches(sel)); }
+    }
+    class Event { constructor(type) { this.type = type; } }
+    class InputEvent extends Event {}
+    globalThis.document = {
+      URL: "https://example.test/",
+      title: "T",
+      visibilityState: "visible",
+      hasFocus: () => false,
+      activeElement: null,
+      body: null,
+      documentElement: null,
+      querySelector: (s) => s === "body" ? globalThis.document.documentElement.querySelector("body") : globalThis.document.documentElement.querySelector(s),
+      querySelectorAll: (s) => globalThis.document.documentElement.querySelectorAll(s),
+      createNodeIterator: (root) => {
+        const list = [];
+        const walk = (n) => {
+          for (const c of n.children ?? []) {
+            list.push(c);
+            walk(c);
+          }
+        };
+        walk(root);
+        let i = 0;
+        return { nextNode: () => list[i++] ?? null };
+      },
+    };
+    const pw = new HTMLInputElement("pw", "password");
+    pw.onfocus = () => { pw.type = "text"; };
+    const flip = new HTMLInputElement("flip", "text");
+    flip.onfocus = () => { flip.type = "password"; };
+    flip.handlers.input = [() => { flip.type = "text"; }];
+    const hide = new HTMLInputElement("hide", "text");
+    hide.onfocus = () => { hide.type = "hidden"; };
+    const ctor = new HTMLElement("constructor");
+    ctor.attrs.tabindex = "0";
+    const proto = new HTMLElement("__proto__");
+    proto.attrs.tabindex = "0";
+    const inertHost = new HTMLElement("div");
+    inertHost.attrs.inert = "";
+    const sr = new ShadowRoot(inertHost);
+    inertHost.shadowRoot = sr;
+    const innerBtn = new HTMLButtonElement("button");
+    innerBtn.attrs.id = "inner-btn";
+    innerBtn._root = sr;
+    sr.children = [innerBtn];
+    const body = new HTMLElement("body");
+    body.children = [pw, flip, hide, ctor, proto, inertHost];
+    const docEl = new HTMLElement("html");
+    docEl.children = [body];
+    globalThis.document.documentElement = docEl;
+    globalThis.NodeFilter = { SHOW_ELEMENT: 1 };
+    globalThis.window = globalThis;
+    globalThis.crypto = { getRandomValues: (a) => a.fill(7) };
+    globalThis.getComputedStyle = (el) => el.style;
+    globalThis.Element = El;
+    globalThis.HTMLElement = HTMLElement;
+    globalThis.HTMLInputElement = HTMLInputElement;
+    globalThis.HTMLTextAreaElement = HTMLTextAreaElement;
+    globalThis.HTMLSelectElement = HTMLSelectElement;
+    globalThis.HTMLButtonElement = HTMLButtonElement;
+    globalThis.HTMLAnchorElement = HTMLAnchorElement;
+    globalThis.HTMLAreaElement = HTMLAreaElement;
+    globalThis.HTMLIFrameElement = HTMLIFrameElement;
+    globalThis.HTMLImageElement = HTMLImageElement;
+    globalThis.HTMLLabelElement = HTMLLabelElement;
+    globalThis.Text = Text;
+    globalThis.ShadowRoot = ShadowRoot;
+    globalThis.Event = Event;
+    globalThis.InputEvent = InputEvent;
+    `,
+      ctx,
+    );
+    /** @param {Record<string, unknown>} step @returns {Record<string, unknown>} */
+    const run = (step) => {
+      const out = /** @type {unknown} */ (
+        runInContext(`(${runPage.toString()})(${JSON.stringify(step)})`, ctx)
+      );
+      assert.ok(isObject(out));
+      return out;
+    };
+
+    // Password -> text flip during focus stays redacted in fill reply and later page_read.
+    const pwFill = run({ type: "page_fill", target: { css: "#pw" }, value: "s3cr3t" });
+    assert.equal(pwFill.verified, true);
+    assert.equal("value" in pwFill, false);
+    // Text -> password (on focus) -> text (on input) stays redacted in immediate reply and later page_read.
+    const flipFill = run({ type: "page_fill", target: { css: "#flip" }, value: "t0p-s3cr3t" });
+    assert.equal(flipFill.verified, true);
+    assert.equal("value" in flipFill, false);
+
+    const controls = run({ type: "page_read", format: "controls", count: 20 });
+    assert.ok(isUnknownArray(controls.items));
+    const serialized = JSON.stringify(controls.items);
+    assert.equal(serialized.includes("s3cr3t"), false);
+    assert.equal(serialized.includes("t0p-s3cr3t"), false);
+    assert.equal(
+      controls.items.some((item) => isObject(item) && item.role === "constructor"),
+      true,
+    );
+    assert.equal(
+      controls.items.some((item) => isObject(item) && item.role === "__proto__"),
+      true,
+    );
+
+    // Focus handler flipping input type to hidden aborts fill before dispatch.
+    const hideFill = run({ type: "page_fill", target: { css: "#hide" }, value: "abc" });
+    assert.partialDeepStrictEqual(hideFill, {
+      dispatched: false,
+      error: { code: "unsupported_action" },
+    });
+
+    // Shadow ancestor [inert] disables inner button.
+    const inertClick = run({ type: "page_click", target: { css: "#inner-btn" } });
+    assert.partialDeepStrictEqual(inertClick, {
+      dispatched: false,
+      error: { code: "action_failed" },
+    });
+
+    // page_press with null activeElement and null body returns target_not_found cleanly.
+    runInContext("document.querySelector = () => null;", ctx);
+    const nullPress = run({ type: "page_press", key: "Enter" });
+    assert.partialDeepStrictEqual(nullPress, {
+      dispatched: false,
+      error: { code: "target_not_found" },
     });
   },
 );

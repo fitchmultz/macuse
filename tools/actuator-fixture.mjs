@@ -1,5 +1,9 @@
+import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
+import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { firstText, monitorChild, withCleanup } from "./macuse-utils.mjs";
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -58,6 +62,7 @@ import { fileURLToPath } from "node:url";
 
 /**
  * @typedef {{
+ *   signal?: AbortSignal | undefined,
  *   twoWindows?: boolean | undefined,
  *   paintedBoard?: boolean | undefined,
  *   statusItemTitle?: string | undefined,
@@ -206,20 +211,28 @@ async function readFixtureState(stateFile) {
 /**
  * Compile the fixture app binary with the system Swift compiler.
  * @param {string} binary
+ * @param {AbortSignal | undefined} signal
  * @returns {Promise<void>}
  */
-function compileFixture(binary) {
+function compileFixture(binary, signal) {
+  signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const compiler = spawn(
       "/usr/bin/xcrun",
       [
         "swiftc",
+        "-swift-version",
+        "6",
+        "-default-isolation",
+        "MainActor",
         "-warnings-as-errors",
+        "-target",
+        "arm64-apple-macosx14.0",
         fileURLToPath(new URL("./fixtures/actuator-app.swift", import.meta.url)),
         "-o",
         binary,
       ],
-      { stdio: ["ignore", "ignore", "pipe"] },
+      { stdio: ["ignore", "ignore", "pipe"], signal, killSignal: "SIGKILL" },
     );
     let stderr = "";
     const timer = setTimeout(() => compiler.kill("SIGKILL"), 60_000);
@@ -229,13 +242,16 @@ function compileFixture(binary) {
       }
       stderr = (stderr + chunk.toString()).slice(-8000);
     });
+    /** @type {Error | undefined} */
+    let failure;
     compiler.once("error", (error) => {
-      clearTimeout(timer);
-      reject(error);
+      failure = error;
     });
     compiler.once("close", (code) => {
       clearTimeout(timer);
-      if (code === 0) {
+      if (failure !== undefined) {
+        reject(failure);
+      } else if (code === 0) {
         resolve();
       } else {
         reject(new Error(`Fixture compilation failed: ${stderr}`));
@@ -253,22 +269,24 @@ function compileFixture(binary) {
 function fixtureReady(proc, readStderr) {
   return new Promise((resolve, reject) => {
     let output = "";
-    const timer = setTimeout(() => reject(new Error("Fixture startup timed out.")), 10_000);
+    const timer = setTimeout(() => finish(new Error("Fixture startup timed out.")), 10_000);
     /**
      * @param {Error} [error]
      */
     const finish = (error) => {
       clearTimeout(timer);
-      proc.stdout.removeAllListeners("data");
+      proc.stdout.off("data", onData);
+      proc.off("error", finish);
+      proc.off("close", onClose);
       if (error !== undefined) {
         reject(error);
       } else {
         resolve();
       }
     };
-    proc.once("error", finish);
-    proc.once("close", () => finish(new Error(`Fixture exited before ready: ${readStderr()}`)));
-    proc.stdout.on("data", (chunk) => {
+    const onClose = () => finish(new Error(`Fixture exited before ready: ${readStderr()}`));
+    /** @param {unknown} chunk */
+    const onData = (chunk) => {
       if (!Buffer.isBuffer(chunk)) {
         return;
       }
@@ -291,7 +309,10 @@ function fixtureReady(proc, readStderr) {
           finish(error instanceof Error ? error : new Error(String(error)));
         }
       }
-    });
+    };
+    proc.once("error", finish);
+    proc.once("close", onClose);
+    proc.stdout.on("data", onData);
   });
 }
 
@@ -301,6 +322,9 @@ function fixtureReady(proc, readStderr) {
  * @returns {string}
  */
 function buildInfoPlist(bundleId) {
+  if (!/^[A-Za-z0-9.-]+$/u.test(bundleId)) {
+    throw new Error("Invalid fixture bundle identifier.");
+  }
   return `<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${bundleId}</string><key>CFBundleName</key><string>macuse actuator fixture</string><key>CFBundleExecutable</key><string>ActuatorFixture</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>`;
 }
 
@@ -325,29 +349,20 @@ function buildLaunchArgs(config) {
 
 /**
  * Terminate a fixture child process cleanly and remove its temp directory.
- * @param {() => FixtureProcess | undefined} getChild
+ * @param {() => ReturnType<typeof monitorChild> | undefined} getChild
  * @param {string} directory
  * @returns {() => Promise<void>}
  */
 function createStopper(getChild, directory) {
   /** @type {Promise<void> | undefined} */
   let closing;
-  const runStop = async () => {
-    const proc = getChild();
-    if (proc !== undefined && proc.exitCode === null && proc.signalCode === null) {
-      /** @type {Promise<void>} */
-      const exited = new Promise((resolve) => {
-        const timer = setTimeout(() => proc.kill("SIGKILL"), 1000);
-        proc.once("close", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-        proc.kill("SIGTERM");
-      });
-      await exited;
-    }
-    await rm(directory, { recursive: true, force: true });
-  };
+  const runStop = () =>
+    withCleanup(
+      async () => {
+        await getChild()?.stop();
+      },
+      () => rm(directory, { recursive: true, force: true }),
+    );
   return () => {
     if (closing === undefined) {
       closing = runStop();
@@ -368,25 +383,19 @@ async function startActuatorFixture(options = {}) {
     throw new Error("The actuator fixture requires macOS.");
   }
   const twoWindows = options.twoWindows === true;
-  const titlePrefix =
-    options.titlePrefix !== undefined && options.titlePrefix !== ""
-      ? options.titlePrefix
-      : defaultTitlePrefix;
-  const app =
-    options.bundleId !== undefined && options.bundleId !== ""
-      ? options.bundleId
-      : `com.macuse.actuator-fixture.${randomUUID()}`;
+  const titlePrefix = firstText([options.titlePrefix]) ?? defaultTitlePrefix;
+  const app = firstText([options.bundleId]) ?? `com.macuse.actuator-fixture.${randomUUID()}`;
   const directory = await mkdtemp(join(tmpdir(), "macuse-actuator-fixture-"));
   const stateFile = join(directory, "state.json");
   const contents = join(directory, "ActuatorFixture.app", "Contents");
   const binary = join(contents, "MacOS", "ActuatorFixture");
-  /** @type {FixtureProcess | undefined} */
+  /** @type {ReturnType<typeof monitorChild> | undefined} */
   let child;
   const stop = createStopper(() => child, directory);
   try {
     await mkdir(join(contents, "MacOS"), { recursive: true });
     await writeFile(join(contents, "Info.plist"), buildInfoPlist(app));
-    await compileFixture(binary);
+    await compileFixture(binary, options.signal);
     const args = buildLaunchArgs({
       twoWindows,
       paintedBoard: options.paintedBoard === true,
@@ -395,8 +404,10 @@ async function startActuatorFixture(options = {}) {
       titlePrefix,
       statusItemTitle: options.statusItemTitle,
     });
-    child = spawn(await realpath(binary), args, { stdio: ["ignore", "pipe", "pipe"] });
-    const proc = child;
+    const executable = await realpath(binary);
+    options.signal?.throwIfAborted();
+    const proc = spawn(executable, args, { stdio: ["ignore", "pipe", "pipe"] });
+    child = monitorChild(proc, options.signal);
     let stderr = "";
     proc.stderr.on("data", (chunk) => {
       if (!Buffer.isBuffer(chunk)) {
@@ -405,6 +416,7 @@ async function startActuatorFixture(options = {}) {
       stderr = (stderr + chunk.toString()).slice(-4000);
     });
     await fixtureReady(proc, () => stderr);
+    options.signal?.throwIfAborted();
     if (typeof proc.pid !== "number") {
       throw new Error("Fixture process did not expose a PID.");
     }
@@ -424,26 +436,58 @@ async function startActuatorFixture(options = {}) {
       stop,
     };
   } catch (error) {
-    await stop();
+    await stop().catch((/** @type {unknown} */ cleanupError) => {
+      process.stderr.write(`Fixture cleanup failed: ${String(cleanupError)}\n`);
+    });
     throw error;
   }
 }
 
+/** @param {unknown} value */
+export function records(value) {
+  assert.ok(isUnknownArray(value) && value.every(isObject));
+  return value;
+}
+
+/** @param {ReturnType<typeof import("./macuse-utils.mjs").validationSession>} session @param {string} tool @param {Record<string, unknown>} input */
+export async function checked(session, tool, input) {
+  const result = await session.callTool(tool, input);
+  assert.equal(result.isError, false, JSON.stringify(result.details.macuse));
+  return result.details.macuse;
+}
+
+/** @param {ActuatorFixtureHandle} fixture @param {(state: FixtureState) => boolean} predicate */
+export async function waitState(fixture, predicate) {
+  const end = Date.now() + 3000;
+  let state = await fixture.readState();
+  while (!predicate(state) && Date.now() < end) {
+    await delay(40);
+    state = await fixture.readState();
+  }
+  assert.ok(predicate(state), JSON.stringify(state));
+  return state;
+}
+
+/** @param {ActuatorFixtureHandle} fixture */
+export async function stopFixture(fixture) {
+  await fixture.stop();
+  const { pid } = fixture;
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, `PID ${pid} did not exit`);
+}
+
 /**
  * Convenience launcher for the MAC-203 two-window AppKit fixture.
- * @param {{ titlePrefix?: string | undefined, bundleId?: string | undefined, paintedBoard?: boolean | undefined }} [options]
+ * @param {Omit<StartActuatorFixtureOptions, "twoWindows" | "statusItemTitle">} [options]
  * @returns {Promise<ActuatorFixtureHandle>}
  */
 export async function startTwoWindowFixture(options = {}) {
   return startActuatorFixture({
+    ...options,
     twoWindows: true,
-    paintedBoard: options.paintedBoard,
-    titlePrefix: options.titlePrefix,
-    bundleId: options.bundleId,
   });
 }
 
-/** @param {string} title */
-export function startStatusItemFixture(title) {
-  return startActuatorFixture({ statusItemTitle: title });
+/** @param {string} title @param {AbortSignal} [signal] */
+export function startStatusItemFixture(title, signal) {
+  return startActuatorFixture({ statusItemTitle: title, signal });
 }

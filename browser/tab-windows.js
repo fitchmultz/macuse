@@ -52,15 +52,25 @@ function blocked(message, code = "target_changed") {
   return { dispatched: false, error: { code, message } };
 }
 
-function uncertain() {
+/** @param {string} [message] */
+function uncertain(
+  message = "Could not confirm the tab move. List browser tabs before continuing.",
+) {
   return {
     dispatched: true,
     verified: false,
-    error: {
-      code: "unknown_outcome",
-      message: "Could not confirm the tab move. List browser tabs before continuing.",
-    },
+    error: { code: "unknown_outcome", message },
   };
+}
+
+/** @param {number} tabId @param {Home} home */
+async function saveHome(tabId, home) {
+  try {
+    await chrome.storage.session.set({ [key(tabId)]: home });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** @param {number} windowId */
@@ -93,7 +103,7 @@ export async function openWindowId() {
     return window.id;
   }
   // Native focus can make a page_show window last-focused. Keep it single-tab for page_return.
-  const home = await homeFor(tabId).catch(() => undefined);
+  const home = await homeFor(tabId);
   if (home?.shown?.windowId !== window.id) {
     return window.id;
   }
@@ -119,6 +129,34 @@ async function show(tabId, home, bounds) {
   return detach(tabId, tab, selected, bounds);
 }
 
+/** @param {number} tabId @param {chrome.tabs.Tab} tab @param {number} selected */
+async function rollbackDetach(tabId, tab, selected) {
+  const unconfirmed =
+    "Moved the tab, but could not save its return window or confirm rollback. List browser tabs before continuing.";
+  try {
+    await chrome.tabs.move(tabId, { windowId: tab.windowId, index: tab.index });
+    const restored = await tabsIn(tab.windowId);
+    if (
+      moving.has(tabId) &&
+      restored.some((item) => item.id === tabId && !item.active) &&
+      selection(restored) === selected
+    ) {
+      return {
+        dispatched: true,
+        verified: false,
+        error: {
+          code: "action_failed",
+          message:
+            "Could not save the dedicated window state. Returned the tab to its original window.",
+        },
+      };
+    }
+  } catch {
+    // Fall through to unknown_outcome because the rollback could not be confirmed.
+  }
+  return uncertain(unconfirmed);
+}
+
 /** @param {number} tabId @param {chrome.tabs.Tab} tab @param {number} selected @param {Bounds | undefined} bounds */
 async function detach(tabId, tab, selected, bounds) {
   try {
@@ -127,9 +165,13 @@ async function detach(tabId, tab, selected, bounds) {
     if (windowId === undefined || windowId === tab.windowId || !moving.has(tabId)) {
       return uncertain();
     }
-    await chrome.storage.session.set({
-      [key(tabId)]: { windowId: tab.windowId, shown: { windowId, index: tab.index } },
+    const saved = await saveHome(tabId, {
+      windowId: tab.windowId,
+      shown: { windowId, index: tab.index },
     });
+    if (!saved) {
+      return await rollbackDetach(tabId, tab, selected);
+    }
     const [original, shown] = await Promise.all([tabsIn(tab.windowId), tabsIn(windowId)]);
     if (!dedicated(shown, tabId) || selection(original) !== selected) {
       return uncertain();
@@ -187,7 +229,15 @@ export async function moveTab(tabId, step) {
       return await putBack(tabId, home);
     }
     if (home.shown) {
-      return blocked("The tab already has a dedicated window.");
+      const current = await chrome.tabs.get(tabId);
+      if (current.windowId === home.shown.windowId) {
+        return blocked("The tab already has a dedicated window.");
+      }
+      if (current.windowId !== home.windowId) {
+        return blocked("The tab left its original window.");
+      }
+      await saveHome(tabId, { windowId: home.windowId });
+      return await show(tabId, { windowId: home.windowId }, step.bounds);
     }
     return await show(tabId, home, step.bounds);
   } catch {

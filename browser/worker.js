@@ -69,6 +69,11 @@ function validCode(step) {
   );
 }
 
+/** @param {unknown} value */
+function validTimeout(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
 // The host validates the action schema. Check the routing envelope and script sources here.
 /** @param {unknown} step @returns {step is Action} */
 function isAction(step) {
@@ -78,7 +83,7 @@ function isAction(step) {
   switch (step.type) {
     case "page_open":
     case "page_navigate":
-      return webURL(step.url) && typeof step.timeoutMs === "number" && step.timeoutMs > 0;
+      return webURL(step.url) && validTimeout(step.timeoutMs);
     case "page_show":
       return only(step, "bounds") && (step.bounds === undefined || validBounds(step.bounds));
     case "page_return":
@@ -86,7 +91,11 @@ function isAction(step) {
     case "page_enter_code":
       return validCode(step);
     case "page_eval":
-      return typeof step.expression === "string" && step.expression.trim() !== "";
+      return (
+        typeof step.expression === "string" &&
+        step.expression.trim() !== "" &&
+        (step.timeoutMs === undefined || validTimeout(step.timeoutMs))
+      );
     default:
       return true;
   }
@@ -344,11 +353,11 @@ async function loaded(tabId, step, initial) {
       check(tab, revision).catch(() => undefined);
     }
   };
-  chrome.tabs.onRemoved.addListener(removed);
-  chrome.tabs.onReplaced.addListener(replaced);
   // Unlike setTimeout, a browser timeout signal accepts delays beyond signed 32-bit.
   const deadline = AbortSignal.timeout(step.timeoutMs);
   const expire = () => finish(undefined);
+  chrome.tabs.onRemoved.addListener(removed);
+  chrome.tabs.onReplaced.addListener(replaced);
   deadline.addEventListener("abort", expire);
   try {
     if (initial) {
@@ -412,7 +421,20 @@ async function navigationResult(tabId, step, initial) {
 
 /** @param {Navigation} step */
 async function open(step) {
-  const windowId = await openWindowId().catch(() => undefined);
+  if (!validTimeout(step.timeoutMs)) {
+    return failure("invalid_argument", "timeoutMs must be a positive safe integer.");
+  }
+  let windowId;
+  try {
+    windowId = await openWindowId();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return failure(
+      "action_failed",
+      `Could not determine target window before opening tab: ${message}`,
+      false,
+    );
+  }
   if (windowId === undefined) {
     return failure("target_not_found", "No normal browser window is available for a new tab.");
   }
@@ -647,7 +669,9 @@ async function dispatch(step, tabId) {
 /** @param {unknown} tabId */
 function parseTabId(tabId) {
   const parsed = typeof tabId === "string" ? Number(tabId) : NaN;
-  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+  return Number.isSafeInteger(parsed) && parsed >= 0 && String(parsed) === tabId
+    ? parsed
+    : undefined;
 }
 
 /** @param {Record<string,unknown>} message */
@@ -657,10 +681,17 @@ async function respond({ step, tabId }) {
   if (isTabList && typeof step.browser === "string" && step.browser !== browser) {
     return { browser, skipped: true };
   }
-  if ((await chrome.storage.local.get("enabled")).enabled === false) {
+  let enabled;
+  try {
+    enabled = (await chrome.storage.local.get("enabled")).enabled;
+  } catch {
+    return failure("action_failed", "Could not read Macuse profile access setting.", false);
+  }
+  if (enabled === false) {
     return failure(
       "permission_denied",
       "Macuse is paused in this profile. Open the Macuse popup and turn on “Allow Macuse in this profile”.",
+      false,
     );
   }
   if (isTabList) {
@@ -674,7 +705,9 @@ async function respond({ step, tabId }) {
 }
 
 const chunkMaxAgeMs = 60_000;
-const chunkMaxTotal = 256;
+const chunkMaxTotal = 256; // Matches lib/browser-wire.mjs.
+const chunkMaxEntries = 8;
+const chunkMaxChars = 64 * 1024 * 1024;
 const reconnectDelaysMs = [0, 250, 1_000, 3_000];
 const stableConnectionMs = 5_000;
 
@@ -687,21 +720,41 @@ let retryAttempt = 0;
 /** @type {ReturnType<typeof setTimeout> | undefined} */
 let reconnectTimer;
 
+/** @param {chrome.runtime.Port} port @param {boolean} value */
+function postPopup(port, value) {
+  try {
+    port.postMessage(value);
+  } catch {
+    popups.delete(port);
+  }
+}
+
 /** @param {boolean} ready */
 function updateConnection(ready) {
   connected = ready;
   for (const port of popups) {
-    port.postMessage(ready);
+    postPopup(port, ready);
   }
 }
 
-/** @param {Map<string, {parts:(string|undefined)[], received:number, total:number, updatedAt:number}>} chunks @param {number} now */
+/** @typedef {{parts:(string|undefined)[], received:number, total:number, updatedAt:number, chars:number}} ChunkEntry */
+
+/** @param {Map<string, ChunkEntry>} chunks @param {number} now */
 function pruneChunks(chunks, now) {
   for (const [id, entry] of chunks) {
     if (now - entry.updatedAt > chunkMaxAgeMs) {
       chunks.delete(id);
     }
   }
+}
+
+/** @param {Map<string, ChunkEntry>} chunks */
+function bufferedChars(chunks) {
+  let total = 0;
+  for (const entry of chunks.values()) {
+    total += entry.chars;
+  }
+  return total;
 }
 
 /** @param {unknown} index @param {unknown} total @returns {{index:number, total:number} | undefined} */
@@ -731,7 +784,7 @@ function parseChunkFrame(frame) {
   return { id, index: bounds.index, total: bounds.total, slice };
 }
 
-/** @param {Map<string, {parts:(string|undefined)[], received:number, total:number, updatedAt:number}>} chunks @param {Record<string, unknown>} frame */
+/** @param {Map<string, ChunkEntry>} chunks @param {Record<string, unknown>} frame */
 function consumeChunk(chunks, frame) {
   const parsed = parseChunkFrame(frame);
   if (parsed === undefined) {
@@ -739,10 +792,12 @@ function consumeChunk(chunks, frame) {
   }
   const { id, index, total, slice } = parsed;
   const now = Date.now();
-  pruneChunks(chunks, now);
   let entry = chunks.get(id);
   if (entry === undefined) {
-    entry = { parts: Array.from({ length: total }), received: 0, total, updatedAt: now };
+    if (chunks.size >= chunkMaxEntries) {
+      return;
+    }
+    entry = { parts: Array.from({ length: total }), received: 0, total, updatedAt: now, chars: 0 };
     chunks.set(id, entry);
   } else if (entry.total !== total) {
     chunks.delete(id);
@@ -750,7 +805,12 @@ function consumeChunk(chunks, frame) {
   }
   entry.updatedAt = now;
   if (entry.parts[index] === undefined) {
+    if (bufferedChars(chunks) + slice.length > chunkMaxChars) {
+      chunks.delete(id);
+      return;
+    }
     entry.parts[index] = slice;
+    entry.chars += slice.length;
     entry.received += 1;
   }
   if (entry.received < entry.total) {
@@ -761,6 +821,15 @@ function consumeChunk(chunks, frame) {
     return /** @type {unknown} */ (JSON.parse(entry.parts.join("")));
   } catch {
     return;
+  }
+}
+
+/** @param {chrome.runtime.Port} port @param {Record<string, unknown>} payload */
+function safePostNative(port, payload) {
+  try {
+    port.postMessage(payload);
+  } catch {
+    // Port closed or rejected the fallback error frame.
   }
 }
 
@@ -791,9 +860,19 @@ function connect(reconnecting = false) {
   if (connection) {
     return;
   }
-  const port = chrome.runtime.connectNative("com.fitchmultz.macuse");
+  /** @type {chrome.runtime.Port} */
+  let port;
+  try {
+    port = chrome.runtime.connectNative("com.fitchmultz.macuse");
+  } catch {
+    updateConnection(false);
+    // Avoid retrying synchronously on the same stack when connectNative throws immediately.
+    retryAttempt = Math.max(retryAttempt, 1);
+    scheduleReconnect();
+    return;
+  }
   connection = port;
-  /** @type {Map<string, {parts:(string|undefined)[], received:number, total:number, updatedAt:number}>} */
+  /** @type {Map<string, ChunkEntry>} */
   const chunks = new Map();
   let received = false;
   let connectedAt = 0;
@@ -822,13 +901,14 @@ function connect(reconnecting = false) {
       })
       .catch(() => {
         if (connection === port) {
-          port.postMessage({ ...missingReply(message.step), id: message.id });
+          safePostNative(port, { ...missingReply(message.step), id: message.id });
         }
       });
   }
 
   /** @param {unknown} message */
   function receive(message) {
+    pruneChunks(chunks, Date.now());
     if (!record(message)) {
       return;
     }
@@ -864,7 +944,7 @@ chrome.runtime.onConnect.addListener((port) => {
   popups.add(port);
   port.onDisconnect.addListener(() => popups.delete(port));
   connect();
-  port.postMessage(connected);
+  postPopup(port, connected);
 });
 chrome.runtime.onStartup.addListener(() => connect());
 if (typeof chrome.runtime.onInstalled === "object") {

@@ -14,9 +14,16 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
-import { checkPolicyConfig } from "../engineering-policy-config.mjs";
+import { checkPolicyConfig, isSwift6 } from "../engineering-policy-config.mjs";
 import { checkCoverage, projectFiles } from "../engineering-policy-coverage.mjs";
-import { checkManifestInventory } from "../engineering-policy-directives.mjs";
+import {
+  checkDirectives,
+  checkManifestInventory,
+  checkNativePragmas,
+  checkWaiverExpiry,
+  loadWaivers,
+  parseActiveQxHeadings,
+} from "../engineering-policy-directives.mjs";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -79,8 +86,11 @@ function assertPolicyFails(workspace, pattern) {
   try {
     process.chdir(workspace);
     assert.throws(() => {
-      checkPolicyConfig();
-      checkCoverage(projectFiles());
+      const files = projectFiles();
+      const waivers = loadWaivers();
+      checkPolicyConfig(waivers);
+      checkCoverage(files);
+      checkDirectives(files, waivers, { verifyActiveOverrides: false });
     }, pattern);
   } finally {
     process.chdir(previous);
@@ -169,7 +179,7 @@ function withFirstOverride(lintConfig, updateOverride) {
 }
 
 nodeTest(
-  "manifest inventory requires unique entries, maintained paths, and decision records",
+  "manifest inventory enforces unique entries, active headings, retired IDs, and forbidden rules",
   () => {
     const entry = {
       path: "tools/example.mjs",
@@ -181,18 +191,303 @@ nodeTest(
     };
     const maintained = new Set(["tools/example.mjs"]);
     const records = "### QX-900: Fixture\n";
-    assert.doesNotThrow(() => checkManifestInventory([entry], maintained, records));
-    assert.throws(() => checkManifestInventory([entry, entry], maintained, records), /Duplicate/);
+    assert.doesNotThrow(() => checkManifestInventory([entry], maintained, records, []));
     assert.throws(
-      () => checkManifestInventory([entry], new Set(["tools/other.mjs"]), records),
+      () => checkManifestInventory([entry, entry], maintained, records, []),
+      /Duplicate/,
+    );
+    assert.throws(
+      () => checkManifestInventory([entry], new Set(["tools/other.mjs"]), records, []),
       /unowned or missing source/,
     );
     assert.throws(
-      () => checkManifestInventory([entry], maintained, "### QX-002: Other\n"),
+      () => checkManifestInventory([entry], maintained, "### QX-901: Other\n", []),
       /Missing decision record for QX-900/,
+    );
+    assert.throws(
+      () =>
+        checkManifestInventory(
+          [entry],
+          maintained,
+          "### QX-900: Fixture\n### QX-901: Orphan\n",
+          [],
+        ),
+      /Orphaned decision record without active manifest entry: QX-901/,
+    );
+    assert.throws(
+      () =>
+        checkManifestInventory(
+          [{ ...entry, id: "QX-002" }],
+          maintained,
+          "### QX-002: Retired\n",
+          [],
+        ),
+      /retired exception ID QX-002/,
+    );
+    assert.throws(
+      () =>
+        checkManifestInventory(
+          [{ ...entry, rule: "repo-policy/no-nested-node-test" }],
+          maintained,
+          records,
+          [],
+        ),
+      /cannot waive policy rule/,
+    );
+    assert.deepEqual(
+      [
+        ...parseActiveQxHeadings(
+          "```md\n```still-fenced\n### QX-999: In fence\n```\n   ### QX-900: Real\n",
+        ),
+      ],
+      ["QX-900"],
+    );
+    assert.deepEqual(
+      [...parseActiveQxHeadings("```js`bad\n### QX-901: Not fenced\n```\n")],
+      ["QX-901"],
+    );
+    assert.throws(() => parseActiveQxHeadings("### QX-900 Missing colon\n"), /Malformed/);
+    assert.throws(
+      () => parseActiveQxHeadings("### QX-900: One\n### QX-900: Two\n"),
+      /Duplicate exception heading/,
     );
   },
 );
+
+nodeTest("isSwift6 requires exactly one -swift-version 6 entry", () => {
+  assert.equal(isSwift6(["swiftc", "-swift-version", "6"]), true);
+  assert.equal(isSwift6(["swiftc", "-swift-version", "5"]), false);
+  assert.equal(isSwift6(["swiftc", "-swift-version"]), false);
+  assert.equal(isSwift6(["swiftc", "-swift-version", "6", "-swift-version", "5"]), false);
+  assert.equal(isSwift6(["swiftc", "-swift-version", "6", "-swift-version", "6"]), false);
+  assert.equal(isSwift6(["swiftc", "-warnings-as-errors"]), false);
+});
+
+nodeTest("Oxlint waivers can only change their declared rule", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "macuse-waiver-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "waivers.json");
+  const waivers = loadWaivers();
+  const waiver = waivers.find((entry) => entry.kind === "oxlint-override");
+  assert.ok(waiver);
+  for (const rules of [{ ...waiver.rules, "no-eval": "off" }, { "no-eval": "off" }, {}]) {
+    waiver.rules = rules;
+    writeFileSync(path, JSON.stringify(waivers));
+    assert.throws(() => loadWaivers(path), /rules must contain only/);
+    assert.throws(() => checkPolicyConfig(waivers), /rules must contain only/);
+  }
+});
+
+nodeTest("native policy checks diagnostic ignores only in C and Objective-C code", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "macuse-pragma-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const previous = process.cwd();
+  try {
+    process.chdir(dir);
+    for (const path of ["native/Test.h", "native/Test.m", "native/Test.mm", "native/Test.c"]) {
+      const literal = String.raw`const char *s = "_Pragma(\"clang diagnostic ignored\")";`;
+      withTempFile(dir, path, literal, () => checkNativePragmas([path], []));
+      for (const pragma of [
+        '#pragma GCC diagnostic ignored "-Wdeprecated-declarations"',
+        String.raw`#define HIDE _Pragma("clang diagnostic ignored \"-Wdeprecated-declarations\"")`,
+      ]) {
+        withTempFile(dir, path, `${literal}\n${pragma}`, () => {
+          assert.throws(() => checkNativePragmas([path], []), /Unregistered Clang diagnostic/);
+        });
+      }
+    }
+    for (const path of [
+      "native/Test.swift",
+      "lib/helper-install.swift",
+      "tools/fixtures/test.swift",
+    ]) {
+      const swift =
+        'let example = """\n#pragma GCC diagnostic ignored "-Wdeprecated-declarations"\n"""';
+      withTempFile(dir, path, swift, () => checkNativePragmas([path], []));
+    }
+  } finally {
+    process.chdir(previous);
+  }
+});
+
+nodeTest("waiver expiry and native pragma checks fail on expired, stale, or extra waivers", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "macuse-waiver-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const releasePath = join(dir, "release.json");
+  const pinned = `helper-${"a".repeat(64)}`;
+  const drifted = `helper-${"b".repeat(64)}`;
+  writeFileSync(releasePath, JSON.stringify({ tag: drifted }));
+
+  /** @type {import("../engineering-policy-directives.mjs").WaiverEntry} */
+  const dateWaiver = {
+    id: "QX-910",
+    kind: "native-pragma",
+    path: "native/Test.h",
+    pragma: "-Wdeprecated-declarations",
+    expiry: { type: "date", onOrBefore: "2026-12-01", reason: "Past deadline." },
+  };
+  assert.doesNotThrow(() => checkWaiverExpiry(dateWaiver, { today: "2026-12-01" }));
+  assert.throws(() => checkWaiverExpiry(dateWaiver, { today: "2026-12-02" }), /expired on/);
+
+  /** @type {import("../engineering-policy-directives.mjs").WaiverEntry} */
+  const tagWaiver = {
+    id: "QX-911",
+    kind: "compiler-flag",
+    path: "lib/helper-build.mjs",
+    exportName: "helperSwiftArgs",
+    expectedArgs: ["swiftc"],
+    expiry: {
+      type: "release-tag-unchanged",
+      manifest: releasePath,
+      pinnedTag: pinned,
+      reason: "Expires on new helper release.",
+    },
+  };
+  assert.throws(() => checkWaiverExpiry(tagWaiver), /tag changed from/);
+
+  /** @type {import("../engineering-policy-directives.mjs").WaiverEntry} */
+  const swiftWaiver = {
+    id: "QX-912",
+    kind: "native-pragma",
+    path: "native/Test.h",
+    pragma: "-Wdeprecated-declarations",
+    expiry: {
+      type: "swift-min-version",
+      minVersion: "6.4.0",
+      observedCiVersion: "6.3.0",
+      reason: "Needs Swift 6.4 on CI.",
+    },
+  };
+  assert.doesNotThrow(() => checkWaiverExpiry(swiftWaiver, { ciSwiftVersion: "6.3.0" }));
+  assert.throws(
+    () => checkWaiverExpiry(swiftWaiver, { ciSwiftVersion: "6.4.0" }),
+    /macOS CI Swift 6\.4\.0 meets 6\.4\.0/,
+  );
+
+  const previous = process.cwd();
+  try {
+    process.chdir(dir);
+    mkdirSync(join(dir, "native"), { recursive: true });
+    const header = "native/Test.h";
+    writeFileSync(
+      join(dir, header),
+      '#pragma clang diagnostic ignored "-Wdeprecated-declarations"\n',
+    );
+    assert.doesNotThrow(() => checkNativePragmas([header], [swiftWaiver]));
+    assert.throws(() => checkNativePragmas([header], []), /Unregistered Clang diagnostic/);
+    writeFileSync(
+      join(dir, header),
+      '#pragma clang/*x*/diagnostic ignored "-Wdeprecated-declarations"\n',
+    );
+    assert.doesNotThrow(() => checkNativePragmas([header], [swiftWaiver]));
+    assert.throws(() => checkNativePragmas([header], []), /Unregistered Clang diagnostic/);
+    writeFileSync(
+      join(dir, header),
+      '#pragma clang diagnostic \\\nignored "-Wdeprecated-declarations"\n',
+    );
+    assert.doesNotThrow(() => checkNativePragmas([header], [swiftWaiver]));
+    assert.throws(() => checkNativePragmas([header], []), /Unregistered Clang diagnostic/);
+    writeFileSync(
+      join(dir, header),
+      'const char *s = "/*";\n#pragma clang diagnostic ignored "-Wdeprecated-declarations"\n',
+    );
+    assert.doesNotThrow(() => checkNativePragmas([header], [swiftWaiver]));
+    assert.throws(() => checkNativePragmas([header], []), /Unregistered Clang diagnostic/);
+    writeFileSync(
+      join(dir, header),
+      [
+        '#pragma clang diagnostic ignored "-Wdeprecated-declarations"',
+        '#pragma clang diagnostic ignored "-Wdeprecated-declarations"',
+      ].join("\n"),
+    );
+    assert.throws(
+      () => checkNativePragmas([header], [swiftWaiver]),
+      /Unexpected extra Clang diagnostic/,
+    );
+    writeFileSync(join(dir, header), "int ok(void) { return 0; }\n");
+    assert.throws(() => checkNativePragmas([header], [swiftWaiver]), /Stale native pragma waiver/);
+
+    symlinkSync(join(repoRoot, "node_modules"), join(dir, "node_modules"), "dir");
+    mkdirSync(join(dir, "tools"), { recursive: true });
+    copyFileSync(
+      join(repoRoot, "tools/oxlint-suppressions-plugin.mjs"),
+      join(dir, "tools/oxlint-suppressions-plugin.mjs"),
+    );
+    copyFileSync(
+      join(repoRoot, "tools/engineering-policy-directives.mjs"),
+      join(dir, "tools/engineering-policy-directives.mjs"),
+    );
+    mkdirSync(join(dir, "configs"), { recursive: true });
+    mkdirSync(join(dir, "docs/reference"), { recursive: true });
+    writeFileSync(join(dir, "configs/engineering-directive-sites.json"), "[]\n");
+    writeFileSync(
+      join(dir, "docs/reference/engineering-standard-records.md"),
+      "### QX-913: Stale\n",
+    );
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ type: "module" }));
+    writeFileSync(
+      join(dir, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: { strict: true, allowJs: true, checkJs: true, noEmit: true },
+        include: ["tools/**/*.mjs"],
+      }),
+    );
+    writeFileSync(join(dir, "tools/clean.mjs"), "export const ok = 1;\n");
+    writeFileSync(
+      join(dir, ".oxlintrc.json"),
+      JSON.stringify({
+        plugins: ["eslint", "typescript"],
+        jsPlugins: ["./tools/oxlint-suppressions-plugin.mjs"],
+        options: { typeAware: true, denyWarnings: true },
+        rules: {
+          "repo-policy/no-disables": "error",
+          "max-lines": ["error", { max: 1000, skipBlankLines: true, skipComments: true }],
+        },
+        overrides: [{ files: ["tools/clean.mjs"], rules: { "max-lines": ["error", 1200] } }],
+      }),
+    );
+    /** @type {import("../engineering-policy-directives.mjs").WaiverEntry} */
+    const staleOverride = {
+      id: "QX-913",
+      kind: "oxlint-override",
+      rule: "max-lines",
+      files: ["tools/clean.mjs"],
+      rules: { "max-lines": ["error", 1200] },
+      expiry: { type: "oxlint-override-active", reason: "No longer needed." },
+    };
+    assert.throws(
+      () => checkWaiverExpiry(staleOverride),
+      /Waiver QX-913 is stale: removing override produced 0 max-lines diagnostics/,
+    );
+    const missingFileWaiver = {
+      ...staleOverride,
+      files: ["tools/missing.mjs"],
+    };
+    assert.throws(
+      () => checkWaiverExpiry(missingFileWaiver),
+      /Waiver QX-913: missing waived file tools\/missing\.mjs/,
+    );
+    const badComboPath = join(dir, "bad-waivers.json");
+    writeFileSync(
+      badComboPath,
+      JSON.stringify([
+        {
+          id: "QX-914",
+          kind: "native-pragma",
+          path: "native/Test.h",
+          pragma: "-Wdeprecated-declarations",
+          expiry: { type: "oxlint-override-active", reason: "Incompatible." },
+        },
+      ]),
+    );
+    assert.throws(
+      () => loadWaivers(badComboPath),
+      /incompatible expiry oxlint-override-active for native-pragma/,
+    );
+  } finally {
+    process.chdir(previous);
+  }
+});
 
 nodeTest(
   "check-engineering-policy validates clean workspaces and rejects policy regressions",
@@ -206,7 +501,7 @@ nodeTest(
         assert.equal(result.status, 0, result.stderr);
         assert.match(
           result.stdout,
-          /Engineering policy, project coverage, and directive inventory verified\./,
+          /Engineering policy, project coverage, waivers, and directive inventory verified\./,
         );
       });
     });
@@ -232,7 +527,7 @@ nodeTest(
       );
     });
 
-    await t.test("rejects repeated root plugin in override and retired complexity rules", () => {
+    await t.test("rejects repeated root plugin, retired rules, and locked override drift", () => {
       withJsonEdit(
         workspace,
         ".oxlintrc.json",
@@ -265,6 +560,62 @@ nodeTest(
           assertPolicyFails(
             workspace,
             /Oxlint override must not reintroduce retired rule max-lines-per-function/,
+          ),
+      );
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) => {
+          const overrides = expectArray(config.overrides);
+          return {
+            ...config,
+            overrides: [overrides[0], overrides[2], overrides[1], ...overrides.slice(3)],
+          };
+        },
+        () => assertPolicyFails(workspace, /Oxlint override order: policy mismatch/),
+      );
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) => {
+          const overrides = expectArray(config.overrides);
+          return {
+            ...config,
+            overrides: [...overrides, { files: ["tools/extra.mjs"], rules: { "no-var": "off" } }],
+          };
+        },
+        () => assertPolicyFails(workspace, /Unregistered Oxlint override for tools\/extra\.mjs/),
+      );
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) => {
+          const overrides = expectArray(config.overrides);
+          const declOverride = expectRecord(overrides[4]);
+          return { ...config, overrides: [...overrides, declOverride] };
+        },
+        () => assertPolicyFails(workspace, /Duplicate Oxlint standard override for declarations/),
+      );
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) => {
+          const overrides = expectArray(config.overrides);
+          const updated = overrides.map((entry, idx) => {
+            if (idx !== 4) {
+              return entry;
+            }
+            const record = expectRecord(entry);
+            return Object.assign({}, record, {
+              rules: Object.assign({}, expectRecord(record.rules), { "no-var": "off" }),
+            });
+          });
+          return { ...config, overrides: updated };
+        },
+        () =>
+          assertPolicyFails(
+            workspace,
+            /Oxlint standard override rules for declarations: policy mismatch/,
           ),
       );
     });
@@ -343,10 +694,7 @@ nodeTest(
             ...override,
             rules: { ...expectRecord(override.rules), "repo-policy/no-disables": "error" },
           })),
-        () => {
-          const result = runPolicy(workspace);
-          assert.equal(result.status, 0, result.stderr);
-        },
+        () => assertPolicyFails(workspace, /Oxlint waiver override QX-012: policy mismatch/),
       );
     });
 
@@ -394,6 +742,15 @@ nodeTest(
         "tsconfig.json",
         (config) => ({
           ...config,
+          compilerOptions: { ...expectRecord(config.compilerOptions), erasableSyntaxOnly: false },
+        }),
+        () => assertPolicyFails(workspace, /Compiler option erasableSyntaxOnly must be enabled/),
+      );
+      withJsonEdit(
+        workspace,
+        "tsconfig.json",
+        (config) => ({
+          ...config,
           compilerOptions: { ...expectRecord(config.compilerOptions), checkJs: false },
         }),
         () =>
@@ -427,6 +784,93 @@ nodeTest(
         }),
         () => assertPolicyFails(workspace, /package script lint: policy mismatch/),
       );
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) => ({
+          ...config,
+          rules: { ...expectRecord(config.rules), "max-params": ["error", { max: 4 }] },
+        }),
+        () => assertPolicyFails(workspace, /Oxlint root rule max-params: policy mismatch/),
+      );
+      withJsonEdit(
+        workspace,
+        ".oxlintrc.json",
+        (config) => ({
+          ...config,
+          rules: {
+            ...expectRecord(config.rules),
+            "import/no-cycle": ["error", { ignoreTypes: false }],
+          },
+        }),
+        () => assertPolicyFails(workspace, /Oxlint root rule import\/no-cycle: policy mismatch/),
+      );
+      withTempFile(
+        workspace,
+        "configs/engineering-waivers.json",
+        `${JSON.stringify(
+          [
+            ...expectArray(
+              JSON.parse(readFileSync(join(workspace, "configs/engineering-waivers.json"), "utf8")),
+            ),
+            {
+              id: "QX-915",
+              kind: "compiler-flag",
+              path: "lib/other.mjs",
+              exportName: "otherArgs",
+              expectedArgs: ["swiftc"],
+              expiry: {
+                type: "date",
+                onOrBefore: "2099-01-01",
+                reason: "Test retired compiler-flag waiver rejection.",
+              },
+            },
+          ],
+          null,
+          2,
+        )}\n`,
+        () =>
+          assertPolicyFails(
+            workspace,
+            /Retired\/unexpected compiler-flag waiver\(s\) with Swift 6 active: QX-915/,
+          ),
+      );
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci.yml",
+        "        run: node tools/check-engineering-policy.mjs",
+        "        continue-on-error: true\n        run: node tools/check-engineering-policy.mjs",
+        () =>
+          assertPolicyFails(
+            workspace,
+            /CI native-hosts job must run node tools\/check-engineering-policy\.mjs/,
+          ),
+      );
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci.yml",
+        "        run: npm audit --package-lock-only",
+        "        shell: bash\n        run: npm audit --package-lock-only",
+        () =>
+          assertPolicyFails(
+            workspace,
+            /CI contracts job must audit the committed lockfile with npm audit/,
+          ),
+      );
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci.yml",
+        "jobs:\n",
+        "defaults:\n  run:\n    shell: bash\njobs:\n",
+        () => assertPolicyFails(workspace, /CI workflow may not override defaults\.run\.shell/),
+      );
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci.yml",
+        "    runs-on: ubuntu-latest",
+        "    runs-on: ubuntu-latest\n    defaults:\n      run:\n        shell: bash",
+        () => assertPolicyFails(workspace, /contracts may not override defaults\.run\.shell/),
+      );
       withTextEdit(
         workspace,
         ".github/workflows/ci.yml",
@@ -434,14 +878,71 @@ nodeTest(
         "  # workflow_dispatch removed",
         () => assertPolicyFails(workspace, /CI triggers: policy mismatch/),
       );
-      for (const phase of ["static", "native"]) {
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci.yml",
+        "run: npm audit --package-lock-only",
+        "run: npm audit --package-lock-only || true",
+        () => assertPolicyFails(workspace, /must audit the committed lockfile/),
+      );
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci.yml",
+        "concurrency:",
+        "env:\n  PI_COMPAT_HOST: official\n\nconcurrency:",
+        () => assertPolicyFails(workspace, /CI workflow may not inject PI_COMPAT_HOST/),
+      );
+      withTextEdit(
+        workspace,
+        ".github/workflows/pi-compatibility.yml",
+        "@85839acfbaf000886efd6f85c35b669ab03868e4 # main",
+        "@main",
+        () => assertPolicyFails(workspace, /must pin uses to a full 40-hex commit SHA/),
+      );
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci.yml",
+        "      - run: npm run check:native",
+        "      - run: npm run check:native\n\n  extra:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n    steps:\n      - uses: actions/checkout@v4",
+        () =>
+          assertPolicyFails(
+            workspace,
+            /\.github\/workflows\/ci\.yml job extra permissions: policy mismatch/,
+          ),
+      );
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci.yml",
+        "      - run: npm run check:native",
+        "      - run: npm run check:native\n\n  extra:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4",
+        () => assertPolicyFails(workspace, /must pin uses to a full 40-hex commit SHA/),
+      );
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci.yml",
+        "    runs-on: macos-latest",
+        "    continue-on-error: true\n    runs-on: macos-latest",
+        () =>
+          assertPolicyFails(
+            workspace,
+            /\.github\/workflows\/ci\.yml job native-hosts may not ignore failure/,
+          ),
+      );
+      for (const [jobName, phase] of /** @type {const} */ ([
+        ["contracts", "static"],
+        ["native-hosts", "native"],
+      ])) {
         const step = `- run: npm run check:${phase}`;
         withTextEdit(
           workspace,
           ".github/workflows/ci.yml",
           step,
           `${step}\n        continue-on-error: true`,
-          () => assertPolicyFails(workspace, /CI acceptance step may not skip or ignore failure/),
+          () =>
+            assertPolicyFails(
+              workspace,
+              new RegExp(`CI ${jobName} acceptance step may not skip or ignore failure`),
+            ),
         );
       }
     });
@@ -501,7 +1002,7 @@ nodeTest(
 );
 
 nodeTest(
-  "check-lock-freshness passes on a clean pair and rejects a stale package-lock.json",
+  "check-lock-freshness passes on a clean pair and rejects a stale package-lock.json offline",
   (t) => {
     const workspace = mkdtempSync(join(tmpdir(), "macuse-lock-test-"));
     t.after(() => rmSync(workspace, { recursive: true, force: true }));
@@ -510,8 +1011,10 @@ nodeTest(
     }
 
     const scriptPath = join(repoRoot, "tools/check-lock-freshness.mjs");
+    const offlineEnv = { ...process.env, npm_config_offline: "true" };
     const clean = spawnSync(process.execPath, [scriptPath], {
       cwd: workspace,
+      env: offlineEnv,
       encoding: "utf8",
     });
     assert.equal(clean.status, 0, `fresh lockfile failed: ${clean.stdout} ${clean.stderr}`);
@@ -520,20 +1023,14 @@ nodeTest(
     withJsonEdit(
       workspace,
       "package.json",
-      (pkg) => {
-        const devDeps = expectRecord(pkg.devDependencies);
-        assert.equal(typeof devDeps.oxfmt, "string", "lock control dependency oxfmt is missing");
-        return {
-          ...pkg,
-          devDependencies: {
-            ...devDeps,
-            oxfmt: devDeps.oxfmt === "0.80.0" ? "0.81.0" : "0.80.0",
-          },
-        };
-      },
+      (pkg) => ({
+        ...pkg,
+        version: "1.0.1",
+      }),
       () => {
         const stale = spawnSync(process.execPath, [scriptPath], {
           cwd: workspace,
+          env: offlineEnv,
           encoding: "utf8",
         });
         assert.notEqual(stale.status, 0, "stale lockfile passed freshness gate");

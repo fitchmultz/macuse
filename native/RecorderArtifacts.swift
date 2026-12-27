@@ -1,14 +1,15 @@
 import AppKit
 import Darwin
 import Foundation
+import os
 
-struct RecorderApp: Equatable {
+struct RecorderApp: Equatable, Sendable {
   let pid: pid_t, name: String?, bundleId: String?
   var json: Object { ["pid": pid, "app": nullable(name), "bundleId": nullable(bundleId)] }
 }
 
-struct RecorderPointer {
-  enum Phase: String {
+struct RecorderPointer: Sendable {
+  enum Phase: String, Sendable {
     case down = "pointer_down", dragged = "pointer_dragged", up = "pointer_up"
   }
 
@@ -52,22 +53,22 @@ func recordedKey(
   }
 }
 
-struct RecorderSteps {
-  private var steps = [Object]()
-  private var pending: Object?
+struct RecorderSteps: Sendable {
+  private var steps = [JSONPayload]()
+  private var pending: JSONPayload?
   private var pendingText = ""
-  private var buttons = [String: Object]()
-  private var menuClicks = [Object]()
+  private var buttons = [String: JSONPayload]()
+  private var menuClicks = [JSONPayload]()
   var count: Int { steps.count + menuClicks.count + (pending == nil ? 0 : 1) }
 
   mutating func flushIdle(at time: Double) {
-    if let last = pending?["timestamp"] as? Double, time - last > 1.5 { flushPending() }
+    if let last = pending?.object["timestamp"] as? Double, time - last > 1.5 { flushPending() }
   }
 
   private mutating func flushPending() {
-    if var pending {
-      if pending["kind"] as? String == "type" { pending["text"] = pendingText }
-      steps.append(pending)
+    if var step = pending?.object {
+      if step["kind"] as? String == "type" { step["text"] = pendingText }
+      steps.append(JSONPayload(step))
     }
     pending = nil
     pendingText = ""
@@ -81,7 +82,7 @@ struct RecorderSteps {
   mutating func finish() -> [Object] {
     flushMenuClicks()
     flushPending()
-    return steps
+    return steps.map(\.object)
   }
 
   private func isMenuClick(_ event: Object) -> Bool {
@@ -90,7 +91,7 @@ struct RecorderSteps {
   }
 
   private mutating func pointerUp(_ event: Object, button: String) {
-    guard var down = buttons.removeValue(forKey: button),
+    guard var down = buttons.removeValue(forKey: button)?.object,
       let from = down["location"] as? [String: Double],
       let to = event["location"] as? [String: Double]
     else { return }
@@ -103,12 +104,12 @@ struct RecorderSteps {
     } else {
       down["kind"] = "click"
       if isMenuClick(down) {
-        menuClicks.append(down)
+        menuClicks.append(JSONPayload(down))
         return
       }
     }
     flushMenuClicks()
-    steps.append(down)
+    steps.append(JSONPayload(down))
   }
 
   private func sameScrollTarget(_ a: Object, _ b: Object) -> Bool {
@@ -127,7 +128,7 @@ struct RecorderSteps {
     let kind = event["kind"] as? String
     if kind == "type" || kind == "scroll" {
       flushMenuClicks()
-      if var current = pending, current["kind"] as? String == kind,
+      if var current = pending?.object, current["kind"] as? String == kind,
         current["pid"] as? pid_t == event["pid"] as? pid_t,
         kind != "scroll" || (current["direction"] as? String == event["direction"] as? String
           && sameScrollTarget(current, event))
@@ -137,7 +138,7 @@ struct RecorderSteps {
         if let amount = event["amount"] as? Double {
           current["amount"] = (current["amount"] as? Double ?? 0) + amount
         }
-        pending = current
+        pending = JSONPayload(current)
       } else {
         flushPending()
         var step = event
@@ -149,7 +150,7 @@ struct RecorderSteps {
         step.removeValue(forKey: "deltaX")
         step.removeValue(forKey: "deltaY")
         step["startedTimestamp"] = time
-        pending = step
+        pending = JSONPayload(step)
       }
       return
     }
@@ -157,36 +158,41 @@ struct RecorderSteps {
     flushPending()
     switch kind {
     case RecorderPointer.Phase.down.rawValue:
-      if let button = event["button"] as? String { buttons[button] = event }
+      if let button = event["button"] as? String { buttons[button] = JSONPayload(event) }
     case RecorderPointer.Phase.dragged.rawValue:
-      if let button = event["button"] as? String { buttons[button]?["dragged"] = true }
+      if let button = event["button"] as? String { buttons[button]?.wrappedValue["dragged"] = true }
     case RecorderPointer.Phase.up.rawValue:
       if let button = event["button"] as? String { pointerUp(event, button: button) }
     case "select_menu":
       menuClicks.removeAll()
-      buttons = buttons.filter { !isMenuClick($0.value) }
-      steps.append(event)
+      buttons = buttons.filter { !isMenuClick($0.value.object) }
+      steps.append(JSONPayload(event))
     case "focus_changed": break
     default:
       flushMenuClicks()
       var step = event
       step.removeValue(forKey: "characters")
       step.removeValue(forKey: "charactersIgnoringModifiers")
-      steps.append(step)
+      steps.append(JSONPayload(step))
     }
   }
 }
 
-final class RecorderArtifacts {
+final class RecorderArtifacts: Sendable {
   let id = UUID().uuidString
   let startedAt = Date(), startedUptime = ProcessInfo.processInfo.systemUptime
   let maxDurationSec: Int
   let directory: URL
   private let events: FileHandle, workflow: FileHandle, session: FileHandle
-  private var eventBuffer = Data()
-  private var lastFlush: Double = 0
-  private var steps = RecorderSteps()
-  private var eventCount = 0, redactedCount = 0
+  private struct State: Sendable {
+    var eventBuffer = Data()
+    var flushedBytes: UInt64 = 0
+    var lastFlush: Double = 0
+    var steps = RecorderSteps()
+    var eventCount = 0, redactedCount = 0
+    var closed = false
+  }
+  private let state = OSAllocatedUnfairLock(initialState: State())
 
   init(maxDurationSec: Int, temporaryDirectory: URL = FileManager.default.temporaryDirectory) throws {
     self.maxDurationSec = maxDurationSec
@@ -198,15 +204,39 @@ final class RecorderArtifacts {
       info.st_mode & (S_IFMT | 0o777) == S_IFDIR | 0o700
     else { throw RPCError(.actionFailed, "Recording root is not a private directory.") }
     guard mkdir(directory.path, 0o700) == 0 else { throw Self.fileError() }
+    var opened = [FileHandle]()
     do {
       events = try Self.create(directory.appendingPathComponent("events.jsonl"))
+      opened.append(events)
       workflow = try Self.create(directory.appendingPathComponent("steps.json"))
+      opened.append(workflow)
       session = try Self.create(directory.appendingPathComponent("session.json"))
+      opened.append(session)
       try session.write(contentsOf: Self.encode(summary(active: true)))
     } catch {
-      try? FileManager.default.removeItem(at: directory)
+      try Self.close(opened, removing: directory, after: error)
       throw error
     }
+  }
+
+  private static func close(_ handles: [FileHandle], removing directory: URL? = nil, after failure: Error? = nil) throws {
+    var errors = [String]()
+    for handle in handles.reversed() {
+      do { try handle.close() }
+      catch { errors.append("Closing a recording file: \(error.localizedDescription)") }
+    }
+    if let directory {
+      do { try FileManager.default.removeItem(at: directory) }
+      catch { errors.append("Removing the recording directory: \(error.localizedDescription)") }
+    }
+    guard !errors.isEmpty else { return }
+    if let failure { errors.insert(errorFor(failure).message, at: 0) }
+    throw RPCError(.actionFailed, errors.joined(separator: " "))
+  }
+
+  func discard(after failure: Error) throws {
+    state.withLock { $0.closed = true }
+    try Self.close([events, workflow, session], removing: directory, after: failure)
   }
 
   private static func fileError() -> Error { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
@@ -224,14 +254,15 @@ final class RecorderArtifacts {
   func summary(active: Bool, stoppedAt: Date? = nil, reason: String? = nil, uptime: Double? = nil)
     -> Object
   {
+    let counts = state.withLock { ($0.eventCount, $0.steps.count, $0.redactedCount) }
     let time = uptime ?? ProcessInfo.processInfo.systemUptime
-    let elapsed = Int((time - startedUptime) * 1000)
+    let elapsed = Int(exactly: ((time - startedUptime) * 1000).rounded(.towardZero)) ?? 0
     return [
       "active": active, "state": active ? "recording" : "stopped", "sessionId": id,
       "startedAt": startedAt.ISO8601Format(), "stoppedAt": nullable(stoppedAt?.ISO8601Format()),
       "stopReason": nullable(reason), "elapsedMs": elapsed,
-      "maxDurationSec": maxDurationSec, "eventCount": eventCount, "stepCount": steps.count,
-      "redactedCount": redactedCount, "directory": directory.path,
+      "maxDurationSec": maxDurationSec, "eventCount": counts.0, "stepCount": counts.1,
+      "redactedCount": counts.2, "directory": directory.path,
       "eventsPath": directory.appendingPathComponent("events.jsonl").path,
       "stepsPath": directory.appendingPathComponent("steps.json").path,
       "sessionPath": directory.appendingPathComponent("session.json").path,
@@ -240,36 +271,56 @@ final class RecorderArtifacts {
 
   func append(_ fields: Object, app: RecorderApp, at time: Double) throws {
     let event = fields.merging(app.json) { old, _ in old }.merging(["timestamp": time]) { old, _ in old }
-    eventBuffer.append(try Self.encode(event))
-    eventBuffer.append(10)
-    if eventBuffer.count >= 64 * 1024 || time - lastFlush >= 1 {
-      try flushEvents()
-      lastFlush = time
+    let encoded = try Self.encode(event), payload = JSONPayload(event)
+    try state.withLock { state in
+      // A timed-out AX lookup may finish after the recorder has stopped.
+      guard !state.closed else { return }
+      state.eventBuffer.append(encoded)
+      state.eventBuffer.append(10)
+      // Finish retries a failed flush, so account for every event already in the buffer.
+      state.eventCount += 1
+      let event = payload.object
+      if event["kind"] as? String == "redacted_input" { state.redactedCount += 1 }
+      state.steps.accept(event, at: time)
+      if state.eventBuffer.count >= 64 * 1024 || time - state.lastFlush >= 1 {
+        try flushEvents(&state)
+        state.lastFlush = time
+      }
     }
-    eventCount += 1
-    if event["kind"] as? String == "redacted_input" { redactedCount += 1 }
-    steps.accept(event, at: time)
   }
 
-  private func flushEvents() throws {
-    guard !eventBuffer.isEmpty else { return }
-    try events.write(contentsOf: eventBuffer)
-    eventBuffer.removeAll(keepingCapacity: true)
+  private func flushEvents(_ state: inout State) throws {
+    guard !state.eventBuffer.isEmpty else { return }
+    // A failed write may have emitted a prefix. Overwrite it instead of duplicating it.
+    try events.seek(toOffset: state.flushedBytes)
+    try events.write(contentsOf: state.eventBuffer)
+    state.flushedBytes += UInt64(state.eventBuffer.count)
+    state.eventBuffer.removeAll(keepingCapacity: true)
   }
 
   func finish(at date: Date, uptime: Double, reason: String) throws -> Object {
-    defer {
-      try? events.close()
-      try? workflow.close()
-      try? session.close()
+    let result: Object
+    do {
+      var steps = try state.withLock { state in
+        state.closed = true
+        try flushEvents(&state)
+        return state.steps
+      }
+      result = try writeSummary(steps.finish(), at: date, uptime: uptime, reason: reason)
+    } catch {
+      try Self.close([events, workflow, session], after: error)
+      throw error
     }
-    try flushEvents()
-    let recorded = steps.finish()
+    try Self.close([events, workflow, session])
+    return result
+  }
+
+  private func writeSummary(_ recorded: [Object], at date: Date, uptime: Double, reason: String) throws -> Object {
     var result = summary(active: false, stoppedAt: date, reason: reason, uptime: uptime)
     try workflow.write(contentsOf: Self.encode([
       "version": 1, "sessionId": id, "startedAt": result["startedAt"] ?? "",
       "stoppedAt": date.ISO8601Format(), "stopReason": reason, "durationMs": result["elapsedMs"] ?? 0,
-      "redactedCount": redactedCount, "steps": recorded,
+      "redactedCount": result["redactedCount"] ?? 0, "steps": recorded,
     ]))
     try session.truncate(atOffset: 0)
     try session.seek(toOffset: 0)

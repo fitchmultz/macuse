@@ -6,6 +6,7 @@ import {
   appendFile,
   chmod,
   copyFile,
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
@@ -54,6 +55,7 @@ async function checkout(home, revision) {
   await symlink(join(repo, "lib/request-budget.mjs"), join(root, "lib/request-budget.mjs"));
   await symlink(join(repo, "lib/request-queue.mjs"), join(root, "lib/request-queue.mjs"));
   await copyFile(join(repo, "tools/macuse.mjs"), join(root, "tools/macuse.mjs"));
+  await symlink(join(repo, "tools/macuse-utils.mjs"), join(root, "tools/macuse-utils.mjs"));
   await symlink(join(repo, "lib/tools.mjs"), join(root, "lib/tools.mjs"));
   await symlink(join(repo, "node_modules"), join(root, "node_modules"));
   /** @type {Map<string, Buffer>} */
@@ -223,8 +225,15 @@ nodeTest(
       }
       await rm(root, { recursive: true });
       const child = spawn(launcher, [origin], { env, timeout: 5_000 });
-      await once(child, "spawn");
       const closed = once(child, "close");
+      t.after(async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.stdin.destroy();
+          child.kill("SIGKILL");
+          await closed;
+        }
+      });
+      await once(child, "spawn");
       try {
         await t.waitFor(async () => {
           const entries = await readdir(links, { withFileTypes: true });
@@ -249,5 +258,79 @@ nodeTest(
         extensionIds.map((item) => `chrome-extension://${item}/`),
       );
     }
+  },
+);
+
+nodeTest(
+  "browser install repairs file permissions, replaces symlinks, rejects query-string workers, and re-refreshes",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    const home = await realpath(await mkdtemp("/tmp/macuse-inst-"));
+    t.after(() => rm(home, { recursive: true, force: true }));
+    const env = { HOME: home, PATH: "" };
+    const { root } = await checkout(home, 1);
+    const support = join(home, "Library/Application Support/macuse");
+    await exec(process.execPath, [join(root, "tools/macuse.mjs"), "browser", "install"], { env });
+    const pagePath = join(support, "browser/page.js");
+    const pageContents = await readFile(pagePath);
+    await chmod(pagePath, 0o644);
+    const sentinelPath = join(home, "sentinel.txt");
+    await writeFile(sentinelPath, "untouched sentinel");
+    await rm(join(support, "browser/popup.css"));
+    await symlink(sentinelPath, join(support, "browser/popup.css"));
+    await exec(process.execPath, [join(root, "tools/macuse.mjs"), "browser", "install"], { env });
+    assert.equal((await stat(pagePath)).mode & 0o777, 0o600);
+    assert.deepEqual(await readFile(pagePath), pageContents);
+    assert.equal(await readFile(sentinelPath, "utf8"), "untouched sentinel");
+    const cssInfo = await lstat(join(support, "browser/popup.css"));
+    assert.equal(cssInfo.isSymbolicLink(), false);
+    assert.equal(cssInfo.isFile(), true);
+    assert.equal(cssInfo.mode & 0o777, 0o600);
+
+    // Query string in service_worker and invalid version are rejected.
+    const badWorkerManifest = {
+      ...manifest,
+      version: "1.0.2",
+      background: { service_worker: "worker.js?existing=1", type: "module" },
+    };
+    await writeFile(join(root, "browser/manifest.json"), JSON.stringify(badWorkerManifest));
+    await assert.rejects(
+      exec(process.execPath, [join(root, "tools/macuse.mjs"), "browser", "install"], { env }),
+    );
+    await writeFile(
+      join(root, "browser/manifest.json"),
+      JSON.stringify({ ...manifest, version: "0.0.0" }),
+    );
+    await assert.rejects(
+      exec(process.execPath, [join(root, "tools/macuse.mjs"), "browser", "install"], { env }),
+    );
+
+    // refreshBrowserHost does not latch permanently after the first success.
+    await writeFile(
+      join(root, "browser/manifest.json"),
+      JSON.stringify({ ...manifest, version: "1.0.3" }),
+    );
+    const { stderr } = await exec(
+      process.execPath,
+      [
+        "--input-type=module",
+        "--eval",
+        `
+          import { readFile, writeFile } from "node:fs/promises";
+          import { refreshBrowserHost } from "./lib/browser-install.mjs";
+          await refreshBrowserHost();
+          const m = JSON.parse(await readFile("browser/manifest.json", "utf8"));
+          await writeFile("browser/manifest.json", JSON.stringify({ ...m, version: "1.0.4" }));
+          await refreshBrowserHost();
+        `,
+      ],
+      { cwd: root, env },
+    );
+    assert.equal(stderr, "");
+    const installedManifest = /** @type {unknown} */ (
+      JSON.parse(await readFile(join(support, "browser/manifest.json"), "utf8"))
+    );
+    assert.ok(isObject(installedManifest));
+    assert.equal(installedManifest.version, "1.0.4");
   },
 );

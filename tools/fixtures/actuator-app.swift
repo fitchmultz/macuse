@@ -909,8 +909,8 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     }
 
     @objc private func openMenuPressed(_ sender: NSButton) {
-        // Let AXPress return before modal menu tracking starts, without holding the main queue.
-        RunLoop.main.perform { [weak self, weak sender] in
+        // Let AXPress return before modal menu tracking starts.
+        DispatchQueue.main.async { [weak self, weak sender] in
             guard let self, let sender else { return }
             let menu = NSMenu(title: "Fixture Popup")
             menu.autoenablesItems = false
@@ -1149,9 +1149,13 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(snapshot) else { return }
         let url = URL(fileURLWithPath: stateFile)
-        try? data.write(to: url, options: .atomic)
+        do {
+            let data = try encoder.encode(snapshot)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            fputs("Failed to write fixture state to \(stateFile): \(error)\n", stderr)
+        }
     }
 }
 
@@ -1161,5 +1165,7 @@ MainActor.assumeIsolated {
     let delegate = FixtureDelegate(config: config)
     app.delegate = delegate
     app.setActivationPolicy(.accessory)
-    app.run()
+    withExtendedLifetime(delegate) {
+        app.run()
+    }
 }

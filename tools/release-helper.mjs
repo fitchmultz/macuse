@@ -1,7 +1,9 @@
 // Maintainer-only. Xcode uses the signed-in developer account for notarization.
 import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { writeAtomic, writeJsonFile } from "./macuse-utils.mjs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { buildFromSource, helperInputs } from "../lib/helper-build.mjs";
@@ -83,7 +85,7 @@ async function submit() {
     uploadSymbols: false,
     manageAppVersionAndBuildNumber: false,
   });
-  await writeFile(stamp, digest);
+  writeAtomic(stamp, digest);
   execFileSync(
     "/usr/bin/xcodebuild",
     [
@@ -105,6 +107,10 @@ async function finish() {
   if ((await readFile(stamp, "utf8")) !== digest) {
     throw new Error("Native inputs changed after submission. Submit a fresh archive.");
   }
+  const unpacked = join(root, "unpacked");
+  for (const path of [output, unpacked]) {
+    await rm(path, { recursive: true, force: true });
+  }
   // Xcode re-signs during submission. Only distribute the exported, stapled copy.
   execFileSync(
     "/usr/bin/xcodebuild",
@@ -121,7 +127,6 @@ async function finish() {
     join(output, appName),
     zip,
   ]);
-  const unpacked = join(root, "unpacked");
   await mkdir(unpacked);
   execFileSync("/usr/bin/ditto", ["-x", "-k", zip, unpacked]);
   const app = join(unpacked, appName);
@@ -137,10 +142,7 @@ async function finish() {
     .update(await readFile(zip))
     .digest("hex");
   const release = { tag: `helper-${digest}`, sha256, cdhash };
-  await writeFile(
-    new URL("../lib/helper-release.json", import.meta.url),
-    `${JSON.stringify(release, null, 2)}\n`,
-  );
+  writeJsonFile(fileURLToPath(new URL("../lib/helper-release.json", import.meta.url)), release);
   console.log(release.tag, zip);
 }
 

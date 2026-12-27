@@ -1,4 +1,85 @@
+import ApplicationServices
+import Darwin
 import Foundation
+import os
+
+typealias AXObserver = OfflineObserver
+typealias Notice = (OfflineObserver, AXUIElement, CFString, UnsafeMutableRawPointer?) -> Void
+
+final class OfflineObserver {
+  static let latest = OSAllocatedUnfairLock(uncheckedState: Optional<OfflineObserver>.none)
+  let callback: Notice
+  let source: CFRunLoopSource
+  var calls = 0
+  var removed: [String] = []
+  var contexts: [String: UnsafeMutableRawPointer?] = [:]
+
+  init?(_ callback: @escaping Notice) {
+    self.callback = callback
+    var context = CFRunLoopSourceContext()
+    context.perform = { _ in }
+    guard let created = CFRunLoopSourceCreate(nil, 0, &context) else { return nil }
+    source = created
+  }
+}
+
+func AXObserverCreate(
+  _ pid: pid_t, _ callback: @escaping Notice, _ out: inout OfflineObserver?
+) -> AXError {
+  guard let stub = OfflineObserver(callback) else { return .failure }
+  out = stub
+  OfflineObserver.latest.withLockUnchecked { $0 = stub }
+  return .success
+}
+
+func AXObserverGetRunLoopSource(_ observer: OfflineObserver) -> CFRunLoopSource {
+  observer.source
+}
+
+func AXObserverAddNotification(
+  _ observer: OfflineObserver, _ el: AXUIElement, _ notification: CFString,
+  _ context: UnsafeMutableRawPointer?
+) -> AXError {
+  observer.calls += 1
+  if observer.calls == 1 { return .notificationUnsupported }
+  observer.contexts[notification as String] = context
+  if notification as String == "other" { return .notificationAlreadyRegistered }
+  return .success
+}
+
+@discardableResult func AXObserverRemoveNotification(
+  _ observer: OfflineObserver, _ el: AXUIElement, _ notification: CFString
+) -> AXError {
+  observer.removed.append(notification as String)
+  return .success
+}
+
+private struct TestFailure: Error { let message: String }
+
+private func check(_ truth: @autoclosure () throws -> Bool, _ message: String) throws {
+  if try !truth() { throw TestFailure(message: message) }
+}
+
+private func requireString(_ object: Object, _ key: String, _ context: String = "") throws -> String {
+  guard let value = object[key] as? String else {
+    throw TestFailure(message: "Expected String for \(key)\(context.isEmpty ? "" : " in \(context)")")
+  }
+  return value
+}
+
+private func requireInt(_ object: Object, _ key: String, _ context: String = "") throws -> Int {
+  guard let value = object[key] as? Int else {
+    throw TestFailure(message: "Expected Int for \(key)\(context.isEmpty ? "" : " in \(context)")")
+  }
+  return value
+}
+
+private func requireInt64(_ object: Object, _ key: String, _ context: String = "") throws -> Int64 {
+  guard let value = object[key] as? Int64 else {
+    throw TestFailure(message: "Expected Int64 for \(key)\(context.isEmpty ? "" : " in \(context)")")
+  }
+  return value
+}
 
 @main struct ObserverWakeTests {
   @TaskLocal private static var request: String?
@@ -6,23 +87,38 @@ import Foundation
   private static func checkActions() throws {
     let reads = ["read_rows", "read_text", "read_value", "find_text"].map { ["type": $0] }
     for step in reads {
-      precondition(RPCRequest("act", ["action": step]).isRead)
-      let flat = RPCRequest("act", ["action": step["type"]!, "type": "click", "ref": "e1"])
+      guard let stepType = step["type"] else {
+        throw TestFailure(message: "Missing read action type in fixture")
+      }
+      try check(RPCRequest("act", ["action": step]).isRead, "Expected read step \(stepType)")
+      let flat = RPCRequest("act", ["action": stepType, "type": "click", "ref": "e1"])
       let parsed = try flat.actions.get()
-      precondition(flat.isRead && parsed.count == 1 && parsed[0].0 == step["type"])
-      precondition(parsed[0].1["type"] as? String == parsed[0].0 && parsed[0].1["ref"] as? String == "e1")
+      try check(parsed.count == 1, "Expected exactly one action for flat \(stepType)")
+      try check(
+        flat.isRead && parsed[0].0 == stepType,
+        "Flat read action parsed unexpectedly for \(stepType)")
+      try check(
+        try requireString(parsed[0].1, "type", "flat") == parsed[0].0
+          && requireString(parsed[0].1, "ref", "flat") == "e1",
+        "Flat read action lost fields for \(stepType)")
     }
-    precondition(RPCRequest("act", ["actions": reads]).isRead)
+    try check(RPCRequest("act", ["actions": reads]).isRead, "Read batch was not marked read-only")
     let many = Array(repeating: reads[0], count: 201)
-    precondition(RPCRequest("act", ["actions": many]).isRead)
+    try check(RPCRequest("act", ["actions": many]).isRead, "Large read batch was not marked read-only")
     let delayed = RPCRequest("act", ["actions": (many as [Object]) + [["type": "sleep", "ms": 60_001]]])
     let parsedDelay = try delayed.actions.get()
-    precondition(!delayed.isRead && parsedDelay.last?.1["ms"] as? Int == 60_001)
+    guard let lastDelay = parsedDelay.last else {
+      throw TestFailure(message: "Expected delayed action in batch")
+    }
+    let lastDelayMs = try requireInt(lastDelay.1, "ms", "delay")
+    try check(
+      !delayed.isRead && lastDelayMs == 60_001,
+      "Delayed batch did not preserve sleep step or exclusivity")
     for kind in ["wait", "click", "select_text", "set_checked", "unknown"] {
       let params: Object = ["actions": reads + [["type": kind]], "readOnly": true]
       let mixed = RPCRequest("act", params)
       let steps = try mixed.actions.get()
-      precondition(!mixed.isRead && steps.last?.0 == kind)
+      try check(!mixed.isRead && steps.last?.0 == kind, "Mixed batch treated \(kind) as read-only")
     }
     let invalidBatches: [Object] = [
       [:], ["actions": []], ["actions": [[:]]], ["actions": [NSNull()]],
@@ -34,71 +130,100 @@ import Foundation
     ]
     for invalid in invalidBatches {
       let rpc = RPCRequest("act", invalid)
-      precondition(!rpc.isRead)
+      try check(!rpc.isRead, "Invalid batch was marked read-only")
       do {
         _ = try rpc.actions.get()
-        preconditionFailure("Invalid action batch accepted")
-      } catch let error as RPCError { precondition(error.code == .invalidArgument) }
+        throw TestFailure(message: "Invalid action batch accepted")
+      } catch let error as RPCError {
+        try check(error.code == .invalidArgument, "Expected invalidArgument, got \(error.code)")
+      }
     }
     let flat = RPCRequest("act", ["action": "open_url", "windowId": 7])
     let parsed = try flat.actions.get()
-    precondition(flat.params["windowId"] as? Int == 7 && parsed[0].1["windowId"] == nil)
-    precondition(!RPCRequest("reset_snapshots", ["action": reads[0]]).isRead)
+    try check(parsed.count == 1, "Expected exactly one action for flat open_url")
+    try check(
+      try requireInt(flat.params, "windowId", "open_url") == 7 && parsed[0].1["windowId"] == nil,
+      "Flat open_url leaked windowId into action payload")
+    try check(
+      !RPCRequest("reset_snapshots", ["action": reads[0]]).isRead,
+      "reset_snapshots was marked read-only")
   }
 
-  private static func checkStepFailures() {
+  private static func checkStepFailures() throws {
     let partial = RPCError(.targetChanged, "Text changed.", ["replacedCount": 1, "matchCount": 2])
-    precondition(partial.stepFailure(sent: true) == ("failed", true))
+    try check(partial.stepFailure(sent: true) == ("failed", true), "Unexpected partial failure mapping")
     let invalid = RPCError(.invalidArgument, "Range is not a whole character.")
-    precondition(invalid.stepFailure(sent: false) == ("refused", false))
-    precondition(invalid.stepFailure(sent: true) == ("failed", true))
+    try check(invalid.stepFailure(sent: false) == ("refused", false), "Unexpected unsent invalid mapping")
+    try check(invalid.stepFailure(sent: true) == ("failed", true), "Unexpected sent invalid mapping")
     let reported = RPCError(.permissionDenied, "Script failed.", ["dispatched": true])
-    precondition(reported.stepFailure(sent: false) == ("failed", true))
+    try check(reported.stepFailure(sent: false) == ("failed", true), "Unexpected dispatched mapping")
     let unknown = RPCError(.unknownOutcome, "Timed out.")
-    precondition(unknown.stepFailure(sent: true) == ("unknown", true))
+    try check(unknown.stepFailure(sent: true) == ("unknown", true), "Unexpected unknown outcome mapping")
   }
 
-  @MainActor private static func checkParallelReads() async {
+  @MainActor private static func checkParallelReads() async throws {
     let barrier = RPCQueue.Barrier()
     let queue = RPCQueue(barrier: barrier)
     let batch = RPCRequest("act", ["actions": [["type": "read_rows"], ["type": "find_text"]]])
     let gates = [DispatchSemaphore(value: 0), DispatchSemaphore(value: 0)]
-    var finished = [String]()
+    let failure = OSAllocatedUnfairLock<String?>(initialState: nil)
+    let finishedLock = OSAllocatedUnfairLock(initialState: [String]())
+    let recordFailure: @Sendable (String) -> Void = { message in
+      failure.withLock { if $0 == nil { $0 = message } }
+    }
     for i in gates.indices {
       let id = "read-\(i)"
       // Neither reader can leave until both have entered their blocking AX work.
       await withCheckedContinuation { started in
         queue.enqueue(id: id, request: i == 0 ? batch : RPCRequest("observe")) {
+          let resumedStart = OSAllocatedUnfairLock(initialState: false)
+          defer { if !resumedStart.withLock({ $0 }) { started.resume() } }
           do {
             try await $request.withValue(id) {
               try await AXWorker.run {
-                precondition(request == id)
+                if request != id { recordFailure("Lost task-local request id in AXWorker") }
                 let cancelled = AXWorker.cancellationCheck
+                resumedStart.withLock { $0 = true }
                 started.resume()
-                precondition(gates[i].wait(timeout: .now() + 5) == .success)
-                precondition(Task.isCancelled == (i == 0))
+                if gates[i].wait(timeout: .now() + 5) != .success {
+                  recordFailure("Timed out waiting on gate \(i)")
+                  return
+                }
+                if Task.isCancelled != (i == 0) {
+                  recordFailure("Unexpected Task.isCancelled for reader \(i)")
+                }
                 // concurrentPerform may run entirely on its caller. Force the fan-out
                 // off the Swift task so a task-only cancellation check cannot pass.
                 let checked = DispatchSemaphore(value: 0)
                 DispatchQueue.global().async {
                   DispatchQueue.concurrentPerform(iterations: 2) { _ in
-                    precondition(cancelled() == (i == 0), "Lost cancellation in AX fan-out")
+                    if cancelled() != (i == 0) {
+                      recordFailure("Lost cancellation in AX fan-out for reader \(i)")
+                    }
                   }
                   checked.signal()
                 }
-                precondition(checked.wait(timeout: .now() + 5) == .success)
+                if checked.wait(timeout: .now() + 5) != .success {
+                  recordFailure("Timed out waiting on AX fan-out for reader \(i)")
+                }
                 try Task.checkCancellation()
               }
             }
-            precondition(i == 1)
-            finished.append(id)
+            if i != 1 { recordFailure("Expected reader 0 to be cancelled") }
+            finishedLock.withLock { $0.append(id) }
           } catch is CancellationError {
-            precondition(i == 0)
-            let skipped: Bool? = await AXWorker.run { preconditionFailure("Cancelled job ran") }
-            precondition(skipped == nil)
-            finished.append("cancelled")
+            if i != 0 { recordFailure("Expected only reader 0 to cancel") }
+            let skipped: Bool? = await AXWorker.run {
+              recordFailure("Cancelled job ran")
+              return true
+            }
+            if skipped != nil { recordFailure("Expected cancelled AXWorker job to return nil") }
+            finishedLock.withLock { $0.append("cancelled") }
             gates[1].signal()
-          } catch { preconditionFailure("Unexpected AX worker error: \(error)") }
+          } catch {
+            recordFailure("Unexpected AX worker error: \(error)")
+            gates[1].signal()
+          }
         }
       }
     }
@@ -108,11 +233,17 @@ import Foundation
       gates[0].signal()
     }
     await barrier.withExclusiveWrite {
-      precondition(finished == ["cancelled", "read-1"], "Writer overtook a shared read")
+      let finished = finishedLock.withLock { $0 }
+      if finished != ["cancelled", "read-1"] {
+        recordFailure("Writer overtook a shared read: \(finished)")
+      }
+    }
+    if let message = failure.withLock({ $0 }) {
+      throw TestFailure(message: message)
     }
   }
 
-  @MainActor private static func checkQueuedReadOrder() async {
+  @MainActor private static func checkQueuedReadOrder() async throws {
     let queue = RPCQueue()
     var order = [String]()
     await withCheckedContinuation { done in
@@ -128,39 +259,134 @@ import Foundation
         done.resume()
       }
     }
-    precondition(order == ["first", "read", "clear"], "Reset overtook a queued read")
+    try check(order == ["first", "read", "clear"], "Reset overtook a queued read: \(order)")
   }
 
-  @MainActor private static func checkFocusQueue() async {
+  @MainActor private static func checkFocusQueue() async throws {
     let queue = RPCQueue(), wake = AXWake()
     defer { wake.invalidate() }
     var cancelled = false
+    var focusError: String?
+    var writeError: String?
     await withCheckedContinuation { started in
       queue.enqueue(id: "focus", request: RPCRequest("focus_next")) {
         started.resume()
         do {
           try await wake.wait(after: wake.revision, until: .now + .seconds(3))
-          preconditionFailure("Focus monitoring blocked a mutation")
+          focusError = "Focus monitoring blocked a mutation"
         } catch is CancellationError { cancelled = true }
-        catch { preconditionFailure("Unexpected focus failure") }
+        catch { focusError = "Unexpected focus failure: \(error)" }
       }
     }
     await withCheckedContinuation { done in
       queue.enqueue(id: "write", request: RPCRequest("act", ["action": "press"])) {
-        precondition(!cancelled)
+        if cancelled { writeError = "Focus monitoring cancelled before write" }
         done.resume()
       }
     }
     for task in queue.cancelAll() { await task.value }
-    precondition(cancelled, "Disconnected focus read was left running")
+    if let focusError { throw TestFailure(message: focusError) }
+    if let writeError { throw TestFailure(message: writeError) }
+    try check(cancelled, "Disconnected focus read was left running")
+  }
+
+  @MainActor private static func latestObserver() throws -> OfflineObserver {
+    guard let observer = OfflineObserver.latest.withLockUnchecked({ $0 }) else {
+      throw TestFailure(message: "Expected OfflineObserver to be created")
+    }
+    return observer
+  }
+
+  @MainActor private static func checkAXObserverTeardown() async throws {
+    OfflineObserver.latest.withLockUnchecked { $0 = nil }
+    let subject = AXUIElementCreateApplication(getpid())
+    let first = AXWatch.on(getpid(), subject, ["one"])
+    let both = AXWatch.on(getpid(), subject, ["one", "other"])
+
+    let wake = AXWake()
+    var notifications: [String] = []
+    wake.onNotification = { _, name in notifications.append(name) }
+    // First add returns .notificationUnsupported; retry must succeed and install watch.
+    try check(!wake.setWatches(first), "Unsupported notification must not report added")
+    try check(!wake.hasInstalledWatches, "Unsupported notification must not stay installed")
+    try check(wake.setWatches(first), "Retry after unsupported notification should succeed")
+    try check(wake.hasInstalledWatches, "Expected installed watch after retry")
+    // "other" returns .notificationAlreadyRegistered and must be tracked without reporting newly added.
+    try check(!wake.setWatches(both), "Already-registered notification reported added")
+    try check(!wake.setWatches(both), "Duplicate setWatches reported added")
+    let observer = try latestObserver()
+    try check(observer.calls == 3, "Expected 3 AXObserverAddNotification calls, got \(observer.calls)")
+
+    let recordedContext = observer.contexts["one"] ?? nil
+    observer.callback(observer, subject, "one" as CFString, recordedContext)
+    try check(wake.revision == 1, "Observer callback did not bump revision")
+    try check(notifications == ["one"], "Observer callback did not fire onNotification")
+
+    await Task { @MainActor in
+      withUnsafeCurrentTask { $0?.cancel() }
+      _ = wake.setWatches(first)
+    }.value
+    try check(observer.removed == ["other"], "Cancelled setWatches did not remove dropped watch")
+    try check(wake.hasInstalledWatches, "Retained watch was unexpectedly removed")
+
+    // Keep "one" installed so invalidate() itself must remove it and neutralize the callback.
+    wake.invalidate()
+    try check(observer.removed == ["other", "one"], "invalidate() did not remove installed watch")
+    try check(!wake.hasInstalledWatches, "Watches remained installed after invalidate()")
+    try check(!CFRunLoopSourceIsValid(observer.source), "Invalidated observer run loop source stayed valid")
+    wake.invalidate()
+    try check(observer.removed == ["other", "one"], "Repeated invalidate() removed watches twice")
+    observer.callback(observer, subject, "one" as CFString, recordedContext)
+    try check(wake.revision == 1, "Late callback mutated revision after invalidate()")
+    try check(notifications == ["one"], "Late callback fired onNotification after invalidate()")
+    try check(wake.invalidated, "AXWake did not remain invalidated")
+    try check(!wake.setWatches(first), "Invalidated AXWake accepted watches")
+    wake.signal()
+    try check(wake.revision == 1, "Invalidated AXWake mutated revision on signal")
+
+    weak var dead: AXWake?
+    do {
+      let automatic = AXWake()
+      dead = automatic
+      _ = automatic.setWatches(first)
+      _ = automatic.setWatches(first)
+    }
+    let stale = try latestObserver()
+    try check(stale !== observer, "Expected fresh observer for second AXWake")
+    try check(dead == nil, "AXWake leaked via observer context")
+    try check(stale.removed == ["one"], "isolated deinit did not remove installed watch")
+    try check(!CFRunLoopSourceIsValid(stale.source), "isolated deinit left run loop source valid")
+    let staleContext = stale.contexts["one"] ?? nil
+    stale.callback(stale, subject, "one" as CFString, staleContext)
+    print("Passed AXObserver teardown, repeated invalidate, and weak context regression checks")
+  }
+
+  @MainActor private static func checkDuplicateWait() async throws {
+    let wake = AXWake()
+    defer { wake.invalidate() }
+    var firstTask: Task<Void, Error>?
+    await withCheckedContinuation { (started: CheckedContinuation<Void, Never>) in
+      firstTask = Task { @MainActor in
+        started.resume()
+        try await wake.wait(after: 0, until: .now + .seconds(5))
+      }
+    }
+    do {
+      try await wake.wait(after: 0, until: .now)
+      throw TestFailure(message: "Second concurrent wait was accepted")
+    } catch let error as RPCError {
+      try check(error.code == .invalidArgument, "Expected invalidArgument for duplicate wait")
+    }
+    wake.signal()
+    try await firstTask?.value
   }
 
   @MainActor static func main() async throws {
     try checkActions()
-    checkStepFailures()
-    await checkParallelReads()
-    await checkQueuedReadOrder()
-    await checkFocusQueue()
+    try checkStepFailures()
+    try await checkParallelReads()
+    try await checkQueuedReadOrder()
+    try await checkFocusQueue()
     let clock = ContinuousClock()
     let barrier = RPCQueue.Barrier()
     let queue = RPCQueue(barrier: barrier)
@@ -168,16 +394,30 @@ import Foundation
     let blocked = AXWake()
     defer { blocked.invalidate() }
     var order = [String]()
+    var waitError: String?
+    var actError: String?
+    var session1Completed = false
+    var session1CancelledContinuation: CheckedContinuation<Void, Never>?
+    let session1Cancelled = {
+      session1Completed = true
+      session1CancelledContinuation?.resume()
+      session1CancelledContinuation = nil
+    }
     await withCheckedContinuation { started in
       queue.enqueue(id: "1", request: RPCRequest("wait")) {
         order.append("wait")
         started.resume()
         do {
           try await blocked.wait(after: blocked.revision, until: clock.now + .seconds(3))
-          preconditionFailure("An inspection could not interrupt a suspended wait")
+          waitError = "An inspection could not interrupt a suspended wait"
+          session1Cancelled()
         } catch is CancellationError {
           order.append("cancelled")
-        } catch { preconditionFailure("Unexpected wait error") }
+          session1Cancelled()
+        } catch {
+          waitError = "Unexpected wait error: \(error)"
+          session1Cancelled()
+        }
       }
     }
     await withCheckedContinuation { read in
@@ -192,12 +432,21 @@ import Foundation
     await withCheckedContinuation { done in
       other.enqueue(id: "1", request: RPCRequest("wait")) {
         order.append("other")
-        queue.cancel("1")
-        precondition(!Task.isCancelled)
+        await withCheckedContinuation { (cancelled: CheckedContinuation<Void, Never>) in
+          if session1Completed {
+            cancelled.resume()
+            return
+          }
+          session1CancelledContinuation = cancelled
+          queue.cancel("1")
+        }
+        if Task.isCancelled { actError = "Cancelling session 1 cancelled session 2 wait" }
       }
       let mixed = RPCRequest("act", ["actions": [["type": "read_value"], ["type": "press"]]])
       queue.enqueue(id: "2", request: mixed) {
-        precondition(order == ["wait", "read", "other", "cancelled"])
+        if order != ["wait", "read", "other", "cancelled"] {
+          actError = "Unexpected ordering before act: \(order)"
+        }
         await Task.yield()
         order.append("act")
       }
@@ -206,32 +455,41 @@ import Foundation
         done.resume()
       }
     }
-    precondition(order == ["wait", "read", "other", "cancelled", "act", "read_text"])
+    await other.drain()
+    if let waitError { throw TestFailure(message: waitError) }
+    if let actError { throw TestFailure(message: actError) }
+    try check(
+      order == ["wait", "read", "other", "cancelled", "act", "read_text"],
+      "Unexpected final queue order: \(order)")
 
     let wake = AXWake()
     defer { wake.invalidate() }
 
     let before = wake.revision
     wake.signal(axChange: false)
-    precondition(wake.revision != before && wake.lastAXChange == nil)
+    try check(
+      wake.revision != before && wake.lastAXChange == nil,
+      "Non-AX signal modified lastAXChange or skipped revision")
     let fallback = clock.now + .seconds(2)
     try await wake.wait(after: before, until: fallback)
-    precondition(clock.now < fallback, "Lost the pre-suspension signal")
+    try check(clock.now < fallback, "Lost the pre-suspension signal")
 
     let seen = wake.revision
     for _ in 0..<100 { wake.signal() }
     let floor = clock.now + .milliseconds(30)
     try await wake.wait(after: seen, notBefore: floor, until: fallback)
-    precondition(clock.now >= floor && clock.now < fallback)
+    try check(clock.now >= floor && clock.now < fallback, "Coalesced signal missed floor or hit fallback")
     let poll = clock.now + .milliseconds(30)
     try await wake.wait(after: wake.revision, until: poll)
-    precondition(clock.now >= poll, "A stale burst triggered another check")
+    try check(clock.now >= poll, "A stale burst triggered another check")
 
     let isolated = AXWake()
     defer { isolated.invalidate() }
     let unsupported = try await isolated.settle(milliseconds: 25)
-    precondition(unsupported["reason"] as? String == "timer_only")
-    precondition((unsupported["elapsedMs"] as? Int64 ?? 0) >= 25)
+    try check(try requireString(unsupported, "reason", "isolated") == "timer_only", "Expected timer_only")
+    try check(
+      try requireInt64(unsupported, "elapsedMs", "isolated") >= 25,
+      "timer_only settle finished too early")
 
     let longSettle = Task { @MainActor in
       _ = try await isolated.settle(milliseconds: 9_007_199_254_740_991)
@@ -240,7 +498,7 @@ import Foundation
     longSettle.cancel()
     do {
       try await longSettle.value
-      preconditionFailure("A long settle must stay pending until cancelled")
+      throw TestFailure(message: "A long settle must stay pending until cancelled")
     } catch is CancellationError {}
 
     // Leave room for the main actor to deliver the signal on a busy CI runner.
@@ -251,10 +509,14 @@ import Foundation
     }
     let extended = try await wake.settle(milliseconds: quietMs)
     try await change.value
-    precondition(extended["reason"] as? String == "quiet")
-    guard let delivered = wake.lastAXChange else { preconditionFailure("Missing AX change") }
-    precondition(clock.now >= delivered + .milliseconds(quietMs))
-    precondition((extended["elapsedMs"] as? Int64 ?? 0) > quietMs)
+    try check(try requireString(extended, "reason", "extended") == "quiet", "Expected quiet settle")
+    guard let delivered = wake.lastAXChange else {
+      throw TestFailure(message: "Missing AX change timestamp")
+    }
+    try check(clock.now >= delivered + .milliseconds(quietMs), "Quiet window returned too early")
+    try check(
+      try requireInt64(extended, "elapsedMs", "extended") > quietMs,
+      "Elapsed quiet time did not exceed quiet window")
 
     let noise = Task { @MainActor in
       while !Task.isCancelled {
@@ -265,9 +527,9 @@ import Foundation
     defer { noise.cancel() }
     let capped = try await wake.settle(milliseconds: 80)
     noise.cancel()
-    precondition(capped["reason"] as? String == "deadline")
-    let elapsed = capped["elapsedMs"] as? Int64 ?? 0
-    precondition(elapsed >= 160 && elapsed < 1000)
+    try check(try requireString(capped, "reason", "capped") == "deadline", "Expected deadline settle")
+    let elapsed = try requireInt64(capped, "elapsedMs", "capped")
+    try check(elapsed >= 160 && elapsed < 1000, "Unexpected capped elapsedMs: \(elapsed)")
 
     for cancel in [true, false] {
       let pending = AXWake()
@@ -278,13 +540,15 @@ import Foundation
       if cancel { waiting.cancel() } else { pending.invalidate() }
       do {
         try await waiting.value
-        preconditionFailure("Wait was not cancelled")
+        throw TestFailure(message: "Wait was not cancelled")
       } catch is CancellationError {}
       pending.invalidate()
       pending.invalidate()
       pending.signal()
-      precondition(pending.revision == 0)
+      try check(pending.revision == 0, "Invalidated AXWake bumped revision")
     }
+    try await checkAXObserverTeardown()
+    try await checkDuplicateWait()
     print("Passed AX wake, coalescing, fallback, quiet window, deadline, cancellation and teardown")
   }
 }

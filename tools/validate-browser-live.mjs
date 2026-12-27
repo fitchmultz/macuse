@@ -11,7 +11,9 @@ import { buffer } from "node:stream/consumers";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { originalPageActions } from "../lib/browser-link.mjs";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
-import { MacuseSession } from "../lib/macuse-session.mjs";
+import { MacuseSession as Session } from "../lib/macuse-session.mjs";
+import { validationSession, withCleanup, withSignals } from "./macuse-utils.mjs";
+/** @typedef {Pick<Session, "callTool">} MacuseSession */
 
 // Observe the page's own events, independently of the extension's isolated world.
 // A control can become the DOM activeElement without the tab getting keyboard focus.
@@ -474,11 +476,13 @@ async function readLateDocument(session, browserId, tabId, url) {
   return { nonce: marker[1], responseMs: Number(marker[2]) };
 }
 
-/** @param {MacuseSession} session @param {Profile} browser @param {string} url @param {{files: Map<string, Buffer>, lateNavigation: boolean}} options */
-async function validate(session, browser, url, { files, lateNavigation }) {
+/** @param {ReturnType<typeof validationSession>} session @param {Profile} browser @param {string} url @param {{files: Map<string, Buffer>, lateNavigation: boolean, cleanupSession: Session}} options */
+async function validate(session, browser, url, { files, lateNavigation, cleanupSession }) {
   const { browserId } = browser;
   const before = selected(browser);
-  const { structuredContent: opened } = await session.callTool("macuse_act", {
+  // Once creation starts we need the tab ID, even if the validator is interrupted.
+  session.signal.throwIfAborted();
+  const { structuredContent: opened } = await cleanupSession.callTool("macuse_act", {
     browserId,
     action: { type: "page_open", url: `${url}capabilities` },
   });
@@ -486,31 +490,42 @@ async function validate(session, browser, url, { files, lateNavigation }) {
   assert.ok(typeof tabId === "string" && tabId.length > 0, opened.error?.message);
   assert.ok(!browser.tabs.some((tab) => tab.tabId === tabId), "Expected a new fixture tab");
   const act = inTab(session, browserId, tabId);
-  try {
-    assert.equal(opened.isError, false, opened.error?.message);
-    unchanged(opened);
-    assert.equal(opened.steps[0]?.url, `${url}capabilities`);
-    await checkCapabilities(act, probeInTab(session, browser, tabId), files, browser.currentWorker);
-    await act({ type: "page_navigate", url });
-    await checkControls(act, url);
-    if (lateNavigation) {
-      const first = await readLateDocument(session, browserId, tabId, `${url}late`);
-      assert.ok(first.responseMs > 6_000, "Document arrived before the old readiness probe");
-      const reload = await readLateDocument(session, browserId, tabId, `${url}late`);
-      assert.notEqual(reload.nonce, first.nonce, "Same-URL reload read the previous document");
-      console.log(
-        `Late response at ${first.responseMs} ms and fresh same-URL reload, both before load.`,
+  await withCleanup(
+    async () => {
+      session.signal.throwIfAborted();
+      assert.equal(opened.isError, false, opened.error?.message);
+      unchanged(opened);
+      assert.equal(opened.steps[0]?.url, `${url}capabilities`);
+      await checkCapabilities(
+        act,
+        probeInTab(session, browser, tabId),
+        files,
+        browser.currentWorker,
       );
-    }
-  } finally {
-    const current = await profile(session, browserId);
-    const fixture = current.tabs.find((tab) => tab.tabId === tabId);
-    assert.ok(
-      fixture?.selected === false && typeof fixture.url === "string" && fixture.url.startsWith(url),
-      "Fixture tab no longer inactive or on the loopback server; not closing it",
-    );
-    await act({ type: "page_close" });
-  }
+      await act({ type: "page_navigate", url });
+      await checkControls(act, url);
+      if (lateNavigation) {
+        const first = await readLateDocument(session, browserId, tabId, `${url}late`);
+        assert.ok(first.responseMs > 6_000, "Document arrived before the old readiness probe");
+        const reload = await readLateDocument(session, browserId, tabId, `${url}late`);
+        assert.notEqual(reload.nonce, first.nonce, "Same-URL reload read the previous document");
+        console.log(
+          `Late response at ${first.responseMs} ms and fresh same-URL reload, both before load.`,
+        );
+      }
+    },
+    async () => {
+      const current = await profile(cleanupSession, browserId);
+      const fixture = current.tabs.find((tab) => tab.tabId === tabId);
+      assert.ok(
+        fixture?.selected === false &&
+          typeof fixture.url === "string" &&
+          fixture.url.startsWith(url),
+        "Fixture tab no longer inactive or on the loopback server; not closing it",
+      );
+      await inTab(cleanupSession, browserId, tabId)({ type: "page_close" });
+    },
+  );
   const after = await profile(session, browserId);
   assert.ok(!after.tabs.some((tab) => tab.tabId === tabId), "Fixture tab still open");
   assert.ok(isDeepStrictEqual(selected(after), before), "Selected tabs changed");
@@ -519,7 +534,9 @@ async function validate(session, browser, url, { files, lateNavigation }) {
 /** @param {Map<string, Buffer>} files @param {string[]} received */
 function fixtureServer(files, received) {
   let delayFirstVisit = true;
-  return createServer((request, response) => {
+  /** @type {Promise<void>[]} */
+  const pending = [];
+  const server = createServer((request, response) => {
     const path = request.url ?? "";
     if (request.method === "POST" && path.startsWith("/upload/")) {
       const name = path.slice("/upload/".length);
@@ -528,15 +545,21 @@ function fixtureServer(files, received) {
         response.writeHead(400).end();
         return;
       }
-      void buffer(request).then(
-        (body) => {
-          const exact = body.equals(expected);
-          if (exact) {
-            received.push(name);
-          }
-          response.writeHead(exact ? 204 : 400).end();
-        },
-        () => response.destroy(),
+      pending.push(
+        buffer(request).then(
+          (body) => {
+            const exact = body.equals(expected);
+            if (exact) {
+              received.push(name);
+            }
+            response.writeHead(exact ? 204 : 400).end();
+            return;
+          },
+          () => {
+            response.destroy();
+            return;
+          },
+        ),
       );
       return;
     }
@@ -556,6 +579,17 @@ function fixtureServer(files, received) {
     });
     response.end(html);
   });
+  const close = async () => {
+    const closed = server[Symbol.asyncDispose]();
+    server.closeAllConnections();
+    await withCleanup(
+      () => closed,
+      async () => {
+        await Promise.all(pending);
+      },
+    );
+  };
+  return { server, close };
 }
 
 if (import.meta.main) {
@@ -565,41 +599,45 @@ if (import.meta.main) {
       "late-navigation": { type: "boolean", default: false },
     },
   });
-  const session = new MacuseSession();
-  try {
-    const front = frontmostPid();
-    const browser = await profile(session, values["browser-id"]?.trim());
-    checkAdvertisement(browser);
-    const files = new Map([
-      ["small.bin", randomBytes(127)],
-      ["chunked.bin", randomBytes(1024 * 1024 + 17)],
-    ]);
-    /** @type {string[]} */
-    const received = [];
-    const server = fixtureServer(files, received);
-    server.listen(0, "127.0.0.1");
-    await once(server, "listening");
-    try {
-      const address = server.address();
-      assert.ok(address !== null && typeof address !== "string");
-      await validate(session, browser, `http://127.0.0.1:${address.port}/`, {
-        files,
-        lateNavigation: values["late-navigation"],
-      });
-    } finally {
-      const closed = server[Symbol.asyncDispose]();
-      server.closeAllConnections(); // Also release the held image if tab cleanup failed.
-      await closed;
-    }
-    assert.ok(frontmostPid() === front, "Frontmost macOS app changed");
-    const expected = browser.supported.has("page_upload") ? [...files.keys()] : [];
-    assert.ok(isDeepStrictEqual(received, expected), "Server did not receive the expected files");
-    console.log(
-      `Inactive tab passed (${browser.installation}, version ${browser.extensionVersion ?? "unknown"}).`,
-      `Verified: ${[...browser.supported].join(", ")}.`,
-      "Unadvertised actions refused before dispatch. Selected tabs and frontmost app unchanged.",
+  await withSignals(async ({ signal }) => {
+    const owner = new Session();
+    const session = validationSession(owner, signal);
+    await withCleanup(
+      async () => {
+        const front = frontmostPid();
+        const browser = await profile(session, values["browser-id"]?.trim());
+        checkAdvertisement(browser);
+        const files = new Map([
+          ["small.bin", randomBytes(127)],
+          ["chunked.bin", randomBytes(1024 * 1024 + 17)],
+        ]);
+        /** @type {string[]} */
+        const received = [];
+        const { server, close } = fixtureServer(files, received);
+        await withCleanup(async () => {
+          server.listen(0, "127.0.0.1");
+          await once(server, "listening", { signal });
+          const address = server.address();
+          assert.ok(address !== null && typeof address !== "string");
+          await validate(session, browser, `http://127.0.0.1:${address.port}/`, {
+            files,
+            lateNavigation: values["late-navigation"],
+            cleanupSession: owner,
+          });
+        }, close);
+        assert.ok(frontmostPid() === front, "Frontmost macOS app changed");
+        const expected = browser.supported.has("page_upload") ? [...files.keys()] : [];
+        assert.ok(
+          isDeepStrictEqual(received, expected),
+          "Server did not receive the expected files",
+        );
+        console.log(
+          `Inactive tab passed (${browser.installation}, version ${browser.extensionVersion ?? "unknown"}).`,
+          `Verified: ${[...browser.supported].join(", ")}.`,
+          "Unadvertised actions refused before dispatch. Selected tabs and frontmost app unchanged.",
+        );
+      },
+      () => owner.stop(),
     );
-  } finally {
-    await session.stop();
-  }
+  });
 }

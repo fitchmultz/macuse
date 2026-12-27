@@ -6,6 +6,100 @@ import os
 
 typealias Object = [String: Any]
 
+/// Foundation dictionaries are convenient while constructing an RPC, but are
+/// never shared with a worker. Snapshot only the JSON types the wire can carry.
+enum JSONValue: Sendable {
+  case null, boolean(Bool), number(NSNumber), string(String)
+  case array([JSONValue]), object([String: JSONValue])
+
+  init?(_ value: Any) {
+    switch value {
+    case is NSNull: self = .null
+    case let n as NSNumber:
+      guard n.doubleValue.isFinite else { return nil }
+      self = CFGetTypeID(n) == CFBooleanGetTypeID() ? .boolean(n.boolValue) : .number(n)
+    case let string as String: self = .string(string)
+    case let array as [Any]:
+      let values = array.compactMap(JSONValue.init)
+      guard values.count == array.count else { return nil }
+      self = .array(values)
+    case let object as Object:
+      let values = object.compactMapValues(JSONValue.init)
+      guard values.count == object.count else { return nil }
+      self = .object(values)
+    default: return nil
+    }
+  }
+
+  var foundation: Any {
+    switch self {
+    case .null: return NSNull()
+    case .boolean(let flag): return flag
+    case .number(let n): return n
+    case .string(let string): return string
+    case .array(let array): return array.map(\.foundation)
+    case .object(let object): return object.mapValues(\.foundation)
+    }
+  }
+}
+
+@propertyWrapper struct JSONPayload: Sendable {
+  private let fields: [String: JSONValue]
+  init(_ object: Object) {
+    // Preserve field presence for optional metadata that represents a missing value.
+    fields = object.mapValues { JSONValue($0) ?? .null }
+  }
+  init(wrappedValue: Object) { self.init(wrappedValue) }
+  var object: Object { fields.mapValues(\.foundation) }
+  var wrappedValue: Object {
+    get { object }
+    set { self = Self(newValue) }
+  }
+}
+
+/// ARC pins the opaque CF identity across workers. Set timeouts before sharing
+/// a handle or use setAXMessagingTimeout to serialize updates on shared handles.
+/// AX attributes, observers, and mutable caches do not cross this boundary.
+@propertyWrapper struct AXReference: @unchecked Sendable, Hashable {
+  let wrappedValue: AXUIElement
+}
+
+private let axTimeoutLock = OSAllocatedUnfairLock()
+
+func setAXMessagingTimeout(_ element: AXUIElement, _ seconds: Float) {
+  let reference = AXReference(wrappedValue: element)
+  axTimeoutLock.withLock { _ = AXUIElementSetMessagingTimeout(reference.wrappedValue, seconds) }
+}
+
+@propertyWrapper struct OptionalAXReference: Sendable {
+  private let reference: AXReference?
+  init(wrappedValue: AXUIElement?) { reference = wrappedValue.map(AXReference.init) }
+  var wrappedValue: AXUIElement? { reference?.wrappedValue }
+}
+
+@propertyWrapper struct OptionalJSONPayload: Sendable {
+  private let payload: JSONPayload?
+  init(wrappedValue: Object?) { payload = wrappedValue.map { JSONPayload($0) } }
+  var wrappedValue: Object? {
+    get { payload?.object }
+    set { self = Self(wrappedValue: newValue) }
+  }
+}
+
+struct OwnedFD: ~Copyable, Sendable {
+  let raw: Int32
+  init?(taking fd: Int32) {
+    guard fd >= 0 else { return nil }
+    raw = fd
+  }
+  deinit { _ = Darwin.close(raw) }
+  consuming func take() -> Int32 {
+    let fd = raw
+    discard self
+    return fd
+  }
+}
+
 func isReadAction(_ kind: String) -> Bool {
   switch kind {
   case "read_rows", "read_text", "read_value", "find_text": return true
@@ -77,7 +171,7 @@ enum AXWorker {
     nonisolated let executor = DispatchSerialQueue(label: "macuse.ax.job", target: AXWorker.queue)
     nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
 
-    func perform<T: Sendable>(_ work: @Sendable () throws -> T) throws -> T {
+    func perform<T>(_ work: @Sendable () throws -> sending T) throws -> sending T {
       try Task.checkCancellation()
       let result = try work()
       try Task.checkCancellation()
@@ -85,43 +179,44 @@ enum AXWorker {
     }
   }
 
-  static func run<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+  static func run<T>(_ work: @escaping @Sendable () throws -> sending T) async throws -> sending T {
     try Task.checkCancellation()
     let cancelled = OSAllocatedUnfairLock(initialState: false)
-    let job = Task {
+    // Await the executor directly. The caller's lease now spans the synchronous
+    // AX call even if it ignores cancellation, with no detached work to join.
+    return try await withTaskCancellationHandler {
       try await $cancellationCheck.withValue({ cancelled.withLock { $0 } }) {
         try await Job().perform(work)
       }
-    }
-    // Keep the caller's read lease until even an uncancellable AX call has returned.
-    return try await withTaskCancellationHandler {
-      try await job.value
     } onCancel: {
       cancelled.withLock { $0 = true }
-      job.cancel()
     }
   }
 
   // The only possible failure of non-throwing work is cancellation.
-  static func run<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T? {
-    try? await run(work as @Sendable () throws -> T)
+  static func run<T>(_ work: @escaping @Sendable () -> sending T) async -> sending T? {
+    try? await run(work as @Sendable () throws -> sending T)
   }
 }
 
 /// Each connection owns its cancellation namespace and local session ordering.
 /// Shared daemon serialization applies only while reads, active wait probes,
 /// or mutations are actually executing—never while a wait is sleeping.
-final class RPCQueue: @unchecked Sendable {
+@MainActor final class RPCQueue {
   @MainActor private final class Lease {
     private(set) var released = false
     private var waiters = [UUID: () -> Void]()
 
-    func wait(until deadline: ContinuousClock.Instant? = nil) async {
+    func wait(until deadline: ContinuousClock.Instant? = nil, cancellable: Bool = false) async {
       guard !released else { return }
       let id = UUID()
       guard let deadline else {
-        // Ordinary reads and writes must keep their place even when cancelled.
-        await withCheckedContinuation { cont in waiters[id] = { cont.resume() } }
+        await withTaskCancellationHandler {
+          await withCheckedContinuation { cont in waiters[id] = { cont.resume() } }
+        } onCancel: {
+          // Ordinary reads and writes must keep their place even when cancelled.
+          if cancellable { Task { @MainActor in self.waiters.removeValue(forKey: id)?() } }
+        }
         return
       }
       // A probe sleeps only until release, its deadline or caller cancellation.
@@ -142,13 +237,13 @@ final class RPCQueue: @unchecked Sendable {
     }
   }
 
-  final class Barrier: @unchecked Sendable {
-    fileprivate let lock = NSLock()
-    @MainActor private var readers = [UUID: Lease]()
-    @MainActor private var writer: Lease?
+  @MainActor final class Barrier {
+    private var readers = [UUID: Lease]()
+    private var writer: Lease?
 
-    @discardableResult @MainActor func withSharedRead<T>(
-      until deadline: ContinuousClock.Instant? = nil, _ body: @MainActor () async throws -> T
+    @discardableResult func withSharedRead<T>(
+      until deadline: ContinuousClock.Instant? = nil, cancellable: Bool = false,
+      _ body: @MainActor () async throws -> T
     ) async rethrows -> T? {
       let token = UUID()
       let lease = Lease()
@@ -158,14 +253,14 @@ final class RPCQueue: @unchecked Sendable {
         lease.finish()
       }
       if let writer {
-        await writer.wait(until: deadline)
+        await writer.wait(until: deadline, cancellable: cancellable)
         guard writer.released else { return nil }
       }
       if let deadline, Task.isCancelled || .now >= deadline { return nil }
       return try await body()
     }
 
-    @MainActor func withExclusiveWrite(_ body: @MainActor () async -> Void) async {
+    func withExclusiveWrite(_ body: @MainActor () async -> Void) async {
       let lease = Lease()
       let prevWriter = writer
       let prevReaders = readers.values
@@ -189,100 +284,140 @@ final class RPCQueue: @unchecked Sendable {
   init(barrier: Barrier = Barrier()) { self.barrier = barrier }
 
   func cancel(_ id: String) {
-    let task = barrier.lock.withLock { pending[id] }
-    task?.cancel()
+    pending[id]?.cancel()
   }
 
   func cancelAll() -> [Task<Void, Never>] {
-    let tasks = barrier.lock.withLock { Array(pending.values) }
+    let tasks = Array(pending.values)
     for task in tasks { task.cancel() }
     return tasks
   }
 
-  func enqueue(id: String, request: RPCRequest, run: @escaping @MainActor () async -> Void) {
+  func drain() async {
+    for task in Array(pending.values) { await task.value }
+  }
+
+  @discardableResult func enqueue(
+    id: String, request: RPCRequest, run: @escaping @MainActor () async -> Void
+  ) -> Bool {
+    guard pending[id] == nil else { return false }
     let isWait = request.method == "wait"
     let tracing = request.method == "focus_next"
     let read = request.isRead
     let exclusive = !read && !isWait && !tracing
-    barrier.lock.withLock {
-      let token = UUID()
-      let localWriter = sessionWriter
-      // A read queued behind localWriter has no barrier lease yet. Swift can wake
-      // the next writer first, so it must also wait for those earlier reads.
-      let localReads = exclusive ? Array(sessionReads.values) : []
-      let task = Task { @MainActor in
-        defer {
-          barrier.lock.withLock {
-            pending[id] = nil
-            if !exclusive { sessionReads[token] = nil }
-          }
-        }
-        // Focus observations run alongside actions, including ones on this connection.
-        if !tracing { await localWriter?.value }
-        if isWait || tracing {
-          await run()
-        } else if read {
-          await barrier.withSharedRead { await run() }
-        } else {
-          for prior in localReads { await prior.value }
-          await barrier.withExclusiveWrite { await run() }
-        }
+    let token = UUID()
+    let localWriter = sessionWriter
+    // A read queued behind localWriter has no barrier lease yet. Swift can wake
+    // the next writer first, so it must also wait for those earlier reads.
+    let localReads = exclusive ? Array(sessionReads.values) : []
+    let task = Task { @MainActor in
+      defer {
+        pending[id] = nil
+        if !exclusive { sessionReads[token] = nil }
       }
-      pending[id] = task
-      if exclusive {
-        sessionWriter = task
-        sessionReads.removeAll()
-      } else if !tracing {
-        sessionReads[token] = task
+      // Focus observations run alongside actions, including ones on this connection.
+      if !tracing { await localWriter?.value }
+      if isWait || tracing {
+        await run()
+      } else if read {
+        await barrier.withSharedRead { await run() }
+      } else {
+        for prior in localReads { await prior.value }
+        await barrier.withExclusiveWrite { await run() }
       }
     }
+    pending[id] = task
+    if exclusive {
+      sessionWriter = task
+      sessionReads.removeAll()
+    } else if !tracing {
+      sessionReads[token] = task
+    }
+    return true
   }
 }
 
 /// Serialization and descriptor backpressure stay on this connection's writer,
 /// independent of the main actor, request barrier and frame reader.
-final class ResponseWriter: @unchecked Sendable {
-  private let queue = DispatchQueue(label: "macuse.rpc.write", qos: .userInitiated)
+final class ResponseWriter: Sendable {
+  private enum State: Equatable {
+    case open, draining(until: ContinuousClock.Instant), stopped
+    var expired: Bool {
+      switch self {
+      case .open: return false
+      case .draining(let end): return .now >= end
+      case .stopped: return true
+      }
+    }
+  }
+  private let state = OSAllocatedUnfairLock(initialState: State.open)
+  private let queue = DispatchQueue(
+    label: "macuse.rpc.write", qos: .userInitiated, autoreleaseFrequency: .workItem)
+  // The session owns this descriptor until close(drain:) has joined the queue.
   private let fd: Int32
-  private var closed = false
+  private let onFailure: @Sendable () -> Void
 
-  init(_ fd: Int32) { self.fd = fd }
+  init(_ fd: Int32, onFailure: @escaping @Sendable () -> Void) {
+    self.fd = fd
+    self.onFailure = onFailure
+  }
 
-  func send(_ response: Object, completion: (() -> Void)? = nil) {
-    queue.async { [self] in
-      defer { completion?() }
-      guard !closed else { return }
-      guard var data = try? JSONSerialization.data(
-        withJSONObject: response, options: [.withoutEscapingSlashes])
-      else { return fail() }
-      data.append(10)
-      data.withUnsafeBytes { raw in
-        var offset = 0
-        while offset < raw.count {
-          let n = Darwin.write(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset)
-          if n > 0 { offset += n; continue }
-          if n < 0 && errno == EINTR { continue }
-          if n < 0 && errno == EAGAIN {
-            var event = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-            if poll(&event, 1, -1) > 0 || errno == EINTR { continue }
-          }
-          return fail()
-        }
+  func send(_ response: Object) {
+    guard let payload = JSONValue(response) else { return fail() }
+    state.withLock { state in
+      guard state == .open else { return }
+      queue.async { [self] in
+        guard !stopped else { return }
+        let object = payload.foundation
+        guard JSONSerialization.isValidJSONObject(object),
+          var data = try? JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes])
+        else { return fail() }
+        data.append(10)
+        if !data.withUnsafeBytes(write) { fail() }
       }
     }
   }
 
-  private func fail() {
-    closed = true
-    Darwin.shutdown(fd, SHUT_RDWR)
+  private var stopped: Bool { state.withLock { $0.expired } }
+
+  private func write(_ raw: UnsafeRawBufferPointer) -> Bool {
+    guard let base = raw.baseAddress else { return raw.isEmpty }
+    var offset = 0
+    while offset < raw.count {
+      if stopped { return false }
+      let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+      if n > 0 { offset += n; continue }
+      if n < 0 && errno == EINTR { continue }
+      guard n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) else { return false }
+      var event = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+      let ready = poll(&event, 1, 100)
+      if ready < 0 && errno == EINTR { continue }
+      if ready == 0 { continue }
+      guard ready > 0, event.revents & Int16(POLLERR | POLLHUP | POLLNVAL) == 0,
+        event.revents & Int16(POLLOUT) != 0 else { return false }
+    }
+    return true
   }
 
-  func close() {
-    // Wake a backpressured writer before queuing the final descriptor close.
-    Darwin.shutdown(fd, SHUT_RDWR)
-    queue.async { [self] in
-      closed = true
-      Darwin.close(fd)
+  private func fail() {
+    let notify = state.withLock { state in
+      guard state != .stopped else { return false }
+      state = .stopped
+      return true
+    }
+    if notify { onFailure() }
+  }
+
+  func close(drain: Bool) async {
+    state.withLock {
+      if !drain { $0 = .stopped }
+      else if $0 == .open { $0 = .draining(until: .now + .seconds(5)) }
+    }
+    await withCheckedContinuation { done in
+      queue.async { [self] in
+        state.withLock { $0 = .stopped }
+        done.resume()
+      }
     }
   }
 }
@@ -358,11 +493,13 @@ struct TruncationTracker: Equatable {
 }
 
 struct RPCError: Error {
-  let code: ErrorCode, message: String, details: Any?, axError: AXError?
+  let code: ErrorCode, message: String, axError: AXError?
+  private let payload: JSONValue?
+  var details: Any? { payload?.foundation }
   init(_ code: ErrorCode, _ message: String, _ details: Any? = nil, axError: AXError? = nil) {
     self.code = code
     self.message = message
-    self.details = details
+    payload = details.flatMap(JSONValue.init)
     self.axError = axError
   }
   var isTransientAXReadFailure: Bool {

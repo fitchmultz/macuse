@@ -1,35 +1,10 @@
 import assert from "node:assert/strict";
-import { setTimeout as delay } from "node:timers/promises";
-import { isObject, isUnknownArray } from "../lib/guards.mjs";
+import { isObject } from "../lib/guards.mjs";
+import { checked, records, waitState } from "./actuator-fixture.mjs";
 
-/** @typedef {import("../lib/macuse-session.mjs").MacuseSession} MacuseSession */
+/** @typedef {ReturnType<typeof import("./macuse-utils.mjs").validationSession>} MacuseSession */
 /** @typedef {Awaited<ReturnType<typeof import("./actuator-fixture.mjs").startTwoWindowFixture>>} Fixture */
 /** @typedef {{ target: { pid: number, windowId: number }, windowA: { windowId: unknown }, ref: (id: string) => unknown, act: (action: Record<string, unknown>) => Promise<import("../lib/macuse-session.mjs").MacuseResult> }} PinnedTarget */
-
-/** @param {unknown} value */
-function records(value) {
-  assert.ok(isUnknownArray(value) && value.every(isObject));
-  return value;
-}
-
-/** @param {MacuseSession} session @param {string} tool @param {Record<string, unknown>} input */
-async function checked(session, tool, input) {
-  const result = await session.callTool(tool, input);
-  assert.equal(result.isError, false, JSON.stringify(result.details.macuse));
-  return result.details.macuse;
-}
-
-/** @param {Fixture} fixture @param {(state: import("./actuator-fixture.mjs").FixtureState) => boolean} predicate */
-async function waitState(fixture, predicate) {
-  const end = Date.now() + 3000;
-  let state = await fixture.readState();
-  while (!predicate(state) && Date.now() < end) {
-    await delay(40);
-    state = await fixture.readState();
-  }
-  assert.ok(predicate(state), JSON.stringify(state));
-  return state;
-}
 
 /** @param {MacuseSession} session @param {Record<string, unknown>} input */
 async function waitForObservation(session, input) {

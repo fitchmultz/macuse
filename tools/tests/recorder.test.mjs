@@ -6,36 +6,61 @@ import { join } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { helperSwiftArgs } from "../../lib/helper-build.mjs";
+import { swiftTestArgs } from "../../lib/helper-build.mjs";
 
 const exec = promisify(execFile);
 /** @param {string} relative */
 const repoPath = (relative) => fileURLToPath(new URL(relative, import.meta.url));
+
+/** @type {ReadonlyArray<{ name: string, options: { optimize?: boolean, sanitize?: "address" | "thread" | null }, env: NodeJS.ProcessEnv }>} */
+const MODES = [
+  { name: "release (-O)", options: { optimize: true }, env: {} },
+  {
+    name: "ASan",
+    options: { sanitize: "address" },
+    env: { ASAN_OPTIONS: "halt_on_error=1:abort_on_error=1:detect_leaks=0" },
+  },
+  {
+    name: "TSan",
+    options: { sanitize: "thread" },
+    env: { TSAN_OPTIONS: "halt_on_error=1" },
+  },
+];
 
 nodeTest(
   "native recorder filters, redacts, coalesces and exports offline",
   {
     skip: process.platform !== "darwin",
   },
-  async () => {
+  async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "macuse-recorder-test-"));
-    const binary = join(dir, "recorder-test");
-    try {
-      await exec("xcrun", [
-        ...helperSwiftArgs,
-        repoPath("../../native/Protocol.swift"),
-        repoPath("../../native/RecorderArtifacts.swift"),
-        repoPath("./recorder.swift"),
-        "-o",
-        binary,
-      ]);
-      const { stdout } = await exec(binary, { timeout: 15_000 });
-      assert.match(
-        stdout,
-        /Passed recorder coalescing, secure redaction, synthetic filtering, and private export/u,
-      );
-    } finally {
-      await rm(dir, { recursive: true, force: true });
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    for (const [index, mode] of MODES.entries()) {
+      await t.test(mode.name, async () => {
+        const binary = join(dir, `recorder-test-${index}`);
+        await exec(
+          "xcrun",
+          [
+            ...swiftTestArgs(mode.options),
+            repoPath("../../native/Protocol.swift"),
+            repoPath("../../native/RecorderArtifacts.swift"),
+            repoPath("./recorder.swift"),
+            "-o",
+            binary,
+          ],
+          { timeout: 120_000, killSignal: "SIGKILL" },
+        );
+        const { stdout } = await exec(binary, {
+          timeout: 30_000,
+          killSignal: "SIGKILL",
+          env: { ...process.env, TMPDIR: dir, ...mode.env },
+        });
+        assert.match(stdout, /Passed RecorderArtifacts partial-init cleanup/u);
+        assert.match(
+          stdout,
+          /Passed recorder coalescing, secure redaction, synthetic filtering, and private export/u,
+        );
+      });
     }
   },
 );

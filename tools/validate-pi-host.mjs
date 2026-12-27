@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { crc32, deflateSync, zstdDecompressSync } from "node:zlib";
+import { withCleanup } from "./macuse-utils.mjs";
 import { primaryTools, recordingTools } from "../lib/tools.mjs";
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
@@ -188,6 +189,18 @@ const collectHostTools = (extensions) => {
  */
 const isRequestBody = (value) =>
   typeof value === "string" || value instanceof ArrayBuffer || ArrayBuffer.isView(value);
+const originalFetch = globalThis.fetch;
+const originalPiRoot = process.env.PI_PACKAGE_DIR;
+using _environment = {
+  [Symbol.dispose]() {
+    globalThis.fetch = originalFetch;
+    if (originalPiRoot === undefined) {
+      delete process.env.PI_PACKAGE_DIR;
+    } else {
+      process.env.PI_PACKAGE_DIR = originalPiRoot;
+    }
+  },
+};
 globalThis.fetch = async () => {
   throw new Error("Unexpected network in offline Pi probe");
 };
@@ -198,26 +211,37 @@ globalThis.fetch = async () => {
  */
 const shutdownSession = async (session) => {
   if (session) {
-    try {
-      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-    } finally {
-      session.dispose();
-    }
+    await withCleanup(
+      async () => {
+        await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      },
+      () => session.dispose(),
+    );
   }
 };
+
+/** @param {string} pkg @param {string} from */
+function packageDirectory(pkg, from) {
+  const manifest = findPackageJSON(pkg, from);
+  if (manifest === undefined) {
+    throw new Error(`Cannot locate ${pkg} from ${from}.`);
+  }
+  return dirname(manifest);
+}
 
 const root =
   process.argv[2] !== undefined && process.argv[2] !== ""
     ? resolve(process.argv[2])
-    : dirname(findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url) ?? "");
+    : packageDirectory("@earendil-works/pi-coding-agent", import.meta.url);
 const hostPackage = /** @type {unknown} */ (
   JSON.parse(await readFile(join(root, "package.json"), "utf8"))
 );
 assert.ok(isRecord(hostPackage), "Host package.json must be an object");
 assert.ok(typeof hostPackage.version === "string", "Host package.json version must be a string");
 process.env.PI_PACKAGE_DIR = root;
-const ai = dirname(
-  findPackageJSON("@earendil-works/pi-ai", pathToFileURL(join(root, "package.json")).href) ?? "",
+const ai = packageDirectory(
+  "@earendil-works/pi-ai",
+  pathToFileURL(join(root, "package.json")).href,
 );
 /**
  * @param {string} file
@@ -263,6 +287,7 @@ const packageRoot =
 const scratch = await mkdtemp(join(tmpdir(), "macuse-host-"));
 /** @type {PiSession | undefined} */
 let session;
+let probeSucceeded = false;
 try {
   // Native ESM helpers resolve physical peers, not the host loader's TS aliases.
   // Copy unchanged sources into a disposable selected-host consumer; never
@@ -272,7 +297,7 @@ try {
   }
   /** @param {string} pkg */
   const resolveHostPkg = (pkg) =>
-    dirname(findPackageJSON(pkg, pathToFileURL(join(root, "package.json")).href) ?? "");
+    packageDirectory(pkg, pathToFileURL(join(root, "package.json")).href);
   /** @type {[string, string][]} */
   const links = [
     ["@earendil-works/pi-coding-agent", root],
@@ -728,10 +753,15 @@ try {
       mockRequests: requests.length,
     }),
   );
+  probeSucceeded = true;
 } finally {
-  try {
-    await shutdownSession(session);
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
+  const cleanup = withCleanup(
+    () => shutdownSession(session),
+    () => rm(scratch, { recursive: true, force: true }),
+  );
+  if (probeSucceeded) {
+    await cleanup;
+  } else {
+    await cleanup.catch((/** @type {unknown} */ error) => console.error(error));
   }
 }

@@ -14,6 +14,8 @@ export type SavedImage = {
   height: number;
 };
 
+export function decodeImageData(data: string): Buffer;
+export function checkImageDimensions(bytes: Buffer, mimeType: string): boolean;
 export function saveImage(
   cwd: string,
   saveImagePath: string,

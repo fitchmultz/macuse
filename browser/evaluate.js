@@ -100,12 +100,17 @@ async function executeExpression(tabId, expression, deadline) {
 
 /** @param {number} tabId @param {string} expression @param {number} [timeoutMs] */
 async function runEvaluate(tabId, expression, timeoutMs) {
+  if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0)) {
+    return {
+      error: {
+        code: "invalid_argument",
+        message: "page_eval timeoutMs must be a positive safe integer.",
+      },
+    };
+  }
   /** @type {PromiseWithResolvers<never>} */
   const deadline = Promise.withResolvers();
-  const timeout =
-    timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0
-      ? AbortSignal.timeout(timeoutMs)
-      : undefined;
+  const timeout = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
   const expire = () =>
     deadline.reject(
       new DOMException("page_eval timed out before returning a result.", "TimeoutError"),

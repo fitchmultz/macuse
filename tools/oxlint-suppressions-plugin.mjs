@@ -1,5 +1,12 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join, relative } from "node:path";
+import {
+  isForbiddenPolicyRule,
+  loadWaivers,
+  parseActiveQxHeadings,
+  parseManifestSite,
+  RETIRED_QX_IDS,
+} from "./engineering-policy-directives.mjs";
 
 /**
  * @typedef {import("@oxlint/plugins").Context} OxlintContext
@@ -7,17 +14,15 @@ import { join, relative } from "node:path";
  * @typedef {ReturnType<OxlintSourceCode["getDisableDirectives"]>["directives"][number]} OxlintDirective
  * @typedef {OxlintSourceCode["ast"]} OxlintProgram
  * @typedef {NonNullable<ReturnType<OxlintSourceCode["getNodeByRangeIndex"]>>} OxlintNode
- * @typedef {{ path: string, rule: string, id: string, owner: string, conditions: string[], operation: string }} DirectiveSite
+ * @typedef {import("./engineering-policy-directives.mjs").DirectiveSite} DirectiveSite
  */
 
-const POLICY_NAMESPACE = "repo-policy";
-const NO_DISABLES_RULE = `${POLICY_NAMESPACE}/no-disables`;
-const SELF_TARGETS = new Set([NO_DISABLES_RULE, POLICY_NAMESPACE, `${POLICY_NAMESPACE}/*`, "*"]);
 const JS_FILE = /\.(?:[cm]?js|jsx)$/i;
 const TS_NOCHECK = /^[\s/*]*@ts-nocheck/imu;
 const TS_LINE_DIRECTIVE = /^[\s/*]*@ts-(?:ignore|expect-error)/mu;
 const QX_JUSTIFICATION = /^(QX-\d{3}):\s+\S/u;
 const TWO_DASH_SEPARATOR = /^\s*oxlint-disable-next-line\s+\S+\s+--\s+/u;
+const INDIRECT_TEST_METHODS = new Set(["call", "apply", "bind", "only", "skip", "todo"]);
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 function isRecord(value) {
@@ -29,12 +34,53 @@ function isAstNode(value) {
   return isRecord(value) && typeof value.type === "string";
 }
 
-/** @param {OxlintNode} node @returns {node is Extract<OxlintNode, { type: "CallExpression" }> & { callee: { type: "Identifier", name: "nodeTest" } }} */
-function isRegistration(node) {
+/** @param {OxlintNode} node @returns {boolean} */
+function isNodeTestIdentifier(node) {
+  return node.type === "Identifier" && node.name === "nodeTest";
+}
+
+/** @param {OxlintNode} callee @returns {boolean} */
+function isIndirectNodeTestMember(callee) {
+  if (callee.type !== "MemberExpression" || !isNodeTestIdentifier(callee.object)) {
+    return false;
+  }
+  if (!callee.computed && callee.property.type === "Identifier") {
+    return INDIRECT_TEST_METHODS.has(callee.property.name);
+  }
   return (
-    node.type === "CallExpression" &&
-    node.callee.type === "Identifier" &&
-    node.callee.name === "nodeTest"
+    callee.computed &&
+    callee.property.type === "Literal" &&
+    typeof callee.property.value === "string" &&
+    INDIRECT_TEST_METHODS.has(callee.property.value)
+  );
+}
+
+/** @param {OxlintNode} node @returns {boolean} */
+function isReflectApplyNodeTest(node) {
+  if (
+    node.type !== "CallExpression" ||
+    node.callee.type !== "MemberExpression" ||
+    node.callee.object.type !== "Identifier" ||
+    node.callee.object.name !== "Reflect" ||
+    node.callee.computed ||
+    node.callee.property.type !== "Identifier" ||
+    node.callee.property.name !== "apply"
+  ) {
+    return false;
+  }
+  const firstArg = node.arguments[0];
+  return firstArg !== undefined && isNodeTestIdentifier(firstArg);
+}
+
+/** @param {OxlintNode} node @returns {boolean} */
+function isRegistration(node) {
+  if (node.type !== "CallExpression") {
+    return false;
+  }
+  return (
+    isNodeTestIdentifier(node.callee) ||
+    isIndirectNodeTestMember(node.callee) ||
+    isReflectApplyNodeTest(node)
   );
 }
 
@@ -45,8 +91,10 @@ function isFunctionOrMethod(node) {
 
 /** @param {OxlintSourceCode} sourceCode @param {readonly OxlintNode[]} nodes @returns {string} */
 function directiveOwner(sourceCode, nodes) {
-  const test = nodes.findLast(isRegistration);
-  if (test !== undefined) {
+  const test = nodes.findLast(
+    (node) => node.type === "CallExpression" && isNodeTestIdentifier(node.callee),
+  );
+  if (test !== undefined && test.type === "CallExpression") {
     const firstArg = test.arguments[0];
     return firstArg !== undefined ? sourceCode.getText(firstArg) : "";
   }
@@ -71,47 +119,17 @@ function relativeSourcePath(cwd, filename) {
   }
 }
 
-/** @param {unknown} item @returns {DirectiveSite | null} */
-function parseManifestSite(item) {
-  if (
-    !isRecord(item) ||
-    typeof item.path !== "string" ||
-    typeof item.rule !== "string" ||
-    typeof item.id !== "string" ||
-    typeof item.owner !== "string" ||
-    !Array.isArray(item.conditions) ||
-    !item.conditions.every((condition) => typeof condition === "string") ||
-    typeof item.operation !== "string"
-  ) {
-    return null;
-  }
-  return {
-    path: item.path,
-    rule: item.rule,
-    id: item.id,
-    owner: item.owner,
-    conditions: item.conditions,
-    operation: item.operation,
-  };
-}
-
 /** @param {string} cwd @returns {Map<string, Map<string, DirectiveSite>>} */
 function loadExceptionInventory(cwd) {
   const manifestPath = join(cwd, "configs", "engineering-directive-sites.json");
   /** @type {Map<string, Map<string, DirectiveSite>>} */
   const byPath = new Map();
-  if (!existsSync(manifestPath)) {
-    return byPath;
-  }
   const parsed = /** @type {unknown} */ (JSON.parse(readFileSync(manifestPath, "utf8")));
   if (!Array.isArray(parsed)) {
     throw new Error(`${manifestPath}: Directive inventory must be an array`);
   }
   for (const raw of parsed) {
     const site = parseManifestSite(raw);
-    if (site === null) {
-      throw new Error(`${manifestPath}: Invalid directive inventory entry`);
-    }
     const key = JSON.stringify(site);
     let sites = byPath.get(site.path);
     if (sites === undefined) {
@@ -126,10 +144,10 @@ function loadExceptionInventory(cwd) {
   return byPath;
 }
 
-/** @param {string} cwd @returns {string} */
-function loadExceptionRecords(cwd) {
+/** @param {string} cwd @returns {Set<string>} */
+function loadActiveHeadings(cwd) {
   const recordsPath = join(cwd, "docs", "reference", "engineering-standard-records.md");
-  return existsSync(recordsPath) ? readFileSync(recordsPath, "utf8") : "";
+  return parseActiveQxHeadings(readFileSync(recordsPath, "utf8"));
 }
 
 /**
@@ -183,8 +201,8 @@ function checkCompilerComments(context) {
 function validateDirectiveShape(context, directive) {
   const { type, node, value } = directive;
   const rules = value.split(/[,\s]+/).filter(Boolean);
-  // These directives could suppress the diagnostic from this rule itself.
-  if (rules.length === 0 || rules.some((rule) => SELF_TARGETS.has(rule))) {
+  // Any repo-policy/* or wildcard directive could silence plugin enforcement.
+  if (rules.length === 0 || rules.some(isForbiddenPolicyRule)) {
     throw new Error(`Blanket or self-targeted lint directive in ${context.filename}`);
   }
   if (
@@ -207,7 +225,7 @@ function validateDirectiveShape(context, directive) {
 /**
  * @param {OxlintContext} context
  * @param {OxlintDirective} directive
- * @param {{ expectedForFile: ReadonlyMap<string, DirectiveSite>, records: string, matchedKeys: Set<string> }} state
+ * @param {{ expectedForFile: ReadonlyMap<string, DirectiveSite>, activeHeadings: ReadonlySet<string>, matchedKeys: Set<string> }} state
  * @returns {void}
  */
 function checkDirective(context, directive, state) {
@@ -228,7 +246,15 @@ function checkDirective(context, directive, state) {
     });
     return;
   }
-  const site = buildDirectiveSite(context, directive, rule, match[1]);
+  const id = match[1];
+  if (RETIRED_QX_IDS.has(id)) {
+    context.report({
+      node: directive.node,
+      message: `Retired exception ID ${id} cannot authorize a lint directive.`,
+    });
+    return;
+  }
+  const site = buildDirectiveSite(context, directive, rule, id);
   const key = JSON.stringify(site);
   if (!state.expectedForFile.has(key)) {
     context.report({
@@ -244,7 +270,7 @@ function checkDirective(context, directive, state) {
     });
     return;
   }
-  if (!state.records.includes(`### ${site.id}:`)) {
+  if (!state.activeHeadings.has(site.id)) {
     context.report({
       node: directive.node,
       message: `Missing decision record for ${site.id} in docs/reference/engineering-standard-records.md.`,
@@ -252,6 +278,33 @@ function checkDirective(context, directive, state) {
     return;
   }
   state.matchedKeys.add(key);
+}
+
+/**
+ * @param {string} cwd
+ * @param {ReadonlyMap<string, ReadonlyMap<string, DirectiveSite>>} byPath
+ * @param {ReadonlySet<string>} activeHeadings
+ */
+function assertManifestHeadings(cwd, byPath, activeHeadings) {
+  for (const sites of byPath.values()) {
+    for (const site of sites.values()) {
+      if (!activeHeadings.has(site.id)) {
+        throw new Error(
+          `Missing decision record for ${site.id} in docs/reference/engineering-standard-records.md`,
+        );
+      }
+    }
+  }
+  const waiverPath = join(cwd, "configs", "engineering-waivers.json");
+  if (existsSync(waiverPath)) {
+    for (const waiver of loadWaivers(waiverPath)) {
+      if (!activeHeadings.has(waiver.id)) {
+        throw new Error(
+          `Missing decision record for ${waiver.id} in docs/reference/engineering-standard-records.md`,
+        );
+      }
+    }
+  }
 }
 
 /**
@@ -266,6 +319,8 @@ function enforceSuppressions(context, programNode) {
     throw new Error(`${problem.message} (${context.filename})`);
   }
   const byPath = loadExceptionInventory(context.cwd);
+  const activeHeadings = loadActiveHeadings(context.cwd);
+  assertManifestHeadings(context.cwd, byPath, activeHeadings);
   const relPath = relativeSourcePath(context.cwd, context.filename);
   /** @type {ReadonlyMap<string, DirectiveSite>} */
   const emptySites = new Map();
@@ -273,10 +328,9 @@ function enforceSuppressions(context, programNode) {
   if (directives.length === 0 && expectedForFile.size === 0) {
     return;
   }
-  const records = loadExceptionRecords(context.cwd);
   /** @type {Set<string>} */
   const matchedKeys = new Set();
-  const state = { expectedForFile, records, matchedKeys };
+  const state = { expectedForFile, activeHeadings, matchedKeys };
   for (const directive of directives) {
     checkDirective(context, directive, state);
   }
@@ -292,7 +346,7 @@ function enforceSuppressions(context, programNode) {
 
 /** @satisfies {import("@oxlint/plugins").Plugin} */
 const plugin = {
-  meta: { name: POLICY_NAMESPACE },
+  meta: { name: "repo-policy" },
   rules: {
     "no-disables": {
       create(context) {

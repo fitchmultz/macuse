@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import { RuleTester } from "oxlint/plugins-dev";
+import { parseManifestSite } from "../engineering-policy-directives.mjs";
 import plugin from "../oxlint-suppressions-plugin.mjs";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
@@ -25,7 +26,7 @@ function writeManifestFixture(dir) {
           id: "QX-900",
           owner: "guarded",
           conditions: [],
-          operation: "value.field = 1;",
+          operation: "value = 1;",
         },
         {
           path: "lib/example.mjs",
@@ -66,7 +67,7 @@ function writeManifestFixture(dir) {
   );
   writeFileSync(
     join(dir, "docs", "reference", "engineering-standard-records.md"),
-    "### QX-900: Fixture exception\n### QX-901: Class method branch exception\n### QX-902: Before-function exception\n### QX-903: Nested-function owner exception\n",
+    "```md\n### QX-990: Fenced heading must not authorize\n```\n### QX-900: Fixture exception\n### QX-901: Class method branch exception\n### QX-902: Before-function exception\n### QX-903: Nested-function owner exception\n",
   );
 }
 
@@ -95,7 +96,7 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
   const guardedFixture = [
     "export function guarded(value) {",
     "  // oxlint-disable-next-line no-param-reassign -- QX-900: Fixture operation.",
-    "  value.field = 1;",
+    "  value = 1;",
     "}",
   ].join("\n");
 
@@ -103,11 +104,13 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
     valid: [
       {
         name: "clean module",
+        cwd: manifestDir,
         filename: "tools/clean.mjs",
         code: "export const clean = 1;\n",
       },
       {
         name: "directives inside string and template literals are ignored",
+        cwd: manifestDir,
         filename: "tools/strings.mjs",
         code: [
           'export const a = "oxlint-disable-next-line no-eval";',
@@ -116,6 +119,7 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
       },
       {
         name: "@ts-check and prose mentions of @ts-ignore are allowed in JS",
+        cwd: manifestDir,
         filename: "tools/checked.mjs",
         code: [
           "// @ts-check",
@@ -125,6 +129,7 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
       },
       {
         name: "@ts-ignore in TS is left to typescript/ban-ts-comment",
+        cwd: manifestDir,
         filename: "extensions/ignored.ts",
         code: "// @ts-ignore\nexport const value: number = 1;\n",
       },
@@ -141,7 +146,7 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
         code: [
           "export function guarded(value) {",
           "  // oxlint-disable-next-line   no-param-reassign   --   QX-900:   Fixture operation.",
-          "  value.field = 1;",
+          "  value = 1;",
           "}",
         ].join("\n"),
       },
@@ -228,30 +233,35 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
       },
       {
         name: "unrecorded oxlint-disable-next-line",
+        cwd: manifestDir,
         filename: "tools/bad.mjs",
         code: "// oxlint-disable-next-line no-var\nexport const x = 1;\n",
         errors: [{ message: /Unrecorded or malformed lint directive/ }],
       },
       {
         name: "missing reason after QX colon",
+        cwd: manifestDir,
         filename: "tools/bad.mjs",
         code: "// oxlint-disable-next-line no-var -- QX-900:\nexport const x = 1;\n",
         errors: [{ message: /Unrecorded or malformed lint directive/ }],
       },
       {
         name: "missing whitespace after QX colon",
+        cwd: manifestDir,
         filename: "tools/bad.mjs",
         code: "// oxlint-disable-next-line no-var -- QX-900:Fake.\nexport const x = 1;\n",
         errors: [{ message: /Unrecorded or malformed lint directive/ }],
       },
       {
         name: "QX-90 is too short for an exception ID",
+        cwd: manifestDir,
         filename: "tools/bad.mjs",
         code: "// oxlint-disable-next-line no-var -- QX-90: Too short.\nexport const v = 1;\n",
         errors: [{ message: /Unrecorded or malformed lint directive/ }],
       },
       {
         name: "invalid QX ids and prose justification",
+        cwd: manifestDir,
         filename: "tools/bad.mjs",
         code: [
           "// oxlint-disable-next-line no-var -- QX-9000: Too long.",
@@ -265,13 +275,15 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
       },
       {
         name: "trailing comma on single rule",
+        cwd: manifestDir,
         filename: "tools/bad.mjs",
         code: "// oxlint-disable-next-line no-var, -- QX-900: Fake.\nexport const x = 1;\n",
         errors: [{ message: /Unrecorded or malformed lint directive/ }],
       },
       {
         name: "multi-dash justification separator",
-        filename: "tools/example.mjs",
+        cwd: manifestDir,
+        filename: "tools/bad.mjs",
         code: [
           "function guarded(value) {",
           "  // oxlint-disable-next-line no-param-reassign --- QX-900: Fixture operation.",
@@ -289,73 +301,92 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
         errors: [{ message: /Unauthorized or drifted lint directive QX-999/ }],
       },
       {
+        name: "retired QX id cannot authorize directive",
+        cwd: manifestDir,
+        filename: "tools/bad.mjs",
+        code: "// oxlint-disable-next-line no-var -- QX-002: Old id.\nexport const x = 1;\n",
+        errors: [{ message: /Retired exception ID QX-002/ }],
+      },
+      {
         name: "oxlint-disable directive",
+        cwd: manifestDir,
         filename: "tools/bad.mjs",
         code: "// oxlint-disable no-var\nexport const x = 1;\n",
         errors: [{ message: /Unsupported lint suppression directive/ }],
       },
       {
         name: "oxlint-enable directive",
+        cwd: manifestDir,
         filename: "tools/bad.mjs",
         code: "// oxlint-enable no-var\nexport const x = 1;\n",
         errors: [{ message: /Unsupported lint suppression directive/ }],
       },
       {
         name: "oxlint-disable-line directive",
+        cwd: manifestDir,
         filename: "tools/bad.mjs",
         code: "/* oxlint-disable-line no-var */ export const x = 1;\n",
         errors: [{ message: /Unsupported lint suppression directive/ }],
       },
       {
         name: "eslint-disable-next-line directive",
+        cwd: manifestDir,
         filename: "tools/bad.mjs",
         code: "// eslint-disable-next-line no-var\nexport const x = 1;\n",
         errors: [{ message: /Unsupported lint suppression directive/ }],
       },
       {
         name: "eslint-disable no-var is unsupported",
+        cwd: manifestDir,
         filename: "tools/bad.mjs",
         code: "// eslint-disable no-var\nexport const x = 1;\n",
         errors: [{ message: /Unsupported lint suppression directive/ }],
       },
       {
         name: "multi-rule directive",
+        cwd: manifestDir,
         filename: "tools/bad.mjs",
         code: "// oxlint-disable-next-line no-var, no-debugger -- QX-900: Fake.\nexport const x = 1;\n",
         errors: [{ message: /Unsupported lint suppression directive/ }],
       },
       {
         name: "no-var no-debugger cannot share a suppression",
+        cwd: manifestDir,
         filename: "tools/bad.mjs",
         code: "// oxlint-disable-next-line no-var no-debugger -- QX-900: Fake.\nexport const x = 1;\n",
         errors: [{ message: /Unsupported lint suppression directive/ }],
       },
       {
         name: "a block comment cannot authorize oxlint-disable-next-line",
+        cwd: manifestDir,
         filename: "tools/bad.mjs",
         code: "/* oxlint-disable-next-line no-var -- QX-900: Fake. */\nexport const x = 1;\n",
         errors: [{ message: /Unsupported lint suppression directive/ }],
       },
       {
         name: "checked JS rejects @ts-ignore_suffix",
+        cwd: manifestDir,
         filename: "tools/bad.mjs",
         code: "// @ts-ignore_suffix\nexport const v = 1;\n",
         errors: [{ message: /TypeScript suppression comments/ }],
       },
       {
         name: "checked JS rejects @ts-nocheck_suffix",
+        cwd: manifestDir,
         filename: "tools/bad.mjs",
         code: "// @ts-nocheck_suffix\nexport const v = 1;\n",
         errors: [{ message: /TypeScript suppression comments/ }],
       },
       {
         name: "checked JS rejects @ts-expect-error_suffix",
+        cwd: manifestDir,
         filename: "tools/bad.mjs",
         code: "// @ts-expect-error_suffix\nexport const v = 1;\n",
         errors: [{ message: /TypeScript suppression comments/ }],
       },
       {
         name: "checked JS rejects suppression comments across comment styles",
+        cwd: manifestDir,
         filename: "tools/bad.mjs",
         code: [
           "// @ts-ignore",
@@ -373,12 +404,14 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
       },
       {
         name: "checked .cjs and .jsx @ts-expect-error and @ts-ignore",
+        cwd: manifestDir,
         filename: "tools/bad.cjs",
         code: "// @ts-expect-error\nmodule.exports = 1;\n",
         errors: [{ message: /TypeScript suppression comments/ }],
       },
       {
         name: "checked .jsx @ts-ignore",
+        cwd: manifestDir,
         filename: "tools/bad.jsx",
         code: "// @ts-ignore\nexport const x = 1;\n",
         errors: [{ message: /TypeScript suppression comments/ }],
@@ -387,7 +420,7 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
         name: "drifted operation on recorded QX site reports drift and missing site",
         cwd: manifestDir,
         filename: "tools/example.mjs",
-        code: `${guardedFixture.replace("value.field = 1;", "value.other = 1;")}\n`,
+        code: `${guardedFixture.replace("value = 1;", "value.other = 1;")}\n`,
         errors: [
           { message: /Missing or stale recorded lint directive QX-900/ },
           { message: /Unauthorized or drifted lint directive QX-900/ },
@@ -428,9 +461,9 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
         code: [
           "function guarded(value) {",
           "  // oxlint-disable-next-line no-param-reassign -- QX-900: Fixture operation.",
-          "  value.field = 1;",
+          "  value = 1;",
           "  // oxlint-disable-next-line no-param-reassign -- QX-900: Fixture operation.",
-          "  value.field = 1;",
+          "  value = 1;",
           "}",
           "export { guarded };",
         ].join("\n"),
@@ -447,7 +480,10 @@ nodeTest("RuleTester verifies no-disables across strings, JS TS-comments, and QX
   });
 });
 
-nodeTest("RuleTester throws on self-targeted, blanket, and malformed problem directives", () => {
+nodeTest("RuleTester throws on self-targeted, blanket, and policy-rule manifest entries", (t) => {
+  const manifestDir = mkdtempSync(join(tmpdir(), "macuse-ruletester-self-"));
+  t.after(() => rmSync(manifestDir, { recursive: true, force: true }));
+  writeManifestFixture(manifestDir);
   const noDisables = plugin.rules["no-disables"];
   const ruleTester = new RuleTester({
     languageOptions: { sourceType: "module" },
@@ -456,6 +492,14 @@ nodeTest("RuleTester throws on self-targeted, blanket, and malformed problem dir
   const cases = [
     [
       "// oxlint-disable-next-line repo-policy/no-disables\nexport const x = 1;\n",
+      /Blanket or self-targeted/,
+    ],
+    [
+      "// oxlint-disable-next-line repo-policy/no-nested-node-test\nexport const x = 1;\n",
+      /Blanket or self-targeted/,
+    ],
+    [
+      "// oxlint-disable-next-line repo-policy/unknown\nexport const x = 1;\n",
       /Blanket or self-targeted/,
     ],
     ["// oxlint-disable-next-line repo-policy\nexport const x = 1;\n", /Blanket or self-targeted/],
@@ -479,21 +523,32 @@ nodeTest("RuleTester throws on self-targeted, blanket, and malformed problem dir
       "// oxlint-disable no-var repo-policy/no-disables\nexport const v = 1;\n",
       /Blanket or self-targeted/,
     ],
-    ["/* oxlint-disable-line no-var\n */\nexport const x = 1;\n", /should not span multiple lines/],
   ];
   for (const [code, pattern] of cases) {
     assert.throws(
       () =>
         ruleTester.run("no-disables", noDisables, {
           valid: [],
-          invalid: [{ code, errors: [{ message: pattern }] }],
+          invalid: [{ cwd: manifestDir, code, errors: [{ message: pattern }] }],
         }),
       pattern,
     );
   }
+  assert.throws(
+    () =>
+      parseManifestSite({
+        path: "tools/tests/a.test.mjs",
+        rule: "repo-policy/no-nested-node-test",
+        id: "QX-900",
+        owner: "module",
+        conditions: [],
+        operation: "nodeTest()",
+      }),
+    /cannot waive policy rule/,
+  );
 });
 
-nodeTest("RuleTester verifies no-nested-node-test", () => {
+nodeTest("RuleTester verifies no-nested-node-test including indirect calls", () => {
   const noNested = plugin.rules["no-nested-node-test"];
   const ruleTester = new RuleTester({
     languageOptions: { sourceType: "module" },
@@ -524,12 +579,42 @@ nodeTest("RuleTester verifies no-nested-node-test", () => {
         code: 'nodeTest("outer", () => { nodeTest("child", () => 1); });\n',
         errors: [{ message: /Nested nodeTest registrations are forbidden/ }],
       },
+      {
+        name: "optional chained nodeTest call inside helper",
+        filename: "tools/tests/example.test.mjs",
+        code: 'export function register() { nodeTest?.("child", () => 1); }\n',
+        errors: [{ message: /Nested nodeTest registrations are forbidden/ }],
+      },
+      {
+        name: "nodeTest.call inside helper",
+        filename: "tools/tests/example.test.mjs",
+        code: 'export function register() { nodeTest.call(null, "child", () => 1); }\n',
+        errors: [{ message: /Nested nodeTest registrations are forbidden/ }],
+      },
+      {
+        name: "nodeTest bracket apply inside helper",
+        filename: "tools/tests/example.test.mjs",
+        code: 'export function register() { nodeTest["apply"](null, ["child", () => 1]); }\n',
+        errors: [{ message: /Nested nodeTest registrations are forbidden/ }],
+      },
+      {
+        name: "nodeTest.skip inside test callback",
+        filename: "tools/tests/example.test.mjs",
+        code: 'nodeTest("outer", () => { nodeTest.skip("child", () => 1); });\n',
+        errors: [{ message: /Nested nodeTest registrations are forbidden/ }],
+      },
+      {
+        name: "Reflect.apply(nodeTest, ...) inside helper",
+        filename: "tools/tests/example.test.mjs",
+        code: 'export function register() { Reflect.apply(nodeTest, null, ["child", () => 1]); }\n',
+        errors: [{ message: /Nested nodeTest registrations are forbidden/ }],
+      },
     ],
   });
 });
 
 nodeTest(
-  "oxlint CLI enforces suppressions, checked-JS TS comments, QX inventory, and nodeTest",
+  "oxlint CLI enforces suppressions, checked-JS TS comments, QX inventory, fail-closed records, and nodeTest",
   (t) => {
     const workspace = mkdtempSync(join(tmpdir(), "macuse-oxlint-cli-"));
     t.after(() => rmSync(workspace, { recursive: true, force: true }));
@@ -540,6 +625,10 @@ nodeTest(
     copyFileSync(
       join(repoRoot, "tools", "oxlint-suppressions-plugin.mjs"),
       join(workspace, "tools", "oxlint-suppressions-plugin.mjs"),
+    );
+    copyFileSync(
+      join(repoRoot, "tools", "engineering-policy-directives.mjs"),
+      join(workspace, "tools", "engineering-policy-directives.mjs"),
     );
     writeFileSync(join(workspace, "package.json"), JSON.stringify({ type: "module" }));
     writeFileSync(
@@ -577,10 +666,11 @@ nodeTest(
       workspace,
       "tools/example.mjs",
       [
-        "/** @param {{ field: number }} value */",
+        "/** @param {number} value */",
         "function guarded(value) {",
         "  // oxlint-disable-next-line no-param-reassign -- QX-900: Fixture operation.",
-        "  value.field = 1;",
+        "  value = 1;",
+        "  return value;",
         "}",
         "export { guarded };",
       ].join("\n"),
@@ -599,12 +689,13 @@ nodeTest(
       workspace,
       "tools/example.mjs",
       [
-        "/** @param {{ field: number }} value */",
+        "/** @param {number} value */",
         "function guarded(value) {",
         "  // oxlint-disable-next-line no-param-reassign -- QX-900: Fixture operation.",
-        "  value.field = 1;",
+        "  value = 1;",
         "  // oxlint-disable-next-line no-param-reassign -- QX-900: Fixture operation.",
-        "  value.field = 1;",
+        "  value = 1;",
+        "  return value;",
         "}",
         "export { guarded };",
       ].join("\n"),
@@ -619,10 +710,14 @@ nodeTest(
         "// oxlint-disable no-var\nexport const v = 1;\n",
         /repo-policy\(no-disables\)/,
       ],
-
       [
         "tools/reject.mjs",
         "// oxlint-disable-next-line repo-policy/no-disables\nexport const v = 1;\n",
+        /Blanket or self-targeted lint directive/,
+      ],
+      [
+        "tools/reject.mjs",
+        "// oxlint-disable-next-line repo-policy/no-nested-node-test\nexport const v = 1;\n",
         /Blanket or self-targeted lint directive/,
       ],
       ["tools/reject.mjs", "// @ts-ignore\nexport const v = 1;\n", /repo-policy\(no-disables\)/],
@@ -638,11 +733,102 @@ nodeTest(
         'import nodeTest from "node:test";\nnodeTest("outer", () => { nodeTest("inner", () => {}); });\n',
         /repo-policy\(no-nested-node-test\)/,
       ],
+      [
+        "tools/tests/nested-call.test.mjs",
+        'import nodeTest from "node:test";\nnodeTest("outer", () => { nodeTest.call(null, "inner", () => {}); });\n',
+        /repo-policy\(no-nested-node-test\)/,
+      ],
     ];
     for (const [file, source, pattern] of cliRejections) {
       const result = runOxlintOnFile(workspace, file, source);
       assert.notEqual(result.status, 0, `Expected failure for ${file}: ${source}`);
       assert.match(result.output, pattern);
     }
+
+    rmSync(join(workspace, "configs", "engineering-directive-sites.json"));
+    const missingManifest = runOxlintOnFile(
+      workspace,
+      "tools/valid.mjs",
+      "export const stillChecked = 1;\n",
+    );
+    assert.notEqual(missingManifest.status, 0);
+    assert.match(missingManifest.output, /ENOENT|engineering-directive-sites\.json/);
+
+    writeManifestFixture(workspace);
+    writeFileSync(
+      join(workspace, "configs", "engineering-directive-sites.json"),
+      `${JSON.stringify(
+        [
+          {
+            path: "tools/fenced.mjs",
+            rule: "no-var",
+            id: "QX-990",
+            owner: "module",
+            conditions: [],
+            operation: "export const v = 1;",
+          },
+        ],
+        null,
+        2,
+      )}\n`,
+    );
+    const fencedResult = runOxlintOnFile(
+      workspace,
+      "tools/fenced.mjs",
+      "// oxlint-disable-next-line no-var -- QX-990: Fenced heading.\nexport const v = 1;\n",
+    );
+    assert.notEqual(fencedResult.status, 0);
+    assert.match(fencedResult.output, /Missing decision record for QX-990/);
+
+    writeManifestFixture(workspace);
+    writeFileSync(join(workspace, "docs", "reference", "engineering-standard-records.md"), "");
+    const emptyRecords = runOxlintOnFile(
+      workspace,
+      "tools/valid.mjs",
+      "export const stillChecked = 1;\n",
+    );
+    assert.notEqual(emptyRecords.status, 0);
+    assert.match(emptyRecords.output, /Missing decision record for QX-900/);
+
+    writeFileSync(join(workspace, "configs", "engineering-directive-sites.json"), "[]\n");
+    writeFileSync(
+      join(workspace, "configs", "engineering-waivers.json"),
+      `${JSON.stringify(
+        [
+          {
+            id: "QX-920",
+            kind: "oxlint-override",
+            rule: "max-lines",
+            files: ["tools/waived.mjs"],
+            rules: { "max-lines": "off" },
+            expiry: {
+              type: "date",
+              onOrBefore: "2099-01-01",
+              reason: "Test waiver heading check with empty inline manifest.",
+            },
+          },
+        ],
+        null,
+        2,
+      )}\n`,
+    );
+    const emptyInlineWithWaiver = runOxlintOnFile(
+      workspace,
+      "tools/valid.mjs",
+      "export const stillChecked = 1;\n",
+    );
+    assert.notEqual(emptyInlineWithWaiver.status, 0);
+    assert.match(emptyInlineWithWaiver.output, /Missing decision record for QX-920/);
+    rmSync(join(workspace, "configs", "engineering-waivers.json"));
+
+    writeManifestFixture(workspace);
+    rmSync(join(workspace, "docs", "reference", "engineering-standard-records.md"));
+    const missingRecords = runOxlintOnFile(
+      workspace,
+      "tools/valid.mjs",
+      "export const stillChecked = 1;\n",
+    );
+    assert.notEqual(missingRecords.status, 0);
+    assert.match(missingRecords.output, /ENOENT|engineering-standard-records\.md/);
   },
 );

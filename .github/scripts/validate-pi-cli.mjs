@@ -1,18 +1,21 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { cpSync, mkdtempDisposableSync, readFileSync, realpathSync } from "node:fs";
 import { findPackageJSON } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { monitorChild, withCleanup, withSignals } from "../../tools/macuse-utils.mjs";
 import { primaryTools, tools } from "../../lib/tools.mjs";
 
 /**
  * @param {unknown} value
  * @returns {value is Record<string, unknown>}
  */
-const isRecord = (value) => typeof value === "object" && value !== null;
+const isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+/** @param {unknown} value @returns {value is string} */
+const nonempty = (value) => typeof value === "string" && value.trim() !== "";
 
 /** @param {string | null | undefined} stderr @param {string | null | undefined} stdout */
 function processOutput(stderr, stdout) {
@@ -48,7 +51,7 @@ function checkProbeEvents(stdout) {
     "The prompt was not accepted",
   );
   assert.ok(
-    events.some((event) => event.type === "agent_settled"),
+    events.some((event) => event.type === "agent_settled" && event.aborted === false),
     "The run did not settle",
   );
 }
@@ -64,11 +67,11 @@ function readObservation(path) {
     throw new Error("The CI observer produced a malformed observation.");
   }
   const packageDir = observedJson.packageDir;
-  if (typeof packageDir !== "string") {
+  if (!nonempty(packageDir)) {
     throw new Error("The CI observer reported no package directory.");
   }
   const observedVersion = observedJson.version;
-  if (typeof observedVersion !== "string") {
+  if (!nonempty(observedVersion)) {
     throw new Error("The CI observer reported no version.");
   }
   /**
@@ -100,6 +103,7 @@ if (process.argv.includes("--help") || process.argv.includes("-h")) {
 function piPackageDir() {
   const explicit = process.argv[2] ?? process.env.PI_PACKAGE_DIR;
   if (explicit !== undefined) {
+    assert.ok(nonempty(explicit), "PI_PACKAGE_DIR must not be empty.");
     return resolve(explicit);
   }
   const discovered = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url);
@@ -117,12 +121,12 @@ if (!isRecord(manifestJson)) {
   throw new Error(`The Pi host package manifest at ${root} is malformed.`);
 }
 const bin = manifestJson.bin;
-if (!isRecord(bin) || typeof bin.pi !== "string") {
+if (!isRecord(bin) || !nonempty(bin.pi)) {
   throw new Error(`The Pi host package manifest at ${root} has no usable pi binary.`);
 }
 const piBin = join(root, bin.pi);
 const manifestVersion = manifestJson.version;
-if (typeof manifestVersion !== "string") {
+if (!nonempty(manifestVersion)) {
   throw new Error(`The Pi host package manifest at ${root} has no version.`);
 }
 const macuseArg = process.argv[3];
@@ -130,8 +134,9 @@ const extension =
   macuseArg !== undefined
     ? join(resolve(macuseArg), "dist/extensions/macuse.js")
     : fileURLToPath(new URL("../../dist/extensions/macuse.js", import.meta.url));
-const directory = mkdtempSync(join(tmpdir(), "macuse-cli-"));
-try {
+await withSignals(async ({ signal }) => {
+  using temp = mkdtempDisposableSync(join(tmpdir(), "macuse-cli-"));
+  const directory = temp.path;
   const observer = join(directory, "observe.ts");
   const observation = join(directory, "observation.json");
   cpSync(fileURLToPath(new URL("./ci-observer.ts", import.meta.url)), observer);
@@ -165,8 +170,11 @@ try {
       "-e",
       observer,
     ],
-    { cwd: directory, env, timeout: 45_000 },
+    { cwd: directory, env },
   );
+  const processState = monitorChild(child, signal);
+  child.stdin.on("error", () => undefined);
+  using _timeout = setTimeout(processState.terminate, 45_000);
   /** @type {string[]} */
   const stdoutChunks = [];
   /** @type {string[]} */
@@ -178,14 +186,16 @@ try {
     stderrChunks.push(chunk);
   });
   // RPC mode exits when stdin ends, so stdin stays open; the observer shuts Pi down once the run settles.
-  child.stdin.write(
-    `${JSON.stringify({ id: "macuse-ci", type: "prompt", message: "Reply ok." })}\n`,
-  );
-  /** @type {number | null} */
-  const status = await new Promise((resolveStatus, reject) => {
-    child.once("error", reject);
-    child.once("close", resolveStatus);
-  });
+  const status = await withCleanup(async () => {
+    child.stdin.write(
+      `${JSON.stringify({ id: "macuse-ci", type: "prompt", message: "Reply ok." })}\n`,
+    );
+    const { code } = await processState.closed;
+    return code;
+  }, processState.stop);
+  if (signal.aborted) {
+    return;
+  }
   const stdout = stdoutChunks.join("");
   const stderr = stderrChunks.join("");
   assert.equal(status, 0, processOutput(stderr, stdout));
@@ -210,6 +220,4 @@ try {
       activeTools: macuseTools(observed.activeTools),
     }),
   );
-} finally {
-  rmSync(directory, { recursive: true, force: true });
-}
+});

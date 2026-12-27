@@ -135,3 +135,18 @@ nodeTest(
     });
   },
 );
+
+nodeTest("extreme finite coordinates cannot overflow placement bounds to Infinity", async () => {
+  assert.equal(
+    await place({
+      displays: [
+        { frame: frame(1e308, 0, 1e308, 900) },
+        { frame: frame(Number.MAX_SAFE_INTEGER, 0, 10, 900) },
+        { frame: frame(0, -1e308, 900, 1e308) },
+        { frame: frame(10, 10, 0.001, 700) },
+      ],
+      windows: [shown(frame(Number.MAX_SAFE_INTEGER, 0, 10, 900))],
+    }),
+    undefined,
+  );
+});

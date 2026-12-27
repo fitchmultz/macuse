@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import nodeTest from "node:test";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import {
@@ -21,8 +22,8 @@ const { theme } = await loadTheme();
 const { KeybindingsManager } = await loadKeys();
 initTheme("dark", false);
 
-/** @param {import("node:test").TestContext} t */
-function prompt(t) {
+/** @param {import("node:test").TestContext} t @param {boolean} [abortBeforeMount] */
+function prompt(t, abortBeforeMount = false) {
   const controller = new AbortController();
   const tui = new TuiMainScreen(new ProcessTerminal());
   t.mock.method(tui, "requestRender", () => undefined);
@@ -34,6 +35,9 @@ function prompt(t) {
           message: "Sign-in code: login.example",
         });
         return new Promise((resolve) => {
+          if (abortBeforeMount) {
+            controller.abort();
+          }
           const dialog = factory(tui, theme, new KeybindingsManager(), resolve);
           assert.ok(!("then" in dialog));
           tui.setFocus(dialog);
@@ -48,6 +52,12 @@ function prompt(t) {
   assert.ok(dialog !== null && typeof dialog.handleInput === "function");
   return { controller, dialog, input: dialog.handleInput.bind(dialog), result };
 }
+
+nodeTest("abort before the host mounts the dialog leaves no listener", async (t) => {
+  const { controller, result } = prompt(t, true);
+  assert.equal(await result, undefined);
+  assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
+});
 
 nodeTest("private entry keeps the host on one narrow line and masks edited digits", async (t) => {
   const { dialog, input, result } = prompt(t);

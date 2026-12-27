@@ -93,6 +93,8 @@ function checkCompilerOptions(options, declarations) {
     "exactOptionalPropertyTypes",
     "noUncheckedSideEffectImports",
     "forceConsistentCasingInFileNames",
+    "erasableSyntaxOnly",
+    "verbatimModuleSyntax",
     "noEmit",
   ];
   for (const name of mandatory) {

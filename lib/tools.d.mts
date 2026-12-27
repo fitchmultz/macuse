@@ -23,8 +23,8 @@ export type ToolSpec = {
 };
 export function isGlobalAction(step: Record<string, unknown>): boolean;
 export const focusGuidance: string;
-export const observeOptionProperties: Record<string, JsonSchema>;
-export const primaryTools: ToolSpec[];
-export const recordingTools: ToolSpec[];
-export const tools: ToolSpec[];
+export const observeOptionProperties: Readonly<Record<string, JsonSchema>>;
+export const primaryTools: readonly ToolSpec[];
+export const recordingTools: readonly ToolSpec[];
+export const tools: readonly ToolSpec[];
 export const toolByName: ReadonlyMap<string, ToolSpec>;

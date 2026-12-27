@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { hash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import {
   copyFile,
   cp,
@@ -16,7 +17,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import nodeTest from "node:test";
 import { pathToFileURL } from "node:url";
-import { callbackify } from "node:util";
+import { callbackify, promisify } from "node:util";
 import { HELPER_BUNDLE_ID, verify } from "../../lib/helper-release.mjs";
 
 const archive = Buffer.from("offline release bytes");
@@ -38,7 +39,22 @@ const platform = {
 };
 /** @type {typeof platform.run} */
 const run = (file, args, config) => platform.run(file, args, config);
-export const execFile = callbackify(run);
+let runningChecks = 0;
+export const execFile = Object.assign(callbackify(run), {
+  [promisify.custom]: (/** @type {Parameters<typeof run>} */ ...args) => {
+    const result = run(...args);
+    const child = Object.assign(new EventEmitter(), { pid: 123 });
+    runningChecks++;
+    const finish = () => {
+      setImmediate(() => {
+        runningChecks--;
+        child.emit("close");
+      });
+    };
+    void result.then(finish, finish);
+    return Object.assign(result, { child });
+  },
+});
 
 /** @param {string} dir */
 async function loadRelease(dir) {
@@ -117,7 +133,7 @@ async function fixture(t, options = {}) {
         assert.equal(signal, undefined);
         return;
       }
-      assert.equal(signal, cancel.signal);
+      assert.ok(signal?.aborted === true);
       signal.throwIfAborted();
     }
   }
@@ -136,6 +152,7 @@ async function fixture(t, options = {}) {
       if (file === "/usr/bin/curl") {
         assert.equal(args[0], "-q");
         assert.ok(Number(args[args.indexOf("--max-time") + 1]) > 0);
+        assert.equal(args[args.indexOf("--max-filesize") + 1], "52428800");
         assert.ok(args.includes("--fail") && args.includes("--location"));
         assert.equal(args[args.indexOf("--proto") + 1], "=https");
         assert.equal(
@@ -207,6 +224,7 @@ nodeTest(
         const { home, events, install } = await fixture(s, { cancelAt });
         await assert.rejects(install(), { name: "AbortError" });
         assert.ok(events.includes(cancelAt));
+        assert.equal(runningChecks, 0);
         const installed = cancelAt.startsWith("installed");
         assert.deepEqual(await readdir(home), installed ? [appName] : []);
         assert.equal(events.includes("install"), installed);
@@ -305,6 +323,12 @@ nodeTest("never return a stale winner even if the installer succeeded", async (t
 
 nodeTest("reject malformed pins before invoking platform tools", async (t) => {
   const { manifest, events, install } = await fixture(t);
+  await writeFile(manifest, "{");
+  await assert.rejects(install(), (error) => {
+    assert.ok(error instanceof Error && error.cause instanceof SyntaxError);
+    assert.match(error.message, /Invalid Macuse Helper release manifest/u);
+    return true;
+  });
   for (const invalid of [{ tag: "helper-../main" }, { sha256: "" }, { cdhash: '" or always' }]) {
     await writeFile(manifest, JSON.stringify({ ...release, ...invalid }));
     await assert.rejects(install(), /Invalid Macuse Helper release manifest/u);
@@ -312,6 +336,39 @@ nodeTest("reject malformed pins before invoking platform tools", async (t) => {
   await assert.rejects(verify("unused", '" or always'), /Invalid Macuse Helper CDHash/u);
   assert.deepEqual(events, []);
 });
+
+nodeTest(
+  "a failed codesign aborts and joins its sibling before returning the first error",
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "mu-codesign-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const app = join(dir, appName);
+    await writeApp(app, release.cdhash);
+    const offline = await loadRelease(dir);
+    const failure = new Error("invalid installer");
+    let joined = false;
+    t.mock.method(
+      platform,
+      "run",
+      async (/** @type {Parameters<typeof run>} */ ...[, args, options]) => {
+        if (args.at(-1)?.endsWith(installer) === true) {
+          throw failure;
+        }
+        const signal = options?.signal;
+        assert.ok(signal);
+        await new Promise((resolve) => {
+          signal.addEventListener("abort", resolve, { once: true });
+        });
+        await readFile(join(app, executable));
+        joined = true;
+        signal.throwIfAborted();
+      },
+    );
+    await assert.rejects(offline.verify(app, release.cdhash), failure);
+    assert.equal(joined, true);
+    assert.equal(runningChecks, 0);
+  },
+);
 
 nodeTest("parallel codesign checks are cached until a sealed file changes", async (t) => {
   const { app, events, install } = await fixture(t);

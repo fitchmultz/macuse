@@ -1,13 +1,47 @@
 import assert from "node:assert/strict";
 import nodeTest from "node:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { findPackageJSON } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import * as esbuild from "esbuild";
+import { buildPackage } from "../../scripts/build.mjs";
 import { Type } from "typebox";
 import { primaryTools, recordingTools } from "../../lib/tools.mjs";
 import { methods, mockHelperBundle, screenshotData, sessions } from "./native-stream-fixture.mjs";
+
+nodeTest(
+  "the extension build disposes sync and async resources on throw and survives a failed rebuild",
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "macuse-build-"));
+    t.after(() => rm(dir, { force: true, recursive: true }));
+    await mkdir(join(dir, "extensions"));
+    const entry = join(dir, "extensions/entry.ts");
+    await writeFile(
+      entry,
+      `
+    using sync = { [Symbol.dispose]() { console.log("sync"); } };
+    await using asyncResource = { async [Symbol.asyncDispose]() { await Promise.resolve(); console.log("async"); } };
+    throw new Error("fixture failure");
+  `,
+    );
+    await writeFile(join(dir, "extensions/macuse.ts"), "export {};");
+    await buildPackage(esbuild, dir);
+    const bundle = join(dir, "dist/extensions/macuse.js");
+    const built = await readFile(bundle, "utf8");
+    assert.doesNotMatch(built, /\busing\s/u);
+    const log = t.mock.method(console, "log", () => undefined);
+    await assert.rejects(import(pathToFileURL(bundle).href), /fixture failure/u);
+    assert.deepEqual(
+      log.mock.calls.map(({ arguments: args }) => args),
+      [["async"], ["sync"]],
+    );
+    await rm(entry);
+    await assert.rejects(buildPackage(esbuild, dir), /Build failed/u);
+    assert.equal(await readFile(bundle, "utf8"), built);
+  },
+);
 
 const originalFetch = globalThis.fetch;
 nodeTest.before(() => {
@@ -57,7 +91,15 @@ if (piPackage === undefined) {
   assert.fail("pi-coding-agent package not found");
 }
 const root = process.env.MACUSE_TEST_PI_ROOT ?? dirname(piPackage);
+const originalPiRoot = process.env.PI_PACKAGE_DIR;
 process.env.PI_PACKAGE_DIR = root;
+nodeTest.after(() => {
+  if (originalPiRoot === undefined) {
+    delete process.env.PI_PACKAGE_DIR;
+  } else {
+    process.env.PI_PACKAGE_DIR = originalPiRoot;
+  }
+});
 /**
  * @param {string} file
  * @returns {Promise<PiPublic>}
@@ -1060,7 +1102,7 @@ nodeTest(
     const owner = (pi) => {
       pi.events.on("pi-change-working-dir:resolve-execution-cwd", (request) => {
         if (isRecord(request) && "sessionManager" in request) {
-          Object.assign(request, { result: { cwd: "/deleted", error: dirError } });
+          request.result = { cwd: "/deleted", error: dirError };
         }
       });
     };

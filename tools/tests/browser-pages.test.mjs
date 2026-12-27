@@ -1,13 +1,23 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import nodeTest from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import { createContext, runInContext } from "node:vm";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/ajv";
+import { validatePageBatch } from "../../lib/browser-actions.mjs";
+import { runBrowserPages } from "../../lib/browser-pages.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
 import { NativeRpcError } from "../../lib/native-client.mjs";
-import { requestAccess } from "../../lib/request-queue.mjs";
+import { requestAccess, sessionRequestAccess } from "../../lib/request-queue.mjs";
 import { validatedInput } from "../../lib/session-validation.mjs";
 import { toolByName } from "../../lib/tools.mjs";
+
+const exec = promisify(execFile);
 
 const act = toolByName.get("macuse_act");
 assert.ok(act);
@@ -205,9 +215,11 @@ nodeTest(
 );
 
 nodeTest("only page reads and waits share the queue, including the native transport", () => {
-  assert.equal(requestAccess("act", { actions: [read, wait] }), "shared");
+  assert.equal(requestAccess("act", { actions: [read, wait] }), "exclusive");
+  assert.equal(sessionRequestAccess("act", { actions: [read, wait] }), "shared");
   for (const action of [open, navigate, close, click, mark, show, returnTab, enterCode]) {
     assert.equal(requestAccess("act", { actions: [read, action] }), "exclusive");
+    assert.equal(sessionRequestAccess("act", { actions: [read, action] }), "exclusive");
   }
   assert.equal(requestAccess("browser_page", { mutating: false }), "shared");
   assert.equal(requestAccess("browser_page", { mutating: true }), "exclusive");
@@ -509,5 +521,513 @@ nodeTest("lost and malformed replies after a mutation never replay or continue",
       completedCount: 0,
       steps: [{ type: "page_eval", status: "unknown", dispatched: true }],
     });
+  }
+});
+
+nodeTest("validatePageBatch rejects unknown page_* actions and empty-host URLs", () => {
+  assert.throws(() => validatePageBatch([{ type: "page_bogus" }], { tabId }), /Unsupported/u);
+  assert.throws(
+    () => validatePageBatch([{ type: "page_open", url: "https://" }], {}),
+    /absolute HTTP or HTTPS/u,
+  );
+});
+
+nodeTest(
+  "native reply pinning, field validation, error normalization, and wait errors are strict",
+  async () => {
+    /** @param {Record<string, unknown>} response */
+    const runNative = (response, action = read) =>
+      runBrowserPages(
+        { ...pinned, actions: [action] },
+        {
+          call: async () => response,
+          reset: async () => ({}),
+          stop: async () => undefined,
+          status: () => ({ running: false, activeRequests: 0 }),
+        },
+        { signal: new AbortController().signal },
+      );
+
+    // #pinTab rejects empty tabId, missing identity, and invalid tabIndex.
+    for (const bad of [
+      { reply: JSON.stringify({ items: [] }) },
+      { tabId: "", reply: JSON.stringify({ items: [] }) },
+      { tabIndex: 0, reply: JSON.stringify({ items: [] }) },
+    ]) {
+      const res = await runNative(bad);
+      assert.equal(res.isError, true);
+      assert.ok("error" in res);
+      assert.equal(res.error.code, "action_failed");
+    }
+
+    // Reply field type checks and nonempty error code/message.
+    for (const body of [
+      { items: ["bad"] },
+      { items: [], total: -1 },
+      { items: [], total: 1.5 },
+      { items: [], hasMore: "yes" },
+      { items: [], result: 1 },
+      { dispatched: true, verified: true, count: "1" },
+      { dispatched: true, verified: true, names: [123] },
+      { dispatched: true, verified: true, scrollX: Infinity },
+      { error: { code: "", message: "x" }, dispatched: false },
+      { error: { code: "action_failed", message: "" }, dispatched: false },
+    ]) {
+      const action = "dispatched" in body && !("error" in body) ? click : read;
+      const res = await runNative({ tabId, reply: JSON.stringify(body) }, action);
+      assert.equal(res.isError, true, JSON.stringify(body));
+    }
+    // page_show / page_return reject unexpected result fields on a linked route.
+    const linkKey = Symbol.for("macuse.test.windowResultReply");
+    /** @type {Record<string, unknown>} */
+    let nextWindowReply = {
+      browserId: "profile",
+      tabId: "7",
+      browserWindowId: 4,
+      dispatched: true,
+      verified: true,
+    };
+    Object.defineProperty(globalThis, linkKey, {
+      configurable: true,
+      value: {
+        preflight: async () => ({ browserId: "profile", supportsChunks: true }),
+        send: async () => nextWindowReply,
+      },
+    });
+    const linkStub =
+      "data:text/javascript," +
+      encodeURIComponent(`
+        export const oversizedRequest = "oversized";
+        export const isTransportDeadlineError = () => false;
+        export const preflightBrowser = (...args) => globalThis[Symbol.for("macuse.test.windowResultReply")].preflight(...args);
+        export const sendBrowserStep = (...args) => globalThis[Symbol.for("macuse.test.windowResultReply")].send(...args);
+      `);
+    const linkedPagesUrl = new URL("../../lib/browser-pages.mjs?window-result=1", import.meta.url)
+      .href;
+    const linkHooks = registerHooks({
+      resolve(specifier, context, next) {
+        return context.parentURL === linkedPagesUrl && specifier === "./browser-link.mjs"
+          ? { url: linkStub, shortCircuit: true }
+          : next(specifier, context);
+      },
+    });
+    try {
+      /** @returns {Promise<typeof import("../../lib/browser-pages.mjs")>} */
+      const loadLinked = () => import(linkedPagesUrl);
+      const linkedPages = await loadLinked();
+      const stubClient = {
+        call: async () => ({ displays: [], windows: [] }),
+        reset: async () => ({}),
+        stop: async () => undefined,
+        status: () => ({ running: false, activeRequests: 0 }),
+      };
+      for (const winStep of [show, returnTab]) {
+        nextWindowReply = {
+          browserId: "profile",
+          tabId: "7",
+          browserWindowId: 4,
+          dispatched: true,
+          verified: true,
+        };
+        const okRes = await linkedPages.runBrowserPages(
+          { browserId: "profile", tabId: "7", actions: [winStep] },
+          stubClient,
+          { signal: new AbortController().signal },
+        );
+        assert.equal(okRes.isError, false);
+        nextWindowReply = { ...nextWindowReply, result: 1 };
+        const badRes = await linkedPages.runBrowserPages(
+          { browserId: "profile", tabId: "7", actions: [winStep] },
+          stubClient,
+          { signal: new AbortController().signal },
+        );
+        assert.equal(badRes.isError, true);
+        assert.ok("error" in badRes);
+        assert.equal(badRes.error.code, "unknown_outcome");
+        assert.match(badRes.error.message, /Missing or invalid page reply/u);
+      }
+    } finally {
+      linkHooks.deregister();
+      Reflect.deleteProperty(globalThis, linkKey);
+    }
+    // Deeply nested page_eval JSON does not overflow the call stack.
+    let deep = '"ok"';
+    for (let i = 0; i < 15_000; i += 1) {
+      deep = `[${deep}]`;
+    }
+    const deepEval = await runNative({ tabId, reply: `{"result":${deep}}` }, mark);
+    assert.equal(deepEval.isError, false);
+
+    // unknown_outcome + dispatched: false precedence.
+    const readUnknown = await runNative(
+      {
+        tabId,
+        reply: JSON.stringify({
+          error: { code: "unknown_outcome", message: "bad" },
+          dispatched: false,
+        }),
+      },
+      read,
+    );
+    assert.partialDeepStrictEqual(readUnknown, {
+      error: { code: "action_failed" },
+      dispatched: false,
+      outcome: "not_dispatched",
+    });
+    const clickUnknown = await runNative(
+      {
+        tabId,
+        reply: JSON.stringify({
+          error: { code: "unknown_outcome", message: "lost" },
+          dispatched: false,
+        }),
+      },
+      click,
+    );
+    assert.partialDeepStrictEqual(clickUnknown, {
+      error: { code: "unknown_outcome" },
+      dispatched: true,
+      outcome: "unknown",
+    });
+
+    // Definitive non-transport action_failed error wins even when the wait deadline elapses.
+    const lateFailure = await runBrowserPages(
+      { ...pinned, actions: [{ ...wait, timeoutMs: 20 }] },
+      {
+        call: async () => {
+          await delay(40);
+          return {
+            tabId,
+            reply: JSON.stringify({
+              error: { code: "action_failed", message: "Invalid CSS selector." },
+              dispatched: false,
+            }),
+          };
+        },
+        reset: async () => ({}),
+        stop: async () => undefined,
+        status: () => ({ running: false, activeRequests: 0 }),
+      },
+      { signal: new AbortController().signal },
+    );
+    assert.partialDeepStrictEqual(lateFailure, {
+      isError: true,
+      error: { code: "action_failed", message: "Invalid CSS selector." },
+    });
+
+    // TimeoutError vs cancellation classification before dispatch.
+    const timedOut = await runBrowserPages(
+      { ...pinned, actions: [read] },
+      {
+        call: async () => {
+          throw new Error("should not call");
+        },
+        reset: async () => ({}),
+        stop: async () => undefined,
+        status: () => ({ running: false, activeRequests: 0 }),
+      },
+      { signal: AbortSignal.abort(new DOMException("late", "TimeoutError")) },
+    );
+    assert.equal(timedOut.isError, true);
+    assert.ok("error" in timedOut);
+    assert.equal(timedOut.error.code, "timeout");
+    const cancelled = await runBrowserPages(
+      { ...pinned, actions: [read] },
+      {
+        call: async () => {
+          throw new Error("should not call");
+        },
+        reset: async () => ({}),
+        stop: async () => undefined,
+        status: () => ({ running: false, activeRequests: 0 }),
+      },
+      { signal: AbortSignal.abort(new DOMException("stop", "AbortError")) },
+    );
+    assert.equal(cancelled.isError, true);
+    assert.ok("error" in cancelled);
+    assert.equal(cancelled.error.code, "action_failed");
+  },
+);
+
+nodeTest(
+  "page_upload rejects directories and FIFOs immediately via file handle stat",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "macuse-upload-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const fifo = join(dir, "pipe");
+    await exec("mkfifo", [fifo]);
+    for (const path of [dir, fifo]) {
+      const res = await runBrowserPages(
+        { ...pinned, actions: [{ type: "page_upload", target: { css: "input" }, path }] },
+        {
+          call: async () => {
+            throw new Error("should not dispatch");
+          },
+          reset: async () => ({}),
+          stop: async () => undefined,
+          status: () => ({ running: false, activeRequests: 0 }),
+        },
+        { signal: AbortSignal.timeout(2_000) },
+      );
+      assert.equal(res.isError, true);
+      assert.ok("error" in res);
+      assert.equal(res.dispatched, false);
+      assert.match(res.error.message, /not a regular file/u);
+    }
+  },
+);
+
+nodeTest(
+  "page_upload reads from the opened file handle inode even if the path is swapped after open",
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "macuse-toctou-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const target = join(dir, "upload.txt");
+    const replacement = join(dir, "replacement.txt");
+    await writeFile(target, "original-content");
+    await writeFile(replacement, "swapped-much-longer-content");
+
+    const hookKey = Symbol.for("macuse.test.uploadToctou");
+    let swapped = false;
+    let closed = false;
+    Object.defineProperty(globalThis, hookKey, {
+      configurable: true,
+      value: {
+        target,
+        replacement,
+        onOpen(/** @type {import("node:fs/promises").FileHandle} */ handle) {
+          swapped = true;
+          const origClose = handle.close.bind(handle);
+          handle.close = async () => {
+            closed = true;
+            return origClose();
+          };
+        },
+      },
+    });
+    const wrapper =
+      "data:text/javascript," +
+      encodeURIComponent(`
+      import { open as realOpen, rename } from "node:fs/promises";
+      export async function open(file, flags) {
+        const handle = await realOpen(file, flags);
+        const cfg = globalThis[Symbol.for("macuse.test.uploadToctou")];
+        if (cfg && file === cfg.target) {
+          await rename(cfg.replacement, cfg.target);
+          cfg.onOpen(handle);
+        }
+        return handle;
+      }
+    `);
+    const modUrl = new URL("../../lib/browser-pages.mjs?toctou=1", import.meta.url).href;
+    const hooks = registerHooks({
+      resolve(specifier, context, next) {
+        return context.parentURL === modUrl && specifier === "node:fs/promises"
+          ? { url: wrapper, shortCircuit: true }
+          : next(specifier, context);
+      },
+    });
+    t.after(() => {
+      hooks.deregister();
+      Reflect.deleteProperty(globalThis, hookKey);
+    });
+    /** @returns {Promise<typeof import("../../lib/browser-pages.mjs")>} */
+    const load = () => import(modUrl);
+    const isolated = await load();
+    /** @type {unknown[]} */
+    const sent = [];
+    const res = await isolated.runBrowserPages(
+      { ...pinned, actions: [{ type: "page_upload", target: { css: "input" }, path: target }] },
+      {
+        call: async (_method, params) => {
+          sent.push(params.script);
+          return {
+            tabId,
+            reply: JSON.stringify({
+              dispatched: true,
+              verified: true,
+              count: 1,
+              names: ["upload.txt"],
+            }),
+          };
+        },
+        reset: async () => ({}),
+        stop: async () => undefined,
+        status: () => ({ running: false, activeRequests: 0 }),
+      },
+      { signal: new AbortController().signal },
+    );
+    assert.equal(swapped, true);
+    assert.equal(closed, true);
+    assert.equal(res.isError, false);
+    assert.equal(await readFile(target, "utf8"), "swapped-much-longer-content");
+    const script = String(sent[0]);
+    assert.ok(script.includes(Buffer.from("original-content").toString("base64")));
+    assert.ok(!script.includes(Buffer.from("swapped-much-longer-content").toString("base64")));
+  },
+);
+
+nodeTest(
+  "native page_wait reports timedOut true when wait deadline aborts with any NativeRpcError",
+  async () => {
+    for (const { code, message } of [
+      {
+        code: "unknown_outcome",
+        message: "Lost browser_page reply after dispatch: Native request aborted.",
+      },
+      { code: "action_failed", message: "Native request aborted." },
+    ]) {
+      const { session, nativeClient } = fixture();
+      nativeClient.call = async (_method, _params, options) => {
+        const waitSignal = options?.signal;
+        assert.ok(waitSignal);
+        await delay(2_000, undefined, { signal: waitSignal }).catch(() => undefined);
+        throw new NativeRpcError(
+          code,
+          message,
+          { outcome: "unknown", dispatched: true },
+          { cause: new Error("Native request aborted.") },
+        );
+      };
+      const { structuredContent: result } = await session.callTool("macuse_act", {
+        ...pinned,
+        action: { ...wait, url: "/never", timeoutMs: 30 },
+      });
+      assert.partialDeepStrictEqual(result, {
+        isError: true,
+        outcome: "not_dispatched",
+        error: { code: "verification_failed" },
+        steps: [{ type: "page_wait", matched: false, timedOut: true, status: "failed" }],
+      });
+    }
+  },
+);
+
+nodeTest(
+  "batch deadline during a dispatched mutating page action preserves unknown_outcome",
+  async () => {
+    const { session, nativeClient } = fixture();
+    nativeClient.call = async (_method, _params, options) => {
+      const waitSignal = options?.signal;
+      assert.ok(waitSignal);
+      await delay(2_000, undefined, { signal: waitSignal }).catch(() => undefined);
+      throw new NativeRpcError(
+        "unknown_outcome",
+        "Lost browser_page reply after dispatch: Native request aborted.",
+        { outcome: "unknown", dispatched: true },
+        { cause: new Error("Native request aborted.") },
+      );
+    };
+    const { structuredContent: result } = await session.callTool("macuse_act", {
+      ...pinned,
+      timeoutMs: 30,
+      action: click,
+    });
+    assert.partialDeepStrictEqual(result, {
+      isError: true,
+      dispatched: true,
+      outcome: "unknown",
+      error: { code: "unknown_outcome" },
+      steps: [{ type: "page_click", status: "unknown", dispatched: true }],
+    });
+  },
+);
+
+nodeTest("page_upload opens and closes 120 files sequentially one handle at a time", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "macuse-upload-seq-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const paths = await Promise.all(
+    Array.from({ length: 120 }, async (_value, index) => {
+      const file = join(dir, `file-${String(index).padStart(3, "0")}.txt`);
+      await writeFile(file, `payload-${index}`);
+      return file;
+    }),
+  );
+  const hookKey = Symbol.for("macuse.test.uploadSequential");
+  const stats = { active: 0, maxActive: 0, opened: 0, closed: 0 };
+  Object.defineProperty(globalThis, hookKey, {
+    configurable: true,
+    value: {
+      onOpen(/** @type {import("node:fs/promises").FileHandle} */ handle) {
+        stats.opened++;
+        stats.active++;
+        if (stats.active > stats.maxActive) {
+          stats.maxActive = stats.active;
+        }
+        const origClose = handle.close.bind(handle);
+        let didClose = false;
+        handle.close = async () => {
+          if (!didClose) {
+            didClose = true;
+            stats.active--;
+            stats.closed++;
+          }
+          return origClose();
+        };
+      },
+    },
+  });
+  const wrapper =
+    "data:text/javascript," +
+    encodeURIComponent(`
+    import { open as realOpen } from "node:fs/promises";
+    export async function open(file, flags) {
+      const handle = await realOpen(file, flags);
+      const cfg = globalThis[Symbol.for("macuse.test.uploadSequential")];
+      if (cfg) {
+        cfg.onOpen(handle);
+      }
+      return handle;
+    }
+  `);
+  const modUrl = new URL("../../lib/browser-pages.mjs?seq=1", import.meta.url).href;
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      return context.parentURL === modUrl && specifier === "node:fs/promises"
+        ? { url: wrapper, shortCircuit: true }
+        : next(specifier, context);
+    },
+  });
+  t.after(() => {
+    hooks.deregister();
+    Reflect.deleteProperty(globalThis, hookKey);
+  });
+  /** @returns {Promise<typeof import("../../lib/browser-pages.mjs")>} */
+  const load = () => import(modUrl);
+  const isolated = await load();
+  /** @type {string[]} */
+  const sent = [];
+  const res = await isolated.runBrowserPages(
+    { ...pinned, actions: [{ type: "page_upload", target: { css: "input" }, paths }] },
+    {
+      call: async (_method, params) => {
+        sent.push(String(params.script));
+        return {
+          tabId,
+          reply: JSON.stringify({
+            dispatched: true,
+            verified: true,
+            count: paths.length,
+            names: paths.map((_, index) => `file-${String(index).padStart(3, "0")}.txt`),
+          }),
+        };
+      },
+      reset: async () => ({}),
+      stop: async () => undefined,
+      status: () => ({ running: false, activeRequests: 0 }),
+    },
+    { signal: new AbortController().signal },
+  );
+  assert.equal(res.isError, false);
+  assert.equal(stats.opened, 120);
+  assert.equal(stats.closed, 120);
+  assert.equal(stats.active, 0);
+  assert.equal(stats.maxActive, 1);
+  assert.equal(sent.length, 1);
+  const [script] = sent;
+  assert.ok(script !== undefined);
+  for (const index of [0, 59, 119]) {
+    assert.ok(script.includes(Buffer.from(`payload-${index}`).toString("base64")));
   }
 });

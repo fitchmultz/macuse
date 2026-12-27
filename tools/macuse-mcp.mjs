@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { constants } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import {
   McpServer,
@@ -72,6 +73,8 @@ function requiredEvidence({
   outcome,
   focusChanged,
   userFocusChanged,
+  browserFocusChanged,
+  browserTabChanged,
   steps,
   completedCount,
   totalCount,
@@ -85,6 +88,8 @@ function requiredEvidence({
     outcome,
     ...(focusChanged === undefined ? {} : { focusChanged }),
     ...(userFocusChanged === undefined ? {} : { userFocusChanged }),
+    ...(browserFocusChanged === undefined ? {} : { browserFocusChanged }),
+    ...(browserTabChanged === undefined ? {} : { browserTabChanged }),
     steps,
     completedCount,
     totalCount,
@@ -93,6 +98,8 @@ function requiredEvidence({
 }
 
 const stepDispatchKeys = new Set([
+  "index",
+  "ok",
   "type",
   "status",
   "dispatched",
@@ -101,12 +108,33 @@ const stepDispatchKeys = new Set([
   "focusAfter",
   "focusChanged",
   "userFocusChanged",
+  "browserFocusChanged",
+  "browserTabChanged",
   "verified",
 ]);
 
 /** @param {StructuredContent["steps"][number]} step */
 const stepDispatchEvidence = (step) =>
   Object.fromEntries(Object.entries(step).filter(([key]) => stepDispatchKeys.has(key)));
+
+/** @param {StructuredContent["steps"][number]} step */
+function compactReceipt(step) {
+  const receipt = Object.fromEntries(
+    Object.entries(stepDispatchEvidence(step)).filter(
+      ([key, value]) =>
+        key !== "focusBefore" &&
+        key !== "focusAfter" &&
+        (value === null ||
+          typeof value === "boolean" ||
+          typeof value === "number" ||
+          (typeof value === "string" && value.length <= 128)),
+    ),
+  );
+  if (isObject(step.error) && typeof step.error.code === "string") {
+    receipt.error = { code: step.error.code.slice(0, 128) };
+  }
+  return receipt;
+}
 
 /** @param {StructuredContent} result @param {ReplyContext} context @param {string} notice */
 function evidenceOnly(result, context, notice) {
@@ -129,19 +157,34 @@ function evidenceOnly(result, context, notice) {
     steps: evidence.steps.map(stepDispatchEvidence),
   };
   const minimalReply = compactReply(minimal, notice);
-  if (minimal.error === null || fitsReply(minimalReply, context)) {
+  if (fitsReply(minimalReply, context)) {
     return minimalReply;
   }
-  return compactReply(
-    {
-      ...minimal,
-      error: {
-        ...minimal.error,
-        message: "The original error message exceeded the MCP stdio reply budget.",
-      },
-    },
-    notice,
-  );
+  const short = {
+    ...minimal,
+    error:
+      minimal.error === null
+        ? null
+        : {
+            message: "The original error exceeded the MCP stdio reply budget.",
+            ...(typeof minimal.error.code === "string" && minimal.error.code !== ""
+              ? { code: minimal.error.code.slice(0, 128) }
+              : {}),
+          },
+  };
+  const shortened = compactReply(short, notice);
+  if (fitsReply(shortened, context)) {
+    return shortened;
+  }
+  // Even a single focus snapshot or saved image can be arbitrarily large.
+  const bounded = {
+    ...short,
+    tool: short.tool.slice(0, 128),
+    steps: result.steps.map(compactReceipt),
+    savedImage: null,
+  };
+  const receipts = compactReply(bounded, notice);
+  return fitsReply(receipts, context) ? receipts : compactReply({ ...bounded, steps: [] }, notice);
 }
 
 /**
@@ -255,7 +298,35 @@ class MacuseServer extends McpServer {
     this.server.setRequestHandler("tools/call", async (request, { mcpReq: { id, signal } }) => {
       const { name, arguments: args } = request.params;
       this.#session ??= loadSession();
-      const { session, failureResult } = await this.#session;
+      const owned = this.#session;
+      let loaded;
+      try {
+        loaded = await owned;
+      } catch (error) {
+        if (this.#session === owned) {
+          this.#session = undefined;
+        }
+        const message = `Macuse failed to start: ${String(error)}`;
+        return this.server.projectCallToolResult(
+          evidenceOnly(
+            {
+              tool: name,
+              isError: true,
+              error: { message },
+              dispatched: false,
+              outcome: "not_dispatched",
+              steps: [],
+              completedCount: null,
+              totalCount: null,
+              savedImage: null,
+            },
+            { id, era },
+            message.slice(0, 512),
+          ),
+          toolByName.get(name)?.outputSchema,
+        );
+      }
+      const { session, failureResult } = loaded;
       const result = await session
         .callTool(name, args, { signal })
         .catch((/** @type {unknown} */ error) =>
@@ -288,13 +359,25 @@ class MacuseServer extends McpServer {
 /** @param {unknown} error */
 function shutdownFailed(error) {
   process.stderr.write(`macuse shutdown failed: ${String(error)}\n`);
-  process.exitCode = 1;
+  process.exitCode ??= 1;
 }
 
 // serveStdio can discard a discovery probe before initialize. Only a tool call opens a session.
-const handle = serveStdio((context) => new MacuseServer(context));
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-  process.on(signal, () => {
-    handle.close().catch(shutdownFailed);
-  });
+const handle = serveStdio((context) => new MacuseServer(context), { onerror: shutdownFailed });
+const signals = /** @type {const} */ (["SIGINT", "SIGTERM", "SIGHUP"]);
+function detach() {
+  for (const signal of signals) {
+    process.off(signal, shutdown);
+  }
+  process.stdin.off("close", detach);
+}
+/** @param {NodeJS.Signals} signal */
+function shutdown(signal) {
+  detach();
+  process.exitCode = 128 + constants.signals[signal];
+  handle.close().catch(shutdownFailed);
+}
+process.stdin.once("close", detach);
+for (const signal of signals) {
+  process.on(signal, shutdown);
 }

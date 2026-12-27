@@ -1,0 +1,89 @@
+[
+  {
+    "id": "QX-008",
+    "kind": "oxlint-override",
+    "rule": "typescript/no-floating-promises",
+    "files": ["tools/tests/*.test.mjs"],
+    "rules": {
+      "typescript/no-floating-promises": [
+        "error",
+        {
+          "checkThenables": true,
+          "ignoreIIFE": false,
+          "ignoreVoid": false,
+          "allowForKnownSafeCalls": [
+            {
+              "from": "package",
+              "package": "node:test",
+              "name": ["nodeTest"]
+            }
+          ],
+          "allowForKnownSafePromises": []
+        }
+      ]
+    },
+    "expiry": {
+      "type": "oxlint-override-active",
+      "reason": "Remove when npm run lint passes without allowForKnownSafeCalls for nodeTest while rejecting unawaited t.test() and unrelated floating Promises."
+    }
+  },
+  {
+    "id": "QX-011",
+    "kind": "native-pragma",
+    "path": "native/ApplicationName.h",
+    "pragma": "-Wdeprecated-declarations",
+    "expiry": {
+      "type": "swift-min-version",
+      "minVersion": "6.4.0",
+      "observedCiVersion": "6.3.3",
+      "reason": "Replace Clang pragma with Swift @diagnose(DeprecatedDeclaration, as: warning) once macOS CI defaults to Swift 6.4+ and selector parity passes."
+    }
+  },
+  {
+    "id": "QX-012",
+    "kind": "oxlint-override",
+    "rule": "max-lines",
+    "files": ["browser/page.js"],
+    "rules": {
+      "max-lines": [
+        "error",
+        {
+          "max": 1200,
+          "skipBlankLines": true,
+          "skipComments": true
+        }
+      ]
+    },
+    "expiry": {
+      "type": "oxlint-override-active",
+      "reason": "Narrow tool-level structural exception (Oxlint v6.2 §2.3/§5.3): remove when browser/page.js passes the root 1000-line limit and tools/tests/browser-ext-upgrades.test.mjs passes."
+    }
+  },
+  {
+    "id": "QX-013",
+    "kind": "oxlint-override",
+    "rule": "typescript/no-unnecessary-condition",
+    "files": [
+      ".github/scripts/validate-pi-cli.mjs",
+      "tools/validate-desktop-surfaces.mjs",
+      "tools/validate-live-fixture.mjs",
+      "tools/validate-macuse.mjs",
+      "tools/validate-pi-host.mjs",
+      "tools/validate-rich-text-outline.mjs",
+      "tools/validate-xpc-sheet.mjs"
+    ],
+    "rules": {
+      "typescript/no-unnecessary-condition": [
+        "error",
+        {
+          "checkTypePredicates": false,
+          "allowConstantLoopConditions": "only-allowed-literals"
+        }
+      ]
+    },
+    "expiry": {
+      "type": "oxlint-override-active",
+      "reason": "Remove each path that passes npm run lint outside this override with assertions intact on Node declaration or lint backend upgrades."
+    }
+  }
+]

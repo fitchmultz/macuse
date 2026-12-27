@@ -3,18 +3,36 @@ import nodeTest from "node:test";
 import { hash } from "node:crypto";
 import { once } from "node:events";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/ajv";
 import { pageActionNames } from "../../lib/browser-actions.mjs";
 import { linkDirectory, readFrames, toBrowser } from "../../lib/browser-wire.mjs";
+import { isObject, isPlainObject } from "../../lib/guards.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
 import { NativeRpcError } from "../../lib/native-client.mjs";
-import { isObject } from "../../lib/guards.mjs";
-import { validatedInput } from "../../lib/session-validation.mjs";
-import { toolByName } from "../../lib/tools.mjs";
+import { requestBudget } from "../../lib/request-budget.mjs";
+import {
+  isReadAction,
+  isReadNativeAction,
+  isReadPageStep,
+  READ_METHODS,
+  READ_NATIVE_ACTIONS,
+  requestAccess,
+  sessionRequestAccess,
+} from "../../lib/request-queue.mjs";
+import { validatedInput, ValidatorRegistry } from "../../lib/session-validation.mjs";
+import {
+  observeOptionProperties as sharedObserveOptions,
+  primaryTools as allPrimaryTools,
+  recordingTools as allRecordingTools,
+  toolByName,
+  tools as allTools,
+} from "../../lib/tools.mjs";
 import { screenshotData } from "./native-stream-fixture.mjs";
 
 const validator = new AjvJsonSchemaValidator();
@@ -1905,23 +1923,72 @@ nodeTest("list forwards includeOffSpace and leaves the default to the helper", a
   assert.equal(calls.length, 3);
 });
 
+/** @param {import("node:net").Server} server */
+function trackServerSockets(server) {
+  /** @type {Set<import("node:net").Socket>} */
+  const sockets = new Set();
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  return async () => {
+    for (const socket of sockets) {
+      socket.destroy();
+    }
+    if (!server.listening) {
+      return;
+    }
+    const closed = once(server, "close");
+    server.close();
+    await closed;
+  };
+}
+
 /** @param {import("node:test").TestContext} t */
 async function isolatedListHome(t) {
   const previous = process.env.HOME;
   const home = await mkdtemp("/tmp/macuse-list-");
+  /** @type {Array<() => unknown>} */
+  const cleanups = [];
   process.env.HOME = home;
   t.after(async () => {
-    if (previous === undefined) {
-      delete process.env.HOME;
-    } else {
-      process.env.HOME = previous;
+    /** @type {unknown[]} */
+    const errors = [];
+    try {
+      for (const cleanup of [...cleanups].reverse()) {
+        try {
+          await cleanup();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+    } finally {
+      if (previous === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = previous;
+      }
+      await rm(home, { recursive: true, force: true });
     }
-    await rm(home, { recursive: true, force: true });
+    if (errors.length === 1) {
+      const [only] = errors;
+      throw only instanceof Error ? only : new Error(String(only));
+    }
+    if (errors.length > 1) {
+      throw new AggregateError(errors, "Test cleanup failed.");
+    }
   });
+  return {
+    home,
+    /** @type {(cleanup: () => unknown) => void} */
+    trackCleanup: (cleanup) => {
+      cleanups.push(cleanup);
+    },
+  };
 }
 
 nodeTest("list scopes linked profiles by browser family independently of tab search", async (t) => {
-  await isolatedListHome(t);
+  const { trackCleanup } = await isolatedListHome(t);
   const directory = await linkDirectory(true);
   const tab = {
     tabId: "7",
@@ -1995,9 +2062,10 @@ nodeTest("list scopes linked profiles by browser family independently of tab sea
         socket.end(Buffer.concat([header, body]));
       });
     });
+    const closeProfileServer = trackServerSockets(server);
     server.listen(join(directory, `${profile.browserId}.sock`));
     await once(server, "listening");
-    t.after(() => server.close());
+    trackCleanup(closeProfileServer);
   }
   const windows = [
     { windowId: 42, minimized: true, browser: { tabs: [{ title: "Unlinked profile" }] } },
@@ -4157,5 +4225,609 @@ nodeTest(
       assert.equal(result.details.macuse.outcome, "not_dispatched");
     }
     assert.deepEqual(calls, []);
+  },
+);
+
+nodeTest(
+  "request queue classification matches native/Protocol.swift read methods and actions",
+  () => {
+    const swift = readFileSync(new URL("../../native/Protocol.swift", import.meta.url), "utf8");
+    const actionMatch = /func isReadAction\(_ kind: String\) -> Bool \{[\s\S]*?case ([^:]+):/u.exec(
+      swift,
+    );
+    const actionCase = actionMatch?.[1];
+    assert.ok(actionCase !== undefined && actionCase !== "");
+    const swiftReadActions = [...actionCase.matchAll(/"([^"]+)"/gu)].flatMap((match) =>
+      match[1] === undefined ? [] : [match[1]],
+    );
+    const methodMatch = /var isRead: Bool \{[\s\S]*?case ([^:]+): return true/u.exec(swift);
+    const methodCase = methodMatch?.[1];
+    assert.ok(methodCase !== undefined && methodCase !== "");
+    const swiftReadMethods = [...methodCase.matchAll(/"([^"]+)"/gu)].flatMap((match) =>
+      match[1] === undefined ? [] : [match[1]],
+    );
+    const nonExclusiveMatch = swift.matchAll(
+      /let (?:isWait|tracing) = request\.method == "([^"]+)"/gu,
+    );
+    const swiftNonExclusive = [...nonExclusiveMatch].flatMap((match) =>
+      match[1] === undefined ? [] : [match[1]],
+    );
+    const compare = (/** @type {string} */ left, /** @type {string} */ right) =>
+      left.localeCompare(right);
+
+    assert.deepEqual([...READ_NATIVE_ACTIONS].sort(compare), [...swiftReadActions].sort(compare));
+    assert.deepEqual(
+      [...READ_METHODS].sort(compare),
+      [...swiftReadMethods, ...swiftNonExclusive].sort(compare),
+    );
+    for (const method of READ_METHODS) {
+      assert.equal(requestAccess(method, {}), "shared", method);
+    }
+    for (const method of ["reset", "record_start", "record_stop", "cancel", "unknown_method"]) {
+      assert.equal(requestAccess(method, {}), "exclusive", method);
+    }
+    assert.equal(requestAccess("browser_page", { mutating: false }), "shared");
+    assert.equal(requestAccess("browser_page", { mutating: true }), "exclusive");
+    assert.equal(requestAccess("browser_page", {}), "exclusive");
+    for (const type of READ_NATIVE_ACTIONS) {
+      assert.equal(isReadNativeAction({ type }), true);
+      assert.equal(isReadPageStep({ type }), false);
+      assert.equal(isReadAction({ type }), true);
+      assert.equal(requestAccess("act", { actions: [{ type }] }), "shared");
+    }
+    for (const type of ["page_read", "page_wait"]) {
+      assert.equal(isReadNativeAction({ type }), false);
+      assert.equal(isReadPageStep({ type }), true);
+      assert.equal(isReadAction({ type }), true);
+      assert.equal(requestAccess("act", { actions: [{ type }] }), "exclusive");
+      assert.equal(sessionRequestAccess("act", { actions: [{ type }] }), "shared");
+    }
+    assert.equal(
+      sessionRequestAccess("act", { actions: [{ type: "read_text" }, { type: "page_read" }] }),
+      "exclusive",
+    );
+    assert.equal(requestAccess("act", { action: "read_text" }), "shared");
+    assert.equal(requestAccess("act", { action: "page_read" }), "exclusive");
+    assert.equal(sessionRequestAccess("act", { action: "page_read" }), "shared");
+    assert.equal(requestAccess("act", { action: "click" }), "exclusive");
+  },
+);
+
+nodeTest(
+  "isPlainObject and validatedInput reject non-plain objects and normalize clone errors",
+  () => {
+    class CustomArgs {
+      includeApps = false;
+    }
+    class NullProtoArgs extends null {}
+    const nullDerived = /** @type {unknown} */ (Object.create(NullProtoArgs.prototype));
+    const nullProto = /** @type {unknown} */ (Object.create(null));
+    assert.ok(isPlainObject(nullProto));
+    nullProto.includeApps = false;
+    const nullChain = /** @type {unknown} */ (Object.create(nullProto));
+    const crossRealm = /** @type {unknown} */ (runInNewContext("({ includeApps: false })"));
+
+    assert.equal(isPlainObject({}), true);
+    assert.equal(isPlainObject(crossRealm), true);
+    for (const nonPlain of [
+      null,
+      undefined,
+      [],
+      new Date(),
+      new Map(),
+      new Set(),
+      /abc/u,
+      new Error("boom"),
+      new CustomArgs(),
+      nullDerived,
+      nullChain,
+    ]) {
+      assert.equal(isPlainObject(nonPlain), false);
+      assert.throws(
+        () => validatedInput("macuse_list", nonPlain),
+        /macuse_list arguments must be an object/u,
+      );
+    }
+    assert.deepEqual(validatedInput("macuse_list", nullProto), { includeApps: false });
+    assert.deepEqual(validatedInput("macuse_list", crossRealm), { includeApps: false });
+    assert.throws(() => validatedInput("macuse_list", { query: "ok", fn: () => undefined }), {
+      message: /^macuse_list: /u,
+    });
+  },
+);
+
+nodeTest("pointer action validation requires either ref or both finite coordinates", async () => {
+  const { session, calls } = fixture({});
+  for (const type of ["click", "hover", "mouse_down", "mouse_up", "scroll"]) {
+    const extra = type === "scroll" ? { direction: "down" } : {};
+    for (const invalid of [
+      { type, ...extra },
+      { type, ...extra, x: 1 },
+      { type, ...extra, y: 2 },
+      { type, ...extra, x: Number.NaN, y: 2 },
+      { type, ...extra, x: 1, y: Number.POSITIVE_INFINITY },
+      { type, ...extra, ref: "e1", x: 1, y: 2 },
+      { type, ...extra, ref: "e1", x: 1 },
+      { type, ...extra, ref: { text: "OK" }, x: 1, y: 2 },
+    ]) {
+      const result = assertStructured(
+        await session.callTool("macuse_act", { snapshotId: "s", action: invalid }),
+      );
+      assert.equal(result.outcome, "not_dispatched", JSON.stringify(invalid));
+      assert.equal(result.dispatched, false, JSON.stringify(invalid));
+    }
+    assert.equal(
+      validatedInput("macuse_act", { snapshotId: "s", action: { type, ...extra, ref: "e1" } })
+        .allowFocus,
+      false,
+    );
+    assert.equal(
+      validatedInput("macuse_act", { snapshotId: "s", action: { type, ...extra, x: 1, y: 2 } })
+        .allowFocus,
+      false,
+    );
+  }
+  assert.deepEqual(calls, []);
+});
+
+nodeTest(
+  "clipboard observation rejects saveImagePath unless format is png without outputPath",
+  async () => {
+    const { session, calls } = fixture({});
+    for (const clipboard of [
+      { format: "text" },
+      { format: "rtf" },
+      { format: "png", outputPath: "out.png" },
+      { uti: "public.png" },
+    ]) {
+      const result = assertStructured(
+        await session.callTool("macuse_observe", {
+          scope: "clipboard",
+          clipboard,
+          saveImagePath: "saved.png",
+        }),
+      );
+      assert.equal(result.outcome, "not_dispatched", JSON.stringify(clipboard));
+      assert.match(result.error?.message ?? "", /saveImagePath.*png/u);
+    }
+    assert.deepEqual(calls, []);
+    const valid = validatedInput("macuse_observe", {
+      scope: "clipboard",
+      clipboard: { format: "png" },
+      saveImagePath: "saved.png",
+    });
+    assert.equal(valid.saveImagePath, "saved.png");
+    assert.equal(valid.screenshot, undefined);
+  },
+);
+
+nodeTest(
+  "standalone macuse_wait enforces non-empty snapshotId and ref with shared validation",
+  async () => {
+    const { session, calls } = fixture({});
+    for (const invalid of [
+      { snapshotId: "", condition: { kind: "window_present" } },
+      { snapshotId: "", condition: { kind: "clipboard_changed" } },
+      { snapshotId: "s", condition: { kind: "element_present", ref: "" } },
+      { snapshotId: "s", condition: { kind: "element_present", snapshotId: "", ref: "e1" } },
+      { windowId: 7, condition: { kind: "element_present", ref: "e1" } },
+      {
+        windowId: 7,
+        condition: {
+          kind: "anyOf",
+          conditions: [
+            { kind: "element_present", snapshotId: "s", ref: "e1" },
+            { kind: "element_present", ref: "e2" },
+          ],
+        },
+      },
+    ]) {
+      const result = assertStructured(await session.callTool("macuse_wait", invalid));
+      assert.equal(result.outcome, "not_dispatched", JSON.stringify(invalid));
+      assert.equal(result.dispatched, false, JSON.stringify(invalid));
+    }
+    assert.deepEqual(calls, []);
+  },
+);
+
+nodeTest(
+  "schema exposes list timeoutMs, act screenshotFormat default, and immutable exports",
+  () => {
+    const listSpec = toolByName.get("macuse_list");
+    const actSpec = toolByName.get("macuse_act");
+    const observeSpec = toolByName.get("macuse_observe");
+    assert.ok(listSpec && actSpec && observeSpec);
+    assert.deepEqual(
+      listSpec.inputSchema.properties.timeoutMs,
+      observeSpec.inputSchema.properties.timeoutMs,
+    );
+    assert.deepEqual(
+      actSpec.inputSchema.properties.screenshotFormat,
+      observeSpec.inputSchema.properties.screenshotFormat,
+    );
+    assert.equal(validatedInput("macuse_list", { timeoutMs: 250 }).timeoutMs, 250);
+    assert.throws(() => validatedInput("macuse_list", { timeoutMs: 0 }));
+
+    assert.equal(Object.isFrozen(allTools), true);
+    assert.equal(Object.isFrozen(allPrimaryTools), true);
+    assert.equal(Object.isFrozen(allRecordingTools), true);
+    assert.equal(Object.isFrozen(sharedObserveOptions), true);
+    assert.equal(Object.isFrozen(actSpec.inputSchema), true);
+    assert.equal(Object.isFrozen(actSpec.inputSchema.properties), true);
+    assert.equal("set" in toolByName, false);
+    assert.equal("delete" in toolByName, false);
+    assert.equal("clear" in toolByName, false);
+    assert.throws(() => Map.prototype.set.call(toolByName, "macuse_fake", {}), TypeError);
+    assert.throws(() => Map.prototype.delete.call(toolByName, "macuse_list"), TypeError);
+    assert.throws(() => Map.prototype.clear.call(toolByName), TypeError);
+    toolByName.forEach((_spec, _name, map) => {
+      assert.equal(map, toolByName);
+    });
+    assert.equal(toolByName.size, allTools.length);
+  },
+);
+
+nodeTest("ValidatorRegistry compiles tool schemas lazily and isolates owners", () => {
+  const registry = new ValidatorRegistry();
+  assert.equal(registry.compiledCount, 0);
+  validatedInput("macuse_list", {}, undefined, registry);
+  assert.equal(registry.compiledCount, 1);
+  validatedInput("macuse_list", { includeApps: false }, undefined, registry);
+  assert.equal(registry.compiledCount, 1);
+  validatedInput("macuse_reset", {}, undefined, registry);
+  assert.equal(registry.compiledCount, 2);
+});
+
+nodeTest(
+  "MacuseSession stop is terminal, idempotent, does not deadlock on requestCode, and supports await using",
+  async () => {
+    let stops = 0;
+    let calls = 0;
+    const stopGate = Promise.withResolvers();
+    /** @type {import("../../lib/macuse-session.mjs").SessionNativeClient} */
+    const nativeClient = {
+      async call() {
+        calls++;
+        return {};
+      },
+      async reset() {
+        calls++;
+        return { cleared: 0 };
+      },
+      async stop() {
+        stops++;
+        await stopGate.promise;
+      },
+      status: () => ({ running: true, activeRequests: 0 }),
+    };
+    const session = new MacuseSession({ nativeClient });
+    const firstStop = session.stop();
+    const secondStop = session.stop();
+    const afterStop = assertStructured(await session.callTool("macuse_list", {}));
+    const resetAfterStop = assertStructured(await session.reset());
+    assert.equal(afterStop.outcome, "not_dispatched");
+    assert.equal(afterStop.dispatched, false);
+    assert.equal(resetAfterStop.outcome, "not_dispatched");
+    stopGate.resolve(undefined);
+    await Promise.all([firstStop, secondStop]);
+    await session.stop();
+    assert.equal(stops, 1);
+    assert.equal(calls, 0);
+
+    // Do not deadlock if an in-flight requestCode callback or its abort handler awaits stop().
+    /** @type {PromiseWithResolvers<AbortSignal>} */
+    const entered = Promise.withResolvers();
+    const finishCode = Promise.withResolvers();
+    const linked = await mkdtemp("/tmp/macuse-stop-code-");
+    const previousHome = process.env.HOME;
+    process.env.HOME = linked;
+    try {
+      const server = createServer((socket) => {
+        readFrames(socket, toBrowser, (id) => {
+          const body = Buffer.from(
+            JSON.stringify({
+              id,
+              browser: "Chrome",
+              tabs: [
+                {
+                  tabId: "7",
+                  title: "T",
+                  url: "https://example.org/",
+                  selected: false,
+                  index: 1,
+                  browserWindowId: 1,
+                },
+              ],
+              supportedActions: ["page_enter_code"],
+            }),
+          );
+          const header = Buffer.alloc(4);
+          header.writeUInt32LE(body.length);
+          socket.end(Buffer.concat([header, body]));
+        });
+      });
+      const closeCodeServer = trackServerSockets(server);
+      const sockDir = await linkDirectory(true);
+      server.listen(join(sockDir, "aaaaaaaaaaaaaaaa.sock"));
+      await once(server, "listening");
+      try {
+        let codeStops = 0;
+        const codeSession = new MacuseSession({
+          nativeClient: {
+            ...nativeClient,
+            async stop() {
+              codeStops++;
+            },
+          },
+        });
+        const pendingCall = codeSession.callTool(
+          "macuse_act",
+          {
+            browserId: "aaaaaaaaaaaaaaaa",
+            tabId: "7",
+            action: { type: "page_enter_code", target: { ref: "otp" } },
+          },
+          {
+            async requestCode(_host, signal) {
+              entered.resolve(signal);
+              await finishCode.promise;
+              await codeSession.stop();
+              return;
+            },
+          },
+        );
+        /** @type {NodeJS.Timeout | undefined} */
+        let enterTimer;
+        /** @type {AbortSignal} */
+        let promptSignal;
+        /** @type {Promise<never>} */
+        const enterTimeout = new Promise((_, reject) => {
+          enterTimer = setTimeout(() => {
+            reject(new Error("Timed out waiting for requestCode"));
+          }, 5_000);
+        });
+        try {
+          promptSignal = await Promise.race([
+            entered.promise,
+            pendingCall.then(() => {
+              throw new Error("requestCode was not invoked");
+            }),
+            enterTimeout,
+          ]);
+        } finally {
+          clearTimeout(enterTimer);
+        }
+        /** @type {Promise<void> | undefined} */
+        let reentrantStop;
+        promptSignal.addEventListener(
+          "abort",
+          () => {
+            reentrantStop = codeSession.stop();
+          },
+          { once: true },
+        );
+        const rejectedConcurrent = assertStructured(
+          await codeSession.callTool(
+            "macuse_act",
+            {
+              browserId: "aaaaaaaaaaaaaaaa",
+              tabId: "7",
+              action: { type: "page_enter_code", target: { ref: "otp" } },
+            },
+            {
+              async requestCode() {
+                return "123456";
+              },
+            },
+          ),
+        );
+        assert.equal(rejectedConcurrent.outcome, "not_dispatched");
+        assert.match(rejectedConcurrent.error?.message ?? "", /already in progress/u);
+        const stopPromise = codeSession.stop();
+        assert.equal(reentrantStop, stopPromise);
+        assert.equal(promptSignal.aborted, true);
+        /** @type {NodeJS.Timeout | undefined} */
+        let stopTimer;
+        try {
+          await Promise.race([
+            stopPromise,
+            new Promise((_, reject) => {
+              stopTimer = setTimeout(() => {
+                reject(new Error("MacuseSession.stop() deadlocked on requestCode."));
+              }, 5_000);
+            }),
+          ]);
+        } finally {
+          clearTimeout(stopTimer);
+          finishCode.resolve(undefined);
+        }
+        assert.equal(codeStops, 1);
+        const cancelled = assertStructured(await pendingCall);
+        assert.equal(cancelled.outcome, "not_dispatched");
+      } finally {
+        finishCode.resolve(undefined);
+        await closeCodeServer();
+      }
+    } finally {
+      if (previousHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = previousHome;
+      }
+      await rm(linked, { recursive: true, force: true });
+    }
+
+    // await using disposes on both normal and throwing exits.
+    let normalStops = 0;
+    {
+      await using _normal = new MacuseSession({
+        nativeClient: {
+          ...nativeClient,
+          async stop() {
+            normalStops++;
+          },
+        },
+      });
+      assert.equal(normalStops, 0);
+    }
+    assert.equal(normalStops, 1);
+
+    let throwingStops = 0;
+    await assert.rejects(async () => {
+      await using _throwing = new MacuseSession({
+        nativeClient: {
+          ...nativeClient,
+          async stop() {
+            throwingStops++;
+          },
+        },
+      });
+      throw new Error("boom");
+    }, /boom/u);
+    assert.equal(throwingStops, 1);
+  },
+);
+
+nodeTest(
+  "requestBudget validates before clock start, skips aborted parents, and cleans up listeners",
+  (t) => {
+    const perfSpy = t.mock.method(performance, "now");
+    assert.throws(() => requestBudget(new AbortController().signal, -1), RangeError);
+    assert.equal(perfSpy.mock.callCount(), 0);
+    perfSpy.mock.restore();
+
+    const setSpy = t.mock.method(globalThis, "setTimeout");
+    const clearSpy = t.mock.method(globalThis, "clearTimeout");
+    const aborted = AbortSignal.abort(new Error("already"));
+    {
+      using budget = requestBudget(aborted, 500);
+      assert.equal(budget.signal, aborted);
+    }
+    assert.equal(setSpy.mock.callCount(), 0);
+
+    const parent = new AbortController();
+    const removeSpy = t.mock.method(parent.signal, "removeEventListener");
+    {
+      using budget = requestBudget(parent.signal, 10_000);
+      assert.equal(budget.signal.aborted, false);
+      assert.equal(setSpy.mock.callCount(), 1);
+      parent.abort(new Error("parent aborted"));
+      assert.equal(budget.signal.aborted, true);
+      assert.equal(clearSpy.mock.callCount(), 1);
+    }
+    assert.ok(removeSpy.mock.callCount() >= 1);
+
+    const liveParent = new AbortController();
+    const liveRemoveSpy = t.mock.method(liveParent.signal, "removeEventListener");
+    {
+      using _budget = requestBudget(liveParent.signal, 10_000);
+    }
+    assert.equal(liveRemoveSpy.mock.callCount(), 1);
+    assert.equal(clearSpy.mock.callCount(), 2);
+  },
+);
+
+nodeTest(
+  "reset stops without restarting when an abort handler calls stop reentrantly",
+  async () => {
+    let resetCalls = 0;
+    let stopCalls = 0;
+    let listCalls = 0;
+    /** @type {Promise<void> | undefined} */
+    let stopPromise;
+    const entered = Promise.withResolvers();
+    /** @type {import("../../lib/macuse-session.mjs").SessionNativeClient} */
+    const nativeClient = {
+      async call(method, _params, options) {
+        if (method === "list") {
+          listCalls++;
+          return { windows: [] };
+        }
+        const abortDone = Promise.withResolvers();
+        assert.ok(options?.signal);
+        options.signal.addEventListener(
+          "abort",
+          () => {
+            stopPromise = session.stop();
+            abortDone.resolve(undefined);
+          },
+          { once: true },
+        );
+        entered.resolve(undefined);
+        await abortDone.promise;
+        throw new Error("aborted");
+      },
+      async reset() {
+        resetCalls++;
+        return { cleared: 0 };
+      },
+      async stop() {
+        stopCalls++;
+      },
+      status: () => ({ running: true, activeRequests: 0 }),
+    };
+    const session = new MacuseSession({ nativeClient });
+    const pendingObserve = session.callTool("macuse_observe", { windowId: 7 });
+    await entered.promise;
+
+    const resetResult = assertStructured(await session.reset({ restart: true }));
+    assert.ok(stopPromise);
+    await stopPromise;
+    await pendingObserve;
+    const afterStop = assertStructured(await session.callTool("macuse_list", {}));
+
+    assert.equal(resetCalls, 0);
+    assert.equal(stopCalls, 1);
+    assert.equal(listCalls, 0);
+    assert.equal(resetResult.isError, true);
+    assert.equal(resetResult.outcome, "not_dispatched");
+    assert.equal(resetResult.error?.message, "Macuse session is stopped.");
+    assert.equal(afterStop.outcome, "not_dispatched");
+
+    // Reentrant call during an ordinary non-stop reset is cancelled, not reported as stopped.
+    let ordinaryListCalls = 0;
+    /** @type {Promise<ReturnType<typeof assertStructured>> | undefined} */
+    let reentrantList;
+    const ordinaryEntered = Promise.withResolvers();
+    const ordinarySession = new MacuseSession({
+      nativeClient: {
+        async call(method, _params, options) {
+          if (method === "list") {
+            ordinaryListCalls++;
+            return { windows: [] };
+          }
+          const abortDone = Promise.withResolvers();
+          assert.ok(options?.signal);
+          options.signal.addEventListener(
+            "abort",
+            () => {
+              reentrantList = ordinarySession
+                .callTool("macuse_list", {})
+                .then((res) => assertStructured(res));
+              abortDone.resolve(undefined);
+            },
+            { once: true },
+          );
+          ordinaryEntered.resolve(undefined);
+          await abortDone.promise;
+          throw new Error("aborted");
+        },
+        async reset() {
+          return { cleared: 0 };
+        },
+        async stop() {},
+        status: () => ({ running: true, activeRequests: 0 }),
+      },
+    });
+    const ordinaryObserve = ordinarySession.callTool("macuse_observe", { windowId: 7 });
+    await ordinaryEntered.promise;
+    const ordinaryReset = assertStructured(await ordinarySession.reset());
+    assert.ok(reentrantList);
+    const reentrantResult = await reentrantList;
+    await ordinaryObserve;
+    assert.equal(ordinaryReset.isError, false);
+    assert.equal(ordinaryListCalls, 0);
+    assert.equal(reentrantResult.outcome, "not_dispatched");
+    assert.equal(reentrantResult.error?.message, "Cancelled before dispatch.");
   },
 );

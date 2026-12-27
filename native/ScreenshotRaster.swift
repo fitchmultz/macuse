@@ -3,17 +3,18 @@ import CoreText
 import CryptoKit
 import Foundation
 import ImageIO
+import os
 import UniformTypeIdentifiers
 import Vision
 
-struct ScreenshotMark {
+struct ScreenshotMark: Sendable {
   let ref: String
   let frame: CGRect
 }
 
 /// A crop limits the pixels Vision reads. Only legacy boolean OCR makes the
 /// image itself an implicit output alongside the recognized lines.
-struct CaptureRequest {
+struct CaptureRequest: Sendable {
   let ocr: Bool
   let image: Bool
   var requested: Bool { ocr || image }
@@ -30,7 +31,7 @@ struct CaptureRequest {
   }
 }
 
-struct OCRQuery {
+struct OCRQuery: Sendable {
   let text: String
   let mode: TextMatchMode
   let sameRowAs: String?, sameColumnAs: String?
@@ -57,12 +58,30 @@ struct OCRQuery {
   }
 }
 
-struct OCRMatch {
+/// Serializes lazy Vision bounding-box queries on the immutable candidate returned by Vision.
+final class RecognizedTextSource: Sendable {
+  private let candidate: OSAllocatedUnfairLock<VNRecognizedText>
+  let logicalRect: CGRect
+
+  init(candidate: VNRecognizedText, logicalRect: CGRect) {
+    self.candidate = OSAllocatedUnfairLock(uncheckedState: candidate)
+    self.logicalRect = logicalRect
+  }
+
+  func boundingBox(for range: Range<String.Index>) throws -> CGRect? {
+    let raw = try candidate.withLockUnchecked { try $0.boundingBox(for: range)?.boundingBox }
+    guard let raw, raw.hasFiniteOriginAndSize else { return nil }
+    let frame = logicalRect.logicalOCRFrame(raw)
+    return frame.hasFiniteOriginAndSize ? frame : nil
+  }
+}
+
+struct OCRMatch: Sendable {
   let text: String
   let confidence: VNConfidence
   let frame: CGRect
   // Keep range geometry for future word lookups without holding the image.
-  var source: (candidate: VNRecognizedText, logicalRect: CGRect)?
+  var source: RecognizedTextSource? = nil
 
   var json: Object {
     [
@@ -73,6 +92,12 @@ struct OCRMatch {
 }
 
 private extension CGRect {
+  var hasFiniteOriginAndSize: Bool {
+    origin.x.isFinite && origin.y.isFinite && width.isFinite && height.isFinite
+  }
+  var hasPositiveFiniteBounds: Bool {
+    hasFiniteOriginAndSize && width > 0 && height > 0
+  }
   func logicalOCRFrame(_ r: CGRect) -> CGRect {
     CGRect(
       x: minX + r.minX * width, y: minY + (1 - r.maxY) * height,
@@ -81,7 +106,7 @@ private extension CGRect {
 }
 
 /// Recognize once per lookup. Keep pixels only for an explicitly requested image.
-struct OCRPage {
+struct OCRPage: Sendable {
   let lines: [OCRMatch]
   var raster: ScreenshotRaster?
 
@@ -124,11 +149,10 @@ struct OCRPage {
       {
         // Vision's accurate mode locates whole words even for a subword. Apply the
         // column test to these bounds, not to the entire recognized line.
-        guard let source = line.source, let box = try source.candidate.boundingBox(for: range) else {
+        guard let source = line.source, let frame = try source.boundingBox(for: range) else {
           throw RPCError(.captureUnavailable, "Cannot locate the matched text within its line.")
         }
-        include(OCRMatch(
-          text: text, confidence: line.confidence, frame: source.logicalRect.logicalOCRFrame(box.boundingBox)))
+        include(OCRMatch(text: text, confidence: line.confidence, frame: frame))
         if query.mode == .prefix { break }
         // A second occurrence can overlap the first (e.g. "ana" in "banana").
         start = text.index(after: range.lowerBound)
@@ -145,7 +169,7 @@ struct OCRPage {
     return hits.first
   }
 
-  func result(_ p: Object) async throws -> Object {
+  nonisolated(nonsending) func result(_ p: Object) async throws -> Object {
     if try CaptureRequest(p).textOnly { return ["ocr": lines.map(\.json)] }
     guard let raster else { throw RPCError(.captureUnavailable, "Missing OCR image.") }
     return try await raster.result(
@@ -155,20 +179,41 @@ struct OCRPage {
 }
 
 func screenshotSize(_ size: CGSize, scale: CGFloat = 1, maxDimension: Int? = nil) -> CGSize {
-  let ratio = maxDimension.map { min(scale, CGFloat($0) / max(size.width, size.height)) } ?? scale
+  guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
+    scale.isFinite, scale > 0
+  else { return CGSize(width: 1, height: 1) }
+  let largest = max(size.width, size.height)
+  let ratio = maxDimension.map { min(scale, CGFloat(max(1, $0)) / largest) } ?? scale
+  guard ratio.isFinite, ratio > 0 else { return CGSize(width: 1, height: 1) }
+  let width = (size.width * ratio).rounded()
+  let height = (size.height * ratio).rounded()
   return CGSize(
-    width: max(1, (size.width * ratio).rounded()),
-    height: max(1, (size.height * ratio).rounded()))
+    width: width.isFinite ? max(1, width) : 1,
+    height: height.isFinite ? max(1, height) : 1)
+}
+
+func screenshotPixelDimensions(_ size: CGSize) -> (width: Int, height: Int)? {
+  // On arm64, CGFloat(Int.max) rounds up to 2^63, so validate with Int(exactly:) instead.
+  guard size.width.isFinite, size.height.isFinite, size.width >= 1, size.height >= 1,
+    let width = Int(exactly: size.width.rounded(.towardZero)), width >= 1,
+    let height = Int(exactly: size.height.rounded(.towardZero)), height >= 1
+  else { return nil }
+  return (width, height)
 }
 
 /// Use the same integral pixel boundaries for an SCK source rect and its software fallback.
-struct ScreenshotCrop {
+struct ScreenshotCrop: Sendable {
   let pixels: CGRect
   let logicalRect: CGRect
 
   init(_ crop: CGRect, in bounds: CGRect, pixelSize: CGSize) throws {
+    guard bounds.hasPositiveFiniteBounds, crop.hasFiniteOriginAndSize,
+      pixelSize.width.isFinite, pixelSize.height.isFinite, pixelSize.width > 0, pixelSize.height > 0
+    else {
+      throw RPCError(.captureUnavailable, "Screenshot crop bounds are invalid.")
+    }
     let clipped = bounds.intersection(crop)
-    guard !clipped.isEmpty else {
+    guard !clipped.isEmpty, clipped.hasPositiveFiniteBounds else {
       throw RPCError(.captureUnavailable, "Screenshot crop does not intersect the target.")
     }
     let sampling = CGAffineTransform(
@@ -176,14 +221,19 @@ struct ScreenshotCrop {
     pixels = clipped.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
       .applying(sampling).integral
       .intersection(CGRect(origin: .zero, size: pixelSize))
-    guard !pixels.isEmpty else {
+    guard !pixels.isEmpty, pixels.hasPositiveFiniteBounds else {
       throw RPCError(.captureUnavailable, "Cannot sample screenshot crop.")
     }
-    logicalRect = pixels.applying(sampling.inverted()).offsetBy(dx: bounds.minX, dy: bounds.minY)
+    let computedLogical = pixels.applying(sampling.inverted())
+      .offsetBy(dx: bounds.minX, dy: bounds.minY)
+    guard computedLogical.hasPositiveFiniteBounds else {
+      throw RPCError(.captureUnavailable, "Cannot compute screenshot crop coordinates.")
+    }
+    logicalRect = computedLogical
   }
 }
 
-struct ScreenshotRaster {
+struct ScreenshotRaster: Sendable {
   let image: CGImage
   /// Extent of these pixels in the original target's top-left logical coordinates.
   let logicalRect: CGRect
@@ -194,10 +244,14 @@ struct ScreenshotRaster {
     autoreleaseFrequency: .workItem)
 
   // Check cancellation on the calling task; a GCD work item has no Swift task context.
-  static func process<T>(_ body: @escaping () throws -> T) async throws -> T {
+  static func process<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
     try Task.checkCancellation()
     let result: T = try await withCheckedThrowingContinuation { continuation in
-      queue.async { continuation.resume(with: Result(catching: body)) }
+      queue.async {
+        autoreleasepool {
+          continuation.resume(with: Result(catching: body))
+        }
+      }
     }
     try Task.checkCancellation()
     return result
@@ -217,6 +271,9 @@ struct ScreenshotRaster {
   }
 
   private func recognize() throws -> [OCRMatch] {
+    guard logicalRect.hasPositiveFiniteBounds else {
+      throw RPCError(.captureUnavailable, "Screenshot logical bounds are invalid.")
+    }
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     request.usesLanguageCorrection = true
@@ -225,20 +282,33 @@ struct ScreenshotRaster {
       throw RPCError(.captureUnavailable, "Vision did not return OCR results.")
     }
     return results.compactMap { item in
-      guard let text = item.topCandidates(1).first else { return nil }
+      guard item.boundingBox.hasFiniteOriginAndSize,
+        let text = item.topCandidates(1).first
+      else { return nil }
+      let frame = logicalRect.logicalOCRFrame(item.boundingBox)
+      guard frame.hasFiniteOriginAndSize else { return nil }
       return OCRMatch(
-        text: text.string, confidence: text.confidence,
-        frame: logicalRect.logicalOCRFrame(item.boundingBox), source: (text, logicalRect))
+        text: text.string, confidence: text.confidence, frame: frame,
+        source: RecognizedTextSource(candidate: text, logicalRect: logicalRect))
     }
   }
 
   private func rendered(maxDimension: Int, marks: [ScreenshotMark]) throws -> (image: CGImage, drawn: Int) {
     let original = CGSize(width: image.width, height: image.height)
+    guard original.width > 0, original.height > 0 else {
+      throw RPCError(.captureUnavailable, "Screenshot image has empty dimensions.")
+    }
     let size = screenshotSize(original, maxDimension: maxDimension)
-    let bounds = CGRect(origin: .zero, size: size)
+    guard let (pixelWidth, pixelHeight) = screenshotPixelDimensions(size) else {
+      throw RPCError(.captureUnavailable, "Screenshot bitmap dimensions are invalid.")
+    }
+    let bounds = CGRect(origin: .zero, size: CGSize(width: pixelWidth, height: pixelHeight))
     // Reuse the resize destination for badges. Otherwise allocate only for a visible badge.
-    var context = size == original ? nil : try image.canvas(size: size)
+    var context = size == original ? nil : try image.canvas(size: bounds.size)
     guard !marks.isEmpty else { return (try context?.finishedImage() ?? image, 0) }
+    guard logicalRect.hasPositiveFiniteBounds else {
+      throw RPCError(.captureUnavailable, "Screenshot logical bounds are invalid.")
+    }
     let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 13, nil)
     let attributes: [NSAttributedString.Key: Any] = [
       NSAttributedString.Key(kCTFontAttributeName as String): font,
@@ -246,13 +316,15 @@ struct ScreenshotRaster {
     ]
     var occupied: [CGRect] = []
     for mark in marks {
+      guard mark.frame.hasPositiveFiniteBounds else { continue }
       let visible = mark.frame.intersection(logicalRect)
-      guard !visible.isEmpty else { continue }
+      guard !visible.isEmpty, visible.hasPositiveFiniteBounds else { continue }
       let line = CTLineCreateWithAttributedString(
         NSAttributedString(string: mark.ref, attributes: attributes))
       var ascent: CGFloat = 0
       var descent: CGFloat = 0
       let width = CTLineGetTypographicBounds(line, &ascent, &descent, nil)
+      guard width.isFinite, ascent.isFinite, descent.isFinite else { continue }
       // Bitmap contexts and Core Text both draw upright from the lower left.
       let left = floor((visible.minX - logicalRect.minX) * bounds.width / logicalRect.width)
       let top =
@@ -262,14 +334,17 @@ struct ScreenshotRaster {
         bounds.height
         - ceil((visible.maxY - logicalRect.minY) * bounds.height / logicalRect.height)
       let height = ceil(ascent + descent) + 4
+      let badgeWidth = ceil(width) + 6
+      let badgeY = top + height <= bounds.height ? top : bottom - height
+      guard left.isFinite, top.isFinite, bottom.isFinite, height.isFinite, badgeWidth.isFinite,
+        badgeY.isFinite, badgeWidth > 0, height > 0
+      else { continue }
       // Anchor outside the visible control, above it when possible and otherwise below it.
-      let badge = CGRect(
-        x: left, y: top + height <= bounds.height ? top : bottom - height,
-        width: ceil(width) + 6, height: height)
-      guard bounds.contains(badge), !occupied.contains(where: { $0.intersects(badge) }) else {
-        continue
-      }
-      let canvas = try context ?? image.canvas(size: size)
+      let badge = CGRect(x: left, y: badgeY, width: badgeWidth, height: height)
+      guard badge.hasPositiveFiniteBounds, bounds.contains(badge),
+        !occupied.contains(where: { $0.intersects(badge) })
+      else { continue }
+      let canvas = try context ?? image.canvas(size: bounds.size)
       context = canvas
       canvas.setFillColor(CGColor.white)
       canvas.fill(badge)
@@ -282,7 +357,7 @@ struct ScreenshotRaster {
     return (try context?.finishedImage() ?? image, occupied.count)
   }
 
-  func result(
+  nonisolated(nonsending) func result(
     _ p: Object, crop: CGRect?, maxDimension: Int, marks: [ScreenshotMark]?,
     recognizedLines: [OCRMatch]? = nil
   ) async throws -> Object {
@@ -312,9 +387,9 @@ struct ScreenshotRaster {
     } else {
       clean = source
     }
-    async let recognized: [Object] = request.ocr
-      ? Self.process { try (recognizedLines ?? clean.recognize()).map(\.json) } : []
-    if request.textOnly { return ["ocr": try await recognized] }
+    async let recognized: [OCRMatch] = request.ocr
+      ? Self.process { try recognizedLines ?? clean.recognize() } : []
+    if request.textOnly { return ["ocr": try await recognized.map(\.json)] }
     let marked = try await Self.process {
       try clean.rendered(maxDimension: maxDimension, marks: marks ?? [])
     }
@@ -324,10 +399,17 @@ struct ScreenshotRaster {
       SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
     let rect = clean.logicalRect
+    guard rect.hasPositiveFiniteBounds else {
+      throw RPCError(.captureUnavailable, "Screenshot logical bounds are invalid.")
+    }
+    let pixelScale = CGFloat(output.width) / rect.width
+    guard pixelScale.isFinite, pixelScale > 0 else {
+      throw RPCError(.captureUnavailable, "Screenshot pixel scale is invalid.")
+    }
     var result: Object = [
       "mimeType": "image/" + format, "format": format, "bytes": bytes.count, "sha256": digest,
       "width": output.width, "height": output.height, "logicalWidth": rect.width,
-      "logicalHeight": rect.height, "pixelScale": CGFloat(output.width) / rect.width,
+      "logicalHeight": rect.height, "pixelScale": pixelScale,
     ]
     if crop != nil { result["cropRect"] = rect.json }
     if let marks {
@@ -335,7 +417,7 @@ struct ScreenshotRaster {
       result["marksOmitted"] = marks.count - marked.drawn
     }
     result["base64"] = try await Self.process { bytes.base64EncodedString() }
-    if request.ocr { result["ocr"] = try await recognized }
+    if request.ocr { result["ocr"] = try await recognized.map(\.json) }
     return result
   }
 }
@@ -357,14 +439,17 @@ extension CGImage {
   }
 
   fileprivate func canvas(size: CGSize) throws -> CGContext {
+    guard let (width, height) = screenshotPixelDimensions(size) else {
+      throw RPCError(.captureUnavailable, "Screenshot bitmap dimensions are invalid.")
+    }
     guard
       let context = CGContext(
-        data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
+        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
         space: colorSpace ?? CGColorSpaceCreateDeviceRGB(),
         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
     else { throw RPCError(.captureUnavailable, "Cannot allocate screenshot bitmap.") }
     context.interpolationQuality = .high
-    context.draw(self, in: CGRect(origin: .zero, size: size))
+    context.draw(self, in: CGRect(origin: .zero, size: CGSize(width: width, height: height)))
     return context
   }
 }

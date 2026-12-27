@@ -7,7 +7,7 @@ export interface NativeStatus {
   running: boolean;
   activeRequests: number;
   bundlePath?: string;
-  signingMode?: string;
+  signingMode?: "release" | "configured";
   pid?: number;
   transport?: "stdio" | "socket";
   sharedDaemon?: boolean;
@@ -27,5 +27,6 @@ export class NativeClient {
   ): Promise<unknown>;
   reset(options?: { restart?: boolean }): Promise<{ restarted: boolean; cleared?: number }>;
   stop(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
   status(): NativeStatus;
 }

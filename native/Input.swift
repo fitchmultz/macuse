@@ -17,7 +17,8 @@ struct FocusChange: Equatable {
 }
 
 struct FocusState {
-  let pid: pid_t?, app: String?, window: CGWindowID?, recipient: AXUIElement?
+  let pid: pid_t?, app: String?, window: CGWindowID?
+  @OptionalAXReference var recipient: AXUIElement?
   let target: pid_t?, targetWindow: CGWindowID?
 
   var json: Object {
@@ -72,8 +73,7 @@ private func appFocus(_ pid: pid_t, frontmost: Bool) -> (CGWindowID?, AXUIElemen
   }
   let attrs = AXBatch(app, [kAXFocusedWindowAttribute, kAXFocusedUIElementAttribute])
   func element(_ key: String) -> AXUIElement? {
-    guard let value = attrs[key], CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-    return (value as! AXUIElement)
+    checkedCF(attrs[key], as: AXUIElement.self)
   }
   return (
     element(kAXFocusedWindowAttribute).flatMap { axWindowId(for: $0) },
@@ -146,7 +146,7 @@ struct KeyboardRecipient {
   }
 }
 
-final class ActionDispatch {
+@MainActor final class ActionDispatch {
   var sent = false
   // An interrupted chord or drag can throw before returning its delivery details.
   var postedBackgroundInput = false
@@ -698,10 +698,11 @@ func checkReadDeadline(_ deadline: DispatchTime?) throws {
   }
 }
 
-private func performElementRead(
+@MainActor private func performElementRead(
   _ kind: String, _ p: Object, ref: StoredElement, deadline: DispatchTime?
 ) async throws -> Object {
-  try await AXWorker.run {
+  try await AXWorker.run { [params = JSONPayload(p)] in
+    let p = params.object
     try checkReadDeadline(deadline)
     switch kind {
     case "read_value": return ["value": try readScalarValue(ref)]
@@ -794,7 +795,7 @@ private func currentTextSelection(_ ref: StoredElement) -> TextSelection? {
     pid: pid, element: el, waitForReadback: ref.inWebArea,
     notifications: [kAXValueChangedNotification],
     write: {
-      func checkField() throws {
+      @MainActor func checkField() throws {
         try selection.checkUnchanged(
           value: axScalar(el) as? String, range: axRange(el, kAXSelectedTextRangeAttribute))
       }
@@ -923,7 +924,7 @@ func remoteHostPID(
     return pid
   }
   guard childSurface else { return nil }
-  let children = ax(w.el, kAXChildrenAttribute) as? [AXUIElement] ?? []
+  let children = checkedAXElements(ax(w.el, kAXChildrenAttribute)) ?? []
   for child in children {
     if let pid = remoteOwner(child) { return pid }
   }
@@ -1165,6 +1166,8 @@ private let keypadCodes: Set<Int> = [
   guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() else { return [:] }
   let data: Data? = withExtendedLifetime(source) {
     guard let property = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+    let raw = Unmanaged<CFTypeRef>.fromOpaque(property).takeUnretainedValue()
+    guard CFGetTypeID(raw) == CFDataGetTypeID() else { return nil }
     let layout = Unmanaged<CFData>.fromOpaque(property).takeUnretainedValue()
     guard let bytes = CFDataGetBytePtr(layout) else { return nil }
     return Data(bytes: bytes, count: CFDataGetLength(layout))
@@ -1505,6 +1508,7 @@ private func machOLinksSDL3(size: Int, read: (Int, Int) throws -> Data) rethrows
 private extension Data {
   // Callers validate the complete enclosing record before reading its fields.
   func word(at offset: Int, swapped: Bool = false) -> UInt32 {
+    guard offset >= 0, offset <= count - MemoryLayout<UInt32>.size else { return 0 }
     let value = withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self) }
     return swapped ? value.byteSwapped : value
   }
@@ -1840,6 +1844,10 @@ private func pointerPoint(
     throw RPCError(.targetChanged,
       "Referenced element has no bounds. Use scroll_to_visible, press, or page_click.")
   }
+  guard from.x.isFinite, from.y.isFinite, to.x.isFinite, to.y.isFinite,
+    (to.x - from.x).isFinite, (to.y - from.y).isFinite else {
+    throw RPCError(.invalidArgument, "Invalid pointer coordinates.")
+  }
   if sourceOutside || (!allowOutside && (toWindow ?? window)?.frame?.contains(to) == false) {
     throw RPCError(.invalidArgument, "Pointer point is outside target window.")
   }
@@ -2116,7 +2124,7 @@ func launchConfiguration(_ p: Object) throws -> NSWorkspace.OpenConfiguration {
   return config
 }
 
-private func launch(_ p: Object, _ dispatch: ActionDispatch) async throws -> Object {
+@MainActor private func launch(_ p: Object, _ dispatch: ActionDispatch) async throws -> Object {
   let config = try launchConfiguration(p)
   let url = try applicationURL(p.string("app"), cwd: p["cwd"] as? String,
     newInstance: config.createsNewApplicationInstance)
@@ -2290,7 +2298,7 @@ enum GlobalAction: String {
     }
   }
 
-  static func preflightTarget(
+  @MainActor static func preflightTarget(
     for actions: [(String, Object)], baseTarget: Object, store: SnapshotStore,
     priorWindow: WindowSnapshot? = nil
   ) throws -> (target: Object, waits: [WaitPlan?], drags: [Int: LiveDrag]) {
@@ -2440,7 +2448,7 @@ private func resolveSelectedRows(
   }
   let named = try reader.resolve(selectors)
   guard !retained.isEmpty else { return (named.map(\.el), named) }
-  let members = (try readAX(reader.table, kAXRowsAttribute) as? [AXUIElement]).map { Set($0) }
+  let members = checkedAXElements(try readAX(reader.table, kAXRowsAttribute)).map { Set($0) }
   var matches = named.makeIterator()
   let rows = try retained.map { entry in
     guard let row = entry ?? matches.next()?.el,
@@ -2526,9 +2534,9 @@ private func resolveSelectedRows(
     try liveMatch == nil || kind == "select_rows"
     ? (p["snapshotId"] as? String).map { try store.get($0).requireWindow() } : nil
   if let w, liveMatch == nil { try prior?.validate(w) }
-  let snapshotReference: @Sendable (String) throws -> StoredElement = { key in
+  let snapshotReference: @Sendable (String) throws -> StoredElement = { id in
     guard let prior, let w else { throw RPCError(.staleSnapshot, "Element refs require snapshotId.") }
-    return try prior.resolve(p.string(key), w, access: ElementAccess(kind))
+    return try prior.resolve(id, w, access: ElementAccess(kind))
   }
   func reference(_ key: String) throws -> StoredElement {
     if case .element(let liveElement) = liveMatch {
@@ -2536,7 +2544,7 @@ private func resolveSelectedRows(
       try dispatch.checkBeforeInput()
       return liveElement
     }
-    let entry = try snapshotReference(key)
+    let entry = try snapshotReference(p.string(key))
     onElement(entry.el)
     return entry
   }
@@ -2583,9 +2591,10 @@ private func resolveSelectedRows(
     if liveMatch == nil {
       // Snapshot validation traverses live AX parents. Arm settle watches back on
       // the main actor only after validation, before reading the element.
+      let id = try p.string("ref")
       ref = try await AXWorker.run {
         try checkReadDeadline(requestDeadline)
-        return try snapshotReference("ref")
+        return try snapshotReference(id)
       }
       onElement(ref.el)
     } else {
@@ -2668,14 +2677,15 @@ private func resolveSelectedRows(
     return ["selectedRange": ["location": location, "length": length]]
   case "select_rows":
     let tableRef = try reference("ref")
-    guard let rowRefs = p["rowRefs"] as? [Any] else {
-      throw RPCError(.invalidArgument, "Expected an array of rowRefs.")
-    }
     // Resolve the entire replacement before either the container write or any per-row toggle.
     let reader = AXTableRows(table: tableRef.el, deadline: requestDeadline)
     // Snapshot refs skip live lookup. Keep the caller's deadline through setAX's settable check.
     if liveMatch == nil { dispatch.liveDeadline = browserScanDeadline(from: requestDeadline) }
-    let (rows, named) = try await AXWorker.run {
+    let (rows, named) = try await AXWorker.run { [params = JSONPayload(p)] in
+      let p = params.object
+      guard let rowRefs = p["rowRefs"] as? [Any] else {
+        throw RPCError(.invalidArgument, "Expected an array of rowRefs.")
+      }
       let selection = try resolveSelectedRows(rowRefs, reader: reader, snapshot: prior, window: w)
       if liveMatch != nil || !selection.named.isEmpty {
         // A long scan may outlive the original document or table. Recheck the pinned
@@ -2703,7 +2713,7 @@ private func resolveSelectedRows(
         .unsupportedAction,
         "AXSelectedRows is not settable on the container "
           + "and exact per-row AXSelected replacement is unavailable.")
-      guard let current = ax(tableRef.el, kAXSelectedRowsAttribute) as? [AXUIElement] else {
+      guard let current = checkedAXElements(ax(tableRef.el, kAXSelectedRowsAttribute)) else {
         throw unsupported
       }
       let currentSet = Set(current)
@@ -2723,7 +2733,7 @@ private func resolveSelectedRows(
         try await writeSelectedRows(rows, changes: changes, reader: reader, named: named, write: dispatch.setAX)
       },
       matches: {
-        actualSet = Set((ax(tableRef.el, kAXSelectedRowsAttribute) as? [AXUIElement]) ?? [])
+        actualSet = Set(checkedAXElements(ax(tableRef.el, kAXSelectedRowsAttribute)) ?? [])
         return actualSet == expectedSet
       })
     guard verified else {
@@ -2886,13 +2896,7 @@ private struct CloseSheet {
     let cancel: AXUIElement?
     do {
       sheetRole = try readAX(el, kAXRoleAttribute) as? String
-      if let rawCancel = try readAX(el, kAXCancelButtonAttribute),
-        CFGetTypeID(rawCancel) == AXUIElementGetTypeID()
-      {
-        cancel = (rawCancel as! AXUIElement)
-      } else {
-        cancel = nil
-      }
+      cancel = checkedCF(try readAX(el, kAXCancelButtonAttribute), as: AXUIElement.self)
     } catch {
       return nil
     }
@@ -2925,7 +2929,7 @@ private struct CloseSheet {
     var attached = [AXUIElement]()
     do {
       if let raw = try readAX(w.el, "AXSheets") {
-        if let list = raw as? [AXUIElement] {
+        if let list = checkedAXElements(raw) {
           attached.append(contentsOf: list)
         } else {
           complete = false

@@ -21,8 +21,9 @@ private final class BackgroundWindow: NSWindow {
         .flatMap { axWindowId(for: $0) }
       let discovery = Discovery()
       var report: Object = ["frontmostPid": nullable(front), "keyWindowId": nullable(focus)]
-      if let hostPid = args.dropFirst().first.flatMap(pid_t.init),
-        let sheetId = args.last.flatMap(CGWindowID.init)
+      let hostArgs = Array(args.dropFirst())
+      if hostArgs.count >= 2, let hostPid = pid_t(hostArgs[0]),
+        let sheetId = CGWindowID(hostArgs[1])
       {
         let sheet = try discovery.resolveWindow(["windowId": sheetId, "pid": hostPid])
         var seen = Set<AXUIElement>()
@@ -63,6 +64,7 @@ private final class BackgroundWindow: NSWindow {
       contentRect: CGRect(x: 80, y: 80, width: 680, height: 480), styleMask: [.titled],
       backing: .buffered, defer: false)
     window.title = "macuse disposable XPC sheet fixture"
+    window.isReleasedWhenClosed = false
     // AppKit orders an attached sheet with its parent; keep both below regular windows.
     window.level = NSWindow.Level(rawValue: NSWindow.Level.normal.rawValue - 1)
     let workspace = NSWorkspace.shared.notificationCenter
@@ -85,18 +87,24 @@ private final class BackgroundWindow: NSWindow {
     let panel = NSOpenPanel()
     panel.directoryURL = FileManager.default.temporaryDirectory
     panel.beginSheetModal(for: window) { response in
-      try? emit([
-        "cancelled": response == .cancel, "activations": audit.activations,
-        "becameKey": audit.becameKey,
-        "fixtureActive": app.isActive,
-      ])
+      do {
+        try emit([
+          "cancelled": response == .cancel,
+          "activations": audit.activations,
+          "becameKey": audit.becameKey,
+          "fixtureActive": app.isActive,
+        ])
+      } catch {
+        fputs("Failed to emit XPC sheet fixture receipt: \(error)\n", stderr)
+      }
     }
     try emit(["pid": getpid(), "parentWindowId": window.windowNumber])
     app.run()
   }
 
   private static func emit(_ report: Object) throws {
-    let data = try JSONSerialization.data(withJSONObject: report)
-    FileHandle.standardOutput.write(data + Data([10]))
+    var data = try JSONSerialization.data(withJSONObject: report)
+    data.append(10)
+    try FileHandle.standardOutput.write(contentsOf: data)
   }
 }

@@ -611,7 +611,7 @@ nodeTest(
     let reply = { cwd: activeDir };
     f.events.on("pi-change-working-dir:resolve-execution-cwd", (request) => {
       if (isRecord(request) && request.sessionManager === sessionManager) {
-        Object.assign(request, { result: reply });
+        request.result = reply;
       }
     });
     const observed = await observe.execute(
@@ -1192,6 +1192,30 @@ nodeTest("scoped controls, waits and named rows distinguish target and enclosing
   }
 });
 
+nodeTest("action receipts retain verification for drag, selection, and disclosure", () => {
+  for (const type of [
+    "drag",
+    "set_selected_range",
+    "select_rows",
+    "set_disclosing",
+    "select_menu",
+  ]) {
+    for (const verified of [false, true]) {
+      const steps = [{ type, status: "ok", verified }];
+      const card = renderCard(
+        "macuse_act",
+        { action: { type } },
+        {
+          content: [],
+          details: { macuse: { steps } },
+          isError: false,
+        },
+      );
+      assert.match(card, verified ? /(?<!not )verified/u : /not verified/u, type);
+    }
+  }
+});
+
 nodeTest("canvas cards distinguish drag endpoints and report the matched visual wait", () => {
   const fromRef = { ocr: "Card", sameRowAs: "Staging", sameColumnAs: "Queue" };
   const toRef = { ...fromRef, ocr: "Drop", sameColumnAs: "Ready" };
@@ -1392,6 +1416,11 @@ nodeTest(
       const card = renderCard(toolName, args, result);
       assert.ok(card.includes(active ? "Recording active" : "Recording stopped"));
       assert.match(card, /4 steps · 12 events · 1 redacted/u);
+      const single = { ...macuse, stepCount: 1, eventCount: 1 };
+      assert.match(
+        renderCard(toolName, args, { ...result, details: { macuse: single } }),
+        /1 step · 1 event ·/u,
+      );
       assert.ok(card.includes(directory));
       assert.match(card, /steps\.json · events\.jsonl · session\.json/u);
       if (action === "start") {
@@ -1897,9 +1926,14 @@ nodeTest("browser discovery cards distinguish linked tab IDs from native positio
   const card = renderCard(
     "macuse_list",
     { includeBrowserTabs: true, query: "project" },
-    { content: [], details: { macuse: { browsers, windows } }, isError: false },
+    {
+      content: [],
+      details: { macuse: { browsers, windows, apps: [{}], displays: [{}] } },
+      isError: false,
+    },
     { width: 120 },
   );
+  assert.match(card, /1 browser · 1 window · 1 app · 1 display/u);
   assert.match(card, /browser tabs.*project/u);
   assert.match(card, /Brave.*browser b1/u);
   assert.match(card, /tab 72 \[selected\] — Project/u);
@@ -2474,6 +2508,30 @@ const output = [
       }),
     ),
 ];
+
+nodeTest("a reset discards image selection that finishes after compaction", mac, async () => {
+  const { handlers } = extensionFixture();
+  const select = handlers.get("context_with_system");
+  const reset = handlers.get("session_compact");
+  const restore = handlers.get("before_provider_request");
+  assert.ok(select && reset && restore);
+  const retained = structuredClone(entry);
+  const ctx = {
+    model: { id: "gpt-6.2-sol", api: "openai-responses", input: ["text", "image"] },
+    sessionManager: { getLeafId: () => "leaf", buildContextEntries: () => [retained] },
+  };
+  const event = { messages: [retained.message] };
+  const request = {
+    payload: { input: [{ type: "function_call_output", call_id: "call_one", output }] },
+  };
+  const pending = select(event, ctx);
+  assert.ok(pending instanceof Promise);
+  await reset();
+  await pending;
+  assert.equal(await restore(request, ctx), undefined);
+  await select(event, ctx);
+  assert.notEqual(await restore(request, ctx), undefined);
+});
 
 nodeTest(
   "Responses vision models restore only matching retained macuse images and remove only obsolete resize notes",

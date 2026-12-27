@@ -66,10 +66,11 @@
     "check:static": "node tools/check-compat.mjs static",
     "check:native": "node tools/check-compat.mjs native",
     "check:runtime": "node tools/check-compat.mjs runtime",
+    "check:workflows": "node tools/check-compat.mjs workflows",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.declarations.json",
     "test": "node --test tools/tests/*.test.mjs",
     "ci": "npm run check:compat && node tools/validate-macuse.mjs quick",
-    "pack:check": "npm pack --dry-run",
+    "pack:check": "npm pack --dry-run --ignore-scripts",
     "validate:live-fixture": "node tools/validate-macuse.mjs live-fixture",
     "validate:extension": "node tools/validate-macuse.mjs extension"
   },

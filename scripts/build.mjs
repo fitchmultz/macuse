@@ -1,15 +1,18 @@
-import { rmSync } from "node:fs";
+import { mkdirSync, mkdtempDisposableSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 
-const root = resolve(import.meta.dirname, "..");
-
-/** @param {typeof import("esbuild")} esbuild */
-export async function buildPackage(esbuild) {
-  rmSync(resolve(root, "dist/extensions"), { recursive: true, force: true });
+/** @param {typeof import("esbuild")} esbuild @param {string} [root] */
+export async function buildPackage(esbuild, root = resolve(import.meta.dirname, "..")) {
+  const dist = resolve(root, "dist");
+  mkdirSync(dist, { recursive: true });
+  const target = resolve(dist, "extensions");
+  using staging = mkdtempDisposableSync(resolve(dist, ".extensions-"));
+  // Keep the same depth as the published bundle for relative external imports.
+  const output = staging.path;
   await esbuild.build({
     absWorkingDir: root,
     entryPoints: { macuse: "extensions/entry.ts", "macuse-darwin": "extensions/macuse.ts" },
-    outdir: "dist/extensions",
+    outdir: output,
     splitting: true,
     minify: true,
     // Preserve the native transport boundary and asset-relative imports in lib/.
@@ -21,8 +24,26 @@ export async function buildPackage(esbuild) {
     format: "esm",
     platform: "node",
     target: "node24",
+    supported: { using: false },
     packages: "external",
   });
+  mkdirSync(target, { recursive: true });
+  const files = readdirSync(output);
+  // Publish chunks before the stable entries that import them, and keep old chunks until both entries exist.
+  const priority = (/** @type {string} */ name) => {
+    if (name === "macuse.js") {
+      return 2;
+    }
+    return name === "macuse-darwin.js" ? 1 : 0;
+  };
+  for (const name of files.sort((a, b) => priority(a) - priority(b))) {
+    renameSync(resolve(output, name), resolve(target, name));
+  }
+  for (const name of readdirSync(target)) {
+    if (!files.includes(name)) {
+      rmSync(resolve(target, name), { recursive: true, force: true });
+    }
+  }
 }
 
 if (import.meta.main) {

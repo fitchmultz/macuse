@@ -4,7 +4,7 @@ struct DragDestination {
   let snapshot: WindowSnapshot?
   let id: CGWindowID?
 
-  init(_ action: Object, store: SnapshotStore) throws {
+  @MainActor init(_ action: Object, store: SnapshotStore) throws {
     snapshot = try action["toSnapshotId"].map { _ in
       try store.get(action.string("toSnapshotId")).requireWindow()
     }
@@ -54,7 +54,7 @@ struct LiveDrag {
     action["fromRef"] is Object || action["toRef"] is Object
   }
 
-  init(_ action: Object, prior: WindowSnapshot?, store: SnapshotStore) throws {
+  @MainActor init(_ action: Object, prior: WindowSnapshot?, store: SnapshotStore) throws {
     self.prior = prior
     destination = try DragDestination(action, store: store)
     guard prior?.menuBar == nil, destination.snapshot?.menuBar == nil else {
@@ -118,7 +118,7 @@ struct LiveDrag {
 
   @MainActor func resolve(
     target: Object, pinned: NativeWindow?, deadline: ContinuousClock.Instant,
-    resolveWindow: @escaping (Object, String?) throws -> NativeWindow = {
+    resolveWindow: @escaping @Sendable (Object, String?) throws -> NativeWindow = {
       try Discovery().resolveWindow($0, childRole: $1)
     },
     checkPresentation: @escaping @MainActor (NativeWindow) async throws -> Void = {
@@ -146,7 +146,7 @@ struct LiveDrag {
         return ResolvedDrag.Endpoint(hit, selector)
       }
       if let shared { return ResolvedDrag.Endpoint(shared, endpoint.element) }
-      let base = try await AXWorker.run { try resolveWindow(args, nil) }
+      let base = try await AXWorker.run { [args = JSONPayload(args)] in try resolveWindow(args.object, nil) }
       if let pin, !sameWindow(base, pin) {
         throw RPCError(.targetChanged, "Drag window changed during batch.")
       }
@@ -167,7 +167,7 @@ struct LiveDrag {
         // the original source geometry while the destination label appears.
         let shared = id == nil || id == base.id
         let args = params(base, destination: true)
-        let parent = try await shared ? base : AXWorker.run { try resolveWindow(args, nil) }
+        let parent = try await shared ? base : AXWorker.run { [args = JSONPayload(args)] in try resolveWindow(args.object, nil) }
         try otherSnapshot?.validate(parent)
         let otherWindow: NativeWindow
         if shared, ref.childRole == other.childRole {
@@ -180,7 +180,7 @@ struct LiveDrag {
           destinationParent = parent
           var childTarget = args
           childTarget["pid"] = parent.pid
-          otherWindow = try await AXWorker.run { [childTarget] in try resolveWindow(childTarget, role) }
+          otherWindow = try await AXWorker.run { [childTarget = JSONPayload(childTarget)] in try resolveWindow(childTarget.object, role) }
           guard otherWindow.parentEl == parent.el, otherWindow.birth == parent.birth else {
             throw RPCError(.targetChanged, "Attached \(role) changed.")
           }
