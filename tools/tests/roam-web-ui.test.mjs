@@ -26,6 +26,7 @@ import {
 } from "@earendil-works/pi-roam/v1";
 import * as roamWorker from "@earendil-works/pi-roam/v1/worker";
 import { compile } from "@earendil-works/pi-schema";
+import { satisfies } from "semver";
 import { isObject, isUnknownArray } from "../../lib/guards.mjs";
 import { tools } from "../../lib/tools.mjs";
 import {
@@ -1170,20 +1171,7 @@ function supportsRoamCli(modules) {
   const pkg = record(JSON.parse(readFileSync(join(modules, "pi-roam/package.json"), "utf8")));
   const range =
     isObject(pkg.engines) && typeof pkg.engines.node === "string" ? pkg.engines.node : "";
-  const match = /^>=\s*(\d+)\.(\d+)\.(\d+)/u.exec(range.trim());
-  if (match === null) {
-    return true;
-  }
-  const current = process.versions.node.split(".").map(Number);
-  const minimum = [Number(match[1]), Number(match[2]), Number(match[3])];
-  for (let i = 0; i < 3; i += 1) {
-    const curPart = current[i] ?? 0;
-    const minPart = minimum[i] ?? 0;
-    if (curPart !== minPart) {
-      return curPart > minPart;
-    }
-  }
-  return true;
+  return range.trim() === "" || satisfies(process.versions.node, range);
 }
 
 /** @param {string} modules */
