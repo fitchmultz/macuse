@@ -233,6 +233,7 @@ return JSON.stringify({ names: namespace.tools, result: await tools.macuse_act($
   const sections = call(harness, "sections");
   const guidance = string(call(sections, "get", "macos"));
   assert.match(guidance, /api\("fitchmultz__macuse"\)/u);
+  assert.match(guidance, /No TCC edits or profile copies\./u);
   assert.doesNotMatch(guidance, /tool_search|\/macuse-setup/u);
   const skills = string(call(sections, "get", "skills") ?? "");
   if (cell === 6) {

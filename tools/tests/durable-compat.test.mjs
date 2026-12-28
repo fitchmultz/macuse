@@ -2056,6 +2056,7 @@ nodeTest(
     assert.ok(guidance !== undefined);
     assert.match(guidance, /api\("fitchmultz__macuse"\)/u);
     assert.match(guidance, /Never replay dispatched/u);
+    assert.match(guidance, /No TCC edits or profile copies\./u);
     assert.doesNotMatch(guidance, /tool_search|\/macuse-setup|Read the macuse skill/u);
     assert.equal(
       await macosSection.render({ env: { id: "pi.ssh:box", cwd: "/home/dev" } }, {}),
