@@ -7,6 +7,7 @@ import * as roamWorker from "@earendil-works/pi-roam/v1/worker";
 import { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
 import { createMacuseDurableHostWithPrimitives } from "../lib/durable/core.mjs";
 import type { MacuseDurableOptions, MacuseSessionLike } from "../lib/durable/types.d.mts";
+import { contributeSkills } from "./own.ts";
 import { macusePlugin } from "./plugin.ts";
 import { roamCodeRequester } from "./verification-code.ts";
 
@@ -53,7 +54,8 @@ function loadSessionConstructor(): SessionConstructor {
   return loaded.MacuseSession;
 }
 
-export default defineFacet((host) => {
+export default defineFacet((host, facet) => {
+  contributeSkills(facet);
   contribute(host, macusePlugin.id("agent"), (self) => {
     let Session: SessionConstructor | undefined;
     function createMacuseSession(options: SessionOptions): MacuseSessionLike {

@@ -1,0 +1,30 @@
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { dirname, join, sep } from "node:path";
+import { pluginFile } from "@earendil-works/chord/plugins";
+import type { FacetSelf, Registry } from "@earendil-works/pi-roam/v1";
+import * as promptApi from "@earendil-works/pi-roam/v1/prompt";
+import { isObject } from "../lib/guards.mjs";
+
+type SkillsRegistry = Registry<readonly { id: string; text: string }[], unknown>;
+
+function isSkillsRegistry(value: unknown): value is SkillsRegistry {
+  return isObject(value) && value.kind === "registry";
+}
+
+export function contributeSkills(self: FacetSelf): void {
+  const registry: unknown = Reflect.get(promptApi, "PluginSkills");
+  if (!isSkillsRegistry(registry)) {
+    return;
+  }
+
+  const id = "macuse";
+  const root = dirname(dirname(pluginFile("plugin.json")));
+  const path = join(root, "skills", id, "SKILL.md");
+  if (statSync(path, { throwIfNoEntry: false })?.isFile() !== true) {
+    return;
+  }
+  const file = realpathSync(path);
+  if (file.startsWith(root + sep)) {
+    self.contribute(registry, [{ id, text: readFileSync(file, "utf8") }]);
+  }
+}

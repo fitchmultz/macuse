@@ -339,6 +339,8 @@ nodeTest(
       "lib/durable/core.mjs",
       "lib/host-locality.mjs",
       "lib/guidance.mjs",
+      "roam/own.ts",
+      "roam/server.ts",
       "roam/worker.ts",
       "roam/plugin.ts",
     ];
@@ -437,8 +439,8 @@ nodeTest("platform and arch locality gate registers tools only on darwin/arm64",
 });
 
 nodeTest(
-  "exposure split marks durable deferred recording tools and roam direct primary tools",
-  () => {
+  "Durable defers only recording tools while Roam puts all Macuse tools behind code mode",
+  async () => {
     const primitives = createMockPrimitives();
     const primaryNames = new Set([
       "macuse_list",
@@ -467,8 +469,10 @@ nodeTest(
       durableExt.tools.map((tool) => tool.name).sort((a, b) => a.localeCompare(b)),
       expectedToolNames,
     );
+    assert.ok(!Object.hasOwn(durableExt, "namespace"));
+    assert.equal(await durableExt.sections[0]?.render({}, {}), MACOS_GUIDANCE);
     for (const tool of durableExt.tools) {
-      assert.equal(tool.direct, undefined, `durable ${tool.name} must not set direct`);
+      assert.ok(!Object.hasOwn(tool, "direct"), `durable ${tool.name} must not set direct`);
       if (primaryNames.has(tool.name)) {
         assert.equal(tool.deferred, undefined, `durable ${tool.name} must be direct`);
       } else {
@@ -487,14 +491,14 @@ nodeTest(
       roamExt.tools.map((tool) => tool.name).sort((a, b) => a.localeCompare(b)),
       expectedToolNames,
     );
+    assert.deepEqual(roamExt.namespace, {
+      name: "fitchmultz__macuse",
+      description:
+        "Operate macOS apps, windows, screenshots, and signed-in Chrome, Brave, or Safari tabs.",
+    });
     for (const tool of roamExt.tools) {
-      assert.equal(tool.deferred, undefined, `roam ${tool.name} must leave deferred undefined`);
-      if (primaryNames.has(tool.name)) {
-        assert.equal(tool.direct, true, `roam ${tool.name} must set direct: true`);
-      } else {
-        assert.ok(recordingNames.has(tool.name));
-        assert.equal(tool.direct, undefined, `roam ${tool.name} must stay behind codemode`);
-      }
+      assert.ok(!Object.hasOwn(tool, "direct"), `roam ${tool.name} must omit direct`);
+      assert.ok(!Object.hasOwn(tool, "deferred"), `roam ${tool.name} must omit deferred`);
     }
   },
 );
@@ -907,7 +911,7 @@ nodeTest("Roam checks the target machine before dispatch and when rendering maco
   for (const env of [local, mac]) {
     assert.equal(isLocalExecutionEnv(env), true);
     assert.equal((await run(env)).isError, false);
-    assert.equal(await render(env), MACOS_GUIDANCE);
+    assert.equal(await render(env), MACOS_DEFERRED_GUIDANCE);
   }
   assert.equal(fake.getStopCount(), 0);
   for (const env of [
@@ -1957,7 +1961,6 @@ nodeTest(
   async () => {
     const primitives = createMockPrimitives();
     const store = createMockDurableStore();
-    assert.ok(MACOS_DEFERRED_GUIDANCE.length > 0);
     assert.equal(promptSnippets.size, 8);
 
     const image = /** @type {const} */ ({
@@ -2047,7 +2050,7 @@ nodeTest(
     assert.ok(macosSection);
     assert.equal(
       await macosSection.render({ env: { id: "node:local", cwd: "/tmp" } }, {}),
-      MACOS_GUIDANCE,
+      MACOS_DEFERRED_GUIDANCE,
     );
     assert.equal(
       await macosSection.render({ env: { id: "pi.ssh:box", cwd: "/home/dev" } }, {}),

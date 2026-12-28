@@ -213,7 +213,8 @@ async function resultFor(conversation, context, id) {
 
 /** @param {unknown} harness @param {Fields} worker @param {Fields} ai @param {unknown} context @param {string} id */
 async function probeRoam(harness, worker, ai, context, id) {
-  const code = `return await api(${deferred.map((name) => JSON.stringify(name)).join(", ")})`;
+  const code = `const namespace = await describeNamespace("fitchmultz__macuse");
+return JSON.stringify({ names: namespace.tools, result: await tools.macuse_act(${JSON.stringify(invalid)}) });`;
   /** @type {string[]} */
   const offered = [];
   call(harness, "respond", [
@@ -221,35 +222,28 @@ async function probeRoam(harness, worker, ai, context, id) {
     (request) => {
       const tools = call(ai, "getCurrentTools", record(request).messages);
       offered.push(...records(tools).map((tool) => string(tool.name)));
-      return toolMessage(worker, "macuse_act", invalid, id);
+      return toolMessage(worker, "codemode", { code }, id);
     },
-    toolMessage(worker, "codemode", { code }, `catalog-${id}`),
     done(worker),
   ]);
   const settled = record(await call(harness, "ask", id, context));
   assert.equal(settled.status, "done", JSON.stringify(settled));
   const direct = offered.filter((tool) => tool.startsWith("macuse_")).sort();
-  assert.ok(isDeepStrictEqual(direct, [...eager].sort()), JSON.stringify(offered));
+  assert.deepEqual(direct, []);
   const opened = record(await call(harness, "harness", context));
   const conversation = await call(opened.durable, "root", context);
-  const catalog = await resultFor(conversation, context, `catalog-${id}`);
-  assert.equal(catalog.isError, false, JSON.stringify(catalog));
-  const declarations = records(catalog.content)
-    .map((part) => string(part.text))
-    .join("\n");
-  for (const tool of deferred) {
-    assert.ok(
-      declarations.includes(`tools.${tool}(`),
-      `Missing ${tool} in code mode: ${declarations}`,
-    );
-  }
-  const result = await resultFor(conversation, context, id);
-  assert.equal(result.isError, true, JSON.stringify(result));
-  assert.ok(JSON.stringify(result.content).includes(validationMessage), JSON.stringify(result));
-  const evidence = record(record(result.details).macuse);
-  assert.equal(evidence.outcome, "not_dispatched", JSON.stringify(result));
+  const response = await resultFor(conversation, context, id);
+  assert.equal(response.isError, false, JSON.stringify(response));
+  const { names, result } = record(JSON.parse(string(records(response.content).at(-1)?.text)));
+  assert.ok(isUnknownArray(names));
+  const codeMode = names.map(string).sort();
+  assert.deepEqual(codeMode, all);
+  const evidence = record(result);
+  assert.equal(evidence.isError, true);
+  assert.equal(record(evidence.error).message, validationMessage);
+  assert.equal(evidence.outcome, "not_dispatched");
   assert.equal(evidence.dispatched, false);
-  return { direct, codeMode: deferred, outcome: evidence.outcome };
+  return { direct, codeMode, outcome: evidence.outcome };
 }
 
 /** @param {string} stage @param {Fields} api */
@@ -334,7 +328,10 @@ async function roam() {
     context,
   );
   try {
-    const plugins = [plugin, call(testing, "builtInPlugin", "environments")];
+    const plugins = [
+      plugin,
+      ...["environments", "mentions", "prompt"].map((name) => call(testing, "builtInPlugin", name)),
+    ];
     const harness = await call(
       testing,
       "testHarness",

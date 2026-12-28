@@ -150,7 +150,6 @@ export type MacuseDurableToolDefinition<
   readonly executionMode: "parallel" | "sequential";
   readonly replay: "safe" | "unsafe";
   readonly deferred?: true;
-  readonly direct?: true;
   readonly subject?: (args: unknown, outcome?: DurableToolOutcome) => MacuseToolSubject;
   readonly execute: (
     args: unknown,
@@ -174,6 +173,7 @@ export type MacuseDurableExtensionDefinition<
   TSection = MacuseDurableSection,
 > = {
   readonly name: string;
+  readonly namespace?: { readonly name: string; readonly description: string };
   readonly tools: readonly TTool[];
   readonly sections: readonly TSection[];
 };
