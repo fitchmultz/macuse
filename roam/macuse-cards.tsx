@@ -101,8 +101,9 @@ function MacuseArtifactCard({ call }: { readonly call: ItemCall }) {
   const detail = detailOf(call);
   if (detail.image !== undefined) {
     return (
-      <Stack align="stretch" className={styles.panel}>
+      <Stack align="stretch" gap="small" className={styles.panel}>
         <Screenshot detail={detail} />
+        <Notices detail={detail} artifact />
       </Stack>
     );
   }
@@ -154,6 +155,25 @@ function Notice({
   );
 }
 
+function Notices({
+  detail,
+  artifact = false,
+}: {
+  readonly detail: Detail;
+  readonly artifact?: boolean;
+}) {
+  const { t } = useMessages(messages);
+  const recover = recoveryKey(detail);
+  return (
+    <>
+      {recover !== undefined && <Notice error>{t(recover)}</Notice>}
+      {detail.notSent && detail.reason !== "notSent" && <Notice>{t("recoverNotSent")}</Notice>}
+      {!artifact && detail.disconnected && <Notice>{t("disconnected")}</Notice>}
+      {detail.focus !== undefined && <Notice>{t(detail.focus)}</Notice>}
+    </>
+  );
+}
+
 function Step({ item, live }: { readonly item: Detail["items"][number]; readonly live: boolean }) {
   const { t } = useMessages(messages);
   const muted = !item.done && !item.failed && !item.unconfirmed && !item.pending;
@@ -187,12 +207,10 @@ function Step({ item, live }: { readonly item: Detail["items"][number]; readonly
 }
 
 function MacuseDetail({ call }: { readonly call: ToolCall | NestedCall }) {
-  const { t } = useMessages(messages);
   const detail = detailOf(call);
-  const { target, facts, image, items, reason, disconnected, focus, notSent } = detail;
+  const { target, facts, image, items } = detail;
   const context = [target, facts, image?.metadata].filter(Boolean).join(" · ");
   const live = call.status === "running" || call.status === "pending" || call.status === "parked";
-  const recover = recoveryKey(detail);
   return (
     <Stack align="stretch" gap="small" className={styles.panel}>
       {context !== "" && (
@@ -208,10 +226,7 @@ function MacuseDetail({ call }: { readonly call: ToolCall | NestedCall }) {
           ))}
         </Stack>
       )}
-      {recover !== undefined && <Notice error>{t(recover)}</Notice>}
-      {notSent && reason !== "notSent" && <Notice>{t("recoverNotSent")}</Notice>}
-      {disconnected && <Notice>{t("disconnected")}</Notice>}
-      {focus !== undefined && <Notice>{t(focus)}</Notice>}
+      <Notices detail={detail} />
     </Stack>
   );
 }

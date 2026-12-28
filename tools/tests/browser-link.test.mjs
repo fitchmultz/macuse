@@ -535,7 +535,10 @@ nodeTest(
       assert.equal(structuredContent.dispatched, false);
       assert.match(structuredContent.error?.message ?? "", reason);
     };
-    refused(await session.callTool("macuse_act", input), /interactive/u);
+    refused(
+      await session.callTool("macuse_act", input),
+      /^Private code entry requires interactive Pi or Roam with private prompts\. Have the user enter the code directly on the verified site, never in chat\.$/u,
+    );
     const cancel = t.mock.fn(async () => undefined);
     const ask = () => session.callTool("macuse_act", input, { requestCode: cancel });
     const unsupported = ask();

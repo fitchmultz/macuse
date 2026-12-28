@@ -5,6 +5,14 @@ import { resolve } from "node:path";
 import nodeTest from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import {
+  createModels,
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+} from "@earendil-works/pi-ai";
+import * as durable from "@earendil-works/pi-durable";
 import { compile } from "@earendil-works/pi-schema";
 import * as esbuild from "esbuild";
 import {
@@ -486,6 +494,110 @@ nodeTest(
         assert.equal(tool.direct, undefined, `roam ${tool.name} must stay behind codemode`);
       }
     }
+  },
+);
+
+nodeTest("only screenshot tools list confirmed paths within Durable’s subject limit", () => {
+  const extension = createMacuseDurableExtensionWithPrimitives(durable, {
+    platform: "darwin",
+    arch: "arm64",
+    hostId: "subject",
+  });
+  const args = { saveImagePath: "requested.png" };
+  const path = "/tmp/confirmed.png";
+  const details = { macuse: { savedImage: { path: "/tmp/fallback.png" } } };
+  const atLimit = "a".repeat(1024 - JSON.stringify({ savedImagePath: "" }).length);
+  assert.ok(extension.tools);
+  for (const tool of extension.tools) {
+    if (!["macuse_observe", "macuse_act", "macuse_wait"].includes(tool.name)) {
+      assert.equal("subject" in tool, false, tool.name);
+      continue;
+    }
+    assert.ok(typeof tool.subject === "function", tool.name);
+    assert.deepEqual(tool.subject(args), {});
+    assert.deepEqual(tool.subject(args, { structuredOutput: {}, details: undefined }), {});
+    assert.deepEqual(tool.subject(args, { structuredOutput: undefined, details }), {
+      savedImagePath: details.macuse.savedImage.path,
+    });
+    assert.deepEqual(tool.subject(args, { structuredOutput: { savedImage: { path } }, details }), {
+      savedImagePath: path,
+    });
+    /** @param {string | number} value */
+    const subjectFor = (value) =>
+      tool.subject?.(args, {
+        structuredOutput: { savedImage: { path: value } },
+        details: undefined,
+      });
+    assert.deepEqual(subjectFor(atLimit), { savedImagePath: atLimit });
+    for (const invalid of [42, "", "a\0b", `${atLimit}a`, "\\".repeat(512)]) {
+      assert.deepEqual(subjectFor(invalid), {});
+    }
+  }
+});
+
+nodeTest(
+  "Durable retains the saved path on a nested observation without diagnostics",
+  async (t) => {
+    const savedImage = {
+      path: "/tmp/confirmed.png",
+      bytes: 123,
+      sha256: "a".repeat(64),
+      mimeType: "image/png",
+      width: 1,
+      height: 1,
+    };
+    const host = createMacuseDurableHostWithPrimitives(durable, {
+      platform: "darwin",
+      arch: "arm64",
+      hostId: "nested",
+      createSession: () =>
+        createFakeSession((tool) => makeSessionResult(tool, { savedImage })).session,
+    });
+    t.after(() => host.controller.stopAll());
+    /** @type {durable.NestedToolExecutionResult | undefined} */
+    let nested;
+    const registry = durable.createRegistry();
+    registry.install(host.extension);
+    registry.install({
+      name: "fixture",
+      tools: [
+        durable.defineTool({
+          name: "capture",
+          description: "Observe Notes",
+          parameters: { type: "object", properties: {} },
+          async execute(_args, api, context) {
+            nested = await api.executeTool(
+              "macuse_observe",
+              { app: "Notes", saveImagePath: "requested.png" },
+              context,
+            );
+            return {};
+          },
+        }),
+      ],
+    });
+    const faux = fauxProvider();
+    const models = createModels();
+    models.setProvider(faux.provider);
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("capture", {}), { stopReason: "toolUse" }),
+      fauxAssistantMessage("Done"),
+    ]);
+    const context = BACKGROUND_CONTEXT;
+    const harness = await durable.Harness.open(
+      new durable.MemoryStorage(),
+      { models, registry },
+      context,
+    );
+    t.after(() => harness.close(context));
+    const { provider, id: modelId } = faux.getModel();
+    const root = await harness.root(context, { agent: { model: { provider, modelId } } });
+    const submission = await root.submit({ type: "input", content: "Capture Notes" }, context);
+    assert.equal((await submission.wait(context)).status, "done");
+    assert.ok(nested);
+    assert.deepEqual(nested.diagnostics, []);
+    assert.equal(nested.isError, false);
+    assert.deepEqual(nested.subject, { savedImagePath: savedImage.path });
   },
 );
 

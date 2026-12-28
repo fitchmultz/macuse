@@ -27,6 +27,7 @@ import {
 import * as roamWorker from "@earendil-works/pi-roam/v1/worker";
 import { compile } from "@earendil-works/pi-schema";
 import { satisfies } from "semver";
+import { createMacuseDurableExtensionWithPrimitives } from "../../lib/durable/core.mjs";
 import { isObject, isUnknownArray } from "../../lib/guards.mjs";
 import { tools } from "../../lib/tools.mjs";
 import {
@@ -835,21 +836,47 @@ async function verifyWeb(root, evaluate, built, plugin) {
   assert.match(closedHtml, /data-icon="computer"/u);
   assert.match(closedHtml, /Window closed/u);
 
-  const settledHtml = String(
-    renderToStaticMarkup(
-      createElement(ArtifactCard, {
-        call: {
-          name: "macuse_observe",
-          session,
-          status: "done",
-          args: { kind: "object", value: { saveImagePath: "/tmp/req.png", app: "Safari" } },
-          subject: { savedImagePath: "/tmp/settled-shot.png" },
-        },
-      }),
-    ),
-  );
+  const extension = createMacuseDurableExtensionWithPrimitives(roamWorker, {
+    host: "roam",
+    platform: "darwin",
+    arch: "arm64",
+    hostId: "web-fixture",
+  });
+  const tool = extension.tools?.find(({ name }) => name === "macuse_observe");
+  assert.ok(typeof tool?.subject === "function");
+  const args = { saveImagePath: "/tmp/req.png", app: "Safari" };
+  const savedImage = { path: "/tmp/settled-shot.png" };
+  /** @type {Call} */
+  const settled = {
+    name: tool.name,
+    session,
+    status: "done",
+    args: { kind: "object", value: args },
+    subject: tool.subject(args, { structuredOutput: { savedImage }, details: undefined }),
+  };
+  assert.equal(file(settled), savedImage.path);
+  const settledHtml = String(renderToStaticMarkup(createElement(ArtifactCard, { call: settled })));
   assert.match(settledHtml, /data-icon="image"/u);
   assert.match(settledHtml, /data-path-chip="\/tmp\/settled-shot\.png"/u);
+  assert.doesNotMatch(settledHtml, /data-icon="(?:warning|error)"/u);
+
+  /** @param {Args} result @param {Call["status"]} status */
+  const screenshotHtml = (result, status) => {
+    const input = call("macuse_act", args, { savedImage, ...result });
+    const html = String(
+      renderToStaticMarkup(createElement(ArtifactCard, { call: { ...input, status } })),
+    );
+    assert.match(html, /data-path-chip="\/tmp\/settled-shot\.png"/u);
+    return html;
+  };
+  assert.match(screenshotHtml({ userFocusChanged: true }, "done"), /Focus moved on the Mac\./u);
+  assert.match(screenshotHtml({}, "interrupted"), /The request was interrupted\./u);
+  const refusedHtml = screenshotHtml(
+    { error: { code: "focus_required" }, outcome: "not_dispatched" },
+    "error",
+  );
+  assert.match(refusedHtml, /This action needs the app in the foreground\./u);
+  assert.match(refusedHtml, /Macuse didn’t send the action\./u);
 
   const strippedHtml = String(
     renderToStaticMarkup(
