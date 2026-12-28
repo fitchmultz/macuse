@@ -4,7 +4,7 @@ You can use Macuse without Pi. Your client runs a local MCP server on your Mac a
 
 ## Get Macuse
 
-On an Apple Silicon Mac running macOS 14 or later, use the arm64 build of Node.js `24.22.3+` (24.x) or `26.13.1+`. In Terminal, go to the folder where you want to keep Macuse and run:
+On an Apple Silicon Mac running macOS 14 or later, use the arm64 build of Node.js `24.22.3+` (24.x) or `26.13.1+`. CI qualifies Node 26; Node 24 remains within the declared range but is not CI-qualified. In Terminal, go to the folder where you want to keep Macuse and run:
 
 ```bash
 git clone https://github.com/fitchmultz/macuse.git
