@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempDisposableSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -1165,6 +1166,27 @@ export class MacuseSession {
 }
 
 /** @param {string} modules */
+function supportsRoamCli(modules) {
+  const pkg = record(JSON.parse(readFileSync(join(modules, "pi-roam/package.json"), "utf8")));
+  const range =
+    isObject(pkg.engines) && typeof pkg.engines.node === "string" ? pkg.engines.node : "";
+  const match = /^>=\s*(\d+)\.(\d+)\.(\d+)/u.exec(range.trim());
+  if (match === null) {
+    return true;
+  }
+  const current = process.versions.node.split(".").map(Number);
+  const minimum = [Number(match[1]), Number(match[2]), Number(match[3])];
+  for (let i = 0; i < 3; i += 1) {
+    const curPart = current[i] ?? 0;
+    const minPart = minimum[i] ?? 0;
+    if (curPart !== minPart) {
+      return curPart > minPart;
+    }
+  }
+  return true;
+}
+
+/** @param {string} modules */
 async function verifyRoam(modules) {
   // Keep the host's node_modules outside Chord's plugin source region.
   using stage = mkdtempDisposableSync(join(tmpdir(), "macuse-roam-plugin-"));
@@ -1172,16 +1194,18 @@ async function verifyRoam(modules) {
     cpSync(join(repo, part), join(stage.path, part), { recursive: true });
   }
   const root = join(modules, "pi-roam/dist");
-  const cli = join(root, "pi-roam.js");
-  const findings = /** @type {unknown} */ (
-    JSON.parse(
-      execFileSync(process.execPath, [cli, "plugin", "check", repo, "--json"], {
-        cwd: repo,
-        encoding: "utf8",
-      }),
-    )
-  );
-  assert.deepEqual(findings, []);
+  if (supportsRoamCli(modules)) {
+    const cli = join(root, "pi-roam.js");
+    const findings = /** @type {unknown} */ (
+      JSON.parse(
+        execFileSync(process.execPath, [cli, "plugin", "check", repo, "--json"], {
+          cwd: repo,
+          encoding: "utf8",
+        }),
+      )
+    );
+    assert.deepEqual(findings, []);
+  }
   const { KINDS } = await load(join(root, "src/app.js"));
   const { PLUGIN_API } = await load(join(root, "src/install.js"));
   const { HOST_EXPORTS } = await load(join(root, "src/api/v1/testing/host-exports.js"));
