@@ -7,6 +7,8 @@ import { dirname, join } from "node:path";
 import nodeTest from "node:test";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { SessionId } from "@earendil-works/pi-roam/v1";
+import { compile } from "@earendil-works/pi-schema";
 import { isObject, isUnknownArray } from "../../lib/guards.mjs";
 import { tools } from "../../lib/tools.mjs";
 import {
@@ -24,11 +26,15 @@ import {
 /** @typedef {import("@earendil-works/pi-roam/v1").JsonObject} Args */
 /** @typedef {import("@earendil-works/pi-roam/v1/web/transcript").ItemCall} Call */
 
+const offline = compile(SessionId).validate("offline");
+assert.ok(offline.ok);
+const session = offline.value;
+
 /** @param {string} name @param {Args} [args] @param {Args} [result] @returns {Call} */
 function call(name, args = {}, result = {}) {
   return {
     name,
-    session: "offline",
+    session,
     status: "done",
     args: { kind: "object", value: args },
     details: { macuse: result },
@@ -399,7 +405,7 @@ nodeTest(
     // Bare CardCall (StepsView strips details/output) also avoids past tense on errored single actions.
     const bareErroredClick = {
       name: "macuse_act",
-      session: "offline",
+      session,
       status: /** @type {const} */ ("error"),
       args: {
         kind: /** @type {const} */ ("object"),
@@ -412,7 +418,7 @@ nodeTest(
     // Settled codemode scripts recover saved screenshots from subject, and window_absent/window_closed report cleanly.
     const settledSubject = {
       name: "macuse_observe",
-      session: "offline",
+      session,
       status: /** @type {const} */ ("done"),
       args: { kind: /** @type {const} */ ("object"), value: { saveImagePath: "/tmp/req.png" } },
       subject: { savedImagePath: "/tmp/settled.png" },
@@ -700,7 +706,7 @@ async function verifyWeb(root, evaluate, built, plugin) {
       createElement(ArtifactCard, {
         call: {
           name: "macuse_observe",
-          session: "offline",
+          session,
           status: "done",
           args: { kind: "object", value: { saveImagePath: "/tmp/req.png", app: "Safari" } },
           subject: { savedImagePath: "/tmp/settled-shot.png" },
@@ -716,7 +722,7 @@ async function verifyWeb(root, evaluate, built, plugin) {
       createElement(ArtifactCard, {
         call: {
           name: "macuse_observe",
-          session: "offline",
+          session,
           status: "done",
           args: { kind: "cut", text: '{"saveImagePath":"/tmp/s.png"' },
           subject: null,
@@ -1034,21 +1040,7 @@ async function verifyRoam(modules) {
       }),
     )
   );
-  assert.ok(isUnknownArray(findings));
-  // This multi-host package intentionally uses ambient peers and its stricter root tsconfig.
-  for (const entry of findings) {
-    const finding = record(entry);
-    assert.equal(finding.level, "warning");
-    assert.ok(
-      (finding.path === "package.json" &&
-        String(finding.text).startsWith("devDependencies has no @earendil-works/pi-roam:")) ||
-        (finding.path === "tsconfig.json" &&
-          String(finding.text).startsWith(
-            'extend "@earendil-works/pi-roam/tsconfig.plugin.json":',
-          )),
-      JSON.stringify(finding),
-    );
-  }
+  assert.deepEqual(findings, []);
   const { KINDS } = await load(join(root, "src/app.js"));
   const { PLUGIN_API } = await load(join(root, "src/install.js"));
   const { HOST_EXPORTS } = await load(join(root, "src/api/v1/testing/host-exports.js"));

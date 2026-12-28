@@ -720,8 +720,8 @@ async function verifySessionIsolation(modules, opened) {
   const at = record(records(entries.items).at(-1)).id;
   const fork = await call(conversation, "fork", at, { ownership: { kind: "ownerless" } }, context);
   const child = { ...opened, conversation: fork };
-  // The fork inherits the migration, but neither this runtime’s observations nor its recording.
-  await turn(child, "fork-recycled-window", "macuse_act", window42, "wrong_host");
+  // The fork inherits the epoch, but neither the parent’s observations nor its recording.
+  await turn(child, "fork-recycled-window", "macuse_act", window42, "stale_snapshot");
   await enableRecording(child);
   await turn(child, "fork-status", "macuse_record_status", {});
   assert.equal(record(record(opened.observed.get("fork-status")).structuredOutput).active, false);
@@ -739,8 +739,12 @@ async function crossHost(modules, opened) {
   await turn(opened, "inventory-2", "macuse_list", listArgs);
   await act("recycled-window", window42, "wrong_host");
   await act("mismatched-tab", { ...page, browserId: "b1", tabId: "20" }, "wrong_host");
-  await act("recycled-tab", { ...page, tabId: "7" }, "wrong_host");
-  await act("fresh-window", { action, windowId: 99 });
+  await act(
+    "recycled-tab",
+    { browserId: "b1", tabId: "7", action: { type: "page_click", target: { ref: "p1" } } },
+    "wrong_host",
+  );
+  await turn(opened, "fresh-window", "macuse_observe", { windowId: 99 });
   await act("matched-tab", { ...page, browserId: "b1", tabId: "12" });
   const implicit = { ...page, tabId: "12" };
   await act("missing-browser", implicit, "wrong_host");
@@ -762,6 +766,9 @@ async function crossHost(modules, opened) {
 
 /** @param {Opened} opened */
 async function remainingTools(opened) {
+  await turn(opened, "restarted-window", "macuse_act", window42, "stale_snapshot");
+  await turn(opened, "reobserve", "macuse_observe", { windowId: 42 });
+  await turn(opened, "verified-window", "macuse_act", window42);
   await turn(opened, "wait", "macuse_wait", {
     windowId: 42,
     condition: { kind: "window_present" },

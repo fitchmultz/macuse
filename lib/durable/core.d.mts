@@ -1,13 +1,7 @@
 import type {
-  DurableContext,
-  DurableDoc,
-  MacuseDurableExtension,
   MacuseDurableHandle,
   MacuseDurableOptions,
   MacuseDurablePrimitives,
-  MacuseDurableSection,
-  MacuseDurableTool,
-  MacuseLocalityState,
 } from "./types.d.mts";
 
 export type * from "./types.d.mts";
@@ -18,26 +12,29 @@ export const MACUSE_DISPATCH_MEMO_KEY: "macuseDispatch";
 
 export function isDurableHost(value: unknown): value is MacuseDurablePrimitives;
 
-export function createMacuseDurableHostWithPrimitives<
-  TTool = MacuseDurableTool,
-  TSection = MacuseDurableSection,
-  TExtension = MacuseDurableExtension<TTool, TSection>,
-  TContext extends DurableContext = DurableContext,
-  TConversationId = unknown,
-  TDoc = DurableDoc<MacuseLocalityState>,
->(
-  primitives: MacuseDurablePrimitives<TTool, TSection, TExtension, TContext, TConversationId, TDoc>,
-  options?: MacuseDurableOptions,
-): MacuseDurableHandle<TExtension>;
+// Infer the whole host before checking its generic functions. Contextually typing
+// an inline object first loses Durable's Context and branded conversation ID.
+type HostHandle<P> = [P] extends [
+  MacuseDurablePrimitives<
+    infer _Tool,
+    infer _Section,
+    infer Extension,
+    infer Context,
+    infer _ConversationId,
+    infer Doc
+  >,
+]
+  ? MacuseDurableHandle<Extension, Context, Doc>
+  : never;
 
-export function createMacuseDurableExtensionWithPrimitives<
-  TTool = MacuseDurableTool,
-  TSection = MacuseDurableSection,
-  TExtension = MacuseDurableExtension<TTool, TSection>,
-  TContext extends DurableContext = DurableContext,
-  TConversationId = unknown,
-  TDoc = DurableDoc<MacuseLocalityState>,
->(
-  primitives: MacuseDurablePrimitives<TTool, TSection, TExtension, TContext, TConversationId, TDoc>,
+type CheckedPrimitives<P> = [HostHandle<P>] extends [never] ? never : P;
+
+export function createMacuseDurableHostWithPrimitives<P>(
+  primitives: CheckedPrimitives<P>,
   options?: MacuseDurableOptions,
-): TExtension;
+): HostHandle<P>;
+
+export function createMacuseDurableExtensionWithPrimitives<P>(
+  primitives: CheckedPrimitives<P>,
+  options?: MacuseDurableOptions,
+): HostHandle<P>["extension"];

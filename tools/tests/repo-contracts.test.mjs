@@ -495,11 +495,7 @@ nodeTest(
     );
 
     for (const peer of ["@earendil-works/pi-durable", "@earendil-works/pi-roam"]) {
-      assert.equal(
-        typeof pkg.peerDependencies[peer],
-        "string",
-        `package.json peerDependencies must include ${peer}`,
-      );
+      assert.equal(pkg.peerDependencies[peer], "*", `${peer} must accept the host version`);
       const meta = pkg.peerDependenciesMeta[peer];
       assert.ok(
         isRecord(meta) && meta.optional === true,
@@ -510,11 +506,7 @@ nodeTest(
         false,
         `${peer} must not be in dependencies`,
       );
-      assert.equal(
-        Object.hasOwn(pkg.devDependencies, peer),
-        false,
-        `${peer} must not be in devDependencies`,
-      );
+      assert.equal(pkg.devDependencies[peer], "1.12.0", `${peer} must be pinned for type checking`);
     }
 
     const roamManifestPath = resolve(repoRoot, "roam/plugin.json");

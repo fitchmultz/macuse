@@ -1,4 +1,5 @@
 {
+  "extends": "@earendil-works/pi-roam/tsconfig.plugin.json",
   "compilerOptions": {
     "target": "ES2024",
     "lib": ["ES2024", "ESNext.Disposable", "DOM", "DOM.Iterable"],
@@ -17,7 +18,6 @@
     "noCheck": false,
     "allowJs": true,
     "checkJs": true,
-    "skipLibCheck": false,
     "noEmit": true,
     "types": ["node", "chrome"],
     "erasableSyntaxOnly": true,
@@ -32,7 +32,7 @@
     "roam/**/*.ts",
     "roam/**/*.tsx",
     "tools/**/*.mjs",
-    "tools/pi-roam-peer.d.mts",
+    "tools/**/*.ts",
     "scripts/**/*.mjs",
     ".github/scripts/**/*.ts",
     ".github/scripts/**/*.mjs"

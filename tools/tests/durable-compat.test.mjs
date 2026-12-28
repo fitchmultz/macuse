@@ -27,7 +27,7 @@ import {
   promptSnippets,
 } from "../../lib/guidance.mjs";
 import {
-  inspectHostHandleRefs,
+  createRuntimeTargets,
   isLocalExecutionEnv,
   isNativeMacosArm64,
   listRequestsPrompt,
@@ -78,7 +78,11 @@ function createMockPrimitives() {
     defineExtension: (definition) => definition,
     defineTool: (definition) => definition,
     section: (key, render) => ({ key, render }),
-    /** @template {MacuseStoreState | MacuseLocalityState} T @param {DurableDocDefinition<T>} definition */
+    /**
+     * @template {DurableDocDefinition<MacuseStoreState | MacuseLocalityState>} T
+     * @param {T} definition
+     * @returns {{ definition: T; kind: string }}
+     */
     defineDoc: (definition) => {
       if (definition.scope === "conversation") {
         assert.equal(definition.fork, "current");
@@ -674,6 +678,48 @@ nodeTest(
   },
 );
 
+nodeTest("Durable teardown disambiguates conversation IDs shared across stores", async (t) => {
+  const first = createMockDurableStore();
+  const second = createMockDurableStore();
+  const firstApi = first.createApi({ conversationId: 1 });
+  const secondApi = second.createApi({ conversationId: 1 });
+  const sessions = [createFakeSession(), createFakeSession(), createFakeSession()];
+  const pending = [...sessions];
+  const { extension, controller } = createMacuseDurableHostWithPrimitives(createMockPrimitives(), {
+    platform: "darwin",
+    arch: "arm64",
+    createSession: () => {
+      const fake = pending.shift();
+      assert.ok(fake);
+      return fake.session;
+    },
+  });
+  t.after(() => controller.stopAll());
+  const list = requireTool(extension, "macuse_list");
+  const stops = () => sessions.map((session) => session.getStopCount());
+  await list.execute({}, firstApi, {});
+  await list.execute({}, secondApi, {});
+  await assert.rejects(
+    controller.stopConversation(firstApi.conversationId),
+    /ambiguous.*\{ read, context \}.*stopSession\(key\).*activeSessionKeys\(\)/iu,
+  );
+  assert.deepEqual(stops(), [0, 0, 0]);
+  const [firstKey, secondKey] = controller.activeSessionKeys();
+  assert.ok(firstKey && secondKey && firstKey !== secondKey);
+  await controller.stopConversation(firstApi.conversationId, { read: first, context: {} });
+  assert.deepEqual(stops(), [1, 0, 0]);
+  assert.deepEqual(controller.activeSessionKeys(), [secondKey]);
+
+  await list.execute({}, firstApi, {});
+  await controller.stopSession(secondKey);
+  assert.deepEqual(stops(), [1, 1, 0]);
+  assert.deepEqual(controller.activeSessionKeys(), [firstKey]);
+  await controller.stopConversation(firstApi.conversationId);
+  assert.deepEqual(stops(), [1, 1, 1]);
+  assert.deepEqual(controller.activeSessionKeys(), []);
+  await controller.stopConversation(firstApi.conversationId);
+});
+
 nodeTest("a Durable fork inherits target provenance but not the parent’s recording", async (t) => {
   const store = createMockDurableStore();
   const parent = createFakeSession((tool) =>
@@ -787,420 +833,318 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "cross-host migration and same-host restart enforce bound target provenance, recycled-ID safety, and recording disconnect",
-  async (t) => {
-    const primitives = createMockPrimitives();
-    const localEnv = { id: "node:local", cwd: "/tmp" };
-    const click = { type: "click", ref: "e1" };
-    const pageClick = { type: "page_click", target: { ref: "p1" } };
-
-    assert.equal(resolveHostId({ hostId: "mac-host-a" }), "mac-host-a");
-    assert.equal(
-      inspectHostHandleRefs("macuse_act", { tabId: "7", action: pageClick })
-        .omitsBrowserIdOnPageAct,
-      true,
-    );
-
-    await t.test(
-      "Host 1 -> Host 2 enforces bound tuples and zero-deadlock recycled-ID observation",
-      async () => {
-        const store = createMockDurableStore();
-        const fakeHost1 = createFakeSession((tool) => {
-          if (tool === "macuse_observe") {
-            return makeSessionResult("macuse_observe", {
-              snapshotId: "snap-a",
-              window: { windowId: 42, pid: 400, appName: "Notes" },
-              tabId: "7",
-              browserId: "host1-browser",
-            });
-          }
-          return makeSessionResult(tool);
-        });
-        const host1 = createMacuseDurableHostWithPrimitives(primitives, {
-          platform: "darwin",
-          arch: "arm64",
-          hostId: "mac-host-a",
-          createSession: () => fakeHost1.session,
-        });
-
-        const host1Observe = requireTool(host1.extension, "macuse_observe");
-        const observed1 = await host1Observe.execute(
-          { windowId: 42 },
-          store.createApi({ conversationId: "conv-migrate", taskId: "h1-obs", env: localEnv }),
-          {},
-        );
-        assert.equal(observed1.isError, false);
-
-        const persisted = store.read("conv-migrate");
-        assert.ok(persisted !== undefined);
-        assert.equal(persisted.hostId, "mac-host-a");
-        assert.equal(persisted.runtimeId, host1.controller.runtimeId);
-        assert.ok(persisted.currentHostWindowIds.includes(42));
-        assert.ok(persisted.currentHostTabIds.includes("7"));
-
-        let singleBrowserList = false;
-        const fakeHost2 = createFakeSession((tool, input) => {
-          if (tool === "macuse_list") {
-            return makeSessionResult("macuse_list", {
-              windows: [
-                { windowId: 42, pid: 400, appName: "OtherApp" },
-                { windowId: 99, pid: 500, appName: "Safari", browser: { tabs: [{ tabIndex: 1 }] } },
-                {
-                  windowId: 100,
-                  pid: 500,
-                  appName: "Safari",
-                  browser: { tabs: [{ tabIndex: 1 }, { tabIndex: 2 }] },
-                },
-                {
-                  windowId: 101,
-                  pid: 501,
-                  appName: "Brave Browser",
-                  bundleId: "com.brave.Browser",
-                  browser: { tabs: [{ index: 1, tabId: "23" }] },
-                },
-              ],
-              displays: [{ displayId: 1 }],
-              browsers: singleBrowserList
-                ? [{ browserId: "b1", tabs: [{ tabId: "7" }, { tabId: "12" }] }]
-                : [
-                    { browserId: "b1", tabs: [{ tabId: "7" }, { tabId: "12" }] },
-                    { browserId: "b2", tabs: [{ tabId: "20" }] },
-                  ],
-            });
-          }
-          if (tool === "macuse_observe") {
-            if (isRecord(input) && input.displayId !== undefined) {
-              return makeSessionResult("macuse_observe", {
-                displayId: input.displayId,
-                snapshotId: "snap-host2-display",
-              });
-            }
-            return makeSessionResult("macuse_observe", {
-              snapshotId: "snap-host2",
-              window: { windowId: 42, pid: 400, appName: "OtherApp" },
-            });
-          }
-          return makeSessionResult(tool);
-        });
-        const host2 = createMacuseDurableHostWithPrimitives(primitives, {
-          platform: "darwin",
-          arch: "arm64",
-          hostId: "mac-host-b",
-          createSession: () => fakeHost2.session,
-        });
-
-        const host2List = requireTool(host2.extension, "macuse_list");
-        const host2Observe = requireTool(host2.extension, "macuse_observe");
-        const host2Act = requireTool(host2.extension, "macuse_act");
-        let taskCounter = 0;
-        const nextApi = () => {
-          taskCounter += 1;
-          return store.createApi({
-            conversationId: "conv-migrate",
-            taskId: `h2-task-${taskCounter}`,
-            env: localEnv,
-          });
-        };
-
-        // Pre-discovery: all Host 1 handles fail closed pre-dispatch with 0 Host 2 calls.
-        for (const input of [
-          { windowId: 42, action: click },
-          { snapshotId: "snap-a", action: click },
-          { tabId: "7", action: pageClick },
-        ]) {
-          const refused = await host2Act.execute(input, nextApi(), {});
-          assertNotDispatched(refused, "wrong_host");
+for (const hostId of ["mac-a", "mac-b"]) {
+  const code = hostId === "mac-a" ? "stale_snapshot" : "wrong_host";
+  nodeTest(
+    `Durable mac-a to ${hostId}: list permits reads, then verify recycled targets before mutation`,
+    async (t) => {
+      const store = createMockDurableStore();
+      const primitives = createMockPrimitives();
+      const options = { platform: "darwin", arch: "arm64" };
+      const window = { windowId: 42, pid: 400 };
+      const tab = { browserId: "profile", tabId: "7" };
+      const safari = { windowId: 90, tabIndex: 1 };
+      const display = { displayId: 10 };
+      const browsers = [{ browserId: tab.browserId, tabs: [{ tabId: tab.tabId }] }];
+      const first = createFakeSession((tool) => {
+        if (tool === "macuse_record_start") {
+          return makeSessionResult(tool, { active: true });
         }
-        assert.equal(fakeHost2.getCallCount(), 0);
-
-        // Host 2 lists its own targets, including colliding windowId 42 and tabId "7".
-        const listed = await host2List.execute({}, nextApi(), {});
-        assert.equal(listed.isError, false);
-        assert.equal(fakeHost2.getCallCount(), 1);
-        assert.equal(store.read("conv-migrate")?.hostId, "mac-host-b");
-        assert.equal(store.read("conv-migrate")?.migratedFromHostId, "mac-host-a");
-
-        // Post-list (2 linked browsers): recycled windowId 42, stale IDs, omitted browserId (even for fresh tabId "12"),
-        // mismatched (b1, 20), and mismatched Safari (99, 2) ALL remain rejected with 0 extra calls.
-        const callsAfterList = fakeHost2.getCallCount();
-        for (const input of [
-          { windowId: 42, action: click },
-          { windowId: 777, action: click },
-          { snapshotId: "snap-a", action: click },
-          { browserId: "b1", tabId: "20", action: pageClick },
-          { tabId: "999", action: pageClick },
-          { tabId: "7", action: pageClick },
-          { windowId: 99, tabIndex: 2, action: pageClick },
-        ]) {
-          const refused = await host2Act.execute(input, nextApi(), {});
-          assertNotDispatched(refused, "wrong_host");
+        if (tool === "macuse_record_stop") {
+          const failure = makeSessionResult(tool);
+          failure.isError = true;
+          return failure;
         }
-        const multiBrowserOmitted = await host2Act.execute(
-          { tabId: "12", action: pageClick },
-          nextApi(),
-          {},
-        );
-        assertNotDispatched(multiBrowserOmitted, "wrong_host");
-        assert.match(multiBrowserOmitted.structuredOutput?.error?.message ?? "", /browserId/u);
-        for (const type of ["close_tab", "switch_tab", "reload_tab"]) {
-          for (const input of [
-            { windowId: 99, action: { type, tabIndex: 2 } },
-            { windowId: 101, action: { type, tabId: "7" } },
-            { app: "com.brave.Browser", action: { type, tabId: "7" } },
-            { app: "Safari", action: { type, tabIndex: 1 } },
-          ]) {
-            const refused = await host2Act.execute(input, nextApi(), {});
-            assertNotDispatched(refused, "wrong_host");
-            if (input.app !== undefined) {
-              assert.match(
-                refused.structuredOutput?.error?.message ?? "",
-                input.app === "Safari"
-                  ? /Multiple windows.*windowId/u
-                  : /No matching.*macuse_list/u,
-              );
-            }
+        return makeSessionResult(tool, {
+          window: { ...window, appName: "Notes" },
+          snapshotId: "old",
+          browsers,
+          windows: [{ windowId: 777, pid: 888 }],
+          displays: [display],
+        });
+      });
+      const source = createMacuseDurableHost(primitives, {
+        ...options,
+        hostId: "mac-a",
+        createSession: () => first.session,
+      });
+      t.after(() => source.controller.stopAll());
+      let task = 0;
+      const api = () => store.createApi({ conversationId: 1, taskId: String(++task) });
+      assert.equal(resolveHostId({ hostId: "mac-a" }), "mac-a");
+      await requireTool(source.extension, "macuse_observe").execute(window, api(), {});
+      await requireTool(source.extension, "macuse_record_start").execute({}, api(), {});
+      const failed = await requireTool(source.extension, "macuse_record_stop").execute(
+        {},
+        api(),
+        {},
+      );
+      assert.equal(failed.isError, true);
+      assert.equal(store.read(1)?.activeRecordingRuntimeId, source.controller.runtimeId);
+
+      const live = { ...window, appName: "Calculator" };
+      const destination = createFakeSession((tool, input) => {
+        assert.ok(isRecord(input));
+        if (tool === "macuse_list") {
+          if (input.includeWindows === false) {
+            return makeSessionResult(tool, { browsers, apps: [{ pid: 400 }] });
           }
-        }
-        assert.equal(fakeHost2.getCallCount(), callsAfterList);
-
-        // List-only destination targets (fresh windowId 99, explicit (b1, 7), explicit (b1, 12),
-        // and matching Safari (99, 1)) succeed immediately before any macuse_observe.
-        for (const input of [
-          { windowId: 99, action: click },
-          { browserId: "b1", tabId: "7", action: pageClick },
-          { browserId: "b1", tabId: "12", action: pageClick },
-          { windowId: 99, tabIndex: 1, action: pageClick },
-          { windowId: 99, action: { type: "switch_tab", tabIndex: 1 } },
-          { windowId: 101, app: "com.brave.Browser", action: { type: "reload_tab", tabId: "23" } },
-        ]) {
-          const expected = structuredClone(input);
-          const beforeAllowed = fakeHost2.getCallCount();
-          const allowed = await host2Act.execute(input, nextApi(), {});
-          assert.equal(allowed.isError, false);
-          assert.equal(fakeHost2.getCallCount(), beforeAllowed + 1);
-          assert.deepEqual(fakeHost2.getLastDispatched(), { tool: "macuse_act", input: expected });
-        }
-
-        for (const { windowId, ...native } of [
-          { windowId: 101, app: "com.brave.Browser", action: { type: "switch_tab", tabId: "23" } },
-          { windowId: 100, app: "Safari", action: { type: "reload_tab", tabIndex: 2 } },
-        ]) {
-          const expectedNative = structuredClone(native);
-          const switched = await host2Act.execute(native, nextApi(), {});
-          assert.equal(switched.isError, false);
-          assert.deepEqual(native, expectedNative);
-          assert.deepEqual(fakeHost2.getLastDispatched(), {
-            tool: "macuse_act",
-            input: { ...expectedNative, windowId },
+          return makeSessionResult(tool, {
+            browsers,
+            apps: [{ pid: 400 }],
+            displays: [display],
+            windows: [live, { windowId: 90, browser: { tabs: [{ index: 1 }] } }],
           });
         }
-
-        // When only 1 browser is linked on Host 2, omitted browserId succeeds for fresh tabId "12"
-        // while colliding source-host tabId "7" remains rejected.
-        singleBrowserList = true;
-        const singleListed = await host2List.execute({}, nextApi(), {});
-        assert.equal(singleListed.isError, false);
-        const beforeCollidingOmitted = fakeHost2.getCallCount();
-        const collidingOmitted = await host2Act.execute(
-          { tabId: "7", action: pageClick },
-          nextApi(),
-          {},
-        );
-        assertNotDispatched(collidingOmitted, "wrong_host");
-        assert.equal(fakeHost2.getCallCount(), beforeCollidingOmitted);
-        const beforeFreshOmitted = fakeHost2.getCallCount();
-        const freshOmittedInput = { tabId: "12", action: pageClick };
-        const expectedFreshOmitted = structuredClone(freshOmittedInput);
-        const freshOmitted = await host2Act.execute(freshOmittedInput, nextApi(), {});
-        assert.equal(freshOmitted.isError, false);
-        assert.equal(fakeHost2.getCallCount(), beforeFreshOmitted + 1);
-        assert.deepEqual(freshOmittedInput, expectedFreshOmitted);
-        assert.deepEqual(fakeHost2.getLastDispatched(), {
-          tool: "macuse_act",
-          input: { ...expectedFreshOmitted, browserId: "b1" },
-        });
-
-        const openAndRead = {
-          actions: [{ type: "page_open", url: "https://example.org/" }, { type: "page_read" }],
-        };
-        const expectedOpenAndRead = structuredClone(openAndRead);
-        const opened = await host2Act.execute(openAndRead, nextApi(), {});
-        assert.equal(opened.isError, false);
-        assert.deepEqual(openAndRead, expectedOpenAndRead);
-        assert.deepEqual(fakeHost2.getLastDispatched(), {
-          tool: "macuse_act",
-          input: { ...expectedOpenAndRead, browserId: "b1" },
-        });
-
-        // Zero deadlock: read-only observe of recycled windowId 42 recovers window-42 actions before any display observe.
-        const beforeObserveWindow = fakeHost2.getCallCount();
-        const observeWindowInput = { windowId: 42 };
-        const expectedObserveWindow = structuredClone(observeWindowInput);
-        const observedWindow = await host2Observe.execute(observeWindowInput, nextApi(), {});
-        assert.equal(observedWindow.isError, false);
-        assert.equal(fakeHost2.getCallCount(), beforeObserveWindow + 1);
-        assert.deepEqual(fakeHost2.getLastDispatched(), {
-          tool: "macuse_observe",
-          input: expectedObserveWindow,
-        });
-
-        for (const input of [
-          { snapshotId: "snap-host2", windowId: 42, action: click },
-          { windowId: 42, action: click },
-        ]) {
-          const expected = structuredClone(input);
-          const beforeWindowAct = fakeHost2.getCallCount();
-          const allowedWindowAct = await host2Act.execute(input, nextApi(), {});
-          assert.equal(allowedWindowAct.isError, false);
-          assert.equal(fakeHost2.getCallCount(), beforeWindowAct + 1);
-          assert.deepEqual(fakeHost2.getLastDispatched(), { tool: "macuse_act", input: expected });
+        if (tool === "macuse_observe") {
+          return makeSessionResult(
+            tool,
+            input.displayId === undefined
+              ? { window: live, snapshotId: "new" }
+              : { screenshot: { width: 100 } },
+          );
         }
+        if (tool === "macuse_wait") {
+          return makeSessionResult(tool, { observation: { window: live, snapshotId: "wait" } });
+        }
+        if (input.observeAfter === true) {
+          return makeSessionResult(tool, {
+            observationAfter: { window: live, snapshotId: "after" },
+          });
+        }
+        if (isRecord(input.action) && String(input.action.type).startsWith("page_")) {
+          return makeSessionResult(tool, {
+            ...(input.windowId === undefined ? tab : safari),
+            steps: [{ type: input.action.type, status: "ok" }],
+          });
+        }
+        return makeSessionResult(tool);
+      });
+      const { extension, controller } = createMacuseDurableHost(primitives, {
+        ...options,
+        hostId,
+        createSession: () => destination.session,
+      });
+      t.after(() => controller.stopAll());
+      assert.notEqual(controller.runtimeId, source.controller.runtimeId);
+      const status = await requireTool(extension, "macuse_record_status").execute({}, api(), {});
+      assert.equal(status.structuredOutput?.stopReason, "disconnect");
+      assert.equal(destination.getCallCount(), 0);
 
-        // Observing destination displayId 1 succeeds independently and unlocks display actions.
-        const beforeObserveDisplay = fakeHost2.getCallCount();
-        const observeDisplayInput = { displayId: 1 };
-        const expectedObserveDisplay = structuredClone(observeDisplayInput);
-        const observedDisplay = await host2Observe.execute(observeDisplayInput, nextApi(), {});
-        assert.equal(observedDisplay.isError, false);
-        assert.equal(fakeHost2.getCallCount(), beforeObserveDisplay + 1);
-        assert.deepEqual(fakeHost2.getLastDispatched(), {
-          tool: "macuse_observe",
-          input: expectedObserveDisplay,
-        });
+      /** @param {string} tool @param {Record<string,unknown>} args @param {string} [error] */
+      const call = async (tool, args, error) => {
+        const count = destination.getCallCount();
+        const result = await requireTool(extension, tool).execute(args, api(), {});
+        if (error === undefined) {
+          assert.equal(
+            result.isError,
+            false,
+            JSON.stringify({ tool, args, error: result.structuredOutput?.error }),
+          );
+          assert.equal(destination.getCallCount(), count + 1);
+        } else {
+          assertNotDispatched(result, error);
+          assert.equal(destination.getCallCount(), count);
+        }
+      };
+      /** @param {Record<string,unknown>} args @param {string} [error] */
+      const act = (args, error) => call("macuse_act", args, error);
+      const action = { type: "click", x: 1, y: 2 };
+      const pageClick = { type: "page_click", target: { ref: "p1" } };
+      const read = { type: "page_read" };
+      const open = { type: "page_open", url: "https://example.org/" };
+      const wait = { condition: { kind: "window_present" } };
+      const windowTarget = { windowId: 42 };
+      const pid = { pid: 400 };
+      const targets = [windowTarget, pid, display];
+      for (const target of targets) {
+        await call("macuse_observe", target, code);
+        await act({ ...target, action }, code);
+      }
+      for (const target of [tab, safari]) {
+        await act({ ...target, action: read }, code);
+      }
+      await act({ browserId: "profile", action: open }, code);
+      await act({ windowId: 42, snapshotId: "old", action }, "stale_snapshot");
+      await call("macuse_list", { includeWindows: false, includeBrowserTabs: true });
+      for (const target of targets) {
+        await call("macuse_observe", target, code);
+      }
+      await act({ ...tab, action: { type: "page_wait", text: "ready" } });
+      await act({ ...tab, action: pageClick }, code);
+      await call("macuse_list", { includeBrowserTabs: true, includeDisplays: true });
+      assert.deepEqual(store.read(1), {
+        hostId,
+        runtimeId: controller.runtimeId,
+        activeRecordingHostId: null,
+        activeRecordingRuntimeId: null,
+        activeRecordingSessionId: null,
+        activeRecordingConversationId: null,
+      });
+      await call("macuse_wait", { ...windowTarget, ...wait });
+      for (const target of targets) {
+        await act({ ...target, action }, code);
+      }
+      await act({ ...windowTarget, action: { type: "read_value", ref: "e1" } });
+      await act({ ...windowTarget, action }, code);
+      await act({ snapshotId: "old", action }, "stale_snapshot");
+      await call("macuse_observe", pid);
+      await act({ ...pid, action });
+      await call("macuse_observe", windowTarget);
+      await act({ ...windowTarget, action });
+      await call("macuse_observe", display);
+      await act({ ...display, action });
+      await act({ snapshotId: "wait", action, observeAfter: true });
+      for (const snapshotId of ["after", "new"]) {
+        await act({ snapshotId, action });
+      }
+      await act({ snapshotId: "old", action }, "stale_snapshot");
+      for (const target of [tab, safari]) {
+        await act({ ...target, action: pageClick }, code);
+        await act({ ...target, action: read });
+        await act({ ...target, action: pageClick });
+      }
+      await act({ ...tab, action: { type: "page_close" } });
+      await act({ ...tab, action: read }, code);
+      await act({ browserId: "profile", action: open });
+      await act({ ...tab, action: pageClick });
+      await act({ browserId: "other", action: open }, code);
+      await act({ ...safari, tabIndex: 2, action: read }, code);
+      await act({ windowId: 777, action }, code);
+      await call("macuse_wait", { pid: 888, ...wait }, code);
+      await act({ windowId: 42, action: { type: "drag", toWindowId: 777 } }, code);
+      await act({ windowId: 42, action: { type: "drag", toSnapshotId: "old" } }, "stale_snapshot");
+      await call(
+        "macuse_wait",
+        { condition: { kind: "anyOf", conditions: [{ snapshotId: "old" }] } },
+        "stale_snapshot",
+      );
+    },
+  );
+}
 
-        const beforeDisplayAct = fakeHost2.getCallCount();
-        const displayActInput = { displayId: 1, action: { type: "click", x: 10, y: 20 } };
-        const expectedDisplayAct = structuredClone(displayActInput);
-        const allowedDisplayAct = await host2Act.execute(displayActInput, nextApi(), {});
-        assert.equal(allowedDisplayAct.isError, false);
-        assert.equal(fakeHost2.getCallCount(), beforeDisplayAct + 1);
-        assert.deepEqual(fakeHost2.getLastDispatched(), {
-          tool: "macuse_act",
-          input: expectedDisplayAct,
-        });
-
-        await host1.controller.stopAll();
-        await host2.controller.stopAll();
+nodeTest("a parallel pre-commit read cannot discard fresh destination handles", async (t) => {
+  const store = createMockDurableStore();
+  const options = { platform: "darwin", arch: "arm64" };
+  const api = store.createApi({ conversationId: 1 });
+  const source = createMacuseDurableHost(createMockPrimitives(), {
+    ...options,
+    hostId: "mac-a",
+    createSession: () => createFakeSession().session,
+  });
+  t.after(() => source.controller.stopAll());
+  await requireTool(source.extension, "macuse_list").execute({}, api, {});
+  const destination = createMacuseDurableHost(createMockPrimitives(), {
+    ...options,
+    hostId: "mac-b",
+    createSession: () =>
+      createFakeSession((tool) => makeSessionResult(tool, { windows: [{ windowId: 42 }] })).session,
+  });
+  t.after(() => destination.controller.stopAll());
+  const beforeCommit = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const list = requireTool(destination.extension, "macuse_list");
+  const listing = list.execute(
+    {},
+    {
+      ...api,
+      commit: async (change) => {
+        beforeCommit.resolve(undefined);
+        await resume.promise;
+        return store.commit(change);
       },
-    );
+    },
+    {},
+  );
+  await beforeCommit.promise;
+  const observe = requireTool(destination.extension, "macuse_observe");
+  const result = await observe.execute({ windowId: 42 }, api, {});
+  resume.resolve(undefined);
+  await listing;
+  assert.equal(result.isError, false);
+});
 
-    await t.test(
-      "same-host restart refuses stale snapshotId and reports disconnected recording",
-      async () => {
-        const store = createMockDurableStore();
-        const fakeR1 = createFakeSession((tool) => {
-          if (tool === "macuse_record_start") {
-            return makeSessionResult("macuse_record_start", { active: true, state: "active" });
-          }
-          return makeSessionResult(tool, { snapshotId: "snap-r1" });
-        });
-        const hostR1 = createMacuseDurableHostWithPrimitives(primitives, {
-          platform: "darwin",
-          arch: "arm64",
-          hostId: "mac-same-restart",
-          createSession: () => fakeR1.session,
-        });
+nodeTest("Durable retains only the latest 64 AX snapshots and clears them on reset", async (t) => {
+  const store = createMockDurableStore();
+  let minted = 0;
+  const fake = createFakeSession((tool) =>
+    makeSessionResult(tool, tool === "macuse_observe" ? { snapshotId: `s${++minted}` } : {}),
+  );
+  const { extension, controller } = createMacuseDurableHostWithPrimitives(createMockPrimitives(), {
+    platform: "darwin",
+    arch: "arm64",
+    createSession: () => fake.session,
+  });
+  t.after(() => controller.stopAll());
+  let task = 0;
+  const api = () => store.createApi({ conversationId: 1, taskId: String(++task) });
+  const observe = requireTool(extension, "macuse_observe");
+  const act = requireTool(extension, "macuse_act");
+  /** @param {string} snapshotId */
+  const click = (snapshotId) =>
+    act.execute({ snapshotId, action: { type: "click", ref: "e1" } }, api(), {});
+  for (let i = 0; i < 65; i += 1) {
+    assert.equal((await observe.execute({}, api(), {})).isError, false);
+  }
+  assertNotDispatched(await click("s1"), "stale_snapshot");
+  assert.equal(fake.getCallCount(), 65);
+  assert.equal((await click("s2")).isError, false);
+  assert.equal((await click("s65")).isError, false);
+  const reset = requireTool(extension, "macuse_reset");
+  assert.equal((await reset.execute({}, api(), {})).isError, false);
+  assertNotDispatched(await click("s65"), "stale_snapshot");
+});
 
-        const r1Observe = requireTool(hostR1.extension, "macuse_observe");
-        const r1Start = requireTool(hostR1.extension, "macuse_record_start");
-        await r1Observe.execute(
-          { windowId: 10 },
-          store.createApi({ conversationId: "conv-restart", taskId: "r1-obs", env: localEnv }),
-          {},
-        );
-        await r1Start.execute(
-          {},
-          store.createApi({ conversationId: "conv-restart", taskId: "r1-rec", env: localEnv }),
-          {},
-        );
-        assert.equal(
-          store.read("conv-restart")?.activeRecordingRuntimeId,
-          hostR1.controller.runtimeId,
-        );
-
-        // New runtime instance on the SAME hostId.
-        const window = { windowId: 10 };
-        const fakeR2 = createFakeSession((tool, input) => {
-          if (tool === "macuse_list") {
-            return makeSessionResult(tool, { windows: [window] });
-          }
-          if (tool === "macuse_wait") {
-            return makeSessionResult(tool, {
-              matched: true,
-              observation: { window, snapshotId: "r2-wait" },
-            });
-          }
-          if (isRecord(input) && input.observeAfter === true) {
-            return makeSessionResult(tool, {
-              observationAfter: { window, snapshotId: "r2-after" },
-            });
-          }
-          return makeSessionResult(tool);
-        });
-        const hostR2 = createMacuseDurableHostWithPrimitives(primitives, {
-          platform: "darwin",
-          arch: "arm64",
-          hostId: "mac-same-restart",
-          createSession: () => fakeR2.session,
-        });
-        assert.notEqual(hostR2.controller.runtimeId, hostR1.controller.runtimeId);
-
-        const r2Act = requireTool(hostR2.extension, "macuse_act");
-        const r2Status = requireTool(hostR2.extension, "macuse_record_status");
-
-        const staleSnap = await r2Act.execute(
-          { snapshotId: "snap-r1", action: click },
-          store.createApi({ conversationId: "conv-restart", taskId: "r2-act", env: localEnv }),
-          {},
-        );
-        assertNotDispatched(staleSnap, "stale_snapshot");
-        assert.equal(fakeR2.getCallCount(), 0);
-
-        const disconnected = await r2Status.execute(
-          {},
-          store.createApi({ conversationId: "conv-restart", taskId: "r2-status", env: localEnv }),
-          {},
-        );
-        const disconnectedOutput = disconnected.structuredOutput;
-        assert.ok(disconnectedOutput !== undefined);
-        assert.equal(disconnected.isError, false);
-        assert.equal(disconnectedOutput.active, false);
-        assert.equal(disconnectedOutput.stopReason, "disconnect");
-        assert.equal(fakeR2.getCallCount(), 0);
-
-        /** @param {string} taskId */
-        const api = (taskId) =>
-          store.createApi({ conversationId: "conv-restart", taskId, env: localEnv });
-        const list = requireTool(hostR2.extension, "macuse_list");
-        const wait = requireTool(hostR2.extension, "macuse_wait");
-        assert.equal((await list.execute({}, api("r2-list"), {})).isError, false);
-        const waited = await wait.execute(
-          { ...window, condition: { kind: "window_present" } },
-          api("r2-wait"),
-          {},
-        );
-        assert.equal(waited.isError, false);
-        const acted = await r2Act.execute(
-          { ...window, snapshotId: "r2-wait", action: click, observeAfter: true },
-          api("r2-observe-after"),
-          {},
-        );
-        assert.equal(acted.isError, false);
-        const next = await r2Act.execute(
-          { ...window, snapshotId: "r2-after", action: click },
-          api("r2-next"),
-          {},
-        );
-        assert.equal(next.isError, false);
-        assert.equal(fakeR2.getCallCount(), 4);
-
-        await hostR1.controller.stopAll();
-        await hostR2.controller.stopAll();
-      },
-    );
-  },
-);
+nodeTest("closing a Safari tab invalidates shifted indices only in its window", () => {
+  const tracker = createRuntimeTargets("restarted");
+  const read = { type: "page_read" };
+  const click = { type: "page_click", target: { ref: "p1" } };
+  assert.ok("code" in tracker.checkCall("macuse_act", { action: click }));
+  for (const windowId of [7, 8]) {
+    for (const tabIndex of [1, 2, 3]) {
+      tracker.recordResult({ tool: "macuse_act", windowId, tabIndex, steps: [read] });
+    }
+  }
+  tracker.recordResult({
+    tool: "macuse_act",
+    windowId: 7,
+    tabIndex: 2,
+    steps: [{ type: "page_close", status: "ok" }],
+  });
+  for (const action of [read, click]) {
+    for (const windowId of [7, 8]) {
+      for (const tabIndex of [1, 2, 3]) {
+        const checked = tracker.checkCall("macuse_act", { windowId, tabIndex, action });
+        assert.equal("args" in checked, windowId === 8 || tabIndex < 2);
+      }
+    }
+  }
+  assert.ok("code" in tracker.checkCall("macuse_observe", { windowId: 7 }));
+  assert.ok(
+    "args" in tracker.checkCall("macuse_act", { windowId: 7, action: { ...read, tabIndex: 1 } }),
+  );
+  assert.ok(
+    "code" in tracker.checkCall("macuse_act", { windowId: 7, action: { ...read, tabIndex: 2 } }),
+  );
+  tracker.recordResult({ tool: "macuse_list", windows: [{ windowId: 7 }, { windowId: 8 }] });
+  assert.ok("code" in tracker.checkCall("macuse_act", { windowId: 7, action: click }));
+  const open = { type: "page_open", url: "https://example.org/" };
+  assert.ok("args" in tracker.checkCall("macuse_act", { actions: [open, click] }));
+  assert.ok(
+    "code" in tracker.checkCall("macuse_act", { actions: [open, { ...click, windowId: 7 }] }),
+  );
+  tracker.recordResult({ tool: "macuse_observe", window: { windowId: 8 } });
+  assert.ok("args" in tracker.checkCall("macuse_act", { windowId: 8, action: click }));
+  const actions = [
+    { type: "read_text", windowId: 7 },
+    { type: "click", windowId: 8 },
+  ];
+  assert.ok("args" in tracker.checkCall("macuse_act", { actions }));
+  assert.ok(
+    "code" in
+      tracker.checkCall("macuse_act", { actions: [...actions, { type: "click", windowId: 7 }] }),
+  );
+});
 
 nodeTest(
   "prompt section, requestCode pass-through, and strict outputSchema validation hold across all result shapes",
@@ -1417,7 +1361,7 @@ nodeTest(
       const draft = await tx.doc(
         {
           kind: MACUSE_LOCALITY_DOC_KIND,
-          definition: /** @type {DurableDocDefinition<MacuseLocalityState>} */ ({
+          definition: /** @satisfies {DurableDocDefinition<MacuseLocalityState>} */ ({
             kind: MACUSE_LOCALITY_DOC_KIND,
             version: 1,
             scope: "conversation",

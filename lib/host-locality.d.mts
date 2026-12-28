@@ -8,92 +8,36 @@ export function validateLocalCwd(
   cwd: unknown,
 ): { readonly ok: true; readonly cwd: string } | { readonly ok: false; readonly message: string };
 
-export type HostHandleRefs = {
-  isPageBatch: boolean;
-  snapshotIds: string[];
-  windowSelectors: {
-    windowId: number;
-    pid?: number;
-    app?: string;
-    windowTitle?: string;
-    snapshotId?: string;
-    hasSnapshotId: boolean;
-  }[];
-  pids: number[];
-  pidSelectors: { pid: number; snapshotId?: string; hasSnapshotId: boolean }[];
-  displayIds: number[];
-  linkedPageSelectors: {
-    browserId?: string;
-    tabId?: string;
-    isPageOpen: boolean;
-    isReadOnlyPageStep: boolean;
-  }[];
-  windowPageSelectors: {
-    windowId: number;
-    tabId?: string;
-    tabIndex?: number;
-    snapshotId?: string;
-    isReadOnlyPageStep: boolean;
-  }[];
-  nativeTabSelectors: {
-    app?: string;
-    pid?: number;
-    snapshotId?: string;
-    tabId?: string;
-    tabIndex?: number;
-  }[];
+export const SNAPSHOT_RETENTION_LIMIT: 64;
+export function addBoundedSnapshot(snapshots: Set<string>, id: string): void;
+export function extractMintedSnapshotIds(result: unknown): string[];
+export function extractSnapshotIds(args: unknown): string[];
+export function compactHostProvenance(
+  runtime: { hostId: string; runtimeId: string },
+  toolCallId: string,
+  isError: boolean,
+): { hostId: string; runtimeId: string; toolCallId: string; isError: boolean };
+
+export type TargetCheck<T> =
+  | { args: T }
+  | { code: "wrong_host" | "stale_snapshot"; message: string };
+
+export type RuntimeTargets = {
+  readonly recordResult: (result: Record<string, unknown>) => void;
+  readonly checkCall: <T>(tool: string, args: T) => TargetCheck<T>;
 };
 
-export function extractHostHandleRefs(tool: string, params: unknown): HostHandleRefs;
-export function inspectHostHandleRefs(
+export function targetMetadata(
+  result: Record<string, unknown>,
+  args: unknown,
+): Record<string, unknown>;
+export function checkRuntimeCall<T>(
+  state: { liveSnapshots: Set<string>; observedTargets?: RuntimeTargets | undefined },
   tool: string,
-  params: unknown,
-): {
-  readonly hasSnapshotRef: boolean;
-  readonly hasHostNumericRef: boolean;
-  readonly omitsBrowserIdOnPageAct: boolean;
-};
-
-export type VerifiedHostTarget = {
-  readonly ok: true;
-  readonly resolvedBrowserId?: string;
-  readonly resolvedWindowId?: number;
-};
-
-export type ObservedHostTargets = {
-  invalidateClosedTabs: (structuredContent: unknown) => void;
-  recordResult: (
-    structuredContent: unknown,
-    options?: {
-      isObserve?: boolean;
-      fromObserve?: boolean;
-      fromReadOnlyPageAct?: boolean;
-      createdLinkedTab?: boolean;
-    },
-  ) => void;
-  hasProvenanceFor: (
-    refs: HostHandleRefs,
-    options?: { isObserve?: boolean },
-  ) => VerifiedHostTarget | { readonly ok: false; readonly reason: string };
-};
-
-export type HostNumericIds = {
-  windowIds: number[];
-  pids: number[];
-  displayIds: number[];
-  tabIds: string[];
-  browserIds: string[];
-};
-export function observedHostNumericIds(structuredContent: unknown): HostNumericIds;
-export function extractMintedSnapshotIds(structuredContent: unknown): string[];
-export function extractUsedIds(tool: string, args: unknown): HostNumericIds;
-export function compactHostProvenance(structuredContent: unknown): Record<string, unknown>;
-export type HostTargetOptions = {
-  priorHostNumericIds?: { [K in keyof HostNumericIds]?: Iterable<HostNumericIds[K][number]> };
-  priorHostBrowserIds?: Iterable<string>;
-  priorHostTabIds?: Iterable<string>;
-  priorHostIdsOverflowed?: boolean;
-};
-export function createObservedHostTargets(options?: HostTargetOptions): ObservedHostTargets;
-export function pinVerifiedTarget<T>(args: T, target: VerifiedHostTarget | undefined): T;
+  args: T,
+): TargetCheck<T>;
+export function createRuntimeTargets(
+  reason: "migrated" | "restarted",
+  fromHostId?: string | null,
+): RuntimeTargets;
 export function listRequestsPrompt(params: unknown): boolean;

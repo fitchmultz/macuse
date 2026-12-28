@@ -16,27 +16,10 @@ export type MacuseStoreState = { storeId: string | null };
 export type MacuseLocalityState = {
   hostId: string | null;
   runtimeId: string | null;
-  envId: string | null;
-  observedOnRuntimeId: string | null;
   activeRecordingRuntimeId: string | null;
   activeRecordingSessionId: string | null;
   activeRecordingConversationId: string | null;
   activeRecordingHostId: string | null;
-  migratedFromHostId: string | null;
-  migratedFromRuntimeId: string | null;
-  hostTransitionCount: number;
-  priorHostWindowIds: number[];
-  priorHostPids: number[];
-  priorHostDisplayIds: number[];
-  priorHostTabIds: string[];
-  priorHostBrowserIds: string[];
-  priorHostIdsOverflowed: boolean;
-  currentHostWindowIds: number[];
-  currentHostPids: number[];
-  currentHostDisplayIds: number[];
-  currentHostTabIds: string[];
-  currentHostBrowserIds: string[];
-  currentHostIdsOverflowed: boolean;
 };
 
 export type DurableDocDefinition<T extends JsonObject = JsonObject> = {
@@ -59,35 +42,55 @@ export type DurableDoc<T extends JsonObject = JsonObject> = {
   readonly kind?: string;
 };
 
-export type DurableTx<TConversationId = unknown, TDoc = DurableDoc<MacuseLocalityState>> = {
+// Durable's overloaded readers distinguish singleton tokens by their definition.
+// Do not infer the host's common token or conversation ID from the last (task-family) overload.
+type SingletonToken<TDoc, T extends JsonObject, Scope> = NoInfer<TDoc> & {
+  readonly definition: Omit<DurableDocDefinition<T>, "checkpointWhen" | "scope"> &
+    Scope & {
+      readonly checkpointWhen: (...args: never[]) => boolean;
+    };
+};
+
+export type StoreToken<TDoc> = SingletonToken<
+  TDoc,
+  MacuseStoreState,
+  { readonly scope: "session" }
+>;
+export type LocalityToken<TDoc> = SingletonToken<
+  TDoc,
+  MacuseLocalityState,
+  { readonly scope: "conversation" } & (
+    | { readonly history: "latest"; readonly fork: "current" | "initial" }
+    | { readonly history: "rewindable"; readonly fork: "current" | "initial" | "asOf" }
+  )
+>;
+
+export type DurableTx<TConversationId = unknown, TDoc = DurableDoc> = {
   readonly doc: {
-    (token: DurableDoc<MacuseStoreState>): Promise<MacuseStoreState>;
-    (token: TDoc, id: TConversationId): Promise<MacuseLocalityState>;
+    (token: StoreToken<TDoc>): Promise<MacuseStoreState>;
+    (token: LocalityToken<TDoc>, id: NoInfer<TConversationId>): Promise<MacuseLocalityState>;
   };
 };
 
 export type DurableToolExecutionApi<
   TContext extends DurableContext = DurableContext,
   TConversationId = unknown,
-  TDoc = DurableDoc<MacuseLocalityState>,
+  TDoc = DurableDoc,
 > = {
   readonly conversationId: TConversationId;
   readonly taskId?: unknown;
   readonly callId?: string | undefined;
   readonly env?: DurableExecutionEnv | undefined;
   readonly snapshot?: {
+    (token: StoreToken<TDoc>, context: TContext): Promise<Readonly<MacuseStoreState> | undefined>;
     (
-      token: DurableDoc<MacuseStoreState>,
-      context: TContext,
-    ): Promise<Readonly<MacuseStoreState> | undefined>;
-    (
-      token: TDoc,
-      id: TConversationId,
+      token: LocalityToken<TDoc>,
+      id: NoInfer<TConversationId>,
       context: TContext,
     ): Promise<Readonly<MacuseLocalityState> | undefined>;
   };
   readonly commit?: <T>(
-    change: (tx: DurableTx<TConversationId, TDoc>) => T | Promise<T>,
+    change: (tx: DurableTx<NoInfer<TConversationId>, TDoc>) => T | Promise<T>,
     context: TContext,
   ) => Promise<T>;
   readonly memo?: <T extends JsonValue>(key: string, value: T, context: TContext) => Promise<T>;
@@ -104,21 +107,30 @@ export type DurableToolExecutionResult = {
   readonly details?: DurableToolDetails;
 };
 
-export type DurablePromptInput<TContext extends DurableContext = DurableContext> = {
+export type DurableDocumentReader<
+  TContext extends DurableContext | undefined = DurableContext,
+  TDoc = DurableDoc,
+> = {
+  readonly snapshot: (
+    token: StoreToken<TDoc>,
+    context: TContext,
+  ) => Promise<Readonly<MacuseStoreState> | undefined>;
+};
+
+export type DurablePromptInput<
+  TContext extends DurableContext = DurableContext,
+  TDoc = DurableDoc,
+> = {
   readonly env?: DurableExecutionEnv | undefined;
   readonly conversationId?: unknown;
-  readonly read?: {
-    readonly snapshot: (
-      token: DurableDoc<MacuseStoreState>,
-      context: TContext,
-    ) => Promise<Readonly<MacuseStoreState> | undefined>;
-  };
+  readonly read?: DurableDocumentReader<TContext, TDoc>;
 };
 
 export type MacuseDurableToolDefinition<
   TContext extends DurableContext = DurableContext,
   TConversationId = unknown,
-  TDoc = DurableDoc<MacuseLocalityState>,
+  TDoc = DurableDoc,
+  TResult = DurableToolExecutionResult,
 > = {
   readonly name: ToolSpec["name"];
   readonly description: string;
@@ -136,7 +148,7 @@ export type MacuseDurableToolDefinition<
     args: unknown,
     api: DurableToolExecutionApi<TContext, TConversationId, TDoc>,
     context: TContext,
-  ) => Promise<DurableToolExecutionResult>;
+  ) => Promise<TResult>;
 };
 
 export type MacuseDurableTool = MacuseDurableToolDefinition;
@@ -169,24 +181,35 @@ export type MacuseDurablePrimitives<
   TExtension = MacuseDurableExtension<TTool, TSection>,
   TContext extends DurableContext = DurableContext,
   TConversationId = unknown,
-  TDoc = DurableDoc<MacuseLocalityState>,
+  TDoc = DurableDoc,
 > = {
   readonly defineExtension: (
     definition: MacuseDurableExtensionDefinition<TTool, TSection>,
   ) => TExtension;
+  // Registration only needs the common result fields. Durable and Pi disagree
+  // on readonly JSON arrays in the optional program and UI channels.
   readonly defineTool: (
-    definition: MacuseDurableToolDefinition<TContext, TConversationId, TDoc>,
+    definition: MacuseDurableToolDefinition<
+      TContext,
+      TConversationId,
+      TDoc,
+      Pick<DurableToolExecutionResult, "output" | "isError">
+    >,
   ) => TTool;
   readonly section: (
     key: string,
     render: (
-      input: DurablePromptInput<TContext>,
+      input: DurablePromptInput<TContext, TDoc>,
       context: TContext,
     ) => string | undefined | Promise<string | undefined>,
   ) => TSection;
   readonly defineDoc?: {
-    (definition: DurableDocDefinition<MacuseStoreState>): DurableDoc<MacuseStoreState>;
-    (definition: DurableDocDefinition<MacuseLocalityState>): TDoc;
+    (
+      definition: DurableDocDefinition<MacuseStoreState> & { readonly scope: "session" },
+    ): StoreToken<TDoc>;
+    (
+      definition: DurableDocDefinition<MacuseLocalityState> & { readonly scope: "conversation" },
+    ): LocalityToken<TDoc>;
   };
 };
 
@@ -215,15 +238,31 @@ export type MacuseDurableOptions = {
     | undefined;
 };
 
-export type MacuseDurableController = {
+export type MacuseSessionKey = string & { readonly __brand: "MacuseSessionKey" };
+
+export type MacuseDurableController<
+  TContext extends DurableContext = DurableContext,
+  TDoc = DurableDoc,
+> = {
   readonly hostId: string;
   readonly runtimeId: string;
   readonly activeConversationIds: () => string[];
-  readonly stopConversation: (conversationId: unknown) => Promise<void>;
+  readonly activeSessionKeys: () => MacuseSessionKey[];
+  readonly stopSession: (sessionKey: MacuseSessionKey) => Promise<void>;
+  readonly stopConversation: (
+    conversationId: unknown,
+    options?:
+      | { readonly read?: DurableDocumentReader<TContext, TDoc>; readonly context: TContext }
+      | { readonly read?: DurableDocumentReader<undefined, TDoc> },
+  ) => Promise<void>;
   readonly stopAll: () => Promise<void>;
 };
 
-export type MacuseDurableHandle<TExtension = MacuseDurableExtension> = {
+export type MacuseDurableHandle<
+  TExtension = MacuseDurableExtension,
+  TContext extends DurableContext = DurableContext,
+  TDoc = DurableDoc,
+> = {
   readonly extension: TExtension;
-  readonly controller: MacuseDurableController;
+  readonly controller: MacuseDurableController<TContext, TDoc>;
 };

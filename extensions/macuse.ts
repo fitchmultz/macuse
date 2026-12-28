@@ -12,18 +12,16 @@ import { Type } from "typebox";
 import { tools } from "../lib/tools.mjs";
 import { MACOS_GUIDANCE, MACOS_DEFERRED_GUIDANCE, promptSnippets } from "../lib/guidance.mjs";
 import {
+  addBoundedSnapshot,
   compactHostProvenance,
-  createObservedHostTargets,
-  extractHostHandleRefs,
+  checkRuntimeCall,
+  createRuntimeTargets,
   extractMintedSnapshotIds,
-  extractUsedIds,
   isNativeMacosArm64,
-  observedHostNumericIds,
-  pinVerifiedTarget,
   resolveHostId,
+  targetMetadata,
   validateLocalCwd,
-  type HostNumericIds,
-  type ObservedHostTargets,
+  type RuntimeTargets,
 } from "../lib/host-locality.mjs";
 import {
   MACUSE_IMAGE_TOOLS,
@@ -100,13 +98,11 @@ const notDispatchedResult = async (
 };
 
 const ownedToolNames = new Set<string>(tools.map((spec) => spec.name));
-const targetTools = new Set(["macuse_act", "macuse_wait", "macuse_observe"]);
-const canObserveTargets = (tool: string): boolean =>
-  tool === "macuse_list" || targetTools.has(tool);
+const localityEntry = "macuse.locality";
 
 interface BranchTargets {
-  liveSnapshots?: Set<string>;
-  observedTargets?: ObservedHostTargets;
+  liveSnapshots: Set<string>;
+  observedTargets?: RuntimeTargets;
 }
 
 interface Locality {
@@ -115,261 +111,127 @@ interface Locality {
   branch: BranchTargets;
 }
 
-const localityEntry = "macuse.locality";
-
-type BranchResult = {
-  tool: string;
-  details: Record<string, unknown>;
-  failed: boolean;
-  used: unknown;
+const recordTargets = (branch: BranchTargets, details: Record<string, unknown>): void => {
+  branch.observedTargets?.recordResult(details);
+  if (details.isError === true) {
+    return;
+  }
+  if (details.tool === "macuse_reset") {
+    branch.liveSnapshots.clear();
+    if (details.restarted === true) {
+      branch.observedTargets = createRuntimeTargets("restarted");
+    }
+  } else if (typeof details.tool === "string" && MACUSE_IMAGE_TOOLS.has(details.tool)) {
+    for (const id of extractMintedSnapshotIds(details)) {
+      addBoundedSnapshot(branch.liveSnapshots, id);
+    }
+  }
 };
 
-const customResult = (data: unknown, recorded: Set<string>): BranchResult | undefined => {
-  if (!isRecord(data)) {
+// Codemode persists only the outer toolResult. Keep handles, never app content,
+// tab titles, URLs, AX trees, or images, for same-runtime tree navigation.
+const compactTargets = (result: Record<string, unknown>): Record<string, unknown> => {
+  const targets: Record<string, unknown> = {};
+  for (const key of [
+    "windowId",
+    "pid",
+    "displayId",
+    "browserId",
+    "tabId",
+    "tabIndex",
+    "index",
+    "snapshotId",
+    "tabsOnly",
+    "restarted",
+    "type",
+    "status",
+    "ok",
+  ]) {
+    const value = result[key];
+    if (typeof value === "number" || typeof value === "string" || typeof value === "boolean") {
+      targets[key] = value;
+    }
+  }
+  for (const key of ["window", "browser", "observation", "observationAfter"]) {
+    const value = result[key];
+    if (isRecord(value)) {
+      targets[key] = compactTargets(value);
+    }
+  }
+  for (const key of ["windows", "apps", "displays", "browsers", "tabs"]) {
+    if (Array.isArray(result[key])) {
+      targets[key] = arrayField(result, key).filter(isRecord).map(compactTargets);
+    }
+  }
+  const steps = arrayField(result, "steps")
+    .filter(isRecord)
+    .filter(
+      ({ type }) =>
+        type === "page_read" ||
+        type === "page_open" ||
+        type === "page_close" ||
+        type === "close_tab",
+    );
+  if (steps.length > 0) {
+    targets.steps = steps.map(compactTargets);
+  }
+  return targets;
+};
+
+const branchResult = (entry: SessionEntry): Record<string, unknown> | undefined => {
+  if (entry.type === "custom" && entry.customType === localityEntry && isRecord(entry.data)) {
+    return entry.data;
+  }
+  if (entry.type !== "message" || entry.message.role !== "toolResult") {
     return;
   }
-  const { hostId, runtimeId, tool, provenance } = data;
-  if (
-    typeof hostId !== "string" ||
-    typeof tool !== "string" ||
-    !ownedToolNames.has(tool) ||
-    !isRecord(provenance)
-  ) {
+  const { toolName, toolCallId, details, isError } = entry.message;
+  if (!ownedToolNames.has(toolName) || !isRecord(details) || !isRecord(details.macuse)) {
     return;
-  }
-  if (typeof provenance.toolCallId === "string") {
-    recorded.add(JSON.stringify([hostId, runtimeId, provenance.toolCallId]));
   }
   return {
-    tool,
-    details: { hostId, runtimeId, provenance },
-    failed: data.isError === true || provenance.isError === true,
-    used: provenance.usedIds,
+    ...details.macuse,
+    tool: toolName,
+    toolCallId,
+    isError: isError || details.macuse.isError === true,
   };
-};
-
-// appendEntry runs at tool completion, before Pi writes top-level results. Keep
-// that ordering for parallel calls and replay each direct or nested call once.
-const branchResults = (branch: readonly SessionEntry[]): BranchResult[] => {
-  const inputs = new Map<string, unknown>();
-  const recorded = new Set<string>();
-  const results: BranchResult[] = [];
-  for (const entry of branch) {
-    if (entry.type === "custom" && entry.customType === localityEntry) {
-      const result = customResult(entry.data, recorded);
-      if (result !== undefined) {
-        results.push(result);
-      }
-      continue;
-    }
-    if (entry.type !== "message") {
-      continue;
-    }
-    const { message } = entry;
-    if (message.role === "assistant") {
-      for (const part of message.content) {
-        if (part.type === "toolCall" && ownedToolNames.has(part.name)) {
-          inputs.set(part.id, part.arguments);
-        }
-      }
-    }
-    const details = resultDetails(message);
-    if (
-      message.role === "toolResult" &&
-      details !== undefined &&
-      !recorded.has(JSON.stringify([details.hostId, details.runtimeId, message.toolCallId]))
-    ) {
-      results.push({
-        tool: message.toolName,
-        details,
-        failed: message.isError || details.isError === true,
-        used: extractUsedIds(message.toolName, inputs.get(message.toolCallId)),
-      });
-    }
-  }
-  return results;
-};
-
-const collectPriorHostNumericIds = (
-  results: readonly BranchResult[],
-  hostId: string,
-): HostNumericIds => {
-  const ids: HostNumericIds = {
-    windowIds: [],
-    pids: [],
-    displayIds: [],
-    browserIds: [],
-    tabIds: [],
-  };
-  for (const { details, used } of results) {
-    if (details.hostId === hostId) {
-      continue;
-    }
-    for (const item of [details, details.provenance, used]) {
-      const source = observedHostNumericIds(item);
-      ids.windowIds.push(...source.windowIds);
-      ids.pids.push(...source.pids);
-      ids.displayIds.push(...source.displayIds);
-      ids.tabIds.push(...source.tabIds);
-      ids.browserIds.push(...source.browserIds);
-    }
-  }
-  return ids;
-};
-
-function resultDetails(message: AgentMessage): Record<string, unknown> | undefined {
-  if (
-    message.role !== "toolResult" ||
-    !ownedToolNames.has(message.toolName) ||
-    !isRecord(message.details)
-  ) {
-    return;
-  }
-  const details = recordField(message.details, "macuse");
-  return typeof details?.hostId === "string" && details.hostId.length > 0 ? details : undefined;
-}
-
-const replayTargets = (
-  tracker: ObservedHostTargets,
-  { details, failed, tool }: BranchResult,
-): void => {
-  const provenance = recordField(details, "provenance");
-  if (failed) {
-    tracker.invalidateClosedTabs(provenance ?? details);
-    return;
-  }
-  if (provenance === undefined) {
-    return;
-  }
-  // Branch navigation preserves local discovery but closes the native snapshot store.
-  const evidence = {
-    ...provenance,
-    snapshotTargets: [],
-    pids: provenance.pids ?? details.pids,
-    displayIds: provenance.displayIds ?? details.displayIds,
-  };
-  tracker.recordResult(evidence, {
-    fromObserve: tool === "macuse_observe" || details.fromObserve === true,
-    fromReadOnlyPageAct: details.fromReadOnlyPageAct === true,
-  });
 };
 
 const restoreBranchTargets = (
-  branch: readonly SessionEntry[],
+  entries: readonly SessionEntry[],
   locality: Locality,
 ): BranchTargets => {
-  const { hostId, runtimeId } = locality;
-  const state: BranchTargets = {};
-  const results = branchResults(branch);
-  const local: BranchResult[] = [];
-  let migrated = false;
-  for (const result of results) {
-    const { details, tool } = result;
-    if (details.hostId !== hostId) {
-      migrated = true;
-      local.length = 0;
-      delete state.liveSnapshots;
-    } else if (typeof details.runtimeId === "string" && details.runtimeId !== runtimeId) {
-      state.liveSnapshots ??= new Set();
-      local.length = 0;
-    } else if (details.runtimeId === runtimeId && canObserveTargets(tool)) {
-      local.push(result);
+  const branch: BranchTargets = { liveSnapshots: new Set() };
+  const local = new Map<string | SessionEntry, Record<string, unknown>>();
+  let previousHost: string | undefined;
+  let restarted = false;
+  for (const entry of entries) {
+    const details = branchResult(entry);
+    if (typeof details?.hostId !== "string") {
+      continue;
     }
-  }
-  if (migrated || state.liveSnapshots !== undefined) {
-    state.observedTargets = createObservedHostTargets({
-      priorHostNumericIds: collectPriorHostNumericIds(results, hostId),
-    });
-    for (const result of local) {
-      replayTargets(state.observedTargets, result);
-    }
-  }
-  return state;
-};
-
-const checkHost = (
-  branch: BranchTargets,
-  tool: string,
-  params: Record<string, unknown>,
-): { params: Record<string, unknown> } | { refused: Promise<MacuseResult> } => {
-  if (branch.observedTargets === undefined || !targetTools.has(tool)) {
-    return { params };
-  }
-  const refs = extractHostHandleRefs(tool, params);
-  const { liveSnapshots } = branch;
-  if (liveSnapshots !== undefined && refs.snapshotIds.some((id) => !liveSnapshots.has(id))) {
-    return {
-      refused: notDispatchedResult(
-        tool,
-        "Macuse restarted. Call macuse_observe again and use the new snapshotId.",
-        "stale_snapshot",
-      ),
-    };
-  }
-  const provenance = branch.observedTargets.hasProvenanceFor(refs, {
-    isObserve: tool === "macuse_observe",
-  });
-  if (!provenance.ok) {
-    return { refused: notDispatchedResult(tool, provenance.reason, "wrong_host") };
-  }
-  return { params: pinVerifiedTarget(params, provenance) };
-};
-
-const recordResult = (
-  pi: ExtensionAPI,
-  locality: Locality,
-  branch: BranchTargets,
-  toolCallId: string,
-  tool: string,
-  params: unknown,
-  result: MacuseResult,
-): MacuseResult => {
-  const { hostId, runtimeId } = locality;
-  const ids = observedHostNumericIds(result.structuredContent);
-  const provenance = compactHostProvenance(result.structuredContent);
-  Object.assign(result.details.macuse, { hostId, runtimeId }, ids);
-  if (result.isError && tool === "macuse_act") {
-    result.details.macuse.provenance = provenance;
-    branch.observedTargets?.invalidateClosedTabs(result.structuredContent);
-  } else if (!result.isError && canObserveTargets(tool)) {
-    const { steps } = result.structuredContent;
-    const fromObserve = tool === "macuse_observe";
-    const fromReadOnlyPageAct =
-      tool === "macuse_act" &&
-      steps.length > 0 &&
-      steps.every(({ type }) => type === "page_read" || type === "page_wait");
-    Object.assign(result.details.macuse, {
-      provenance,
-      fromObserve,
-      fromReadOnlyPageAct,
-    });
-    branch.observedTargets?.recordResult(result.structuredContent, {
-      fromObserve,
-      fromReadOnlyPageAct,
-    });
-    if (branch.liveSnapshots !== undefined) {
-      for (const id of extractMintedSnapshotIds(result.structuredContent)) {
-        branch.liveSnapshots.add(id);
+    if (details.hostId !== locality.hostId) {
+      previousHost = details.hostId;
+    } else if (details.runtimeId !== locality.runtimeId) {
+      restarted = true;
+    } else {
+      // The host and runtime already match. Keep completion order when Pi
+      // appends direct results later, and keep command resets without call IDs.
+      const key = typeof details.toolCallId === "string" ? details.toolCallId : entry;
+      if (entry.type === "message" || !local.has(key)) {
+        local.set(key, details);
       }
     }
-  } else if (!result.isError && tool === "macuse_reset") {
-    branch.liveSnapshots?.clear();
   }
-  if (typeof pi.appendEntry === "function") {
-    pi.appendEntry(localityEntry, {
-      hostId,
-      runtimeId,
-      tool,
-      isError: result.isError,
-      provenance: {
-        ...provenance,
-        ...ids,
-        toolCallId,
-        usedIds: extractUsedIds(tool, params),
-      },
-    });
+  if (previousHost !== undefined) {
+    branch.observedTargets = createRuntimeTargets("migrated", previousHost);
+  } else if (restarted) {
+    branch.observedTargets = createRuntimeTargets("restarted");
   }
-  return result;
+  for (const details of local.values()) {
+    recordTargets(branch, details);
+  }
+  return branch;
 };
 
 const registerOwnedTools = (pi: ExtensionAPI, runtime: MacuseRuntime, locality: Locality): void => {
@@ -399,18 +261,24 @@ const registerOwnedTools = (pi: ExtensionAPI, runtime: MacuseRuntime, locality: 
       async execute(...args) {
         const [toolCallId, params, signal, , ctx] = args;
         const directory = resolveExecutionCwd(pi, ctx);
-        const { branch } = locality;
-        const finish = (result: MacuseResult): MacuseResult =>
-          recordResult(pi, locality, branch, toolCallId, spec.name, params, result);
+        const { branch, hostId, runtimeId } = locality;
+        const finish = (result: MacuseResult): MacuseResult => {
+          const marker = compactHostProvenance({ hostId, runtimeId }, toolCallId, result.isError);
+          const details = result.details.macuse;
+          Object.assign(details, marker, targetMetadata(details, params));
+          recordTargets(branch, details);
+          pi.appendEntry(localityEntry, { ...marker, tool: spec.name, ...compactTargets(details) });
+          return result;
+        };
         if (directory.kind === "error") {
           return finish(await notDispatchedResult(spec.name, directory.message));
         }
-        const checked = checkHost(branch, spec.name, params);
-        if ("refused" in checked) {
-          return finish(await checked.refused);
+        const checked = checkRuntimeCall(branch, spec.name, params);
+        if ("code" in checked) {
+          return finish(await notDispatchedResult(spec.name, checked.message, checked.code));
         }
         const session = await runtime.getSession();
-        const result = await session.callTool(spec.name, checked.params, {
+        const result = await session.callTool(spec.name, checked.args, {
           signal,
           cwd: directory.cwd,
           ...(spec.name === "macuse_act" && ctx.hasUI && ctx.mode === "tui"
@@ -877,7 +745,7 @@ const connectionStatus = (status: ReturnType<MacuseRuntime["status"]>): string =
   return lines.join("\n");
 };
 
-const registerCommands = (pi: ExtensionAPI, runtime: MacuseRuntime): void => {
+const registerCommands = (pi: ExtensionAPI, runtime: MacuseRuntime, locality: Locality): void => {
   pi.registerCommand("macuse-setup", {
     description: "Set up Mac apps, screenshots or browser access",
     handler: (_args, ctx) => setup(runtime, ctx),
@@ -894,6 +762,9 @@ const registerCommands = (pi: ExtensionAPI, runtime: MacuseRuntime): void => {
     description: "Disconnect this Pi session from Macuse Helper",
     handler: async (_args, ctx) => {
       await runtime.stop();
+      locality.runtimeId = randomUUID();
+      locality.branch.liveSnapshots.clear();
+      locality.branch.observedTargets = createRuntimeTargets("restarted");
       if (ctx.hasUI) {
         ctx.ui.notify("Pi is disconnected from Macuse Helper. It reconnects as needed.", "info");
       }
@@ -912,6 +783,11 @@ const registerCommands = (pi: ExtensionAPI, runtime: MacuseRuntime): void => {
       const {
         structuredContent: { error, cleared },
       } = await current.reset();
+      if (error === null) {
+        locality.branch.liveSnapshots.clear();
+        const { hostId, runtimeId } = locality;
+        pi.appendEntry(localityEntry, { hostId, runtimeId, tool: "macuse_reset", isError: false });
+      }
       if (ctx.hasUI) {
         if (error !== null) {
           ctx.ui.notify(sanitizeInlineText(error.message), "error");
@@ -932,7 +808,7 @@ function macuse(pi: ExtensionAPI): void {
   }
   const runtimeId = randomUUID();
   const hostId = resolveHostId();
-  const locality: Locality = { hostId, runtimeId, branch: {} };
+  const locality: Locality = { hostId, runtimeId, branch: { liveSnapshots: new Set() } };
   const runtime = createRuntime();
   let warnedUnreachable = false;
 
@@ -969,7 +845,7 @@ function macuse(pi: ExtensionAPI): void {
   attachResultMarker(pi, ownedToolNames);
   const images = attachImageHooks(pi);
   attachSessionLifecycle(pi, runtime, images, locality);
-  registerCommands(pi, runtime);
+  registerCommands(pi, runtime, locality);
 }
 
 export default Object.assign(macuse, { supportsLiveSteering: true as const });
