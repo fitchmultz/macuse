@@ -18,6 +18,8 @@ import Foundation
     try checkSecureFieldVerificationAndRedaction()
     try await checkPerformSetValuePreDispatchValidation()
     try await checkSetCheckedPreflight()
+    try await checkSetValuePreflight()
+    try checkAXErrorDescriptions()
     try await checkControlValues()
     try await checkWriteAndVerifyAXAsyncNativeFormatter()
     print("Passed set_value readback, verify modes, AXWebArea normalization, and secure redaction")
@@ -982,6 +984,83 @@ import Foundation
       }
     }
     try preflight(false)
+  }
+
+  private static func checkSetValuePreflight() async throws {
+    func preflight(_ value: Any?, verify: Any? = nil) throws {
+      let press: Object = ["type": "press", "ref": ["role": kAXButtonRole]]
+      var setValue: Object = ["type": "set_value", "ref": ["role": kAXTextFieldRole]]
+      if let value { setValue["value"] = value }
+      if let verify { setValue["verify"] = verify }
+      let request = RPCRequest("act", ["pid": getpid(), "actions": [press, setValue]])
+      _ = try GlobalAction.preflightTarget(
+        for: request.actions.get(), baseTarget: request.params, store: SnapshotStore())
+    }
+    for invalid: Any? in [nil, NSNull(), ["nested"], ["key": "value"]] {
+      try await expectError(
+        .invalidArgument, "invalid set_value scalar must reject the batch before press"
+      ) {
+        try preflight(invalid)
+      }
+    }
+    for invalidVerify: Any in ["bogus", "", 123, true, ["exact"]] {
+      try await expectError(
+        .invalidArgument, "invalid set_value verify must reject the batch before press"
+      ) {
+        try preflight("text", verify: invalidVerify)
+      }
+    }
+    for valid: Any in ["text", NSNumber(value: 42), NSNumber(value: true), NSNumber(value: false)] {
+      try preflight(valid)
+      try preflight(valid, verify: "none")
+    }
+  }
+
+  private static func checkAXErrorDescriptions() throws {
+    let cases: [(AXError, String)] = [
+      (.cannotComplete, "Observe fresh state"),
+      (.apiDisabled, "Accessibility"),
+      (.actionUnsupported, "action"),
+      (.attributeUnsupported, "attribute"),
+      (.invalidUIElement, "Observe again"),
+      (.failure, "failed"),
+      (.notImplemented, "implement"),
+    ]
+    for (code, expected) in cases {
+      let message = describeAXError(code)
+      try require(message.contains("\(code.rawValue)"), "Missing AX code for \(code): \(message)")
+      try require(
+        message.contains(expected), "Missing plain-English guidance for \(code): \(message)")
+    }
+    let cannotComplete = describeAXError(.cannotComplete)
+    try require(
+      !cannotComplete.contains("Wait and try again"),
+      "cannotComplete must not suggest retrying an unknown outcome")
+    try require(
+      cannotComplete.contains("action may already have applied"),
+      "cannotComplete must warn that the action may already have applied")
+    let failureGuidance = describeAXError(.failure)
+    try require(
+      failureGuidance.contains("Observe fresh state")
+        && !failureGuidance.lowercased().contains("retry"),
+      "AX failure guidance must direct the caller to observe fresh state")
+    let readbackErr = setValueVerificationError(
+      mode: .changed, sample: .unreadable(.failure), dispatched: true)
+    try require(
+      readbackErr.message.contains(
+        "The write was already dispatched; observe fresh state")
+        && !readbackErr.message.contains("try again"),
+      "Post-write readback error must not recommend retrying")
+    let deterministicReadback = setValueVerificationError(
+      mode: .changed, sample: .unreadable(.illegalArgument), dispatched: true)
+    try require(
+      deterministicReadback.message.contains(
+        "The write was already dispatched; observe fresh state")
+        && !deterministicReadback.message.lowercased().contains("retry"),
+      "Post-write readback must omit recovery hints that suggest retrying")
+    try require(
+      describeAXError(.apiDisabled).contains("System Settings"),
+      "Missing Accessibility recovery hint")
   }
 
   static func checkRetainedReadState() throws {

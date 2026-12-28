@@ -1,8 +1,6 @@
 import {
   Container,
   Text,
-  replaceControlCharacters,
-  stripTerminalSequences,
   sliceByColumn,
   visibleWidth,
   truncateToWidth,
@@ -13,6 +11,13 @@ import {
   type Theme,
   type ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
+import {
+  sanitizeInlineText,
+  sanitizeLiteralText,
+  sanitizeMultilineText,
+} from "../lib/inline-text.mjs";
+
+export { sanitizeInlineText, sanitizeMultilineText };
 
 export type RenderContext = Parameters<NonNullable<ToolRenderers["renderCall"]>>[2];
 
@@ -56,26 +61,23 @@ export const recordField = (
   return isRecord(value) ? value : undefined;
 };
 
-/** Remove terminal escape sequences and C0/C1 control characters from single-line labels/notices. */
-export const sanitizeInlineText = (value: string): string =>
-  replaceControlCharacters(stripTerminalSequences(value)).trim();
-
-/** Remove terminal escape sequences and C0/C1 control characters while preserving multiline breaks. */
-const sanitizeMultilineText = (value: string): string =>
-  value
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((line) => replaceControlCharacters(stripTerminalSequences(line.replace(/\t/g, "   "))))
-    .join("\n");
-
-export const clipInline = (value: string, maxWidth = 72): string =>
-  truncateToWidth(sanitizeInlineText(value), maxWidth, "...");
+export const clipInline = (value: string, maxWidth = 72): string => {
+  const plain = sanitizeInlineText(value);
+  if (visibleWidth(plain) <= maxWidth) {
+    return plain;
+  }
+  // truncateToWidth emits ANSI resets that would cancel the surrounding theme color mid-line.
+  return sanitizeInlineText(truncateToWidth(plain, maxWidth, "..."));
+};
 
 /** Sanitize and clip a quoted literal while preserving leading and trailing spaces. */
 export const clipLiteralInline = (value: string, maxWidth = 24): string => {
-  const plain = replaceControlCharacters(stripTerminalSequences(value));
-  // truncateToWidth adds ANSI reset sequences that would leak into JSON-quoted labels.
-  return visibleWidth(plain) <= maxWidth ? plain : `${sliceByColumn(plain, 0, maxWidth - 3)}...`;
+  const plain = sanitizeLiteralText(value);
+  if (visibleWidth(plain) <= maxWidth) {
+    return plain;
+  }
+  // Strict column slicing keeps a double-width grapheme at the boundary from overflowing maxWidth.
+  return `${sliceByColumn(plain, 0, maxWidth - 3, true)}...`;
 };
 
 type Evidence = Record<string, unknown>;
@@ -303,6 +305,12 @@ export const rowContext = (action: Evidence, target: string, scope: string): str
 export const wantsOcrText = (args: Evidence | undefined): boolean =>
   args?.ocr === "text" || args?.ocrAfter === "text";
 
+export const requestsOcr = (args: Evidence | undefined): boolean =>
+  args?.ocr === true ||
+  args?.ocr === "text" ||
+  args?.ocrAfter === true ||
+  args?.ocrAfter === "text";
+
 export const captureLabel = (args: Evidence | undefined): string => {
   const crop = recordField(recordField(args, "observeOptions") ?? args, "cropRef");
   const region = [selectorLabel(crop), withinLabel(crop)].filter(Boolean).join(" ");
@@ -369,6 +377,61 @@ const readTextLabel = (action: Evidence | undefined): string =>
     .filter(Boolean)
     .join(" ");
 
+const switchTabLabel = (action: Evidence | undefined): string => {
+  const tabId = stringField(action, "tabId");
+  const tabIndex = numberField(action, "tabIndex");
+  return [
+    tabId === undefined ? "" : `tab ${clipInline(tabId, 32)}`,
+    tabIndex === undefined ? "" : `tab index ${tabIndex}`,
+  ]
+    .filter(Boolean)
+    .join(" ");
+};
+
+const scrollLabel = (action: Evidence | undefined): string => {
+  const amount = numberField(action, "amount");
+  return [stringField(action, "direction"), amount === undefined ? "" : `amount ${amount}`]
+    .filter(Boolean)
+    .join(" ");
+};
+
+const resizeLabel = (action: Evidence | undefined): string => {
+  const width = numberField(action, "width");
+  const height = numberField(action, "height");
+  return width === undefined || height === undefined
+    ? [width === undefined ? "" : `width ${width}`, height === undefined ? "" : `height ${height}`]
+        .filter(Boolean)
+        .join(" ")
+    : `${width}×${height}`;
+};
+
+const sleepLabel = (action: Evidence | undefined): string => {
+  const ms = numberField(action, "ms");
+  return ms === undefined ? "" : `${ms} ms`;
+};
+
+const openUrlLabel = (action: Evidence | undefined): string => {
+  const url = stringField(action, "url");
+  const application = stringField(action, "application");
+  const windowId = numberField(action, "windowId");
+  return [
+    url === undefined ? "" : clipInline(url, 64),
+    application === undefined ? "" : `in ${clipInline(application, 32)}`,
+    windowId === undefined ? "" : `window #${windowId}`,
+    booleanField(action, "newTab") === true ? "new tab" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+};
+
+const clipboardWriteLabel = (action: Evidence | undefined): string => {
+  if (!Array.isArray(action?.items)) {
+    return "";
+  }
+  const count = action.items.length;
+  return `(${count} ${count === 1 ? "item" : "items"})`;
+};
+
 export const dataActionLabel = (type: string, action: Evidence | undefined): string => {
   let detail: string | undefined;
   switch (type) {
@@ -395,6 +458,31 @@ export const dataActionLabel = (type: string, action: Evidence | undefined): str
     }
     case "window_tile":
       detail = tileLabel(action);
+      break;
+    case "switch_tab":
+      detail = switchTabLabel(action);
+      break;
+    case "scroll":
+      detail = scrollLabel(action);
+      break;
+    case "window_resize":
+      detail = resizeLabel(action);
+      break;
+    case "sleep":
+      detail = sleepLabel(action);
+      break;
+    case "open_url":
+      detail = openUrlLabel(action);
+      break;
+    case "navigate_url":
+    case "page_open":
+    case "page_navigate": {
+      const url = stringField(action, "url");
+      detail = url === undefined ? "" : clipInline(url, 64);
+      break;
+    }
+    case "clipboard_write":
+      detail = clipboardWriteLabel(action);
       break;
     default:
       return type;

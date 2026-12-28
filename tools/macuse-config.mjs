@@ -13,7 +13,7 @@ import {
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { applyEdits, modify, parseTree } from "jsonc-parser";
+import { applyEdits, getNodeValue, modify, parseTree } from "jsonc-parser";
 import {
   ensureDir,
   REPO_ROOT,
@@ -149,35 +149,62 @@ function configMember(parent, key, path) {
 
 /** @param {string} raw @param {string} path @param {{ name: string, entry: ServerEntry, pretty: boolean }} server */
 function mergeConfig(raw, path, { name, entry, pretty }) {
-  if (raw.trim() === "") {
+  const text = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+  if (text.trim() === "") {
     return `${JSON.stringify({ mcpServers: { [name]: entry } }, null, pretty ? 2 : 0)}\n`;
   }
-  const existing = /** @type {unknown} */ (JSON.parse(raw.trim()));
-  if (!isRecord(existing)) {
+  /** @type {import("jsonc-parser").ParseError[]} */
+  const errors = [];
+  const tree = parseTree(text, errors, { allowTrailingComma: true });
+  const syntaxError = errors[0];
+  if (syntaxError !== undefined) {
+    const { line, column } = errorPosition(text, syntaxError.offset);
+    throw new Error(`${path}: invalid JSON at line ${line} column ${column}`);
+  }
+  if (tree?.type !== "object") {
     throw new Error(`${path}: expected a JSON object.`);
   }
-  const servers = existing.mcpServers;
-  if (servers !== undefined && !isRecord(servers)) {
+  const serversNode = configMember(tree, "mcpServers", path);
+  if (serversNode !== undefined && serversNode.type !== "object") {
     throw new Error(`${path}: expected "mcpServers" to be a JSON object.`);
   }
-  configMember(configMember(parseTree(raw), "mcpServers", path), name, path);
-  const current = servers !== undefined && Object.hasOwn(servers, name) ? servers[name] : undefined;
+  const entryNode = configMember(serversNode, name, path);
+  /** @type {unknown} */
+  const current = entryNode === undefined ? undefined : getNodeValue(entryNode);
   const merged = mergeEntry(current, `${path}: mcpServers.${name}`, entry);
-  // Keep jsonc-parser edits strictly bounded (no formattingOptions) so unrelated lines and
-  // whitespace outside the owned mcpServers entry are never rewritten, even under --pretty.
   const edits = modify(raw, ["mcpServers", name], merged, {});
   if (pretty) {
     const compactValue = JSON.stringify(merged);
-    const prettyValue = JSON.stringify(merged, null, 2);
+    const eol = raw.includes("\r\n") ? "\r\n" : "\n";
     return applyEdits(
       raw,
-      edits.map((edit) => ({
-        ...edit,
-        content: edit.content.replace(compactValue, () => prettyValue),
-      })),
+      edits.map((edit) => {
+        const lineStart = raw.lastIndexOf("\n", edit.offset - 1) + 1;
+        const indent = /^[ \t]*/u.exec(raw.slice(lineStart, edit.offset))?.[0] ?? "";
+        const prettyValue = JSON.stringify(merged, null, 2).replaceAll("\n", `${eol}${indent}`);
+        return {
+          ...edit,
+          content: edit.content.replace(compactValue, () => prettyValue),
+        };
+      }),
     );
   }
   return applyEdits(raw, edits);
+}
+
+/** @param {string} text @param {number} offset @returns {{ line: number, column: number }} */
+function errorPosition(text, offset) {
+  let line = 1;
+  let column = 1;
+  for (let index = 0; index < offset && index < text.length; index += 1) {
+    if (text.charCodeAt(index) === 10) {
+      line += 1;
+      column = 1;
+    } else {
+      column += 1;
+    }
+  }
+  return { line, column };
 }
 
 /** @param {string} path */
@@ -256,6 +283,7 @@ function configPath(path) {
   const seen = new Set();
   let target = path;
   while (true) {
+    ensureDir(dirname(target));
     const parent = realpathSync.native(dirname(target));
     target = resolve(parent, basename(target));
     if (seen.has(target)) {
@@ -273,7 +301,6 @@ function configPath(path) {
 /** @param {string} outPath @param {{ name: string, entry: ServerEntry, pretty: boolean }} server */
 async function writeJsonConfig(outPath, server) {
   const path = resolve(outPath);
-  ensureDir(dirname(path));
   const target = configPath(path);
   return withSignals(async ({ signal }) => {
     await withLock(`${target}.lock`, { deadline: performance.now() + 10_000, signal }, async () => {
@@ -299,7 +326,7 @@ function createServerEntry(client, cwd) {
 async function main() {
   const {
     values,
-    positionals: [client = "cursor", extra],
+    positionals: [client = "cursor", ...extra],
   } = parseArgs({
     allowPositionals: true,
     options: {
@@ -314,9 +341,14 @@ async function main() {
     help();
     return;
   }
-  if (!supportedClients.has(client) || extra !== undefined) {
+  if (!supportedClients.has(client)) {
     throw new Error(
-      "Expected antigravity, cursor, claude-desktop, claude-code, codex, or generic. See node tools/macuse-config.mjs --help.",
+      `Unknown client ${JSON.stringify(client)}. Expected antigravity, cursor, claude-desktop, claude-code, codex, or generic. See node tools/macuse-config.mjs --help.`,
+    );
+  }
+  if (extra.length > 0) {
+    throw new Error(
+      "Unexpected extra positional argument. To update a config file, pass --out <path>. See node tools/macuse-config.mjs --help.",
     );
   }
   const serverEntry = createServerEntry(client, values.cwd);

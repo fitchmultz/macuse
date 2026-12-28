@@ -337,91 +337,6 @@ enum AXWorker {
   }
 }
 
-/// Serialization and descriptor backpressure stay on this connection's writer,
-/// independent of the main actor, request barrier and frame reader.
-final class ResponseWriter: Sendable {
-  private enum State: Equatable {
-    case open, draining(until: ContinuousClock.Instant), stopped
-    var expired: Bool {
-      switch self {
-      case .open: return false
-      case .draining(let end): return .now >= end
-      case .stopped: return true
-      }
-    }
-  }
-  private let state = OSAllocatedUnfairLock(initialState: State.open)
-  private let queue = DispatchQueue(
-    label: "macuse.rpc.write", qos: .userInitiated, autoreleaseFrequency: .workItem)
-  // The session owns this descriptor until close(drain:) has joined the queue.
-  private let fd: Int32
-  private let onFailure: @Sendable () -> Void
-
-  init(_ fd: Int32, onFailure: @escaping @Sendable () -> Void) {
-    self.fd = fd
-    self.onFailure = onFailure
-  }
-
-  func send(_ response: Object) {
-    guard let payload = JSONValue(response) else { return fail() }
-    state.withLock { state in
-      guard state == .open else { return }
-      queue.async { [self] in
-        guard !stopped else { return }
-        let object = payload.foundation
-        guard JSONSerialization.isValidJSONObject(object),
-          var data = try? JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes])
-        else { return fail() }
-        data.append(10)
-        if !data.withUnsafeBytes(write) { fail() }
-      }
-    }
-  }
-
-  private var stopped: Bool { state.withLock { $0.expired } }
-
-  private func write(_ raw: UnsafeRawBufferPointer) -> Bool {
-    guard let base = raw.baseAddress else { return raw.isEmpty }
-    var offset = 0
-    while offset < raw.count {
-      if stopped { return false }
-      let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
-      if n > 0 { offset += n; continue }
-      if n < 0 && errno == EINTR { continue }
-      guard n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) else { return false }
-      var event = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-      let ready = poll(&event, 1, 100)
-      if ready < 0 && errno == EINTR { continue }
-      if ready == 0 { continue }
-      guard ready > 0, event.revents & Int16(POLLERR | POLLHUP | POLLNVAL) == 0,
-        event.revents & Int16(POLLOUT) != 0 else { return false }
-    }
-    return true
-  }
-
-  private func fail() {
-    let notify = state.withLock { state in
-      guard state != .stopped else { return false }
-      state = .stopped
-      return true
-    }
-    if notify { onFailure() }
-  }
-
-  func close(drain: Bool) async {
-    state.withLock {
-      if !drain { $0 = .stopped }
-      else if $0 == .open { $0 = .draining(until: .now + .seconds(5)) }
-    }
-    await withCheckedContinuation { done in
-      queue.async { [self] in
-        state.withLock { $0 = .stopped }
-        done.resume()
-      }
-    }
-  }
-}
-
 let macuseSyntheticEventTag: Int64 = 0x4D41_4355_5345_0001
 
 func isMacuseSyntheticEvent(_ event: CGEvent?) -> Bool {
@@ -431,6 +346,74 @@ func isMacuseSyntheticEvent(_ event: CGEvent?) -> Bool {
 func isSecureAXRole(_ role: String?, _ subrole: String?) -> Bool {
   let secure = ["AXSecureTextField", "AXSecureTextArea"]
   return [role, subrole].compactMap { $0 }.contains { secure.contains($0) }
+}
+
+private func axErrorDetails(_ code: AXError) -> (description: String, hint: String) {
+  switch code {
+  case .success:
+    return ("no Accessibility error occurred", "")
+  case .failure:
+    return (
+      "the Accessibility request failed",
+      "The app may be busy, or the request may already have been applied. Observe fresh state before deciding what to do next."
+    )
+  case .cannotComplete:
+    return (
+      "the app could not complete the Accessibility request",
+      "The app may be busy or unresponsive, and the action may already have applied. Observe fresh state before deciding what to do next."
+    )
+  case .invalidUIElement:
+    return (
+      "the Accessibility element is no longer valid",
+      "The UI changed or the element was removed. Observe again for fresh element references."
+    )
+  case .illegalArgument:
+    return (
+      "the Accessibility request passed an invalid argument",
+      "Observe again to refresh element references and check the action parameters."
+    )
+  case .attributeUnsupported:
+    return (
+      "the AX attribute is unsupported by the element",
+      "Observe the element to inspect its supported attributes, or choose a different action."
+    )
+  case .actionUnsupported:
+    return (
+      "the AX action is unsupported by the element",
+      "Observe the element to inspect its supported actions, or use a different delivery mode."
+    )
+  case .notImplemented:
+    return (
+      "the app does not implement this Accessibility feature",
+      "Use a different delivery mode (background or session) or an action such as press."
+    )
+  case .apiDisabled:
+    return (
+      "Accessibility access is disabled",
+      "Grant Macuse Helper permission in System Settings > Privacy & Security > Accessibility, then call macuse_reset({ restart: true })."
+    )
+  case .noValue:
+    return (
+      "the element has no value for this AX attribute",
+      "Observe the element to check which values it exposes."
+    )
+  default:
+    return (
+      "an Accessibility error occurred",
+      "Observe the current state before deciding what to do next."
+    )
+  }
+}
+
+func axErrorSummary(_ code: AXError) -> String {
+  let details = axErrorDetails(code)
+  return "AX error \(code.rawValue): \(details.description)."
+}
+
+func describeAXError(_ code: AXError) -> String {
+  let details = axErrorDetails(code)
+  let summary = axErrorSummary(code)
+  return details.hint.isEmpty ? summary : "\(summary) \(details.hint)"
 }
 
 enum TextMatchMode: String {
@@ -471,6 +454,7 @@ enum TruncationReason: String, Equatable, Hashable {
   case maxDepth = "max_depth"
   case timeout = "timeout"
   case axError = "ax_error"
+  case webContentNotReady = "web_content_not_ready"
 }
 
 struct TruncationTracker: Equatable {

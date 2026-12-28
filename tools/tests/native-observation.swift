@@ -65,6 +65,7 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
     try printObserveOptionKeys()
     try await checkWalkBudgetsAndTruncation()
     try await checkTimedOutDiff()
+    try checkSurfaceFixes()
     print(
       "Passed primary, above, below and side-by-side display coordinates, AX state, shortcuts and Dock URLs"
     )
@@ -4649,15 +4650,15 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
     try require(postDeadlineMiss.el == nil && postDeadlineMiss.truncated)
     try require(postDeadlineMiss.truncatedReasons == [.maxDepth, .timeout])
 
-    // Zero-timeout single probe (deadline == nil) leaves untruncated misses unchanged.
+    // A zero-timeout probe still cannot confirm an unreadable title is absent.
     var nilDeadlineMissTree = Tree(
       projection: waitProjection, focused: nil, menu: false, renderLines: false, markWindow: nil,
       hostPid: getpid(), predicate: titlePredicate, deadline: nil)
     _ = nilDeadlineMissTree.project(
       dummyEl, role: "AXButton", inWeb: false, childCount: 0, indent: 0, selectableRows: false)
     let nilDeadlineMiss = nilDeadlineMissTree.waitMatchResult()
-    try require(nilDeadlineMiss.el == nil && !nilDeadlineMiss.truncated)
-    try require(nilDeadlineMiss.truncatedReasons.isEmpty)
+    try require(nilDeadlineMiss.el == nil && nilDeadlineMiss.truncated)
+    try require(nilDeadlineMiss.truncatedReasons == [.axError])
 
     // An empty AXWebArea followed by an on-time predicate match must not trigger the Chromium
     // AXManualAccessibility retry (which would discard the accepted match and risk timing out).
@@ -4883,6 +4884,8 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
       lazyWebWakeUntil: &wakeUntil, isLazyHost: { _ in true }, wakeLazyAX: { _ in false })
     try require(rendererTimedOut.truncatedReasons.contains(.axError))
     try require(rendererTimedOut.truncatedReasons.contains(.timeout))
+    try require(rendererTimedOut.truncatedReasons.contains(.webContentNotReady))
+    try require(TruncationReason.webContentNotReady.rawValue == "web_content_not_ready")
     let rendererDiff = makeSnapshot(
       rendererTimedOut.records, truncated: rendererTimedOut.truncated,
       truncatedReasons: rendererTimedOut.truncatedReasons).diff(from: baseline, id: "baseline-1")
@@ -4927,12 +4930,32 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
     try require(normalDiff.data["removalsUnknown"] == nil)
     try require(normalDiff.text.contains("AX diff: 0 added, 1 removed, 0 changed"))
 
-    let nonTimeoutTruncated = makeSnapshot(
-      [observed("e1", elA, title: "Alpha")], truncated: true, truncatedReasons: [.maxElements])
-    let nonTimeoutTruncatedDiff = nonTimeoutTruncated.diff(from: baseline, id: "baseline-1")
-    try require((nonTimeoutTruncatedDiff.data["removed"] as? [Object])?.count == 2)
-    try require(nonTimeoutTruncatedDiff.data["removalsUnknown"] == nil)
-    try require(nonTimeoutTruncatedDiff.text.contains("AX diff: 0 added, 2 removed, 0 changed"))
+    let truncatedBaseline = makeSnapshot(
+      [observed("e1", elA, title: "Alpha")], truncated: true,
+      truncatedReasons: [.maxElements])
+    let baselineUnknown = makeSnapshot([
+      observed("e1", elA, title: "Alpha"),
+      observed("e2", elB, title: "Beta"),
+      observed("e3", elC, title: "Gamma"),
+    ]).diff(from: truncatedBaseline, id: "baseline-1")
+    try require(baselineUnknown.data["additionsUnknown"] as? Bool == true)
+    try require((baselineUnknown.data["added"] as? [Object])?.count == 2)
+    try require(baselineUnknown.data["removalsUnknown"] == nil)
+    try require(
+      baselineUnknown.text.contains(
+        "AX diff: 2 newly observed (baseline truncated), 0 removed, 0 changed"))
+    try require(baselineUnknown.text.contains("Baseline AX snapshot was truncated."))
+
+    for reason in [TruncationReason.maxElements, .axError] {
+      let nonTimeoutTruncated = makeSnapshot(
+        [observed("e1", elA, title: "Alpha")], truncated: true, truncatedReasons: [reason])
+      let nonTimeoutTruncatedDiff = nonTimeoutTruncated.diff(from: baseline, id: "baseline-1")
+      try require((nonTimeoutTruncatedDiff.data["removed"] as? [Object])?.isEmpty == true)
+      try require(nonTimeoutTruncatedDiff.data["removalsUnknown"] as? Bool == true)
+      try require(
+        nonTimeoutTruncatedDiff.text.contains(
+          "AX diff: 0 added, removals unknown (truncated), 0 changed"))
+    }
 
     // Window close confirmation must not report closed on inconclusive CG lookup while AX is valid.
     try require(
@@ -4952,5 +4975,123 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
       "AX invalidation confirms closure even when CG lookup is unavailable")
 
     print("Passed offline timed-out AX diff checks")
+  }
+
+  private static func checkSurfaceFixes() throws {
+    let hostPid = getpid()
+    let birth = try processBirthToken(pid: hostPid)
+    // Dock scans skip destroyed items and unreadable lists/items without losing readable siblings.
+    let app = NativeApp(pid: hostPid)
+    let appEl = appAX(hostPid)
+    let listA = AXUIElementCreateApplication(20_001)
+    let listB = AXUIElementCreateApplication(20_002)
+    let goodA = AXUIElementCreateApplication(20_003)
+    let gone = AXUIElementCreateApplication(20_004)
+    let busyItem = AXUIElementCreateApplication(20_005)
+    let goodB = AXUIElementCreateApplication(20_006)
+    let busyList = AXUIElementCreateApplication(20_007)
+    var readBusyList = false
+    let children: (AXUIElement) throws -> [AXUIElement] = { el in
+      if el == appEl { return [listA, busyList, listB] }
+      if el == listA { return [goodA, gone, busyItem] }
+      if el == listB { return [goodB] }
+      if el == busyList {
+        readBusyList = true
+        throw RPCError(.actionFailed, "Busy Dock list", axError: .cannotComplete)
+      }
+      return []
+    }
+    let readDock: (AXUIElement, [String]) -> AXBatch = { el, keys in
+      var attrs = AXBatch(el, [])
+      if el == gone {
+        attrs.merge(keys, nil, status: .invalidUIElement)
+        return attrs
+      }
+      if el == busyItem {
+        attrs.merge(keys, nil, status: .cannotComplete)
+        return attrs
+      }
+      for key in keys {
+        let raw: CFTypeRef? = switch key {
+        case kAXRoleAttribute:
+          ([listA, busyList, listB].contains(el) ? kAXListRole : kAXDockItemRole) as CFString
+        case kAXTitleAttribute:
+          el == goodA ? ("Finder" as CFString) : (el == goodB ? ("Mail" as CFString) : nil)
+        case kAXEnabledAttribute:
+          kCFBooleanTrue
+        case kAXIsApplicationRunningAttribute:
+          kCFBooleanFalse
+        default:
+          nil
+        }
+        if let raw {
+          attrs.merge([key], [raw])
+        } else {
+          attrs.merge([key], [NSNull()])
+        }
+      }
+      return attrs
+    }
+    let dock = try dockSnapshot(
+      [:], deadline: nil, dock: app, children: children, readAttributes: readDock,
+      readActions: { _ in [kAXPressAction] })
+    try require(readBusyList, "The busy list must fail during AXChildren, not role discovery")
+    try require(dock.records.count == 2, "Dock must retain readable sibling items")
+    try require(dock.records.allSatisfy { $0["actions"] as? [String] == [kAXPressAction] })
+    try require(dock.records.compactMap { $0["title"] as? String } == ["Finder", "Mail"])
+    try require(dock.truncated && dock.truncation.reasons == [.axError])
+
+    let titleBusy = AXUIElementCreateApplication(20_008)
+    let readTitleBusy: (AXUIElement, [String]) -> AXBatch = { el, keys in
+      var attrs = AXBatch(el, [])
+      for key in keys {
+        if el == titleBusy && key == kAXTitleAttribute {
+          attrs.merge([key], nil, status: .cannotComplete)
+        } else if el == titleBusy || el == listA {
+          let raw: CFTypeRef =
+            key == kAXRoleAttribute
+            ? ((el == listA ? kAXListRole : kAXDockItemRole) as CFString) : NSNull()
+          attrs.merge([key], [raw])
+        } else if key == kAXRoleAttribute {
+          attrs.merge([key], [kAXListRole as CFString])
+        } else {
+          attrs.merge([key], [NSNull()])
+        }
+      }
+      return attrs
+    }
+    let titleBusyDock = try dockSnapshot(
+      [:], deadline: nil, dock: app,
+      children: { el in el == appEl ? [listA] : [titleBusy] },
+      readAttributes: readTitleBusy, readActions: { _ in [] })
+    try require(titleBusyDock.records.count == 1)
+    try require(titleBusyDock.records[0]["title"] is NSNull)
+    try require(titleBusyDock.truncated && titleBusyDock.truncation.reasons == [.axError])
+
+    // Menu capture bounds include submenu and menu-item frames beyond the owner root.
+    let menuRoot = AXUIElementCreateApplication(21_001)
+    let subMenu = AXUIElementCreateApplication(21_002)
+    let menuItem = AXUIElementCreateApplication(21_003)
+    let menuOwner = SurfaceOwner(
+      pid: hostPid, birth: birth, bundleId: nil, appName: "Menus", root: menuRoot)
+    var menuBirths = [pid_t: String?]()
+    let menuStored = StoredElement(
+      el: menuItem, role: kAXMenuItemRole, enabled: true, secure: false, inWebArea: false,
+      hostPid: hostPid, remoteBirths: &menuBirths)
+    let menuSnapshot = SurfaceSnapshot(
+      scope: .menus,
+      elements: ["e1": SurfaceItem(owner: menuOwner, stored: menuStored, subrole: nil)],
+      owners: [menuOwner], captureElements: [AXReference(wrappedValue: subMenu)])
+    let frames: [AXUIElement: CGRect] = [
+      menuRoot: CGRect(x: 0, y: 0, width: 100, height: 20),
+      subMenu: CGRect(x: 250, y: 0, width: 150, height: 200),
+      menuItem: CGRect(x: 410, y: 0, width: 40, height: 20),
+    ]
+    let menuBounds = try requireValue(
+      SurfaceObservation.screenFrame(menuSnapshot, readFrame: { frames[$0] }))
+    try require(menuBounds.minX == 0 && menuBounds.maxX == 450 && menuBounds.maxY == 200)
+    try require(menuBounds.width == 450 && menuBounds.height == 200)
+
+    print("Passed Dock/list error resilience and menu capture bounds checks")
   }
 }

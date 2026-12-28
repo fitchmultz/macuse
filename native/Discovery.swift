@@ -835,6 +835,8 @@ struct WindowDiscoveryTimeout: LocalizedError {
   var errorDescription: String? { "Window discovery timed out." }
 }
 
+struct WindowDiscoveryDeadlineExceeded: Error {}
+
 // Popovers can hang from controls deep in the view hierarchy. Scan only while
 // WindowServer still has unaccounted-for windows, without a tree preview limit.
 func scanNestedSurfaces(
@@ -1003,10 +1005,26 @@ final class Discovery: Sendable {
   ) throws
     -> [NativeWindow]
   {
+    var results = [NativeWindow]()
+    do {
+      let complete = try scanWindows(
+        app, pinned: pinned, retained: retained, targeted: targeted,
+        checkCancellation: checkCancellation, results: &results)
+      guard complete else { throw WindowDiscoveryTimeout(partial: results) }
+      return results
+    } catch is WindowDiscoveryDeadlineExceeded {
+      throw WindowDiscoveryTimeout(partial: results)
+    }
+  }
+
+  private func scanWindows(
+    _ app: NativeApp, pinned: CGEntry?, retained: WindowHandles.Lookup?, targeted: Bool,
+    checkCancellation: () throws -> Void, results: inout [NativeWindow]
+  ) throws -> Bool {
     func check() throws {
       try checkCancellation()
       if let deadline, ContinuousClock.now >= deadline {
-        throw WindowDiscoveryTimeout()
+        throw WindowDiscoveryDeadlineExceeded()
       }
     }
     func checked<T>(_ read: @autoclosure () -> T) throws -> T {
@@ -1079,7 +1097,8 @@ final class Discovery: Sendable {
           let focused = try checked(axElement(a, kAXFocusedWindowAttribute))
           let window = try makeWindow(candidates[i], pinned.id, pinned, nil, focused)
           RetainedWindows.shared.remember(window)
-          return [window]
+          results.append(window)
+          return true
         }
       }
     }
@@ -1161,8 +1180,8 @@ final class Discovery: Sendable {
           try addCandidate(node, role: role, parentEl: owner)
           return try lookup(node)
         })
-      try check()
     }
+    try check()
 
     let knownWindows = candidates.filter { $0.role == kAXWindowRole }.map(\.el)
     for idx in candidates.indices
@@ -1230,7 +1249,6 @@ final class Discovery: Sendable {
       })
 
     let focused = try checked(axElement(a, kAXFocusedWindowAttribute))
-    var results = [NativeWindow]()
     for (index, cand) in candidates.enumerated() {
       try check()
       let id = resolvedIds[index]
@@ -1271,8 +1289,7 @@ final class Discovery: Sendable {
     }
     // Listing can show already discovered windows, but selection cannot infer
     // uniqueness or absence from a partial scan.
-    guard complete else { throw WindowDiscoveryTimeout(partial: results) }
-    return results
+    return complete
   }
   func dockApp() throws -> NativeApp {
     guard

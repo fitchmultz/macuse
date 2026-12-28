@@ -362,8 +362,13 @@ function shutdownFailed(error) {
   process.exitCode ??= 1;
 }
 
+/** @param {unknown} error */
+function reportError(error) {
+  process.stderr.write(`macuse: ${String(error)}\n`);
+}
+
 // serveStdio can discard a discovery probe before initialize. Only a tool call opens a session.
-const handle = serveStdio((context) => new MacuseServer(context), { onerror: shutdownFailed });
+const handle = serveStdio((context) => new MacuseServer(context), { onerror: reportError });
 const signals = /** @type {const} */ (["SIGINT", "SIGTERM", "SIGHUP"]);
 function detach() {
   for (const signal of signals) {

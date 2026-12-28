@@ -5,6 +5,7 @@ import nodeTest from "node:test";
 import { isObject } from "../../lib/guards.mjs";
 
 const cli = join(import.meta.dirname, "../macuse.mjs");
+const doctorCli = join(import.meta.dirname, "../macuse-doctor.mjs");
 const fixture = new URL("./native-stream-fixture.mjs", import.meta.url);
 const native = new URL("../../lib/native-client.mjs", import.meta.url);
 
@@ -60,6 +61,9 @@ const setup = `
   };
   let stopped = false;
   export async function listenFocusActions(emit, signal) {
+    if (process.env.TEST_STREAM_ERROR) {
+      throw new Error('Accessibility permission denied for Macuse Helper');
+    }
     assert.ok(process.env.TEST_STOP, 'unexpected live connection');
     marker = () => emit({source: 'macuse', event: 'end'});
     emit({source: 'macuse', event: 'start'});
@@ -69,6 +73,9 @@ const setup = `
     };
   }
   export async function* focusHistory(last, signal) {
+    if (process.env.TEST_HISTORY_ERROR) {
+      throw new Error('log: WindowServer history unavailable');
+    }
     assert.equal(last, process.argv.at(-1));
     assert.ok(signal instanceof AbortSignal);
     yield {source: 'history', event: 'DoDeferredOrdering'};
@@ -94,11 +101,11 @@ const setup = `
   });
 `;
 
-/** @param {string[]} args @param {string} [stop] */
-function run(args, stop = "") {
+/** @param {string[]} args @param {string} [stop] @param {Record<string, string>} [env] */
+function run(args, stop = "", env = {}) {
   const preload = `data:text/javascript,${encodeURIComponent(setup)}`;
   const result = spawnSync(process.execPath, ["--import", preload, cli, ...args], {
-    env: { ...process.env, TEST_STOP: stop },
+    env: { ...process.env, TEST_STOP: stop, ...env },
     encoding: "utf8",
     timeout: 5000,
   });
@@ -123,7 +130,7 @@ nodeTest("focus shares one prompt-free native session and tears down both source
 });
 
 nodeTest("focus --last uses only WindowServer history", () => {
-  for (const last of ["10m", "45", "1d", "boot"]) {
+  for (const last of ["10m", "45", "1d", "01s", "05m", "boot"]) {
     const result = run(["focus", "--last", last]);
     assert.equal(result.stderr, "");
     assert.equal(result.status, 0);
@@ -170,6 +177,10 @@ nodeTest("focus options reject invalid input without echoing it", () => {
     ["focus", "--last", "fixture-private"],
     ["focus", "--fixture-private"],
     ["focus", "--last", "1w"],
+    ["focus", "--last", "0"],
+    ["focus", "--last", "0s"],
+    ["focus", "--last", "0m"],
+    ["focus", "--last", "00m"],
     ["focus", "--file", "fixture-private"],
     ["focus", "fixture-private"],
   ]) {
@@ -180,3 +191,196 @@ nodeTest("focus options reject invalid input without echoing it", () => {
     assert.doesNotMatch(result.stderr, /fixture-private/u);
   }
 });
+
+nodeTest("focus preserves underlying actionable errors", () => {
+  const history = run(["focus", "--last", "1m"], "", { TEST_HISTORY_ERROR: "1" });
+  assert.equal(history.status, 1);
+  assert.equal(history.stdout, "");
+  assert.equal(history.stderr, "macuse: log: WindowServer history unavailable\n");
+
+  const streaming = run(["focus"], "", { TEST_STREAM_ERROR: "1" });
+  assert.equal(streaming.status, 1);
+  assert.equal(streaming.stdout, "");
+  assert.equal(
+    streaming.stderr,
+    "macuse: Unable to stream focus events: Accessibility permission denied for Macuse Helper\n",
+  );
+});
+
+nodeTest("session reports malformed lines in the tool-result shape and defaults input", () => {
+  const result = spawnSync(process.execPath, [cli, "session"], {
+    encoding: "utf8",
+    input: ["not json", '{"tool":"macuse_act"}', '{"tool":"macuse_act","input":{}}', ""].join("\n"),
+    timeout: 5000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr, "");
+  const lines = result.stdout
+    .trim()
+    .split("\n")
+    .map((line) => {
+      const value = /** @type {unknown} */ (JSON.parse(line));
+      assert.ok(isObject(value));
+      return value;
+    });
+  assert.equal(lines.length, 3);
+  const [malformed, omitted, explicit] = lines;
+  assert.ok(malformed && omitted && explicit);
+  assert.deepEqual(Object.keys(malformed).sort(), Object.keys(omitted).sort());
+  assert.ok(isObject(malformed.details) && isObject(malformed.details.macuse));
+  assert.ok(isObject(malformed.structuredContent));
+  assert.ok(isObject(omitted.structuredContent) && isObject(explicit.structuredContent));
+  assert.equal(malformed.isError, true);
+  assert.equal(malformed.details.macuse.tool, "session");
+  assert.equal(malformed.details.macuse.outcome, "not_dispatched");
+  assert.equal(malformed.structuredContent.tool, "session");
+  assert.equal(malformed.structuredContent.outcome, "not_dispatched");
+  assert.ok(isObject(malformed.structuredContent.error));
+  assert.match(String(malformed.structuredContent.error.message), /Expected a valid JSON object/u);
+  assert.deepEqual(
+    Object.keys(malformed.structuredContent).sort(),
+    Object.keys(omitted.structuredContent).sort(),
+  );
+  assert.equal(omitted.structuredContent.tool, "macuse_act");
+  assert.ok(isObject(omitted.structuredContent.error));
+  assert.match(
+    String(omitted.structuredContent.error.message),
+    /macuse_act requires exactly one of action or actions/u,
+  );
+  assert.deepEqual(explicit.structuredContent.error, omitted.structuredContent.error);
+});
+
+/**
+ * @param {string} mode
+ * @param {string[]} args
+ */
+function runDoctor(mode, args) {
+  const source = `
+    if (process.env.DOCTOR_CASE === "wrong-arch") Object.defineProperty(process, "arch", { value: "x64" });
+    export class NativeClient {
+      async call(method) {
+        if (method === "ping") return process.env.DOCTOR_CASE === "launch-failed"
+          ? Promise.reject(new Error("helper launch failed"))
+          : { pong: true, pid: 42, version: "1.0.0" };
+        if (method === "permissions") return process.env.DOCTOR_CASE === "denied"
+          ? { accessibility: false, screenCapture: false, automation: [] }
+          : { accessibility: true, screenCapture: false, automation: [
+            { bundleId: "granted", pid: 1, status: "granted" },
+            { bundleId: "prompt", pid: 2, status: "not_determined", hint: "Enable" },
+            { bundleId: "denied", pid: 3, status: "denied", hint: "Enable" },
+            { bundleId: "unavailable", pid: 4, status: "unavailable" },
+          ] };
+        if (method === "list") return { displays: [], windows: [], unavailable: [{ app: "Hidden" }] };
+        throw new Error(method);
+      }
+      status() {
+        return process.env.DOCTOR_CASE === "launch-failed"
+          ? {}
+          : { bundlePath: "/tmp/x.app", signingMode: "release", transport: "stdio" };
+      }
+      async stop() {}
+    }
+  `;
+  const preload = `data:text/javascript,${encodeURIComponent(`
+    import { registerHooks } from "node:module";
+    const source = ${JSON.stringify(source)};
+    registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier.endsWith("/native-client.mjs")) {
+          return { url: "data:text/javascript," + encodeURIComponent(source), shortCircuit: true };
+        }
+        return next(specifier, context);
+      },
+    });
+  `)}`;
+  const result = spawnSync(process.execPath, ["--import", preload, doctorCli, ...args], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      DOCTOR_CASE: mode,
+      MACUSE_HELPER_SIGN_IDENTITY: "-",
+    },
+    timeout: 5000,
+  });
+  assert.ifError(result.error);
+  return result;
+}
+
+/** @param {string} output */
+function doctorChecks(output) {
+  const report = /** @type {unknown} */ (JSON.parse(output));
+  assert.ok(isObject(report) && Array.isArray(report.checks));
+  return report.checks.map((entry) => {
+    assert.ok(isObject(entry));
+    return entry;
+  });
+}
+
+/** @param {Record<string, unknown>[]} checks @param {string} name */
+function doctorCheck(checks, name) {
+  const found = checks.find((entry) => entry.name === name);
+  assert.ok(found, `Missing doctor check ${name}`);
+  return found;
+}
+
+/** @param {Record<string, unknown>[]} checks @param {string} name */
+function doctorStatus(checks, name) {
+  return doctorCheck(checks, name).status;
+}
+
+nodeTest(
+  "macuse-doctor reports automation, permission, discovery and launch checks",
+  { skip: process.platform !== "darwin" || process.arch !== "arm64" },
+  () => {
+    const normal = doctorChecks(runDoctor("normal", ["--json"]).stdout);
+    assert.ok(!normal.some(({ name }) => String(name).includes("Swift compiler")));
+    assert.equal(doctorStatus(normal, "Accessibility permission"), "pass");
+    const screen = doctorCheck(normal, "Screen Recording permission");
+    assert.equal(screen.status, "fail");
+    assert.match(
+      String(screen.summary),
+      /System Settings > Privacy & Security > Screen & System Audio Recording.*macuse-doctor --prompt/u,
+    );
+    assert.equal(doctorStatus(normal, "Browser Automation (granted, PID 1)"), "pass");
+    assert.equal(doctorStatus(normal, "Browser Automation (prompt, PID 2)"), "skip");
+    assert.equal(doctorStatus(normal, "Browser Automation (denied, PID 3)"), "fail");
+    assert.equal(doctorStatus(normal, "Browser Automation (unavailable, PID 4)"), "fail");
+    assert.equal(doctorStatus(normal, "Display discovery"), "fail");
+    const windows = doctorCheck(normal, "Window discovery");
+    assert.equal(windows.status, "fail");
+    assert.equal(windows.summary, "No accessible windows found; 1 app could not be inspected.");
+
+    const prompted = doctorChecks(runDoctor("normal", ["--json", "--prompt"]).stdout);
+    assert.equal(doctorStatus(prompted, "Browser Automation (prompt, PID 2)"), "fail");
+
+    const denied = doctorChecks(runDoctor("denied", ["--json"]).stdout);
+    const deniedAccessibility = doctorCheck(denied, "Accessibility permission");
+    assert.equal(deniedAccessibility.status, "fail");
+    assert.equal(
+      deniedAccessibility.summary,
+      "Not granted. Enable Macuse Helper in System Settings > Privacy & Security > Accessibility, or run macuse-doctor --prompt.",
+    );
+    assert.equal(doctorStatus(denied, "Browser Automation"), "skip");
+    assert.equal(doctorStatus(denied, "Window discovery"), "skip");
+
+    const failed = runDoctor("launch-failed", ["--json"]);
+    assert.equal(failed.status, 1);
+    const failedChecks = doctorChecks(failed.stdout);
+    assert.equal(doctorStatus(failedChecks, "MacuseHelper.app installation"), "skip");
+    assert.equal(doctorStatus(failedChecks, "Helper code signing"), "skip");
+    assert.equal(
+      doctorCheck(failedChecks, "Helper launch and ping").summary,
+      "helper launch failed",
+    );
+
+    const wrongArch = doctorChecks(runDoctor("wrong-arch", ["--json"]).stdout);
+    assert.deepEqual(
+      wrongArch.map(({ name, status }) => [name, status]),
+      [
+        ["macOS platform", "pass"],
+        ["Apple silicon", "fail"],
+      ],
+    );
+  },
+);

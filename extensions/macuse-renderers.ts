@@ -6,6 +6,7 @@ import type {
   ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import type { ToolSpec } from "../lib/tools.mjs";
+import { isUnknownArray } from "../lib/guards.mjs";
 import {
   addPreviewText,
   arrayField,
@@ -34,6 +35,7 @@ import {
   rangeLabel,
   readRowsLabel,
   recordField,
+  requestsOcr,
   resetContainer,
   verification,
   rowContext,
@@ -42,7 +44,6 @@ import {
   stringField,
   styleOutputBlocks,
   type RenderContext,
-  wantsOcrText,
   withinLabel,
 } from "./macuse-render-utils.ts";
 
@@ -99,6 +100,10 @@ const actionContext = (action: Evidence | undefined): string => {
     case "page_click":
     case "page_select":
     case "page_check":
+    case "page_enter_code":
+    case "page_press":
+    case "page_scroll":
+    case "page_upload":
     case "page_wait":
       return pageControlLabel(recordField(action, "target"));
     case "find_text":
@@ -110,7 +115,7 @@ const actionContext = (action: Evidence | undefined): string => {
       return [target, scope].filter(Boolean).join(" ");
   }
   if (action.type !== "read_rows" && action.type !== "select_rows") {
-    return scope === "" ? "" : `${selectorLabel(ref)} ${scope}`;
+    return [target, scope].filter(Boolean).join(" ");
   }
   return rowContext(action, target, scope);
 };
@@ -118,7 +123,7 @@ const actionContext = (action: Evidence | undefined): string => {
 const waitActionLabel = (action: Evidence | undefined): string => {
   const condition = recordField(action, "condition");
   if (condition !== undefined) {
-    return `wait ${waitCallLabel(action, condition, true)}`;
+    return `wait ${waitCallLabel(action, condition)}`;
   }
   const elapsed = numberField(action, "elapsedMs");
   let label = "wait";
@@ -133,8 +138,34 @@ const waitActionLabel = (action: Evidence | undefined): string => {
   return elapsed === undefined ? label : `${label} · ${elapsed} ms`;
 };
 
+const isPageWaitInput = (action: Evidence | undefined): action is Evidence =>
+  action !== undefined &&
+  action.status === undefined &&
+  action.matched === undefined &&
+  action.timedOut === undefined &&
+  numberField(action, "elapsedMs") === undefined;
+
+const pageWaitInputLabel = (action: Evidence): string => {
+  const target = pageControlLabel(recordField(action, "target"));
+  const text = stringField(action, "text");
+  const url = stringField(action, "url");
+  const state = stringField(action, "state");
+  return [
+    "page_wait",
+    target,
+    text === undefined ? "" : `text:${JSON.stringify(clipLiteralInline(text, 48))}`,
+    url === undefined ? "" : `url:${JSON.stringify(clipLiteralInline(url, 48))}`,
+    state === undefined ? "" : `state:${state}`,
+  ]
+    .filter(Boolean)
+    .join(" ");
+};
+
 const richActionLabel = (type: string, action: Evidence | undefined): string => {
   if (type === "page_wait") {
+    if (isPageWaitInput(action)) {
+      return pageWaitInputLabel(action);
+    }
     return `page_${waitActionLabel(action)}`;
   }
   if (type === "wait") {
@@ -168,7 +199,11 @@ const actionLabel = (
   }
   if (type !== "select_menu") {
     const label = [richActionLabel(type, action), verification(action)].filter(Boolean).join(" ");
-    return pathKey === "path" ? [label, actionContext(action)].filter(Boolean).join(" ") : label;
+    const context =
+      pathKey === "path" && !(type === "page_wait" && isPageWaitInput(action))
+        ? actionContext(action)
+        : "";
+    return [label, context].filter(Boolean).join(" ");
   }
   const path = arrayField(action, pathKey)
     .filter((segment) => typeof segment === "string")
@@ -176,7 +211,15 @@ const actionLabel = (
   return [type, path, verification(action)].filter(Boolean).join(" ");
 };
 
+const menubarSurface = {
+  call: "menu bar",
+  singular: "menu bar element",
+  plural: "menu bar elements",
+};
+const displaySurface = { call: "display", singular: "display element", plural: "display elements" };
 const surfaceLabels: Record<string, { call: string; singular: string; plural: string }> = {
+  menubar: menubarSurface,
+  display: displaySurface,
   extras: { call: "menu bar extras", singular: "menu bar extra", plural: "menu bar extras" },
   dock: { call: "Dock", singular: "Dock item", plural: "Dock items" },
   notifications: {
@@ -229,12 +272,15 @@ const observeOperation = (args: Evidence | undefined): string => {
   }
   const scope = stringField(args, "scope");
   if (scope === "clipboard") {
-    return `clipboard · ${stringField(recordField(args, "clipboard"), "format") ?? "read"}`;
+    const clipboard = recordField(args, "clipboard");
+    const format = stringField(clipboard, "format") ?? "read";
+    const uti = format === "uti" ? stringField(clipboard, "uti") : undefined;
+    return `clipboard · ${clipInline(uti ?? format, 48)}`;
   }
   return [surfaceCallLabel(args), filter].filter(Boolean).join(" ");
 };
 
-const waitCallLabel = (args: Evidence | undefined, condition: Evidence, step = false): string => {
+const waitCallLabel = (args: Evidence | undefined, condition: Evidence): string => {
   const surface = surfaceCallLabel(args);
   const kind = stringField(condition, "kind");
   if (isOcrCondition(condition)) {
@@ -260,7 +306,7 @@ const waitCallLabel = (args: Evidence | undefined, condition: Evidence, step = f
     surface,
     kind,
     stringField(condition, "role"),
-    step ? "" : queryCallLabel(stringField(condition, "text"), stringField(condition, "matchMode")),
+    queryCallLabel(stringField(condition, "text"), stringField(condition, "matchMode")),
     withinLabel(condition),
   ]
     .filter(Boolean)
@@ -289,19 +335,76 @@ const callOperation = (args: Evidence | undefined, action: Evidence | undefined)
     .join(" ");
 };
 
-const formatCall = (name: string, args: Evidence | undefined, theme: Theme): string => {
+const menubarCallLabel = (args: Evidence | undefined): string => {
+  const app = clipInline(
+    stringField(args, "appName") ?? stringField(args, "bundleId") ?? stringField(args, "app") ?? "",
+    42,
+  );
+  const pid = numberField(args, "pid");
+  return [menubarSurface.call, app, pid === undefined ? "" : `PID ${pid}`]
+    .filter(Boolean)
+    .join(" · ");
+};
+
+const callTarget = (args: Evidence | undefined, action: Evidence | undefined): string => {
+  const scope = stringField(args, "scope");
+  const target = scope === "menubar" ? menubarCallLabel(args) : targetLabel(args);
+  return target !== "" || action?.type === "window_tile" ? target : targetLabel(action);
+};
+
+const stripTargetPrefix = (
+  operation: string,
+  target: string,
+  scope: string | undefined,
+): string => {
+  if (target === "") {
+    return operation;
+  }
+  if (operation === target) {
+    return "";
+  }
+  if (operation.startsWith(`${target} · `)) {
+    return operation.slice(target.length + 3);
+  }
+  if (operation.endsWith(` ${target}`)) {
+    return operation.slice(0, -(target.length + 1));
+  }
+  let surface: { call: string; singular: string; plural: string } | undefined;
+  if (scope === "menubar") {
+    surface = menubarSurface;
+  } else if (scope === "display") {
+    surface = displaySurface;
+  }
+  if (surface !== undefined) {
+    if (operation === surface.call) {
+      return "";
+    }
+    if (operation.startsWith(`${surface.call} `)) {
+      return operation.slice(surface.call.length + 1);
+    }
+  }
+  return operation;
+};
+
+const formatCall = (
+  name: string,
+  args: Evidence | undefined,
+  theme: Theme,
+  expanded: boolean,
+): string => {
   const action = recordField(args, "action");
-  const target = targetLabel(args);
-  const targetText = target !== "" || action?.type === "window_tile" ? target : targetLabel(action);
+  const scope = stringField(args, "scope");
+  const targetText = callTarget(args, action);
   const duration = name === "macuse_record_start" ? numberField(args, "maxDurationSec") : undefined;
-  const operation =
+  const rawOperation =
     duration === undefined
       ? [callOperation(args, action), captureLabel(args)].filter(Boolean).join(" · ")
       : `up to ${duration}s`;
+  const operation = stripTargetPrefix(rawOperation, targetText, scope);
   return [
     theme.fg("toolTitle", theme.bold(name)),
     targetText === "" ? "" : theme.fg("accent", targetText),
-    operation === "" ? "" : theme.fg("muted", clipInline(operation, 128)),
+    operation === "" ? "" : theme.fg("muted", clipInline(operation, expanded ? 400 : 128)),
     ...callBadges(args, theme),
   ]
     .filter(Boolean)
@@ -398,7 +501,7 @@ const surfaceSummary = ({ scope, elements }: Evidence): string => {
   }
   const items = elements.filter(isRecord);
   const count = `${items.length} ${items.length === 1 ? label.singular : label.plural}`;
-  if (scope === "dock" || scope === "notifications") {
+  if (scope === "dock" || scope === "notifications" || scope === "menubar" || scope === "display") {
     return count;
   }
   const owners = [...new Set(items.map(targetLabel).filter(Boolean))];
@@ -457,15 +560,87 @@ const headerBadges = (meta: Evidence, theme: Theme): string[] => {
   ];
 };
 
+const observationElements = (meta: Evidence): unknown[] | undefined => {
+  const direct = meta.elements;
+  if (isUnknownArray(direct)) {
+    return direct;
+  }
+  const nested = recordField(meta, "observation")?.elements;
+  return isUnknownArray(nested) ? nested : undefined;
+};
+
+const ownerLabel = (window: Evidence | undefined): string => {
+  if (window === undefined) {
+    return "";
+  }
+  const app = clipInline(
+    stringField(window, "appName") ?? stringField(window, "bundleId") ?? "",
+    42,
+  );
+  const pid = numberField(window, "pid");
+  return [app, pid === undefined ? "" : `PID ${pid}`].filter(Boolean).join(" · ");
+};
+
+const surfaceTargetLabel = (
+  scope: string,
+  meta: Evidence,
+  window: Evidence | undefined,
+  displayId: number | undefined,
+): string => {
+  if (scope === "menubar") {
+    const elements = observationElements(meta);
+    const target =
+      elements === undefined ? menubarSurface.call : surfaceSummary({ scope: "menubar", elements });
+    return [target, ownerLabel(window)].filter(Boolean).join(" · ");
+  }
+  if (scope === "display") {
+    const elements = observationElements(meta);
+    if (elements !== undefined) {
+      return surfaceSummary({ scope: "display", elements });
+    }
+    return displayId === undefined ? displaySurface.call : `${displaySurface.call} #${displayId}`;
+  }
+  const label = surfaceLabels[scope];
+  if (label === undefined) {
+    return "";
+  }
+  const elements = observationElements(meta);
+  const summary = elements === undefined ? "" : surfaceSummary({ scope, elements });
+  return summary === "" ? label.call : summary;
+};
+
+const resultScope = (meta: Evidence, args: Evidence | undefined, id?: number): string | undefined =>
+  stringField(meta, "scope") ??
+  stringField(recordField(meta, "observation"), "scope") ??
+  stringField(args, "scope") ??
+  (id === undefined ? undefined : "display");
+
+const resultTarget = (
+  meta: Evidence,
+  args: Evidence | undefined,
+): { window: Evidence | undefined; target: string } => {
+  const observation = recordField(meta, "observation");
+  const window = recordField(meta, "window") ?? recordField(observation, "window");
+  const displayId =
+    numberField(meta, "displayId") ??
+    numberField(observation, "displayId") ??
+    numberField(args, "displayId");
+  const scope = resultScope(meta, args, displayId);
+  let target = scope === undefined ? "" : surfaceTargetLabel(scope, meta, window, displayId);
+  if (target === "") {
+    target = window === undefined ? surfaceSummary(meta) : targetLabel(window);
+  }
+  return { window, target };
+};
+
 const resultHeader = (
   meta: Evidence,
   theme: Theme,
   context: RenderContext,
   imageCount: number,
 ): string => {
-  const window =
-    recordField(meta, "window") ?? recordField(recordField(meta, "observation"), "window");
-  const target = window === undefined ? surfaceSummary(meta) : targetLabel(window);
+  const args = isRecord(context.args) ? context.args : undefined;
+  const { window, target } = resultTarget(meta, args);
   const tab = browserTarget(meta);
   const browser = browserSummary(window);
   const slice = textSliceSummary(meta);
@@ -628,6 +803,7 @@ const compactDiff = (record: Evidence): Evidence => {
         diff: {
           fromSnapshotId: diff.fromSnapshotId,
           baselineTruncated: diff.baselineTruncated,
+          ...(diff.additionsUnknown === true ? { additionsUnknown: true } : {}),
           ...(diff.removalsUnknown === true ? { removalsUnknown: true } : {}),
         },
       };
@@ -672,7 +848,15 @@ const expandedFooter = (evidence: Evidence): string => {
 
 const clipboardSummary = (meta: Evidence | undefined, args: unknown): string | undefined => {
   if (meta?.scope === "clipboard") {
-    return `Clipboard · ${stringField(meta, "format") ?? "read"}`;
+    const format = stringField(meta, "format") ?? "read";
+    const uti = format === "uti" ? stringField(meta, "uti") : undefined;
+    const path = stringField(recordField(meta, "artifact"), "path");
+    return [
+      `Clipboard · ${clipInline(uti ?? format, 48)}`,
+      path === undefined ? "" : `saved: ${clipInline(path, 48)}`,
+    ]
+      .filter(Boolean)
+      .join(" · ");
   }
   if (isRecord(args) && args.scope === "clipboard") {
     return observeOperation(args);
@@ -684,7 +868,13 @@ const recordingCard = (meta: Evidence): string[] => {
   if (meta.sessionId === undefined) {
     return ["No workflow recording in this helper session."];
   }
-  const state = meta.active === true ? "Recording active" : "Recording stopped";
+  const rawState = stringField(meta, "state");
+  let state = "Recording stopped";
+  if (rawState === "stopping") {
+    state = "Recording stopping";
+  } else if (meta.active === true || rawState === "recording") {
+    state = "Recording active";
+  }
   const counts = [
     { key: "stepCount", label: "steps" },
     { key: "eventCount", label: "events" },
@@ -701,6 +891,8 @@ const recordingCard = (meta: Evidence): string[] => {
     }
     return [directory === undefined ? path : path.replace(`${directory}/`, "")];
   });
+  const elapsed = numberField(meta, "elapsedMs");
+  const reason = stringField(meta, "stopReason");
   const steps = arrayField(meta, "stepsPreview");
   const kinds = steps
     .slice(0, 5)
@@ -709,7 +901,8 @@ const recordingCard = (meta: Evidence): string[] => {
     .filter(Boolean)
     .join(" → ");
   return [
-    [state, ...counts].join(" · "),
+    [state, ...counts, elapsed === undefined ? "" : `${elapsed} ms`].filter(Boolean).join(" · "),
+    reason === undefined ? "" : `Stop reason: ${clipInline(reason, 64)}`,
     directory ?? "",
     paths.join(" · "),
     kinds === ""
@@ -762,7 +955,7 @@ const resultText = (
       break;
     }
   }
-  if (!options.expanded && isRecord(options.args) && wantsOcrText(options.args)) {
+  if (!options.expanded && isRecord(options.args) && requestsOcr(options.args)) {
     return blocks.filter((block) => !block.startsWith("OCR:\n"));
   }
   return blocks;
@@ -784,11 +977,22 @@ const missingError = (
   return undefined;
 };
 
+const listHint = (meta: Evidence): string => {
+  const hint = stringField(meta, "browserSetupHint");
+  const unavailable = arrayField(meta, "unavailable").length;
+  return [
+    hint === undefined || hint.trim() === "" ? "" : clipInline(hint, 120),
+    unavailable === 0 ? "" : `${unavailable} unavailable target${unavailable === 1 ? "" : "s"}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+};
+
 export const renderersForTool = (name: ToolSpec["name"]): ToolRenderers => ({
   renderCall(args: unknown, theme: Theme, context: RenderContext): Component {
     const component = resetContainer(context.lastComponent);
     const input = isRecord(args) ? args : undefined;
-    component.addChild(new Text(formatCall(name, input, theme), 0, 0));
+    component.addChild(new Text(formatCall(name, input, theme, context.expanded), 0, 0));
     const note = callNote(input, context.expanded, name);
     if (note !== undefined && note.trim() !== "") {
       component.addChild(
@@ -810,7 +1014,7 @@ export const renderersForTool = (name: ToolSpec["name"]): ToolRenderers => ({
     const steps = arrayField(meta, "steps").filter(isRecord);
     const preview = { expanded: options.expanded, maxVisualLines: previewLines, theme, context };
     component.addChild(new Spacer(1));
-    if (meta !== undefined && !name.startsWith("macuse_record_")) {
+    if (meta !== undefined && (!name.startsWith("macuse_record_") || context.isError)) {
       component.addChild(new Text(resultHeader(meta, theme, context, imageCount), 0, 0));
       if (steps.length > 0) {
         const { text, omitted } = stepPreview(steps, theme, options.expanded, context.args);
@@ -840,6 +1044,12 @@ export const renderersForTool = (name: ToolSpec["name"]): ToolRenderers => ({
       component.addChild(
         new Text(theme.fg("muted", options.isPartial ? "Running…" : "(no output)"), 0, 0),
       );
+    }
+    if (!options.expanded && meta !== undefined && name === "macuse_list") {
+      const hint = listHint(meta);
+      if (hint !== "") {
+        component.addChild(new Text(theme.fg("muted", hint), 0, 0));
+      }
     }
     return component;
   },

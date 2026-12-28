@@ -18,7 +18,8 @@
  * @typedef {(ReadStep|WaitStep|EditStep|CodeStep) & {frame?:string[]}} PageStep
  * @typedef {{ref?:string, role?:string, name?:string, text?:string, href?:string, src?:string,
  *   title?:string, sameOrigin?:boolean, cells?:string[], value?:string, disabled?:boolean,
- *   checked?:boolean, selected?:boolean, expanded?:boolean, required?:boolean, readOnly?:boolean}} Item
+ *   values?:string[], selector?:string, id?:string, checked?:boolean, selected?:boolean,
+ *   expanded?:boolean, required?:boolean, readOnly?:boolean}} Item
  */
 
 /**
@@ -59,11 +60,8 @@ export function runPage(step) {
   function unique(options, what, hiddenCount = 0) {
     const first = options[0];
     if (first === undefined) {
-      const plural = hiddenCount === 1 ? "" : "es";
-      const hint =
-        what === "visible element" && hiddenCount > 0
-          ? ` (${hiddenCount} hidden match${plural} found)`
-          : "";
+      const suffix = hiddenCount === 1 ? "" : "es";
+      const hint = hiddenCount > 0 ? ` (${hiddenCount} hidden match${suffix} found)` : "";
       throw new PageError("target_not_found", `No matching ${what}${hint}.`);
     }
     if (options.length > 1) {
@@ -83,20 +81,31 @@ export function runPage(step) {
   const topDocument = doc;
   let view = window;
 
+  /** @param {Element} element @returns {element is HTMLInputElement} */
+  const isInput = (element) => element instanceof view.HTMLInputElement;
+  /** @param {Element} element @returns {element is HTMLButtonElement} */
+  const isButton = (element) => element instanceof view.HTMLButtonElement;
+  /** @param {Element} element @returns {element is HTMLSelectElement} */
+  const isSelect = (element) => element instanceof view.HTMLSelectElement;
+  /** @param {Element} element @returns {element is HTMLTextAreaElement} */
+  const isTextarea = (element) => element instanceof view.HTMLTextAreaElement;
+
   function enterFrames() {
     for (const css of step.frame ?? []) {
-      const frames = Array.from(selectAcrossShadows(css));
+      const allFrames = Array.from(selectAcrossShadows(css));
+      const frames = allFrames.filter(visible);
       if (frames.length === 0 && step.type === "page_wait" && step.state !== "absent") {
         return false;
       }
-      const frame = unique(frames, "frame");
+      const frame = unique(frames, "frame", allFrames.length - frames.length);
       if (!(frame instanceof view.HTMLIFrameElement)) {
         throw new PageError("invalid_argument", "Frame selector must identify an iframe.");
       }
-      if (frame.contentDocument === null) {
+      const content = frame.contentDocument;
+      if (content === null) {
         throw new PageError("unsupported_action", "Cross-origin or inaccessible frame.");
       }
-      doc = frame.contentDocument;
+      doc = content;
       view = doc.defaultView ?? window;
     }
     return true;
@@ -148,11 +157,10 @@ export function runPage(step) {
     return id;
   }
 
-  /** @param {Element} element */
+  /** @param {Element} element @returns {boolean} */
   function ancestorDisplayed(element) {
-    /** @type {Element | null} */
     let node = element.parentElement;
-    while (node) {
+    while (node !== null) {
       if (view.getComputedStyle(node).display === "none") {
         return false;
       }
@@ -173,30 +181,24 @@ export function runPage(step) {
 
   /** @param {Element} element @param {string} visibility */
   function hasVisibleContents(element, visibility) {
-    if (!ancestorDisplayed(element)) {
-      return false;
-    }
-    if (Array.from(element.children).some(visible)) {
-      return true;
-    }
-    if (visibility === "hidden") {
-      return false;
-    }
-    for (const child of element.childNodes) {
-      if (child instanceof view.Text && normalize(child.data) !== "" && hasTextRect(child)) {
-        return true;
-      }
-    }
-    return false;
+    return (
+      ancestorDisplayed(element) &&
+      (Array.from(element.children).some(visible) ||
+        (visibility !== "hidden" &&
+          Array.from(element.childNodes).some(
+            (child) =>
+              child instanceof view.Text && normalize(child.data) !== "" && hasTextRect(child),
+          )))
+    );
   }
 
   /** @param {Element} element */
   function visible(element) {
-    if (element.closest("script,style,template,noscript,[hidden],[aria-hidden=true]")) {
-      return false;
-    }
     const root = element.getRootNode();
-    if (root instanceof view.ShadowRoot && !visible(root.host)) {
+    if (
+      element.closest("script,style,template,noscript,[hidden],[aria-hidden=true]") ||
+      (root instanceof view.ShadowRoot && !visible(root.host))
+    ) {
       return false;
     }
     const style = view.getComputedStyle(element);
@@ -206,24 +208,114 @@ export function runPage(step) {
     if (typeof element.checkVisibility === "function") {
       return element.checkVisibility({ visibilityProperty: true });
     }
-    if (style.visibility === "hidden" || style.display === "none") {
-      return false;
-    }
-    return ancestorDisplayed(element);
+    return style.visibility !== "hidden" && style.display !== "none" && ancestorDisplayed(element);
   }
 
   /** @param {Element} element */
-  function rendered(element) {
+  function hasShadowText(element) {
+    const direct = element.shadowRoot !== null || element.localName === "slot";
+    return direct || Array.from(element.children).some(hasShadowText);
+  }
+
+  /** @param {Element} element @returns {string} */
+  function plainText(element) {
     return "innerText" in element && typeof element.innerText === "string"
       ? element.innerText
       : element.textContent;
   }
 
+  /** @param {Element} node @returns {Iterable<Node>} */
+  function flatChildren(node) {
+    if (node.shadowRoot) {
+      return node.shadowRoot.childNodes;
+    }
+    const assigned =
+      node instanceof view.HTMLSlotElement ? node.assignedNodes({ flatten: true }) : [];
+    return assigned.length > 0 ? assigned : node.childNodes;
+  }
+
+  /** @param {string[]} parts */
+  function pushNewline(parts) {
+    if (parts.at(-1)?.endsWith("\n") !== true) {
+      parts.push("\n");
+    }
+  }
+
+  /** @param {Element} node @param {string[]} parts */
+  function collectElementText(node, parts) {
+    const { display, visibility } = view.getComputedStyle(node);
+    if (display === "none" || node.matches("script,style,template,noscript,[hidden]")) {
+      return;
+    }
+    if (node.localName === "br") {
+      if (visibility !== "hidden") {
+        parts.push("\n");
+      }
+      return;
+    }
+    const block = !/^inline(?:-|$)|^contents$/u.test(display);
+    if (block) {
+      pushNewline(parts);
+    }
+    if (node.children.length === 0 && node.shadowRoot === null && node.localName !== "slot") {
+      if (visibility !== "hidden") {
+        parts.push(plainText(node));
+      }
+    } else {
+      for (const child of flatChildren(node)) {
+        collectText(child, parts);
+      }
+    }
+    if (block) {
+      pushNewline(parts);
+    }
+  }
+
+  /** @param {Text} node */
+  function textHost(node) {
+    const root = node.getRootNode();
+    return (
+      node.assignedSlot ??
+      node.parentElement ??
+      (root instanceof view.ShadowRoot ? root.host : null)
+    );
+  }
+
+  /** @param {Node} node @param {string[]} parts */
+  function collectText(node, parts) {
+    if (node instanceof view.Text) {
+      const host = textHost(node);
+      const style = host ? view.getComputedStyle(host) : null;
+      if (style?.visibility === "hidden") {
+        return;
+      }
+      const space = style?.whiteSpace ?? "";
+      const verbatim = space.startsWith("pre") || space === "break-spaces";
+      const text = verbatim ? node.data : node.data.replace(/[ \t\r\n\f]+/gu, " ");
+      const trim = !verbatim && text.startsWith(" ") && (parts.at(-1) ?? "").endsWith(" ");
+      parts.push(trim ? text.slice(1) : text);
+      return;
+    }
+    if (node instanceof view.Element) {
+      collectElementText(node, parts);
+    }
+  }
+
+  /** @param {Element} element */
+  function rendered(element) {
+    if (!hasShadowText(element)) {
+      return plainText(element);
+    }
+    /** @type {string[]} */
+    const parts = [];
+    collectText(element, parts);
+    return parts.join("").replace(/^\n+|\n+$/gu, "");
+  }
+
   /** @param {Element | ShadowRoot} root @returns {Generator<Element>} */
   function* tree(root) {
     const walker = doc.createNodeIterator(root, NodeFilter.SHOW_ELEMENT);
-    let node;
-    while ((node = walker.nextNode())) {
+    for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
       if (node instanceof view.Element) {
         yield node;
         if (node.shadowRoot) {
@@ -234,6 +326,12 @@ export function runPage(step) {
   }
 
   const links = "a:any-link,area:any-link";
+  /** @type {readonly (readonly [string, string])[]} */
+  const roleRules = [
+    [links, "link"],
+    ["h1,h2,h3,h4,h5,h6", "heading"],
+    ["[contenteditable]:not([contenteditable=false])", "textbox"],
+  ];
   const xlink = "http://www.w3.org/1999/xlink";
   const controlRoles =
     "button checkbox combobox link listbox menuitem menuitemcheckbox menuitemradio " +
@@ -245,6 +343,7 @@ export function runPage(step) {
       .map((value) => `[role~="${value}"]`)
       .join(",");
   const rowSelector = "tr,[role=row]";
+  const rowCells = "th,td,[role=cell],[role=gridcell],[role=columnheader],[role=rowheader]";
   /** @param {string} raw @returns {Map<string, string>} */
   const pairs = (raw) =>
     new Map(
@@ -284,16 +383,8 @@ export function runPage(step) {
     if (element instanceof view.HTMLSelectElement) {
       return element.multiple || element.size > 1 ? "listbox" : "combobox";
     }
-    if (element.matches(links)) {
-      return "link";
-    }
-    if (element.matches("h1,h2,h3,h4,h5,h6")) {
-      return "heading";
-    }
-    if (element.matches("[contenteditable]:not([contenteditable=false])")) {
-      return "textbox";
-    }
-    return nativeRoles.get(element.localName) ?? element.localName;
+    const matched = roleRules.find(([selector]) => element.matches(selector));
+    return matched?.[1] ?? nativeRoles.get(element.localName) ?? element.localName;
   }
 
   /** @param {Element} element */
@@ -322,20 +413,14 @@ export function runPage(step) {
     ) {
       return "";
     }
-    if (node instanceof view.HTMLImageElement) {
-      return node.alt;
-    }
-    return Array.from(node.childNodes, labelText).join("");
+    return node instanceof view.HTMLImageElement
+      ? node.alt
+      : Array.from(node.childNodes, labelText).join("");
   }
 
   /** @param {Element} element */
   function nativeLabel(element) {
-    if (
-      element instanceof view.HTMLInputElement ||
-      element instanceof view.HTMLSelectElement ||
-      element instanceof view.HTMLTextAreaElement ||
-      element instanceof view.HTMLButtonElement
-    ) {
+    if (isInput(element) || isSelect(element) || isTextarea(element) || isButton(element)) {
       return normalize(Array.from(element.labels ?? [], labelText).join(" "));
     }
     return "";
@@ -343,10 +428,7 @@ export function runPage(step) {
 
   /** @param {Element} element */
   function contentName(element) {
-    if (
-      element instanceof view.HTMLInputElement &&
-      element.matches("[type=button],[type=reset],[type=submit]")
-    ) {
+    if (isInput(element) && ["button", "reset", "submit"].includes(element.type)) {
       return normalize(element.value);
     }
     if (element.matches("input,select,textarea,[contenteditable]")) {
@@ -357,10 +439,9 @@ export function runPage(step) {
       return "";
     }
     const text = normalize(rendered(element));
-    if (text !== "") {
-      return text;
-    }
-    return normalize(element.querySelector("img[alt]")?.getAttribute("alt") ?? "");
+    return text === ""
+      ? normalize(element.querySelector("img[alt]")?.getAttribute("alt") ?? "")
+      : text;
   }
 
   /** @param {Element} element */
@@ -368,18 +449,15 @@ export function runPage(step) {
     if (privateInput(element)) {
       return "Private input";
     }
-    for (const label of [
+    const labels = [
       labelledBy(element),
       normalize(element.getAttribute("aria-label")),
       nativeLabel(element),
       normalize(element.getAttribute("alt")),
-    ]) {
-      if (label !== "") {
-        return label;
-      }
-    }
+    ];
+    const label = labels.find((value) => value !== "");
     const content = contentName(element);
-    return content === "" ? normalize(element.getAttribute("title")) : content;
+    return label ?? (content === "" ? normalize(element.getAttribute("title")) : content);
   }
 
   /** @param {Element} element @param {Target} target @param {boolean} allowHidden */
@@ -388,30 +466,23 @@ export function runPage(step) {
       return true;
     }
     const text = normalize(target.text);
-    if (normalize(rendered(element)) !== text) {
-      return false;
-    }
-    // A bare text lookup should not select all of the matching label's ancestors.
     return (
-      Object.keys(target).length > 1 ||
-      !Array.from(element.children).some(
-        (child) => (allowHidden || visible(child)) && normalize(rendered(child)) === text,
-      )
+      normalize(rendered(element)) === text &&
+      (Object.keys(target).length > 1 ||
+        !Array.from(element.children).some(
+          (child) => (allowHidden || visible(child)) && normalize(rendered(child)) === text,
+        ))
     );
   }
 
   /** @param {Element} element @param {Target} target @param {boolean} [allowHidden] */
   function matches(element, target, allowHidden = false) {
-    if (target.role !== undefined && role(element) !== normalize(target.role)) {
-      return false;
-    }
-    if (!allowHidden && !visible(element)) {
-      return false;
-    }
-    if (target.name !== undefined && name(element) !== normalize(target.name)) {
-      return false;
-    }
-    return matchesText(element, target, allowHidden);
+    return (
+      (target.role === undefined || role(element) === normalize(target.role)) &&
+      (allowHidden || visible(element)) &&
+      (target.name === undefined || name(element) === normalize(target.name)) &&
+      matchesText(element, target, allowHidden)
+    );
   }
 
   /** @param {string} ref @param {boolean} [allowHidden] */
@@ -479,10 +550,7 @@ export function runPage(step) {
 
   /** @param {Element} element */
   function checked(element) {
-    if (
-      element instanceof view.HTMLInputElement &&
-      element.matches("[type=checkbox],[type=radio]")
-    ) {
+    if (element instanceof view.HTMLInputElement && ["checkbox", "radio"].includes(element.type)) {
       return element.indeterminate ? undefined : element.checked;
     }
     return booleanState(element, "aria-checked");
@@ -490,12 +558,17 @@ export function runPage(step) {
 
   /** @param {Element} element */
   function fieldValue(element) {
-    if (element instanceof view.HTMLInputElement) {
+    if (isInput(element)) {
       const hidden = privateInput(element) || ["password", "hidden", "file"].includes(element.type);
       return hidden ? undefined : element.value;
     }
-    return element instanceof view.HTMLSelectElement || element instanceof view.HTMLTextAreaElement
-      ? element.value
+    return isSelect(element) || isTextarea(element) ? element.value : undefined;
+  }
+
+  /** @param {Element} element @returns {string[] | undefined} */
+  function selectedValues(element) {
+    return element instanceof view.HTMLSelectElement && element.multiple
+      ? Array.from(element.selectedOptions, (option) => option.value)
       : undefined;
   }
 
@@ -528,6 +601,7 @@ export function runPage(step) {
       role: role(element),
       name: name(element),
       value: fieldValue(element),
+      values: selectedValues(element),
       checked: checked(element),
       selected: booleanState(element, "aria-selected"),
       expanded: booleanState(element, "aria-expanded"),
@@ -539,30 +613,81 @@ export function runPage(step) {
     return Object.fromEntries(Object.entries(states).filter(([, value]) => value !== undefined));
   }
 
+  /** @param {string} selector @param {Element} frame */
+  function uniqueFrame(selector, frame) {
+    try {
+      let found = false;
+      for (const candidate of selectAcrossShadows(selector)) {
+        if (!visible(candidate)) {
+          continue;
+        }
+        if (candidate !== frame || found) {
+          return false;
+        }
+        found = true;
+      }
+      return found;
+    } catch {
+      return false;
+    }
+  }
+
+  /** @param {Element} element */
+  function frameSelector(element) {
+    const selectors = [];
+    const id = element.getAttribute("id");
+    if (
+      id !== null &&
+      id !== "" &&
+      typeof view.CSS === "object" &&
+      typeof view.CSS.escape === "function"
+    ) {
+      const escaped = view.CSS.escape(id);
+      selectors.push(`#${escaped}`, `iframe#${escaped}`);
+    }
+    for (const attribute of ["name", "src", "title"]) {
+      const value = element.getAttribute(attribute);
+      if (value !== null && value !== "") {
+        selectors.push(`iframe[${attribute}=${JSON.stringify(value)}]`);
+      }
+    }
+    const path = [];
+    /** @type {Element | null} */
+    let node = element;
+    while (node !== null) {
+      const tag = node.localName;
+      /** @type {ParentNode | null} */
+      const parent = node.parentNode;
+      if (!(parent instanceof view.Element || parent instanceof view.ShadowRoot)) {
+        path.unshift(tag);
+        break;
+      }
+      const siblings = Array.from(parent.children).filter((sibling) => sibling.localName === tag);
+      path.unshift(`${tag}:nth-of-type(${siblings.indexOf(node) + 1})`);
+      node = parent instanceof view.Element ? parent : null;
+    }
+    selectors.push(path.join(" > "));
+    return selectors.find((selector) => uniqueFrame(selector, element)) ?? "";
+  }
+
   /** @param {Element} element @param {ReadStep["format"]} format @returns {Item} */
   function record(element, format) {
     if (format === "links") {
-      return {
-        role: role(element),
-        name: name(element),
-        href: linkHref(element),
-        text: normalize(rendered(element)),
-      };
+      const text = normalize(rendered(element));
+      return { role: role(element), name: name(element), href: linkHref(element), text };
     }
     if (format === "frames" && element instanceof view.HTMLIFrameElement) {
+      const id = element.getAttribute("id");
+      const base = { title: element.title, name: element.name, src: element.src };
       return {
-        title: element.title,
-        name: element.name,
-        src: element.src,
+        ...base,
         sameOrigin: element.contentDocument !== null,
+        selector: frameSelector(element),
+        ...(id === null || id === "" ? {} : { id }),
       };
     }
     if (format === "rows") {
-      const cells = Array.from(
-        element.querySelectorAll(
-          "th,td,[role=cell],[role=gridcell],[role=columnheader],[role=rowheader]",
-        ),
-      )
+      const cells = Array.from(element.querySelectorAll(rowCells))
         .filter((cell) => cell.closest(rowSelector) === element && visible(cell))
         .map((cell) => normalize(rendered(cell)));
       return { cells };
@@ -570,18 +695,11 @@ export function runPage(step) {
     return controlRecord(element);
   }
 
+  const bodyRoot = () => doc.querySelector("body") ?? doc.documentElement;
+
   /** @param {Element[]} roots */
   function textOf(roots) {
-    const parts = [];
-    for (const root of roots) {
-      parts.push(rendered(root));
-      for (const element of tree(root)) {
-        if (element.shadowRoot) {
-          parts.push(...Array.from(element.shadowRoot.children).filter(visible).map(rendered));
-        }
-      }
-    }
-    return parts.join("\n");
+    return roots.map((root) => rendered(root)).join("\n");
   }
 
   const defaultUnits = 12_000;
@@ -590,7 +708,7 @@ export function runPage(step) {
   function read(request, page) {
     const roots =
       request.css === undefined
-        ? [doc.querySelector("body") ?? doc.documentElement]
+        ? [bodyRoot()]
         : Array.from(selectAcrossShadows(request.css)).filter(visible);
     const query = normalize(request.query ?? "").toLowerCase();
     if (request.format === "text") {
@@ -603,16 +721,12 @@ export function runPage(step) {
           .join("\n");
       }
       const end = start + (request.count ?? defaultUnits);
-      const result = {
-        ...page,
-        text: text.slice(start, end),
-        total: text.length,
-        hasMore: end < text.length,
-      };
-      if (
+      const slice = text.slice(start, end);
+      const result = { ...page, text: slice, total: text.length, hasMore: end < text.length };
+      const tooLarge =
         request.replyBytes !== undefined &&
-        new TextEncoder().encode(JSON.stringify(result)).byteLength > request.replyBytes
-      ) {
+        new TextEncoder().encode(JSON.stringify(result)).byteLength > request.replyBytes;
+      if (tooLarge) {
         throw new PageError(
           "action_failed",
           "Text exceeds the browser reply limit. Request a smaller count and advance start.",
@@ -624,15 +738,11 @@ export function runPage(step) {
   }
 
   const formatSelectors = { controls, links, rows: rowSelector, frames: "iframe", text: "" };
-  /** @param {ReadStep["format"]} format */
-  const selectorFor = (format) => {
-    const k = format ?? "controls";
-    return Object.hasOwn(formatSelectors, k) ? formatSelectors[k] : "";
-  };
 
   /** @param {Element[]} roots @param {ReadStep["format"]} format */
   function* candidates(roots, format) {
-    const selector = selectorFor(format);
+    const key = format ?? "controls";
+    const selector = Object.hasOwn(formatSelectors, key) ? formatSelectors[key] : "";
     if (selector === "") {
       return;
     }
@@ -705,10 +815,8 @@ export function runPage(step) {
     // values, and materialize only the requested page.
     const nodes = [];
     for (const element of candidates(roots, request.format)) {
-      if (query !== "" && !includesQuery(record(element, request.format), query)) {
-        continue;
-      }
-      if (total++ >= start && nodes.length < count) {
+      const matched = query === "" || includesQuery(record(element, request.format), query);
+      if (matched && total++ >= start && nodes.length < count) {
         nodes.push(element);
       }
     }
@@ -744,29 +852,23 @@ export function runPage(step) {
     if (request.url !== undefined) {
       return doc.URL.includes(request.url);
     }
-    if (request.target) {
-      return locate(request.target).next().done !== true;
-    }
-    return normalize(textOf([doc.querySelector("body") ?? doc.documentElement])).includes(
-      normalize(request.text ?? ""),
-    );
+    return request.target
+      ? locate(request.target).next().done !== true
+      : normalize(textOf([bodyRoot()])).includes(normalize(request.text ?? ""));
   }
 
   /** @param {Element} owner @param {string | null} [override] */
   function targetsOtherContext(owner, override) {
     const explicit = override ?? owner.getAttribute("target");
     // Blink falls back to the first base target for both omitted and empty targets.
-    const target =
-      explicit === null || explicit === ""
-        ? (doc.querySelector("base[target]")?.getAttribute("target") ?? "")
-        : explicit;
-    if (["", "_self", "_parent", "_top"].includes(target.toLowerCase())) {
-      return false;
-    }
+    const base = doc.querySelector("base[target]")?.getAttribute("target") ?? "";
+    const target = explicit === null || explicit === "" ? base : explicit;
+    const lower = target.toLowerCase();
     return (
-      target !== view.name ||
-      target.toLowerCase() === "_blank" ||
-      owner.matches("[rel~=noopener i],[rel~=noreferrer i]")
+      !["", "_self", "_parent", "_top"].includes(lower) &&
+      (target !== view.name ||
+        lower === "_blank" ||
+        owner.matches("[rel~=noopener i],[rel~=noreferrer i]"))
     );
   }
 
@@ -782,16 +884,14 @@ export function runPage(step) {
 
   /** @param {Element | null} control */
   function guardSubmit(control) {
-    if (!(control instanceof view.HTMLButtonElement || control instanceof view.HTMLInputElement)) {
-      return;
-    }
-    const form = control.form;
-    if (!form || !["submit", "image"].includes(control.type)) {
-      return;
-    }
-    const method = control.getAttribute("formmethod") ?? form.getAttribute("method");
-    if (method?.toLowerCase() !== "dialog") {
-      guardForm(form, control.getAttribute("formtarget"));
+    if (control !== null && (isButton(control) || isInput(control))) {
+      const form = control.form;
+      if (form && ["submit", "image"].includes(control.type)) {
+        const method = control.getAttribute("formmethod") ?? form.getAttribute("method");
+        if (method?.toLowerCase() !== "dialog") {
+          guardForm(form, control.getAttribute("formtarget"));
+        }
+      }
     }
   }
 
@@ -800,7 +900,7 @@ export function runPage(step) {
   function clickOwner(element, selector) {
     /** @type {Element | null} */
     let node = element;
-    while (node) {
+    while (node !== null) {
       if (node.matches(selector)) {
         return node;
       }
@@ -816,11 +916,9 @@ export function runPage(step) {
   /** @param {Element} link */
   function linkTarget(link) {
     const target = svgAnchor(link)?.target.animVal ?? link.getAttribute("target") ?? "";
-    return target === "" &&
-      link instanceof view.SVGElement &&
-      link.getAttributeNS(xlink, "show") === "new"
-      ? "_blank"
-      : target;
+    const newWindow =
+      link instanceof view.SVGElement && link.getAttributeNS(xlink, "show") === "new";
+    return target === "" && newWindow ? "_blank" : target;
   }
 
   /** @param {Element} element */
@@ -834,14 +932,10 @@ export function runPage(step) {
   /** @param {Element} element @param {string} type @param {number} buttons */
   function pointerEvent(element, type, buttons) {
     const init = { bubbles: true, cancelable: true, composed: true, button: 0, buttons, view };
+    const pointer = { ...init, pointerId: 1, pointerType: "mouse", isPrimary: true };
     const event =
       type.startsWith("pointer") && typeof view.PointerEvent === "function"
-        ? new view.PointerEvent(type, {
-            ...init,
-            pointerId: 1,
-            pointerType: "mouse",
-            isPrimary: true,
-          })
+        ? new view.PointerEvent(type, pointer)
         : new view.MouseEvent(type, init);
     return element.dispatchEvent(event);
   }
@@ -931,7 +1025,7 @@ export function runPage(step) {
   /** @param {Element} element */
   function fillableInput(element) {
     return (
-      element instanceof view.HTMLInputElement &&
+      isInput(element) &&
       inputRole(element) !== "button" &&
       !["checkbox", "file", "hidden", "radio"].includes(element.type)
     );
@@ -1000,20 +1094,17 @@ export function runPage(step) {
 
   /** @param {CodeStep} request */
   function codeInput(request) {
-    if (
-      view !== view.top ||
-      !view.isSecureContext ||
-      !["http:", "https:"].includes(view.location.protocol) ||
-      view.origin !== request.origin ||
-      view.location.origin !== request.origin
-    ) {
+    const secure =
+      view === view.top &&
+      view.isSecureContext &&
+      ["http:", "https:"].includes(view.location.protocol) &&
+      view.origin === request.origin &&
+      view.location.origin === request.origin;
+    if (!secure) {
       throw new PageError("target_changed", "The secure top-level page changed. Read it again.");
     }
     const input = unique(fromRef(request.target.ref), "visible element");
-    if (
-      !(input instanceof view.HTMLInputElement) ||
-      !["text", "tel", "number", "password"].includes(input.type)
-    ) {
+    if (!isInput(input) || !["text", "tel", "number", "password"].includes(input.type)) {
       throw new PageError("unsupported_action", "Expected a code input.");
     }
     if (disabled(input) || readOnly(input)) {
@@ -1024,13 +1115,13 @@ export function runPage(step) {
 
   /** @param {CodeStep & {frame?:string[]}} request */
   function enterCode(request) {
-    if (
-      request.frame !== undefined ||
-      typeof request.value !== "string" ||
-      !/^\d+$/u.test(request.value) ||
-      typeof request.target.ref !== "string" ||
-      Object.keys(request.target).length !== 1
-    ) {
+    const valid =
+      request.frame === undefined &&
+      typeof request.value === "string" &&
+      /^\d+$/u.test(request.value) &&
+      typeof request.target.ref === "string" &&
+      Object.keys(request.target).length === 1;
+    if (!valid) {
       throw new PageError("invalid_argument", "Expected a private numeric code and input ref.");
     }
     const input = codeInput(request);
@@ -1091,6 +1182,12 @@ export function runPage(step) {
     throw new PageError("unsupported_action", "Expected an editable field.");
   }
 
+  /** @param {HTMLSelectElement} element @param {boolean} verified */
+  function selectReply(element, verified) {
+    const values = selectedValues(element);
+    return { verified, value: element.value, ...(values === undefined ? {} : { values }) };
+  }
+
   /** @param {HTMLElement} element @param {string} value */
   function choose(element, value) {
     if (!(element instanceof view.HTMLSelectElement)) {
@@ -1099,14 +1196,12 @@ export function runPage(step) {
         "Expected a native select. Click a custom menu's option instead.",
       );
     }
-    const option = unique(
-      Array.from(element.options).filter(
-        (entry) => entry.value === value || normalize(entry.label) === normalize(value),
-      ),
-      "option",
+    const options = Array.from(element.options).filter(
+      (entry) => entry.value === value || normalize(entry.label) === normalize(value),
     );
+    const option = unique(options, "option");
     if (option.selected) {
-      return { verified: true, value: element.value };
+      return selectReply(element, true);
     }
     if (disabled(option)) {
       throw new PageError("action_failed", "The option is disabled.");
@@ -1115,12 +1210,20 @@ export function runPage(step) {
     dispatched = true;
     option.selected = true;
     notify(element);
-    return {
-      verified: [option, ...previous].every(
-        (entry) => entry.selected && entry.closest("select") === element,
-      ),
-      value: element.value,
-    };
+    return selectReply(
+      element,
+      [option, ...previous].every((entry) => entry.selected && entry.closest("select") === element),
+    );
+  }
+
+  const implicitTypes = new Set("text search url tel email password number".split(" "));
+  const spaceTargets =
+    "button,summary,input[type=button],input[type=submit],input[type=reset],input[type=image],input[type=checkbox],input[type=radio]";
+
+  /** @param {HTMLFormElement} form @returns {ShadowRoot | Document} */
+  function formScope(form) {
+    const root = form.getRootNode();
+    return root instanceof view.ShadowRoot ? root : doc;
   }
 
   /** @param {Element} target */
@@ -1130,14 +1233,41 @@ export function runPage(step) {
     }
     if (
       target.matches('button,a:any-link,summary,[role="button"]') ||
-      (target instanceof view.HTMLInputElement && inputRole(target) === "button")
+      (isInput(target) && inputRole(target) === "button")
     ) {
       click(target, false);
       return;
     }
-    if (target instanceof view.HTMLInputElement && target.form) {
-      guardForm(target.form);
-      target.form.requestSubmit();
+    if (!isInput(target) || target.form === null) {
+      return;
+    }
+    const form = target.form;
+    /** @param {Element} element @returns {element is HTMLButtonElement | HTMLInputElement} */
+    const isSubmit = (element) =>
+      (isButton(element) || isInput(element)) &&
+      element.form === form &&
+      ["submit", "image"].includes(element.type);
+    const submitter = Array.from(formScope(form).querySelectorAll("button, input")).find(isSubmit);
+    if (submitter !== undefined) {
+      if (!disabled(submitter)) {
+        guardSubmit(submitter);
+        submitter.click();
+      }
+      return;
+    }
+    const blocking = Array.from(formScope(form).querySelectorAll("input")).filter(
+      (element) => element.form === form && implicitTypes.has(element.type),
+    );
+    if (blocking.length === 1 && blocking[0] === target) {
+      guardForm(form);
+      form.requestSubmit();
+    }
+  }
+
+  /** @param {Element} target */
+  function activateSpace(target) {
+    if (target.isConnected && target.matches(spaceTargets)) {
+      click(target, false);
     }
   }
 
@@ -1163,40 +1293,30 @@ export function runPage(step) {
     return target;
   }
 
-  /** @param {string} key @param {Modifier[]} modifiers */
-  function keyboardInit(key, modifiers) {
-    const mods = new Set(modifiers);
-    return {
-      key,
-      bubbles: true,
-      cancelable: true,
-      composed: true,
-      altKey: mods.has("alt"),
-      ctrlKey: mods.has("control"),
-      metaKey: mods.has("meta"),
-      shiftKey: mods.has("shift"),
-    };
-  }
-
-  /** @param {Element} target */
-  function verifyPressTarget(target) {
-    if (unmounted(target) || disabled(target)) {
-      throw new PageError("target_changed", "The target changed before key press.");
-    }
-  }
-
   /** @param {Extract<EditStep, {type:"page_press"}>} request */
   function press(request) {
     const target = resolvePressTarget(request);
     const modifiers = request.modifiers ?? [];
-    const init = keyboardInit(request.key, modifiers);
+    const init = {
+      key: request.key,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      altKey: modifiers.includes("alt"),
+      ctrlKey: modifiers.includes("control"),
+      metaKey: modifiers.includes("meta"),
+      shiftKey: modifiers.includes("shift"),
+    };
     focusElement(target);
-    verifyPressTarget(target);
+    if (unmounted(target) || disabled(target)) {
+      throw new PageError("target_changed", "The target changed before key press.");
+    }
     dispatched = true;
-    const downAllowed = target.dispatchEvent(new view.KeyboardEvent("keydown", init));
+    const down = target.dispatchEvent(new view.KeyboardEvent("keydown", init));
+    let pressAllowed = false;
     try {
-      const pressAllowed =
-        downAllowed &&
+      pressAllowed =
+        down &&
         target.isConnected &&
         (request.key === "Enter" || request.key.length === 1) &&
         target.dispatchEvent(new view.KeyboardEvent("keypress", init));
@@ -1204,7 +1324,10 @@ export function runPage(step) {
         activateEnter(target);
       }
     } finally {
-      target.dispatchEvent(new view.KeyboardEvent("keyup", init));
+      const up = target.dispatchEvent(new view.KeyboardEvent("keyup", init));
+      if (request.key === " " && pressAllowed && up && modifiers.length === 0) {
+        activateSpace(target);
+      }
     }
     return { dispatched, verified: false, key: request.key };
   }
@@ -1213,10 +1336,7 @@ export function runPage(step) {
   function scrollContainer(element, to, dx, dy) {
     if (to !== undefined) {
       const center = Math.max(0, (element.scrollHeight - element.clientHeight) / 2);
-      const offsets = { top: 0, bottom: element.scrollHeight, center };
-      if (Object.hasOwn(offsets, to)) {
-        element.scrollTop = offsets[to];
-      }
+      element.scrollTop = { top: 0, bottom: element.scrollHeight, center }[to];
     }
     if (dx === undefined && dy === undefined) {
       return;
@@ -1229,14 +1349,6 @@ export function runPage(step) {
     element.scrollTop += dy ?? 0;
   }
 
-  /** @param {Element} el @param {"top"|"bottom"|"center"|undefined} to */
-  function scrollInto(el, to) {
-    /** @type {Record<"top"|"bottom"|"center", ScrollLogicalPosition>} */
-    const blocks = { top: "start", bottom: "end", center: "center" };
-    const block = to !== undefined && Object.hasOwn(blocks, to) ? blocks[to] : "center";
-    el.scrollIntoView({ block, inline: "nearest" });
-  }
-
   /** @param {Element} el */
   const scrollReply = (el) => ({
     dispatched,
@@ -1245,12 +1357,15 @@ export function runPage(step) {
     scrollY: Math.round(el.scrollTop),
   });
 
-  /** @param {Element} el @param {Extract<EditStep, {type:"page_scroll"}>} req @param {boolean} hasDelta */
-  function scrollsSelf(el, req, hasDelta) {
-    const tall = el.scrollHeight > el.clientHeight + 1;
-    return hasDelta
-      ? tall || el.scrollWidth > el.clientWidth + 1
-      : tall && (req.to === "top" || req.to === "bottom");
+  const scrollableOverflow = new Set(["auto", "scroll", "overlay"]);
+
+  /** @param {Element} el @param {Extract<EditStep, {type:"page_scroll"}>} req */
+  function scrollsSelf(el, req) {
+    const { overflowX, overflowY } = view.getComputedStyle(el);
+    const tall = el.scrollHeight > el.clientHeight + 1 && scrollableOverflow.has(overflowY);
+    const wide = el.scrollWidth > el.clientWidth + 1 && scrollableOverflow.has(overflowX);
+    const vertical = req.dy !== undefined || req.to !== undefined;
+    return (req.dx !== undefined && wide) || (vertical && tall);
   }
 
   /** @param {Extract<EditStep, {type:"page_scroll"}>} request */
@@ -1259,13 +1374,16 @@ export function runPage(step) {
     const element = request.target === undefined ? undefined : locateUnique(request.target);
     dispatched = true;
     const hasDelta = request.dx !== undefined || request.dy !== undefined;
-    if (element === undefined || scrollsSelf(element, request, hasDelta)) {
+    if (element === undefined || scrollsSelf(element, request)) {
       const target = element ?? root;
       scrollContainer(target, request.to, request.dx, request.dy);
       return scrollReply(target);
     }
     if (!hasDelta || request.to !== undefined) {
-      scrollInto(element, request.to);
+      /** @type {Record<"top"|"bottom"|"center", ScrollLogicalPosition>} */
+      const blocks = { top: "start", bottom: "end", center: "center" };
+      const block = request.to === undefined ? "center" : blocks[request.to];
+      element.scrollIntoView({ block, inline: "nearest" });
     }
     if (hasDelta) {
       scrollContainer(root, undefined, request.dx, request.dy);
@@ -1283,22 +1401,17 @@ export function runPage(step) {
     if (nested.length === 1 && nested[0] instanceof view.HTMLInputElement) {
       return nested[0];
     }
-    const message =
-      nested.length > 1
-        ? `Multiple file inputs (${nested.length} found) inside target. Narrow the selector.`
-        : "Expected a file input, a label for one, or a wrapper containing one file input.";
-    throw new PageError(nested.length > 1 ? "ambiguous_target" : "unsupported_action", message);
+    const many = nested.length > 1;
+    const message = many
+      ? `Multiple file inputs (${nested.length} found) inside target. Narrow the selector.`
+      : "Expected a file input, a label for one, or a wrapper containing one file input.";
+    throw new PageError(many ? "ambiguous_target" : "unsupported_action", message);
   }
 
   /** @param {string} base64 @param {typeof globalThis} hostView */
   function decodeBase64(base64, hostView) {
     try {
-      const raw = hostView.atob(base64);
-      const bytes = new Uint8Array(raw.length);
-      for (let i = 0; i < raw.length; i += 1) {
-        bytes[i] = raw.charCodeAt(i);
-      }
-      return bytes;
+      return Uint8Array.from(hostView.atob(base64), (character) => character.charCodeAt(0));
     } catch {
       throw new PageError("invalid_argument", "Invalid base64 file data.");
     }
@@ -1307,13 +1420,12 @@ export function runPage(step) {
   /** @param {UploadFile[]} files @param {typeof globalThis} hostView */
   function buildDataTransfer(files, hostView) {
     const transfer = new hostView.DataTransfer();
-    const names = [];
-    for (const file of files) {
+    const names = files.map((file) => {
       const bytes = decodeBase64(file.base64, hostView);
       const type = file.mimeType === "" ? "application/octet-stream" : file.mimeType;
       transfer.items.add(new hostView.File([bytes], file.name, { type }));
-      names.push(file.name);
-    }
+      return file.name;
+    });
     return { transfer, names };
   }
 
@@ -1336,7 +1448,9 @@ export function runPage(step) {
   function upload(request) {
     const input = resolveUploadInput(request);
     const hostView = input.ownerDocument.defaultView ?? globalThis;
-    if (typeof hostView.File !== "function" || typeof hostView.DataTransfer !== "function") {
+    const supported =
+      typeof hostView.File === "function" && typeof hostView.DataTransfer === "function";
+    if (!supported) {
       throw new PageError(
         "unsupported_action",
         "This browser context does not support File or DataTransfer.",
@@ -1364,14 +1478,13 @@ export function runPage(step) {
     if (dispatched && gone) {
       return { dispatched, verified: false, unmounted: true, ...extra };
     }
-    if (!verified || gone) {
-      const error = {
-        code: "verification_failed",
-        message: "The control changed or did not retain the requested state. Read fresh controls.",
-      };
-      return { dispatched, verified: false, ...(step.type === "page_fill" ? extra : {}), error };
-    }
-    return { dispatched, verified: true, ...extra };
+    const error = {
+      code: "verification_failed",
+      message: "The control changed or did not retain the requested state. Read fresh controls.",
+    };
+    return !verified || gone
+      ? { dispatched, verified: false, ...(step.type === "page_fill" ? extra : {}), error }
+      : { dispatched, verified: true, ...extra };
   }
 
   /** @param {EditStep} request */
@@ -1428,11 +1541,8 @@ export function runPage(step) {
     return { ...page, ...edit(step) };
   } catch (cause) {
     if (cause instanceof PageError) {
-      return {
-        error: { code: cause.code, message: cause.message },
-        dispatched,
-        ...(cause.href === undefined ? {} : { href: cause.href }),
-      };
+      const result = { error: { code: cause.code, message: cause.message }, dispatched };
+      return cause.href === undefined ? result : { ...result, href: cause.href };
     }
     return failure();
   }

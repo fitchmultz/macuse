@@ -275,12 +275,83 @@ nodeTest("page_eval returns JSON null for an expression that evaluates to undefi
   assert.equal(result.steps[0]?.result, null);
 });
 
+nodeTest("page_eval serializes once and returns normalized JSON", async () => {
+  const { session, document } = fixture();
+  const { structuredContent: result } = await session.callTool("macuse_act", {
+    ...pinned,
+    action: {
+      type: "page_eval",
+      expression: "({ toJSON() { document.marks += 1; return { marks: document.marks }; } })",
+    },
+  });
+  assert.equal(result.isError, false, result.error?.message);
+  assert.equal(document.marks, 1);
+  assert.deepEqual(result.steps[0]?.result, { marks: 1 });
+  const { valid, errorMessage } = validateOutput(result);
+  assert.ok(valid, errorMessage);
+});
+
+nodeTest(
+  "page_select values and frame metadata pass through reply validation and output schema",
+  async () => {
+    const frameItem = {
+      title: "Frame",
+      name: "frame",
+      src: "https://example.test/frame",
+      sameOrigin: true,
+      selector: "iframe#frame",
+      id: "frame",
+    };
+    const cases = [
+      {
+        action: { type: "page_select", target: { css: "#multi" }, value: "Beta" },
+        reply: { dispatched: true, verified: true, value: "a", values: ["a", "b"] },
+        expected: { dispatched: true, verified: true, value: "a", values: ["a", "b"] },
+      },
+      {
+        action: { type: "page_read", format: "frames" },
+        reply: { items: [frameItem], total: 1, hasMore: false },
+        expected: { items: [frameItem], total: 1, hasMore: false },
+      },
+    ];
+    for (const { action, reply, expected } of cases) {
+      const session = new MacuseSession({
+        nativeClient: {
+          async call(method) {
+            assert.equal(method, "browser_page");
+            return {
+              tabId,
+              tabIndex: 2,
+              browserTabChanged: false,
+              browserFocusChanged: false,
+              reply: JSON.stringify(reply),
+            };
+          },
+          reset: async () => ({}),
+          stop: async () => undefined,
+          status: () => ({ running: false, activeRequests: 0 }),
+        },
+      });
+      const { structuredContent: result } = await session.callTool("macuse_act", {
+        ...pinned,
+        action,
+      });
+      assert.equal(result.isError, false, result.error?.message);
+      assert.partialDeepStrictEqual(result.steps[0], expected);
+      const { valid, errorMessage } = validateOutput(result);
+      assert.ok(valid, errorMessage);
+    }
+  },
+);
+
 nodeTest("Apple Events reports page_eval syntax, execution and serialization errors", async () => {
   const { session } = fixture();
   for (const [expression, reason] of /** @type {const} */ ([
     ["1 +", /unexpected token/iu],
     ["(() => {throw new Error('missing field')})()", /missing field/u],
     ["(() => {const a = {}; a.self = a; return a})()", /circular/iu],
+    ["(() => {})", /JSON-serializable/u],
+    ["Symbol('x')", /JSON-serializable/u],
     ["Promise.resolve(1)", /page_eval is synchronous/u],
   ])) {
     const { structuredContent: result } = await session.callTool("macuse_act", {
@@ -567,6 +638,9 @@ nodeTest(
       { items: [], total: 1.5 },
       { items: [], hasMore: "yes" },
       { items: [], result: 1 },
+      { items: [], values: ["a", 1] },
+      { items: [], selector: 1 },
+      { items: [], id: false },
       { dispatched: true, verified: true, count: "1" },
       { dispatched: true, verified: true, names: [123] },
       { dispatched: true, verified: true, scrollX: Infinity },

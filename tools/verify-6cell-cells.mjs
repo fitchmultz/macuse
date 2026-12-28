@@ -7,6 +7,7 @@ import { dirname, join, sep } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import { satisfies } from "semver";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { primaryTools, recordingTools } from "../lib/tools.mjs";
 import { screenshotData } from "./tests/native-stream-fixture.mjs";
@@ -151,6 +152,30 @@ function stagePlugin() {
     record(JSON.parse(readFileSync(join(plugin, "plugin.json"), "utf8"))).name,
     "fitchmultz.macuse",
   );
+  const cliCheck = runRoamCliCheck(stage);
+  // chord.plugins declares roam/ relative to the package. The package is the
+  // plugin root so that Chord can also bundle its sibling lib/durable/core.mjs.
+  return { plugin: stage, cliCheck };
+}
+
+/** @param {string} stage */
+function runRoamCliCheck(stage) {
+  const manifest = record(JSON.parse(readFileSync(join(root, "package.json"), "utf8")));
+  const range =
+    isObject(manifest.engines) && typeof manifest.engines.node === "string"
+      ? manifest.engines.node.trim()
+      : "";
+  if (range !== "" && !satisfies(process.versions.node, range)) {
+    return {
+      skipped: true,
+      reason: `Node ${process.versions.node} does not satisfy ${range}`,
+    };
+  }
+  return { skipped: false, findings: checkPlugin(stage) };
+}
+
+/** @param {string} stage @returns {Fields[]} */
+function checkPlugin(stage) {
   const cli = join(root, "dist/pi-roam.js");
   assert.ok(realpathSync(cli) === cli);
   const result = spawnSync(process.execPath, [cli, "plugin", "check", stage, "--json"], {
@@ -161,9 +186,7 @@ function stagePlugin() {
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   const findings = records(JSON.parse(result.stdout));
   assert.deepEqual(findings, []);
-  // chord.plugins declares roam/ relative to the package. The package is the
-  // plugin root so that Chord can also bundle its sibling lib/durable/core.mjs.
-  return { plugin: stage, findings };
+  return findings;
 }
 
 /** @param {Fields} ai @param {string} name @param {Fields} args @param {string} id */
@@ -296,7 +319,7 @@ async function verifyWebFacet(stage, api) {
 }
 
 async function roam() {
-  const { plugin, findings } = stagePlugin();
+  const { plugin, cliCheck } = stagePlugin();
   const api = join(root, "dist/src/api/v1");
   const ai = await load(join(dependency("pi-ai").realpath, "dist/index.js"));
   const host = await load(join(api, "index.js"));
@@ -324,7 +347,7 @@ async function roam() {
       await call(harness, "restart", context);
       const after = await probeRoam(harness, worker, ai, context, "after-restart");
       assert.ok(isDeepStrictEqual(after, before), "Roam exposure changed after restart");
-      return { plugin: "fitchmultz.macuse", findings, web, ...before, restart: "passed" };
+      return { plugin: "fitchmultz.macuse", cliCheck, web, ...before, restart: "passed" };
     } finally {
       await call(harness, "close", context);
       assert.deepEqual(record(harness).errors, []);

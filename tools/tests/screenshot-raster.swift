@@ -360,6 +360,19 @@ private func requireMatch(_ match: OCRMatch?, _ label: String) throws -> OCRMatc
     try check(
       imageOnly["ocr"] == nil && imageOnlyHash == thumbnailHash,
       "Image-only result differed from thumbnail with OCR")
+    // OCR must recognize at capture resolution, not at the exported thumbnail size.
+    let direct = try await raster.result(
+      ["maxImageDimension": 32, "ocr": true, "format": "png"], crop: nil, maxDimension: 32,
+      marks: nil)
+    try check(try decode(direct).width == 32, "Direct OCR export width was not 32")
+    let directLines = try requireObjectArray(direct, "ocr", "direct")
+    guard let directLine = directLines.first(where: { $0["text"] as? String == line.text }) else {
+      throw TestFailure(message: "Direct OCR missed \(line.text) when exporting at 32px")
+    }
+    try check(
+      try requireRectMap(directLine["frame"], "direct.frame")
+        == requireRectMap(line.frame.json, "line.frame.json"),
+      "Direct OCR frame diverged from full-resolution recognition")
     for option: Object in [["screenshot": true], ["saveImagePath": "out.jpg"]] {
       var request = option
       request["ocr"] = "text"

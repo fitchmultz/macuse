@@ -5,6 +5,7 @@ export interface NativeCallOptions {
 }
 export interface NativeStatus {
   running: boolean;
+  launchError?: string;
   activeRequests: number;
   bundlePath?: string;
   signingMode?: "release" | "configured";

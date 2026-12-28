@@ -112,7 +112,19 @@ function checkRequirements(args, nested) {
   }
 }
 
-/** @param {import("node:test").TestContext} t @param {{corrupt?:boolean, revision?:string, invalidInstaller?:boolean, loseRace?:boolean, cancelAt?:string}} [options] */
+/** @param {string} home @param {string} [stderr] @param {string | number} [code] @param {string} [message] @param {string} [signal] */
+function commandFailure(home, stderr, code, message, signal) {
+  const detail =
+    message ??
+    `Command failed: /usr/bin/curl -q --output ${join(home, ".release-999999-AbCdEf", "MacuseHelper-arm64.zip")} https://example.invalid\n${stderr ?? ""}`;
+  return Object.assign(new Error(detail), {
+    ...(stderr === undefined ? {} : { stderr }),
+    ...(code === undefined ? {} : { code }),
+    ...(signal === undefined ? {} : { signal }),
+  });
+}
+
+/** @param {import("node:test").TestContext} t @param {{corrupt?:boolean, revision?:string, invalidInstaller?:boolean, loseRace?:boolean, cancelAt?:string, failAt?:string | undefined, failStderr?:string | undefined, failCode?:string | number | undefined, failSignal?:string | undefined, failMessage?:string | undefined}} [options] */
 async function fixture(t, options = {}) {
   const dir = await mkdtemp(join(tmpdir(), "macuse-release-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -136,6 +148,19 @@ async function fixture(t, options = {}) {
       assert.ok(signal?.aborted === true);
       signal.throwIfAborted();
     }
+  }
+  /** @param {string} event */
+  function maybeFail(event) {
+    if (options.failAt !== event) {
+      return;
+    }
+    throw commandFailure(
+      home,
+      options.failStderr,
+      options.failCode,
+      options.failMessage,
+      options.failSignal,
+    );
   }
   const payload = options.corrupt === true ? "damaged" : archive;
   t.mock.method(
@@ -163,9 +188,11 @@ async function fixture(t, options = {}) {
         assert.ok(zip !== undefined);
         await writeFile(zip, payload);
         started("download", signal);
+        maybeFail("download");
       } else if (file === "/usr/bin/ditto") {
         started("extract", signal);
         assert.deepEqual(args, ["-x", "-k", join(target, "MacuseHelper-arm64.zip"), target]);
+        maybeFail("extract");
         await writeApp(join(target, appName), options.revision ?? release.cdhash);
       } else if (file === "/usr/bin/codesign") {
         const nested = target.endsWith(installer);
@@ -173,6 +200,7 @@ async function fixture(t, options = {}) {
         const location = installed ? "installed" : "staged";
         started(`${location} ${nested ? "installer" : "app"}`, signal);
         checkRequirements(args, nested);
+        maybeFail(`${location} ${nested ? "installer" : "app"}`);
         if (nested && options.invalidInstaller === true) {
           throw new Error("Installer signature rejected");
         }
@@ -189,6 +217,7 @@ async function fixture(t, options = {}) {
         }
       } else {
         started("install", signal);
+        maybeFail("install");
         const [staged] = args;
         assert.ok(staged !== undefined);
         assert.equal(file, join(staged, installer));
@@ -338,6 +367,102 @@ nodeTest("reject malformed pins before invoking platform tools", async (t) => {
 });
 
 nodeTest(
+  "report clean operation failures with trimmed stderr and no raw argv or stage paths",
+  async (t) => {
+    const cases = [
+      [
+        "download",
+        "Macuse Helper download failed: curl: (22) not found",
+        "  curl: (22) not found \n",
+      ],
+      [
+        "staged app",
+        "Macuse Helper signature verification failed: codesign: invalid signature",
+        "\n codesign: invalid signature \n",
+      ],
+      [
+        "install",
+        "Macuse Helper installation failed: helper-install: denied",
+        "helper-install: denied\n",
+      ],
+    ];
+    for (const [failAt, expected, stderr] of cases) {
+      await t.test(failAt, async (s) => {
+        const { install } = await fixture(s, { failAt, failStderr: stderr });
+        await assert.rejects(install(), (error) => {
+          assert.ok(error instanceof Error);
+          assert.equal(error.message, expected);
+          assert.equal(error.message.includes(".release-"), false);
+          assert.equal(error.message.includes("/usr/bin/"), false);
+          assert.ok(error.cause instanceof Error);
+          assert.ok("stderr" in error.cause && error.cause.stderr === stderr);
+          return true;
+        });
+      });
+    }
+    await t.test("stage paths are scrubbed and execFile argv is never dumped", async (s) => {
+      const dir = await mkdtemp(join(tmpdir(), "mu-stage-"));
+      s.after(() => rm(dir, { recursive: true, force: true }));
+      const stageDir = join(dir, "helper home", ".release-123-AbCdEf");
+      const app = join(stageDir, appName);
+      await writeApp(app, release.cdhash);
+      const offline = await loadRelease(dir);
+      s.mock.method(
+        platform,
+        "run",
+        async (
+          /** @type {string} */ _file,
+          /** @type {string[]} */ _args,
+          /** @type {{signal?:AbortSignal} | undefined} */ _config,
+        ) => {
+          throw Object.assign(new Error(`Command failed: /usr/bin/codesign ${app}`), {
+            stderr: `codesign: failed for ${app}\n`,
+          });
+        },
+      );
+      await assert.rejects(offline.verify(app, release.cdhash, undefined, stageDir), (error) => {
+        assert.ok(error instanceof Error);
+        assert.equal(
+          error.message,
+          "Macuse Helper signature verification failed: codesign: failed for <stage>/MacuseHelper.app",
+        );
+        assert.equal(error.message.includes(".release-"), false);
+        assert.ok(error.cause instanceof Error);
+        assert.ok(
+          "stderr" in error.cause && error.cause.stderr === `codesign: failed for ${app}\n`,
+        );
+        return true;
+      });
+    });
+    await t.test("argv-bearing execFile failures fall back to the error code", async (s) => {
+      const { install } = await fixture(s, { failAt: "download", failCode: "ENOENT" });
+      await assert.rejects(install(), (error) => {
+        assert.ok(error instanceof Error);
+        assert.equal(error.message, "Macuse Helper download failed: ENOENT");
+        assert.equal(error.message.includes(".release-"), false);
+        assert.equal(error.message.includes("/usr/bin/curl"), false);
+        return true;
+      });
+    });
+    await t.test("numeric exit codes and signals are preserved when stderr is empty", async (s) => {
+      for (const [options, expected] of /** @type {const} */ ([
+        [{ failAt: "download", failStderr: "  \n", failCode: 22 }, "exit code 22"],
+        [{ failAt: "download", failStderr: "", failSignal: "SIGKILL" }, "signal SIGKILL"],
+      ])) {
+        const { install } = await fixture(s, options);
+        await assert.rejects(install(), (error) => {
+          assert.ok(error instanceof Error);
+          assert.equal(error.message, `Macuse Helper download failed: ${expected}`);
+          assert.equal(error.message.includes(".release-"), false);
+          assert.equal(error.message.includes("/usr/bin/curl"), false);
+          return true;
+        });
+      }
+    });
+  },
+);
+
+nodeTest(
   "a failed codesign aborts and joins its sibling before returning the first error",
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "mu-codesign-"));
@@ -364,7 +489,12 @@ nodeTest(
         signal.throwIfAborted();
       },
     );
-    await assert.rejects(offline.verify(app, release.cdhash), failure);
+    await assert.rejects(offline.verify(app, release.cdhash), (error) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, "Macuse Helper signature verification failed: invalid installer");
+      assert.equal(error.cause, failure);
+      return true;
+    });
     assert.equal(joined, true);
     assert.equal(runningChecks, 0);
   },

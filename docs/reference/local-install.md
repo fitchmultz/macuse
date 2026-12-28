@@ -68,7 +68,7 @@ Macuse uses the sign-in you already have in your browser. You don’t need to co
 
 If the tab is missing, check that Macuse is enabled in the intended profile and ask again. If Macuse finds the tab but can’t read it, check **Macuse → Details → Site access** for that site.
 
-Built-in reads, waits and form actions work without Apple Events or user scripts. Only custom `page_eval` expressions need **Macuse → Details → Allow User Scripts** on [Chrome 138 and later](https://developer.chrome.com/docs/extensions/reference/api/userScripts). Chrome 135–137 uses Developer mode for this; earlier versions lack `userScripts.execute`.
+Built-in reads, waits and form actions work without Apple Events or user scripts. Only custom `page_eval` expressions need **Macuse → Details → Allow User Scripts** on [Chrome 138 and later](https://developer.chrome.com/docs/extensions/reference/api/userScripts). Chrome 135–137 uses Developer mode for this; earlier versions lack `userScripts.execute`. After turning on **Allow User Scripts**, click **Reload** on the Macuse card at `chrome://extensions` or `brave://extensions` in that profile. Linked `page_eval` runs in an isolated `USER_SCRIPT` world, separate from the page’s own JavaScript globals.
 
 ### Check a stalled page
 
@@ -148,7 +148,7 @@ npm ci --omit=dev --ignore-scripts
 
 For local Pi installs, run `node scripts/prepare.mjs` again after each update. CLI, MCP and Antigravity installs do not need this step.
 
-**Contributing to Macuse?** Use `npm ci --ignore-scripts` instead of the `--omit=dev` command for both installation and updates. This includes the development tools. After editing the extension, run `npm run build` before Pi’s `/reload`. Restart after dependency or native Swift changes.
+**Contributing to Macuse?** Use `npm ci --ignore-scripts` instead of the `--omit=dev` command for both installation and updates. This includes the development tools. Contributors also need `npm@12.2.3`, `shellcheck` and `actionlint`. After editing the extension, run `npm run build` before Pi’s `/reload`. Restart after dependency or native Swift changes.
 
 ## CLI and session lifetime
 
@@ -246,7 +246,7 @@ Keep `page_*` actions pinned to one tab. Don’t substitute the selected tab or 
 
 In Pi, use `tool_search`, `codemode` or explicit tool selection for `macuse_record_start`, `macuse_record_status` and `macuse_record_stop`. Recording saves Accessibility steps locally with password redaction, not video. `maxDurationSec` defaults to 1800 (30 minutes). Recordings, screenshots and clipboard reads can still include private content.
 
-Older callers can still pass `allowMutating`, `safetyNote` and `allowRecording`; none is required. If a check fails after an action, inspect `dispatched`, `outcome` and the current app state. Don’t automatically repeat a dispatched action or one with `unknown_outcome`.
+Older callers can still pass `allowMutating` and `safetyNote`; `macuse_record_start` still accepts the optional legacy `allowRecording` flag. None is required. If a check fails after an action, inspect `dispatched`, `outcome` and the current app state. Don’t automatically repeat a dispatched action or one with `unknown_outcome`.
 
 ### Selecting tools in the Pi SDK
 

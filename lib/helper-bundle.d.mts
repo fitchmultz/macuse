@@ -1,5 +1,4 @@
 import type { Readable, Writable } from "node:stream";
-export const HELPER_BUNDLE_ID: string;
 export interface HelperSession {
   input: Readable;
   output: Writable;
@@ -12,7 +11,7 @@ export interface HelperSession {
   [Symbol.asyncDispose]: () => Promise<void>;
 }
 export function terminateHelperPid(pid: number | undefined, signal?: AbortSignal): Promise<void>;
-export function daemonSocketPath(appPath: string): string;
+export function daemonSocketPath(appPath: string): string | undefined;
 export function connectDaemon(
   path: string,
   signal: AbortSignal,

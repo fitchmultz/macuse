@@ -13,6 +13,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Text, TuiMainScreen } from "@earendil-works/pi-tui";
 import { renderersForTool } from "../../extensions/macuse-renderers.ts";
+import { createRuntimeTargets } from "../../lib/host-locality.mjs";
 import {
   canRestoreMacuseImages,
   restoreMacuseImages,
@@ -98,12 +99,16 @@ const mac = { skip: process.platform !== "darwin" };
  *   },
  *   getActiveTools: () => string[],
  *   getAllTools: () => { name: string, reachesTools?: unknown, deactivated?: true }[],
+ *   getSettings: () => unknown,
  *   setActiveTools: (names: string[]) => void,
  * }} PiApiMock
  */
 
-/** @param {ReturnType<PiApiMock["getAllTools"]>} [availableTools] */
-function extensionFixture(availableTools = []) {
+/**
+ * @param {ReturnType<PiApiMock["getAllTools"]>} [availableTools]
+ * @param {unknown} [settings]
+ */
+function extensionFixture(availableTools = [], settings) {
   /** @type {{ type: "custom"; customType: string; data: unknown }[]} */
   const entries = [];
   /** @type {string[]} */
@@ -156,6 +161,7 @@ function extensionFixture(availableTools = []) {
     events,
     getActiveTools: () => active,
     getAllTools: () => availableTools,
+    getSettings: () => settings,
     setActiveTools(names) {
       active = names;
     },
@@ -185,6 +191,30 @@ nodeTest(
     assert.deepEqual(f.getActiveTools(), []);
   },
 );
+
+nodeTest("macuse respects explicit tool_search removal in Vanilla Pi settings", mac, async () => {
+  const search = { name: "tool_search", reachesTools: true };
+  for (const [defaultTools, active] of /** @type {const} */ ([
+    [[], []],
+    [["-tool_search"], []],
+    [["-bash"], ["tool_search"]],
+    [["read", "bash"], []],
+    [["read", "tool_search"], ["tool_search"]],
+    [["+tool_search", "-tool_search"], []],
+    [["-tool_search", "+tool_search"], ["tool_search"]],
+  ])) {
+    const f = extensionFixture([{ name: "macuse_record_start" }, search], {
+      defaultTools: [...defaultTools],
+    });
+    const start = f.handlers.get("session_start");
+    assert.ok(start);
+    await start(
+      { type: "session_start", reason: "reload" },
+      { sessionManager: { getBranch: () => [] } },
+    );
+    assert.deepEqual(f.getActiveTools(), active, JSON.stringify(defaultTools));
+  }
+});
 
 nodeTest("macuse defers images when restoring branch tool state", mac, async (t) => {
   const f = extensionFixture([
@@ -703,7 +733,7 @@ function commandFixture(t) {
     const { message, level } = notify.mock.calls[0]?.result ?? { message: "", level: "" };
     return { select, notify, message, level };
   }
-  return { call, run };
+  return { call, run, tools: f.tools };
 }
 
 nodeTest("headless commands and cancelled setup leave Macuse idle", mac, async (t) => {
@@ -751,10 +781,9 @@ nodeTest(
       permissions: { accessibility: true, screenCapture: false },
     }));
     assert.match((await run("macuse-setup", "Mac apps")).message, /Accessibility: granted/);
-    assert.match(
-      (await run("macuse-setup", "Screenshots and OCR")).message,
-      /Screen & System Audio Recording/,
-    );
+    const screenWarning = (await run("macuse-setup", "Screenshots and OCR")).message;
+    assert.match(screenWarning, /Screen & System Audio Recording/);
+    assert.match(screenWarning, /macuse_reset\(\{ restart: true \}\)/);
   },
 );
 
@@ -766,6 +795,14 @@ nodeTest("Safari setup separates Automation from the manual JavaScript setting",
   const closed = await run("macuse-setup", "Safari");
   assert.match(closed.message, /Open Safari.*\/macuse-setup/);
   assert.doesNotMatch(closed.message, /granted/);
+  call.mock.mockImplementation(async () => ({
+    apps: [],
+    permissions: { automation: [] },
+  }));
+  const notRunning = await run("macuse-setup", "Safari");
+  assert.equal(notRunning.message, "Open Safari, then choose Safari in /macuse-setup.");
+  assert.equal(notRunning.level, "warning");
+  assert.doesNotMatch(notRunning.message, /System Settings|Show features/u);
   for (const status of ["denied", "not_determined", "unavailable", "granted"]) {
     call.mock.mockImplementation(async () => ({
       permissions: { automation: [{ bundleId: "com.apple.Safari", status }] },
@@ -774,6 +811,7 @@ nodeTest("Safari setup separates Automation from the manual JavaScript setting",
     assert.ok(message.includes(status === "not_determined" ? "awaiting permission" : status));
     assert.match(message, /Show features for web developers/);
     assert.match(message, /Developer.*Allow JavaScript from Apple Events/);
+    assert.match(message, /Accessibility.*\/macuse-setup.*Mac apps/);
     if (status === "granted") {
       assert.match(message, /Automation.*granted/);
     } else {
@@ -781,12 +819,23 @@ nodeTest("Safari setup separates Automation from the manual JavaScript setting",
       assert.match(message, /Automation.*Macuse Helper/);
     }
   }
-  call.mock.mockImplementation(async () => ({
-    permissions: { automationError: { message: "The request timed out." } },
-  }));
-  const timeout = await run("macuse-setup", "Safari");
-  assert.match(timeout.message, /unavailable.*timed out/s);
-  assert.doesNotMatch(timeout.message, /granted|\{/);
+  for (const permissions of [
+    { automationError: { message: "The request timed out." } },
+    {
+      automation: [
+        {
+          bundleId: "com.apple.Safari",
+          status: "unavailable",
+          error: { message: "The request timed out." },
+        },
+      ],
+    },
+  ]) {
+    call.mock.mockImplementation(async () => ({ permissions }));
+    const timeout = await run("macuse-setup", "Safari");
+    assert.match(timeout.message, /unavailable.*timed out/s);
+    assert.doesNotMatch(timeout.message, /granted|\{/);
+  }
   for (const { arguments: args } of call.mock.calls) {
     assert.deepEqual(args.slice(0, 2), [
       "list",
@@ -826,6 +875,9 @@ nodeTest(
         ),
       );
       assert.match(message, /profile.*Developer mode.*Load unpacked.*Cmd-Shift-G/s);
+      assert.match(message, /Macuse → Details → Allow User Scripts/u);
+      assert.match(message, /Chrome 138\+; Developer mode on 135–137/u);
+      assert.match(message, /Reload.*extension/u);
       // Pi pads status notices by one column on each side. Both values must copy as one line.
       const rows = new Set(new Text(message, 1, 0).render(46).map((line) => line.trim()));
       assert.ok(rows.has(`${browser.toLowerCase()}://extensions`));
@@ -867,6 +919,59 @@ nodeTest(
     assert.match((await run("macuse-stop")).message, /disconnected/);
     assert.equal(stop.mock.callCount(), 1);
     assert.match((await run("macuse-status")).message, /Macuse is idle/);
+  },
+);
+
+nodeTest(
+  "macuse-status reads transport launchError instead of tool result errors",
+  mac,
+  async (t) => {
+    const { call, run, tools } = commandFixture(t);
+    const idle = "Macuse is idle. Pi connects to Macuse Helper on first use.";
+    assert.equal((await run("macuse-status")).message, idle);
+    const observe = tools.get("macuse_observe");
+    assert.ok(observe);
+    const invalid = await observe.execute("invalid", {}, undefined, undefined, {
+      cwd: process.cwd(),
+      sessionManager: {},
+    });
+    assert.equal(invalid.isError, true);
+    assert.equal((await run("macuse-status")).message, idle);
+    call.mock.mockImplementation(async () => {
+      throw new NativeRpcError("focus_required", "Browser tab requires focus.");
+    });
+    const result = await observe.execute("id", { windowId: 7 }, undefined, undefined, {
+      cwd: process.cwd(),
+      sessionManager: {},
+    });
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent.error?.code, "focus_required");
+    assert.equal((await run("macuse-status")).message, idle);
+    /** @type {import("../../lib/native-client.mjs").NativeStatus} */
+    let native = {
+      running: false,
+      activeRequests: 0,
+      launchError: "Failed to launch \u001b[31mMacuseHelper.app\u001b[0m: missing binary",
+    };
+    t.mock.method(NativeClient.prototype, "status", () => native);
+    const failed = await run("macuse-status");
+    assert.match(
+      failed.message,
+      /Macuse Helper failed to start: Failed to launch MacuseHelper\.app: missing binary/u,
+    );
+    assert.doesNotMatch(failed.message, /\u001b/u);
+    assert.equal(failed.level, "warning");
+    native = {
+      running: true,
+      activeRequests: 0,
+      transport: "socket",
+      pid: 99,
+      launchError: "stale launch error",
+    };
+    const live = await run("macuse-status");
+    assert.match(live.message, /Macuse Helper: connected.*PID 99/u);
+    assert.doesNotMatch(live.message, /failed to start/u);
+    assert.equal(live.level, "info");
   },
 );
 
@@ -2188,6 +2293,7 @@ nodeTest("AX diff cards show counts and changed refs without printing the raw re
     diff: {
       fromSnapshotId: "baseline",
       baselineTruncated: false,
+      additionsUnknown: true,
       removalsUnknown: true,
       added: [{ ref: "e1", value: "a large added record" }],
       removed: [],
@@ -2212,6 +2318,7 @@ nodeTest("AX diff cards show counts and changed refs without printing the raw re
   );
   assert.match(timedOutCollapsed, /\[truncated: timeout\]/);
   assert.match(timedOutCollapsed, /1 added, removals unknown \(timed out\), 0 changed/);
+  assert.doesNotMatch(timedOutCollapsed, /additionsUnknown/u);
   assert.doesNotMatch(timedOutCollapsed, /large added record/);
 
   const timedOutExpanded = renderCard(
@@ -2232,6 +2339,7 @@ nodeTest("AX diff cards show counts and changed refs without printing the raw re
   );
   assert.match(timedOutExpanded, /\[truncated: timeout\]/);
   assert.match(timedOutExpanded, /1 added, removals unknown \(timed out\), 0 changed/);
+  assert.match(timedOutExpanded, /"additionsUnknown": true/);
   assert.match(timedOutExpanded, /"removalsUnknown": true/);
   assert.doesNotMatch(timedOutExpanded, /large added record/);
 });
@@ -3710,6 +3818,157 @@ nodeTest(
 );
 
 nodeTest(
+  "filtered macuse_list preserves valid tabs live and across Pi branch replay",
+  mac,
+  async (t) => {
+    const previous = process.env.MACUSE_HOST_ID;
+    t.after(() => {
+      if (previous === undefined) {
+        delete process.env.MACUSE_HOST_ID;
+      } else {
+        process.env.MACUSE_HOST_ID = previous;
+      }
+    });
+    process.env.MACUSE_HOST_ID = "mac-filter-host";
+    const f = extensionFixture();
+    t.after(async () => {
+      await f.handlers.get("session_shutdown")?.();
+    });
+    const list = f.tools.get("macuse_list");
+    const observe = f.tools.get("macuse_observe");
+    const act = f.tools.get("macuse_act");
+    const sessionStart = f.handlers.get("session_start");
+    assert.ok(list && observe && act && sessionStart);
+
+    const priorBranch = [
+      {
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "prior-runtime",
+          toolName: "macuse_observe",
+          isError: false,
+          details: { macuse: { hostId: "mac-filter-host", runtimeId: "old-runtime" } },
+        },
+      },
+    ];
+    await sessionStart(
+      { type: "session_start", reason: "resume" },
+      { sessionManager: { getBranch: () => priorBranch } },
+    );
+
+    const fullTabs = [{ index: 1 }, { index: 2 }, { tabId: "t1" }];
+    let unfilteredSubset = false;
+    t.mock.method(
+      MacuseSession.prototype,
+      "callTool",
+      async (/** @type {string} */ tool, /** @type {unknown} */ input) => {
+        if (tool === "macuse_list") {
+          const filtered = isRecord(input) && typeof input.query === "string";
+          const tabs = filtered || unfilteredSubset ? [{ index: 1 }] : fullTabs;
+          return mockSessionResult(tool, {
+            windows: [{ windowId: 7, pid: 100, browser: { tabs, truncated: false } }],
+          });
+        }
+        if (tool === "macuse_observe") {
+          return mockSessionResult(tool, { window: { windowId: 7, pid: 100 } });
+        }
+        const actions = isRecord(input) && Array.isArray(input.actions) ? input.actions : [];
+        const single = isRecord(input) && isRecord(input.action) ? [input.action] : actions;
+        return mockSessionResult(tool, {
+          windowId: 7,
+          ...(isRecord(input) && typeof input.tabIndex === "number"
+            ? { tabIndex: input.tabIndex }
+            : {}),
+          ...(isRecord(input) && typeof input.tabId === "string" ? { tabId: input.tabId } : {}),
+          steps: single.map((step) => ({
+            type: isRecord(step) ? step.type : "page_read",
+            status: "ok",
+          })),
+        });
+      },
+    );
+
+    const ctx = { cwd: process.cwd() };
+    /** @type {Record<string, unknown>[]} */
+    const recordedDetails = [];
+    /** @type {Record<string, unknown>[]} */
+    const recordedLocality = [];
+    /** @param {string} id @param {string} name @param {Record<string, unknown>} args */
+    const run = async (id, name, args) => {
+      const tool = f.tools.get(name);
+      assert.ok(tool);
+      const result = await tool.execute(id, args, undefined, undefined, ctx);
+      assert.equal(result.isError, false, `${name}:${id}`);
+      const marker = f.entries.pop();
+      assert.ok(marker && isRecord(marker.data));
+      recordedLocality.push(marker.data);
+      recordedDetails.push(result.details.macuse);
+      return result;
+    };
+
+    await run("list-full", "macuse_list", { includeBrowserTabs: true });
+    await run("obs", "macuse_observe", { windowId: 7 });
+    await run("read-1", "macuse_act", { windowId: 7, tabIndex: 1, action: { type: "page_read" } });
+    await run("read-2", "macuse_act", { windowId: 7, tabIndex: 2, action: { type: "page_read" } });
+    await run("read-t1", "macuse_act", { windowId: 7, tabId: "t1", action: { type: "page_read" } });
+    const filteredResult = await run("list-filtered", "macuse_list", {
+      includeBrowserTabs: true,
+      query: "example",
+    });
+    assert.equal(filteredResult.details.macuse.filtered, true);
+    assert.equal(recordedLocality.at(-1)?.filtered, true);
+
+    const click = { type: "page_click", target: { ref: "p1" } };
+    const targets = [{ tabIndex: 1 }, { tabIndex: 2 }, { tabId: "t1" }];
+    // Valid tabs survive live filtered macuse_list.
+    for (const target of targets) {
+      const res = await act.execute(
+        `live-${JSON.stringify(target)}`,
+        { windowId: 7, ...target, action: click },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(res.isError, false, `live:${JSON.stringify(target)}`);
+    }
+
+    // Replaying persisted toolResult details or compact macuse.locality markers without request args preserves valid tabs.
+    for (const [label, records] of /** @type {const} */ ([
+      ["details", recordedDetails],
+      ["locality", recordedLocality],
+    ])) {
+      const tracker = createRuntimeTargets("restarted");
+      for (const record of records) {
+        tracker.recordResult(record);
+      }
+      for (const target of targets) {
+        assert.ok(
+          "args" in tracker.checkCall("macuse_act", { windowId: 7, ...target, action: click }),
+          `${label}:${JSON.stringify(target)}`,
+        );
+      }
+    }
+
+    // An unfiltered list with truncated:false still reconciles missing tabs on replay.
+    unfilteredSubset = true;
+    await run("list-unfiltered", "macuse_list", { includeBrowserTabs: true });
+    for (const records of [recordedDetails, recordedLocality]) {
+      const tracker = createRuntimeTargets("restarted");
+      for (const record of records) {
+        tracker.recordResult(record);
+      }
+      assert.ok(
+        "code" in tracker.checkCall("macuse_act", { windowId: 7, tabIndex: 2, action: click }),
+      );
+      assert.ok(
+        "code" in tracker.checkCall("macuse_act", { windowId: 7, tabId: "t1", action: click }),
+      );
+    }
+  },
+);
+
+nodeTest(
   "Vanilla Pi host without deactivated flag, 3rd on() argument, or systemPromptOptions does not throw",
   mac,
   async () => {
@@ -3757,3 +4016,245 @@ nodeTest(
     assert.deepEqual(active, ["tool_search"]);
   },
 );
+
+nodeTest("action call cards show targets, parameters, and clipped URLs", () => {
+  /** @type {Array<[Record<string, unknown>, RegExp]>} */
+  const cases = [
+    [{ type: "click", ref: "e4" }, /click e4/u],
+    [{ type: "type", ref: "e4", text: "private" }, /type e4/u],
+    [
+      { type: "set_value", ref: { role: "AXTextField", text: "Name" } },
+      /set_value AXTextField exact:"Name"/u,
+    ],
+    [
+      { type: "page_press", target: { role: "button", name: "Continue" }, key: "Enter" },
+      /page_press button "Continue"/u,
+    ],
+    [{ type: "switch_tab", tabId: "72" }, /switch_tab tab 72/u],
+    [{ type: "scroll", direction: "down", amount: 3, ref: "e4" }, /scroll down amount 3 e4/u],
+    [{ type: "window_resize", width: 800, height: 600 }, /window_resize 800×600/u],
+    [{ type: "sleep", ms: 250 }, /sleep 250 ms/u],
+    [
+      { type: "open_url", url: "https://app.example/docs" },
+      /open_url https:\/\/app\.example\/docs/u,
+    ],
+    [
+      {
+        type: "clipboard_write",
+        items: [{ text: "secret-one" }, { html: "secret-two" }],
+      },
+      /clipboard_write \(2 items\)/u,
+    ],
+  ];
+  for (const [action, pattern] of cases) {
+    const card = renderCard("macuse_act", { windowId: 7, action }, undefined);
+    assert.match(card, pattern);
+    assert.doesNotMatch(card, /private|secret-one/u);
+  }
+  const wait = renderCard(
+    "macuse_act",
+    {
+      action: {
+        type: "wait",
+        condition: { kind: "element_present", role: "AXButton", text: "Continue" },
+      },
+    },
+    undefined,
+  );
+  assert.match(wait, /wait element_present AXButton "Continue"/u);
+  const pageWait = renderCard(
+    "macuse_act",
+    {
+      action: {
+        type: "page_wait",
+        target: { role: "button", name: "Submit" },
+        text: "Ready",
+        url: "/dashboard",
+        state: "absent",
+      },
+    },
+    undefined,
+    { width: 100 },
+  );
+  assert.match(pageWait, /page_wait button "Submit" text:"Ready" url:"\/dashboard" state:absent/u);
+  const fileWait = renderCard(
+    "macuse_act",
+    { action: { type: "page_wait", url: "file:///tmp/page.html" } },
+    undefined,
+  );
+  assert.match(fileWait, /page_wait url:"file:\/\/\/tmp\/page\.html"/u);
+  const matched = renderCard(
+    "macuse_act",
+    { actions: [{ type: "page_wait", text: "Ready" }] },
+    {
+      content: [],
+      details: { macuse: { steps: [{ type: "page_wait", status: "ok", matched: true }] } },
+      isError: false,
+    },
+  );
+  assert.match(matched, /page_wait matched/u);
+});
+
+nodeTest("observation cards identify menu bar and display scopes without duplicate labels", () => {
+  const menubar = renderCard(
+    "macuse_observe",
+    { scope: "menubar", windowId: 7, app: "Fixture", pid: 42 },
+    {
+      content: [],
+      isError: false,
+      details: {
+        macuse: {
+          tool: "macuse_observe",
+          isError: false,
+          window: { appName: "Fixture", pid: 42, windowId: 7, title: "Main" },
+          elements: [{ role: "AXMenuBarItem", ref: "e1" }],
+        },
+      },
+    },
+  );
+  assert.match(menubar, /menu bar · Fixture · PID 42/u);
+  assert.match(menubar, /1 menu bar element/u);
+  assert.doesNotMatch(menubar, /window #7/u);
+  const display = renderCard(
+    "macuse_observe",
+    { scope: "display", displayId: 5, query: "Save" },
+    {
+      content: [],
+      isError: false,
+      details: {
+        macuse: { tool: "macuse_observe", isError: false, scope: "display", displayId: 5 },
+      },
+    },
+  );
+  assert.match(display, /macuse_observe[^\n]*display #5[^\n]*"Save"/u);
+  assert.doesNotMatch(display, /macuse_observe[^\n]*display #5[^\n]*display/u);
+  assert.match(display, /✓ completed.*display #5/u);
+  const tile = renderCard(
+    "macuse_act",
+    {
+      displayId: 5,
+      action: { type: "window_tile", position: "top_left", displayId: 5 },
+    },
+    undefined,
+  );
+  assert.match(tile, /macuse_act[^\n]*display #5[^\n]*window_tile top left/u);
+  assert.doesNotMatch(tile, /window_tile top left display #5/u);
+});
+
+nodeTest("recording cards report stopping state and error headers", () => {
+  const base = {
+    tool: "macuse_record_stop",
+    isError: false,
+    sessionId: "fixture",
+    active: false,
+    stepCount: 1,
+    eventCount: 2,
+    redactedCount: 0,
+  };
+  const stopping = renderCard(
+    "macuse_record_stop",
+    {},
+    {
+      content: [],
+      isError: false,
+      details: {
+        macuse: { ...base, state: "stopping", stopReason: "max duration", elapsedMs: 1234 },
+      },
+    },
+  );
+  assert.match(stopping, /Recording stopping/u);
+  assert.match(stopping, /1234 ms/u);
+  assert.match(stopping, /Stop reason: max duration/u);
+  const failed = renderCard(
+    "macuse_record_stop",
+    {},
+    {
+      content: [{ type: "text", text: "Stopping failed" }],
+      isError: true,
+      details: { macuse: { ...base, isError: true, error: { message: "Stopping failed" } } },
+    },
+  );
+  assert.match(failed, /✗ failed/u);
+  assert.match(failed, /Stopping failed/u);
+});
+
+nodeTest("list hints and clipboard artifacts stay payload-free in collapsed cards", () => {
+  const list = renderCard(
+    "macuse_list",
+    {},
+    {
+      content: [],
+      isError: false,
+      details: {
+        macuse: {
+          tool: "macuse_list",
+          isError: false,
+          windows: [],
+          browserSetupHint: "No linked Chrome/Brave extension profile connected.",
+          unavailable: [{ pid: 1 }],
+        },
+      },
+    },
+  );
+  assert.match(list, /No linked Chrome\/Brave extension profile connected/u);
+  assert.match(list, /1 unavailable target/u);
+  const clipboard = renderCard(
+    "macuse_observe",
+    { scope: "clipboard", clipboard: { format: "uti", uti: "public.png" } },
+    {
+      content: [{ type: "text", text: '{"clipboardData":"private bytes"}' }],
+      isError: false,
+      details: {
+        macuse: {
+          tool: "macuse_observe",
+          isError: false,
+          scope: "clipboard",
+          format: "uti",
+          uti: "public.png",
+          artifact: { path: "/tmp/out.png" },
+        },
+      },
+    },
+  );
+  assert.match(clipboard, /Clipboard · public\.png/u);
+  assert.match(clipboard, /saved: \/tmp\/out\.png/u);
+  assert.doesNotMatch(clipboard, /private bytes/u);
+});
+
+nodeTest("collapsed OCR output hides whenever OCR ran and expanded calls widen the clip", () => {
+  for (const [tool, args] of /** @type {const} */ ([
+    ["macuse_observe", { windowId: 7, ocr: true }],
+    ["macuse_act", { windowId: 7, action: { type: "press", ref: "e1" }, ocrAfter: true }],
+  ])) {
+    const result = {
+      content: [{ type: "text", text: "OCR:\nprivate ocr text" }],
+      isError: false,
+      details: { macuse: { ocr: [{ text: "private ocr text" }] } },
+    };
+    assert.doesNotMatch(renderCard(tool, args, result, { width: 120 }), /private ocr text/u);
+    assert.match(renderCard(tool, args, result, { expanded: true }), /private ocr text/u);
+  }
+  const longRole = "AXCustomRole".repeat(30);
+  const args = { windowId: 7, role: longRole };
+  assert.ok(!renderCard("macuse_observe", args, undefined, { width: 1000 }).includes(longRole));
+  assert.ok(
+    renderCard("macuse_observe", args, undefined, { width: 1000, expanded: true }).includes(
+      longRole,
+    ),
+  );
+});
+
+nodeTest("card labels strip terminal strings and BiDi controls and clip wide graphemes", () => {
+  const payload =
+    'ok \u001b]8;;https://evil.example/\u0007link\u001b]8;;\u0007 \u001b[31mred\u001b[0m \u001bP1"x"\u001b\\ \u001b^pm\u001b\\ \u001b_apc\u001b\\ \u009b2J \u202eevil\u202c';
+  const card = renderCard(
+    "macuse_observe",
+    { windowId: 7, role: payload, query: "😀界".repeat(10) },
+    undefined,
+    { width: 80 },
+  );
+  assert.match(card, /ok link red evil/u);
+  assert.doesNotMatch(card, /\u009b|\u202e|\u001b\]|\u001bP|\u001b\^|\u001b_|evil\.example/u);
+  assert.ok(!card.includes("😀界".repeat(10)));
+  assert.match(card, /😀界😀界😀界😀界😀界\.\.\./u);
+});

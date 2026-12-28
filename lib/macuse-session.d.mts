@@ -50,6 +50,7 @@ export type SessionNativeClient = {
   stop: () => Promise<void>;
   status: () => {
     running: boolean;
+    launchError?: string;
     bundlePath?: string;
     signingMode?: string;
     pid?: number;

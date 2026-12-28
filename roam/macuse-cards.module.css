@@ -76,7 +76,7 @@
 
 .warning,
 .negative {
-  padding: var(--semantic-dimension-space-gap-small);
+  padding: var(--semantic-dimension-space-padding-small);
   border-radius: var(--semantic-dimension-radius-small);
 }
 
@@ -90,8 +90,9 @@
   color: var(--semantic-color-text-on-secondary-fill-negative);
 }
 
-@media (width < 48rem) {
-  .steps {
-    gap: var(--semantic-dimension-space-gap-small);
+@media (forced-colors: active) {
+  .warning,
+  .negative {
+    border: var(--semantic-dimension-border-width-default) solid CanvasText;
   }
 }

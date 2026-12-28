@@ -42,6 +42,8 @@ If you need custom `page_eval` expressions, load the unpacked extension instead:
 3. Press **⌘⇧G**, paste `~/Library/Application Support/macuse/browser`, press Return and select the folder.
 4. In **Macuse → Details**, turn on **Allow User Scripts** for `page_eval`.
 
+Click **Reload** on the Macuse card after turning on **Allow User Scripts**. Linked `page_eval` runs in an isolated `USER_SCRIPT` world.
+
 **Safari:** Open Safari, choose **Safari** in `/macuse-setup` and allow Macuse Helper to control Safari. In **Safari → Settings → Advanced**, turn on **Show features for web developers**. Then go to **Settings → Developer** and enable **Allow JavaScript from Apple Events**.
 
 Try asking Pi:

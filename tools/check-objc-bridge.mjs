@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -69,21 +69,50 @@ int main(void) {
 `;
 
 /**
+ * @param {{
+ *   error?: Error | undefined,
+ *   status: number | null,
+ *   signal: NodeJS.Signals | null,
+ *   stdout?: string | null | undefined,
+ *   stderr?: string | null | undefined,
+ * }} result
+ * @returns {string}
+ */
+function formatProcessFailure(result) {
+  /** @type {string[]} */
+  const parts = [];
+  if (result.error !== undefined) {
+    parts.push(result.error.message);
+  }
+  parts.push(
+    result.signal !== null
+      ? `signal ${result.signal}`
+      : `exit code ${result.status === null ? "unknown" : String(result.status)}`,
+  );
+  const stdout = (result.stdout ?? "").trim();
+  if (stdout !== "") {
+    parts.push(`stdout:\n${stdout}`);
+  }
+  const stderr = (result.stderr ?? "").trim();
+  if (stderr !== "") {
+    parts.push(`stderr:\n${stderr}`);
+  }
+  return parts.join("\n");
+}
+
+/**
  * @param {string} label
  * @param {string[]} args
  * @param {string} cwd
- * @param {NodeJS.ProcessEnv} [env]
  */
-function runClang(label, args, cwd, env) {
+function runClang(label, args, cwd) {
   const result = spawnSync("/usr/bin/xcrun", ["clang", ...args], {
     cwd,
     encoding: "utf8",
     timeout: 60_000,
-    ...(env === undefined ? {} : { env }),
   });
   if (result.error !== undefined || result.status !== 0) {
-    const detail = result.error?.message ?? `${result.stdout}${result.stderr}`.trim();
-    throw new Error(`ObjC bridge ${label} failed: ${detail}`);
+    throw new Error(`ObjC bridge ${label} failed:\n${formatProcessFailure(result)}`);
   }
 }
 
@@ -96,9 +125,7 @@ function runClang(label, args, cwd, env) {
 function runBinary(label, binary, cwd, env) {
   const result = spawnSync(binary, [], { cwd, encoding: "utf8", timeout: 30_000, env });
   if (result.error !== undefined || result.status !== 0) {
-    const detail =
-      result.error?.message ?? result.signal ?? `${result.stdout}${result.stderr}`.trim();
-    throw new Error(`ObjC bridge ${label} execution failed: ${detail}`);
+    throw new Error(`ObjC bridge ${label} execution failed:\n${formatProcessFailure(result)}`);
   }
 }
 
@@ -123,13 +150,15 @@ function checkNegativeControl(nativeDir, dir) {
     ],
     { cwd: dir, encoding: "utf8", timeout: 60_000 },
   );
-  if (result.error !== undefined) {
-    throw new Error(`ObjC bridge negative control failed to run: ${result.error.message}`);
-  }
-  const combined = `${result.stdout}${result.stderr}`;
-  if (result.status === 0 || !combined.includes("-Wdeprecated-declarations")) {
+  if (
+    result.error !== undefined ||
+    result.signal !== null ||
+    result.status === null ||
+    result.status === 0 ||
+    !`${result.stdout}${result.stderr}`.includes("-Wdeprecated-declarations")
+  ) {
     throw new Error(
-      "ObjC bridge negative control did not fail with -Wdeprecated-declarations outside ApplicationName.h.",
+      `ObjC bridge negative control ${result.error === undefined ? "did not fail with -Wdeprecated-declarations outside ApplicationName.h" : "failed to run"}:\n${formatProcessFailure(result)}`,
     );
   }
 }
@@ -217,8 +246,6 @@ export function runObjcBridgeCheck(nativeDir = defaultNativeDir) {
     });
 
     checkNegativeControl(includeDir, dir);
-    // Keep clang version visible for failure triage.
-    execFileSync("/usr/bin/xcrun", ["clang", "--version"], { stdio: "ignore" });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -795,6 +795,26 @@ private struct BrowserWindowCatalog {
       if tabId != nil && action == .select { try validate() }
       (tab, index) = try resolveTab(window, tabIndex: tabIndex, tabId: tabId)
     }
+    func safariDocument() throws -> (url: String?, name: String?) {
+      try (
+        url: connection.get(property(family.url, of: tab)).browserString,
+        name: connection.get(property(pName, of: tab)).browserString
+      )
+    }
+    // Safari has no tab ID. Detect a reordered or navigated index across the blocking AX check.
+    let document = family == .safari ? try safariDocument() : nil
+    func verifySafariDocument(_ current: (url: String?, name: String?)? = nil) throws {
+      guard let document else { return }
+      let latest: (url: String?, name: String?)
+      if let current {
+        latest = current
+      } else {
+        latest = try safariDocument()
+      }
+      guard latest.url == document.url, latest.name == document.name else {
+        throw RPCError(.targetChanged, "The Safari tab changed before dispatch. Observe again.")
+      }
+    }
 
     switch action {
     case .select:
@@ -802,6 +822,7 @@ private struct BrowserWindowCatalog {
       guard let index else { throw RPCError(.invalidArgument, "Missing tab selector.") }
       let data = family == .safari ? tab : Descriptor(int32: Int32(index))
       if tabId == nil { try validate() }
+      try verifySafariDocument()
       try connection.send(kAESetData, direct: property(key, of: window),
         arguments: [AEKeyword(keyAEData): data], mutating: true)
       if let tabId {
@@ -812,6 +833,7 @@ private struct BrowserWindowCatalog {
       }
     case .close:
       try validate()
+      try verifySafariDocument()
       try connection.send(kAEClose, direct: tab, mutating: true)
     case .reload:
       if family == .chromium {
@@ -826,7 +848,10 @@ private struct BrowserWindowCatalog {
           throw RPCError(.unsupportedAction, "Safari reload requires a web page URL.")
         }
         try validate()
-        try connection.send(kAESetData, direct: key, arguments: [AEKeyword(keyAEData): current],
+        let name = try connection.get(property(pName, of: tab)).browserString
+        let refreshed = try connection.get(key)
+        try verifySafariDocument((url: refreshed.browserString, name: name))
+        try connection.send(kAESetData, direct: key, arguments: [AEKeyword(keyAEData): refreshed],
           mutating: true)
       }
     }
@@ -861,40 +886,85 @@ private struct BrowserWindowCatalog {
   }
 }
 
+private struct AutomationPermissionEntry: Sendable {
+  let pid: pid_t
+  let bundleId: String?
+  let status: String
+  let hint: String?
+  let error: JSONPayload?
+
+  var json: Object {
+    var item: Object = [
+      "pid": pid, "bundleId": nullable(bundleId), "status": status,
+      "hint": nullable(hint),
+    ]
+    if let error { item["error"] = error.object }
+    return item
+  }
+}
+
+private func automationPermissionEntry(
+  _ app: NativeApp, op: BrowserOperation, prompt: Bool
+) -> AutomationPermissionEntry {
+  let pid = app.processIdentifier
+  do {
+    let status = try BrowserConnection(
+      pid: pid, birth: processBirthToken(pid: pid), op: op
+    ).permission(prompt: prompt)
+    return AutomationPermissionEntry(
+      pid: pid, bundleId: app.bundleIdentifier, status: status.rawValue,
+      hint: status == .granted ? nil : automationHint, error: nil)
+  } catch {
+    let failure = errorFor(error)
+    return AutomationPermissionEntry(
+      pid: pid, bundleId: app.bundleIdentifier,
+      status: AutomationPermission.unavailable.rawValue,
+      hint: failure.message, error: JSONPayload(failure.json))
+  }
+}
+
 @MainActor func browserAutomationPermissionReport(
   _ apps: [NativeApp], prompt: Bool, requestDeadline: DispatchTime? = nil
 ) async throws -> Object {
-  struct Entry: Sendable {
-    let pid: pid_t
-    let bundleId: String?
-    let status: String
-    let hint: String?
+  if prompt {
+    var entries = [AutomationPermissionEntry]()
+    for app in apps {
+      try Task.checkCancellation()
+      guard BrowserFamily(app: app) != nil else { continue }
+      let pid = app.processIdentifier
+      let (result, _) = await browserWork(prompt: true, requestDeadline: requestDeadline) {
+        op -> AutomationPermissionEntry in
+        try op.check()
+        let entry = automationPermissionEntry(app, op: op, prompt: true)
+        try op.check()
+        return entry
+      }
+      try Task.checkCancellation()
+      switch result {
+      case .success(let entry): entries.append(entry)
+      case .failure(let error):
+        let failure = errorFor(error)
+        entries.append(AutomationPermissionEntry(
+          pid: pid, bundleId: app.bundleIdentifier,
+          status: AutomationPermission.unavailable.rawValue,
+          hint: failure.message, error: JSONPayload(failure.json)))
+      }
+    }
+    return ["automation": entries.map(\.json)]
   }
   let (result, _) = await browserWork(prompt: prompt, requestDeadline: requestDeadline) { op in
-    let entries = try apps.compactMap { app -> Entry? in
+    var entries = [AutomationPermissionEntry]()
+    for app in apps {
       try op.check()
-      guard BrowserFamily(app: app) != nil else { return nil }
-      let pid = app.processIdentifier
-      let status = (try? BrowserConnection(pid: pid, birth: processBirthToken(pid: pid), op: op)
-        .permission(prompt: prompt)) ?? .unavailable
-      return Entry(
-        pid: pid, bundleId: app.bundleIdentifier, status: status.rawValue,
-        hint: status == .granted ? nil : automationHint)
+      guard BrowserFamily(app: app) != nil else { continue }
+      entries.append(automationPermissionEntry(app, op: op, prompt: prompt))
     }
     try op.check()
     return entries
   }
   try Task.checkCancellation()
   switch result {
-  case .success(let entries):
-    return [
-      "automation": entries.map {
-        [
-          "pid": $0.pid, "bundleId": nullable($0.bundleId), "status": $0.status,
-          "hint": nullable($0.hint),
-        ] as Object
-      }
-    ]
+  case .success(let entries): return ["automation": entries.map(\.json)]
   case .failure(let error): return ["automationError": errorFor(error).json]
   }
 }

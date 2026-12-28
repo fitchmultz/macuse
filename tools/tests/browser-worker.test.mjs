@@ -135,7 +135,7 @@ nodeTest(
     const popup = { postMessage: states.push.bind(states), onDisconnect: event() };
     onConnect.fire(popup);
     onMessage.fire({ id: "" });
-    assert.deepEqual(states, [false, true]);
+    assert.deepEqual(states, [{ status: "connecting" }, { status: "connected" }]);
     assert.equal(connectNative.mock.callCount(), 1);
     onMessage.fire({
       id: "nav",
@@ -364,7 +364,11 @@ nodeTest(
       assert.equal(executeScript.mock.callCount(), scripts + (type === "page_tabs" ? 0 : 1));
     }
     onDisconnect.fire();
-    assert.deepEqual(states, [false, true, false]);
+    assert.deepEqual(states, [
+      { status: "connecting" },
+      { status: "connected" },
+      { status: "connecting" },
+    ]);
     popup.onDisconnect.fire();
     assert.equal(connectNative.mock.callCount(), 2);
     reconnect.fire();
@@ -453,10 +457,18 @@ nodeTest(
     const workerPath = new URL("../../browser/worker.js?remediation=1", import.meta.url).href;
     await import(workerPath);
     assert.equal(connectNative.mock.callCount(), 1);
+    /** @type {unknown[]} */
+    const earlyStates = [];
+    const earlyPopup = {
+      postMessage: (/** @type {unknown} */ message) => earlyStates.push(message),
+      onDisconnect: event(),
+    };
+    onConnect.fire(earlyPopup);
+    assert.deepEqual(earlyStates, [{ status: "unavailable" }]);
     failConnect = false;
-    // Advance the scheduled backoff timer directly to prove scheduleReconnect fired after sync throw.
-    t.mock.timers.tick(250);
-    assert.equal(connectNative.mock.callCount(), 2);
+    // Advance the scheduled backoff timer directly to prove scheduleReconnect fired after sync throws.
+    t.mock.timers.tick(1000);
+    assert.equal(connectNative.mock.callCount(), 3);
     t.mock.timers.reset();
     let popupPosts = 0;
     const deadPopup = {
@@ -469,7 +481,7 @@ nodeTest(
       onDisconnect: event(),
     };
     onConnect.fire(deadPopup);
-    assert.equal(connectNative.mock.callCount(), 2);
+    assert.equal(connectNative.mock.callCount(), 3);
     assert.equal(deadPopup.postMessage.mock.callCount(), 1);
     onMessage.fire({ id: "" });
     assert.equal(deadPopup.postMessage.mock.callCount(), 2);
@@ -542,6 +554,8 @@ nodeTest(
     let failGet = false;
     let failSet = false;
     let failMove = false;
+    let failQueryWindow1 = false;
+    let missingWindow1 = false;
     let failQueryWindow4 = false;
     /** @type {Record<number, {id:number, windowId:number, index:number, active:boolean}>} */
     const tabsById = {
@@ -578,6 +592,12 @@ nodeTest(
             return item === undefined ? undefined : { ...item };
           },
           query: async (/** @type {{windowId?: number}} */ { windowId }) => {
+            if (failQueryWindow1 && windowId === 1) {
+              throw new Error("query failed");
+            }
+            if (missingWindow1 && windowId === 1) {
+              throw new Error("No window with id: 1");
+            }
             if (failQueryWindow4 && windowId === 4) {
               throw new Error("query failed");
             }
@@ -629,6 +649,20 @@ nodeTest(
     await assert.rejects(openWindowId(), /read failed/u);
     failGet = false;
 
+    // openWindowId falls back when the original window is confirmed closed.
+    tabsById[9] = { id: 9, windowId: 4, index: 0, active: true };
+    tabsById[5] = { id: 5, windowId: 1, index: 0, active: true };
+    session.set("tab:9", { windowId: 1, shown: { windowId: 4, index: 1 } });
+    missingWindow1 = true;
+    assert.equal(await openWindowId(), 4);
+    missingWindow1 = false;
+
+    // openWindowId propagates transient tabs.query errors instead of treating them as closed.
+    failQueryWindow1 = true;
+    await assert.rejects(openWindowId(), /query failed/u);
+    failQueryWindow1 = false;
+    tabsById[9] = { id: 9, windowId: 4, index: 0, active: true };
+
     // putBack preserves verified success even when clearing storage.session fails.
     failSet = true;
     const returned = await moveTab(9, { type: "page_return" });
@@ -662,6 +696,30 @@ nodeTest(
       error: { code: "unknown_outcome" },
     });
     failMove = false;
+    failSet = false;
+
+    // putBack reconciles stale shown state when the tab is already back home.
+    tabsById[9] = { id: 9, windowId: 1, index: 1, active: false };
+    session.set("tab:9", { windowId: 1, shown: { windowId: 4, index: 1 } });
+    const reconciled = await moveTab(9, { type: "page_return" });
+    assert.partialDeepStrictEqual(reconciled, {
+      browserWindowId: 1,
+      dispatched: false,
+      verified: true,
+    });
+    assert.deepEqual(session.get("tab:9"), { windowId: 1 });
+
+    // A closed original window is reported explicitly and clears stale shown state.
+    tabsById[9] = { id: 9, windowId: 4, index: 0, active: true };
+    tabsById[5].windowId = 2;
+    session.set("tab:9", { windowId: 1, shown: { windowId: 4, index: 1 } });
+    const closedOriginal = await moveTab(9, { type: "page_return" });
+    assert.partialDeepStrictEqual(closedOriginal, {
+      dispatched: false,
+      error: { code: "target_not_found" },
+    });
+    assert.match(JSON.stringify(closedOriginal), /original window closed/iu);
+    assert.deepEqual(session.get("tab:9"), { windowId: 4 });
   },
 );
 
@@ -776,6 +834,8 @@ nodeTest(
     });
     await import("../../browser/popup.js");
     await nextTurn();
+    assert.equal(connection.textContent, "Connecting…");
+    assert.equal(setup.hidden, true);
     assert.equal(storageReads, 1);
     assert.equal(sharing.textContent, "Sharing status unavailable");
     assert.equal(toggle.disabled, true);
@@ -795,9 +855,16 @@ nodeTest(
     assert.equal(toggle.checked, false);
     assert.equal(sharing.textContent, "Sharing paused");
     assert.equal(retry.hidden, true);
-    onMessage.fire(true);
+    onMessage.fire({ status: "connecting" });
+    assert.equal(connection.textContent, "Connecting…");
+    assert.equal(setup.hidden, true);
+    onMessage.fire({ status: "connected" });
     assert.equal(connection.textContent, "Connected");
     assert.equal(setup.hidden, true);
+    onMessage.fire({ status: "unavailable" });
+    assert.equal(connection.textContent, "Not connected");
+    assert.equal(setup.hidden, false);
+    onMessage.fire({ status: "connected" });
     onDisconnect.fire();
     assert.equal(connection.textContent, "Not connected");
     assert.equal(setup.hidden, false);

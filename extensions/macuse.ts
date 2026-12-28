@@ -111,8 +111,12 @@ interface Locality {
   branch: BranchTargets;
 }
 
-const recordTargets = (branch: BranchTargets, details: Record<string, unknown>): void => {
-  branch.observedTargets?.recordResult(details);
+const recordTargets = (
+  branch: BranchTargets,
+  details: Record<string, unknown>,
+  request?: unknown,
+): void => {
+  branch.observedTargets?.recordResult(details, request);
   if (details.isError === true) {
     return;
   }
@@ -142,6 +146,8 @@ const compactTargets = (result: Record<string, unknown>): Record<string, unknown
     "index",
     "snapshotId",
     "tabsOnly",
+    "filtered",
+    "truncated",
     "restarted",
     "type",
     "status",
@@ -262,11 +268,11 @@ const registerOwnedTools = (pi: ExtensionAPI, runtime: MacuseRuntime, locality: 
         const [toolCallId, params, signal, , ctx] = args;
         const directory = resolveExecutionCwd(pi, ctx);
         const { branch, hostId, runtimeId } = locality;
-        const finish = (result: MacuseResult): MacuseResult => {
+        const finish = (result: MacuseResult, request: unknown = params): MacuseResult => {
           const marker = compactHostProvenance({ hostId, runtimeId }, toolCallId, result.isError);
           const details = result.details.macuse;
-          Object.assign(details, marker, targetMetadata(details, params));
-          recordTargets(branch, details);
+          Object.assign(details, marker, targetMetadata(details, request));
+          recordTargets(branch, details, request);
           pi.appendEntry(localityEntry, { ...marker, tool: spec.name, ...compactTargets(details) });
           return result;
         };
@@ -297,7 +303,7 @@ const registerOwnedTools = (pi: ExtensionAPI, runtime: MacuseRuntime, locality: 
             result.details.macuse.originalContent = result.content;
           }
         }
-        return finish(result);
+        return finish(result, checked.args);
       },
     });
   }
@@ -316,6 +322,34 @@ const isToolGateway = (tool: {
   (tool.name === "tool_search" || tool.name === "codemode") &&
   tool.reachesTools !== undefined &&
   tool.deactivated !== true;
+
+// Vanilla Pi 1.12 omits ToolInfo.deactivated; settings modifiers still record an explicit removal.
+const toolSearchRemovedBySettings = (pi: ExtensionAPI): boolean => {
+  const host: { getSettings?: () => unknown } = pi;
+  if (typeof host.getSettings !== "function") {
+    return false;
+  }
+  const settings = host.getSettings();
+  if (!isRecord(settings)) {
+    return false;
+  }
+  const raw = settings.defaultTools;
+  if (!Array.isArray(raw)) {
+    return false;
+  }
+  const entries = raw.filter((entry): entry is string => typeof entry === "string");
+  const plain = entries.filter((entry) => !entry.startsWith("+") && !entry.startsWith("-"));
+  let enabled: boolean | undefined =
+    plain.length > 0 || entries.length === 0 ? plain.includes("tool_search") : undefined;
+  for (const entry of entries) {
+    if (entry === "+tool_search") {
+      enabled = true;
+    } else if (entry === "-tool_search") {
+      enabled = false;
+    }
+  }
+  return enabled === false;
+};
 
 const hasDeferredMacuse = (
   pi: ExtensionAPI,
@@ -390,7 +424,12 @@ const activateToolSearch = (pi: ExtensionAPI, branch: readonly SessionEntry[]): 
     return;
   }
   const search = pi.getAllTools().find((tool) => tool.name === "tool_search");
-  if (search !== undefined && isToolGateway(search) && !toolSearchRemovedOnBranch(branch)) {
+  if (
+    search !== undefined &&
+    isToolGateway(search) &&
+    !toolSearchRemovedOnBranch(branch) &&
+    !toolSearchRemovedBySettings(pi)
+  ) {
     pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);
   }
 };
@@ -624,7 +663,17 @@ const setupSafari = (
     .filter(isRecord)
     .find((entry) => entry.bundleId === accessRequests.Safari.app);
   const status = safari?.status;
-  const failure = stringField(recordField(permissions, "automationError"), "message");
+  const failures = [
+    stringField(recordField(safari, "error"), "message"),
+    stringField(recordField(permissions, "automationError"), "message"),
+  ]
+    .filter((message): message is string => message !== undefined && message.trim() !== "")
+    .map(sanitizeInlineText)
+    .filter((message, index, messages) => message !== "" && messages.indexOf(message) === index);
+  if (safari === undefined && failures.length === 0) {
+    ui.notify("Open Safari, then choose Safari in /macuse-setup.", "warning");
+    return;
+  }
   let state = "unavailable";
   if (status === "granted" || status === "denied") {
     state = status;
@@ -632,14 +681,15 @@ const setupSafari = (
     state = "awaiting permission";
   }
   const lines = [`Safari Automation: ${state}`];
-  if (failure !== undefined) {
-    lines.push(sanitizeInlineText(failure));
-  }
+  lines.push(...failures);
   if (status !== "granted") {
     lines.push(
       "Enable Safari in System Settings → Privacy & Security → Automation → Macuse Helper.",
     );
   }
+  lines.push(
+    "Listing Safari windows and controls also requires Accessibility (/macuse-setup → Mac apps).",
+  );
   lines.push(
     "In Safari → Settings → Advanced, turn on Show features for web developers.",
     "Then in Settings → Developer, turn on Allow JavaScript from Apple Events.",
@@ -648,15 +698,17 @@ const setupSafari = (
 };
 
 const setupAccess = async (
-  session: MacuseSession,
+  runtime: MacuseRuntime,
   ui: ExtensionContext["ui"],
   choice: keyof typeof accessRequests,
 ): Promise<void> => {
-  const { structuredContent } = await session.callTool("macuse_list", {
+  const session = await runtime.getSession();
+  const result = await session.callTool("macuse_list", {
     includeWindows: false,
     includeApps: false,
     ...accessRequests[choice],
   });
+  const { structuredContent } = result;
   const { error } = structuredContent;
   if (error !== null) {
     if (choice === "Safari" && error.code === "target_not_found") {
@@ -678,7 +730,13 @@ const setupAccess = async (
     return;
   }
   const pane = apps ? name : "Screen & System Audio Recording";
-  ui.notify(`Enable Macuse Helper in System Settings → Privacy & Security → ${pane}.`, "warning");
+  const instructions = `Enable Macuse Helper in System Settings → Privacy & Security → ${pane}.`;
+  ui.notify(
+    apps
+      ? instructions
+      : `${instructions} If screenshots still fail after enabling, restart the helper with macuse_reset({ restart: true }).`,
+    "warning",
+  );
 };
 
 const setup = async (runtime: MacuseRuntime, ctx: ExtensionContext): Promise<void> => {
@@ -708,23 +766,35 @@ const setup = async (runtime: MacuseRuntime, ctx: ExtensionContext): Promise<voi
           "Enable Developer mode. Choose Load unpacked.\n" +
           "Press Cmd-Shift-G, then paste this path:\n" +
           `~/${sanitizeInlineText(relative(homedir(), directory))}\n` +
-          "Press Return and select the folder.",
+          "Press Return and select the folder.\n" +
+          "After loading, open Macuse → Details → Allow User Scripts (Chrome 138+; Developer mode on 135–137), then click Reload on the extension after enabling it.",
         "info",
       );
     } else if (choice === "Mac apps" || choice === "Screenshots and OCR" || choice === "Safari") {
-      await setupAccess(await runtime.getSession(), ui, choice);
+      await setupAccess(runtime, ui, choice);
     }
   } catch (error) {
     ui.notify(sanitizeInlineText(error instanceof Error ? error.message : String(error)), "error");
   }
 };
 
-const connectionStatus = (status: ReturnType<MacuseRuntime["status"]>): string => {
-  if (status === undefined) {
-    return "Macuse is idle. Pi connects to Macuse Helper on first use.";
+const idleStatus = "Macuse is idle. Pi connects to Macuse Helper on first use.";
+
+const launchFailure = (status: ReturnType<MacuseRuntime["status"]>): string => {
+  if (status === undefined || status.native.running) {
+    return "";
   }
-  const { running, activeRequests, transport, sharedDaemon, pid, signingMode, bundlePath } =
-    status.native;
+  const raw = status.native.launchError;
+  return raw === undefined ? "" : sanitizeInlineText(raw);
+};
+
+const connectionStatus = (status: ReturnType<MacuseRuntime["status"]>): string => {
+  if (status === undefined || !status.native.running) {
+    const failure = launchFailure(status);
+    return failure === "" ? idleStatus : `Macuse Helper failed to start: ${failure}`;
+  }
+  const native = status.native;
+  const { activeRequests, transport, sharedDaemon, pid, signingMode, bundlePath } = native;
   const details = [];
   if (transport !== undefined) {
     details.push(`${sharedDaemon === true ? "shared" : "isolated"} ${transport}`);
@@ -733,9 +803,7 @@ const connectionStatus = (status: ReturnType<MacuseRuntime["status"]>): string =
     details.push(`PID ${pid}`);
   }
   const connection = details.length === 0 ? "" : ` (${details.join(", ")})`;
-  const lines = [
-    `Macuse Helper: ${running ? "connected" : "disconnected"}${connection} · Active requests: ${activeRequests}`,
-  ];
+  const lines = [`Macuse Helper: connected${connection} · Active requests: ${activeRequests}`];
   if (signingMode !== undefined) {
     lines.push(`Signing: ${sanitizeInlineText(signingMode)}`);
   }
@@ -754,7 +822,8 @@ const registerCommands = (pi: ExtensionAPI, runtime: MacuseRuntime, locality: Lo
     description: "Check this session’s connection to Macuse Helper without starting it",
     handler: async (_args, ctx) => {
       if (ctx.hasUI) {
-        ctx.ui.notify(connectionStatus(runtime.status()), "info");
+        const status = runtime.status();
+        ctx.ui.notify(connectionStatus(status), launchFailure(status) === "" ? "info" : "warning");
       }
     },
   });

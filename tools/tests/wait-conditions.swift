@@ -83,6 +83,7 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
     try await checkRefAbsence()
     try checkScopedMenuRefs()
     try await checkWindowTitleSelection()
+    try await checkPredicateAndStandaloneWaitValidation()
     try await checkWaitSteps()
     try await checkClipboardWaits()
     try await checkQueuedWait()
@@ -1255,11 +1256,6 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
           { try condition.validateSurfaceScope(scope, target: [:]) }, "ui_changed on \(scope)")
       }
     }
-    for field in ["text", "title", "value", "matchMode"] {
-      try expectInvalidArg(
-        { _ = try ParsedWaitCondition(["kind": "ui_changed", field: "exact"]) },
-        "ui_changed with \(field)")
-    }
     let store = SnapshotStore()
     let byRef = try ParsedWaitCondition(["kind": "ui_changed", "ref": "e1"])
     try expectInvalidArg(
@@ -1354,7 +1350,7 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
     let observation = evidence["observation"] as? Object
     try require(evidence["matched"] as? Bool == true && pinnedWindow?.title == "After")
     try require(observation?["snapshotId"] == nil && observation?["axText"] == nil)
-    try require((observation?["diff"] as? Object)?["added"] is Int)
+    try require((observation?["diff"] as? Object)?["added"] is NSNull)
     do {
       _ = try WaitPlan(["condition": fromLeaf], store: store, batchTarget: ["windowId": 8])
       throw TestFailure("A wait must not switch the batch's window via a leaf snapshot")
@@ -1500,14 +1496,7 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
     }
 
     try require(ref.matchesChange(candidate([]), from: baseline))
-    var unknownRemoval = candidate([])
-    guard var uncertainDiff = unknownRemoval.fields["diff"] as? Object else {
-      throw TestFailure("Missing removal diff")
-    }
-    uncertainDiff["removalsUnknown"] = true
-    unknownRemoval.fields["diff"] = uncertainDiff
-    try require(!ref.matchesChange(unknownRemoval, from: baseline))
-    for reason in [TruncationReason.timeout, .axError] {
+    for reason in [TruncationReason.timeout, .axError, .webContentNotReady] {
       let partial = snapshot([button], reasons: [reason])
       let complete = candidate([button, label], from: partial)
       try require(!any.matchesChange(complete, from: partial))
@@ -1519,12 +1508,24 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
     }
     for limit in [TruncationReason.maxElements, .maxDepth, .visitLimit] {
       let limited = snapshot([button], reasons: [limit])
-      let addition = candidate([button, label], reasons: [limit], from: limited)
-      let removal = candidate([], reasons: [limit], from: limited)
-      try require(role.matchesChange(addition, from: limited), "Missed addition at \(limit)")
-      try require(ref.matchesChange(removal, from: limited), "Missed removal at \(limit)")
-      let failed = candidate([button, label], reasons: [limit, .axError], from: limited)
-      try require(!role.matchesChange(failed, from: limited))
+      let replacement = candidate([label], reasons: [limit], from: limited)
+      try require(
+        role.matchesChange(replacement, from: limited),
+        "Missed projected addition at \(limit)")
+      try require(
+        ref.matchesChange(replacement, from: limited),
+        "Missed projected removal at \(limit)")
+      try require(!any.matchesChange(candidate([button], reasons: [limit], from: limited), from: limited))
+      for failure in [TruncationReason.timeout, .axError, .webContentNotReady] {
+        let failed = candidate([label], reasons: [limit, failure], from: limited)
+        try require(!any.matchesChange(failed, from: limited))
+      }
+      var stepState = WindowWaitState(isStep: true, initialSnapshot: limited)
+      let probe = try await windowWaitProbe(
+        target: &target, branches: unpinned.branches, state: &stepState, deadline: nil,
+        resolveWindow: { _, _, _ in before }, captureChange: { _, _, _ in replacement })
+      try require(probe.matched)
+      try require(probe.observation["diff"] as? [String: Int] == ["added": 1, "removed": 1, "changed": 0])
     }
     let changes: Object = [
       "title": "New", "document": "file:///new", "isMinimized": true, "isOnScreen": true,
@@ -1739,12 +1740,15 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
         kAXMenuItemRole as CFString, NSNull(), "Restart" as CFString, NSNull(), NSNull(), NSNull(),
         kCFBooleanTrue, NSNull(), group,
       ])
-      func evaluate(_ predicate: WaitPredicate = absent, currentMenu: AXUIElement = menu) throws -> WaitMatch {
+      func evaluate(
+        _ predicate: WaitPredicate = absent, currentMenu: AXUIElement = menu, rootError: AXError? = nil
+      ) throws -> WaitMatch {
         var parentReads = 0
         let result = try ref.evaluate(predicate, window: window, readAttributes: { el, keys in
           var attrs = AXBatch(el, [])
           if keys.contains(kAXMenuBarAttribute) || keys.contains(kAXExtrasMenuBarAttribute) {
-            attrs.merge(keys, [currentMenu])
+            if let rootError { attrs.merge(keys, nil, status: rootError) }
+            else { attrs.merge(keys, [currentMenu]) }
           } else if el == item {
             return live
           } else if el == group {
@@ -1756,7 +1760,8 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
           }
           return attrs
         })
-        try require(parentReads == 1, "Check membership and scope using the same parent read")
+        let expectedReads = predicate.within == nil && rootError != nil ? 0 : 1
+        try require(parentReads == expectedReads, "Check membership and scope using the same parent read")
         return result
       }
       parent.merge([kAXParentAttribute], nil, status: .cannotComplete)
@@ -1773,6 +1778,21 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
       parent.merge([kAXParentAttribute], nil, status: .invalidUIElement)
       let gone = try evaluate()
       try require(gone.satisfiesRef(absent))
+      let plainAbsent = try WaitPredicate(["role": kAXMenuItemRole], kind: "element_absent")
+      parent.merge([kAXParentAttribute], [menu])
+      for predicate in [absent, plainAbsent] {
+        for status in [AXError.noValue, .attributeUnsupported, .notImplemented] {
+          let missing = try evaluate(predicate, rootError: status)
+          try require(missing.satisfiesRef(predicate), "Missing menu root: \(status)")
+        }
+        let unreadable = try evaluate(predicate, rootError: .cannotComplete)
+        try require(!unreadable.satisfiesRef(predicate) && unreadable.truncatedReasons == [.axError])
+      }
+      parent.merge([kAXParentAttribute], ["not-an-element" as CFString])
+      let malformed = try evaluate(plainAbsent)
+      try require(
+        !malformed.satisfiesRef(plainAbsent) && malformed.truncatedReasons == [.axError],
+        "Malformed AXParent values must be inconclusive for retained-ref absence")
 
       // A retained ref can match beyond the new preview. The new ref must describe
       // the state that won, without weakening the original ref's mutation guard.
@@ -1817,6 +1837,120 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
       case nil: throw TestFailure("Missing secure wait witness")
       }
     }
+
+    let plainAbsent = try WaitPredicate(["role": kAXMenuItemRole], kind: "element_absent")
+    let menuSurface = SurfaceSnapshot(scope: .menus, elements: ["e1": entry], owners: [owner])
+    let menuRef = WaitRef.surface(menuSurface, entry)
+    var busyMenu = AXBatch(menu, [])
+    busyMenu.merge(AXBatch.identity, [kAXMenuRole as CFString, NSNull()])
+    for status in [AXError.noValue, .attributeUnsupported, .notImplemented, .cannotComplete, .failure] {
+      busyMenu.merge(AXBatch.geometry, nil, status: status)
+      let result = try menuRef.evaluate(
+        plainAbsent, pidFilter: pid,
+        readAttributes: { el, keys in
+          expect(el == menu && keys.contains(kAXPositionAttribute), "Unexpected menu read: \(keys)")
+          return busyMenu
+        })
+      if status == .cannotComplete || status == .failure {
+        try require(!result.satisfiesRef(plainAbsent) && result.truncatedReasons == [.axError])
+      } else {
+        try require(result.satisfiesRef(plainAbsent), "Closed menu geometry: \(status)")
+      }
+    }
+
+    let dockOwner = SurfaceOwner(
+      pid: pid, birth: birth, bundleId: nil, appName: "Dock", root: menu)
+    let dockStored = StoredElement(
+      el: item, role: kAXDockItemRole, enabled: true, secure: false, inWebArea: false,
+      hostPid: pid, remoteBirths: &births)
+    let dockEntry = SurfaceItem(owner: dockOwner, stored: dockStored, subrole: nil)
+    let dockSnapshot = SurfaceSnapshot(
+      scope: .dock, elements: ["e1": dockEntry], owners: [dockOwner])
+    let dockRef = WaitRef.surface(dockSnapshot, dockEntry)
+    let dockAbsent = try WaitPredicate(["role": kAXDockItemRole], kind: "element_absent")
+    for status in [AXError.attributeUnsupported, .noValue, .notImplemented] {
+      let result = try dockRef.evaluate(
+        dockAbsent, pidFilter: pid,
+        readAttributes: { el, keys in
+          var attrs = AXBatch(el, [])
+          attrs.merge(keys, nil, status: status)
+          return attrs
+        })
+      try require(
+        !result.satisfiesRef(dockAbsent) && result.truncatedReasons == [.axError],
+        "Required Dock container read \(status) must remain inconclusive")
+    }
+    let listedGone = try dockRef.evaluate(
+      dockAbsent, pidFilter: pid,
+      readAttributes: { el, keys in
+        var attrs = AXBatch(el, [])
+        attrs.merge(keys, nil, status: .invalidUIElement)
+        return attrs
+      })
+    try require(listedGone.satisfiesRef(dockAbsent) && listedGone.truncatedReasons.isEmpty)
+
+    let ncOwner = SurfaceOwner(
+      pid: pid, birth: birth, bundleId: nil, appName: "Notification Center", root: item)
+    let ncStored = StoredElement(
+      el: item, role: kAXButtonRole, enabled: true, secure: false, inWebArea: false,
+      hostPid: pid, remoteBirths: &births)
+    let ncEntry = SurfaceItem(owner: ncOwner, stored: ncStored, subrole: nil)
+    let ncSnapshot = SurfaceSnapshot(
+      scope: .notifications, elements: ["e1": ncEntry], owners: [ncOwner])
+    let ncRef = WaitRef.surface(ncSnapshot, ncEntry)
+    let ncAbsent = try WaitPredicate(["role": kAXButtonRole], kind: "element_absent")
+    func notificationProbe(
+      windows: Result<[AXUIElement], RPCError>, children: Result<[AXUIElement], RPCError>
+    ) throws -> WaitMatch {
+      try ncRef.evaluate(
+        ncAbsent, pidFilter: pid,
+        readAttributes: { el, keys in
+          var attrs = AXBatch(el, [])
+          if keys == [kAXWindowsAttribute] {
+            if case .success(let list) = windows {
+              attrs.merge(keys, [list as CFArray])
+            } else if case .failure(let error) = windows {
+              attrs.merge(keys, nil, status: error.axError ?? .failure)
+            }
+          } else if keys == [kAXChildrenAttribute] {
+            if case .success(let list) = children {
+              attrs.merge(keys, [list as CFArray])
+            } else if case .failure(let error) = children {
+              attrs.merge(keys, nil, status: error.axError ?? .failure)
+            }
+          } else {
+            for key in keys {
+              let raw: CFTypeRef? = switch key {
+              case kAXRoleAttribute: kAXButtonRole as CFString
+              case kAXEnabledAttribute: kCFBooleanTrue
+              default: nil
+              }
+              attrs.merge([key], [raw ?? NSNull()])
+            }
+          }
+          return attrs
+        })
+    }
+    let busy = RPCError(.actionFailed, "Busy Notification Center", axError: .cannotComplete)
+    let provedByChildren = try notificationProbe(
+      windows: .failure(busy), children: .success([item]))
+    try require(
+      !provedByChildren.truncated && provedByChildren.el != nil,
+      "Children membership must prove Notification Center membership when windows are busy")
+    let provedByWindows = try notificationProbe(
+      windows: .success([item]), children: .failure(busy))
+    try require(
+      !provedByWindows.truncated && provedByWindows.el != nil,
+      "Windows membership must prove Notification Center membership when children are busy")
+    let inconclusive = try notificationProbe(
+      windows: .success([]), children: .failure(busy))
+    try require(
+      !inconclusive.satisfiesRef(ncAbsent) && inconclusive.truncatedReasons == [.axError],
+      "An unproved root with a failed Notification Center source must stay inconclusive")
+    let ncAbsentResult = try notificationProbe(windows: .success([]), children: .success([]))
+    try require(
+      ncAbsentResult.satisfiesRef(ncAbsent),
+      "A readable Notification Center without the root disproves membership")
   }
 
   private static func checkWindowTitleSelection() async throws {
@@ -1974,6 +2108,108 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
     }
     let actual = (details["observation"] as? Object)?["window"] as? Object
     try require(actual?["windowId"] as? CGWindowID == sibling.id && parent?.id == other.id)
+  }
+
+  private static func checkPredicateAndStandaloneWaitValidation() async throws {
+    let pid = getpid()
+    let app = NativeApp(pid: pid)
+    let birth = try processBirthToken(pid: pid)
+    let snapEl = AXUIElementCreateApplication(pid)
+    let snapshot = WindowSnapshot(
+      pid: pid, birthToken: birth, windowId: 7, windowDocument: nil, windowFrame: nil,
+      windowElement: snapEl, menuBar: nil, elements: [:], root: snapEl,
+      projection: try AXProjection([:]), records: [], truncated: false, truncatedReasons: [])
+    let store = SnapshotStore()
+    let snapshotId = store.retain(.window(snapshot))
+    let present: Object = ["kind": "window_present"]
+    do {
+      _ = try WaitPlan(
+        ["condition": present, "snapshotId": snapshotId, "windowId": CGWindowID(8)], store: store)
+      throw TestFailure("Standalone wait must reject a mismatched snapshot target")
+    } catch let error as RPCError { try require(error.code == .targetChanged) }
+    try expectInvalidArg(
+      {
+        _ = try WaitPlan(
+          ["condition": present, "snapshotId": snapshotId, "windowTitle": "Draft"], store: store)
+      }, "Standalone windowTitle with snapshotId")
+    try expectInvalidArg(
+      { _ = try WaitPlan(["condition": present], store: store) }, "Standalone wait needs target")
+    let standalone = try WaitPlan(["condition": present, "snapshotId": snapshotId], store: store)
+    try require(standalone.snapshots.pinnedSnapshot?.windowId == 7)
+
+    let wrongWindow = NativeWindow(
+      app: app, birth: birth, el: snapEl, id: 8, cg: nil, role: kAXWindowRole, title: "Draft",
+      document: nil, frame: nil, minimized: false, focused: false, main: true,
+      parentWindowId: nil, parentEl: nil)
+    do {
+      _ = try await waitFor(
+        ["condition": ["kind": "window_title", "text": "Draft"], "snapshotId": snapshotId],
+        store, barrier: RPCQueue.Barrier(),
+        resolveWindow: { _, _, _ in wrongWindow })
+      throw TestFailure("Standalone wait must keep the pinned snapshot window identity")
+    } catch let error as RPCError { try require(error.code == .targetChanged) }
+
+    let parsedSheet = try ParsedWaitCondition([
+      "kind": "window_present", "role": kAXSheetRole, "title": "Save",
+    ])
+    let sheetBranches = parsedSheet.branches.map { ResolvedWaitBranch(parsed: $0, expected: nil) }
+    var wrongSheetState = WindowWaitState(expectedSnapshot: snapshot)
+    var sheetTarget: Object = ["windowId": CGWindowID(7), "pid": pid]
+    do {
+      _ = try await windowWaitProbe(
+        target: &sheetTarget, branches: sheetBranches, state: &wrongSheetState, deadline: nil,
+        resolveWindow: { _, role, matches in
+          try require(role == kAXSheetRole)
+          try require(matches?("Save") == true && matches?("Discard") == false)
+          let el = AXUIElementCreateApplication(pid)
+          return NativeWindow(
+            app: app, birth: birth + "-reused", el: el, id: 9, cg: nil, role: kAXSheetRole,
+            title: "Save", document: nil, frame: nil, minimized: false, focused: false, main: false,
+            parentWindowId: 7, parentEl: el)
+        })
+      throw TestFailure("Standalone AXSheet wait must reject a reused PID and parent window ID")
+    } catch let error as RPCError { try require(error.code == .targetChanged) }
+    var sheetState = WindowWaitState(expectedSnapshot: snapshot)
+    var pinnedSheetTarget: Object = ["windowId": CGWindowID(7), "pid": pid]
+    let pinnedSheet = try await windowWaitProbe(
+      target: &pinnedSheetTarget, branches: sheetBranches, state: &sheetState, deadline: nil,
+      resolveWindow: { _, role, matches in
+        try require(role == kAXSheetRole && matches?("Save") == true)
+        let el = AXUIElementCreateApplication(pid)
+        return NativeWindow(
+          app: app, birth: birth, el: el, id: 9, cg: nil, role: kAXSheetRole,
+          title: "Save", document: nil, frame: nil, minimized: false, focused: false, main: false,
+          parentWindowId: 7, parentEl: el)
+      })
+    try require(pinnedSheet.matched)
+
+    let browserWindow = NativeWindow(
+      app: app, birth: birth, el: snapEl, id: 7, cg: nil, role: kAXWindowRole, title: "Old",
+      document: "https://example.com/old", frame: nil, minimized: false, focused: false, main: true,
+      parentWindowId: nil, parentEl: nil)
+    let parsedURL = try ParsedWaitCondition([
+      "kind": "anyOf",
+      "conditions": [
+        ["kind": "window_url", "text": "Saved", "matchMode": "exact"],
+        ["kind": "window_title", "text": "Never", "matchMode": "exact"],
+      ],
+    ])
+    let branches = parsedURL.branches.map { ResolvedWaitBranch(parsed: $0, expected: nil) }
+    let start = ContinuousClock.now
+    let end = start + .milliseconds(50)
+    let calls = TestCounter()
+    var target: Object = ["windowId": CGWindowID(7), "pid": pid]
+    var state = WindowWaitState()
+    let urlProbe = try await windowWaitProbe(
+      target: &target, branches: branches, state: &state, deadline: end,
+      now: { calls.increment() <= 2 ? start : end },
+      resolveWindow: { _, _, _ in browserWindow })
+    try require(urlProbe.timedOut && !urlProbe.matched)
+    try require(urlProbe.observation["url"] as? String == "https://example.com/old")
+    try require(urlProbe.observation["urlSource"] as? String == "AXDocument")
+    try require(
+      (urlProbe.observation["truncatedReasons"] as? [String])?.contains("timeout") == true)
+    print("Passed standalone wait validation, child ownership pinning, and timed-out URL evidence")
   }
 
   private static func checkWaitSteps() async throws {
@@ -2241,16 +2477,20 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
     let owner = SurfaceOwner(
       pid: pid, birth: birth, bundleId: "com.example.fixture", appName: "Fixture", root: root)
     var remoteBirths = [pid_t: String?]()
+    var fixtureIndex = 0
 
     func makeSurface(
       items: [(ref: String, role: String, title: String, value: Any?, enabled: Bool)],
+      omitting: [String] = [],
       truncation: TruncationTracker = TruncationTracker()
     ) -> SurfaceObservation {
       var elements = [String: SurfaceItem]()
       var records = [Object]()
       for item in items {
+        let el = AXUIElementCreateApplication(pid &+ 1000 &+ pid_t(fixtureIndex))
+        fixtureIndex += 1
         let stored = StoredElement(
-          el: root, role: item.role, enabled: item.enabled, secure: false, inWebArea: false,
+          el: el, role: item.role, enabled: item.enabled, secure: false, inWebArea: false,
           hostPid: pid, remoteBirths: &remoteBirths)
         elements[item.ref] = SurfaceItem(owner: owner, stored: stored, subrole: nil)
         var rec: Object = [
@@ -2258,11 +2498,16 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
           "description": "", "identifier": item.ref, "enabled": item.enabled,
         ]
         if let v = item.value { rec["value"] = v }
+        for key in omitting { rec.removeValue(forKey: key) }
         records.append(rec)
       }
       return SurfaceObservation(
         snapshot: SurfaceSnapshot(scope: .menus, elements: elements),
         records: records, text: "Menus", truncation: truncation, visitedCount: items.count)
+    }
+    let noReads: (AXUIElement, [String]) -> AXBatch = { el, keys in
+      expect(false, "Redundant surface read: \(keys)")
+      return AXBatch(el, [])
     }
 
     // Declaration order wins even when index 1 matches an earlier element than index 0.
@@ -2281,11 +2526,27 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
       IndexedWaitPredicate(index: 1, predicate: pCancel),
       IndexedWaitPredicate(index: 2, predicate: pReady),
     ]
-    let orderedRes = surface.matchAny(orderedEntries)
+    let orderedRes = surface.matchAny(orderedEntries, readAttributes: noReads)
     let orderedWin = orderedRes.winner(in: orderedEntries)
     try require(orderedWin?.index == 0, "Expected index 0 (Save) to beat index 1 (Cancel)")
     try require(orderedWin?.match.fields?["title"] as? String == "Save")
     try require(orderedRes.matches[2] == nil, "Index 2 must not be evaluated after index 1 lowers cap")
+    var reads = [[String]]()
+    func makeReader(
+      hit: String? = nil, failed: String? = nil
+    ) -> (AXUIElement, [String]) -> AXBatch {
+      { el, keys in
+        reads.append(keys)
+        var attrs = AXBatch(el, [])
+        for key in keys {
+          if key == failed { attrs.merge([key], nil, status: .cannotComplete) }
+          else if key == hit { attrs.merge([key], ["Spinner" as CFString]) }
+          else if key == kAXRoleAttribute { attrs.merge([key], [kAXButtonRole as CFString]) }
+          else { attrs.merge([key], [NSNull()]) }
+        }
+        return attrs
+      }
+    }
 
     // element_absent wins when non-truncated and no matching element exists.
     let pNoSpinner = try WaitPredicate(["title": "Spinner"], kind: "element_absent")
@@ -2293,15 +2554,53 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
       IndexedWaitPredicate(index: 0, predicate: pNoSpinner),
       IndexedWaitPredicate(index: 1, predicate: pSave),
     ]
-    let cleanAbsent = surface.matchAny(absentEntries)
+    let cleanAbsent = surface.matchAny(absentEntries, readAttributes: noReads)
     try require(cleanAbsent.winner(in: absentEntries)?.index == 0)
+
+    let textAbsent = try WaitPredicate(["text": "Spinner"], kind: "element_absent")
+    let valueAbsent = try WaitPredicate(["value": "Spinner"], kind: "element_absent")
+    let textEntries = [IndexedWaitPredicate(index: 0, predicate: textAbsent)]
+    let valueEntries = [IndexedWaitPredicate(index: 0, predicate: valueAbsent)]
+    let recorded = makeSurface(items: [("e1", "AXButton", "Save", "Spinner", true)])
+    try require(recorded.matchAny(textEntries, readAttributes: noReads).eliminated.contains(0))
+    try require(recorded.matchAny(valueEntries, readAttributes: noReads).eliminated.contains(0))
+
+    // A partial batch must not erase fields supplied by the inventory.
+    for (title, value) in [("Spinner", "Other"), ("Save", "Spinner")] {
+      let partial = makeSurface(
+        items: [("e1", "AXButton", title, value, true)], omitting: ["identifier"])
+      reads = []
+      let result = partial.matchAny(textEntries, readAttributes: makeReader())
+      try require(result.eliminated.contains(0) && !result.truncated)
+      try require(reads == [[kAXIdentifierAttribute]])
+    }
+    let missingValue = makeSurface(items: [("e1", "AXButton", "Save", nil, true)])
+    reads = []
+    let different = missingValue.matchAny(valueEntries, readAttributes: makeReader())
+    try require(different.winner(in: valueEntries)?.index == 0 && !different.truncated)
+    try require(reads == [AXBatch.identity, [kAXValueAttribute]])
+    for (field, key, predicate) in [
+      ("title", kAXTitleAttribute, pNoSpinner), ("description", kAXDescriptionAttribute, textAbsent),
+      ("identifier", kAXIdentifierAttribute, textAbsent), ("value", kAXValueAttribute, textAbsent),
+      ("value", kAXValueAttribute, valueAbsent),
+    ] {
+      let partial = makeSurface(
+        items: [("e1", "AXButton", "Save", "Other", true)], omitting: [field])
+      let entries = [IndexedWaitPredicate(index: 0, predicate: predicate)]
+      let hit = partial.matchAny(entries, readAttributes: makeReader(hit: key))
+      try require(hit.eliminated.contains(0) && !hit.truncated, "Missed supplemental \(key)")
+      let unreadable = partial.matchAny(entries, readAttributes: makeReader(failed: key))
+      try require(
+        unreadable.winner(in: entries) == nil && unreadable.truncatedReasons == [.axError],
+        "Unreadable \(key) must not confirm surface absence")
+    }
 
     // element_absent MUST NOT match when scan is truncated, while positive index 1 STILL wins!
     var truncatedTracker = TruncationTracker()
     truncatedTracker.record(.visitLimit)
     let truncatedSurface = makeSurface(
       items: [("e1", "AXButton", "Save", nil, true)], truncation: truncatedTracker)
-    let truncWithFallback = truncatedSurface.matchAny(absentEntries)
+    let truncWithFallback = truncatedSurface.matchAny(absentEntries, readAttributes: noReads)
     try require(truncWithFallback.truncated)
     try require(truncWithFallback.truncatedReasons == [.visitLimit])
     try require(
@@ -2314,7 +2613,7 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
       IndexedWaitPredicate(index: 0, predicate: pNoSpinner),
       IndexedWaitPredicate(index: 1, predicate: pMissing),
     ]
-    let truncNoWin = truncatedSurface.matchAny(absentAndMissing)
+    let truncNoWin = truncatedSurface.matchAny(absentAndMissing, readAttributes: noReads)
     try require(truncNoWin.winner(in: absentAndMissing) == nil)
     try require(truncNoWin.truncated && truncNoWin.truncatedReasons == [.visitLimit])
 
@@ -2323,18 +2622,18 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
       ("e1", "AXStaticText", "Spinner", nil, true),
       ("e2", "AXButton", "Save", nil, true),
     ])
-    let spinnerRes = withSpinner.matchAny(absentEntries)
+    let spinnerRes = withSpinner.matchAny(absentEntries, readAttributes: noReads)
     try require(spinnerRes.eliminated.contains(0))
     try require(spinnerRes.winner(in: absentEntries)?.index == 1)
 
     // indexCap stops evaluating branches >= cap (e.g., when a cheap window condition already won at index 1).
-    let capped = surface.matchAny(orderedEntries, indexCap: 1)
+    let capped = surface.matchAny(orderedEntries, indexCap: 1, readAttributes: noReads)
     try require(capped.winner(in: orderedEntries)?.index == 0)
     let cappedMiss = surface.matchAny(
       [
         IndexedWaitPredicate(index: 0, predicate: pMissing),
         IndexedWaitPredicate(index: 1, predicate: pCancel),
-      ], indexCap: 1)
+      ], indexCap: 1, readAttributes: noReads)
     try require(cappedMiss.matches[1] == nil)
     try require(cappedMiss.winner(in: [IndexedWaitPredicate(index: 0, predicate: pMissing)]) == nil)
 
@@ -2347,16 +2646,19 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
 
     // Positive-timeout (deadline != nil) rejects matches on an already timed-out scan.
     let rejectedTimedOut = timedOutSurface.matchAny(
-      orderedEntries, deadline: baseTime.advanced(by: .seconds(5)), now: { baseTime })
+      orderedEntries, deadline: baseTime.advanced(by: .seconds(5)), now: { baseTime },
+      readAttributes: noReads)
     try require(rejectedTimedOut.matches.isEmpty && rejectedTimedOut.truncated)
     try require(rejectedTimedOut.truncatedReasons == [.timeout])
     try require(rejectedTimedOut.winner(in: orderedEntries) == nil)
 
     // Zero-timeout (deadline == nil) still returns a positive match already present in retained
     // records, while preserving .timeout truncation on a miss so element_absent cannot succeed.
-    let zeroTimeoutHit = timedOutSurface.matchAny(orderedEntries, deadline: nil)
+    let zeroTimeoutHit = timedOutSurface.matchAny(
+      orderedEntries, deadline: nil, readAttributes: noReads)
     try require(zeroTimeoutHit.winner(in: orderedEntries)?.index == 0)
-    let zeroTimeoutAbsent = timedOutSurface.matchAny(absentAndMissing, deadline: nil)
+    let zeroTimeoutAbsent = timedOutSurface.matchAny(
+      absentAndMissing, deadline: nil, readAttributes: noReads)
     try require(zeroTimeoutAbsent.truncated && zeroTimeoutAbsent.truncatedReasons == [.timeout])
     try require(zeroTimeoutAbsent.winner(in: absentAndMissing) == nil)
 
@@ -2368,7 +2670,7 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
       now: {
         checks += 1
         return checks == 1 ? baseTime : baseTime.advanced(by: .milliseconds(20))
-      })
+      }, readAttributes: noReads)
     try require(checks == 2)
     try require(midMatchExpired.matches.isEmpty && midMatchExpired.truncated)
     try require(midMatchExpired.truncatedReasons == [.timeout])
@@ -2381,7 +2683,7 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
       now: {
         betweenChecks += 1
         return betweenChecks == 1 ? baseTime : baseTime.advanced(by: .milliseconds(20))
-      })
+      }, readAttributes: noReads)
     try require(betweenRecordsExpired.matches.isEmpty && betweenRecordsExpired.truncated)
     try require(betweenRecordsExpired.truncatedReasons == [.timeout])
   }
@@ -2526,6 +2828,11 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
     let probeE = try surfaceWaitProbe(
       .extras, target: ["scope": "extras", "includeAx": true], branches: branchesE,
       deadline: nil,
+      readRefAttributes: { el, keys in
+        var attrs = AXBatch(el, [])
+        attrs.merge(keys, nil, status: .invalidUIElement)
+        return attrs
+      },
       scanSurface: { _, _, _ in appBSurface })
     try require(probeE.matched && probeE.matchedIndex == 1)
     if case .surface(let postScope, let observeParams, let reusedScan, _) = probeE.postMatch {

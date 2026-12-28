@@ -102,7 +102,7 @@ private func checkAX(_ rc: AXError, _ label: String) throws {
   case .actionUnsupported, .attributeUnsupported, .notImplemented: code = .unsupportedAction
   default: code = .actionFailed
   }
-  throw RPCError(code, "\(label) returned AX error \(rc.rawValue).")
+  throw RPCError(code, "\(label) returned \(describeAXError(rc))")
 }
 func isPassiveStep(_ kind: String) -> Bool {
   kind == "sleep" || kind == "wait" || isReadAction(kind)
@@ -287,6 +287,12 @@ enum SetValueVerifyMode: String {
     }
     return mode
   }
+}
+func validateSetValueScalar(_ p: Object) throws -> Any {
+  guard let value = p["value"], value is String || value is NSNumber else {
+    throw RPCError(.invalidArgument, "Expected a scalar AX value.")
+  }
+  return value
 }
 enum SetValueMatchKind: String {
   case exact, normalized, changed, length
@@ -474,12 +480,13 @@ func setValueVerificationError(
       details["baselineUnreadable"] = true
       return RPCError(
         .verificationFailed,
-        "AX value baseline could not be read before writing (AX error \(rc.rawValue))",
+        "AX value baseline could not be read before writing: \(axErrorSummary(rc))",
         details)
     }
     return RPCError(
       .verificationFailed,
-      "\(prefix): AX readback failed (AX error \(rc.rawValue))",
+      "\(prefix): AX readback failed: \(axErrorSummary(rc)) "
+        + "The write was already dispatched; observe fresh state before deciding whether another write is needed.",
       details)
   case .redacted:
     details["actualRedacted"] = true
@@ -537,9 +544,7 @@ func secureSetValueVerificationError(
   _ p: Object, pid: pid_t, ref: StoredElement, dispatch: ActionDispatch
 ) async throws -> Object {
   let mode = try SetValueVerifyMode.parse(p)
-  guard let value = p["value"], value is String || value is NSNumber else {
-    throw RPCError(.invalidArgument, "Expected a scalar AX value.")
-  }
+  let value = try validateSetValueScalar(p)
   let el = ref.el
   if ref.secure || isSecure(el) {
     guard let text = value as? String else {
@@ -1636,23 +1641,6 @@ private let freeRDPBundle = "com.freerdp.client.sdl3"
   return result
 }
 
-func pasteboardBackup(_ pb: NSPasteboard) throws -> [NSPasteboardItem] {
-  guard let existingItems = pb.pasteboardItems else {
-    throw RPCError(.actionFailed, "Cannot retrieve existing clipboard items for restoration.")
-  }
-  return try existingItems.compactMap { item in
-    let copy = NSPasteboardItem()
-    for type in item.types {
-      // Promised representations may have no materialized data (Finder, Photos).
-      guard let data = item.data(forType: type) else { continue }
-      guard copy.setData(data, forType: type) else {
-        throw RPCError(.actionFailed, "Cannot preserve pasteboard type \(type.rawValue).")
-      }
-    }
-    return copy.types.isEmpty ? nil : copy
-  }
-}
-
 @MainActor private func paste(
   _ text: String, _ format: String, _ preserve: Bool, _ target: KeyboardTarget, _ dispatch: ActionDispatch
 ) async throws -> Bool {
@@ -2312,6 +2300,9 @@ enum GlobalAction: String {
       case "read_text", "find_text": _ = try TextRead(kind, action)
       case "select_text", "replace_text": _ = try LiteralTextEdit(kind, action)
       case "set_checked": _ = try requestedCheckedState(action)
+      case "set_value":
+        _ = try SetValueVerifyMode.parse(action)
+        _ = try validateSetValueScalar(action)
       case "window_tile": _ = try WindowTile(action)
       default: break
       }

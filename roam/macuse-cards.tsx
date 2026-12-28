@@ -33,6 +33,13 @@ const recovery = {
   wrongMac: "recoverWrongMac",
   focus: "recoverFocus",
   staleSnapshot: "recoverStaleSnapshot",
+  targetNotFound: "recoverTargetNotFound",
+  ambiguousTarget: "recoverAmbiguousTarget",
+  targetChanged: "recoverTargetChanged",
+  verificationFailed: "recoverVerificationFailed",
+  alreadyRecording: "recoverAlreadyRecording",
+  invalidArgument: "recoverInvalidArgument",
+  sessionDetached: "recoverSessionDetached",
   timeout: "recoverTimeout",
   notSent: "recoverNotSent",
   unknown: "recoverUnknown",
@@ -64,7 +71,7 @@ function description(call: ToolCall): MessageData | string | undefined {
     return messages.message(recover);
   }
   if (detail.disconnected) {
-    return messages.message("disconnected");
+    return detail.summary === "" ? messages.message("disconnected") : detail.summary;
   }
   if (detail.focus !== undefined) {
     return messages.message(detail.focus);
@@ -115,13 +122,13 @@ function MacuseArtifactCard({ call }: { readonly call: ItemCall }) {
   if (detail.reason !== undefined) {
     caption = [t(detail.reason), detail.target].filter(Boolean).join(" · ");
   } else if (detail.disconnected) {
-    caption = t("disconnected");
+    caption = detail.summary === "" ? t("disconnected") : detail.summary;
   } else {
     const summary = detail.facts === title ? "" : detail.facts;
     caption = [detail.target, summary].filter(Boolean).join(" · ");
   }
   return (
-    <Stack align="stretch" className={styles.panel}>
+    <Stack align="stretch" gap="small" className={styles.panel}>
       <FileCard.Root className={styles.card}>
         <FileCard.Icon>
           <ComputerIcon />
@@ -131,6 +138,7 @@ function MacuseArtifactCard({ call }: { readonly call: ItemCall }) {
           {caption === "" ? t("noScreenshot") : caption}
         </FileCard.Description>
       </FileCard.Root>
+      <Notices detail={detail} artifact />
     </Stack>
   );
 }
@@ -146,7 +154,7 @@ function Notice({
     <Stack
       align="start"
       direction="row"
-      gap="xSmall"
+      gap="small"
       className={error ? styles.negative : styles.warning}
     >
       {error ? <ErrorIcon /> : <WarningIcon />}
@@ -168,7 +176,9 @@ function Notices({
     <>
       {recover !== undefined && <Notice error>{t(recover)}</Notice>}
       {detail.notSent && detail.reason !== "notSent" && <Notice>{t("recoverNotSent")}</Notice>}
-      {!artifact && detail.disconnected && <Notice>{t("disconnected")}</Notice>}
+      {!artifact && detail.disconnected && (
+        <Notice>{detail.summary === "" ? t("disconnected") : detail.summary}</Notice>
+      )}
       {detail.focus !== undefined && <Notice>{t(detail.focus)}</Notice>}
     </>
   );
@@ -190,7 +200,14 @@ function Step({ item, live }: { readonly item: Detail["items"][number]; readonly
   } else if (muted) {
     className = styles.muted;
   }
-  let text = t("headline", item.object, item.kind, !item.done, 1);
+  let text: string;
+  if (item.pending) {
+    text = t("headline", item.object, item.kind, true, 1);
+  } else if (item.done) {
+    text = t("headline", item.object, item.kind, false, 1);
+  } else {
+    text = t("plainHeadline", item.object, item.kind, 1);
+  }
   if (item.failed) {
     text = t("stepFailed", text);
   } else if (item.unconfirmed) {
@@ -199,7 +216,7 @@ function Step({ item, live }: { readonly item: Detail["items"][number]; readonly
     text = t(live ? "queued" : "notRun", text);
   }
   return (
-    <Stack role="listitem" className={className} direction="row" gap="xSmall" align="start">
+    <Stack role="listitem" className={className} direction="row" gap="small" align="start">
       <Icon />
       <Text className={styles.line}>{t("step", item.index + 1, text)}</Text>
     </Stack>
@@ -214,13 +231,13 @@ function MacuseDetail({ call }: { readonly call: ToolCall | NestedCall }) {
   return (
     <Stack align="stretch" gap="small" className={styles.panel}>
       {context !== "" && (
-        <Stack className={styles.context} direction="row" align="start" gap="xSmall">
+        <Stack className={styles.context} direction="row" align="start" gap="small">
           <ComputerIcon />
           <Text className={styles.line}>{context}</Text>
         </Stack>
       )}
       {items.length > 0 && (
-        <Stack role="list" className={styles.steps} gap="xSmall">
+        <Stack role="list" gap="small">
           {items.map((item) => (
             <Step key={item.index} item={item} live={live} />
           ))}
