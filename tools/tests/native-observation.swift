@@ -70,7 +70,7 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
     )
   }
 
-  private static func checkTableRows() async throws {
+  nonisolated private static func checkTableRows() async throws {
     // Real AX identities, with every attribute supplied offline, including failed slots.
     struct TableState: Sendable {
       var nodes = [AXReference: AXBatch.Seed]()
@@ -683,7 +683,7 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
     print("Passed offline native row slices and named selection")
   }
 
-  private static func checkIndexedRows() throws {
+  nonisolated private static func checkIndexedRows() throws {
     let first = AXUIElementCreateApplication(1101)
     let last = AXUIElementCreateApplication(1102)
     let label = AXUIElementCreateApplication(1103)
@@ -1513,21 +1513,24 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
         var action = target == nil ? params : drop
         if target == nil { action["durationMs"] = 10 }
         let dispatch = ActionDispatch()
-        var events = [CGEvent]()
+        let events = OSAllocatedUnfairLock(initialState: [(type: CGEventType, location: CGPoint)]())
         do {
           _ = try await pointer(
             "drag", action, dispatch, dragHit: { _ in receiver },
             window: source, fromRef: nil, toRef: nil, toWindow: target,
             post: { event, pid in
               expect(pid == source.pid && event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
-              events.append(event)
-              if event.type == .leftMouseDragged { withUnsafeCurrentTask { $0?.cancel() } }
+              let type = event.type
+              let location = event.location
+              events.withLock { $0.append((type, location)) }
+              if type == .leftMouseDragged { withUnsafeCurrentTask { $0?.cancel() } }
             })
           throw TestFailure("Drag ignored cancellation")
         } catch is CancellationError {}
-        try require(dispatch.sent && events.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseUp])
-        try require(frame.contains(events[1].location))
-        try require(events[2].location == CGPoint(x: 320, y: 530), "Cancelled drag released outside the source")
+        let recorded = events.withLock { $0 }
+        try require(dispatch.sent && recorded.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseUp])
+        try require(frame.contains(recorded[1].location))
+        try require(recorded[2].location == CGPoint(x: 320, y: 530), "Cancelled drag released outside the source")
       }.value
     }
 
@@ -2201,7 +2204,7 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
     print("OBSERVE_OPTION_KEYS=" + String(decoding: payload, as: UTF8.self))
   }
 
-  private static func expectRPCError(
+  nonisolated private static func expectRPCError(
     _ expected: ErrorCode, _ label: String, _ body: () throws -> Void
   ) throws {
     do {
@@ -3322,7 +3325,7 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
       "Extras multiline action escape: \(extrasMultiline)")
   }
 
-  private static func expectInvalidArg(_ block: () throws -> Void, _ label: String) throws {
+  nonisolated private static func expectInvalidArg(_ block: () throws -> Void, _ label: String) throws {
     do {
       try block()
       throw TestFailure("Expected invalid_argument for \(label)")

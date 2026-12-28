@@ -178,19 +178,19 @@ struct AXTableRows: Sendable {
     try check()
     var page: Object = ["rowCount": total, "rows": result]
     if deferForLayout {
-      // Oversized or sparse explicit header indices; compact all exposed AX column
-      // indices (labeled and unlabeled) plus returned cell indices and always emit columns.
+      // Oversized or sparse explicit header indices; keep page headers compacted to
+      // exposed + observed indices and emit each row's actual cells so sparse rows
+      // never expand into a cross-row Cartesian matrix of empty strings.
       var positions = columns.exposedIndices
       for item in deferred {
         positions.formUnion(item.row.cellIndices)
       }
       let sorted = positions.sorted()
-      let emitPerRowSparse = deferred.count.multipliedReportingOverflow(by: sorted.count).overflow
       result = try deferred.map { index, row in
         try check()
         var mutable = row
         var entry: Object = ["index": index]
-        let indices = emitPerRowSparse ? mutable.cellIndices : sorted
+        let indices = mutable.cellIndices
         entry["cells"] = try indices.map { try load(&mutable, at: $0) ?? "" }
         entry["columnIndices"] = indices
         entry["selected"] = mutable.selected

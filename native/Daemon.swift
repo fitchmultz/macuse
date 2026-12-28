@@ -551,6 +551,7 @@ private func bindUnixSocket(_ path: String) throws -> BoundSocket {
   return BoundSocket(fd: fd, dev: identity.0, ino: identity.1)
 }
 
+private let maxInFlightBytes = maxRPCFrameBytes
 private let maxOutboundQueuedBytes = maxRPCFrameBytes
 private let maxOutboundResumeBytes = maxRPCFrameBytes / 2
 private let maxPendingReaderBytes = maxRPCFrameBytes
@@ -972,6 +973,7 @@ fileprivate enum SessionEndpoint: ~Copyable {
   private var isDaemonShutdown = false
   private var started = false
   private var activeRequestIDs = Set<String>()
+  private var inFlightBytes = 0
   private let onShutdownRequested: () -> Void
   private let onClosed: (UUID) -> Void
 
@@ -1204,9 +1206,20 @@ fileprivate enum SessionEndpoint: ~Copyable {
         return
       }
       guard !shutdownRequested else { return }
+      let accountedBytes = max(line.count, max(Int(getpagesize()), 1))
+      if inFlightBytes > 0,
+        inFlightBytes >= maxInFlightBytes || accountedBytes > maxInFlightBytes - inFlightBytes
+      {
+        throw RPCError(
+          .actionFailed,
+          "Session in-flight RPC byte budget exceeded; cancel or await pending requests before retrying.")
+      }
       let rpc = RPCRequest(method, params)
-      let accepted = requests.enqueue(id: id, request: rpc) { [self, id] in
-        defer { activeRequestIDs.remove(id) }
+      let accepted = requests.enqueue(id: id, request: rpc) { [self, id, accountedBytes] in
+        defer {
+          activeRequestIDs.remove(id)
+          inFlightBytes = max(0, inFlightBytes - accountedBytes)
+        }
         do {
           try Task.checkCancellation()
           let result = try await PermissionPrompt.$request.withValue(PermissionPrompt.override(params)) {
@@ -1219,6 +1232,7 @@ fileprivate enum SessionEndpoint: ~Copyable {
       }
       if accepted {
         activeRequestIDs.insert(id)
+        inFlightBytes += accountedBytes
       } else {
         let error = RPCError(.invalidArgument, "Duplicate in-flight request id \(id).")
         writer.send(["id": id, "ok": false, "error": error.json])
