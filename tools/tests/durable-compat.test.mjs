@@ -1102,32 +1102,46 @@ nodeTest("inventory reporting a new window owner revokes window and tab verifica
   const pageClick = { type: "page_click", target: { ref: "p1" } };
   tracker.recordResult({
     tool: "macuse_list",
-    windows: [{ windowId: 42, pid: 100, browser: { tabs: [{ index: 1 }] } }],
+    windows: [{ windowId: 42, pid: 100, browser: { tabs: [{ index: 1 }, { tabId: "t9" }] } }],
   });
   tracker.recordResult({ tool: "macuse_observe", window: { windowId: 42, pid: 100 } });
   tracker.recordResult({ tool: "macuse_act", windowId: 42, tabIndex: 1, steps: [pageRead] });
+  tracker.recordResult({ tool: "macuse_act", windowId: 42, tabId: "t9", steps: [pageRead] });
   assert.ok("args" in tracker.checkCall("macuse_act", { windowId: 42, action: click }));
   assert.ok(
     "args" in tracker.checkCall("macuse_act", { windowId: 42, tabIndex: 1, action: pageClick }),
   );
+  assert.ok(
+    "args" in tracker.checkCall("macuse_act", { windowId: 42, tabId: "t9", action: pageClick }),
+  );
   // A later list sees window 42 now owned by PID 200 (another app).
   tracker.recordResult({
     tool: "macuse_list",
-    windows: [{ windowId: 42, pid: 200, browser: { tabs: [{ index: 1 }] } }],
+    windows: [{ windowId: 42, pid: 200, browser: { tabs: [{ index: 1 }, { tabId: "t9" }] } }],
   });
   assert.ok("code" in tracker.checkCall("macuse_act", { windowId: 42, action: click }));
   assert.ok(
     "code" in tracker.checkCall("macuse_act", { windowId: 42, tabIndex: 1, action: pageClick }),
   );
   assert.ok(
+    "code" in tracker.checkCall("macuse_act", { windowId: 42, tabId: "t9", action: pageClick }),
+  );
+  assert.ok(
     "args" in tracker.checkCall("macuse_act", { windowId: 42, tabIndex: 1, action: pageRead }),
   );
-  // Re-observing window 42 and re-reading tab 1 under PID 200 restores mutations.
+  assert.ok(
+    "args" in tracker.checkCall("macuse_act", { windowId: 42, tabId: "t9", action: pageRead }),
+  );
+  // Re-observing window 42 and re-reading tabs under PID 200 restores mutations.
   tracker.recordResult({ tool: "macuse_observe", window: { windowId: 42, pid: 200 } });
   assert.ok("args" in tracker.checkCall("macuse_act", { windowId: 42, action: click }));
   tracker.recordResult({ tool: "macuse_act", windowId: 42, tabIndex: 1, steps: [pageRead] });
+  tracker.recordResult({ tool: "macuse_act", windowId: 42, tabId: "t9", steps: [pageRead] });
   assert.ok(
     "args" in tracker.checkCall("macuse_act", { windowId: 42, tabIndex: 1, action: pageClick }),
+  );
+  assert.ok(
+    "args" in tracker.checkCall("macuse_act", { windowId: 42, tabId: "t9", action: pageClick }),
   );
 });
 
