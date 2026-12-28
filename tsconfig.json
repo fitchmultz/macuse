@@ -3,6 +3,7 @@
     "target": "ES2024",
     "lib": ["ES2024", "ESNext.Disposable", "DOM", "DOM.Iterable"],
     "module": "NodeNext",
+    "jsx": "react-jsx",
     "moduleResolution": "NodeNext",
     "allowImportingTsExtensions": true,
     "strict": true,
@@ -28,7 +29,10 @@
     "browser/**/*.js",
     "extensions/**/*.ts",
     "lib/**/*.mjs",
+    "roam/**/*.ts",
+    "roam/**/*.tsx",
     "tools/**/*.mjs",
+    "tools/pi-roam-peer.d.mts",
     "scripts/**/*.mjs",
     ".github/scripts/**/*.ts",
     ".github/scripts/**/*.mjs"

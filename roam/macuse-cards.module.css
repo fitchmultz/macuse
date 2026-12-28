@@ -1,0 +1,97 @@
+.panel,
+.panel > *,
+.line {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.panel,
+.card {
+  inline-size: 100%;
+  box-sizing: border-box;
+}
+
+.card {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  max-inline-size: none;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-rows: var(--semantic-dimension-size-medium) auto;
+  padding-block-end: var(--semantic-dimension-space-padding-large);
+}
+
+/* MentionChipView caps chips at 75% for prose flow; let FileCard titles use the full row. */
+.card :is(button, a, [data-mention-copy]) {
+  max-inline-size: 100%;
+}
+
+/* FileCard's default side-by-side caption can squeeze the filename to zero in the drawer. */
+.caption {
+  grid-area: 2 / 2;
+  min-inline-size: 0;
+  margin-inline-start: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.context,
+.row,
+.muted,
+.unconfirmed,
+.failed,
+.warning,
+.negative {
+  font: var(--semantic-typography-ui-secondary);
+}
+
+.context,
+.muted {
+  color: var(--semantic-color-text-secondary);
+}
+
+.line {
+  margin: 0;
+  font: inherit;
+  color: inherit;
+}
+
+.panel svg {
+  flex: none;
+}
+
+.row,
+.muted,
+.unconfirmed,
+.failed {
+  min-inline-size: 0;
+}
+
+.unconfirmed {
+  color: var(--semantic-color-text-warning);
+}
+
+.failed {
+  color: var(--semantic-color-text-negative);
+}
+
+.warning,
+.negative {
+  padding: var(--semantic-dimension-space-gap-small);
+  border-radius: var(--semantic-dimension-radius-small);
+}
+
+.warning {
+  background: var(--semantic-color-background-fill-secondary-warning);
+  color: var(--semantic-color-text-on-secondary-fill-warning);
+}
+
+.negative {
+  background: var(--semantic-color-background-fill-secondary-negative);
+  color: var(--semantic-color-text-on-secondary-fill-negative);
+}
+
+@media (width < 48rem) {
+  .steps {
+    gap: var(--semantic-dimension-space-gap-small);
+  }
+}

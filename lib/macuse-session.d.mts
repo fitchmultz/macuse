@@ -29,6 +29,7 @@ export function failureResult(
   message: string,
   outcome: NonNullable<MacuseStructuredContent["outcome"]>,
   actionCount?: number | null,
+  code?: string,
 ): MacuseResult;
 
 export type SessionCallOptions = {

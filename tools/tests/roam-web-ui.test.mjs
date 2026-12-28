@@ -1,0 +1,1099 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire, findPackageJSON } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import nodeTest from "node:test";
+import { setImmediate as nextTick } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
+import { isObject, isUnknownArray } from "../../lib/guards.mjs";
+import { tools } from "../../lib/tools.mjs";
+import {
+  detailOf,
+  failure,
+  file,
+  headline,
+  labelParts,
+  plainHeadline,
+  runSummary,
+  sanitizeInline,
+  usePlainHeadline,
+} from "../../roam/macuse-card-format.ts";
+
+/** @typedef {import("@earendil-works/pi-roam/v1").JsonObject} Args */
+/** @typedef {import("@earendil-works/pi-roam/v1/web/transcript").ItemCall} Call */
+
+/** @param {string} name @param {Args} [args] @param {Args} [result] @returns {Call} */
+function call(name, args = {}, result = {}) {
+  return {
+    name,
+    session: "offline",
+    status: "done",
+    args: { kind: "object", value: args },
+    details: { macuse: result },
+  };
+}
+
+/** @param {Call} input */
+function labels(input) {
+  const { kind, object, count } = labelParts(input);
+  return [headline(object, kind, true, count), headline(object, kind, false, count)];
+}
+
+nodeTest("Roam names every Macuse tool while it runs and after it settles", () => {
+  /** @type {[string, Args, string, string][]} */
+  const cases = [
+    ["macuse_list", {}, "Listing Mac targets", "Listed Mac targets"],
+    ["macuse_list", { includeBrowserTabs: true }, "Listing browser tabs", "Listed browser tabs"],
+    ["macuse_observe", { app: "Notes" }, "Observing Notes", "Observed Notes"],
+    [
+      "macuse_act",
+      { action: { type: "click", ref: { text: "Save" } } },
+      "Clicking Save",
+      "Clicked Save",
+    ],
+    [
+      "macuse_wait",
+      { condition: { kind: "clipboard_changed" } },
+      "Waiting for the clipboard to change",
+      "Waited for the clipboard to change",
+    ],
+    ["macuse_reset", {}, "Resetting Macuse", "Reset Macuse"],
+    ["macuse_reset", { restart: true }, "Restarting Macuse helper", "Restarted Macuse helper"],
+    ["macuse_record_start", {}, "Starting workflow recording", "Started workflow recording"],
+    ["macuse_record_status", {}, "Checking workflow recording", "Checked workflow recording"],
+    ["macuse_record_stop", {}, "Stopping workflow recording", "Stopped workflow recording"],
+  ];
+  assert.deepEqual(new Set(cases.map(([name]) => name)), new Set(tools.map((tool) => tool.name)));
+  for (const [name, args, running, done] of cases) {
+    const input = call(name, args);
+    assert.deepEqual(labels(input), [running, done]);
+    const drawer = detailOf({ ...input, status: "running" });
+    assert.ok(drawer.target !== "" || drawer.facts !== "" || drawer.items.length > 0, name);
+    const cut = detailOf({
+      ...input,
+      status: "pending",
+      args: { kind: "cut", text: "{wrong_host" },
+    });
+    assert.ok(cut.target !== "" || cut.facts !== "", name);
+    assert.equal(failure({ ...input, status: "running" }), undefined);
+    assert.equal(failure({ ...input, status: "error" }), "failed");
+    assert.equal(failure({ ...input, status: "interrupted" }), "interrupted");
+    assert.doesNotMatch(
+      labels({ ...input, args: { kind: "cut", text: "{wrong_host" } }).join(" "),
+      /wrong_host|macuse_|undefined/u,
+    );
+  }
+  assert.equal(runSummary("macuse_list", 1, "first"), "Checked Mac targets");
+  assert.equal(runSummary("macuse_observe", 2, "first"), "Observed Mac 2 times");
+  assert.equal(runSummary("macuse_act", 1, "first"), "Used Mac");
+  assert.equal(runSummary("macuse_act", 3, "later"), "used Mac 3 times");
+  assert.equal(runSummary("macuse_wait", 2, "later"), "waited for a change 2 times");
+});
+
+nodeTest("Roam shows requested scopes, filters and reset intent before results arrive", () => {
+  /** @param {string} name @param {Args} args */
+  function running(name, args) {
+    return detailOf({ ...call(name, args), status: "running" });
+  }
+  assert.equal(running("macuse_list", { includeDisplays: true }).facts, "Apps, windows, displays");
+  const tabs = running("macuse_list", {
+    includeApps: false,
+    includeWindows: false,
+    includeBrowserTabs: true,
+    app: "Brave",
+    query: "\x1b[1mOrder\nhistory\x1b[0m",
+  });
+  assert.equal(tabs.target, "Brave");
+  assert.equal(tabs.facts, "Browser tabs · “Order history”");
+  assert.equal(running("macuse_reset", {}).facts, "Reset session");
+  assert.equal(running("macuse_reset", { restart: true }).facts, "Restart helper");
+  assert.equal(running("macuse_record_status", {}).facts, "Checking workflow recording");
+});
+
+nodeTest("Roam distinguishes a refused step from a batch that never started", () => {
+  const refused = { status: "refused", error: { code: "not_dispatched" } };
+  const before = call("macuse_act", {}, { dispatched: false, completedCount: 0, steps: [refused] });
+  assert.equal(failure(before), "notSent");
+  for (const dispatched of [false, true]) {
+    const result = {
+      dispatched,
+      completedCount: 1,
+      totalCount: 2,
+      steps: [{ status: "ok" }, refused],
+    };
+    const detail = detailOf(call("macuse_act", {}, result));
+    assert.equal(detail.reason, "failed");
+    assert.equal(detail.notSent, false);
+    assert.equal(detail.facts, "1 of 2 completed");
+  }
+  assert.equal(failure(call("macuse_act", {}, { dispatched: true, steps: [refused] })), "failed");
+});
+
+nodeTest("Roam limits action labels to context, never typed content or URL credentials", () => {
+  const url = "https://example.com/orders?token=private";
+  const actions = [
+    { type: "page_open", url },
+    { type: "page_fill", value: "private", target: { name: "Search" } },
+    { type: "page_read" },
+  ];
+  const args = { actions };
+  assert.deepEqual(labels(call("macuse_act", args)), [
+    "Running 3 Mac actions",
+    "Ran 3 Mac actions",
+  ]);
+  assert.deepEqual(
+    actions.map((action) => labels(call("macuse_act", { action }))[1]),
+    ["Opened tab for example.com", "Typed in Search", "Read a browser tab"],
+  );
+  assert.equal(
+    labels(call("macuse_act", { action: { type: "page_navigate", url } }))[0],
+    "Navigating to example.com",
+  );
+  const result = {
+    completedCount: 1,
+    totalCount: 3,
+    steps: [{ status: "ok" }, { status: "failed", error: { code: "focus_required" } }],
+    userFocusChanged: true,
+  };
+  const detail = detailOf({ ...call("macuse_act", args, result), status: "error" });
+  assert.equal(detail.reason, "focus");
+  assert.equal(detail.focus, "focusMoved");
+  assert.equal(detail.facts, "1 of 3 completed");
+  assert.deepEqual(
+    detail.items.map(({ done, failed }) => [done, failed]),
+    [
+      [true, false],
+      [false, true],
+      [false, false],
+    ],
+  );
+  assert.doesNotMatch(JSON.stringify(detail), /private/u);
+});
+
+nodeTest("Roam only marks the current step active while the call is running and awake", () => {
+  const args = { actions: [{ type: "click" }, { type: "press" }, { type: "type" }] };
+  const input = call("macuse_act", args, { steps: [{ status: "ok" }] });
+  const active = detailOf({ ...input, status: "running" });
+  assert.deepEqual(
+    active.items.map((item) => item.pending),
+    [false, true, false],
+  );
+  for (const queued of [
+    detailOf({ ...input, status: "pending" }),
+    detailOf({ ...input, status: "parked" }),
+    detailOf({ ...input, status: "running", parked: true }),
+  ]) {
+    assert.equal(
+      queued.items.some((item) => item.pending),
+      false,
+    );
+  }
+  const partial = call("macuse_act", args, {
+    outcome: "not_dispatched",
+    steps: [{ status: "failed", error: { code: "focus_required" } }, { status: "unknown_outcome" }],
+  });
+  assert.equal(failure(partial), "unknown");
+  assert.equal(detailOf(partial).reason, "unknown");
+  assert.equal(detailOf(partial).notSent, false);
+  const contradicted = call("macuse_act", args, { outcome: "not_dispatched", dispatched: true });
+  assert.equal(detailOf(contradicted).notSent, false);
+  const interrupted = call("macuse_act", args, { outcome: "not_dispatched" });
+  assert.equal(detailOf({ ...interrupted, status: "interrupted" }).notSent, false);
+  assert.equal(detailOf(partial).items[2]?.unconfirmed, true);
+});
+
+nodeTest("Roam leaves missing step outcomes unconfirmed after a disconnect or interruption", () => {
+  const args = { actions: [{ type: "click" }, { type: "type" }] };
+  const disconnected = call("macuse_act", args, { outcome: "unknown", steps: [] });
+  const interrupted = call("macuse_act", args);
+  for (const outcome of ["unknown", "unknown_outcome"]) {
+    assert.equal(failure(call("macuse_act", args, { outcome })), "unknown");
+    const step = detailOf(call("macuse_act", args, { steps: [{ status: outcome }] }));
+    assert.equal(step.reason, "unknown");
+    assert.equal(step.items[0]?.unconfirmed, true);
+  }
+  for (const detail of [
+    detailOf(disconnected),
+    detailOf({ ...interrupted, status: "interrupted" }),
+  ]) {
+    assert.equal(detail.items.length, 2);
+    for (const item of detail.items) {
+      assert.equal(item.failed, false);
+      assert.equal(item.unconfirmed, true);
+    }
+  }
+});
+
+nodeTest(
+  "Roam keeps a completed prefix without guessing what happened after contact was lost",
+  () => {
+    const args = { actions: [{ type: "click" }, { type: "type" }, { type: "press" }] };
+    const prefix = { completedCount: 1, steps: [{ status: "ok" }] };
+    const interrupted = call("macuse_act", args, prefix);
+    const unknown = call("macuse_act", args, { ...prefix, error: { code: "unknown_outcome" } });
+    for (const detail of [detailOf(unknown), detailOf({ ...interrupted, status: "interrupted" })]) {
+      assert.deepEqual(
+        detail.items.map((item) => item.done),
+        [true, false, false],
+      );
+      assert.deepEqual(
+        detail.items.map((item) => item.unconfirmed),
+        [false, true, true],
+      );
+    }
+  },
+);
+
+nodeTest(
+  "Roam strips terminal strings and controls from targets and never shows raw errors",
+  () => {
+    const app =
+      "\x1b[1mNotes\x1b[0m\x1b]0;bad\x07\x1bPbad\x1b\\\x98bad\x9c\x9ebad\x9c\x9fbad\x9c\x1bM\x9b33m\x00\x85\r\nWork";
+    const input = call("macuse_observe", { app, windowTitle: "Plan" });
+    assert.equal(labels(input)[1], "Observed Notes Work · Plan");
+    assert.equal(detailOf(input).target, "Notes Work · Plan");
+    for (const [scope, title] of Object.entries({
+      dock: "Dock",
+      menubar: "Menu bar",
+      clipboard: "Clipboard",
+      notifications: "Notifications",
+    })) {
+      assert.equal(labels(call("macuse_observe", { scope }))[1], `Observed ${title}`);
+    }
+    const error = { code: "wrong_host", message: "\x1b]2;bad\x07 macuse_act: internal stack" };
+    const wrong = detailOf(call("macuse_act", {}, { error, outcome: "not_dispatched" }));
+    assert.equal(wrong.notSent, true);
+    assert.equal(wrong.reason, "wrongMac");
+    assert.doesNotMatch(JSON.stringify(wrong), /stack|wrong_host|not_dispatched|bad/u);
+    assert.equal(
+      failure({
+        ...input,
+        diagnostics: [{ severity: "error", message: "timeout", code: "timeout" }],
+      }),
+      "timeout",
+    );
+    assert.equal(failure(call("macuse_act", {}, { outcome: "unknown" })), "unknown");
+    assert.equal(failure(call("macuse_act", {}, { outcome: "not_dispatched" })), "notSent");
+    assert.equal(
+      failure(call("macuse_act", {}, { error: { code: "permission_denied" } })),
+      "unavailable",
+    );
+    assert.equal(
+      failure(
+        call("macuse_act", {}, { dispatched: false, steps: [{ status: "ok", type: "page_read" }] }),
+      ),
+      undefined,
+    );
+    assert.equal(
+      detailOf(call("macuse_record_status", {}, { active: false, stopReason: "disconnect" }))
+        .disconnected,
+      true,
+    );
+  },
+);
+
+nodeTest("Roam opens only confirmed screenshot paths and reads Macuse's text footer", () => {
+  const path = "/tmp/Screen 1.png";
+  const savedImage = { path, width: 800, height: 600, mimeType: "image/png" };
+  const input = call("macuse_observe", { displayId: 3, saveImagePath: path }, { savedImage });
+  assert.equal(file(input), path);
+  const unusual = "/tmp/Screen\t1\nPreview.png";
+  assert.equal(sanitizeInline("Screen\t1\nPreview.png"), "Screen 1 Preview.png");
+  assert.equal(file(call("macuse_observe", {}, { savedImage: { path: unusual } })), unusual);
+  assert.equal(file(call("macuse_observe", {}, { savedImage: { path: "a\0b" } })), undefined);
+  assert.equal(detailOf(input).target, "Display 3");
+  assert.equal(detailOf(input).image?.metadata, "800 × 600 · PNG");
+  const { details: _details, ...bare } = input;
+  assert.equal(file(bare), undefined);
+  assert.equal(
+    file({ ...bare, output: `Window text\n${JSON.stringify({ tool: input.name, savedImage })}` }),
+    path,
+  );
+  assert.equal(file({ ...bare, output: JSON.stringify({ savedImage }) }), undefined);
+  assert.equal(file({ ...bare, output: "{partial" }), undefined);
+  assert.equal(
+    detailOf(call("macuse_list", {}, { apps: [{}], windows: [{}], browsers: [{ tabs: [{}, {}] }] }))
+      .facts,
+    "1 app · 1 window · 2 tabs",
+  );
+});
+
+nodeTest("Roam strips BiDi controls and truncates by Unicode code points", () => {
+  assert.equal(sanitizeInline("Safe\u202eText\u2066Here\u2069\u200e\u200f\u061c"), "SafeTextHere");
+  assert.equal(sanitizeInline("\u202e\u2066"), "");
+  const emoji = `${"a".repeat(94)}😀bc`;
+  const truncated = sanitizeInline(emoji);
+  assert.equal(Array.from(truncated).length, 96);
+  assert.equal(truncated, `${"a".repeat(94)}😀…`);
+  assert.equal(truncated.isWellFormed(), true);
+});
+
+nodeTest(
+  "Roam classifies wait timeouts, stale snapshots, unavailable errors, and refused clicks",
+  () => {
+    const singleWaitTimeout = call(
+      "macuse_wait",
+      { condition: { kind: "ocr_present", text: "Done" } },
+      { matched: false },
+    );
+    assert.equal(failure(singleWaitTimeout), "timeout");
+    assert.equal(detailOf(singleWaitTimeout).waitTimeout, true);
+
+    // Unmapped diagnostics must not mask a single-condition wait timeout.
+    const diagnosedWaitTimeout = {
+      ...singleWaitTimeout,
+      diagnostics: [
+        { severity: /** @type {const} */ ("error"), message: "unmapped", code: "custom_note" },
+      ],
+    };
+    assert.equal(failure(diagnosedWaitTimeout), "timeout");
+    assert.equal(detailOf(diagnosedWaitTimeout).waitTimeout, true);
+
+    // A known error code on macuse_wait still takes precedence over matched: false.
+    const staleWait = call(
+      "macuse_wait",
+      { condition: { kind: "element_present" } },
+      { matched: false, error: { code: "stale_snapshot" } },
+    );
+    assert.equal(failure(staleWait), "staleSnapshot");
+    assert.equal(detailOf(staleWait).waitTimeout, false);
+
+    const actWaitTimeout = call(
+      "macuse_act",
+      { actions: [{ type: "click" }, { type: "page_wait" }] },
+      { steps: [{ status: "ok" }, { status: "failed", timedOut: true }] },
+    );
+    assert.equal(detailOf(actWaitTimeout).reason, "timeout");
+    assert.equal(detailOf(actWaitTimeout).waitTimeout, true);
+
+    const actClickTimeout = call(
+      "macuse_act",
+      { action: { type: "click", ref: { text: "Save" } } },
+      { error: { code: "timeout" } },
+    );
+    assert.equal(detailOf(actClickTimeout).reason, "timeout");
+    assert.equal(detailOf(actClickTimeout).waitTimeout, false);
+
+    for (const code of ["capture_unavailable", "clipboard_unavailable", "unsupported_action"]) {
+      assert.equal(failure(call("macuse_act", {}, { error: { code } })), "unavailable", code);
+    }
+    assert.equal(
+      failure(call("macuse_act", {}, { error: { code: "stale_snapshot" } })),
+      "staleSnapshot",
+    );
+
+    const refusedClick = {
+      ...call(
+        "macuse_act",
+        { action: { type: "click", ref: { text: "Privacy & Security" } } },
+        { outcome: "not_dispatched", dispatched: false, steps: [] },
+      ),
+      status: /** @type {const} */ ("error"),
+    };
+    assert.equal(usePlainHeadline(refusedClick), true);
+    const parts = labelParts(refusedClick);
+    assert.equal(plainHeadline(parts.object, parts.kind, parts.count), "Click Privacy & Security");
+
+    // Bare CardCall (StepsView strips details/output) also avoids past tense on errored single actions.
+    const bareErroredClick = {
+      name: "macuse_act",
+      session: "offline",
+      status: /** @type {const} */ ("error"),
+      args: {
+        kind: /** @type {const} */ ("object"),
+        value: { action: { type: "click", ref: { text: "Privacy & Security" } } },
+      },
+    };
+    assert.equal(usePlainHeadline(bareErroredClick), true);
+    assert.equal(usePlainHeadline({ ...bareErroredClick, status: "done" }), false);
+
+    // Settled codemode scripts recover saved screenshots from subject, and window_absent/window_closed report cleanly.
+    const settledSubject = {
+      name: "macuse_observe",
+      session: "offline",
+      status: /** @type {const} */ ("done"),
+      args: { kind: /** @type {const} */ ("object"), value: { saveImagePath: "/tmp/req.png" } },
+      subject: { savedImagePath: "/tmp/settled.png" },
+    };
+    assert.equal(file(settledSubject), "/tmp/settled.png");
+    assert.equal(detailOf(settledSubject).image?.path, "/tmp/settled.png");
+    assert.equal(
+      file({ ...settledSubject, subject: { path: "/tmp/alt-settled.png" } }),
+      "/tmp/alt-settled.png",
+    );
+    assert.equal(
+      detailOf(
+        call(
+          "macuse_wait",
+          { saveImagePath: "/tmp/w.png" },
+          { matched: true, matchedCondition: { kind: "window_absent" } },
+        ),
+      ).facts,
+      "Window closed",
+    );
+    assert.equal(
+      detailOf(
+        call(
+          "macuse_act",
+          { saveImagePath: "/tmp/w.png" },
+          { completedCount: 1, totalCount: 1, observationSkipped: "window_closed" },
+        ),
+      ).facts,
+      "1 of 1 completed · Window closed",
+    );
+  },
+);
+
+const repo = realpathSync(join(import.meta.dirname, "../.."));
+const hosts = process.env.MACUSE_MATRIX_HOSTS_DIR ?? "/Volumes/Scratch/pi-subagents-6cell-hosts";
+
+/** @param {unknown} value */
+function record(value) {
+  assert.ok(isObject(value));
+  return value;
+}
+
+/** @param {string} path */
+async function load(path) {
+  return record(await import(pathToFileURL(path).href));
+}
+
+/** @param {unknown} fn @returns {fn is (...args: unknown[]) => unknown} */
+function hostFunction(fn) {
+  return typeof fn === "function";
+}
+
+/**
+ * @param {string} root
+ * @param {unknown} evaluate
+ * @param {unknown} built
+ * @param {unknown} plugin
+ */
+async function verifyWeb(root, evaluate, built, plugin) {
+  const entry = realpathSync(join(root, "src/app.js"));
+  const req = createRequire(entry);
+  const elanor = findPackageJSON("@earendil-works/elanor-react", entry);
+  assert.ok(elanor !== undefined);
+  const react = await load(req.resolve("react"));
+  const jsxRuntime = await load(req.resolve("react/jsx-runtime"));
+  const reactDomServer = await load(req.resolve("react-dom/server"));
+  const { renderToStaticMarkup } = reactDomServer;
+  const { createElement } = react;
+  assert.ok(hostFunction(renderToStaticMarkup) && hostFunction(createElement));
+  const piV1 = await load(join(root, "src/api/v1/index.js"));
+  const piWeb = await load(join(root, "src/api/v1/web.js"));
+  const realHostPackages = {
+    react,
+    "react/jsx-runtime": jsxRuntime,
+    "@earendil-works/elanor-react": await load(join(dirname(elanor), "dist/index.js")),
+    "@earendil-works/pi-roam/v1": piV1,
+    "@earendil-works/pi-roam/v1/web": piWeb,
+  };
+  assert.ok(hostFunction(evaluate));
+  const { setup } = record(evaluate(built, { plugin, hostPackages: realHostPackages }));
+  assert.ok(hostFunction(setup));
+  /** @type {Map<string, unknown[]>} */
+  const registries = new Map();
+  /** @param {unknown} registry @param {unknown} values */
+  function contribute(registry, values) {
+    assert.ok(isUnknownArray(values));
+    registries.set(String(record(registry).name), values);
+  }
+  setup({}, { contribute });
+  const cards = registries.get("pi.transcript.tool-cards")?.map(record);
+  assert.deepEqual(
+    cards?.map((row) => row.tool),
+    tools.map((tool) => tool.name),
+  );
+  const cardByTool = new Map(cards.map((row) => [String(row.tool), record(row.card)]));
+  // macuse_observe and macuse_wait omit detail so Roam's native CallParts renders CallImages + StepFile.
+  assert.equal(cardByTool.get("macuse_observe")?.detail, undefined);
+  assert.equal(cardByTool.get("macuse_wait")?.detail, undefined);
+  assert.ok(hostFunction(cardByTool.get("macuse_observe")?.callDetail));
+  assert.ok(hostFunction(cardByTool.get("macuse_wait")?.callDetail));
+  assert.ok(hostFunction(cardByTool.get("macuse_act")?.detail));
+
+  const observeCard = record(cardByTool.get("macuse_observe"));
+  const actCard = record(cardByTool.get("macuse_act"));
+  const waitCard = record(cardByTool.get("macuse_wait"));
+  const { describe, standalone } = observeCard;
+  assert.ok(hostFunction(standalone));
+  assert.equal(standalone({ kind: "cut", text: '{"saveImagePath" : "/tmp/scr' }), true);
+  assert.equal(standalone({ kind: "cut", text: '{"query":"saveImagePath' }), false);
+  assert.equal(standalone({ kind: "cut", text: '{"saveImagePath":"   ",' }), false);
+  assert.equal(standalone({ kind: "cut", text: '{"saveImagePath":"",' }), false);
+  assert.equal(standalone({ kind: "object", value: { saveImagePath: "  " } }), false);
+  assert.equal(standalone({ kind: "object", value: { saveImagePath: "Screen.png" } }), true);
+  const english = record(
+    registries.get("chord.translations")?.find((row) => record(row).locale === "en"),
+  );
+  const en = record(english.messages);
+  assert.ok(hostFunction(describe) && hostFunction(en.headline) && hostFunction(en.plainHeadline));
+  assert.ok(hostFunction(en.stepFailed) && hostFunction(en.incomplete));
+  assert.equal(en.stepFailed("Clicking Save"), "Failed: Clicking Save");
+  assert.equal(en.incomplete("Clicking Save"), "Not confirmed: Clicking Save");
+  // Roam's placedObject marks the first matching parameter, even when a title equals the verb key.
+  const label = record(describe(call("macuse_observe", { windowTitle: "observe" })));
+  const { params } = record(label.verb);
+  assert.ok(isUnknownArray(params));
+  const at = params.indexOf(label.object);
+  assert.equal(at, 0);
+  assert.equal(en.headline(...params.with(at, "\uE000")), "Observed \uE000");
+
+  // Refused not_dispatched single-action macuse_act uses plain non-past headline with placedObject support.
+  assert.ok(hostFunction(actCard.describe));
+  const refusedCall = {
+    ...call(
+      "macuse_act",
+      { action: { type: "click", ref: { text: "Privacy & Security" } } },
+      { outcome: "not_dispatched", dispatched: false },
+    ),
+    status: "error",
+  };
+  const refusedLabel = record(actCard.describe(refusedCall));
+  const refusedVerb = record(refusedLabel.verb);
+  assert.equal(refusedVerb.key, "plainHeadline");
+  assert.ok(isUnknownArray(refusedVerb.params));
+  assert.equal(refusedVerb.params.indexOf(refusedLabel.object), 0);
+  assert.equal(en.plainHeadline(...refusedVerb.params.with(0, "\uE000")), "Click \uE000");
+
+  // Action-accurate timeout descriptions and stale_snapshot copy.
+  assert.ok(hostFunction(waitCard.description) && hostFunction(actCard.description));
+  assert.equal(
+    record(waitCard.description(call("macuse_wait", {}, { matched: false }))).key,
+    "recoverWaitTimeout",
+  );
+  assert.equal(
+    record(
+      actCard.description(
+        call("macuse_act", { action: { type: "click" } }, { error: { code: "timeout" } }),
+      ),
+    ).key,
+    "recoverTimeout",
+  );
+  assert.equal(
+    record(
+      actCard.description(
+        call("macuse_act", { action: { type: "click" } }, { error: { code: "stale_snapshot" } }),
+      ),
+    ).key,
+    "recoverStaleSnapshot",
+  );
+
+  // Render components via react-dom/server with lightweight web stubs to verify DOM structure and icons.
+  /** @param {string} name */
+  const iconStub = (name) => () => createElement("svg", { "data-icon": name });
+  /** @param {string} tag */
+  const boxStub =
+    (tag) =>
+    /** @param {Record<string, unknown>} props */
+    (props) =>
+      createElement(tag, { className: props.className, role: props.role }, props.children);
+  const renderPackages = {
+    ...realHostPackages,
+    "@earendil-works/elanor-react": {
+      FileCard: {
+        Root: boxStub("article"),
+        Icon: boxStub("span"),
+        Title: boxStub("span"),
+        Description: boxStub("span"),
+      },
+      Stack: boxStub("div"),
+      Text: boxStub("span"),
+    },
+    "@earendil-works/pi-roam/v1/web": {
+      ...piWeb,
+      useMessages: () => ({
+        /** @param {string} key @param {...unknown} args */
+        t: (key, ...args) => {
+          const entryValue = en[key];
+          return hostFunction(entryValue) ? String(entryValue(...args)) : String(entryValue);
+        },
+        locale: "en",
+      }),
+      CheckIcon: iconStub("check"),
+      ComputerIcon: iconStub("computer"),
+      ErrorIcon: iconStub("error"),
+      ImageIcon: iconStub("image"),
+      WarningIcon: iconStub("warning"),
+      /** @param {string} name */
+      plugin: (name) => {
+        const base = hostFunction(piWeb.plugin) ? record(piWeb.plugin(name)) : {};
+        return {
+          ...base,
+          /** @param {string} short */
+          component:
+            (short) =>
+            /** @param {{ path?: string; label?: string }} props */
+            ({ path = "", label: chipLabel }) =>
+              createElement(
+                "button",
+                { "data-component": `${name}.${short}`, "data-path-chip": path },
+                chipLabel ?? path,
+              ),
+        };
+      },
+    },
+  };
+  const renderedSetup = record(evaluate(built, { plugin, hostPackages: renderPackages })).setup;
+  assert.ok(hostFunction(renderedSetup));
+  /** @type {unknown[]} */
+  let renderedList = [];
+  renderedSetup(
+    {},
+    {
+      /** @param {unknown} registry @param {unknown} values */
+      contribute(registry, values) {
+        if (
+          String(record(registry).name) === "pi.transcript.tool-cards" &&
+          isUnknownArray(values)
+        ) {
+          renderedList = values;
+        }
+      },
+    },
+  );
+  const renderedCards = new Map(
+    renderedList.map(record).map((row) => [String(row.tool), record(row.card)]),
+  );
+  const ArtifactCard = renderedCards.get("macuse_wait")?.item;
+  const ActDetail = renderedCards.get("macuse_act")?.detail;
+  assert.ok(hostFunction(ArtifactCard) && hostFunction(ActDetail));
+
+  // MacuseArtifactCard never returns null on wait timeout / window_absent / window_closed / stripped script.
+  const timeoutHtml = String(
+    renderToStaticMarkup(
+      createElement(ArtifactCard, {
+        call: call(
+          "macuse_wait",
+          {
+            saveImagePath: "/tmp/out.png",
+            app: "Notes",
+            condition: { kind: "ocr_present", text: "Done" },
+          },
+          { matched: false },
+        ),
+      }),
+    ),
+  );
+  assert.match(timeoutHtml, /data-icon="computer"/u);
+  assert.match(timeoutHtml, /Timed out · Notes/u);
+
+  const closedHtml = String(
+    renderToStaticMarkup(
+      createElement(ArtifactCard, {
+        call: call(
+          "macuse_wait",
+          { saveImagePath: "/tmp/out.png", app: "Notes" },
+          { matched: true, matchedCondition: { kind: "window_absent" } },
+        ),
+      }),
+    ),
+  );
+  assert.match(closedHtml, /data-icon="computer"/u);
+  assert.match(closedHtml, /Window closed/u);
+
+  const settledHtml = String(
+    renderToStaticMarkup(
+      createElement(ArtifactCard, {
+        call: {
+          name: "macuse_observe",
+          session: "offline",
+          status: "done",
+          args: { kind: "object", value: { saveImagePath: "/tmp/req.png", app: "Safari" } },
+          subject: { savedImagePath: "/tmp/settled-shot.png" },
+        },
+      }),
+    ),
+  );
+  assert.match(settledHtml, /data-icon="image"/u);
+  assert.match(settledHtml, /data-path-chip="\/tmp\/settled-shot\.png"/u);
+
+  const strippedHtml = String(
+    renderToStaticMarkup(
+      createElement(ArtifactCard, {
+        call: {
+          name: "macuse_observe",
+          session: "offline",
+          status: "done",
+          args: { kind: "cut", text: '{"saveImagePath":"/tmp/s.png"' },
+          subject: null,
+        },
+      }),
+    ),
+  );
+  assert.notEqual(strippedHtml, "");
+  assert.match(strippedHtml, /data-icon="computer"/u);
+
+  // MacuseDetail omits duplicate PathChip/Screenshot, puts image metadata in context, and uses WarningIcon + muted classes.
+  const detailHtml = String(
+    renderToStaticMarkup(
+      createElement(ActDetail, {
+        call: {
+          ...call(
+            "macuse_act",
+            {
+              app: "Notes",
+              actions: [{ type: "click" }, { type: "type" }, { type: "press" }, { type: "scroll" }],
+            },
+            {
+              completedCount: 1,
+              totalCount: 4,
+              savedImage: { path: "/tmp/act.png", width: 1440, height: 900, mimeType: "image/png" },
+              steps: [
+                { status: "ok" },
+                { status: "failed", error: { code: "focus_required" } },
+                { status: "unknown_outcome" },
+              ],
+            },
+          ),
+          toolCall: "tc-1",
+          output: "",
+          diagnostics: [],
+        },
+      }),
+    ),
+  );
+  assert.doesNotMatch(detailHtml, /data-path-chip/u);
+  assert.match(detailHtml, /1440 × 900 · PNG/u);
+  assert.match(detailHtml, /data-icon="check"/u);
+  assert.match(detailHtml, /data-icon="error"/u);
+  assert.match(detailHtml, /data-icon="warning"/u);
+
+  // Muted step check for notRun step (refused before dispatch).
+  const notRunHtml = String(
+    renderToStaticMarkup(
+      createElement(ActDetail, {
+        call: {
+          ...call(
+            "macuse_act",
+            { action: { type: "click", ref: { text: "Save" } } },
+            { outcome: "not_dispatched", dispatched: false, steps: [] },
+          ),
+          status: "error",
+          toolCall: "tc-2",
+          output: "",
+          diagnostics: [],
+        },
+      }),
+    ),
+  );
+  assert.match(notRunHtml, /Not run/u);
+  assert.match(notRunHtml, /muted/u);
+}
+
+/**
+ * Verify hot-reload, plugin disable, and host close invoke controller.stopAll() on a real Chord host.
+ * @param {string} modules
+ * @param {string} root
+ * @param {unknown} evaluate
+ * @param {unknown} built
+ * @param {unknown} plugin
+ */
+async function verifyWorkerTeardown(modules, root, evaluate, built, plugin) {
+  if (process.platform !== "darwin" || process.arch !== "arm64") {
+    return;
+  }
+  const chord = await load(join(modules, "chord/dist/index.js"));
+  const { BACKGROUND_CONTEXT: context } = await load(join(modules, "chord/dist/context/index.js"));
+  const piV1 = await load(join(root, "src/api/v1/index.js"));
+  const piWorker = await load(join(root, "src/api/v1/worker.js"));
+  const piHarness = await load(join(root, "plugins/harness/contract.worker.js"));
+  const { createHost } = chord;
+  const { defineFacet } = piV1;
+  const { HarnessPlugins } = piHarness;
+  assert.ok(hostFunction(createHost) && hostFunction(defineFacet) && hostFunction(evaluate));
+
+  const spyKey = Symbol.for(`macuse.roam.teardown.${process.pid}.${Date.now()}.${Math.random()}`);
+  /** @type {(() => void)[]} */
+  const stopWaiters = [];
+  const spy = {
+    created: 0,
+    called: 0,
+    stopped: 0,
+    onStop() {
+      spy.stopped += 1;
+      for (const resolve of stopWaiters.splice(0)) {
+        resolve();
+      }
+    },
+  };
+  /** @param {number} expected */
+  const waitForStops = async (expected) => {
+    const deadline = Date.now() + 5_000;
+    while (spy.stopped < expected) {
+      const remaining = deadline - Date.now();
+      assert.ok(remaining > 0, `Timed out waiting for stop #${expected} (got ${spy.stopped})`);
+      await new Promise((resolve, reject) => {
+        const onStop = () => {
+          clearTimeout(timer);
+          resolve(undefined);
+        };
+        const timer = setTimeout(() => {
+          const index = stopWaiters.indexOf(onStop);
+          if (index !== -1) {
+            stopWaiters.splice(index, 1);
+          }
+          reject(new Error(`Timed out waiting for stop #${expected} (got ${spy.stopped})`));
+        }, remaining);
+        stopWaiters.push(onStop);
+      });
+    }
+  };
+  Reflect.set(globalThis, spyKey, spy);
+  const tempDir = mkdtempSync(join(tmpdir(), "macuse-roam-teardown-"));
+  const baselineSigint = process.listenerCount("SIGINT");
+  /** @type {Record<string, unknown> | undefined} */
+  let host;
+  try {
+    mkdirSync(join(tempDir, "roam"), { recursive: true });
+    mkdirSync(join(tempDir, "lib"), { recursive: true });
+    writeFileSync(join(tempDir, "roam/plugin.json"), "{}\n");
+    writeFileSync(
+      join(tempDir, "lib/macuse-session.mjs"),
+      `const spy = globalThis[Symbol.for(${JSON.stringify(Symbol.keyFor(spyKey))})];
+export class MacuseSession {
+  constructor() { spy.created += 1; }
+  async callTool(tool) {
+    spy.called += 1;
+    return {
+      content: [{ type: "text", text: "ok" }],
+      details: { macuse: { tool, apps: [], windows: [] } },
+      structuredContent: {
+        tool, isError: false, dispatched: true, outcome: null, error: null,
+        steps: [], completedCount: null, totalCount: null, savedImage: null,
+      },
+      isError: false,
+    };
+  }
+  async reset() {}
+  async status() { return { ok: true }; }
+  async stop() { spy.onStop(); }
+}
+`,
+    );
+
+    const stagedPlugin = { ...record(plugin), dir: join(tempDir, "roam") };
+    const hostPackages = {
+      "@earendil-works/pi-roam/v1": piV1,
+      "@earendil-works/pi-roam/v1/worker": piWorker,
+      "@earendil-works/pi-roam/v1/worker/harness": piHarness,
+    };
+    const evaluateWorker = () => record(evaluate(built, { plugin: stagedPlugin, hostPackages }));
+
+    /** @type {unknown[]} */
+    const hostErrors = [];
+    host = record(
+      createHost({
+        /** @param {unknown} error */
+        onError(error) {
+          hostErrors.push(error);
+        },
+      }),
+    );
+    const harnessFacet = {
+      name: "pi.harness",
+      facet: defineFacet(
+        /** @param {Record<string, unknown>} h */
+        (h) => {
+          assert.ok(hostFunction(h.serve));
+          h.serve(HarnessPlugins, {
+            /** @param {unknown[]} table */
+            compose: (table) =>
+              new Map(
+                table.flatMap((entry) => {
+                  const row = record(entry);
+                  const list = isUnknownArray(row.value) ? row.value.map(record) : [];
+                  return list.map((value) => [String(value.name), { ...row, value }]);
+                }),
+              ),
+          });
+        },
+      ),
+    };
+
+    const getListTool = async () => {
+      assert.ok(host !== undefined && hostFunction(host.registry));
+      const reg = record(await host.registry(HarnessPlugins, context));
+      assert.ok(reg.value instanceof Map);
+      /** @type {unknown} */
+      const entry = reg.value.get("fitchmultz.macuse.agent");
+      if (entry === undefined) {
+        return;
+      }
+      const ext = record(record(entry).value);
+      assert.ok(isUnknownArray(ext.tools));
+      assert.equal(ext.tools.length, tools.length);
+      return record(ext.tools.find((t) => record(t).name === "macuse_list"));
+    };
+
+    /** @type {Map<string, Record<string, unknown>>} */
+    const docs = new Map();
+    /** @param {unknown} id */
+    const docState = (id) => {
+      const key = String(id);
+      let state = docs.get(key);
+      if (state === undefined) {
+        state = {};
+        docs.set(key, state);
+      }
+      return state;
+    };
+
+    const runList = async (/** @type {string} */ conversationId) => {
+      const listTool = await getListTool();
+      assert.ok(listTool !== undefined && hostFunction(listTool.execute));
+      const result = record(
+        await listTool.execute(
+          {},
+          {
+            conversationId,
+            env: { id: "node:local", cwd: tempDir },
+            snapshot: async (/** @type {unknown} */ _doc, /** @type {unknown} */ id) => ({
+              ...docState(id),
+            }),
+            commit: async (
+              /** @type {(tx: { doc: (doc: unknown, id: unknown) => Promise<Record<string, unknown>> }) => Promise<void>} */ fn,
+            ) => {
+              await fn({ doc: async (_doc, id) => docState(id) });
+            },
+          },
+          context,
+        ),
+      );
+      assert.equal(result.isError, false);
+    };
+
+    assert.ok(hostFunction(host.load) && hostFunction(host.reload) && hostFunction(host.close));
+    await host.load(
+      [harnessFacet, { name: "fitchmultz.macuse", facet: evaluateWorker() }],
+      context,
+    );
+    await runList("conv-1");
+    assert.equal(spy.created, 1);
+    assert.equal(spy.stopped, 0);
+    assert.equal(process.listenerCount("SIGINT"), baselineSigint + 1);
+
+    // Hot-reload restarts the local object and runs controller.stopAll() on the old attempt.
+    await host.reload(
+      [harnessFacet, { name: "fitchmultz.macuse", facet: evaluateWorker() }],
+      context,
+    );
+    await waitForStops(1);
+    assert.equal(spy.stopped, 1);
+    // Allow stopAll().finally() to detach the shared process signal listener.
+    await nextTick();
+    assert.equal(process.listenerCount("SIGINT"), baselineSigint);
+
+    // Reloaded extension is live and creates a fresh session.
+    await runList("conv-2");
+    assert.equal(spy.created, 2);
+    assert.equal(process.listenerCount("SIGINT"), baselineSigint + 1);
+
+    // Disabling the plugin withdraws HarnessPlugins and stops all active sessions + signal listeners.
+    await host.reload([harnessFacet], context);
+    await waitForStops(2);
+    assert.equal(spy.stopped, 2);
+    assert.equal(await getListTool(), undefined);
+    await nextTick();
+    assert.equal(process.listenerCount("SIGINT"), baselineSigint);
+
+    // Re-enabling and closing the host also invokes controller.stopAll().
+    await host.reload(
+      [harnessFacet, { name: "fitchmultz.macuse", facet: evaluateWorker() }],
+      context,
+    );
+    await runList("conv-3");
+    assert.equal(spy.created, 3);
+    assert.equal(process.listenerCount("SIGINT"), baselineSigint + 1);
+    await host.close(context);
+    host = undefined;
+    assert.equal(spy.stopped, 3);
+    assert.equal(process.listenerCount("SIGINT"), baselineSigint);
+    assert.deepEqual(hostErrors, []);
+  } finally {
+    if (host !== undefined && hostFunction(host.close)) {
+      await host.close(context);
+    }
+    Reflect.deleteProperty(globalThis, spyKey);
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+/** @param {string} modules */
+async function verifyRoam(modules) {
+  const root = join(modules, "pi-roam/dist");
+  const cli = join(root, "pi-roam.js");
+  const findings = /** @type {unknown} */ (
+    JSON.parse(
+      execFileSync(process.execPath, [cli, "plugin", "check", repo, "--json"], {
+        cwd: repo,
+        encoding: "utf8",
+      }),
+    )
+  );
+  assert.ok(isUnknownArray(findings));
+  // This multi-host package intentionally uses ambient peers and its stricter root tsconfig.
+  for (const entry of findings) {
+    const finding = record(entry);
+    assert.equal(finding.level, "warning");
+    assert.ok(
+      (finding.path === "package.json" &&
+        String(finding.text).startsWith("devDependencies has no @earendil-works/pi-roam:")) ||
+        (finding.path === "tsconfig.json" &&
+          String(finding.text).startsWith(
+            'extend "@earendil-works/pi-roam/tsconfig.plugin.json":',
+          )),
+      JSON.stringify(finding),
+    );
+  }
+  const { KINDS } = await load(join(root, "src/app.js"));
+  const { PLUGIN_API } = await load(join(root, "src/install.js"));
+  const { HOST_EXPORTS } = await load(join(root, "src/api/v1/testing/host-exports.js"));
+  const { discoverOneRepository } = await load(join(root, "src/repository-discovery.js"));
+  const { buildFacet, evaluateFacet } = await load(
+    join(modules, "chord/dist/node/plugins/index.js"),
+  );
+  const { BACKGROUND_CONTEXT: context } = await load(join(modules, "chord/dist/context/index.js"));
+  assert.ok(hostFunction(discoverOneRepository) && hostFunction(buildFacet));
+  const kinds = record(KINDS);
+  const { plugins, problems } = record(
+    await discoverOneRepository(repo, Object.keys(kinds), context),
+  );
+  assert.deepEqual(problems, []);
+  assert.ok(isUnknownArray(plugins) && plugins.length === 1);
+  const plugin = record(plugins[0]);
+  for (const [kind, filename] of Object.entries({ worker: "worker.ts", web: "web.tsx" })) {
+    assert.equal(record(plugin.facets)[kind], join(repo, "roam", filename));
+    const options = { ...record(kinds[kind]), api: PLUGIN_API, hostExports: HOST_EXPORTS, plugins };
+    const built = record(await buildFacet(plugin, kind, options, context));
+    assert.equal(built.kind, "script", JSON.stringify(built.errors));
+    if (kind === "worker") {
+      await verifyWorkerTeardown(modules, root, evaluateFacet, built, plugin);
+    }
+    if (kind === "web") {
+      const { text } = record(built.css);
+      assert.ok(typeof text === "string");
+      assert.match(text, /--semantic-color-background-fill-secondary-warning/u);
+      assert.match(text, /--semantic-color-text-warning/u);
+      assert.match(text, /max-inline-size:100%/u);
+      assert.doesNotMatch(text, /padding-inline:var\(--semantic-dimension-space-gap-x-small\)/u);
+      assert.match(text, /overflow-wrap:anywhere/u);
+      await verifyWeb(root, evaluateFacet, built, plugin);
+    }
+  }
+}
+
+for (const host of ["official", "fitch-fork"]) {
+  const modules = join(hosts, host, "node_modules/@earendil-works");
+  const skip = process.env.MACUSE_MATRIX_HOSTS_DIR === undefined && !existsSync(modules);
+  nodeTest(
+    `Roam ${host}: validate the plugin and build both facets with Chord`,
+    { skip },
+    async () => {
+      await verifyRoam(modules);
+    },
+  );
+}

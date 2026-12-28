@@ -20,6 +20,7 @@ import {
 } from "../../lib/pi-images.mjs";
 import { focusGuidance, tools as specs } from "../../lib/tools.mjs";
 import { NativeClient, NativeRpcError } from "../../lib/native-client.mjs";
+import { MacuseSession } from "../../lib/macuse-session.mjs";
 
 /**
  * @param {unknown} value
@@ -80,7 +81,7 @@ const mac = { skip: process.platform !== "darwin" };
  * The tool surfaces the fixture reads. `execute` models the trailing-optional
  * runtime signature the tests call.
  *
- * @typedef {{ name: string, exposure?: string, parameters: SchemaMock, outputSchema: SchemaMock, executionMode?: string, constrainedSampling?: unknown, discovery?: boolean | undefined, promptGuidelines?: string[] | undefined, renderCall?: ToolRenderers["renderCall"], renderResult?: ToolRenderers["renderResult"], execute: (id: string, input: Record<string, unknown>, signal: undefined, update: undefined, ctx: {cwd: string, sessionManager?: unknown}) => Promise<import("../../lib/macuse-session.mjs").MacuseResult> }} RegisteredToolMock
+ * @typedef {{ name: string, exposure?: string, parameters: SchemaMock, outputSchema: SchemaMock, executionMode?: string, constrainedSampling?: unknown, discovery?: boolean | undefined, promptGuidelines?: string[] | undefined, renderCall?: ToolRenderers["renderCall"], renderResult?: ToolRenderers["renderResult"], execute: (id: string, input: Record<string, unknown>, signal: undefined, update: undefined, ctx: {cwd: string, executionCwd?: string, sessionManager?: unknown}) => Promise<import("../../lib/macuse-session.mjs").MacuseResult> }} RegisteredToolMock
  */
 /** @typedef {(event?: unknown, ctx?: unknown) => unknown} ExtensionHandlerMock */
 /**
@@ -88,6 +89,7 @@ const mac = { skip: process.platform !== "darwin" };
  *
  * @typedef {{
  *   registerTool: (tool: RegisteredToolMock) => void,
+ *   appendEntry: (customType: string, data: unknown) => void,
  *   registerCommand: (name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) => void,
  *   on: (name: string, handler: ExtensionHandlerMock, options?: unknown) => void,
  *   events: {
@@ -102,6 +104,8 @@ const mac = { skip: process.platform !== "darwin" };
 
 /** @param {ReturnType<PiApiMock["getAllTools"]>} [availableTools] */
 function extensionFixture(availableTools = []) {
+  /** @type {{ type: "custom"; customType: string; data: unknown }[]} */
+  const entries = [];
   /** @type {string[]} */
   let active = [];
   /** @type {Map<string, RegisteredToolMock>} */
@@ -134,6 +138,9 @@ function extensionFixture(availableTools = []) {
   };
   /** @type {PiApiMock} */
   const pi = {
+    appendEntry(customType, data) {
+      entries.push({ type: "custom", customType, data: structuredClone(data) });
+    },
     registerTool(tool) {
       tools.set(tool.name, tool);
     },
@@ -154,7 +161,7 @@ function extensionFixture(availableTools = []) {
     },
   };
   extension(pi);
-  return { tools, handlers, commands, events, getActiveTools: pi.getActiveTools };
+  return { tools, handlers, commands, events, entries, getActiveTools: pi.getActiveTools };
 }
 
 nodeTest(
@@ -3235,3 +3242,633 @@ nodeTest("discovery and OCR cards show the query, live crop and text-only line c
     assert.match(renderCard(tool, args, result, { expanded: true }), /document body/u);
   }
 });
+
+/**
+ * @param {string} tool
+ * @param {Record<string, unknown>} [extra]
+ * @returns {import("../../lib/macuse-session.mjs").MacuseResult}
+ */
+function mockSessionResult(tool, extra = {}) {
+  return {
+    content: [{ type: "text", text: `${tool} ok` }],
+    isError: false,
+    details: { macuse: { tool, isError: false, ...extra } },
+    structuredContent: {
+      tool,
+      isError: false,
+      error: null,
+      dispatched: tool === "macuse_act",
+      outcome: null,
+      steps: [],
+      completedCount: tool === "macuse_act" ? 1 : null,
+      totalCount: tool === "macuse_act" ? 1 : null,
+      savedImage: null,
+      ...extra,
+    },
+  };
+}
+
+/**
+ * @param {import("../../lib/macuse-session.mjs").MacuseResult} result
+ * @param {"wrong_host" | "stale_snapshot"} expectedCode
+ */
+function assertNotDispatchedRefusal(result, expectedCode) {
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent.outcome, "not_dispatched");
+  assert.equal(result.structuredContent.dispatched, false);
+  assert.equal(pick(result, "structuredContent", "error", "code"), expectedCode);
+}
+
+/**
+ * @param {RegisteredToolMock} tool
+ * @param {string} callId
+ * @param {Record<string, unknown>} input
+ * @param {{ cwd: string, executionCwd?: string, sessionManager?: unknown }} ctx
+ * @param {() => number} getCallCount
+ * @param {() => { tool: string, input: unknown } | undefined} getLastDispatched
+ */
+async function assertDispatchedOk(tool, callId, input, ctx, getCallCount, getLastDispatched) {
+  const expected = structuredClone(input);
+  const before = getCallCount();
+  const result = await tool.execute(callId, input, undefined, undefined, ctx);
+  assert.equal(result.isError, false);
+  assert.equal(getCallCount(), before + 1);
+  assert.deepEqual(getLastDispatched(), { tool: tool.name, input: expected });
+}
+
+nodeTest(
+  "resolveExecutionCwd uses ctx.executionCwd on Fitch Pi and falls back to ctx.cwd on Vanilla Pi",
+  mac,
+  async (t) => {
+    const launchDir = await mkdtemp(join(tmpdir(), "macuse-pi-exec-cwd-"));
+    t.after(() => rm(launchDir, { recursive: true, force: true }));
+    const activeDir = join(launchDir, "fitch-active");
+    await mkdir(activeDir);
+    const f = extensionFixture();
+    t.after(async () => {
+      await f.handlers.get("session_shutdown")?.();
+    });
+    const observe = f.tools.get("macuse_observe");
+    assert.ok(observe);
+    const data = png(1, 1);
+    t.mock.method(NativeClient.prototype, "call", async () => ({
+      screenshot: { mimeType: "image/png", base64: data, width: 1, height: 1 },
+    }));
+
+    // No pi-change-working-dir listener: Fitch Pi supplies ctx.executionCwd.
+    const fitchResult = await observe.execute(
+      "fitch-cwd",
+      { windowId: 7, screenshot: true, saveImagePath: "fitch.png" },
+      undefined,
+      undefined,
+      { cwd: launchDir, executionCwd: activeDir },
+    );
+    assert.equal(fitchResult.isError, false);
+    assert.deepEqual(await readFile(join(activeDir, "fitch.png")), Buffer.from(data, "base64"));
+
+    // Vanilla Pi omits ctx.executionCwd and falls back cleanly to ctx.cwd.
+    const vanillaResult = await observe.execute(
+      "vanilla-cwd",
+      { windowId: 7, screenshot: true, saveImagePath: "vanilla.png" },
+      undefined,
+      undefined,
+      { cwd: launchDir },
+    );
+    assert.equal(vanillaResult.isError, false);
+    assert.deepEqual(await readFile(join(launchDir, "vanilla.png")), Buffer.from(data, "base64"));
+
+    // Invalid ctx.executionCwd also falls back to ctx.cwd rather than using a relative path.
+    const fallbackResult = await observe.execute(
+      "invalid-exec-cwd",
+      { windowId: 7, screenshot: true, saveImagePath: "fallback.png" },
+      undefined,
+      undefined,
+      { cwd: launchDir, executionCwd: "relative/dir" },
+    );
+    assert.equal(fallbackResult.isError, false);
+    assert.deepEqual(await readFile(join(launchDir, "fallback.png")), Buffer.from(data, "base64"));
+  },
+);
+
+nodeTest(
+  "cross-host resume enforces bound target provenance and recycled-ID protection without deadlocking",
+  mac,
+  async (t) => {
+    const previousHostId = process.env.MACUSE_HOST_ID;
+    process.env.MACUSE_HOST_ID = "mac-host-b";
+    t.after(() => {
+      if (previousHostId === undefined) {
+        delete process.env.MACUSE_HOST_ID;
+      } else {
+        process.env.MACUSE_HOST_ID = previousHostId;
+      }
+    });
+
+    const f = extensionFixture();
+    t.after(async () => {
+      await f.handlers.get("session_shutdown")?.();
+    });
+    const list = f.tools.get("macuse_list");
+    const observe = f.tools.get("macuse_observe");
+    const act = f.tools.get("macuse_act");
+    const sessionStart = f.handlers.get("session_start");
+    assert.ok(list && observe && act && sessionStart);
+
+    // Branch resumed from Host 1 (mac-host-a) where windowId 42, snapshotId snap-a, and tabId 7 were observed.
+    const resumedBranch = [
+      {
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "host1-observe",
+          toolName: "macuse_observe",
+          isError: false,
+          details: {
+            macuse: {
+              hostId: "mac-host-a",
+              runtimeId: "runtime-host-a",
+              snapshotId: "snap-a",
+              windowIds: [42],
+              pids: [400],
+              displayIds: [1],
+              tabIds: ["7"],
+              browserIds: ["host1-browser"],
+            },
+          },
+        },
+      },
+    ];
+    await sessionStart(
+      { type: "session_start", reason: "resume" },
+      { sessionManager: { getBranch: () => resumedBranch } },
+    );
+
+    let sessionCalls = 0;
+    let singleBrowserList = false;
+    /** @type {{ tool: string, input: unknown } | undefined} */
+    let lastDispatched;
+    const getCallCount = () => sessionCalls;
+    const getLastDispatched = () => lastDispatched;
+    t.mock.method(
+      MacuseSession.prototype,
+      "callTool",
+      async (/** @type {string} */ tool, /** @type {unknown} */ input) => {
+        sessionCalls += 1;
+        lastDispatched = { tool, input: structuredClone(input) };
+        if (tool === "macuse_list") {
+          return mockSessionResult("macuse_list", {
+            windows: [
+              { windowId: 42, pid: 400, appName: "OtherApp" },
+              { windowId: 99, pid: 500, appName: "Safari", browser: { tabs: [{ tabIndex: 1 }] } },
+              { windowId: 100, pid: 500, appName: "Safari", browser: { tabs: [{ tabIndex: 2 }] } },
+            ],
+            displays: [{ displayId: 1 }],
+            browsers: singleBrowserList
+              ? [{ browserId: "b1", tabs: [{ tabId: "7" }, { tabId: "12" }] }]
+              : [
+                  { browserId: "b1", tabs: [{ tabId: "7" }, { tabId: "12" }] },
+                  { browserId: "b2", tabs: [{ tabId: "20" }] },
+                ],
+          });
+        }
+        if (tool === "macuse_observe") {
+          if (isRecord(input) && input.displayId !== undefined) {
+            return mockSessionResult("macuse_observe", {
+              displayId: input.displayId,
+              snapshotId: "snap-host2-display",
+            });
+          }
+          return mockSessionResult("macuse_observe", {
+            snapshotId: "snap-host2",
+            window: { windowId: 42, pid: 400, appName: "OtherApp" },
+          });
+        }
+        return mockSessionResult(tool);
+      },
+    );
+
+    const ctx = { cwd: process.cwd() };
+    const click = { type: "click", ref: "e1" };
+    const pageClick = { type: "page_click", target: { ref: "p1" } };
+
+    // Before discovery on Host 2, all prior-host handles fail closed pre-dispatch.
+    for (const input of [
+      { windowId: 42, action: click },
+      { snapshotId: "snap-a", action: click },
+      { tabId: "7", action: pageClick },
+    ]) {
+      const refused = await act.execute("pre-list", input, undefined, undefined, ctx);
+      assertNotDispatchedRefusal(refused, "wrong_host");
+    }
+    assert.equal(getCallCount(), 0);
+
+    // Host 2 discovers its own targets (including recycled windowId 42 and tabId "7").
+    const listed = await list.execute("host2-list", {}, undefined, undefined, ctx);
+    assert.equal(listed.isError, false);
+    assert.equal(getCallCount(), 1);
+
+    // Recycled windowId 42, stale IDs, omitted browserId (with 2 browsers linked, even for fresh tabId "12"),
+    // mismatched (b1, 20), and mismatched Safari (99, 2) all fail closed pre-dispatch.
+    const callsBeforeBlocked = getCallCount();
+    for (const input of [
+      { windowId: 42, action: click },
+      { windowId: 777, action: click },
+      { snapshotId: "snap-a", action: click },
+      { browserId: "b1", tabId: "20", action: pageClick },
+      { tabId: "999", action: pageClick },
+      { tabId: "7", action: pageClick },
+      { windowId: 99, tabIndex: 2, action: pageClick },
+    ]) {
+      const refused = await act.execute("post-list-refused", input, undefined, undefined, ctx);
+      assertNotDispatchedRefusal(refused, "wrong_host");
+    }
+    const multiBrowserOmitted = await act.execute(
+      "post-list-multi-browser-omitted",
+      { tabId: "12", action: pageClick },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assertNotDispatchedRefusal(multiBrowserOmitted, "wrong_host");
+    assert.match(multiBrowserOmitted.structuredContent.error?.message ?? "", /browserId/u);
+    assert.equal(getCallCount(), callsBeforeBlocked);
+
+    // List-only destination targets (fresh windowId 99, explicit (b1, 7), explicit (b1, 12),
+    // and matching Safari (99, 1)) succeed immediately before any macuse_observe.
+    for (const input of [
+      { windowId: 99, action: click },
+      { browserId: "b1", tabId: "7", action: pageClick },
+      { browserId: "b1", tabId: "12", action: pageClick },
+      { windowId: 99, tabIndex: 1, action: pageClick },
+    ]) {
+      await assertDispatchedOk(
+        act,
+        "post-list-allowed",
+        input,
+        ctx,
+        getCallCount,
+        getLastDispatched,
+      );
+    }
+
+    // When only 1 browser is linked on Host 2, omitted browserId succeeds for fresh tabId "12"
+    // while colliding source-host tabId "7" remains rejected.
+    singleBrowserList = true;
+    await assertDispatchedOk(list, "host2-list-single", {}, ctx, getCallCount, getLastDispatched);
+    const beforeCollidingOmitted = getCallCount();
+    const collidingOmitted = await act.execute(
+      "post-list-single-colliding",
+      { tabId: "7", action: pageClick },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assertNotDispatchedRefusal(collidingOmitted, "wrong_host");
+    assert.equal(getCallCount(), beforeCollidingOmitted);
+    const implicit = { tabId: "12", action: pageClick };
+    const originalInput = structuredClone(implicit);
+    const fresh = await act.execute("post-list-single-fresh", implicit, undefined, undefined, ctx);
+    assert.equal(fresh.isError, false);
+    assert.equal(getCallCount(), beforeCollidingOmitted + 1);
+    assert.deepEqual(implicit, originalInput);
+    assert.deepEqual(getLastDispatched(), {
+      tool: "macuse_act",
+      input: { ...originalInput, browserId: "b1" },
+    });
+
+    // Zero-deadlock read-only observation of recycled windowId 42 recovers window-42 actions before any display observe.
+    await assertDispatchedOk(
+      observe,
+      "host2-observe-42",
+      { windowId: 42 },
+      ctx,
+      getCallCount,
+      getLastDispatched,
+    );
+
+    for (const input of [
+      { snapshotId: "snap-host2", windowId: 42, action: click },
+      { windowId: 42, action: click },
+    ]) {
+      await assertDispatchedOk(act, "post-observe-42", input, ctx, getCallCount, getLastDispatched);
+    }
+
+    // Observing destination displayId 1 succeeds independently and unlocks display actions.
+    await assertDispatchedOk(
+      observe,
+      "host2-observe-display",
+      { displayId: 1 },
+      ctx,
+      getCallCount,
+      getLastDispatched,
+    );
+    await assertDispatchedOk(
+      act,
+      "post-observe-display",
+      { displayId: 1, action: { type: "click", x: 10, y: 20 } },
+      ctx,
+      getCallCount,
+      getLastDispatched,
+    );
+  },
+);
+
+nodeTest(
+  "nested codemode discovery survives a Mac change and Safari confirmation follows the tab URL",
+  mac,
+  async (t) => {
+    const previousHostId = process.env.MACUSE_HOST_ID;
+    t.after(() => {
+      if (previousHostId === undefined) {
+        delete process.env.MACUSE_HOST_ID;
+      } else {
+        process.env.MACUSE_HOST_ID = previousHostId;
+      }
+    });
+    const ctx = { cwd: process.cwd() };
+    const tab = { windowId: 42, tabIndex: 1 };
+    let url = "https://example.org/a";
+    let readOk = false;
+    const calls = t.mock.method(
+      MacuseSession.prototype,
+      "callTool",
+      async (/** @type {string} */ tool, /** @type {unknown} */ input) => {
+        if (tool === "macuse_list") {
+          return mockSessionResult(tool, {
+            windows: [
+              {
+                windowId: 42,
+                appName: "Safari",
+                bundleId: "com.apple.Safari",
+                browser: { tabs: [{ index: 1, url }] },
+              },
+            ],
+          });
+        }
+        if (pick(input, "action", "type") === "page_read") {
+          return mockSessionResult(tool, {
+            steps: [{ ...tab, type: "page_read", status: readOk ? "ok" : "failed", ok: readOk }],
+          });
+        }
+        return mockSessionResult(tool);
+      },
+    );
+    process.env.MACUSE_HOST_ID = "mac-a";
+    const a = extensionFixture();
+    t.after(async () => {
+      await a.handlers.get("session_shutdown")?.();
+    });
+    const nested = a.tools.get("macuse_list");
+    assert.ok(nested);
+    const listed = await nested.execute(
+      "nested-list",
+      { includeBrowserTabs: true },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(listed.isError, false);
+    assert.equal(a.entries.length, 1);
+    assert.equal(a.entries[0]?.customType, "macuse.locality");
+    assert.equal(pick(a.entries[0].data, "hostId"), "mac-a");
+    assert.ok(!JSON.stringify(a.entries).includes(url));
+    // Pi commits only the outer codemode tool result, not a macuse_list message.
+    const branch = [
+      ...a.entries,
+      {
+        type: "message",
+        message: { role: "toolResult", toolName: "codemode", toolCallId: "outer", isError: false },
+      },
+    ];
+    process.env.MACUSE_HOST_ID = "mac-b";
+    const b = extensionFixture();
+    t.after(async () => {
+      await b.handlers.get("session_shutdown")?.();
+    });
+    const start = b.handlers.get("session_start");
+    const list = b.tools.get("macuse_list");
+    const act = b.tools.get("macuse_act");
+    assert.ok(start && list && act);
+    await start(
+      { type: "session_start", reason: "resume" },
+      { sessionManager: { getBranch: () => branch } },
+    );
+    let nextId = 0;
+    /** @param {Record<string, unknown>} input */
+    const run = (input) => act.execute(`act-${++nextId}`, input, undefined, undefined, ctx);
+    const relist = async () => {
+      const result = await list.execute(
+        `list-${++nextId}`,
+        { includeBrowserTabs: true },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(result.isError, false);
+    };
+    const click = { ...tab, action: { type: "page_click", target: { css: "button" } } };
+    const read = { ...tab, action: { type: "page_read" } };
+    assertNotDispatchedRefusal(await run(click), "wrong_host");
+    assert.equal(calls.mock.callCount(), 1);
+    url = "https://example.org/b";
+    await relist();
+    assertNotDispatchedRefusal(await run(click), "wrong_host");
+    await run(read);
+    assertNotDispatchedRefusal(await run(click), "wrong_host");
+    assert.equal(calls.mock.callCount(), 3);
+    readOk = true;
+    assert.equal((await run(read)).isError, false);
+    assert.equal((await run(click)).isError, false);
+    await relist();
+    assert.equal((await run(click)).isError, false);
+    url = "https://example.org/replaced";
+    await relist();
+    assertNotDispatchedRefusal(await run(click), "wrong_host");
+  },
+);
+
+nodeTest(
+  "same-host restart rejects stale snapshots and accepts fresh wait, act, and observe snapshots",
+  mac,
+  async (t) => {
+    const previousHostId = process.env.MACUSE_HOST_ID;
+    process.env.MACUSE_HOST_ID = "mac-host-same";
+    t.after(() => {
+      if (previousHostId === undefined) {
+        delete process.env.MACUSE_HOST_ID;
+      } else {
+        process.env.MACUSE_HOST_ID = previousHostId;
+      }
+    });
+
+    const f = extensionFixture();
+    t.after(async () => {
+      await f.handlers.get("session_shutdown")?.();
+    });
+    const observe = f.tools.get("macuse_observe");
+    const act = f.tools.get("macuse_act");
+    const sessionStart = f.handlers.get("session_start");
+    assert.ok(observe && act && sessionStart);
+
+    const restartedBranch = [
+      {
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "prior-runtime",
+          toolName: "macuse_observe",
+          isError: false,
+          details: {
+            macuse: {
+              hostId: "mac-host-same",
+              runtimeId: "old-runtime",
+              snapshotId: "snap-old",
+            },
+          },
+        },
+      },
+    ];
+    await sessionStart(
+      { type: "session_start", reason: "resume" },
+      { sessionManager: { getBranch: () => restartedBranch } },
+    );
+
+    const list = f.tools.get("macuse_list");
+    const wait = f.tools.get("macuse_wait");
+    assert.ok(list && wait);
+    const window = { windowId: 7 };
+    const calls = t.mock.method(
+      MacuseSession.prototype,
+      "callTool",
+      async (/** @type {string} */ tool, /** @type {unknown} */ input) => {
+        if (tool === "macuse_list") {
+          return mockSessionResult(tool, { windows: [window] });
+        }
+        if (tool === "macuse_wait") {
+          return mockSessionResult(tool, {
+            matched: true,
+            observation: { window, snapshotId: "snap-wait" },
+          });
+        }
+        if (tool === "macuse_act" && isRecord(input) && input.observeAfter === true) {
+          return mockSessionResult(tool, { observationAfter: { window, snapshotId: "snap-act" } });
+        }
+        return mockSessionResult(
+          tool,
+          tool === "macuse_observe" ? { window, snapshotId: "snap-fresh" } : {},
+        );
+      },
+    );
+
+    const ctx = { cwd: process.cwd() };
+    const refused = await act.execute(
+      "stale-snap",
+      { snapshotId: "snap-old", action: { type: "click", ref: "e1" } },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assertNotDispatchedRefusal(refused, "stale_snapshot");
+    assertNotDispatchedRefusal(
+      await observe.execute("old-window", window, undefined, undefined, ctx),
+      "wrong_host",
+    );
+    assert.equal(calls.mock.callCount(), 0);
+    const listed = await list.execute("list", {}, undefined, undefined, ctx);
+    assert.equal(listed.isError, false);
+    const waited = await wait.execute(
+      "wait",
+      { ...window, condition: { kind: "window_present" } },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(waited.isError, false);
+    for (const snapshotId of ["snap-wait", "snap-act"]) {
+      /** @type {import("../../lib/macuse-session.mjs").MacuseResult} */
+      const result = await act.execute(
+        snapshotId,
+        {
+          ...window,
+          snapshotId,
+          action: { type: "click", ref: "e1" },
+          observeAfter: snapshotId === "snap-wait",
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(result.isError, false, snapshotId);
+    }
+    assert.equal(calls.mock.callCount(), 4);
+
+    const observed = await observe.execute(
+      "fresh-observe",
+      { windowId: 7 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(observed.isError, false);
+    assert.equal(calls.mock.callCount(), 5);
+
+    const allowed = await act.execute(
+      "fresh-snap",
+      { snapshotId: "snap-fresh", action: { type: "click", ref: "e1" } },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(allowed.isError, false);
+    assert.equal(calls.mock.callCount(), 6);
+  },
+);
+
+nodeTest(
+  "Vanilla Pi host without deactivated flag, 3rd on() argument, or systemPromptOptions does not throw",
+  mac,
+  async () => {
+    /** @type {string[]} */
+    let active = [];
+    /** @type {Map<string, ExtensionHandlerMock>} */
+    const handlers = new Map();
+    /** @type {Array<{ name: string, reachesTools?: boolean }>} */
+    const vanillaTools = [
+      { name: "macuse_record_start" },
+      { name: "tool_search", reachesTools: true },
+    ];
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      // Official Pi accepts only (event, handler) and ignores any 3rd options argument.
+      on(/** @type {string} */ name, /** @type {ExtensionHandlerMock} */ handler) {
+        handlers.set(name, handler);
+        return () => {};
+      },
+      events: {
+        on: () => () => {},
+        emit() {},
+      },
+      getActiveTools: () => active,
+      getAllTools: () => vanillaTools,
+      setActiveTools(/** @type {string[]} */ names) {
+        active = names;
+      },
+    });
+
+    const beforeAgentStart = handlers.get("before_agent_start");
+    const sessionStart = handlers.get("session_start");
+    const contextWithSystem = handlers.get("context_with_system");
+    assert.ok(beforeAgentStart && sessionStart && contextWithSystem);
+
+    await beforeAgentStart({}, { hasUI: false });
+    await beforeAgentStart({ systemPromptOptions: undefined }, { hasUI: false });
+    await contextWithSystem({ messages: [] }, { model: undefined, sessionManager: undefined });
+
+    await sessionStart(
+      { type: "session_start", reason: "startup" },
+      { sessionManager: { getBranch: () => [] } },
+    );
+    assert.deepEqual(active, ["tool_search"]);
+  },
+);

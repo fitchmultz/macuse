@@ -3,6 +3,7 @@
 ## Use Macuse
 
 - [Start with Pi](../README.md#install-and-start) and try a first task in Finder. Already installed? [Update Macuse](../README.md#update-macuse).
+- [Embed Macuse in Pi Durable](../README.md#pi-durable-and-roam) or [use the Pi Roam plugin](../roam/README.md).
 - [Connect a browser](reference/local-install.md#browser-setup) to work in signed-in tabs in Chrome, Brave or Safari.
 - [Install from a checkout](reference/local-install.md#install-and-reload) to run the CLI or [set up Antigravity, Cursor, Claude Desktop, Claude Code, Codex or another MCP client](reference/cursor-mcp-setup.md).
 - [Check permissions and troubleshoot](reference/local-install.md) if a Mac app, screenshot or browser tab is out of reach.
