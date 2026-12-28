@@ -39,7 +39,7 @@ import { MacuseSession } from "../../lib/macuse-session.mjs";
 
 /**
  * @import { JsonValue } from "@earendil-works/pi-ai"
- * @import { MacuseResult } from "../../lib/macuse-session.mjs"
+ * @import { MacuseResult, SessionCallOptions } from "../../lib/macuse-session.mjs"
  * @import {
  *   DurableContext,
  *   DurableDoc,
@@ -276,7 +276,7 @@ function assertUnknownOutcome(result) {
  *   session: MacuseSessionLike;
  *   getCallCount: () => number;
  *   getStopCount: () => number;
- *   getLastOptions: () => unknown;
+ *   getLastOptions: () => SessionCallOptions | undefined;
  *   getLastDispatched: () => { tool: string; input: unknown } | undefined;
  * }} FakeSessionRecord
  */
@@ -288,7 +288,7 @@ function assertUnknownOutcome(result) {
 function createFakeSession(handler) {
   let calls = 0;
   let stops = 0;
-  /** @type {unknown} */
+  /** @type {SessionCallOptions | undefined} */
   let lastOptions;
   /** @type {{ tool: string; input: unknown } | undefined} */
   let lastDispatched;
@@ -768,6 +768,64 @@ nodeTest("a Durable fork inherits target provenance but not the parent’s recor
   assert.equal(store.read(2)?.activeRecordingRuntimeId, null);
 });
 
+nodeTest("Roam checks the target machine before dispatch and when rendering macos", async (t) => {
+  const local = { id: "node:local", cwd: "/tmp" };
+  const mac = { ...local, os: "darwin", arch: "arm64" };
+  const remote = { ...mac, id: "pi.ssh:box" };
+  const store = createMockDurableStore();
+  const fake = createFakeSession();
+  const { extension, controller } = createMacuseDurableHostWithPrimitives(createMockPrimitives(), {
+    host: "roam",
+    platform: "darwin",
+    arch: "arm64",
+    hostId: "mac-target",
+    createSession: () => fake.session,
+  });
+  t.after(() => controller.stopAll());
+  const list = requireTool(extension, "macuse_list");
+  const section = extension.sections.find(({ key }) => key === "macos");
+  assert.ok(section);
+  const conversationId = "target";
+  /** @param {DurableExecutionEnv} env */
+  const run = (env) => list.execute({}, store.createApi({ conversationId, env }), {});
+  /** @param {DurableExecutionEnv} env */
+  const render = (env) => section.render({ conversationId, env, read: store }, {});
+
+  for (const env of [local, mac]) {
+    assert.equal(isLocalExecutionEnv(env), true);
+    assert.equal((await run(env)).isError, false);
+    assert.equal(await render(env), MACOS_GUIDANCE);
+  }
+  assert.equal(fake.getStopCount(), 0);
+  for (const env of [
+    { ...mac, arch: "x64" },
+    { ...mac, os: "linux" },
+    remote,
+    { ...remote, os: "linux", arch: "x64" },
+  ]) {
+    assert.equal(isLocalExecutionEnv(env), false);
+    const calls = fake.getCallCount();
+    const stopped = fake.getStopCount();
+    const refusal = await run(env);
+    assertNotDispatched(refusal, "wrong_host");
+    const message = refusal.structuredOutput?.error?.message ?? "";
+    assert.ok(message.includes(`(${env.os}/${env.arch})`));
+    assert.match(message, /Apple Silicon.*darwin\/arm64/u);
+    assert.ok(message.includes(env.id === local.id ? "local machine" : "remote environment"));
+    assert.equal(fake.getCallCount(), calls);
+    assert.equal(fake.getStopCount(), stopped + 1);
+
+    assert.equal((await run(mac)).isError, false);
+    assert.equal(
+      await render(env),
+      env.id === local.id ? message : MACOS_REMOTE_UNAVAILABLE_GUIDANCE,
+    );
+    await setImmediate();
+    assert.equal(fake.getStopCount(), stopped + 2);
+    assert.equal((await run(mac)).isError, false);
+  }
+});
+
 nodeTest(
   "Roam ExecutionEnv locality stops old local sessions on remote switch and validates cwd",
   async () => {
@@ -1204,8 +1262,6 @@ nodeTest(
     assert.ok(MACOS_DEFERRED_GUIDANCE.length > 0);
     assert.equal(promptSnippets.size, 8);
 
-    /** @param {string} _host @param {AbortSignal} _signal */
-    const requestCode = async (_host, _signal) => "123456";
     const image = /** @type {const} */ ({
       type: "image",
       data: "iVBORw0KGgo=",
@@ -1347,7 +1403,9 @@ nodeTest(
       }
     }
 
-    // Verify requestCode callback passes through to session.callTool on macuse_act.
+    // The worker needs the original Durable context, not just its signal.
+    const codeContext = { abortSignal: new AbortController().signal };
+    const sessionSignal = new AbortController().signal;
     const fakeCodeSession = createFakeSession();
     const requestCodeHost = createMacuseDurableHostWithPrimitives(primitives, {
       host: "roam",
@@ -1355,18 +1413,23 @@ nodeTest(
       platform: "darwin",
       arch: "arm64",
       hostId: "mac-request-code",
-      requestCode,
+      requestCode: async (host, signal, context) => {
+        assert.equal(host, "login.example");
+        assert.equal(signal, sessionSignal);
+        assert.equal(context, codeContext);
+        return "123456";
+      },
       createSession: () => fakeCodeSession.session,
     });
     const codeActResult = await requireTool(requestCodeHost.extension, "macuse_act").execute(
       validInputs.macuse_act,
       store.createApi({ conversationId: "conv-code", taskId: "code-act", env: localEnv }),
-      {},
+      codeContext,
     );
     assert.equal(codeActResult.isError, false);
     const lastCodeOptions = fakeCodeSession.getLastOptions();
-    assert.ok(isRecord(lastCodeOptions));
-    assert.equal(lastCodeOptions.requestCode, requestCode);
+    assert.ok(lastCodeOptions?.requestCode);
+    assert.equal(await lastCodeOptions.requestCode("login.example", sessionSignal), "123456");
     await requestCodeHost.controller.stopAll();
 
     // Validate wrong_host refusal against outputSchema.

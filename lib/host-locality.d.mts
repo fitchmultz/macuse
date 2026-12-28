@@ -3,7 +3,12 @@ export function resolveHostId(options?: {
   hostId?: string | undefined;
   stateDir?: string | undefined;
 }): string;
-export function isLocalExecutionEnv(env: { readonly id?: string | undefined } | undefined): boolean;
+export type ExecutionTarget = {
+  readonly id: string;
+  readonly os?: string | undefined;
+  readonly arch?: string | undefined;
+};
+export function isLocalExecutionEnv(env: Partial<ExecutionTarget> | undefined): boolean;
 export function validateLocalCwd(
   cwd: unknown,
 ): { readonly ok: true; readonly cwd: string } | { readonly ok: false; readonly message: string };

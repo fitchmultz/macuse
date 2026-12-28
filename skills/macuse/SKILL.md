@@ -64,7 +64,7 @@ Missing renderer after a Brave update? Have the user save work and quit/reopen B
 
 Verify site and account. Use separate native AX calls for browser UI and software passkey choosers. Wait passively for biometric success or expiry. Try authorized alternatives before asking for help. Never simulate approval.
 
-Numeric code in interactive Pi: verify top-level site (HTTPS or loopback) and input via `page_read`. Call `macuse_act({ browserId, tabId, action: { type: "page_enter_code", target: { ref } } })` alone. The user checks the host and types in **Pi’s private terminal field**, never chat or an external composer (may save drafts). Otherwise use direct site entry. Never supply or read back codes. Sites can read or auto-submit them; verify a separate success marker.
+Numeric code (interactive Pi or Roam with private prompts): verify top-level site (HTTPS/loopback) and input via `page_read`, then call `macuse_act({ browserId, tabId, action: { type: "page_enter_code", target: { ref } } })` alone. User checks host and types in Pi’s terminal field or Roam’s drawer, never chat or draft-saving composers. Otherwise enter directly on site. Never supply or read back codes; verify a separate success marker.
 
 ### When page scripting is unavailable
 

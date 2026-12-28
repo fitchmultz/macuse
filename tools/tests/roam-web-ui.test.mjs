@@ -1,13 +1,29 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempDisposableSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire, findPackageJSON } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import nodeTest from "node:test";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { SessionId } from "@earendil-works/pi-roam/v1";
+import {
+  BACKGROUND_CONTEXT,
+  NO_THING,
+  SessionId,
+  ShareList,
+  withAbortSignal,
+} from "@earendil-works/pi-roam/v1";
+import * as roamWorker from "@earendil-works/pi-roam/v1/worker";
 import { compile } from "@earendil-works/pi-schema";
 import { isObject, isUnknownArray } from "../../lib/guards.mjs";
 import { tools } from "../../lib/tools.mjs";
@@ -22,6 +38,7 @@ import {
   sanitizeInline,
   usePlainHeadline,
 } from "../../roam/macuse-card-format.ts";
+import { roamCodeRequester } from "../../roam/verification-code.ts";
 
 /** @typedef {import("@earendil-works/pi-roam/v1").JsonObject} Args */
 /** @typedef {import("@earendil-works/pi-roam/v1/web/transcript").ItemCall} Call */
@@ -471,6 +488,121 @@ function hostFunction(fn) {
   return typeof fn === "function";
 }
 
+/** @param {unknown[]} rows @param {AbortSignal} [signal] */
+function promptScope(rows, signal, principal = { kind: "worker", session }) {
+  let watching = 0;
+  /** @param {unknown[]} items */
+  const list = (items) => ({
+    async watch() {
+      watching += 1;
+      return {
+        value: { rows: items },
+        async stop() {
+          watching -= 1;
+        },
+      };
+    },
+  });
+  const host = {
+    /** @param {unknown} run @param {import("@earendil-works/pi-roam/v1").Context} ctx */
+    async root(run, ctx) {
+      assert.ok(hostFunction(run));
+      return run({
+        principal,
+        abortSignal: ctx.abortSignal,
+        /** @param {unknown} contract @param {unknown} args */
+        async get(contract, args) {
+          assert.equal(contract, ShareList);
+          assert.deepEqual(args, { workspace: session, thing: NO_THING });
+          return { list: list(rows) };
+        },
+      });
+    },
+  };
+  const { withChordHost } = record(roamWorker);
+  assert.ok(hostFunction(withChordHost));
+  const parent =
+    signal === undefined ? BACKGROUND_CONTEXT : withAbortSignal(signal, BACKGROUND_CONTEXT);
+  const context = withChordHost(host, parent);
+  assert.ok(isObject(context));
+  return { context, watching: () => watching };
+}
+
+nodeTest(
+  "Roam private entry targets listed participants without expanding groups or prompting empty audiences",
+  async () => {
+    assert.equal(roamCodeRequester({}), undefined);
+    const direct = { party: { kind: "person", person: "direct" }, role: "participant" };
+    const owner = { party: { kind: "person", person: "owner" }, role: "admin" };
+    const excluded = { party: { kind: "person", person: "excluded" }, role: "viewer" };
+    const group = { party: { kind: "group", group: "team" }, role: "editor" };
+    const signal = new AbortController().signal;
+    const scope = promptScope([direct, group, excluded, owner, direct]);
+    let calls = 0;
+    let kind = "answered";
+    const code = "001234";
+    const request = roamCodeRequester({
+      /** @param {unknown} args */
+      async promptSecretAsAgents(args) {
+        calls += 1;
+        assert.equal(scope.watching(), 0);
+        assert.deepEqual(args, {
+          to: ["direct", "owner"],
+          title: "Sign-in code: auth.example",
+          description:
+            "Enter the numeric verification code here. It goes directly to the sign-in field and is never saved to the transcript.",
+          inputMode: "numeric",
+        });
+        return { kind, value: code };
+      },
+    });
+    assert.ok(request);
+    const host = " \na\u0000uth.\u202eexample\u2069\t";
+    assert.equal(await request(host, signal, scope.context), code);
+    for (kind of ["declined", "expired", "closed"]) {
+      assert.equal(await request(host, signal, scope.context), undefined);
+    }
+    for (const empty of [
+      promptScope([group, excluded]),
+      promptScope([direct], signal, { kind: "person", session }),
+    ]) {
+      await assert.rejects(() => request(host, signal, empty.context), /No directly shared/u);
+      assert.equal(empty.watching(), 0);
+    }
+    await assert.rejects(() => request(host, signal, undefined), /active worker context/u);
+    assert.equal(calls, 4);
+  },
+);
+
+nodeTest("Roam private entry closes when either Macuse or the worker cancels", async () => {
+  for (const cancelWorker of [true, false]) {
+    const worker = new AbortController();
+    const macuse = new AbortController();
+    const { context } = promptScope(
+      [{ party: { kind: "person", person: "direct" }, role: "editor" }],
+      worker.signal,
+    );
+    const request = roamCodeRequester({
+      /** @param {{title:string}} args @param {import("@earendil-works/pi-roam/v1").Context} ctx */
+      async promptSecretAsAgents(args, ctx) {
+        assert.ok(args.title.length <= 110);
+        assert.ok(args.title.endsWith(".example.test"));
+        assert.equal(ctx.abortSignal?.aborted, false);
+        (cancelWorker ? worker : macuse).abort();
+        assert.equal(ctx.abortSignal.aborted, true);
+        return { kind: "closed", why: "cancelled" };
+      },
+    });
+    assert.ok(request);
+    assert.equal(
+      await request(`${"x".repeat(1000)}.example.test`, macuse.signal, context),
+      undefined,
+    );
+    assert.equal(worker.signal.aborted, cancelWorker);
+    assert.equal(macuse.signal.aborted, !cancelWorker);
+  }
+});
+
 /**
  * @param {string} root
  * @param {unknown} evaluate
@@ -819,6 +951,7 @@ async function verifyWorkerTeardown(modules, root, evaluate, built, plugin) {
     created: 0,
     called: 0,
     stopped: 0,
+    requestCode: false,
     onStop() {
       spy.stopped += 1;
       for (const resolve of stopWaiters.splice(0)) {
@@ -862,8 +995,9 @@ async function verifyWorkerTeardown(modules, root, evaluate, built, plugin) {
       `const spy = globalThis[Symbol.for(${JSON.stringify(Symbol.keyFor(spyKey))})];
 export class MacuseSession {
   constructor() { spy.created += 1; }
-  async callTool(tool) {
+  async callTool(tool, _args, options) {
     spy.called += 1;
+    spy.requestCode = "requestCode" in options;
     return {
       content: [{ type: "text", text: "ok" }],
       details: { macuse: { tool, apps: [], windows: [] } },
@@ -920,7 +1054,7 @@ export class MacuseSession {
       ),
     };
 
-    const getListTool = async () => {
+    const getTool = async (name = "macuse_list") => {
       assert.ok(host !== undefined && hostFunction(host.registry));
       const reg = record(await host.registry(HarnessPlugins, context));
       assert.ok(reg.value instanceof Map);
@@ -932,7 +1066,7 @@ export class MacuseSession {
       const ext = record(record(entry).value);
       assert.ok(isUnknownArray(ext.tools));
       assert.equal(ext.tools.length, tools.length);
-      return record(ext.tools.find((t) => record(t).name === "macuse_list"));
+      return record(ext.tools.find((t) => record(t).name === name));
     };
 
     /** @type {Map<string, Record<string, unknown>>} */
@@ -948,15 +1082,16 @@ export class MacuseSession {
       return state;
     };
 
-    const runList = async (/** @type {string} */ conversationId) => {
-      const listTool = await getListTool();
-      assert.ok(listTool !== undefined && hostFunction(listTool.execute));
+    const runTool = async (/** @type {string} */ conversationId, name = "macuse_list") => {
+      const tool = await getTool(name);
+      assert.ok(tool !== undefined && hostFunction(tool.execute));
       const result = record(
-        await listTool.execute(
+        await tool.execute(
           {},
           {
             conversationId,
             env: { id: "node:local", cwd: tempDir },
+            memo: async (/** @type {unknown} */ _key, /** @type {unknown} */ value) => value,
             snapshot: async (/** @type {unknown} */ _doc, /** @type {unknown} */ id) => ({
               ...docState(id),
             }),
@@ -977,7 +1112,8 @@ export class MacuseSession {
       [harnessFacet, { name: "fitchmultz.macuse", facet: evaluateWorker() }],
       context,
     );
-    await runList("conv-1");
+    await runTool("conv-1", "macuse_act");
+    assert.equal(spy.requestCode, typeof piWorker.promptSecretAsAgents === "function");
     assert.equal(spy.created, 1);
     assert.equal(spy.stopped, 0);
     assert.equal(process.listenerCount("SIGINT"), baselineSigint + 1);
@@ -994,7 +1130,7 @@ export class MacuseSession {
     assert.equal(process.listenerCount("SIGINT"), baselineSigint);
 
     // Reloaded extension is live and creates a fresh session.
-    await runList("conv-2");
+    await runTool("conv-2");
     assert.equal(spy.created, 2);
     assert.equal(process.listenerCount("SIGINT"), baselineSigint + 1);
 
@@ -1002,7 +1138,7 @@ export class MacuseSession {
     await host.reload([harnessFacet], context);
     await waitForStops(2);
     assert.equal(spy.stopped, 2);
-    assert.equal(await getListTool(), undefined);
+    assert.equal(await getTool(), undefined);
     await nextTick();
     assert.equal(process.listenerCount("SIGINT"), baselineSigint);
 
@@ -1011,7 +1147,7 @@ export class MacuseSession {
       [harnessFacet, { name: "fitchmultz.macuse", facet: evaluateWorker() }],
       context,
     );
-    await runList("conv-3");
+    await runTool("conv-3");
     assert.equal(spy.created, 3);
     assert.equal(process.listenerCount("SIGINT"), baselineSigint + 1);
     await host.close(context);
@@ -1030,6 +1166,11 @@ export class MacuseSession {
 
 /** @param {string} modules */
 async function verifyRoam(modules) {
+  // Keep the host's node_modules outside Chord's plugin source region.
+  using stage = mkdtempDisposableSync(join(tmpdir(), "macuse-roam-plugin-"));
+  for (const part of ["package.json", "roam", "lib"]) {
+    cpSync(join(repo, part), join(stage.path, part), { recursive: true });
+  }
   const root = join(modules, "pi-roam/dist");
   const cli = join(root, "pi-roam.js");
   const findings = /** @type {unknown} */ (
@@ -1052,13 +1193,13 @@ async function verifyRoam(modules) {
   assert.ok(hostFunction(discoverOneRepository) && hostFunction(buildFacet));
   const kinds = record(KINDS);
   const { plugins, problems } = record(
-    await discoverOneRepository(repo, Object.keys(kinds), context),
+    await discoverOneRepository(stage.path, Object.keys(kinds), context),
   );
   assert.deepEqual(problems, []);
   assert.ok(isUnknownArray(plugins) && plugins.length === 1);
   const plugin = record(plugins[0]);
   for (const [kind, filename] of Object.entries({ worker: "worker.ts", web: "web.tsx" })) {
-    assert.equal(record(plugin.facets)[kind], join(repo, "roam", filename));
+    assert.equal(record(plugin.facets)[kind], join(realpathSync(stage.path), "roam", filename));
     const options = { ...record(kinds[kind]), api: PLUGIN_API, hostExports: HOST_EXPORTS, plugins };
     const built = record(await buildFacet(plugin, kind, options, context));
     assert.equal(built.kind, "script", JSON.stringify(built.errors));
@@ -1079,8 +1220,27 @@ async function verifyRoam(modules) {
 }
 
 for (const host of ["official", "fitch-fork"]) {
-  const modules = join(hosts, host, "node_modules/@earendil-works");
-  const skip = process.env.MACUSE_MATRIX_HOSTS_DIR === undefined && !existsSync(modules);
+  const modules =
+    host === "official" && process.env.MACUSE_MATRIX_HOSTS_DIR === undefined
+      ? join(repo, "node_modules/@earendil-works")
+      : join(hosts, host, "node_modules/@earendil-works");
+  // A sibling checkout may have workspace links before its packages are built.
+  // Explicit matrix runs must still fail on an incomplete installation.
+  const skip =
+    host === "fitch-fork" &&
+    process.env.MACUSE_MATRIX_HOSTS_DIR === undefined &&
+    (!existsSync(join(modules, "pi-roam/dist/pi-roam.js")) ||
+      !existsSync(join(modules, "pi-roam/dist/src/api/v1/worker.js")) ||
+      [
+        "chord",
+        "pi-ai",
+        "pi-codemode",
+        "pi-durable",
+        "pi-env",
+        "pi-mcp",
+        "pi-schema",
+        "pi-telemetry",
+      ].some((name) => !existsSync(join(modules, name, "dist/index.js"))));
   nodeTest(
     `Roam ${host}: validate the plugin and build both facets with Chord`,
     { skip },
