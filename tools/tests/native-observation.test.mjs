@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
@@ -14,37 +14,72 @@ import { observeOptionProperties } from "../../lib/tools.mjs";
 const repoPath = (relative) => fileURLToPath(new URL(relative, import.meta.url));
 
 /**
+ * @param {import("node:child_process").ChildProcess} child
+ * @param {NodeJS.Signals} signal
+ */
+function killChildGroup(child, signal) {
+  if (child.pid === undefined) {
+    return;
+  }
+  try {
+    process.kill(-child.pid, signal);
+  } catch {
+    child.kill("SIGKILL");
+  }
+}
+
+/**
  * @param {string} command
  * @param {string[]} args
  * @param {number} timeoutMs
  * @param {NodeJS.ProcessEnv} [env]
  */
 async function run(command, args, timeoutMs, env = process.env) {
-  // Keep compiler workers and test subprocesses in the invoking command's group.
+  // Isolate compiler workers and test subprocesses in their own group for reaping.
   const child = spawn(command, args, { detached: true, env, stdio: ["ignore", "pipe", "inherit"] });
   let stdout = "";
   child.stdout.setEncoding("utf8").on("data", (/** @type {string} */ chunk) => {
     stdout += chunk;
   });
-  let timedOut = false;
+  const state = /** @type {{ timedOut: boolean, signal: NodeJS.Signals | undefined }} */ ({
+    timedOut: false,
+    signal: undefined,
+  });
   const timeout = setTimeout(() => {
-    timedOut = true;
-    if (child.pid === undefined) {
-      return;
-    }
-    try {
-      process.kill(-child.pid, "SIGKILL");
-    } catch {
-      child.kill("SIGKILL");
-    }
+    state.timedOut = true;
+    killChildGroup(child, "SIGKILL");
   }, timeoutMs);
+  const signals = /** @type {const} */ (["SIGINT", "SIGTERM"]);
+  /** @param {NodeJS.Signals} signal */
+  function onSignal(signal) {
+    detach();
+    state.signal = signal;
+    process.exitCode = 128 + constants.signals[signal];
+    clearTimeout(timeout);
+    killChildGroup(child, "SIGKILL");
+  }
+  const detach = () => {
+    for (const signal of signals) {
+      process.off(signal, onSignal);
+    }
+  };
+  for (const signal of signals) {
+    process.on(signal, onSignal);
+  }
   try {
     const result = await once(child, "close");
-    assert.ok(!timedOut, `${command} timed out after ${timeoutMs}ms`);
+    if (state.signal !== undefined) {
+      throw new Error(`${command} interrupted by ${state.signal}`);
+    }
+    assert.ok(!state.timedOut, `${command} timed out after ${timeoutMs}ms`);
     assert.deepEqual(result, [0, null], `${command} failed`);
     return stdout;
   } finally {
     clearTimeout(timeout);
+    detach();
+    if (state.signal !== undefined) {
+      process.kill(process.pid, state.signal);
+    }
   }
 }
 

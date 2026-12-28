@@ -313,7 +313,7 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
       set(b, "AXCells", [last, first])
 
       let limitMessage = "Cell text traversal exceeded its safe accessibility limit."
-      let tooDeep = try nestedCell(depth: 128, text: "TooDeep")
+      let tooDeep = try nestedCell(depth: AXWalkDefaults.maximumDepth, text: "TooDeep")
       set(c, "AXCells", [tooDeep])
       do {
         _ = try reader.read(["start": 2, "count": 1])
@@ -328,7 +328,8 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
         try require(error.code == .actionFailed && error.message == limitMessage)
       }
 
-      let manyChildren = (0..<2_000).map { node(kAXStaticTextRole, [kAXValueAttribute: "Item \($0)"]) }
+      let leaf = node(kAXStaticTextRole, [kAXValueAttribute: "Item"])
+      let manyChildren = Array(repeating: leaf, count: AXWalkDefaults.filteredVisitLimit + 1)
       let tooWide = node(kAXCellRole, [
         kAXColumnIndexRangeAttribute: try column(0), kAXChildrenAttribute: manyChildren,
       ])

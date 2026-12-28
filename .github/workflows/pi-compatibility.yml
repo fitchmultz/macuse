@@ -15,4 +15,4 @@ concurrency:
 
 jobs:
   compatibility:
-    uses: fitchmultz/.github/.github/workflows/pi-compatibility.yml@85839acfbaf000886efd6f85c35b669ab03868e4 # main
+    uses: fitchmultz/.github/.github/workflows/pi-compatibility.yml@main

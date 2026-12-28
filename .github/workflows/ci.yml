@@ -105,6 +105,7 @@ jobs:
           run_step npm install --prefix "$fresh" --ignore-scripts
           run_step npm ls --prefix "$fresh" undici --all
           run_step npm audit --prefix "$fresh" --omit=dev --package-lock-only
+      - run: npm run check:workflows
       - run: npm run check:static
         env:
           PI_OFFLINE: "1"

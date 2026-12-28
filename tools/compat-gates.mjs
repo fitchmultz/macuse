@@ -64,8 +64,11 @@ export const staticGates = [
     : []),
   { name: "policy", command: "node", args: ["tools/check-engineering-policy.mjs"] },
   { name: "mcp", command: "node", args: ["tools/validate-macuse.mjs", "extension", "--mcp-only"] },
-  { name: "workflows", command: "npm", args: ["run", "check:workflows"] },
   { name: "package", command: "npm", args: ["run", "pack:check"] },
+];
+
+export const workflowGates = [
+  { name: "workflows", command: "npm", args: ["run", "check:workflows"] },
 ];
 
 export const nativeGates = [testGate("native", nativeTests)];
@@ -85,4 +88,6 @@ export const runtimeGates = [
 ];
 
 // The local host is the development host, so typecheck it only once.
-export const compatGates = [...new Set([...staticGates, ...nativeGates, ...runtimeGates])];
+export const compatGates = [
+  ...new Set([...staticGates, ...workflowGates, ...nativeGates, ...runtimeGates]),
+];

@@ -430,9 +430,12 @@ import Foundation
   private static func checkChildKeyboardRecipient() throws {
     let parent = AXUIElementCreateApplication(getpid())
     let field = AXUIElementCreateSystemWide()
-    func sheet(id: CGWindowID = 42, element: AXUIElement = field, owner: AXUIElement = parent)
-      -> NativeWindow
-    {
+    let parentRef = AXReference(wrappedValue: parent)
+    let fieldRef = AXReference(wrappedValue: field)
+    func sheet(
+      id: CGWindowID = 42, element: AXUIElement = fieldRef.wrappedValue,
+      owner: AXUIElement = parentRef.wrappedValue
+    ) -> NativeWindow {
       NativeWindow(
         app: NativeApp(pid: getpid()), birth: "fixture", el: element, id: id, cg: nil,
         role: kAXSheetRole, title: nil, document: nil, frame: nil, minimized: false, focused: false,

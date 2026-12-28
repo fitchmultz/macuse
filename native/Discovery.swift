@@ -428,6 +428,11 @@ struct WindowHandles {
   fileprivate private(set) var refs = [CGWindowID: AXReference]()
   var elements: [CGWindowID: AXUIElement] { refs.mapValues(\.wrappedValue) }
 
+  init(pid: pid_t, birth: String) {
+    self.pid = pid
+    self.birth = birth
+  }
+
   mutating func remember(_ window: NativeWindow) -> Bool {
     guard window.pid == pid, window.role == kAXWindowRole,
       window.parentEl == nil, let id = window.id, window.cg?.pid == pid, window.cg?.id == id

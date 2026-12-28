@@ -3,7 +3,13 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { parse as parseYaml } from "yaml";
 import { helperSwiftArgs } from "../lib/helper-build.mjs";
-import { compatGates, staticGates, nativeGates, runtimeGates } from "./compat-gates.mjs";
+import {
+  compatGates,
+  staticGates,
+  workflowGates,
+  nativeGates,
+  runtimeGates,
+} from "./compat-gates.mjs";
 import { checkWaiverRules, loadWaivers } from "./engineering-policy-directives.mjs";
 
 /** @typedef {import("./engineering-policy-directives.mjs").WaiverEntry} WaiverEntry */
@@ -47,6 +53,8 @@ const requiredJsPlugins = ["./tools/oxlint-suppressions-plugin.mjs"];
 const requiredPolicyRules = ["repo-policy/no-disables", "repo-policy/no-nested-node-test"];
 const requiredCategories = ["correctness", "suspicious", "perf"];
 const retiredRuleNames = ["max-lines-per-function", "max-statements"];
+const firstPartyWorkflowPrefix = "fitchmultz/.github/.github/workflows/";
+const firstPartyWorkflowPattern = /^fitchmultz\/\.github\/\.github\/workflows\/[^/@]+\.yml@main$/u;
 const pinnedActionPattern = /^[^@]+@[a-f0-9]{40}$/u;
 const macOnlyRuntimeTestFiles = new Set(["tools/tests/pi-lifecycle.test.mjs"]);
 
@@ -439,12 +447,14 @@ function checkGates() {
     .filter((file) => file.endsWith(".test.mjs") && file !== "recorder-live.test.mjs")
     .map((file) => `tools/tests/${file}`)
     .filter((file) => mac || !macOnlyRuntimeTestFiles.has(file));
-  const scheduled = [...staticGates, ...nativeGates, ...runtimeGates]
+  const scheduled = [...staticGates, ...workflowGates, ...nativeGates, ...runtimeGates]
     .filter((gate) => gate.command === "node" && gate.args[0] === "--test")
     .flatMap((gate) => gate.args.slice(1));
   // Compare sorted lists, not sets: repeated files must fail just like omissions.
   same("Offline test coverage", scheduled.sort(), offline.sort());
-  const expectedCompat = [...new Set([...staticGates, ...nativeGates, ...runtimeGates])];
+  const expectedCompat = [
+    ...new Set([...staticGates, ...workflowGates, ...nativeGates, ...runtimeGates]),
+  ];
   if (expectedCompat.length === 0) {
     throw new Error("compatGates must not be empty");
   }
@@ -467,9 +477,13 @@ function checkGates() {
         : []),
       ["policy", "node", ["tools/check-engineering-policy.mjs"]],
       ["mcp", "node", ["tools/validate-macuse.mjs", "extension", "--mcp-only"]],
-      ["workflows", "npm", ["run", "check:workflows"]],
       ["package", "npm", ["run", "pack:check"]],
     ],
+  );
+  same(
+    "Workflow gates",
+    workflowGates.map((gate) => [gate.name, gate.command, gate.args]),
+    [["workflows", "npm", ["run", "check:workflows"]]],
   );
   same(
     "Native gates",
@@ -540,7 +554,16 @@ function rejectCompatHostEnv(env, label) {
 
 /** @param {unknown} uses @param {string} label */
 function checkPinnedUses(uses, label) {
-  if (typeof uses !== "string" || !pinnedActionPattern.test(uses)) {
+  if (typeof uses !== "string") {
+    throw new Error(`${label} must specify uses as a string`);
+  }
+  if (uses.startsWith(firstPartyWorkflowPrefix)) {
+    if (!firstPartyWorkflowPattern.test(uses)) {
+      throw new Error(`${label} must reference first-party workflows at @main`);
+    }
+    return;
+  }
+  if (!pinnedActionPattern.test(uses)) {
     throw new Error(`${label} must pin uses to a full 40-hex commit SHA`);
   }
 }
@@ -588,8 +611,8 @@ function checkContractsSupplyChain(steps, jobName) {
   if (!hasAudit) {
     throw new Error(`CI ${jobName} job must audit the committed lockfile with npm audit`);
   }
-  const staticIndex = steps.findIndex(
-    (step) => isRecord(step) && step.run === "npm run check:static",
+  const workflowsIndex = steps.findIndex(
+    (step) => isRecord(step) && step.run === "npm run check:workflows",
   );
   const toolsIndex = steps.findIndex(
     (step) =>
@@ -599,9 +622,9 @@ function checkContractsSupplyChain(steps, jobName) {
       step.run.includes("actionlint") &&
       step.run.includes("sha256sum -c"),
   );
-  if (toolsIndex === -1 || toolsIndex >= staticIndex) {
+  if (toolsIndex === -1 || workflowsIndex === -1 || toolsIndex >= workflowsIndex) {
     throw new Error(
-      `CI ${jobName} job must install checksum-verified shellcheck and actionlint before check:static`,
+      `CI ${jobName} job must install checksum-verified shellcheck and actionlint before check:workflows`,
     );
   }
 }
@@ -667,6 +690,7 @@ function checkCiJob(job, jobName, phase) {
   }
   checkAcceptanceStep(job.steps, jobName, phase);
   if (phase === "static") {
+    checkAcceptanceStep(job.steps, jobName, "workflows");
     checkContractsSupplyChain(job.steps, jobName);
   }
   if (phase === "native") {

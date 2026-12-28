@@ -185,8 +185,7 @@ struct AXTableRows: Sendable {
         positions.formUnion(item.row.cellIndices)
       }
       let sorted = positions.sorted()
-      let (totalCells, overflow) = deferred.count.multipliedReportingOverflow(by: sorted.count)
-      let emitPerRowSparse = overflow || totalCells > 1_000_000
+      let emitPerRowSparse = deferred.count.multipliedReportingOverflow(by: sorted.count).overflow
       result = try deferred.map { index, row in
         try check()
         var mutable = row
@@ -525,12 +524,10 @@ struct AXTableRows: Sendable {
     return row
   }
 
-  private static let maxCellDepth = 128
-  private static let maxCellElements = 2_000
-
   private func cellText(_ cell: inout AXBatch, strings: inout [String?]) throws -> String? {
     strings += try cell.selectorText()
     if cell.secure { return nil }
+    let visitLimit = AXWalkDefaults.filteredVisitLimit
     let overflow = RPCError(.actionFailed, "Cell text traversal exceeded its safe accessibility limit.")
     var parts = [String]()
     var explicitEmpty = false, redacted = false
@@ -539,19 +536,19 @@ struct AXTableRows: Sendable {
     func enqueue(_ children: [AXUIElement], depth: Int) throws {
       // Reject oversized child slices before deduplication so repeated references
       // in the prefix cannot hide trailing elements past the slice bound.
-      guard children.count <= Self.maxCellElements else { throw overflow }
+      guard children.count <= visitLimit else { throw overflow }
       var fresh = [AXUIElement]()
       for child in children {
         try check()
         guard seen.insert(child).inserted else { continue }
-        if depth > Self.maxCellDepth || seen.count > Self.maxCellElements {
+        if depth > AXWalkDefaults.maximumDepth || seen.count > visitLimit {
           throw overflow
         }
         fresh.append(child)
       }
       pending += fresh.reversed().map { ($0, depth) }
     }
-    try enqueue(boundedChildren(cell, limit: Self.maxCellElements + 1), depth: 1)
+    try enqueue(boundedChildren(cell, limit: visitLimit + 1), depth: 1)
     while let (el, depth) = pending.popLast() {
       try check()
       var attrs = try attributes(el, [])
@@ -561,7 +558,7 @@ struct AXTableRows: Sendable {
       if let value = display(attrs) {
         if value.isEmpty { explicitEmpty = true } else { parts.append(value) }
       }
-      try enqueue(boundedChildren(attrs, limit: Self.maxCellElements + 1), depth: depth + 1)
+      try enqueue(boundedChildren(attrs, limit: visitLimit + 1), depth: depth + 1)
     }
     let own = display(cell)
     if !parts.isEmpty, cell.role == kAXCellRole || own?.isEmpty != false {

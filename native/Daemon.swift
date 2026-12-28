@@ -551,11 +551,8 @@ private func bindUnixSocket(_ path: String) throws -> BoundSocket {
   return BoundSocket(fd: fd, dev: identity.0, ino: identity.1)
 }
 
-private let maxInFlightFrames = 128
-private let maxInFlightBytes = maxRPCFrameBytes
 private let maxOutboundQueuedBytes = maxRPCFrameBytes
 private let maxOutboundResumeBytes = maxRPCFrameBytes / 2
-private let maxPendingReaderFrames = 128
 private let maxPendingReaderBytes = maxRPCFrameBytes
 private let drainYieldInterval = 16
 
@@ -682,8 +679,7 @@ private final class FrameReader: Sendable {
             s.pending.append(.frame(frame))
             s.pendingBytes += frame.count
           }
-          let remaining = s.pending.count - s.pendingHead
-          if remaining >= maxPendingReaderFrames || s.pendingBytes >= maxPendingReaderBytes {
+          if s.pendingBytes >= maxPendingReaderBytes {
             s.pendingPaused = true
             Self.syncSuspensionLocked(&s)
           }
@@ -799,10 +795,7 @@ private final class FrameReader: Sendable {
         s.pending.removeFirst(s.pendingHead)
         s.pendingHead = 0
       }
-      if s.pendingPaused
-        && remaining < maxPendingReaderFrames
-        && s.pendingBytes < maxPendingReaderBytes
-      {
+      if s.pendingPaused && s.pendingBytes < maxPendingReaderBytes {
         s.pendingPaused = false
         Self.syncSuspensionLocked(&s)
       }
@@ -979,8 +972,6 @@ fileprivate enum SessionEndpoint: ~Copyable {
   private var isDaemonShutdown = false
   private var started = false
   private var activeRequestIDs = Set<String>()
-  private var inFlightFrames = 0
-  private var inFlightBytes = 0
   private let onShutdownRequested: () -> Void
   private let onClosed: (UUID) -> Void
 
@@ -1182,7 +1173,6 @@ fileprivate enum SessionEndpoint: ~Copyable {
 
   private func receive(_ line: Data) {
     guard lifecycle == .open, let writer else { return }
-    let frameBytes = line.count
     var id = ""
     do {
       guard let request = (try? JSONSerialization.jsonObject(with: line)) as? Object else {
@@ -1214,23 +1204,9 @@ fileprivate enum SessionEndpoint: ~Copyable {
         return
       }
       guard !shutdownRequested else { return }
-      if method != "cancel",
-        inFlightFrames >= maxInFlightFrames
-          || (inFlightFrames > 0
-            && (inFlightBytes >= maxInFlightBytes
-              || frameBytes > maxInFlightBytes - inFlightBytes))
-      {
-        throw RPCError(
-          .actionFailed,
-          "Session in-flight RPC limit exceeded; cancel or await pending requests before retrying.")
-      }
       let rpc = RPCRequest(method, params)
-      let accepted = requests.enqueue(id: id, request: rpc) { [self, id, frameBytes] in
-        defer {
-          activeRequestIDs.remove(id)
-          inFlightFrames = max(0, inFlightFrames - 1)
-          inFlightBytes = max(0, inFlightBytes - frameBytes)
-        }
+      let accepted = requests.enqueue(id: id, request: rpc) { [self, id] in
+        defer { activeRequestIDs.remove(id) }
         do {
           try Task.checkCancellation()
           let result = try await PermissionPrompt.$request.withValue(PermissionPrompt.override(params)) {
@@ -1243,8 +1219,6 @@ fileprivate enum SessionEndpoint: ~Copyable {
       }
       if accepted {
         activeRequestIDs.insert(id)
-        inFlightFrames += 1
-        inFlightBytes += frameBytes
       } else {
         let error = RPCError(.invalidArgument, "Duplicate in-flight request id \(id).")
         writer.send(["id": id, "ok": false, "error": error.json])

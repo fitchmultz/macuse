@@ -895,9 +895,12 @@ nodeTest(
       withTextEdit(
         workspace,
         ".github/workflows/pi-compatibility.yml",
-        "@85839acfbaf000886efd6f85c35b669ab03868e4 # main",
         "@main",
-        () => assertPolicyFails(workspace, /must pin uses to a full 40-hex commit SHA/),
+        "@85839acfbaf000886efd6f85c35b669ab03868e4",
+        () => assertPolicyFails(workspace, /must reference first-party workflows at @main/),
+      );
+      withTextEdit(workspace, ".github/workflows/pi-compatibility.yml", "@main", "@dev", () =>
+        assertPolicyFails(workspace, /must reference first-party workflows at @main/),
       );
       withTextEdit(
         workspace,
@@ -945,6 +948,49 @@ nodeTest(
             ),
         );
       }
+    });
+
+    await t.test("enforces workflow lint step presence, modifiers, and ordering", () => {
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci.yml",
+        "      - run: npm run check:workflows\n",
+        "",
+        () =>
+          assertPolicyFails(workspace, /CI contracts must run workflows acceptance exactly once/),
+      );
+      for (const modifier of ["if: always()", "shell: bash", "continue-on-error: true"]) {
+        withTextEdit(
+          workspace,
+          ".github/workflows/ci.yml",
+          "      - run: npm run check:workflows",
+          `      - run: npm run check:workflows\n        ${modifier}`,
+          () =>
+            assertPolicyFails(
+              workspace,
+              /CI contracts acceptance step may not skip or ignore failure/,
+            ),
+        );
+      }
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci.yml",
+        "      - name: Install checksum-verified shellcheck and actionlint",
+        "      - run: npm run check:workflows\n      - name: Install checksum-verified shellcheck and actionlint",
+        () => {
+          withTextEdit(
+            workspace,
+            ".github/workflows/ci.yml",
+            "      - run: npm run check:workflows\n      - run: npm run check:static",
+            "      - run: npm run check:static",
+            () =>
+              assertPolicyFails(
+                workspace,
+                /CI contracts job must install checksum-verified shellcheck and actionlint before check:workflows/,
+              ),
+          );
+        },
+      );
     });
   },
 );

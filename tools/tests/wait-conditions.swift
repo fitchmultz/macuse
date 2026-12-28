@@ -224,7 +224,7 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
     ] {
       var target: Object = ["windowId": 7], state = WindowWaitState()
       let resolutions = TestCounter()
-      var reads = 0
+      let reads = TestCounter()
       let firstProbeResolutions = duringRead ? 1 : 2
       let deadline = ContinuousClock.now + .seconds(2)
       func probe() async throws -> WaitProbe {
@@ -235,7 +235,7 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
             if resolution == 1 { return window }
             throw resolution == firstProbeResolutions ? failure : missing
           }, readOCR: { _, _ in
-            reads += 1
+            reads.increment()
             if duringRead { throw failure }
             return OCRPage(lines: [])
           }, pinnedWindow: { _ in nil })
@@ -245,10 +245,10 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
         try require(shouldRetry && !invalid.matched && !invalid.timedOut)
         try require(invalid.observation["ocrMatchCount"] == nil && resolutions.value == firstProbeResolutions)
         let closed = try await probe()
-        try require(closed.matchedIndex == 1 && reads == 1 && resolutions.value == firstProbeResolutions + 1)
+        try require(closed.matchedIndex == 1 && reads.value == 1 && resolutions.value == firstProbeResolutions + 1)
       } catch let error as RPCError {
         if shouldRetry { throw error }
-        try require(error.code == failure.code && resolutions.value == firstProbeResolutions && reads == 1)
+        try require(error.code == failure.code && resolutions.value == firstProbeResolutions && reads.value == 1)
       }
     }
   }
@@ -469,24 +469,25 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
     ])
     var target: Object = ["windowId": 7, "includeAx": false]
     var state = WindowWaitState()
-    var reads = 0, scans = 0
+    let counts = OSAllocatedUnfairLock(initialState: (reads: 0, scans: 0))
+    var reads: Int { counts.withLock { $0.reads } }
+    var scans: Int { counts.withLock { $0.scans } }
     let start = ContinuousClock.now, deadline = start + .seconds(10)
     let now = OSAllocatedUnfairLock(initialState: start)
     func probe(_ leaves: [Object], axHit: Int?, expireAt: String? = nil) async throws -> WaitProbe {
       let parsed = try ParsedWaitCondition(["kind": "anyOf", "conditions": leaves])
-      reads = 0
-      scans = 0
+      counts.withLock { $0 = (0, 0) }
       now.withLock { $0 = start }
       return try await windowWaitProbe(
         target: &target, branches: parsed.branches.map { ResolvedWaitBranch(parsed: $0, expected: nil) },
         state: &state, deadline: deadline, now: { now.withLock { $0 } },
         resolveWindow: { _, _, _ in window }, readOCR: { _, _ in
-          reads += 1
+          counts.withLock { $0.reads += 1 }
           if expireAt == "ocr" { now.withLock { $0 = deadline } }
           if expireAt == "drift" { now.withLock { $0 = deadline }; throw OCRFrameChanged() }
           return page
         }, scanTree: { entries, _, _, _ in
-          scans += 1
+          counts.withLock { $0.scans += 1 }
           if expireAt == "ax" { now.withLock { $0 = deadline } }
           var hits = [Int: WaitMatch]()
           if let axHit {
@@ -2999,33 +3000,40 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
       delayedMulti.winner(
         in: absentSpinner) == nil)
 
-    var lazyProbeStep = 0
+    let lazyProbeStep = TestCounter()
+    let dummyRef = AXReference(wrappedValue: dummyEl)
+    let coldVisitedCount = coldMulti.visitedCount, coldPending = coldMulti.lazyWebPending
+    let delayedVisitedCount = delayedMulti.visitedCount, delayedPending = delayedMulti.lazyWebPending
     var lazyTarget: Object = ["windowId": 1, "pid": getpid()]
     var lazyState = WindowWaitState(identity: browserDocWindow)
     let probeTimes: [Duration] = [
       .milliseconds(0), .milliseconds(3500), .milliseconds(3800), .milliseconds(4200),
     ]
     let runLazyProbe: () async throws -> WaitProbe = {
-      let stepTime = baseTime.advanced(by: probeTimes[min(lazyProbeStep, probeTimes.count - 1)])
-      lazyProbeStep += 1
+      let step = lazyProbeStep.increment()
+      let stepTime = baseTime.advanced(by: probeTimes[min(step - 1, probeTimes.count - 1)])
       return try await windowWaitProbe(
         target: &lazyTarget, branches: absentSpinnerBranches, state: &lazyState,
         deadline: baseTime.advanced(by: .seconds(10)),
         now: { stepTime },
         resolveWindow: { _, _, _ in browserDocWindow },
         scanTree: { _, _, _, _ in
-          switch lazyProbeStep {
+          switch step {
           case 1:
             // Probe 1 (t=0ms): AX just woke, no AXWebArea yet -> lazyWebPending.
-            return coldMulti
+            return MultiWaitResult(
+              matches: [:], eliminated: [], truncated: false, truncatedReasons: [],
+              visitedCount: coldVisitedCount, lazyWebPending: coldPending)
           case 2:
             // Probe 2 (t=3500ms, past 2.5s): renderer still hasn't exposed AXWebArea -> still lazyWebPending.
-            return delayedMulti
+            return MultiWaitResult(
+              matches: [:], eliminated: [], truncated: false, truncatedReasons: [],
+              visitedCount: delayedVisitedCount, lazyWebPending: delayedPending)
           case 3:
             // Probe 3 (t=3800ms): AXWebArea materialized after 2.5s and still-present Spinner appears!
             return MultiWaitResult(
               matches: [0: WaitMatch(fields: ["role": "AXStaticText", "title": "Spinner"],
-                element: waitElement(dummyEl, kAXStaticTextRole))],
+                element: waitElement(dummyRef.wrappedValue, kAXStaticTextRole))],
               eliminated: [0], truncated: false, truncatedReasons: [], visitedCount: 12,
               lazyWebPending: false)
           default:
