@@ -512,7 +512,7 @@ nodeTest(
     const roamManifestPath = resolve(repoRoot, "roam/plugin.json");
     assert.ok(existsSync(roamManifestPath), "Missing roam/plugin.json");
     assert.deepEqual(
-      ["plugin.json", "README.md", "worker.ts", "web.tsx"].filter(
+      ["plugin.json", "README.md", "own.ts", "server.ts", "worker.ts", "web.tsx"].filter(
         (file) => !shippedSet.has(`roam/${file}`),
       ),
       [],

@@ -150,7 +150,6 @@ export type MacuseDurableToolDefinition<
   readonly executionMode: "parallel" | "sequential";
   readonly replay: "safe" | "unsafe";
   readonly deferred?: true;
-  readonly direct?: true;
   readonly subject?: (args: unknown, outcome?: DurableToolOutcome) => MacuseToolSubject;
   readonly execute: (
     args: unknown,
@@ -174,6 +173,7 @@ export type MacuseDurableExtensionDefinition<
   TSection = MacuseDurableSection,
 > = {
   readonly name: string;
+  readonly namespace?: { readonly name: string; readonly description: string };
   readonly tools: readonly TTool[];
   readonly sections: readonly TSection[];
 };
@@ -231,6 +231,7 @@ export type MacuseSessionLike = {
 export type MacuseDurableOptions = {
   readonly name?: string | undefined;
   readonly host?: "durable" | "roam" | undefined;
+  readonly roamSkillAvailable?: boolean | undefined;
   readonly requireLocalEnv?: boolean | undefined;
   readonly cwd?: string | undefined;
   readonly hostId?: string | undefined;

@@ -2,7 +2,8 @@
 
 The `fitchmultz.macuse` plugin lets Pi Roam agents read and control Mac apps and signed-in browser tabs, working in the background when possible.
 
-- Worker facet (`roam/worker.ts`): registers the direct tools (`macuse_list`, `macuse_observe`, `macuse_act`, `macuse_wait`, and `macuse_reset`) and deferred workflow recording tools (`macuse_record_start`, `macuse_record_status`, and `macuse_record_stop`), tearing down local sessions on reload or disable.
+- Server and worker facets: on Fitch Pi Roam, mention `@macuse` before or during a session to load the bundled skill. On hosts without plugin skills, install `skills/macuse` under `~/.config/pi/skills/` on the execution machine.
+- Worker facet (`roam/worker.ts`): offers all eight tools through code mode. Use `return await api("fitchmultz__macuse")` to discover them, then call `tools.macuse_list({})` or another tool by name. Reloading or disabling the plugin closes local sessions.
 - Web facet (`roam/web.tsx`): registers transcript tool cards, inline screenshot galleries, standalone saved-screenshot artifact cards, and English copy for every Macuse tool.
 
 `@fitchmultz/macuse` is private (`package.json` sets `"private": true`). Install it from Git (`git:github.com/fitchmultz/macuse`) or a full checkout so `lib/macuse-session.mjs` and the native helper assets are available alongside `roam/`.

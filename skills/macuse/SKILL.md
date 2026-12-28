@@ -7,7 +7,7 @@ description: Work in signed-in Chrome, Brave or Safari tabs on a Mac. Reuse exis
 
 ## Choose the right tool
 
-Deferred? Use `tool_search({ query: "macuse" })` or Pi `codemode`. Use `page_*` for [tabs](#signed-in-browser-tabs), [Accessibility (AX)](#core-loop) for native UI and [OCR](#drag-and-verify) for painted controls.
+Roam: `codemode` → `return await api("fitchmultz__macuse")`. Pi coding agent: `tool_search` or `codemode`. Use `page_*` for [tabs](#signed-in-browser-tabs), [AX](#core-loop) for native UI and [OCR](#drag-and-verify) for painted controls.
 
 **Background first.** Try AX/window events (default `allowFocus: false`). On native `focus_required`, check what ran. Honor no-focus requests. Otherwise, if authorized work needs brief focus, set top-level `allowFocus: true` without asking again. Verify and continue; don’t hide focus changes with `app_activate`.
 
@@ -289,12 +289,12 @@ Start with `macuse_observe({ scope: "clipboard", clipboard: { format: "types" } 
 
 ## Record a workflow
 
-Use `macuse_record_start`, `macuse_record_status` and `macuse_record_stop` in one session (Pi: `tool_search` or `codemode`; MCP/CLI: direct). Read `stepsPath` for the full AX workflow (no screen capture; passwords redacted). Locate controls afresh.
+Use `macuse_record_start`, `macuse_record_status` and `macuse_record_stop` in one session. Read `stepsPath` for the full AX workflow (no screen capture; passwords redacted). Locate controls afresh.
 
 ## Reliability, safety, and macOS permissions
 
 - `userFocusChanged`: frontmost app, window or keyboard recipient. `focusChanged` adds target window focus (false/true = background only). Check `browserTabChanged` and `browserFocusChanged` separately. Missing/`null` = unknown.
 - CLI: `macuse focus` (live; Ctrl+C stops) or `macuse focus --last 10m` (WindowServer history).
-- On `permission_denied`, check with `macuse_list({ includeWindows: false })` or `node tools/macuse-doctor.mjs --json`. Ask the user to grant access via Pi's `/macuse-setup` or System Settings → Privacy & Security (Accessibility, Screen Recording, Automation). Never edit TCC databases.
-- **Allow JavaScript from Apple Events**: Safari Settings → Developer; Chromium View → Developer. Missing Chrome/Brave link? Check profile, extension and site access; reload Macuse or ask the user to [link the profile](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#browser-setup) via `/macuse-setup`, then relist.
+- On `permission_denied`, check with `macuse_list({ includeWindows: false })` or `node tools/macuse-doctor.mjs --json`. Ask the user to grant access via `/macuse-setup` in Pi coding agent or System Settings → Privacy & Security (Accessibility, Screen Recording, Automation). Never edit TCC databases.
+- **Allow JavaScript from Apple Events**: Safari Settings → Developer; Chromium View → Developer. Missing Chrome/Brave link? Check profile, extension and site access; reload Macuse or ask the user to [link the profile](https://github.com/fitchmultz/macuse/blob/main/docs/reference/local-install.md#browser-setup), then relist.
 - `macuse_reset` clears snapshots without undoing actions. If Screen Recording still fails after approval, `macuse_reset({ restart: true })` restarts `MacuseHelper.app` and ends recording; observe again.

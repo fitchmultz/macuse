@@ -17,6 +17,8 @@ import { dirname, join } from "node:path";
 import nodeTest from "node:test";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { defineRegistry } from "@earendil-works/chord";
+import { testPlugin } from "@earendil-works/chord/plugins";
 import {
   BACKGROUND_CONTEXT,
   NO_THING,
@@ -1284,6 +1286,7 @@ async function verifyWorkerTeardown(modules, root, evaluate, built, plugin) {
   const piV1 = await load(join(root, "src/api/v1/index.js"));
   const piWorker = await load(join(root, "src/api/v1/worker.js"));
   const piHarness = await load(join(root, "plugins/harness/contract.worker.js"));
+  const { PluginSkills } = await load(join(root, "plugins/prompt/contract.js"));
   const { createHost } = chord;
   const { defineFacet } = piV1;
   const { HarnessPlugins } = piHarness;
@@ -1334,6 +1337,7 @@ async function verifyWorkerTeardown(modules, root, evaluate, built, plugin) {
   try {
     mkdirSync(join(tempDir, "roam"), { recursive: true });
     mkdirSync(join(tempDir, "lib"), { recursive: true });
+    cpSync(join(repo, "skills"), join(tempDir, "skills"), { recursive: true });
     writeFileSync(join(tempDir, "roam/plugin.json"), "{}\n");
     writeFileSync(
       join(tempDir, "lib/macuse-session.mjs"),
@@ -1384,6 +1388,9 @@ export class MacuseSession {
         /** @param {Record<string, unknown>} h */
         (h) => {
           assert.ok(hostFunction(h.serve));
+          if (PluginSkills !== undefined) {
+            h.serve(PluginSkills, { compose: () => new Map() });
+          }
           h.serve(HarnessPlugins, {
             /** @param {unknown[]} table */
             compose: (table) =>
@@ -1521,7 +1528,7 @@ function supportsRoamCli(modules) {
 async function verifyRoam(modules) {
   // Keep the host's node_modules outside Chord's plugin source region.
   using stage = mkdtempDisposableSync(join(tmpdir(), "macuse-roam-plugin-"));
-  for (const part of ["package.json", "roam", "lib"]) {
+  for (const part of ["package.json", "roam", "lib", "skills"]) {
     cpSync(join(repo, part), join(stage.path, part), { recursive: true });
   }
   const root = join(modules, "pi-roam/dist");
@@ -1553,7 +1560,11 @@ async function verifyRoam(modules) {
   assert.deepEqual(problems, []);
   assert.ok(isUnknownArray(plugins) && plugins.length === 1);
   const plugin = record(plugins[0]);
-  for (const [kind, filename] of Object.entries({ worker: "worker.ts", web: "web.tsx" })) {
+  for (const [kind, filename] of Object.entries({
+    server: "server.ts",
+    worker: "worker.ts",
+    web: "web.tsx",
+  })) {
     assert.equal(record(plugin.facets)[kind], join(realpathSync(stage.path), "roam", filename));
     const options = { ...record(kinds[kind]), api: PLUGIN_API, hostExports: HOST_EXPORTS, plugins };
     const built = record(await buildFacet(plugin, kind, options, context));
@@ -1582,6 +1593,26 @@ async function verifyRoam(modules) {
   }
 }
 
+nodeTest("Roam contributes only the Macuse skill before and during a session", async (t) => {
+  const PluginSkills = defineRegistry("pi.prompt.plugin-skills", { version: 1 });
+  const modules = {
+    "@earendil-works/pi-roam/v1": await import("@earendil-works/pi-roam/v1"),
+    "@earendil-works/pi-roam/v1/prompt": { PluginSkills },
+    "@earendil-works/pi-roam/v1/worker": roamWorker,
+    "@earendil-works/pi-roam/v1/worker/harness":
+      await import("@earendil-works/pi-roam/v1/worker/harness"),
+  };
+  const api = { name: "@earendil-works/pi-roam", versions: ["v1"] };
+  const text = readFileSync(join(repo, "skills/macuse/SKILL.md"), "utf8");
+  for (const kind of ["server", "worker"]) {
+    const facet = await testPlugin(join(repo, "roam"), { kind, modules, api }, BACKGROUND_CONTEXT);
+    t.after(() => facet.close(BACKGROUND_CONTEXT));
+    const entries = facet.contributions(PluginSkills);
+    assert.equal(entries.length, 1, kind);
+    assert.deepEqual(entries[0]?.value, [{ id: "macuse", text }], kind);
+  }
+});
+
 for (const host of ["official", "fitch-fork"]) {
   const modules =
     host === "official" && process.env.MACUSE_MATRIX_HOSTS_DIR === undefined
@@ -1605,7 +1636,7 @@ for (const host of ["official", "fitch-fork"]) {
         "pi-telemetry",
       ].some((name) => !existsSync(join(modules, name, "dist/index.js"))));
   nodeTest(
-    `Roam ${host}: validate the plugin and build both facets with Chord`,
+    `Roam ${host}: validate the plugin and build all facets with Chord`,
     { skip },
     async () => {
       await verifyRoam(modules);
