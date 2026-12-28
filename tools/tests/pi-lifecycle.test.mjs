@@ -17,6 +17,7 @@ nodeTest(
     const dir = await mkdtemp(join(tmpdir(), "macuse-build-"));
     t.after(() => rm(dir, { force: true, recursive: true }));
     await mkdir(join(dir, "extensions"));
+    await mkdir(join(dir, "lib/durable"), { recursive: true });
     const entry = join(dir, "extensions/entry.ts");
     await writeFile(
       entry,
@@ -27,6 +28,7 @@ nodeTest(
   `,
     );
     await writeFile(join(dir, "extensions/macuse.ts"), "export {};");
+    await writeFile(join(dir, "lib/durable/index.mjs"), "export {};");
     await buildPackage(esbuild, dir);
     const bundle = join(dir, "dist/extensions/macuse.js");
     const built = await readFile(bundle, "utf8");

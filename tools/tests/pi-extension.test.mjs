@@ -20,6 +20,7 @@ import {
 } from "../../lib/pi-images.mjs";
 import { focusGuidance, tools as specs } from "../../lib/tools.mjs";
 import { NativeClient, NativeRpcError } from "../../lib/native-client.mjs";
+import { MacuseSession } from "../../lib/macuse-session.mjs";
 
 /**
  * @param {unknown} value
@@ -80,7 +81,7 @@ const mac = { skip: process.platform !== "darwin" };
  * The tool surfaces the fixture reads. `execute` models the trailing-optional
  * runtime signature the tests call.
  *
- * @typedef {{ name: string, exposure?: string, parameters: SchemaMock, outputSchema: SchemaMock, executionMode?: string, constrainedSampling?: unknown, discovery?: boolean | undefined, promptGuidelines?: string[] | undefined, renderCall?: ToolRenderers["renderCall"], renderResult?: ToolRenderers["renderResult"], execute: (id: string, input: Record<string, unknown>, signal: undefined, update: undefined, ctx: {cwd: string, sessionManager?: unknown}) => Promise<import("../../lib/macuse-session.mjs").MacuseResult> }} RegisteredToolMock
+ * @typedef {{ name: string, exposure?: string, parameters: SchemaMock, outputSchema: SchemaMock, executionMode?: string, constrainedSampling?: unknown, discovery?: boolean | undefined, promptGuidelines?: string[] | undefined, renderCall?: ToolRenderers["renderCall"], renderResult?: ToolRenderers["renderResult"], execute: (id: string, input: Record<string, unknown>, signal: undefined, update: undefined, ctx: {cwd: string, executionCwd?: string, sessionManager?: unknown}) => Promise<import("../../lib/macuse-session.mjs").MacuseResult> }} RegisteredToolMock
  */
 /** @typedef {(event?: unknown, ctx?: unknown) => unknown} ExtensionHandlerMock */
 /**
@@ -88,6 +89,7 @@ const mac = { skip: process.platform !== "darwin" };
  *
  * @typedef {{
  *   registerTool: (tool: RegisteredToolMock) => void,
+ *   appendEntry: (customType: string, data: unknown) => void,
  *   registerCommand: (name: string, command: { handler: (args: string, ctx: unknown) => Promise<void> }) => void,
  *   on: (name: string, handler: ExtensionHandlerMock, options?: unknown) => void,
  *   events: {
@@ -102,6 +104,8 @@ const mac = { skip: process.platform !== "darwin" };
 
 /** @param {ReturnType<PiApiMock["getAllTools"]>} [availableTools] */
 function extensionFixture(availableTools = []) {
+  /** @type {{ type: "custom"; customType: string; data: unknown }[]} */
+  const entries = [];
   /** @type {string[]} */
   let active = [];
   /** @type {Map<string, RegisteredToolMock>} */
@@ -134,6 +138,9 @@ function extensionFixture(availableTools = []) {
   };
   /** @type {PiApiMock} */
   const pi = {
+    appendEntry(customType, data) {
+      entries.push({ type: "custom", customType, data: structuredClone(data) });
+    },
     registerTool(tool) {
       tools.set(tool.name, tool);
     },
@@ -154,7 +161,7 @@ function extensionFixture(availableTools = []) {
     },
   };
   extension(pi);
-  return { tools, handlers, commands, events, getActiveTools: pi.getActiveTools };
+  return { tools, handlers, commands, events, entries, getActiveTools: pi.getActiveTools };
 }
 
 nodeTest(
@@ -3235,3 +3242,518 @@ nodeTest("discovery and OCR cards show the query, live crop and text-only line c
     assert.match(renderCard(tool, args, result, { expanded: true }), /document body/u);
   }
 });
+
+/**
+ * @param {string} tool
+ * @param {Record<string, unknown>} [extra]
+ * @returns {import("../../lib/macuse-session.mjs").MacuseResult}
+ */
+function mockSessionResult(tool, extra = {}) {
+  return {
+    content: [{ type: "text", text: `${tool} ok` }],
+    isError: false,
+    details: { macuse: { tool, isError: false, ...extra } },
+    structuredContent: {
+      tool,
+      isError: false,
+      error: null,
+      dispatched: tool === "macuse_act",
+      outcome: null,
+      steps: [],
+      completedCount: tool === "macuse_act" ? 1 : null,
+      totalCount: tool === "macuse_act" ? 1 : null,
+      savedImage: null,
+      ...extra,
+    },
+  };
+}
+
+/**
+ * @param {import("../../lib/macuse-session.mjs").MacuseResult} result
+ * @param {"wrong_host" | "stale_snapshot"} expectedCode
+ */
+function assertNotDispatchedRefusal(result, expectedCode) {
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent.outcome, "not_dispatched");
+  assert.equal(result.structuredContent.dispatched, false);
+  assert.equal(pick(result, "structuredContent", "error", "code"), expectedCode);
+}
+
+nodeTest(
+  "resolveExecutionCwd uses ctx.executionCwd on Fitch Pi and falls back to ctx.cwd on Vanilla Pi",
+  mac,
+  async (t) => {
+    const launchDir = await mkdtemp(join(tmpdir(), "macuse-pi-exec-cwd-"));
+    t.after(() => rm(launchDir, { recursive: true, force: true }));
+    const activeDir = join(launchDir, "fitch-active");
+    await mkdir(activeDir);
+    const f = extensionFixture();
+    t.after(async () => {
+      await f.handlers.get("session_shutdown")?.();
+    });
+    const observe = f.tools.get("macuse_observe");
+    assert.ok(observe);
+    const data = png(1, 1);
+    t.mock.method(NativeClient.prototype, "call", async () => ({
+      screenshot: { mimeType: "image/png", base64: data, width: 1, height: 1 },
+    }));
+
+    // No pi-change-working-dir listener: Fitch Pi supplies ctx.executionCwd.
+    const fitchResult = await observe.execute(
+      "fitch-cwd",
+      { windowId: 7, screenshot: true, saveImagePath: "fitch.png" },
+      undefined,
+      undefined,
+      { cwd: launchDir, executionCwd: activeDir },
+    );
+    assert.equal(fitchResult.isError, false);
+    assert.deepEqual(await readFile(join(activeDir, "fitch.png")), Buffer.from(data, "base64"));
+
+    // Vanilla Pi omits ctx.executionCwd and falls back cleanly to ctx.cwd.
+    const vanillaResult = await observe.execute(
+      "vanilla-cwd",
+      { windowId: 7, screenshot: true, saveImagePath: "vanilla.png" },
+      undefined,
+      undefined,
+      { cwd: launchDir },
+    );
+    assert.equal(vanillaResult.isError, false);
+    assert.deepEqual(await readFile(join(launchDir, "vanilla.png")), Buffer.from(data, "base64"));
+
+    // Invalid ctx.executionCwd also falls back to ctx.cwd rather than using a relative path.
+    const fallbackResult = await observe.execute(
+      "invalid-exec-cwd",
+      { windowId: 7, screenshot: true, saveImagePath: "fallback.png" },
+      undefined,
+      undefined,
+      { cwd: launchDir, executionCwd: "relative/dir" },
+    );
+    assert.equal(fallbackResult.isError, false);
+    assert.deepEqual(await readFile(join(launchDir, "fallback.png")), Buffer.from(data, "base64"));
+  },
+);
+
+for (const moved of [true, false]) {
+  nodeTest(
+    `Pi ${moved ? "Mac move" : "same-Mac restart"} requires fresh reads before mutating recycled targets`,
+    mac,
+    async (t) => {
+      const code = moved ? "wrong_host" : "stale_snapshot";
+      const previousHost = process.env.MACUSE_HOST_ID;
+      process.env.MACUSE_HOST_ID = "mac-a";
+      t.after(() => {
+        if (previousHost === undefined) {
+          delete process.env.MACUSE_HOST_ID;
+        } else {
+          process.env.MACUSE_HOST_ID = previousHost;
+        }
+      });
+      const source = extensionFixture();
+      t.after(async () => {
+        await source.handlers.get("session_shutdown")?.();
+      });
+      const window = { windowId: 42, pid: 400 };
+      const tab = { browserId: "profile", tabId: "7" };
+      const safari = { windowId: 90, tabIndex: 1 };
+      const display = { displayId: 10 };
+      const browsers = [{ browserId: "profile", tabs: [{ tabId: "7" }] }];
+      let appName = "Notes";
+      let minted = 0;
+      const calls = t.mock.method(
+        MacuseSession.prototype,
+        "callTool",
+        async (/** @type {string} */ tool, /** @type {unknown} */ args) => {
+          assert.ok(isRecord(args));
+          if (tool === "macuse_list") {
+            return mockSessionResult(
+              tool,
+              args.includeWindows === false
+                ? { browsers, apps: [{ pid: 400 }] }
+                : {
+                    windows: [
+                      { ...window, appName },
+                      { windowId: 90, browser: { tabs: [{ index: 1 }] } },
+                    ],
+                    displays: [display],
+                    browsers,
+                  },
+            );
+          }
+          if (tool === "macuse_observe") {
+            if (args.displayId !== undefined) {
+              return mockSessionResult(tool, { screenshot: { width: 100 } });
+            }
+            return mockSessionResult(tool, {
+              window: { ...window, appName },
+              snapshotId: `s${++minted}`,
+            });
+          }
+          if (pick(args, "action", "type") === "page_read") {
+            return mockSessionResult(tool, {
+              ...(args.windowId === undefined ? tab : safari),
+              steps: [{ type: "page_read", status: "ok" }],
+            });
+          }
+          return mockSessionResult(tool);
+        },
+      );
+      const ctx = { cwd: process.cwd() };
+      const prior = source.tools.get("macuse_observe");
+      const oldList = source.tools.get("macuse_list");
+      assert.ok(prior && oldList);
+      const old = await prior.execute("old", window, undefined, undefined, ctx);
+      await oldList.execute("nested", { includeBrowserTabs: true }, undefined, undefined, ctx);
+      const marker = source.entries.at(-1);
+      assert.equal(marker?.customType, "macuse.locality");
+      assert.deepEqual(marker.data, {
+        tool: "macuse_list",
+        hostId: "mac-a",
+        runtimeId: old.details.macuse.runtimeId,
+        toolCallId: "nested",
+        isError: false,
+        windows: [window, { windowId: 90, browser: { tabs: [{ index: 1 }] } }],
+        displays: [display],
+        browsers,
+      });
+      // A nested codemode call has no independent toolResult.
+      const history = moved
+        ? [marker]
+        : [
+            {
+              type: "message",
+              message: {
+                role: "toolResult",
+                toolName: "macuse_observe",
+                isError: false,
+                details: old.details,
+              },
+            },
+          ];
+      appName = "Calculator";
+      process.env.MACUSE_HOST_ID = moved ? "mac-b" : "mac-a";
+      const f = extensionFixture();
+      t.after(async () => {
+        await f.handlers.get("session_shutdown")?.();
+      });
+      const start = f.handlers.get("session_start");
+      const tree = f.handlers.get("session_tree");
+      assert.ok(start && tree);
+      /** @type {unknown[]} */
+      const branch = [...history];
+      const session = { sessionManager: { getBranch: () => branch } };
+      await start({ reason: "resume" }, session);
+      let id = 0;
+      /** @param {string} name @param {Record<string,unknown>} args @param {"wrong_host" | "stale_snapshot"} [error] */
+      const call = async (name, args, error) => {
+        const tool = f.tools.get(name);
+        assert.ok(tool);
+        const count = calls.mock.callCount();
+        const toolCallId = String(++id);
+        const result = await tool.execute(toolCallId, args, undefined, undefined, ctx);
+        branch.push(...f.entries.splice(0));
+        if (!moved && name !== "macuse_reset") {
+          branch.push({
+            type: "message",
+            message: {
+              role: "toolResult",
+              toolName: name,
+              toolCallId,
+              isError: result.isError,
+              details: result.details,
+            },
+          });
+        }
+        if (error !== undefined) {
+          assertNotDispatchedRefusal(result, error);
+          assert.equal(calls.mock.callCount(), count);
+        } else {
+          assert.equal(
+            result.isError,
+            false,
+            JSON.stringify({ name, args, error: result.structuredContent.error }),
+          );
+          assert.equal(calls.mock.callCount(), count + 1);
+        }
+      };
+      /** @param {Record<string,unknown>} args @param {"wrong_host" | "stale_snapshot"} [error] */
+      const act = (args, error) => call("macuse_act", args, error);
+      const action = { type: "click", x: 10, y: 20 };
+      const read = { type: "page_read" };
+      const click = { type: "page_click", target: { ref: "p1" } };
+      const targets = [{ windowId: 42 }, { pid: 400 }, display];
+      for (const target of targets) {
+        await call("macuse_observe", target, code);
+        await act({ ...target, action }, code);
+      }
+      for (const target of [tab, safari]) {
+        await act({ ...target, action: read }, code);
+      }
+      await act({ snapshotId: "s1", action }, "stale_snapshot");
+      await call("macuse_list", { includeWindows: false, includeBrowserTabs: true });
+      for (const target of targets) {
+        await call("macuse_observe", target, code);
+      }
+      await call("macuse_list", { includeBrowserTabs: true, includeDisplays: true });
+      await call("macuse_wait", { windowId: 42, condition: { kind: "window_present" } });
+      for (const target of targets) {
+        await act({ ...target, action }, code);
+      }
+      await act({ windowId: 42, action: { type: "read_text", ref: "e1" } });
+      for (const target of [tab, safari]) {
+        await act({ ...target, action: click }, code);
+        await act({ ...target, action: read });
+        await act({ ...target, action: click });
+      }
+      for (const target of targets) {
+        await call("macuse_observe", target);
+        await act({ ...target, action });
+      }
+      await act({ windowId: 777, action }, code);
+      await act({ snapshotId: "s1", action }, "stale_snapshot");
+      await tree({}, session);
+      await act({ windowId: 42, snapshotId: "s2", action }, "stale_snapshot");
+      await act({ ...tab, action: click }, code);
+      await act({ ...safari, action: click }, code);
+      await call("macuse_list", { includeBrowserTabs: true, includeDisplays: true });
+      await call("macuse_observe", { windowId: 42 });
+      const postTreeSnapshot = `s${minted}`;
+      await act({ windowId: 42, snapshotId: postTreeSnapshot, action });
+      await call("macuse_reset", {});
+      await act({ snapshotId: postTreeSnapshot, action }, "stale_snapshot");
+    },
+  );
+}
+
+nodeTest("Pi bounds live AX snapshots even without a previous runtime", mac, async (t) => {
+  const f = extensionFixture();
+  t.after(async () => {
+    await f.handlers.get("session_shutdown")?.();
+  });
+  let minted = 0;
+  t.mock.method(MacuseSession.prototype, "callTool", async (/** @type {string} */ tool) =>
+    mockSessionResult(tool, tool === "macuse_observe" ? { snapshotId: `s${++minted}` } : {}),
+  );
+  const ctx = { cwd: process.cwd() };
+  const observe = f.tools.get("macuse_observe");
+  const act = f.tools.get("macuse_act");
+  assert.ok(observe && act);
+  /** @type {unknown[]} */
+  const branch = [];
+  for (let i = 0; i < 65; i += 1) {
+    const result = await observe.execute(String(i), { windowId: 42 }, undefined, undefined, ctx);
+    branch.push({
+      type: "message",
+      message: {
+        role: "toolResult",
+        toolName: observe.name,
+        details: result.details,
+        isError: false,
+      },
+    });
+  }
+  /** @param {string} snapshotId */
+  const click = (snapshotId) =>
+    act.execute(
+      snapshotId,
+      { snapshotId, action: { type: "click", ref: "e1" } },
+      undefined,
+      undefined,
+      ctx,
+    );
+  assertNotDispatchedRefusal(await click("s1"), "stale_snapshot");
+  assert.equal((await click("s2")).isError, false);
+  assert.equal((await click("s65")).isError, false);
+  t.mock.method(MacuseSession.prototype, "reset", async () =>
+    mockSessionResult("macuse_reset", { cleared: 64 }),
+  );
+  await f.commands.get("macuse-reset")?.handler("", ctx);
+  const tree = f.handlers.get("session_tree");
+  assert.ok(tree);
+  await tree({}, { sessionManager: { getBranch: () => [...branch, ...f.entries] } });
+  assertNotDispatchedRefusal(await click("s65"), "stale_snapshot");
+});
+
+nodeTest(
+  "same-host restart rejects stale snapshots and accepts fresh wait, act, and observe snapshots",
+  mac,
+  async (t) => {
+    const previousHostId = process.env.MACUSE_HOST_ID;
+    process.env.MACUSE_HOST_ID = "mac-host-same";
+    t.after(() => {
+      if (previousHostId === undefined) {
+        delete process.env.MACUSE_HOST_ID;
+      } else {
+        process.env.MACUSE_HOST_ID = previousHostId;
+      }
+    });
+
+    const f = extensionFixture();
+    t.after(async () => {
+      await f.handlers.get("session_shutdown")?.();
+    });
+    const observe = f.tools.get("macuse_observe");
+    const act = f.tools.get("macuse_act");
+    const sessionStart = f.handlers.get("session_start");
+    assert.ok(observe && act && sessionStart);
+
+    const restartedBranch = [
+      {
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "prior-runtime",
+          toolName: "macuse_observe",
+          isError: false,
+          details: {
+            macuse: {
+              hostId: "mac-host-same",
+              runtimeId: "old-runtime",
+              snapshotId: "snap-old",
+            },
+          },
+        },
+      },
+    ];
+    await sessionStart(
+      { type: "session_start", reason: "resume" },
+      { sessionManager: { getBranch: () => restartedBranch } },
+    );
+
+    const list = f.tools.get("macuse_list");
+    const wait = f.tools.get("macuse_wait");
+    assert.ok(list && wait);
+    const window = { windowId: 7 };
+    const calls = t.mock.method(
+      MacuseSession.prototype,
+      "callTool",
+      async (/** @type {string} */ tool, /** @type {unknown} */ input) => {
+        if (tool === "macuse_list") {
+          return mockSessionResult(tool, { windows: [window] });
+        }
+        if (tool === "macuse_wait") {
+          return mockSessionResult(tool, {
+            matched: true,
+            observation: { window, snapshotId: "snap-wait" },
+          });
+        }
+        if (tool === "macuse_act" && isRecord(input) && input.observeAfter === true) {
+          return mockSessionResult(tool, { observationAfter: { window, snapshotId: "snap-act" } });
+        }
+        return mockSessionResult(
+          tool,
+          tool === "macuse_observe" ? { window, snapshotId: "snap-fresh" } : {},
+        );
+      },
+    );
+
+    const ctx = { cwd: process.cwd() };
+    const refused = await act.execute(
+      "stale-snap",
+      { snapshotId: "snap-old", action: { type: "click", ref: "e1" } },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assertNotDispatchedRefusal(refused, "stale_snapshot");
+    assertNotDispatchedRefusal(
+      await observe.execute("old-window", window, undefined, undefined, ctx),
+      "stale_snapshot",
+    );
+    assert.equal(calls.mock.callCount(), 0);
+    const listed = await list.execute("list", {}, undefined, undefined, ctx);
+    assert.equal(listed.isError, false);
+    const waited = await wait.execute(
+      "wait",
+      { ...window, condition: { kind: "window_present" } },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(waited.isError, false);
+    for (const snapshotId of ["snap-wait", "snap-act"]) {
+      /** @type {import("../../lib/macuse-session.mjs").MacuseResult} */
+      const result = await act.execute(
+        snapshotId,
+        {
+          snapshotId,
+          action: { type: "click", ref: "e1" },
+          observeAfter: snapshotId === "snap-wait",
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+      assert.equal(result.isError, false, snapshotId);
+    }
+    assert.equal(calls.mock.callCount(), 4);
+
+    const observed = await observe.execute(
+      "fresh-observe",
+      { windowId: 7 },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(observed.isError, false);
+    assert.equal(calls.mock.callCount(), 5);
+
+    const allowed = await act.execute(
+      "fresh-snap",
+      { snapshotId: "snap-fresh", action: { type: "click", ref: "e1" } },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(allowed.isError, false);
+    assert.equal(calls.mock.callCount(), 6);
+  },
+);
+
+nodeTest(
+  "Vanilla Pi host without deactivated flag, 3rd on() argument, or systemPromptOptions does not throw",
+  mac,
+  async () => {
+    /** @type {string[]} */
+    let active = [];
+    /** @type {Map<string, ExtensionHandlerMock>} */
+    const handlers = new Map();
+    /** @type {Array<{ name: string, reachesTools?: boolean }>} */
+    const vanillaTools = [
+      { name: "macuse_record_start" },
+      { name: "tool_search", reachesTools: true },
+    ];
+    extension({
+      registerTool() {},
+      registerCommand() {},
+      // Official Pi accepts only (event, handler) and ignores any 3rd options argument.
+      on(/** @type {string} */ name, /** @type {ExtensionHandlerMock} */ handler) {
+        handlers.set(name, handler);
+        return () => {};
+      },
+      events: {
+        on: () => () => {},
+        emit() {},
+      },
+      getActiveTools: () => active,
+      getAllTools: () => vanillaTools,
+      setActiveTools(/** @type {string[]} */ names) {
+        active = names;
+      },
+    });
+
+    const beforeAgentStart = handlers.get("before_agent_start");
+    const sessionStart = handlers.get("session_start");
+    const contextWithSystem = handlers.get("context_with_system");
+    assert.ok(beforeAgentStart && sessionStart && contextWithSystem);
+
+    await beforeAgentStart({}, { hasUI: false });
+    await beforeAgentStart({ systemPromptOptions: undefined }, { hasUI: false });
+    await contextWithSystem({ messages: [] }, { model: undefined, sessionManager: undefined });
+
+    await sessionStart(
+      { type: "session_start", reason: "startup" },
+      { sessionManager: { getBranch: () => [] } },
+    );
+    assert.deepEqual(active, ["tool_search"]);
+  },
+);

@@ -23,6 +23,14 @@ The first time Pi inspects a Mac app, Macuse downloads and verifies its signed, 
 
 Screenshots and text recognition (OCR) use Screen Recording access. You can wait for macOS to ask or run `/macuse-setup` in Pi to grant either permission in advance. To check the helper’s status without starting it, use `/macuse-status`.
 
+### Pi Durable and Roam
+
+In a Pi Durable app, import `createMacuseDurableHost` from `@fitchmultz/macuse/durable`, pass it your `@earendil-works/pi-durable` module, and install the returned `extension` in your registry. Call `controller.stopAll()` when the app shuts down.
+
+For Pi Roam, install the full package to get the [Macuse plugin](roam/README.md), including its worker tools and web tool cards. Run the conversation on the Mac you want to control.
+
+If you see `wrong_host` after moving a conversation, run `macuse_list` on the intended Mac. Verify the target with `macuse_observe` or `page_read` before acting. Don’t reuse IDs from the previous Mac.
+
 ## Work in a signed-in tab
 
 **Chrome or Brave:** Run `/macuse-setup` in Pi and choose your browser. Then, once per profile, open the unlisted [Chrome Web Store listing](https://chromewebstore.google.com/detail/macuse/nbjndgjgnjgibbdkofmeppjoakpfdjhl) and click **Add to Chrome** or **Add to Brave**.

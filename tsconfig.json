@@ -1,8 +1,10 @@
 {
+  "extends": "@earendil-works/pi-roam/tsconfig.plugin.json",
   "compilerOptions": {
     "target": "ES2024",
     "lib": ["ES2024", "ESNext.Disposable", "DOM", "DOM.Iterable"],
     "module": "NodeNext",
+    "jsx": "react-jsx",
     "moduleResolution": "NodeNext",
     "allowImportingTsExtensions": true,
     "strict": true,
@@ -16,7 +18,6 @@
     "noCheck": false,
     "allowJs": true,
     "checkJs": true,
-    "skipLibCheck": false,
     "noEmit": true,
     "types": ["node", "chrome"],
     "erasableSyntaxOnly": true,
@@ -28,7 +29,10 @@
     "browser/**/*.js",
     "extensions/**/*.ts",
     "lib/**/*.mjs",
+    "roam/**/*.ts",
+    "roam/**/*.tsx",
     "tools/**/*.mjs",
+    "tools/**/*.ts",
     "scripts/**/*.mjs",
     ".github/scripts/**/*.ts",
     ".github/scripts/**/*.mjs"

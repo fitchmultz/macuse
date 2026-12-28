@@ -443,3 +443,111 @@ nodeTest(
     assert.equal(result.structuredContent.completedCount, 0);
   },
 );
+
+nodeTest(
+  "durable export, chord Roam plugin manifest, and optional peer dependencies stay aligned",
+  () => {
+    const pkg = /** @type {unknown} */ (
+      JSON.parse(readFileSync(resolve(repoRoot, "package.json"), "utf8"))
+    );
+    assert.ok(
+      isRecord(pkg) &&
+        typeof pkg.version === "string" &&
+        typeof pkg.description === "string" &&
+        isRecord(pkg.exports) &&
+        isRecord(pkg.chord) &&
+        Array.isArray(pkg.keywords) &&
+        isRecord(pkg.dependencies) &&
+        isRecord(pkg.devDependencies) &&
+        isRecord(pkg.peerDependencies) &&
+        isRecord(pkg.peerDependenciesMeta),
+    );
+
+    const durableExport = pkg.exports["./durable"];
+    assert.ok(
+      isRecord(durableExport) &&
+        typeof durableExport.types === "string" &&
+        typeof durableExport.import === "string",
+      'package.json exports["./durable"] must declare string types and import targets',
+    );
+
+    const shipped = packedFiles();
+    const shippedSet = new Set(shipped);
+    for (const target of [durableExport.types, durableExport.import]) {
+      assert.ok(
+        existsSync(resolve(repoRoot, target)),
+        `Missing ./durable export target: ${target}`,
+      );
+      const normalized = target.replace(/^\.\//u, "");
+      assert.ok(
+        shippedSet.has(normalized),
+        `./durable export target is missing from npm pack tarball: ${normalized}`,
+      );
+    }
+
+    assert.ok(
+      Array.isArray(pkg.chord.plugins) && pkg.chord.plugins.includes("roam"),
+      'package.json chord.plugins must include "roam"',
+    );
+    assert.ok(
+      pkg.keywords.includes("pi-roam-plugin"),
+      'package.json keywords must include "pi-roam-plugin"',
+    );
+
+    for (const peer of ["@earendil-works/pi-durable", "@earendil-works/pi-roam"]) {
+      assert.equal(pkg.peerDependencies[peer], "*", `${peer} must accept the host version`);
+      const meta = pkg.peerDependenciesMeta[peer];
+      assert.ok(
+        isRecord(meta) && meta.optional === true,
+        `package.json peerDependenciesMeta[${peer}].optional must be true`,
+      );
+      assert.equal(
+        Object.hasOwn(pkg.dependencies, peer),
+        false,
+        `${peer} must not be in dependencies`,
+      );
+      assert.equal(pkg.devDependencies[peer], "1.12.0", `${peer} must be pinned for type checking`);
+    }
+
+    const roamManifestPath = resolve(repoRoot, "roam/plugin.json");
+    assert.ok(existsSync(roamManifestPath), "Missing roam/plugin.json");
+    assert.deepEqual(
+      ["plugin.json", "README.md", "worker.ts", "web.tsx"].filter(
+        (file) => !shippedSet.has(`roam/${file}`),
+      ),
+      [],
+      "Missing Roam files in npm pack tarball",
+    );
+
+    const roamManifest = /** @type {unknown} */ (
+      JSON.parse(readFileSync(roamManifestPath, "utf8"))
+    );
+    assert.ok(isRecord(roamManifest));
+    assert.equal(roamManifest.name, "fitchmultz.macuse");
+    assert.equal(roamManifest.version, pkg.version);
+    assert.equal(roamManifest.description, pkg.description);
+    assert.equal(roamManifest.default, "on");
+
+    const roamPluginTs = readFileSync(resolve(repoRoot, "roam/plugin.ts"), "utf8");
+    assert.match(
+      roamPluginTs,
+      /\bplugin\(\s*["']fitchmultz\.macuse["']\s*\)/u,
+      'roam/plugin.ts must declare plugin("fitchmultz.macuse")',
+    );
+
+    const roamReadme = readFileSync(resolve(repoRoot, "roam/README.md"), "utf8");
+    const readmeTree = fromMarkdown(roamReadme);
+    const [firstBlock, secondBlock] = readmeTree.children;
+    assert.ok(
+      firstBlock !== undefined && firstBlock.type === "heading" && firstBlock.depth === 1,
+      "roam/README.md must start with a level-1 heading",
+    );
+    assert.equal(mdastToString(firstBlock).trim(), "Macuse");
+    assert.ok(
+      secondBlock !== undefined &&
+        secondBlock.type === "paragraph" &&
+        mdastToString(secondBlock).trim().length > 0,
+      "roam/README.md must follow # Macuse with a non-heading paragraph",
+    );
+  },
+);

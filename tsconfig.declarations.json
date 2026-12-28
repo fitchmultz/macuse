@@ -2,7 +2,8 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "allowJs": false,
-    "checkJs": false
+    "checkJs": false,
+    "skipLibCheck": false
   },
   "include": ["lib/**/*.d.mts", "tools/*.d.mts"]
 }

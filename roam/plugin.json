@@ -1,0 +1,9 @@
+{
+  "$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+  "name": "fitchmultz.macuse",
+  "version": "1.0.0",
+  "title": "Macuse",
+  "icon": "computer",
+  "description": "Coding agents can read and control Mac apps and signed-in browser tabs. Macuse works in the background when possible.",
+  "default": "on"
+}
