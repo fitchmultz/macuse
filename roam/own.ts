@@ -11,20 +11,22 @@ function isSkillsRegistry(value: unknown): value is SkillsRegistry {
   return isObject(value) && value.kind === "registry";
 }
 
-export function contributeSkills(self: FacetSelf): void {
+export function contributeSkills(self: FacetSelf): boolean {
   const registry: unknown = Reflect.get(promptApi, "PluginSkills");
   if (!isSkillsRegistry(registry)) {
-    return;
+    return false;
   }
 
   const id = "macuse";
   const root = dirname(dirname(pluginFile("plugin.json")));
   const path = join(root, "skills", id, "SKILL.md");
   if (statSync(path, { throwIfNoEntry: false })?.isFile() !== true) {
-    return;
+    return false;
   }
   const file = realpathSync(path);
-  if (file.startsWith(root + sep)) {
-    self.contribute(registry, [{ id, text: readFileSync(file, "utf8") }]);
+  if (!file.startsWith(root + sep)) {
+    return false;
   }
+  self.contribute(registry, [{ id, text: readFileSync(file, "utf8") }]);
+  return true;
 }

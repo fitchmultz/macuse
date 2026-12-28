@@ -30,7 +30,6 @@ import {
   loadMacuseDurableExtension,
 } from "../../lib/durable/index.mjs";
 import {
-  MACOS_DEFERRED_GUIDANCE,
   MACOS_GUIDANCE,
   MACOS_REMOTE_UNAVAILABLE_GUIDANCE,
   promptSnippets,
@@ -893,6 +892,7 @@ nodeTest("Roam checks the target machine before dispatch and when rendering maco
   const fake = createFakeSession();
   const { extension, controller } = createMacuseDurableHostWithPrimitives(createMockPrimitives(), {
     host: "roam",
+    roamSkillAvailable: true,
     platform: "darwin",
     arch: "arm64",
     hostId: "mac-target",
@@ -911,7 +911,11 @@ nodeTest("Roam checks the target machine before dispatch and when rendering maco
   for (const env of [local, mac]) {
     assert.equal(isLocalExecutionEnv(env), true);
     assert.equal((await run(env)).isError, false);
-    assert.equal(await render(env), MACOS_DEFERRED_GUIDANCE);
+    const guidance = await render(env);
+    assert.ok(guidance !== undefined);
+    assert.match(guidance, /Read the macuse skill/u);
+    assert.match(guidance, /api\("fitchmultz__macuse"\)/u);
+    assert.doesNotMatch(guidance, /tool_search|Never replay dispatched/u);
   }
   assert.equal(fake.getStopCount(), 0);
   for (const env of [
@@ -2048,10 +2052,11 @@ nodeTest(
 
     const macosSection = roamHost.extension.sections.find((item) => item.key === "macos");
     assert.ok(macosSection);
-    assert.equal(
-      await macosSection.render({ env: { id: "node:local", cwd: "/tmp" } }, {}),
-      MACOS_DEFERRED_GUIDANCE,
-    );
+    const guidance = await macosSection.render({ env: { id: "node:local", cwd: "/tmp" } }, {});
+    assert.ok(guidance !== undefined);
+    assert.match(guidance, /api\("fitchmultz__macuse"\)/u);
+    assert.match(guidance, /Never replay dispatched/u);
+    assert.doesNotMatch(guidance, /tool_search|\/macuse-setup|Read the macuse skill/u);
     assert.equal(
       await macosSection.render({ env: { id: "pi.ssh:box", cwd: "/home/dev" } }, {}),
       MACOS_REMOTE_UNAVAILABLE_GUIDANCE,

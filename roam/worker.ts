@@ -55,7 +55,7 @@ function loadSessionConstructor(): SessionConstructor {
 }
 
 export default defineFacet((host, facet) => {
-  contributeSkills(facet);
+  const roamSkillAvailable = contributeSkills(facet);
   contribute(host, macusePlugin.id("agent"), (self) => {
     let Session: SessionConstructor | undefined;
     function createMacuseSession(options: SessionOptions): MacuseSessionLike {
@@ -66,6 +66,7 @@ export default defineFacet((host, facet) => {
     const { extension, controller } = createMacuseDurableHostWithPrimitives(roamWorker, {
       name: macusePlugin.id("agent"),
       host: "roam",
+      roamSkillAvailable,
       requireLocalEnv: true,
       requestCode: roamCodeRequester(roamWorker),
       createSession: (options) => createMacuseSession(options),

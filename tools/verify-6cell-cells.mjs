@@ -230,6 +230,20 @@ return JSON.stringify({ names: namespace.tools, result: await tools.macuse_act($
   assert.equal(settled.status, "done", JSON.stringify(settled));
   const direct = offered.filter((tool) => tool.startsWith("macuse_")).sort();
   assert.deepEqual(direct, []);
+  const sections = call(harness, "sections");
+  const guidance = string(call(sections, "get", "macos"));
+  assert.match(guidance, /api\("fitchmultz__macuse"\)/u);
+  assert.doesNotMatch(guidance, /tool_search|\/macuse-setup/u);
+  const skills = string(call(sections, "get", "skills") ?? "");
+  if (cell === 6) {
+    assert.match(skills, /<name>macuse<\/name>/u);
+    assert.match(guidance, /Read the macuse skill/u);
+    assert.doesNotMatch(guidance, /Never replay dispatched/u);
+  } else {
+    assert.doesNotMatch(skills, /<name>macuse<\/name>/u);
+    assert.doesNotMatch(guidance, /Read the macuse skill/u);
+    assert.match(guidance, /Never replay dispatched/u);
+  }
   const opened = record(await call(harness, "harness", context));
   const conversation = await call(opened.durable, "root", context);
   const response = await resultFor(conversation, context, id);

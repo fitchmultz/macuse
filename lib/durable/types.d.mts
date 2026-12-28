@@ -231,6 +231,7 @@ export type MacuseSessionLike = {
 export type MacuseDurableOptions = {
   readonly name?: string | undefined;
   readonly host?: "durable" | "roam" | undefined;
+  readonly roamSkillAvailable?: boolean | undefined;
   readonly requireLocalEnv?: boolean | undefined;
   readonly cwd?: string | undefined;
   readonly hostId?: string | undefined;
