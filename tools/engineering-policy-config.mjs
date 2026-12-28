@@ -56,6 +56,7 @@ const retiredRuleNames = ["max-lines-per-function", "max-statements"];
 const firstPartyWorkflowPrefix = "fitchmultz/.github/.github/workflows/";
 const firstPartyWorkflowPattern = /^fitchmultz\/\.github\/\.github\/workflows\/[^/@]+\.yml@main$/u;
 const pinnedActionPattern = /^[^@]+@[a-f0-9]{40}$/u;
+const scopeWorkflow = ".github/workflows/ci-scope.yml";
 const macOnlyRuntimeTestFiles = new Set(["tools/tests/pi-lifecycle.test.mjs"]);
 
 const testNoUnnecessaryCondition = [
@@ -672,14 +673,17 @@ function checkCiJob(job, jobName, phase) {
   if (!isRecord(job)) {
     throw new Error(`Missing CI ${jobName} job for ${phase}`);
   }
-  if (
-    job.if !== undefined ||
-    job.needs !== undefined ||
-    job.strategy !== undefined ||
-    job["continue-on-error"] !== undefined
-  ) {
+  if (job.strategy !== undefined || job["continue-on-error"] !== undefined) {
     throw new Error(`CI ${jobName} job may not skip or ignore failure`);
   }
+  same(`CI ${jobName} dependencies`, job.needs, phase === "native" ? "scope" : undefined);
+  same(
+    `CI ${jobName} condition`,
+    job.if,
+    phase === "native"
+      ? "${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.docs-only != 'true') }}"
+      : undefined,
+  );
   rejectCompatHostEnv(job.env, `CI ${jobName} job`);
   checkJobPermissions(job, `CI ${jobName} job`);
   if (!Array.isArray(job.steps)) {
@@ -717,7 +721,7 @@ function checkAllWorkflowJobs(jobs, file) {
     rejectCompatHostEnv(job.env, `${file} job ${jobName}`);
     rejectDefaultShell(job.defaults, `${file} job ${jobName}`);
     checkJobPermissions(job, `${file} job ${jobName}`);
-    if (job.uses !== undefined) {
+    if (job.uses !== undefined && job.uses !== `./${scopeWorkflow}`) {
       checkPinnedUses(job.uses, `${file} job ${jobName}`);
     }
     if (Array.isArray(job.steps)) {
@@ -728,8 +732,8 @@ function checkAllWorkflowJobs(jobs, file) {
   }
 }
 
-function checkPiCompatibilityWorkflow() {
-  const file = ".github/workflows/pi-compatibility.yml";
+/** @param {string} file @param {string} [label] */
+function checkWorkflow(file, label = file) {
   if (!existsSync(file)) {
     throw new Error(`Missing workflow ${file}`);
   }
@@ -738,29 +742,40 @@ function checkPiCompatibilityWorkflow() {
   if (!isRecord(workflow) || !isRecord(workflow.jobs)) {
     throw new Error(`${file} jobs are missing`);
   }
-  rejectCompatHostEnv(workflow.env, file);
-  rejectDefaultShell(workflow.defaults, file);
+  rejectCompatHostEnv(workflow.env, label);
+  rejectDefaultShell(workflow.defaults, label);
   checkAllWorkflowJobs(workflow.jobs, file);
+  if (file !== scopeWorkflow) {
+    same(`${file} scope`, workflow.jobs.scope, { uses: `./${scopeWorkflow}` });
+  }
+  return { triggers: workflow.on, jobs: workflow.jobs };
 }
 
 function checkCi() {
-  const file = ".github/workflows/ci.yml";
-  const workflow = /** @type {unknown} */ (parseYaml(readFileSync(file, "utf8")));
-  checkReadPermissions(workflow, file);
-  if (!isRecord(workflow) || !isRecord(workflow.jobs)) {
-    throw new Error("CI jobs are missing");
-  }
-  rejectCompatHostEnv(workflow.env, "CI workflow");
-  rejectDefaultShell(workflow.defaults, "CI workflow");
-  same("CI triggers", workflow.on, {
+  checkWorkflow(scopeWorkflow);
+  const workflow = checkWorkflow(".github/workflows/ci.yml", "CI workflow");
+  same("CI triggers", workflow.triggers, {
     pull_request: { branches: ["main"] },
     push: { branches: ["main"] },
     workflow_dispatch: null,
   });
-  checkAllWorkflowJobs(workflow.jobs, file);
   checkCiJob(workflow.jobs.contracts, "contracts", "static");
   checkCiJob(workflow.jobs["native-hosts"], "native-hosts", "native");
-  checkPiCompatibilityWorkflow();
+  const pi = checkWorkflow(".github/workflows/pi-compatibility.yml");
+  same("Pi compatibility triggers", pi.triggers, {
+    pull_request: null,
+    push: { branches: ["main"] },
+    workflow_dispatch: null,
+  });
+  same("Pi compatibility gate", pi.jobs.compatibility, {
+    needs: "scope",
+    if: "${{ !cancelled() }}",
+    uses: `${firstPartyWorkflowPrefix}pi-compatibility.yml@main`,
+    with: {
+      "docs-only":
+        "${{ needs.scope.result == 'success' && needs.scope.outputs.docs-only == 'true' }}",
+    },
+  });
 }
 
 /** @param {WaiverEntry[]} [waivers] */

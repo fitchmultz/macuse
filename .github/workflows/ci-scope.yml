@@ -1,0 +1,26 @@
+name: Classify changes
+
+on:
+  workflow_call:
+    outputs:
+      docs-only:
+        value: ${{ jobs.scope.outputs.docs-only }}
+
+permissions:
+  contents: read
+
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    outputs:
+      docs-only: ${{ steps.diff.outputs.docs-only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: diff
+        env:
+          # Compare the PR merge tree to its base, or the entire push to its predecessor.
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: bash .github/scripts/ci-scope.sh

@@ -489,6 +489,48 @@ nodeTest("waiver expiry and native pragma checks fail on expired, stale, or extr
   }
 });
 
+nodeTest("only a complete docs-only diff can skip macOS", (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "macuse-scope-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  /** @param {string[]} args */
+  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  /** @param {string} base @param {string} head @param {string} event */
+  const scope = (base, head, event) => {
+    const output = join(cwd, ".git", "output");
+    writeFileSync(output, "");
+    execFileSync("bash", [join(repoRoot, ".github/scripts/ci-scope.sh")], {
+      cwd,
+      env: {
+        ...process.env,
+        BASE_SHA: base,
+        GITHUB_SHA: head,
+        GITHUB_EVENT_NAME: event,
+        GITHUB_OUTPUT: output,
+      },
+    });
+    return readFileSync(output, "utf8").trim();
+  };
+
+  git("init", "-q");
+  const empty = git("write-tree");
+  for (const path of ["README.md", "docs/reference/install.md", "skills/macuse/SKILL.md"]) {
+    mkdirSync(dirname(join(cwd, path)), { recursive: true });
+    writeFileSync(join(cwd, path), "text");
+  }
+  git("add", ".");
+  const docs = git("write-tree");
+  assert.equal(scope(empty, docs, "pull_request"), "docs-only=true");
+  assert.equal(scope(docs, empty, "push"), "docs-only=true");
+  assert.equal(scope(empty, docs, "workflow_dispatch"), "docs-only=false");
+  assert.equal(scope(docs, docs, "push"), "docs-only=false");
+  assert.equal(scope("", docs, "push"), "docs-only=false");
+
+  git("mv", "README.md", "skills/macuse/script.js");
+  const code = git("write-tree");
+  assert.equal(scope(code, docs, "pull_request"), "docs-only=false");
+  assert.equal(scope(empty, code, "push"), "docs-only=false");
+});
+
 nodeTest(
   "check-engineering-policy validates clean workspaces and rejects policy regressions",
   async (t) => {
@@ -948,6 +990,23 @@ nodeTest(
             ),
         );
       }
+    });
+
+    await t.test("rejects bypasses of the required macOS checks", () => {
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci.yml",
+        "needs.scope.outputs.docs-only != 'true'",
+        "false",
+        () => assertPolicyFails(workspace, /CI native-hosts condition: policy mismatch/),
+      );
+      withTextEdit(
+        workspace,
+        ".github/workflows/pi-compatibility.yml",
+        "needs.scope.outputs.docs-only == 'true'",
+        "true",
+        () => assertPolicyFails(workspace, /Pi compatibility gate: policy mismatch/),
+      );
     });
 
     await t.test("enforces workflow lint step presence, modifiers, and ordering", () => {
