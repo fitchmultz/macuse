@@ -1095,6 +1095,42 @@ nodeTest("Durable retains only the latest 64 AX snapshots and clears them on res
   assertNotDispatched(await click("s65"), "stale_snapshot");
 });
 
+nodeTest("inventory reporting a new window owner revokes window and tab verification", () => {
+  const tracker = createRuntimeTargets("restarted");
+  const click = { type: "click", x: 10, y: 20 };
+  const pageRead = { type: "page_read" };
+  const pageClick = { type: "page_click", target: { ref: "p1" } };
+  tracker.recordResult({
+    tool: "macuse_list",
+    windows: [{ windowId: 42, pid: 100, browser: { tabs: [{ index: 1 }] } }],
+  });
+  tracker.recordResult({ tool: "macuse_observe", window: { windowId: 42, pid: 100 } });
+  tracker.recordResult({ tool: "macuse_act", windowId: 42, tabIndex: 1, steps: [pageRead] });
+  assert.ok("args" in tracker.checkCall("macuse_act", { windowId: 42, action: click }));
+  assert.ok(
+    "args" in tracker.checkCall("macuse_act", { windowId: 42, tabIndex: 1, action: pageClick }),
+  );
+  // A later list sees window 42 now owned by PID 200 (another app).
+  tracker.recordResult({
+    tool: "macuse_list",
+    windows: [{ windowId: 42, pid: 200, browser: { tabs: [{ index: 1 }] } }],
+  });
+  assert.ok("code" in tracker.checkCall("macuse_act", { windowId: 42, action: click }));
+  assert.ok(
+    "code" in tracker.checkCall("macuse_act", { windowId: 42, tabIndex: 1, action: pageClick }),
+  );
+  assert.ok(
+    "args" in tracker.checkCall("macuse_act", { windowId: 42, tabIndex: 1, action: pageRead }),
+  );
+  // Re-observing window 42 and re-reading tab 1 under PID 200 restores mutations.
+  tracker.recordResult({ tool: "macuse_observe", window: { windowId: 42, pid: 200 } });
+  assert.ok("args" in tracker.checkCall("macuse_act", { windowId: 42, action: click }));
+  tracker.recordResult({ tool: "macuse_act", windowId: 42, tabIndex: 1, steps: [pageRead] });
+  assert.ok(
+    "args" in tracker.checkCall("macuse_act", { windowId: 42, tabIndex: 1, action: pageClick }),
+  );
+});
+
 nodeTest("closing a Safari tab invalidates shifted indices only in its window", () => {
   const tracker = createRuntimeTargets("restarted");
   const read = { type: "page_read" };
