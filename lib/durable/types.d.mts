@@ -100,6 +100,13 @@ export type DurableToolDetails = {
   readonly macuse: JsonObject;
 };
 
+export type DurableToolOutcome = {
+  readonly structuredOutput: JsonValue | undefined;
+  readonly details: JsonValue | undefined;
+};
+
+export type MacuseToolSubject = { readonly savedImagePath?: string };
+
 export type DurableToolExecutionResult = {
   readonly output: Content[];
   readonly isError?: boolean;
@@ -144,6 +151,7 @@ export type MacuseDurableToolDefinition<
   readonly replay: "safe" | "unsafe";
   readonly deferred?: true;
   readonly direct?: true;
+  readonly subject?: (args: unknown, outcome?: DurableToolOutcome) => MacuseToolSubject;
   readonly execute: (
     args: unknown,
     api: DurableToolExecutionApi<TContext, TConversationId, TDoc>,
