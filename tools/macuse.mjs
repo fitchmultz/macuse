@@ -9,6 +9,26 @@ import { tools } from "../lib/tools.mjs";
 
 /** @typedef {import("../lib/macuse-session.mjs").MacuseSession} MacuseSession */
 
+/** @type {AbortController | undefined} */
+let activeController;
+const outputState = { closed: false };
+
+function abortActive() {
+  activeController?.abort();
+}
+
+process.stdout.on("error", (/** @type {NodeJS.ErrnoException} */ error) => {
+  outputState.closed = true;
+  if (error.code === "EPIPE") {
+    process.exitCode ??= 0;
+  } else {
+    process.stderr.write(`macuse: ${error.message}\n`);
+    process.exitCode ??= 1;
+  }
+  abortActive();
+});
+process.stdout.once("close", abortActive);
+
 async function printUsage() {
   const { VERSION } = await import("./macuse-utils.mjs");
   process.stdout.write(
@@ -68,8 +88,27 @@ async function call(session, name, input, signal) {
   }
 }
 
+/** @param {string} line @returns {{ tool: string, input: Record<string, unknown> } | { error: string }} */
+function parseSessionRequest(line) {
+  let request;
+  try {
+    request = /** @type {unknown} */ (JSON.parse(line));
+  } catch {
+    return { error: 'Expected a valid JSON object with a "tool" name.' };
+  }
+  if (!isObject(request) || typeof request.tool !== "string") {
+    return { error: 'Expected a JSON object with a "tool" name and an optional "input" object.' };
+  }
+  const input = request.input === undefined ? {} : request.input;
+  if (!isObject(input)) {
+    return { error: 'Expected "input" to be a JSON object.' };
+  }
+  return { tool: request.tool, input };
+}
+
 /** @param {MacuseSession} session @param {AbortSignal} signal */
 async function runSessionLines(session, signal) {
+  const { failureResult } = await import("../lib/macuse-session.mjs");
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity, signal });
   try {
     for await (const line of lines) {
@@ -79,9 +118,11 @@ async function runSessionLines(session, signal) {
       if (line.trim() === "") {
         continue;
       }
-      const request = /** @type {unknown} */ (JSON.parse(line));
-      if (!isObject(request) || typeof request.tool !== "string" || !isObject(request.input)) {
-        throw new Error('Expected a JSON object with a "tool" name and an "input" object.');
+      const request = parseSessionRequest(line);
+      if ("error" in request) {
+        await printLine(failureResult("session", request.error, "not_dispatched"), signal);
+        process.exitCode ??= 1;
+        continue;
       }
       await call(session, request.tool, request.input, signal);
     }
@@ -90,10 +131,24 @@ async function runSessionLines(session, signal) {
   }
 }
 
+/** @param {(controller: AbortController) => Promise<void>} run */
+async function withCliSignals(run) {
+  await withSignals(async (controller) => {
+    activeController = controller;
+    try {
+      await run(controller);
+    } finally {
+      if (activeController === controller) {
+        activeController = undefined;
+      }
+    }
+  });
+}
+
 /** @param {(session: MacuseSession, signal: AbortSignal) => Promise<void>} run */
 async function withSession(run) {
   const { MacuseSession } = await import("../lib/macuse-session.mjs");
-  await withSignals(async ({ signal }) => {
+  await withCliSignals(async ({ signal }) => {
     const session = new MacuseSession();
     await withCleanup(
       () => run(session, signal),
@@ -154,13 +209,6 @@ async function streamFocus(signal) {
 /** @param {string | undefined} last @param {AbortController} controller */
 async function runFocus(last, controller) {
   const { signal } = controller;
-  process.stdout.once("close", () => controller.abort());
-  process.stdout.on("error", (/** @type {NodeJS.ErrnoException} */ error) => {
-    if (error.code !== "EPIPE") {
-      process.exitCode ??= 1;
-    }
-    controller.abort();
-  });
   try {
     if (last === undefined) {
       await streamFocus(signal);
@@ -170,13 +218,12 @@ async function runFocus(last, controller) {
     for await (const row of focusHistory(last, signal)) {
       await printLine(row, signal);
     }
-  } catch {
+  } catch (error) {
     if (!signal.aborted) {
-      throw new Error(
-        last === undefined
-          ? "Unable to stream focus events."
-          : "Unable to read WindowServer focus history.",
-      );
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(last === undefined ? `Unable to stream focus events: ${message}` : message, {
+        cause: error,
+      });
     }
   }
 }
@@ -247,7 +294,7 @@ async function main() {
   checkArguments(command, args, values);
   switch (command) {
     case "browser": {
-      await withSignals(async ({ signal }) => {
+      await withCliSignals(async ({ signal }) => {
         const { installBrowserHost } = await import("../lib/browser-install.mjs");
         signal.throwIfAborted();
         const directory = await installBrowserHost();
@@ -263,6 +310,7 @@ Or for custom page_eval:
 2. Turn on Developer mode and choose Load unpacked.
 3. Press Command-Shift-G, paste this path and select the folder:
 ${directory}
+4. Open Macuse → Details → Allow User Scripts, turn it on, then click Reload.
 `,
         );
       });
@@ -275,10 +323,10 @@ ${directory}
       await withSession(runSessionLines);
       break;
     case "focus":
-      if (values.last !== undefined && !/^(?:\d+[smhd]?|boot)$/u.test(values.last)) {
+      if (values.last !== undefined && !/^(?:0*[1-9]\d*[smhd]?|boot)$/u.test(values.last)) {
         throw new Error("Expected --last <number>[s|m|h|d] or boot, for example --last 10m.");
       }
-      await withSignals((controller) => runFocus(values.last, controller));
+      await withCliSignals((controller) => runFocus(values.last, controller));
       break;
     case "call":
       await runCall(args, values.file);
@@ -291,6 +339,8 @@ ${directory}
 try {
   await main();
 } catch (error) {
-  process.stderr.write(`macuse: ${error instanceof Error ? error.message : String(error)}\n`);
-  process.exitCode ??= 1;
+  if (!outputState.closed) {
+    process.stderr.write(`macuse: ${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode ??= 1;
+  }
 }

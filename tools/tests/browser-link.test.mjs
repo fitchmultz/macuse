@@ -19,7 +19,7 @@ import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import nodeTest from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { pageActionNames } from "../../lib/browser-actions.mjs";
 import { storeVersion } from "../../lib/browser-install.mjs";
@@ -342,6 +342,17 @@ nodeTest(
       }),
     );
     assert.deepEqual(await pending, { browserId, url: tab.url, supportsChunks: true });
+    const failed = preflightBrowser(browserId, [{ type: "page_enter_code" }], signal(), tab.tabId);
+    const failedProbe = await next();
+    const error = { code: "browser_unavailable", message: "The profile is offline." };
+    child.stdin.write(
+      frame({
+        id: failedProbe.id,
+        error,
+        dispatched: false,
+      }),
+    );
+    assert.deepEqual(await failed, { browserId, error });
   },
 );
 
@@ -543,7 +554,7 @@ nodeTest(
     const ask = () => session.callTool("macuse_act", input, { requestCode: cancel });
     const unsupported = ask();
     await inventory(url, ["page_fill"]);
-    refused(await unsupported, /supportedActions/u);
+    refused(await unsupported, /did not confirm support for page_enter_code/u);
     const insecure = ask();
     await inventory("http://login.example/");
     refused(await insecure, /HTTPS/u);
@@ -601,6 +612,91 @@ nodeTest(
 );
 
 nodeTest(
+  "private entry preserves paused-profile, timeout and host-unavailable preflight errors",
+  { timeout: 5_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const { child, browserId, next } = await launch();
+    const session = new MacuseSession({ nativeClient });
+    const input = {
+      browserId,
+      tabId: tab.tabId,
+      action: { type: "page_enter_code", target: { ref: "field" } },
+    };
+    const requestCode = t.mock.fn(async () => "123456");
+    const paused = session.callTool("macuse_act", input, { requestCode });
+    const pausedProbe = await next();
+    assert.deepEqual(pausedProbe.step, { type: "page_tabs" });
+    child.stdin.write(
+      frame({
+        id: pausedProbe.id,
+        error: { code: "permission_denied", message: "Macuse is paused in this profile." },
+        dispatched: false,
+      }),
+    );
+    const pausedResult = await paused;
+    assert.equal(pausedResult.structuredContent.outcome, "not_dispatched");
+    assert.equal(pausedResult.structuredContent.dispatched, false);
+    assert.equal(
+      pausedResult.structuredContent.error?.message,
+      "Macuse is paused in this profile.",
+    );
+    assert.equal(requestCode.mock.callCount(), 0);
+    const controller = new AbortController();
+    const timedOut = session.callTool("macuse_act", input, {
+      requestCode,
+      signal: controller.signal,
+    });
+    const timeoutProbe = await next();
+    assert.deepEqual(timeoutProbe.step, { type: "page_tabs" });
+    controller.abort(new DOMException("Timed out", "TimeoutError"));
+    const timeoutResult = await timedOut;
+    assert.equal(timeoutResult.structuredContent.outcome, "not_dispatched");
+    assert.equal(timeoutResult.structuredContent.dispatched, false);
+    assert.match(
+      timeoutResult.structuredContent.error?.message ?? "",
+      /Browser request cancelled or timed out/u,
+    );
+    assert.equal(requestCode.mock.callCount(), 0);
+    const unavailable = async (/** @type {() => Promise<string>} */ requestCodeError) => {
+      const pending = session.callTool("macuse_act", input, {
+        requestCode: requestCodeError,
+      });
+      const probe = await next();
+      assert.deepEqual(probe.step, { type: "page_tabs" });
+      child.stdin.write(
+        frame({
+          id: probe.id,
+          browser: "Chrome",
+          supportedActions: pageActionNames,
+          tabs: [tab],
+        }),
+      );
+      return pending;
+    };
+    const message = "Private code entry is unavailable in this host.";
+    const trusted = await unavailable(async () => {
+      throw Object.assign(new Error(message), { code: "code_entry_unavailable" });
+    });
+    assert.equal(trusted.structuredContent.outcome, "not_dispatched");
+    assert.equal(trusted.structuredContent.error?.message, message);
+    for (const error of [
+      Object.assign(new Error("   "), { code: "code_entry_unavailable" }),
+      new Error(message),
+    ]) {
+      const result = await unavailable(async () => {
+        throw error;
+      });
+      assert.equal(result.structuredContent.outcome, "not_dispatched");
+      assert.equal(
+        result.structuredContent.error?.message,
+        "Private code entry unavailable. Nothing was filled.",
+      );
+    }
+  },
+);
+
+nodeTest(
   "private entry keeps field data and arbitrary errors off the result",
   { timeout: 5_000 },
   async (t) => {
@@ -617,11 +713,13 @@ nodeTest(
       runBrowserPages({ browserId, tabId: tab.tabId, actions: [step] }, nativeClient, {
         signal: signal(),
       });
-    const refused = send();
-    child.stdin.write(frame({ id: (await next()).id, error: { code: value, message: value } }));
-    const failure = await refused;
-    assert.partialDeepStrictEqual(failure, { isError: true, dispatched: false });
-    assert.equal(JSON.stringify(failure).includes(value), false);
+    for (const code of ["permission_denied", value]) {
+      const refused = send();
+      child.stdin.write(frame({ id: (await next()).id, error: { code, message: value } }));
+      const failure = await refused;
+      assert.partialDeepStrictEqual(failure, { isError: true, dispatched: false });
+      assert.equal(JSON.stringify(failure).includes(value), false);
+    }
     for (const code of [undefined, "stale_snapshot", value]) {
       const pending = send();
       const probe = await next();
@@ -899,7 +997,7 @@ nodeTest(
 );
 
 nodeTest(
-  "a linked reply cannot turn a mixed list deadline into success",
+  "a mixed list preserves a lost native reply whether the browser replied or was cancelled",
   { timeout: 5_000 },
   async (t) => {
     const { launch } = await fixture(t);
@@ -910,21 +1008,58 @@ nodeTest(
         async call(_method, _params, options) {
           assert.ok(options?.signal);
           await once(options.signal, "abort");
+          await setImmediate();
           throw new NativeRpcError("unknown_outcome", "Lost list reply.", { dispatched: true });
         },
       },
     });
-    const pending = session.callTool(
-      "macuse_list",
-      { includeBrowserTabs: true },
-      { timeoutMs: 500 },
-    );
+    const params = { includeBrowserTabs: true, promptAutomation: true };
+    const pending = session.callTool("macuse_list", params, { timeoutMs: 500 });
     child.stdin.write(frame({ id: (await next()).id, browser: "Chrome", tabs: [tab] }));
-    assert.partialDeepStrictEqual((await pending).structuredContent, {
+    const expected = {
       isError: true,
-      error: { code: "unknown_outcome" },
+      outcome: "unknown",
       dispatched: true,
-    });
+      error: { code: "unknown_outcome", message: "Lost list reply." },
+    };
+    assert.partialDeepStrictEqual((await pending).structuredContent, expected);
+    const controller = new AbortController();
+    const cancelled = session.callTool("macuse_list", params, { signal: controller.signal });
+    await next();
+    controller.abort();
+    assert.partialDeepStrictEqual((await cancelled).structuredContent, expected);
+  },
+);
+
+nodeTest(
+  "linked browser list cancellation after a probe does not claim it never started",
+  { timeout: 5_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    for (const [reason, expectedCode, expectedMessage] of /** @type {const} */ ([
+      [new DOMException("stop", "AbortError"), undefined, "Browser list request cancelled."],
+      [new DOMException("deadline", "TimeoutError"), "timeout", "Browser list request timed out."],
+    ])) {
+      const { child, next } = await launch();
+      const session = new MacuseSession({ nativeClient });
+      const controller = new AbortController();
+      const pending = session.callTool(
+        "macuse_list",
+        { includeBrowserTabs: true, includeWindows: false, includeApps: false },
+        { signal: controller.signal },
+      );
+      assert.deepEqual((await next()).step, { type: "page_tabs" });
+      controller.abort(reason);
+      const result = await pending;
+      assert.equal(result.isError, true);
+      assert.equal(result.structuredContent.outcome, null);
+      assert.equal(result.structuredContent.dispatched, null);
+      assert.equal(result.structuredContent.error?.code, expectedCode);
+      assert.equal(result.structuredContent.error?.message, expectedMessage);
+      assert.doesNotMatch(JSON.stringify(result), /This operation was aborted|deadline|stop/u);
+      child.stdin.end();
+      await once(child, "exit");
+    }
   },
 );
 

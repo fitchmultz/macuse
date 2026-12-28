@@ -17,18 +17,36 @@ if (
 }
 
 const host = chrome.runtime.connect();
-/** @param {boolean} ready */
-const setConnection = (ready) => {
-  connection.textContent = ready ? "Connected" : "Not connected";
-  connection.classList.toggle("connected", ready);
-  setup.hidden = ready;
+/** @typedef {"connecting" | "connected" | "unavailable"} ConnectionStatus */
+/** @param {unknown} message @returns {ConnectionStatus} */
+const connectionStatus = (message) => {
+  if (typeof message === "object" && message !== null && "status" in message) {
+    const { status } = message;
+    if (status === "connecting" || status === "connected" || status === "unavailable") {
+      return status;
+    }
+  }
+  return "unavailable";
 };
-host.onMessage.addListener((/** @type {unknown} */ ready) => {
-  setConnection(ready === true);
+/** @param {ConnectionStatus} status */
+const setConnection = (status) => {
+  let text = "Not connected";
+  if (status === "connected") {
+    text = "Connected";
+  } else if (status === "connecting") {
+    text = "Connecting…";
+  }
+  connection.textContent = text;
+  connection.classList.toggle("connected", status === "connected");
+  setup.hidden = status !== "unavailable";
+};
+host.onMessage.addListener((/** @type {unknown} */ message) => {
+  setConnection(connectionStatus(message));
 });
 host.onDisconnect.addListener(() => {
-  setConnection(false);
+  setConnection("unavailable");
 });
+setConnection("connecting");
 
 let enabledVersion = 0;
 /** @type {ReturnType<typeof setTimeout> | undefined} */

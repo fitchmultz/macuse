@@ -1,7 +1,22 @@
 import AppKit
 
 private func hasTransientScanFailure(_ reasons: [TruncationReason]) -> Bool {
-  reasons.contains(.timeout) || reasons.contains(.axError)
+  reasons.contains(.timeout) || reasons.contains(.axError) || reasons.contains(.webContentNotReady)
+}
+
+private extension PendingObservation {
+  // Observe describes the whole window conservatively. A wait compares the same
+  // projection twice, so a repeatable limit still gives usable membership evidence.
+  func projectedDiff(from baseline: WindowSnapshot) -> (
+    added: [Object]?, removed: [Object]?, changed: [Object]
+  )? {
+    guard let diff = fields["diff"] as? Object, case .window(let current) = snapshot else { return nil }
+    let changed = diff["changed"] as? [Object] ?? []
+    if hasTransientScanFailure(current.truncatedReasons) { return (nil, nil, changed) }
+    let added = hasTransientScanFailure(baseline.truncatedReasons) ? nil : diff["added"] as? [Object]
+    let removed = current.truncated ? current.removed(from: baseline) : diff["removed"] as? [Object]
+    return (added, removed, changed)
+  }
 }
 
 struct ResolvedWaitBranch {
@@ -27,27 +42,18 @@ struct ResolvedWaitBranch {
         }
       }
     }
-    guard let diff = candidate.fields["diff"] as? Object else { return false }
+    guard let diff = candidate.projectedDiff(from: baseline) else { return false }
     func accepts(_ record: Object, oldRef: String?) -> Bool {
       (parsed.ref == nil || parsed.ref == oldRef)
         && (predicate.role == nil || predicate.role == record["role"] as? String)
     }
-    if let changed = diff["changed"] as? [Object] {
-      for change in changed {
-        if let element = change["element"] as? Object,
-          accepts(element, oldRef: change["beforeRef"] as? String) { return true }
-      }
+    for change in diff.changed {
+      if let element = change["element"] as? Object,
+        accepts(element, oldRef: change["beforeRef"] as? String) { return true }
     }
-    // Projection limits are repeatable; a failed scan can drop records without a UI change.
-    guard case .window(let current) = candidate.snapshot,
-      !hasTransientScanFailure(current.truncatedReasons)
-    else { return false }
     // Refs are local to a snapshot. A new element can reuse a removed element's ref.
-    if !hasTransientScanFailure(baseline.truncatedReasons), let added = diff["added"] as? [Object],
-      added.contains(where: { accepts($0, oldRef: nil) }) { return true }
-    guard diff["removalsUnknown"] as? Bool != true, let removed = diff["removed"] as? [Object]
-    else { return false }
-    return removed.contains { accepts($0, oldRef: $0["ref"] as? String) }
+    if diff.added?.contains(where: { accepts($0, oldRef: nil) }) == true { return true }
+    return diff.removed?.contains { accepts($0, oldRef: $0["ref"] as? String) } == true
   }
 }
 
@@ -202,6 +208,7 @@ func surfaceWaitProbe(
   _ scope: SurfaceScope, target: Object, branches: [ResolvedWaitBranch],
   deadline: ContinuousClock.Instant?,
   now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
+  readRefAttributes: @escaping (AXUIElement, [String]) -> AXBatch = AXBatch.init,
   scanSurface: (SurfaceScope, Object, ContinuousClock.Instant?) throws -> SurfaceObservation =
     scanSurface
 ) throws -> WaitProbe {
@@ -231,7 +238,8 @@ func surfaceWaitProbe(
       }
       if refWinner == nil {
         let match = try expected.evaluate(
-          branch.predicate, pidFilter: pidFilter, deadline: deadline, now: now)
+          branch.predicate, pidFilter: pidFilter, deadline: deadline, now: now,
+          readAttributes: readRefAttributes)
         let ok = match.satisfiesRef(branch.predicate)
         for reason in match.truncatedReasons { probe.recordTruncation(reason) }
         if let deadline, now() >= deadline {
@@ -567,6 +575,12 @@ struct WindowWaitState {
         }
         let childWin = selectParent && baseWindow == nil ? nil
           : try await resolve(target, childRole: childRole, matchingTitle: childTitle)
+        if let expected = state.expectedSnapshot, !state.isStep, let childWin,
+          !expected.pinsChild(childWin)
+        {
+          throw RPCError(
+            .targetChanged, "Snapshot window, document or process identity changed. Observe again.")
+        }
         // An app-only wait may uniquely identify a sheet among several documents.
         // Pin its parent for the next action using the same inventory, never the sheet.
         if state.isStep, kind == "window_present", !resolvedBase, let id = childWin?.parentWindowId {
@@ -800,6 +814,14 @@ struct WindowWaitState {
     // an OCR miss still needs its own fresh post-match observation.
     if let window = win.window, let pending = win.change {
       probe.postMatch = .change(window: window, pending: pending)
+      if state.isStep, let baseline = win.branch.baseline?.snapshot ?? initialSnapshot,
+        let diff = pending.projectedDiff(from: baseline)
+      {
+        probe.observation["diff"] = [
+          "added": nullable(diff.added?.count), "removed": nullable(diff.removed?.count),
+          "changed": diff.changed.count,
+        ] as Object
+      }
     } else if capture, win.ocrMatches != nil, let window = win.window, let page {
       probe.postMatch = .visual(window: window, page: page)
     } else if let window = win.window,
@@ -828,7 +850,7 @@ struct WindowWaitState {
     probe.observation["element"] = nullable(lastRefBlocking?.fields)
   }
   if let urlRes = cachedBrowserURL {
-    if state.isStep, !urlRes.timedOut {
+    if !urlRes.timedOut {
       probe.observation["url"] = nullable(urlRes.url)
       probe.observation["urlSource"] = urlRes.source
     }
@@ -1033,9 +1055,7 @@ struct WaitPlan {
         snapshots.pinnedSnapshot != nil || target["windowId"] != nil || target["pid"] != nil
           || target["app"] != nil
       else { throw RPCError(.invalidArgument, "OCR waits require a window target.") }
-      if batchTarget == nil { try snapshots.pinnedSnapshot?.validateExplicitTarget(target) }
     }
-    guard batchTarget != nil else { return }
     if let snapshot = snapshots.pinnedSnapshot {
       guard target["windowTitle"] == nil else {
         throw RPCError(.invalidArgument, "windowTitle cannot be combined with condition.snapshotId.")
@@ -1099,7 +1119,7 @@ private extension WaitProbe {
     }
     var result: Object = [:]
     for key in [
-      "scope", "changeCount", "url", "urlSource", "visitedCount", "truncated", "truncatedReasons",
+      "scope", "changeCount", "diff", "url", "urlSource", "visitedCount", "truncated", "truncatedReasons",
       "ocrMatchCount", "ocrMatch",
     ] {
       result[key] = preview(observation[key])
@@ -1115,14 +1135,6 @@ private extension WaitProbe {
       } else if observation[key] is NSNull {
         result[key] = NSNull()
       }
-    }
-    if case .change(_, let pending) = postMatch, let diff = pending.fields["diff"] as? Object {
-      var counts: Object = [:]
-      for key in ["added", "changed", "removed"] {
-        counts[key] = (diff[key] as? [Object])?.count
-      }
-      if diff["removalsUnknown"] as? Bool == true { counts["removed"] = NSNull() }
-      result["diff"] = counts
     }
     return result
   }
@@ -1233,7 +1245,7 @@ private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 
   var target = p
   if try plan.parsed.validateCaptureArgs(p) != nil { target["screenshot"] = true }
   let start = ContinuousClock.now
-  var state = WindowWaitState(expectedSnapshot: plan.parsed.containsOCR ? plan.snapshots.pinnedSnapshot : nil)
+  var state = WindowWaitState(expectedSnapshot: plan.snapshots.pinnedSnapshot)
   var probe = try await waitForMatch(
     plan, target: &target, state: &state, start: start, barrier: barrier,
     pasteboard: pasteboard, readOCR: readOCR, resolveWindow: resolveWindow)

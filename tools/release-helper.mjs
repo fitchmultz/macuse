@@ -45,7 +45,9 @@ async function submit() {
     throw new Error(`Developer ID Application identity for ${HELPER_TEAM_ID} not found.`);
   }
   await mkdir(root, { mode: 0o700 });
-  const { appPath, digest } = await buildFromSource(join(root, "build"), identity);
+  const { appPath, digest } = await buildFromSource(join(root, "build"), identity, undefined, {
+    timestamp: true,
+  });
   const apps = join(archive, "Products", "Applications");
   await mkdir(apps, { recursive: true });
   execFileSync("/usr/bin/ditto", [appPath, join(apps, appName)]);

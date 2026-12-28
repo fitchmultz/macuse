@@ -600,6 +600,8 @@ private extension SCShareableContent {
   screenRegion: CGRect? = nil
 ) async throws -> (ScreenshotRaster, Int) {
   let maxSize = try p.int("maxImageDimension", Screenshot.defaultMaxDimension)
+  let ocr = try CaptureRequest.requestsOCR(p)
+  let captureSize = ocr ? max(maxSize, Screenshot.defaultMaxDimension) : maxSize
   let cursor = try p.flag("showsCursor", showsCursor)
   let display: CGDirectDisplayID =
     try p["displayId"] == nil ? CGMainDisplayID() : p.integer("displayId")
@@ -611,7 +613,7 @@ private extension SCShareableContent {
   let raster = try await CaptureCompletion.capture { completion in
     Screenshot.resolveAndCapture(
       window: window, display: screenRegion == nil ? display : nil, screenRegion: screenRegion,
-      crop: crop, maxSize: maxSize, showsCursor: cursor, completion: completion)
+      crop: crop, maxSize: captureSize, showsCursor: cursor, completion: completion)
   }
   try Task.checkCancellation()
   return (raster, maxSize)

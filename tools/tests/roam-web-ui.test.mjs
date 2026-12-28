@@ -49,6 +49,8 @@ import { roamCodeRequester } from "../../roam/verification-code.ts";
 const offline = compile(SessionId).validate("offline");
 assert.ok(offline.ok);
 const session = offline.value;
+const longRecordingSummary =
+  "Previous workflow recording on macOS host studio-mac-office.fitch.local does not carry across to host laptop-travel.fitch.local.";
 
 /** @param {string} name @param {Args} [args] @param {Args} [result] @returns {Call} */
 function call(name, args = {}, result = {}) {
@@ -157,6 +159,22 @@ nodeTest("Roam distinguishes a refused step from a batch that never started", ()
   assert.equal(failure(call("macuse_act", {}, { dispatched: true, steps: [refused] })), "failed");
 });
 
+nodeTest("Roam never claims completion for failed, interrupted or cancelled Macuse batches", () => {
+  const args = { actions: [{ type: "click" }, { type: "type", value: "private" }] };
+  const result = {
+    completedCount: 1,
+    totalCount: 2,
+    steps: [{ status: "ok" }, { status: "failed", error: { code: "focus_required" } }],
+  };
+  for (const status of /** @type {const} */ (["error", "interrupted", "cancelled"])) {
+    const input = { ...call("macuse_act", args, result), status };
+    assert.equal(usePlainHeadline(input), true, status);
+    const parts = labelParts(input);
+    assert.deepEqual(parts, { kind: "macuse_act", object: "", count: 2 });
+    assert.equal(plainHeadline(parts.object, parts.kind, parts.count), "Run 2 Mac actions");
+  }
+});
+
 nodeTest("Roam limits action labels to context, never typed content or URL credentials", () => {
   const url = "https://example.com/orders?token=private";
   const actions = [
@@ -196,6 +214,34 @@ nodeTest("Roam limits action labels to context, never typed content or URL crede
     ],
   );
   assert.doesNotMatch(JSON.stringify(detail), /private/u);
+});
+
+nodeTest("Roam names Accessibility actions by their advertised action and control", () => {
+  const action = { type: "action", name: "AXIncrement", ref: { text: "Stepper" } };
+  assert.deepEqual(labels(call("macuse_act", { action })), [
+    "Performing AXIncrement on Stepper",
+    "Performed AXIncrement on Stepper",
+  ]);
+  assert.equal(
+    plainHeadline("AXIncrement on Stepper", "action", 1),
+    "Perform AXIncrement on Stepper",
+  );
+  assert.equal(
+    labels(call("macuse_act", { action: { type: "action", name: "AXIncrement" } }))[1],
+    "Performed AXIncrement",
+  );
+});
+
+nodeTest("Roam identifies pid targets and Safari page tabs before generic windows", () => {
+  assert.equal(detailOf(call("macuse_observe", { pid: 42 })).target, "PID 42");
+  assert.equal(labels(call("macuse_observe", { pid: 42 }))[1], "Observed PID 42");
+  for (const tab of [{ tabIndex: 2 }, { tabId: "tab-1" }]) {
+    assert.equal(
+      detailOf(call("macuse_act", { windowId: 5, ...tab, action: { type: "page_read" } })).target,
+      "Browser tab",
+    );
+  }
+  assert.equal(detailOf(call("macuse_act", { windowId: 5 })).target, "Window 5");
 });
 
 nodeTest("Roam only marks the current step active while the call is running and awake", () => {
@@ -302,6 +348,16 @@ nodeTest(
     );
     assert.equal(failure(call("macuse_act", {}, { outcome: "unknown" })), "unknown");
     assert.equal(failure(call("macuse_act", {}, { outcome: "not_dispatched" })), "notSent");
+    for (const toolName of ["macuse_observe", "macuse_wait"]) {
+      const failedCall = {
+        ...call(toolName, {}, { outcome: "not_dispatched", dispatched: false }),
+        status: /** @type {const} */ ("error"),
+      };
+      assert.equal(failure(failedCall), "failed", toolName);
+      const failedDetail = detailOf(failedCall);
+      assert.equal(failedDetail.reason, "failed", toolName);
+      assert.equal(failedDetail.notSent, false, toolName);
+    }
     assert.equal(
       failure(call("macuse_act", {}, { error: { code: "permission_denied" } })),
       "unavailable",
@@ -319,6 +375,100 @@ nodeTest(
     );
   },
 );
+
+nodeTest("Roam keeps long stored recording summaries sanitized and intact", () => {
+  assert.ok(longRecordingSummary.length > 96);
+  const detail = detailOf(
+    call(
+      "macuse_record_status",
+      {},
+      {
+        active: false,
+        stopReason: "disconnect",
+        summary: `\x1b[1m${longRecordingSummary.replace("host studio", "host\nstudio")}\x07`,
+      },
+    ),
+  );
+  assert.equal(detail.disconnected, true);
+  assert.equal(detail.summary, longRecordingSummary);
+  assert.equal(
+    detailOf(call("macuse_record_status", {}, { active: false, stopReason: "disconnect" })).summary,
+    "",
+  );
+});
+
+nodeTest("Roam classifies explicit structured failure codes", () => {
+  for (const [code, expected] of /** @type {const} */ ([
+    ["target_not_found", "targetNotFound"],
+    ["ambiguous_target", "ambiguousTarget"],
+    ["target_changed", "targetChanged"],
+    ["verification_failed", "verificationFailed"],
+    ["already_recording", "alreadyRecording"],
+    ["invalid_argument", "invalidArgument"],
+    ["session_detached", "sessionDetached"],
+  ])) {
+    const input = {
+      ...call("macuse_act", { action: { type: "click" } }, { error: { code } }),
+      status: /** @type {const} */ ("error"),
+    };
+    assert.equal(failure(input), expected, code);
+    assert.equal(detailOf(input).reason, expected, code);
+  }
+  assert.equal(
+    detailOf(
+      call("macuse_act", {}, { error: { code: "session_detached" }, outcome: "not_dispatched" }),
+    ).notSent,
+    true,
+  );
+});
+
+nodeTest("Roam uses neutral wording for failed observations and waits", () => {
+  const observed = {
+    ...call(
+      "macuse_observe",
+      { app: "Notes", saveImagePath: "/tmp/out.png" },
+      { error: { code: "target_not_found", message: "No matching running application." } },
+    ),
+    status: /** @type {const} */ ("error"),
+  };
+  const observedParts = labelParts(observed);
+  assert.equal(usePlainHeadline(observed), true);
+  assert.deepEqual(observedParts, { kind: "observe", object: "Notes", count: 1 });
+  assert.equal(plainHeadline("Notes", "observe", 1), "Observe Notes");
+  const waited = call(
+    "macuse_wait",
+    { condition: { kind: "ocr_present", text: "Done" }, saveImagePath: "/tmp/out.png" },
+    { matched: false },
+  );
+  assert.equal(usePlainHeadline(waited), true);
+  assert.equal(plainHeadline("“Done” to appear", "wait", 1), "Wait for “Done” to appear");
+  assert.equal(usePlainHeadline({ ...call("macuse_list"), status: "error" }), false);
+});
+
+nodeTest("Roam reports truncated action details without guessing outcomes", () => {
+  const settled = {
+    name: "macuse_act",
+    session,
+    status: /** @type {const} */ ("done"),
+    args: { kind: /** @type {const} */ ("cut"), text: '{"actions":[{"type":"click","ref":' },
+    toolCall: "tc-script/c1",
+    depth: 1,
+    subject: null,
+  };
+  assert.equal(usePlainHeadline(settled), false);
+  assert.deepEqual(labelParts(settled), { kind: "macuse_act", object: "", count: 0 });
+  const done = detailOf(settled);
+  assert.equal(done.truncatedActions, true);
+  assert.equal(done.facts, "Action details truncated");
+  assert.deepEqual(done.items, []);
+  assert.equal(done.reason, undefined);
+
+  const failed = { ...settled, status: /** @type {const} */ ("error") };
+  assert.equal(usePlainHeadline(failed), true);
+  assert.equal(plainHeadline("", "macuse_act", 0), "Run Mac actions");
+  assert.equal(detailOf(failed).reason, "failed");
+  assert.equal(detailOf(failed).facts, "Action details truncated");
+});
 
 nodeTest("Roam opens only confirmed screenshot paths and reads Macuse's text footer", () => {
   const path = "/tmp/Screen 1.png";
@@ -531,6 +681,27 @@ function promptScope(rows, signal, principal = { kind: "worker", session }) {
   return { context, watching: () => watching };
 }
 
+/**
+ * @param {() => Promise<unknown>} run
+ * @param {RegExp} reason
+ * @param {string} [secret]
+ */
+async function assertCodeUnavailable(run, reason, secret) {
+  await assert.rejects(run, (/** @type {unknown} */ error) => {
+    assert.ok(error instanceof Error);
+    assert.equal(Reflect.get(error, "code"), "code_entry_unavailable");
+    assert.match(error.message, reason);
+    assert.match(
+      error.message,
+      /Have the user enter the code directly on the verified site, never in chat\./u,
+    );
+    if (secret !== undefined) {
+      assert.equal(error.message.includes(secret), false);
+    }
+    return true;
+  });
+}
+
 nodeTest(
   "Roam private entry targets listed participants without expanding groups or prompting empty audiences",
   async () => {
@@ -562,17 +733,25 @@ nodeTest(
     assert.ok(request);
     const host = " \na\u0000uth.\u202eexample\u2069\t";
     assert.equal(await request(host, signal, scope.context), code);
-    for (kind of ["declined", "expired", "closed"]) {
-      assert.equal(await request(host, signal, scope.context), undefined);
+    for (const [nextKind, reason] of /** @type {const} */ ([
+      ["declined", /declined/u],
+      ["expired", /expired/u],
+      ["closed", /closed/u],
+    ])) {
+      kind = nextKind;
+      await assertCodeUnavailable(() => request(host, signal, scope.context), reason, code);
     }
     for (const empty of [
       promptScope([group, excluded]),
       promptScope([direct], signal, { kind: "person", session }),
     ]) {
-      await assert.rejects(() => request(host, signal, empty.context), /No directly shared/u);
+      await assertCodeUnavailable(
+        () => request(host, signal, empty.context),
+        /No directly shared/u,
+      );
       assert.equal(empty.watching(), 0);
     }
-    await assert.rejects(() => request(host, signal, undefined), /active worker context/u);
+    await assertCodeUnavailable(() => request(host, signal, undefined), /active worker context/u);
     assert.equal(calls, 4);
   },
 );
@@ -597,14 +776,43 @@ nodeTest("Roam private entry closes when either Macuse or the worker cancels", a
       },
     });
     assert.ok(request);
-    assert.equal(
-      await request(`${"x".repeat(1000)}.example.test`, macuse.signal, context),
-      undefined,
+    await assertCodeUnavailable(
+      () => request(`${"x".repeat(1000)}.example.test`, macuse.signal, context),
+      /closed/u,
     );
     assert.equal(worker.signal.aborted, cancelWorker);
     assert.equal(macuse.signal.aborted, !cancelWorker);
   }
 });
+
+/**
+ * @param {Record<string, unknown>} en
+ * @param {Record<string, unknown>} actCard
+ */
+function verifyFailureWords(en, actCard) {
+  const description = actCard.description;
+  const cardFailure = actCard.failure;
+  assert.ok(hostFunction(description) && hostFunction(cardFailure));
+  for (const [code, failureKey, recoveryKey] of /** @type {const} */ ([
+    ["target_not_found", "targetNotFound", "recoverTargetNotFound"],
+    ["ambiguous_target", "ambiguousTarget", "recoverAmbiguousTarget"],
+    ["target_changed", "targetChanged", "recoverTargetChanged"],
+    ["verification_failed", "verificationFailed", "recoverVerificationFailed"],
+    ["already_recording", "alreadyRecording", "recoverAlreadyRecording"],
+    ["invalid_argument", "invalidArgument", "recoverInvalidArgument"],
+    ["session_detached", "sessionDetached", "recoverSessionDetached"],
+  ])) {
+    const input = {
+      ...call("macuse_act", { action: { type: "click" } }, { error: { code } }),
+      status: "error",
+    };
+    assert.equal(record(description(input)).key, recoveryKey, code);
+    assert.equal(record(cardFailure(input)).key, failureKey, code);
+    assert.equal(typeof en[failureKey], "string", failureKey);
+    assert.equal(typeof en[recoveryKey], "string", recoveryKey);
+  }
+  assert.equal(en.recoverSessionDetached, "Check the Mac again before acting.");
+}
 
 /**
  * @param {string} root
@@ -722,6 +930,29 @@ async function verifyWeb(root, evaluate, built, plugin) {
     ).key,
     "recoverStaleSnapshot",
   );
+  verifyFailureWords(en, actCard);
+
+  const recordCard = record(cardByTool.get("macuse_record_status"));
+  assert.ok(hostFunction(recordCard.description));
+  const summaryCall = call(
+    "macuse_record_status",
+    {},
+    {
+      active: false,
+      stopReason: "disconnect",
+      summary: `\x1b[1m${longRecordingSummary}\x07`,
+    },
+  );
+  assert.equal(recordCard.description(summaryCall), longRecordingSummary);
+  assert.equal(
+    record(
+      recordCard.description(
+        call("macuse_record_status", {}, { active: false, stopReason: "disconnect" }),
+      ),
+    ).key,
+    "disconnected",
+  );
+  assert.equal(en.disconnected, "Recording ended.");
 
   // Render components via react-dom/server with lightweight web stubs to verify DOM structure and icons.
   /** @param {string} name */
@@ -732,6 +963,13 @@ async function verifyWeb(root, evaluate, built, plugin) {
     /** @param {Record<string, unknown>} props */
     (props) =>
       createElement(tag, { className: props.className, role: props.role }, props.children);
+  /** @param {Record<string, unknown>} props */
+  const stackStub = (props) =>
+    createElement(
+      "div",
+      { className: props.className, role: props.role, "data-gap": props.gap },
+      props.children,
+    );
   const renderPackages = {
     ...realHostPackages,
     "@earendil-works/elanor-react": {
@@ -741,7 +979,7 @@ async function verifyWeb(root, evaluate, built, plugin) {
         Title: boxStub("span"),
         Description: boxStub("span"),
       },
-      Stack: boxStub("div"),
+      Stack: stackStub,
       Text: boxStub("span"),
     },
     "@earendil-works/pi-roam/v1/web": {
@@ -802,6 +1040,9 @@ async function verifyWeb(root, evaluate, built, plugin) {
   const ArtifactCard = renderedCards.get("macuse_wait")?.item;
   const ActDetail = renderedCards.get("macuse_act")?.detail;
   assert.ok(hostFunction(ArtifactCard) && hostFunction(ActDetail));
+  /** @param {unknown} input */
+  const artifactHtml = (input) =>
+    String(renderToStaticMarkup(createElement(ArtifactCard, { call: input })));
 
   // MacuseArtifactCard never returns null on wait timeout / window_absent / window_closed / stripped script.
   const timeoutHtml = String(
@@ -821,6 +1062,10 @@ async function verifyWeb(root, evaluate, built, plugin) {
   );
   assert.match(timeoutHtml, /data-icon="computer"/u);
   assert.match(timeoutHtml, /Timed out · Notes/u);
+  assert.match(timeoutHtml, /Wait for “Done” to appear/u);
+  assert.doesNotMatch(timeoutHtml, /Waited for/u);
+  assert.match(timeoutHtml, /The wait ended before the condition was met\./u);
+  assert.match(timeoutHtml, /data-gap="small"/u);
 
   const closedHtml = String(
     renderToStaticMarkup(
@@ -835,6 +1080,55 @@ async function verifyWeb(root, evaluate, built, plugin) {
   );
   assert.match(closedHtml, /data-icon="computer"/u);
   assert.match(closedHtml, /Window closed/u);
+
+  const nonImageFocusHtml = artifactHtml(
+    call(
+      "macuse_act",
+      { action: { type: "click", ref: { text: "Save" } }, saveImagePath: "/tmp/out.png" },
+      { userFocusChanged: true },
+    ),
+  );
+  assert.match(nonImageFocusHtml, /data-icon="computer"/u);
+  assert.match(nonImageFocusHtml, /Focus moved on the Mac\./u);
+  assert.match(nonImageFocusHtml, /data-gap="small"/u);
+
+  const failedObserveHtml = artifactHtml({
+    ...call(
+      "macuse_observe",
+      { app: "Notes", saveImagePath: "/tmp/out.png" },
+      {
+        error: { code: "target_not_found", message: "No matching running application." },
+        outcome: "not_dispatched",
+        dispatched: false,
+      },
+    ),
+    status: "error",
+  });
+  assert.match(failedObserveHtml, /Observe Notes/u);
+  assert.doesNotMatch(failedObserveHtml, /Observed Notes/u);
+  assert.match(failedObserveHtml, /Find the target again before continuing\./u);
+  assert.doesNotMatch(failedObserveHtml, /Macuse didn’t send the action\./u);
+
+  const unmappedObserveHtml = artifactHtml({
+    ...call(
+      "macuse_observe",
+      { scope: "menubar", saveImagePath: "/tmp/out.png" },
+      { outcome: "not_dispatched", dispatched: false },
+    ),
+    status: "error",
+  });
+  assert.doesNotMatch(unmappedObserveHtml, /Macuse didn’t send the action\./u);
+
+  const nonImageRefusedHtml = artifactHtml({
+    ...call(
+      "macuse_act",
+      { action: { type: "click", ref: { text: "Save" } }, saveImagePath: "/tmp/out.png" },
+      { error: { code: "focus_required" }, outcome: "not_dispatched", dispatched: false },
+    ),
+    status: "error",
+  });
+  assert.match(nonImageRefusedHtml, /This action needs the app in the foreground\./u);
+  assert.match(nonImageRefusedHtml, /Macuse didn’t send the action\./u);
 
   const extension = createMacuseDurableExtensionWithPrimitives(roamWorker, {
     host: "roam",
@@ -928,6 +1222,12 @@ async function verifyWeb(root, evaluate, built, plugin) {
   assert.match(detailHtml, /data-icon="check"/u);
   assert.match(detailHtml, /data-icon="error"/u);
   assert.match(detailHtml, /data-icon="warning"/u);
+  assert.match(detailHtml, /Failed: Type text/u);
+  assert.doesNotMatch(detailHtml, /Failed: Typing text|Failed: Typed text/u);
+  assert.match(detailHtml, /Not confirmed: Press a control/u);
+  assert.doesNotMatch(detailHtml, /Not confirmed: Pressing|Not confirmed: Pressed/u);
+  assert.doesNotMatch(detailHtml, /data-gap="xSmall"/u);
+  assert.match(detailHtml, /data-gap="small"/u);
 
   // Muted step check for notRun step (refused before dispatch).
   const notRunHtml = String(
@@ -947,8 +1247,24 @@ async function verifyWeb(root, evaluate, built, plugin) {
       }),
     ),
   );
-  assert.match(notRunHtml, /Not run/u);
+  assert.match(notRunHtml, /Not run: Click Save/u);
+  assert.doesNotMatch(notRunHtml, /Clicking Save|Clicked Save/u);
   assert.match(notRunHtml, /muted/u);
+
+  const running = {
+    ...call(
+      "macuse_act",
+      { actions: [{ type: "click" }, { type: "press" }, { type: "type" }] },
+      { steps: [{ status: "ok" }] },
+    ),
+    status: "running",
+    toolCall: "tc-3",
+    output: "",
+    diagnostics: [],
+  };
+  const runningHtml = String(renderToStaticMarkup(createElement(ActDetail, { call: running })));
+  assert.match(runningHtml, /2\. Pressing a control/u);
+  assert.doesNotMatch(runningHtml, /2\. Pressed a control/u);
 }
 
 /**
@@ -1253,6 +1569,14 @@ async function verifyRoam(modules) {
       assert.match(text, /max-inline-size:100%/u);
       assert.doesNotMatch(text, /padding-inline:var\(--semantic-dimension-space-gap-x-small\)/u);
       assert.match(text, /overflow-wrap:anywhere/u);
+      assert.match(text, /padding:var\(--semantic-dimension-space-padding-(?:small|medium)\)/u);
+      assert.doesNotMatch(text, /padding:var\(--semantic-dimension-space-gap-small\)/u);
+      assert.match(text, /@media\s*\(forced-colors:\s*active\)/u);
+      assert.match(
+        text,
+        /border:var\(--semantic-dimension-border-width-default\)\s+solid\s+CanvasText/u,
+      );
+      assert.doesNotMatch(text, /width\s*<\s*48rem/u);
       await verifyWeb(root, evaluateFacet, built, plugin);
     }
   }

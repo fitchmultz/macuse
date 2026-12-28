@@ -22,6 +22,8 @@ export type ToolSpec = {
   };
 };
 export function isGlobalAction(step: Record<string, unknown>): boolean;
+export const pointerActions: ReadonlySet<string>;
+export const textMatchModes: ReadonlySet<string>;
 export const focusGuidance: string;
 export const observeOptionProperties: Readonly<Record<string, JsonSchema>>;
 export const primaryTools: readonly ToolSpec[];

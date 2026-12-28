@@ -90,6 +90,29 @@ import os
   }
 }
 
+func pasteboardBackup(_ pb: NSPasteboard) throws -> [NSPasteboardItem] {
+  guard let existingItems = pb.pasteboardItems else {
+    throw RPCError(.actionFailed, "Cannot retrieve existing clipboard items for restoration.")
+  }
+  return try existingItems.compactMap { item in
+    guard !item.types.isEmpty else { return nil }
+    let copy = NSPasteboardItem()
+    for type in item.types {
+      // Promised representations may have no materialized data (Finder, Photos).
+      guard let data = item.data(forType: type) else { continue }
+      guard copy.setData(data, forType: type) else {
+        throw RPCError(.actionFailed, "Cannot preserve pasteboard type \(type.rawValue).")
+      }
+    }
+    guard !copy.types.isEmpty else {
+      throw RPCError(
+        .actionFailed,
+        "Cannot preserve the clipboard because an item only offers promised data (for example from Finder or Photos). Copy the content again or set preserveClipboard: false.")
+    }
+    return copy
+  }
+}
+
 func localPath(_ path: String, cwd: String? = nil) throws -> URL {
   let expanded = (path as NSString).expandingTildeInPath
   guard !expanded.isEmpty, !expanded.utf8.contains(0) else {

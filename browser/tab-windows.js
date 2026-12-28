@@ -78,6 +78,11 @@ function tabsIn(windowId) {
   return chrome.tabs.query({ windowId });
 }
 
+/** @param {unknown} error @returns {boolean} */
+function isMissingWindow(error) {
+  return error instanceof Error && /No window with id/iu.test(error.message);
+}
+
 /** @param {chrome.tabs.Tab[]} tabs @param {number} tabId */
 function dedicated(tabs, tabId) {
   return tabs.length === 1 && tabs[0]?.id === tabId && tabs[0].active;
@@ -108,7 +113,12 @@ export async function openWindowId() {
     return window.id;
   }
   // If the original window closed, there is no return path left to preserve.
-  const original = await tabsIn(home.windowId).catch(() => []);
+  const original = await tabsIn(home.windowId).catch((/** @type {unknown} */ error) => {
+    if (isMissingWindow(error)) {
+      return [];
+    }
+    throw error;
+  });
   return original.length > 0 ? home.windowId : window.id;
 }
 
@@ -157,6 +167,19 @@ async function rollbackDetach(tabId, tab, selected) {
   return uncertain(unconfirmed);
 }
 
+/** @param {number} tabId @param {number} windowId */
+export async function inDedicatedWindow(tabId, windowId) {
+  try {
+    const home = await homeFor(tabId);
+    if (home?.shown?.windowId !== windowId) {
+      return false;
+    }
+    return dedicated(await tabsIn(windowId), tabId);
+  } catch {
+    return false;
+  }
+}
+
 /** @param {number} tabId @param {chrome.tabs.Tab} tab @param {number} selected @param {Bounds | undefined} bounds */
 async function detach(tabId, tab, selected, bounds) {
   try {
@@ -183,11 +206,35 @@ async function detach(tabId, tab, selected, bounds) {
 }
 
 /** @param {number} tabId @param {Home} home */
-async function putBack(tabId, { windowId, shown }) {
+async function putBack(tabId, home) {
+  const { windowId, shown } = home;
   if (!shown) {
     return blocked("Use page_show before returning this tab.");
   }
-  const [destination, source] = await Promise.all([tabsIn(windowId), tabsIn(shown.windowId)]);
+  const current = await chrome.tabs.get(tabId);
+  if (current.windowId === windowId) {
+    await saveHome(tabId, { windowId });
+    return { browserWindowId: windowId, verified: true, dispatched: false };
+  }
+  if (current.windowId !== shown.windowId) {
+    return blocked("The tab left its original window.");
+  }
+  const [destination, source] = await Promise.all([
+    tabsIn(windowId).catch((/** @type {unknown} */ error) => {
+      if (isMissingWindow(error)) {
+        return [];
+      }
+      throw error;
+    }),
+    tabsIn(shown.windowId),
+  ]);
+  if (destination.length === 0) {
+    await saveHome(tabId, { windowId: shown.windowId });
+    return blocked(
+      "The original window closed. The tab remains in its dedicated window.",
+      "target_not_found",
+    );
+  }
   if (!dedicated(source, tabId)) {
     return blocked("The dedicated window or its tabs changed.");
   }
@@ -269,12 +316,19 @@ async function sample(tabId) {
 }
 
 /** @typedef {Awaited<ReturnType<typeof sample>>} FocusSample */
-/** @typedef {{activatedTabs:Set<number>, childTabs:Set<number>, focusedWindows:Set<number>}} FocusEvents */
+/** @typedef {{activatedTabs:Map<number, number | undefined>, childTabs:Set<number>, focusedWindows:Set<number>}} FocusEvents */
 
 /** @param {FocusSample} before @param {FocusSample} after @param {Set<number>} focusedWindows */
 function focusedAway(before, after, focusedWindows) {
+  if (
+    before.windowId === undefined ||
+    before.focusedWindowId === undefined ||
+    before.focusedWindowId !== before.windowId
+  ) {
+    return false;
+  }
   const elsewhere = (/** @type {number} */ id) =>
-    id !== chrome.windows.WINDOW_ID_NONE && id !== before.windowId && id !== before.focusedWindowId;
+    id !== chrome.windows.WINDOW_ID_NONE && id !== before.windowId;
   return (
     [...focusedWindows].some(elsewhere) ||
     (after.focusedWindowId !== undefined && elsewhere(after.focusedWindowId))
@@ -293,7 +347,13 @@ function tabFocusChanged(before, after, targetTabId, events) {
     return true;
   }
   if (before.activeTabIds?.has(targetTabId) === true) {
-    if (focusedAway(before, after, events.focusedWindows)) {
+    const targetWindow = before.windowId;
+    const deactivated =
+      targetWindow !== undefined &&
+      [...events.activatedTabs].some(
+        ([tabId, windowId]) => tabId !== targetTabId && windowId === targetWindow,
+      );
+    if (deactivated || focusedAway(before, after, events.focusedWindows)) {
       return true;
     }
     return after.activeTabIds === undefined ? null : !after.activeTabIds.has(targetTabId);
@@ -336,22 +396,22 @@ function windowFocusChanged(before, after, targetWindowId, focusedWindows) {
 // never produces false browserTabChanged or browserFocusChanged reports.
 /** @param {() => Promise<Record<string, unknown>>} act @param {number | undefined} knownTabId */
 export async function observeFocus(act, knownTabId) {
-  /** @type {Set<number>} */
-  const activatedTabs = new Set();
+  /** @type {Map<number, number | undefined>} */
+  const activatedTabs = new Map();
   /** @type {Set<number>} */
   const childTabs = new Set();
   /** @type {Set<number>} */
   const focusedWindows = new Set();
   /** @param {chrome.tabs.OnActivatedInfo} info */
   const onTab = (info) => {
-    activatedTabs.add(info.tabId);
+    activatedTabs.set(info.tabId, info.windowId);
   };
   /** @param {chrome.tabs.Tab} tab */
   const onCreated = (tab) => {
     if (tab.id !== undefined && knownTabId !== undefined && tab.openerTabId === knownTabId) {
       childTabs.add(tab.id);
       if (tab.active) {
-        activatedTabs.add(tab.id);
+        activatedTabs.set(tab.id, tab.windowId);
       }
     }
   };

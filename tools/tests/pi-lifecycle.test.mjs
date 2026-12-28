@@ -1074,8 +1074,8 @@ nodeTest(
       const read = async () => (await runCommand(f, statusCommand))[0]?.text ?? "";
       assert.equal(
         await read(),
-        "Macuse Helper: disconnected · Active requests: 0",
-        "A refused call still creates an owned, unstarted session",
+        "Macuse is idle. Pi connects to Macuse Helper on first use.",
+        "A refused call keeps the owned session idle",
       );
       return read;
     };
@@ -1165,7 +1165,7 @@ nodeTest(
     );
     assert.equal(
       (await runCommand(f, statusCommand))[0]?.text,
-      "Macuse Helper: disconnected · Active requests: 0",
+      "Macuse is idle. Pi connects to Macuse Helper on first use.",
     );
     const resetNotices = await runCommand(f, resetCommand);
     assert.equal(resetNotices.length, 1);
@@ -1178,7 +1178,7 @@ nodeTest(
     assert.doesNotMatch(firstNotice.text, /[{}]/);
     assert.equal(
       (await runCommand(f, statusCommand))[0]?.text,
-      "Macuse Helper: disconnected · Active requests: 0",
+      "Macuse is idle. Pi connects to Macuse Helper on first use.",
       "reset without restart must not launch MacuseHelper.app when idle",
     );
     assert.deepEqual(f.errors, []);

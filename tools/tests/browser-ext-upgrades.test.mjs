@@ -404,6 +404,39 @@ nodeTest(
     assert.equal(create.mock.callCount(), 1);
     assert.deepEqual([...fx.session.values()], [{ windowId: 1, shown: { windowId: 4, index: 1 } }]);
 
+    // page_close refuses the selected tab even in its dedicated window and points to page_return.
+    const removeTab = t.mock.fn(async () => undefined);
+    Object.assign(fx.tabs, { remove: removeTab });
+    const closeSelected = await workerReply(fx, "9", { type: "page_close" });
+    assert.partialDeepStrictEqual(closeSelected, {
+      dispatched: false,
+      error: { code: "focus_required" },
+    });
+    assert.match(JSON.stringify(closeSelected), /page_return/u);
+    assert.equal(removeTab.mock.callCount(), 0);
+
+    const closed = await loadWorkerFixture("return-closed-original", { session: fx.session });
+    closed.windowsState.list = [{ id: 4, focused: false }];
+    closed.tabMap.delete(5);
+    closed.tabMap.delete(8);
+    closed.tabMap.set(9, { ...tab, windowId: 4, index: 0, active: true });
+    const closedOriginal = await workerReply(closed, "9", back);
+    assert.partialDeepStrictEqual(closedOriginal, {
+      dispatched: false,
+      error: { code: "target_not_found" },
+    });
+    assert.match(JSON.stringify(closedOriginal), /original window closed/iu);
+    assert.deepEqual([...closed.session.values()], [{ windowId: 4 }]);
+    closed.tabs.create = async (props) => {
+      const created = { id: 12, index: 1, ...props };
+      closed.tabMap.set(12, created);
+      return created;
+    };
+    closed.windows.getLastFocused = async () => ({ id: 4 });
+    closed.setScriptImpl(() => [{ documentId: "after-close", result: { state: "complete" } }]);
+    assert.partialDeepStrictEqual(await workerReply(closed, undefined, open), { tabId: "12" });
+    assert.partialDeepStrictEqual(closed.tabMap.get(12), { windowId: 4, active: false });
+
     const resumed = await loadWorkerFixture("return-tab", { session: fx.session });
     resumed.windowsState.list = [{ id: 4, focused: true }];
     const dedicated = { ...tab, windowId: 4, index: 0, active: true };
@@ -420,7 +453,6 @@ nodeTest(
     resumed.tabMap.delete(11);
     resumed.tabMap.delete(5);
     resumed.tabMap.delete(8);
-    assert.partialDeepStrictEqual(await workerReply(resumed, "9", back), unchanged);
     assert.equal(move.mock.callCount(), 0);
 
     const lastFocused = t.mock.fn(async () => ({ id: 4, tabs: [dedicated] }));
@@ -1579,7 +1611,15 @@ function createDomFixture() {
     }
     class ShadowRoot extends Node {
       constructor(host) { super(); this.host = host; this.children = []; this.ownerDocument = host.ownerDocument; }
-      append(el) { el.parentElement = null; el._root = this; el.ownerDocument = this.ownerDocument; this.children.push(el); this.childNodes.push(el); }
+      append(...nodes) {
+        for (const el of nodes) {
+          el.parentElement = null;
+          el._root = this;
+          el.ownerDocument = this.ownerDocument;
+          if (el instanceof Element) this.children.push(el);
+          this.childNodes.push(el);
+        }
+      }
       querySelectorAll(css) { return matchAll(this.children, css); }
       getElementById(id) { return walk(this.children).find((el) => el.attrs.id === id) ?? null; }
     }
@@ -1591,7 +1631,7 @@ function createDomFixture() {
         this.attrs = { ...attrs };
         this.children = [];
         this.shadowRoot = null;
-        this.style = { display: "", visibility: "" };
+        this.style = { display: "", visibility: "", whiteSpace: "", overflowX: "", overflowY: "" };
         this.listeners = new Map();
         this.events = [];
         this.scrollTop = 0;
@@ -1711,8 +1751,17 @@ function createDomFixture() {
     }
     class HTMLIFrameElement extends HTMLElement {
       constructor(attrs = {}) { super("iframe", attrs); this.contentDocument = null; }
+      get title() { return this.attrs.title ?? ""; }
+      get name() { return this.attrs.name ?? ""; }
+      get src() { return this.attrs.src ?? ""; }
     }
-    class HTMLAnchorElement extends HTMLElement {}
+    class HTMLSlotElement extends HTMLElement {
+      constructor(attrs = {}) { super("slot", attrs); this._assigned = []; }
+      assignedNodes() { return this._assigned; }
+    }
+    class HTMLAnchorElement extends HTMLElement {
+      constructor(attrs = {}) { super("a", attrs); this.href = attrs.href ?? ""; }
+    }
     class HTMLAreaElement extends HTMLElement {}
     class HTMLImageElement extends HTMLElement {}
     class SVGAElement extends SVGElement {}
@@ -1805,6 +1854,7 @@ function createDomFixture() {
     globalThis.HTMLButtonElement = HTMLButtonElement;
     globalThis.HTMLLabelElement = HTMLLabelElement;
     globalThis.HTMLIFrameElement = HTMLIFrameElement;
+    globalThis.HTMLSlotElement = HTMLSlotElement;
     globalThis.HTMLAnchorElement = HTMLAnchorElement;
     globalThis.HTMLAreaElement = HTMLAreaElement;
     globalThis.HTMLImageElement = HTMLImageElement;
@@ -1815,10 +1865,26 @@ function createDomFixture() {
     globalThis.location = new URL(doc.URL);
     globalThis.origin = location.origin;
     globalThis.isSecureContext = true;
-    globalThis.getComputedStyle = (el) => ({ display: el.style.display || "block", visibility: el.style.visibility || "visible" });
+    const computedVisibility = (el) => {
+      let cur = el;
+      while (cur) {
+        if (cur.style?.visibility) return cur.style.visibility;
+        const root = cur.getRootNode?.();
+        cur = cur.parentElement ?? (root instanceof ShadowRoot ? root.host : null);
+      }
+      return "visible";
+    };
+    globalThis.getComputedStyle = (el) => ({
+      display: el.style.display || "block",
+      visibility: computedVisibility(el),
+      whiteSpace: el.style.whiteSpace || "",
+      overflowX: el.style.overflowX || "visible",
+      overflowY: el.style.overflowY || "visible",
+    });
     globalThis.atob = (b64) => Buffer.from(b64, "base64").toString("binary");
+    globalThis.CSS = { escape: (value) => String(value).replace(/[^a-zA-Z0-9_-]/gu, (c) => "\\\\" + c) };
     doc.defaultView = globalThis;
-    globalThis.mk = { Element, HTMLElement, SVGElement, HTMLInputElement, HTMLSelectElement, HTMLOptionElement, HTMLButtonElement, HTMLLabelElement, Text };
+    globalThis.mk = { Element, HTMLElement, SVGElement, HTMLInputElement, HTMLSelectElement, HTMLOptionElement, HTMLButtonElement, HTMLLabelElement, HTMLIFrameElement, HTMLSlotElement, Text };
   `;
   const ctx = createContext({
     Buffer,
@@ -2367,6 +2433,7 @@ nodeTest(
       btn.textContent = "Go";
       const scrollBox = new mk.HTMLElement("div");
       scrollBox.attrs.id = "box";
+      scrollBox.style.overflowY = "auto";
       scrollBox.scrollHeight = 500;
       scrollBox.clientHeight = 100;
       const plain = new mk.HTMLElement("section");
@@ -2876,5 +2943,649 @@ nodeTest(
       dispatched: false,
       error: { code: "target_not_found" },
     });
+  },
+);
+
+nodeTest("page frames ignore hidden matches and expose unique usable selectors", () => {
+  const { ctx, run } = createDomFixture();
+  const panel = createDomFixture();
+  const hidden = createDomFixture();
+  ctx.panelDoc = /** @type {unknown} */ (panel.ctx.document);
+  ctx.hiddenDoc = /** @type {unknown} */ (hidden.ctx.document);
+  runInContext(
+    `
+    const save = new HTMLButtonElement({ id: "save" });
+    document.body.append(save);
+    globalThis.saveButton = save;
+    `,
+    panel.ctx,
+  );
+  runInContext(
+    `
+    const tracked = new HTMLButtonElement({ id: "tracked" });
+    document.body.append(tracked);
+    globalThis.trackedButton = tracked;
+    `,
+    hidden.ctx,
+  );
+  runInContext(
+    `
+    const tracker = new mk.HTMLIFrameElement({ id: "panel", name: "editor", src: "https://tracker.test/" });
+    tracker.style.display = "none";
+    tracker.contentDocument = hiddenDoc;
+    const visiblePanel = new mk.HTMLIFrameElement({ id: "panel", name: "editor", src: "https://panel.test/" });
+    visiblePanel.contentDocument = panelDoc;
+    const shadowHost = new mk.HTMLElement("x-host");
+    const shadowRoot = shadowHost.attachShadow();
+    const shadowFrame = new mk.HTMLIFrameElement({ name: "editor", src: "https://panel.test/", title: "Shadow" });
+    shadowFrame.contentDocument = hiddenDoc;
+    shadowRoot.append(shadowFrame);
+    const clash = new mk.HTMLIFrameElement({ id: "clash" });
+    clash.contentDocument = hiddenDoc;
+    const clashText = new mk.HTMLElement("div");
+    clashText.attrs.id = "clash";
+    const embed = new mk.HTMLIFrameElement({ src: "https://embed.test/view?a=1" });
+    embed.contentDocument = hiddenDoc;
+    document.body.append(tracker, visiblePanel, shadowHost, clash, clashText, embed);
+    `,
+    ctx,
+  );
+
+  // A hidden tracking iframe matching the frame selector is ignored for waits, clicks and navigability.
+  const hiddenSelector = 'iframe[src="https://tracker.test/"]';
+  assert.deepEqual(
+    run({ type: "page_wait", frame: [hiddenSelector], target: { css: "#tracked" } }),
+    {
+      matched: false,
+    },
+  );
+  const hiddenClick = run({
+    type: "page_click",
+    frame: [hiddenSelector],
+    target: { css: "#tracked" },
+  });
+  assert.partialDeepStrictEqual(hiddenClick, {
+    dispatched: false,
+    error: { code: "target_not_found" },
+  });
+  assert.match(JSON.stringify(hiddenClick), /1 hidden match found/u);
+
+  // A duplicate hidden id does not make the visible frame ambiguous.
+  const clicked = run({ type: "page_click", frame: ["#panel"], target: { css: "#save" } });
+  assert.equal(clicked.dispatched, true);
+  assert.equal(panel.evalJson("saveButton.clicked"), 1);
+  assert.equal(hidden.evalJson("trackedButton.clicked"), 0);
+  assert.equal(
+    run({ type: "page_wait", frame: ["#panel"], target: { css: "#save" } }).matched,
+    true,
+  );
+
+  const read = run({ type: "page_read", format: "frames" });
+  assert.equal(read.total, 4);
+  assert.ok(isUnknownArray(read.items));
+  const items = read.items.filter(isObject);
+  const panelItem = items.find((item) => item.id === "panel");
+  assert.ok(panelItem);
+  assert.equal(panelItem.selector, "#panel");
+  const shadowItem = items.find((item) => item.title === "Shadow");
+  assert.ok(shadowItem);
+  assert.equal(shadowItem.selector, 'iframe[title="Shadow"]');
+  assert.equal(shadowItem.id, undefined);
+  const embedItem = items.find((item) => item.src === "https://embed.test/view?a=1");
+  assert.ok(embedItem);
+  assert.equal(embedItem.selector, 'iframe[src="https://embed.test/view?a=1"]');
+  const clashItem = items.find((item) => item.id === "clash");
+  assert.ok(clashItem);
+  assert.equal(clashItem.selector, "iframe#clash");
+  assert.equal(
+    run({
+      type: "page_wait",
+      frame: ["iframe#clash"],
+      target: { css: "#tracked" },
+    }).matched,
+    true,
+  );
+});
+
+nodeTest("page_press handles implicit submission and Space activation", () => {
+  const { ctx, run, evalJson } = createDomFixture();
+  runInContext(
+    `
+    const form = new mk.HTMLElement("form");
+    form.requested = 0;
+    form.requestSubmit = () => { form.requested += 1; };
+    const text = new mk.HTMLInputElement({ id: "text" });
+    const submit = new mk.HTMLButtonElement({ id: "submit", type: "submit" });
+    text.form = submit.form = form;
+    form.append(text, submit);
+
+    const disabled = new mk.HTMLElement("form");
+    disabled.requested = 0;
+    disabled.requestSubmit = () => { disabled.requested += 1; };
+    const disabledText = new mk.HTMLInputElement({ id: "disabled-text" });
+    const disabledSubmit = new mk.HTMLButtonElement({ id: "disabled-submit", type: "submit" });
+    disabledSubmit.attrs.disabled = "";
+    disabledText.form = disabledSubmit.form = disabled;
+    disabled.append(disabledText, disabledSubmit);
+
+    const guarded = new mk.HTMLElement("form");
+    const guardedText = new mk.HTMLInputElement({ id: "guarded-text" });
+    const guardedSubmit = new mk.HTMLButtonElement({ id: "guarded-submit", type: "submit" });
+    guardedSubmit.attrs.formtarget = "_blank";
+    guardedText.form = guardedSubmit.form = guarded;
+    guarded.append(guardedText, guardedSubmit);
+
+    const nonText = new mk.HTMLElement("form");
+    nonText.requested = 0;
+    nonText.requestSubmit = () => { nonText.requested += 1; };
+    const nonTextSubmit = new mk.HTMLButtonElement({ id: "non-text-submit", type: "submit" });
+    nonTextSubmit.form = nonText;
+    nonText.append(nonTextSubmit);
+    for (const type of ["radio", "checkbox", "date", "range", "time"]) {
+      const input = new mk.HTMLInputElement({ id: "type-" + type, type });
+      input.form = nonText;
+      nonText.append(input);
+    }
+
+    const mixed = new mk.HTMLElement("form");
+    mixed.requested = 0;
+    mixed.requestSubmit = (...args) => { mixed.requested += 1; mixed.args = args; };
+    const mixedText = new mk.HTMLInputElement({ id: "mixed-text" });
+    const mixedDate = new mk.HTMLInputElement({ id: "mixed-date", type: "date" });
+    mixedText.form = mixedDate.form = mixed;
+    mixed.append(mixedText, mixedDate);
+
+    const blocked = new mk.HTMLElement("form");
+    blocked.requested = 0;
+    blocked.requestSubmit = () => { blocked.requested += 1; };
+    const blockedA = new mk.HTMLInputElement({ id: "blocked-a" });
+    const blockedB = new mk.HTMLInputElement({ id: "blocked-b" });
+    blockedA.form = blockedB.form = blocked;
+    blocked.append(blockedA, blockedB);
+
+    const imageForm = new mk.HTMLElement("form");
+    const imageText = new mk.HTMLInputElement({ id: "image-text" });
+    const imageSubmit = new mk.HTMLInputElement({ id: "image-submit", type: "image" });
+    imageText.form = imageSubmit.form = imageForm;
+    imageForm.append(imageText, imageSubmit);
+
+    const spaceButton = new mk.HTMLButtonElement({ id: "space-button", type: "button" });
+    const spaceImage = new mk.HTMLInputElement({ id: "space-image", type: "image" });
+    const spaceCheckbox = new mk.HTMLInputElement({ id: "space-checkbox", type: "checkbox" });
+    const spaceSummary = new mk.HTMLElement("summary");
+    spaceSummary.attrs.id = "space-summary";
+    const prevented = new mk.HTMLButtonElement({ id: "prevented", type: "button" });
+    prevented.addEventListener("keydown", (event) => event.preventDefault());
+    document.body.append(
+      form,
+      disabled,
+      guarded,
+      nonText,
+      mixed,
+      blocked,
+      imageForm,
+      spaceButton,
+      spaceImage,
+      spaceCheckbox,
+      spaceSummary,
+      prevented,
+    );
+    `,
+    ctx,
+  );
+
+  run({ type: "page_press", target: { css: "#text" }, key: "Enter" });
+  assert.equal(evalJson("submit.clicked"), 1);
+  assert.equal(evalJson("form.requested"), 0);
+
+  run({ type: "page_press", target: { css: "#disabled-text" }, key: "Enter" });
+  assert.equal(evalJson("disabledSubmit.clicked"), 0);
+  assert.equal(evalJson("disabled.requested"), 0);
+
+  const guardedResult = run({ type: "page_press", target: { css: "#guarded-text" }, key: "Enter" });
+  assert.partialDeepStrictEqual(guardedResult, { error: { code: "focus_required" } });
+  assert.equal(evalJson("guardedSubmit.clicked"), 0);
+
+  // Native Enter clicks an enabled default submitter from any input type.
+  for (const type of ["radio", "checkbox", "date", "range", "time"]) {
+    run({ type: "page_press", target: { css: `#type-${type}` }, key: "Enter" });
+  }
+  assert.equal(evalJson("nonTextSubmit.clicked"), 5);
+  assert.equal(evalJson("nonText.requested"), 0);
+
+  run({ type: "page_press", target: { css: "#mixed-date" }, key: "Enter" });
+  assert.equal(evalJson("mixed.requested"), 0);
+  run({ type: "page_press", target: { css: "#mixed-text" }, key: "Enter" });
+  assert.equal(evalJson("mixed.requested"), 1);
+  assert.equal(evalJson("mixed.args.length"), 0);
+
+  run({ type: "page_press", target: { css: "#blocked-a" }, key: "Enter" });
+  assert.equal(evalJson("blocked.requested"), 0);
+
+  run({ type: "page_press", target: { css: "#image-text" }, key: "Enter" });
+  assert.equal(evalJson("imageSubmit.clicked"), 1);
+
+  run({ type: "page_press", target: { css: "#space-button" }, key: " " });
+  assert.equal(evalJson("spaceButton.clicked"), 1);
+  assert.deepEqual(evalJson("spaceButton.events.map(e => e.type)"), [
+    "keydown",
+    "keypress",
+    "keyup",
+    "native-click",
+  ]);
+  run({ type: "page_press", target: { css: "#space-image" }, key: " " });
+  assert.equal(evalJson("spaceImage.clicked"), 1);
+  run({ type: "page_press", target: { css: "#space-checkbox" }, key: " " });
+  assert.equal(evalJson("spaceCheckbox.clicked"), 1);
+  run({ type: "page_press", target: { css: "#space-summary" }, key: " " });
+  assert.equal(evalJson("spaceSummary.clicked"), 1);
+  run({ type: "page_press", target: { css: "#prevented" }, key: " " });
+  assert.equal(evalJson("prevented.clicked"), 0);
+});
+
+nodeTest("rendered text follows nested shadow roots, slots, and block boundaries", () => {
+  const { ctx, run } = createDomFixture();
+  runInContext(
+    `
+    const buttonHost = new mk.HTMLButtonElement({ id: "buy" });
+    const buttonInner = new mk.HTMLElement("x-button");
+    buttonInner.style.display = "inline";
+    const buttonRoot = buttonInner.attachShadow();
+    buttonHost.append(buttonInner);
+    buttonRoot.append(new mk.Text("Buy   "));
+    const buttonLabel = new mk.HTMLElement("x-label");
+    buttonLabel.style.display = "inline";
+    buttonLabel.attachShadow().append(new mk.Text("  now"));
+    buttonRoot.append(buttonLabel);
+    const style = new mk.HTMLElement("style");
+    style.textContent = ".noise{}";
+    buttonRoot.append(style);
+
+    const slotHost = new mk.HTMLElement("x-card");
+    const slotRoot = slotHost.attachShadow();
+    const slot = new mk.HTMLSlotElement();
+    slot.style.display = "contents";
+    const slotted = new mk.Text("Slotted");
+    slot._assigned = [slotted];
+    slotRoot.append(new mk.Text("Before "), slot, new mk.Text(" after"));
+    slotHost.append(slotted);
+
+    const paragraphs = new mk.HTMLElement("x-paragraphs");
+    const paragraphRoot = paragraphs.attachShadow();
+    const firstP = new mk.HTMLElement("p");
+    firstP.textContent = "First";
+    const secondP = new mk.HTMLElement("p");
+    secondP.textContent = "Second";
+    const lines = new mk.HTMLElement("span");
+    const br = new mk.HTMLElement("br");
+    lines.append(new mk.Text("Line1"), br, new mk.Text("Line2"));
+    const preHost = new mk.HTMLElement("div");
+    preHost.style.whiteSpace = "pre-wrap";
+    preHost.attachShadow().append(new mk.Text("Pre  Text"));
+    const nbspHost = new mk.HTMLElement("x-nbsp");
+    nbspHost.style.display = "inline";
+    nbspHost.style.whiteSpace = "normal";
+    nbspHost.attachShadow().append(new mk.Text("A" + String.fromCharCode(160) + "B   C"));
+    paragraphRoot.append(firstP, secondP, lines, preHost, nbspHost);
+
+    const link = new HTMLAnchorElement({ href: "https://example.org/" });
+    link.href = "https://example.org/";
+    const linkInner = new mk.HTMLElement("x-link");
+    linkInner.style.display = "inline";
+    const linkRoot = linkInner.attachShadow();
+    link.append(linkInner);
+    linkRoot.append(new mk.Text("Shadow "));
+    const linkIcon = new mk.HTMLElement("x-icon");
+    linkIcon.style.display = "inline";
+    linkIcon.attachShadow().append(new mk.Text("link"));
+    linkRoot.append(linkIcon);
+
+    const row = new mk.HTMLElement("tr");
+    const cell = new mk.HTMLElement("td");
+    const cellHost = new mk.HTMLElement("x-cell");
+    cellHost.attachShadow().append(new mk.Text("Cell"));
+    cell.append(cellHost);
+    const secondCell = new mk.HTMLElement("td");
+    secondCell.textContent = "Two";
+    row.append(cell, secondCell);
+
+    const plain = new mk.HTMLElement("div");
+    plain.append(new mk.Text("ignored"));
+    Object.defineProperty(plain, "innerText", { get: () => "Row1\\nRow2" });
+
+    document.body.append(buttonHost, slotHost, paragraphs, link, row, plain);
+    `,
+    ctx,
+  );
+
+  const controls = run({ type: "page_read", format: "controls" });
+  assert.ok(isUnknownArray(controls.items));
+  assert.ok(
+    controls.items
+      .filter(isObject)
+      .some((item) => item.role === "button" && item.name === "Buy now"),
+  );
+  assert.equal(
+    run({ type: "page_wait", target: { role: "button", name: "Buy now" } }).matched,
+    true,
+  );
+
+  const links = run({ type: "page_read", format: "links" });
+  assert.ok(isUnknownArray(links.items));
+  assert.ok(
+    links.items
+      .filter(isObject)
+      .some((item) => item.name === "Shadow link" && item.text === "Shadow link"),
+  );
+
+  const rows = run({ type: "page_read", format: "rows" });
+  assert.ok(isUnknownArray(rows.items));
+  const rowItem = rows.items.filter(isObject).find((item) => Array.isArray(item.cells));
+  assert.ok(rowItem);
+  assert.deepEqual(rowItem.cells, ["Cell", "Two"]);
+
+  const text = run({ type: "page_read", format: "text" });
+  assert.equal(typeof text.text, "string");
+  const content = String(text.text);
+  assert.ok(content.includes("Buy now"));
+  assert.ok(!content.includes("Buy  now"));
+  assert.ok(content.includes("Pre  Text"));
+  assert.ok(content.includes(`A${String.fromCharCode(160)}B C`));
+  assert.ok(!content.includes(`A${String.fromCharCode(160)}B   C`));
+  assert.ok(content.includes("Before Slotted after"));
+  assert.ok(content.includes("First\nSecond"));
+  assert.ok(!content.startsWith("\n"));
+  assert.ok(!content.endsWith("\n"));
+  assert.ok(content.includes("Line1\nLine2"));
+  assert.ok(content.includes("Shadow link"));
+  assert.ok(content.includes("Row1\nRow2"));
+  const flat = content.replace(/\s+/gu, " ");
+  assert.ok(flat.includes("Cell Two"));
+  assert.ok(!flat.includes("FirstSecond"));
+});
+
+nodeTest(
+  "page_select and reads report multiple selected values without native option controls",
+  () => {
+    const { ctx, run, evalJson } = createDomFixture();
+    runInContext(
+      `
+    const multi = new mk.HTMLSelectElement({ id: "multi", multiple: "true" });
+    multi.multiple = true;
+    const alpha = new mk.HTMLOptionElement({ value: "a" }, "Alpha");
+    alpha.append(new mk.Text("Alpha"));
+    const beta = new mk.HTMLOptionElement({ value: "b" }, "Beta");
+    beta.append(new mk.Text("Beta"));
+    alpha.selected = true;
+    multi.options = [alpha, beta];
+    multi.append(alpha, beta);
+    document.body.append(multi);
+    `,
+      ctx,
+    );
+
+    const chosen = run({ type: "page_select", target: { css: "#multi" }, value: "Beta" });
+    assert.partialDeepStrictEqual(chosen, {
+      dispatched: true,
+      verified: true,
+      value: "a",
+      values: ["a", "b"],
+    });
+    assert.equal(evalJson("beta.selected"), true);
+
+    const reselected = run({ type: "page_select", target: { css: "#multi" }, value: "Alpha" });
+    assert.partialDeepStrictEqual(reselected, {
+      dispatched: false,
+      verified: true,
+      value: "a",
+      values: ["a", "b"],
+    });
+
+    const read = run({ type: "page_read", format: "controls" });
+    assert.ok(isUnknownArray(read.items));
+    const items = read.items.filter(isObject);
+    const selectItem = items.find((item) => item.role === "listbox");
+    assert.ok(selectItem);
+    assert.equal(selectItem.value, "a");
+    assert.deepEqual(selectItem.values, ["a", "b"]);
+    assert.equal(items.filter((item) => item.role === "option").length, 0);
+  },
+);
+
+nodeTest("page_scroll centers tall containers and evaluates overflow per requested axis", () => {
+  const { ctx, run, evalJson } = createDomFixture();
+  runInContext(
+    `
+    const tall = new mk.HTMLElement("div");
+    tall.attrs.id = "tall";
+    tall.style.overflowY = "auto";
+    tall.scrollHeight = 500;
+    tall.clientHeight = 100;
+    tall.scrollWidth = 100;
+    tall.clientWidth = 100;
+    const wide = new mk.HTMLElement("div");
+    wide.attrs.id = "wide";
+    wide.style.overflowX = "auto";
+    wide.scrollHeight = 100;
+    wide.clientHeight = 100;
+    wide.scrollWidth = 500;
+    wide.clientWidth = 100;
+    document.body.append(tall, wide);
+    `,
+    ctx,
+  );
+
+  const centered = run({ type: "page_scroll", target: { css: "#tall" }, to: "center" });
+  assert.partialDeepStrictEqual(centered, {
+    dispatched: true,
+    verified: true,
+    scrollX: 0,
+    scrollY: 200,
+  });
+  assert.equal(evalJson("tall.scrolledIntoView"), null);
+
+  const horizontalOnly = run({ type: "page_scroll", target: { css: "#tall" }, dx: 25 });
+  assert.partialDeepStrictEqual(horizontalOnly, {
+    dispatched: true,
+    verified: true,
+    scrollX: 25,
+    scrollY: 0,
+  });
+  assert.equal(evalJson("tall.scrollLeft"), 0);
+  assert.equal(evalJson("tall.scrolledIntoView"), null);
+
+  const verticalOnly = run({ type: "page_scroll", target: { css: "#wide" }, dy: 15 });
+  assert.partialDeepStrictEqual(verticalOnly, {
+    dispatched: true,
+    verified: true,
+    scrollX: 25,
+    scrollY: 15,
+  });
+  assert.equal(evalJson("wide.scrollTop"), 0);
+
+  const selfHorizontal = run({ type: "page_scroll", target: { css: "#wide" }, dx: 30 });
+  assert.partialDeepStrictEqual(selfHorizontal, {
+    dispatched: true,
+    verified: true,
+    scrollX: 30,
+    scrollY: 0,
+  });
+  assert.equal(evalJson("wide.scrollLeft"), 30);
+});
+
+nodeTest(
+  "page_read text includes visibility:visible children inside visibility:hidden shadow components",
+  () => {
+    const { ctx, run } = createDomFixture();
+    runInContext(
+      `
+    const host = new mk.HTMLElement("x-secret");
+    host.style.visibility = "hidden";
+    const root = host.attachShadow();
+    const hiddenLeaf = new mk.HTMLElement("span");
+    hiddenLeaf.textContent = "Hidden leaf";
+    const visibleLeaf = new mk.HTMLElement("span");
+    visibleLeaf.style.visibility = "visible";
+    visibleLeaf.textContent = "Revealed leaf";
+    const wrapper = new mk.HTMLElement("div");
+    const revealedNested = new mk.HTMLElement("span");
+    revealedNested.style.visibility = "visible";
+    revealedNested.textContent = "Nested visible";
+    wrapper.append(new mk.Text("Hidden nested"), revealedNested);
+    root.append(new mk.Text("Hidden direct"), hiddenLeaf, visibleLeaf, wrapper);
+    document.body.append(host);
+    `,
+      ctx,
+    );
+
+    const read = run({ type: "page_read", format: "text" });
+    assert.equal(typeof read.text, "string");
+    const content = String(read.text);
+    assert.ok(content.includes("Revealed leaf"));
+    assert.ok(content.includes("Nested visible"));
+    assert.ok(!content.includes("Hidden direct"));
+    assert.ok(!content.includes("Hidden leaf"));
+    assert.ok(!content.includes("Hidden nested"));
+  },
+);
+
+nodeTest("page_scroll to:center scrolls viewport for tall non-scrollable elements", () => {
+  const { ctx, run, evalJson } = createDomFixture();
+  runInContext(
+    `
+    const clipped = new mk.HTMLElement("div");
+    clipped.attrs.id = "clipped";
+    clipped.style.overflowY = "hidden";
+    clipped.scrollHeight = 500;
+    clipped.clientHeight = 100;
+    const visibleTall = new mk.HTMLElement("div");
+    visibleTall.attrs.id = "visible-tall";
+    visibleTall.scrollHeight = 500;
+    visibleTall.clientHeight = 100;
+    document.body.append(clipped, visibleTall);
+    `,
+    ctx,
+  );
+
+  const clippedReply = run({ type: "page_scroll", target: { css: "#clipped" }, to: "center" });
+  assert.partialDeepStrictEqual(clippedReply, { dispatched: true, verified: true });
+  assert.deepEqual(evalJson("clipped.scrolledIntoView"), { block: "center", inline: "nearest" });
+  assert.equal(evalJson("clipped.scrollTop"), 0);
+
+  const visibleReply = run({
+    type: "page_scroll",
+    target: { css: "#visible-tall" },
+    to: "center",
+  });
+  assert.partialDeepStrictEqual(visibleReply, { dispatched: true, verified: true });
+  assert.deepEqual(evalJson("visibleTall.scrolledIntoView"), {
+    block: "center",
+    inline: "nearest",
+  });
+  assert.equal(evalJson("visibleTall.scrollTop"), 0);
+});
+
+nodeTest("worker maps open failures to action_failed and adds recovery hints", async (t) => {
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "chrome");
+  });
+  const session = new Map([["tab:9", { windowId: 1, shown: { windowId: 4, index: 1 } }]]);
+  const fx = await loadWorkerFixture("open-failures", { session });
+  const dedicated = { ...fx.tabMap.get(8), id: 9, windowId: 4, index: 0, active: true };
+  fx.tabMap.set(9, dedicated);
+  fx.windows.getLastFocused = async () => ({ id: 4, tabs: [dedicated] });
+  const create = t.mock.fn(async () => ({ id: 12 }));
+  Object.assign(fx.tabs, { create });
+  const query = fx.tabs.query;
+  fx.tabs.query = async (filter) => {
+    if (filter?.windowId === 1) {
+      throw new Error("window query failed");
+    }
+    return query(filter);
+  };
+  const openStep = { type: "page_open", url: "https://example.org/new", timeoutMs: 500 };
+  const queryFailed = await workerReply(fx, undefined, openStep);
+  assert.partialDeepStrictEqual(queryFailed, {
+    error: { code: "action_failed" },
+    dispatched: false,
+  });
+  assert.equal(create.mock.callCount(), 0);
+
+  fx.tabs.query = query;
+  create.mock.mockImplementationOnce(async () => {
+    throw new Error("No window with id: 4");
+  });
+  const createFailed = await workerReply(fx, undefined, openStep);
+  assert.partialDeepStrictEqual(createFailed, {
+    error: { code: "action_failed" },
+    dispatched: false,
+  });
+  assert.match(JSON.stringify(createFailed), /No window with id: 4/u);
+
+  fx.tabMap.set(8, { ...fx.tabMap.get(8), discarded: true });
+  const discarded = await workerReply(fx, "8", { type: "page_wait", text: "ready" });
+  assert.partialDeepStrictEqual(discarded, { error: { code: "target_changed" } });
+  assert.match(
+    JSON.stringify(discarded),
+    /Select or reload the tab in the browser, then re-run macuse_list\./u,
+  );
+});
+
+nodeTest(
+  "worker ignores unrelated third-window focus and detects transient target tab switches",
+  async (t) => {
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+    const fx = await loadWorkerFixture("focus-third-window");
+    fx.windowsState.list = [
+      { id: 1, focused: false },
+      { id: 2, focused: true },
+      { id: 3, focused: false },
+    ];
+    /** @param {() => void} act */
+    async function observeTab5(act) {
+      fx.setScriptImpl(() => {
+        act();
+        return [{ result: { dispatched: true, verified: false } }];
+      });
+      fx.ports[0]?.onMessage.fire({ id: "focus", tabId: "5", step: { type: "page_click" } });
+      await fx.flush();
+      return fx.posted.pop();
+    }
+    assert.partialDeepStrictEqual(
+      await observeTab5(() => {
+        fx.windowsState.list = [
+          { id: 1, focused: false },
+          { id: 2, focused: false },
+          { id: 3, focused: true },
+        ];
+        fx.onFocusChanged.fire(3);
+      }),
+      { browserTabChanged: false, browserFocusChanged: false },
+    );
+    assert.partialDeepStrictEqual(
+      await observeTab5(() => {
+        fx.windowsState.list.push({ id: 4, focused: true });
+        for (const entry of fx.windowsState.list) {
+          entry.focused = entry.id === 4;
+        }
+        fx.onFocusChanged.fire(4);
+      }),
+      { browserTabChanged: false, browserFocusChanged: true },
+    );
+    assert.partialDeepStrictEqual(
+      await observeTab5(() => {
+        fx.onActivated.fire({ windowId: 1, tabId: 8 });
+        fx.onActivated.fire({ windowId: 1, tabId: 5 });
+      }),
+      { browserTabChanged: true, browserFocusChanged: false },
+    );
+    assert.partialDeepStrictEqual(
+      await observeTab5(() => {
+        fx.onActivated.fire({ windowId: 2, tabId: 99 });
+      }),
+      { browserTabChanged: false, browserFocusChanged: false },
+    );
   },
 );

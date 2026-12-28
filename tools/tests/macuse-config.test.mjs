@@ -17,6 +17,7 @@ import { join } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { parse as parseJsonc } from "jsonc-parser";
 import { isObject } from "../../lib/guards.mjs";
 import { writeAtomic } from "../macuse-utils.mjs";
 
@@ -400,3 +401,101 @@ nodeTest(
     assert.deepEqual(await readdir(dir), []);
   },
 );
+
+nodeTest("JSONC comments and trailing commas are preserved during merges", async (t) => {
+  const { path, run } = await fixture(t);
+  const raw = [
+    "{",
+    "  // Keep comments and trailing commas",
+    '  "mcpServers": {',
+    '    "other": { "command": "node", },',
+    '    "macuse": { "command": "old", "env": { "KEEP": "1", }, },',
+    "  },",
+    '  "outside": [1, 2,],',
+    "}",
+    "",
+  ].join("\n");
+  await writeFile(path, raw);
+  await run("--cwd", "/");
+  const updated = await readFile(path, "utf8");
+  assert.ok(updated.includes("// Keep comments and trailing commas"));
+  assert.ok(updated.includes('"other": { "command": "node", },'));
+  assert.ok(updated.includes('"outside": [1, 2,],'));
+  /** @type {import("jsonc-parser").ParseError[]} */
+  const errors = [];
+  const parsed = /** @type {unknown} */ (parseJsonc(updated, errors, { allowTrailingComma: true }));
+  assert.deepEqual(errors, []);
+  assert.ok(isObject(parsed) && isObject(parsed.mcpServers));
+  assert.deepEqual(parsed.mcpServers.other, { command: "node" });
+  assert.deepEqual(parsed.mcpServers.macuse, {
+    command: process.execPath,
+    args: [fileURLToPath(new URL("../macuse-mcp.mjs", import.meta.url))],
+    env: { KEEP: "1", MACUSE_CWD: "/" },
+  });
+  assert.deepEqual(parsed.outside, [1, 2]);
+});
+
+nodeTest("invalid JSON reports its line and column without changing bytes", async (t) => {
+  const { dir, path, run } = await fixture(t);
+  for (const [original, message] of /** @type {const} */ ([
+    ['{\n  "mcpServers": { nope }\n}\n', /invalid JSON at line 2 column 19/u],
+    ['\uFEFF\n{\n  "mcpServers": { nope }\n}\n', /invalid JSON at line 3 column 19/u],
+  ])) {
+    await writeFile(path, original);
+    await assert.rejects(run(), message);
+    assert.equal(await readFile(path, "utf8"), original);
+  }
+  assert.deepEqual(await readdir(dir), ["mcp_config.json"]);
+});
+
+nodeTest("--pretty indents the owned value with the file EOL and CRLF", async (t) => {
+  const { path, run } = await fixture(t);
+  const original = '{\r\n  "mcpServers": {\r\n    "macuse": { "command": "old" }\r\n  }\r\n}\r\n';
+  await writeFile(path, original);
+  await run("--cwd", "/", "--pretty");
+  const updated = await readFile(path, "utf8");
+  assert.ok(updated.startsWith('{\r\n  "mcpServers": {\r\n    "macuse": {'));
+  assert.ok(updated.includes('\r\n      "command": '));
+  assert.ok(updated.includes("\r\n    }\r\n  }\r\n}\r\n"));
+  assert.ok(!/(?<!\r)\n/u.test(updated));
+  assert.deepEqual(JSON.parse(updated), {
+    mcpServers: {
+      macuse: {
+        command: process.execPath,
+        args: [fileURLToPath(new URL("../macuse-mcp.mjs", import.meta.url))],
+        env: { MACUSE_CWD: "/" },
+      },
+    },
+  });
+});
+
+nodeTest("installing through a dangling symlink creates a missing target parent", async (t) => {
+  const { dir, path, run } = await fixture(t);
+  await symlink(join("nested", "deep", "target.json"), path);
+  await run("--cwd", "/", "--pretty");
+  assert.equal(await readlink(path), join("nested", "deep", "target.json"));
+  const target = join(dir, "nested", "deep", "target.json");
+  const parsed = /** @type {unknown} */ (JSON.parse(await readFile(target, "utf8")));
+  assert.ok(isObject(parsed) && isObject(parsed.mcpServers) && isObject(parsed.mcpServers.macuse));
+  assert.equal(parsed.mcpServers.macuse.command, process.execPath);
+  assert.equal((await stat(target)).mode & 0o777, 0o600);
+  assert.deepEqual((await readdir(dir)).sort(), ["mcp_config.json", "nested"]);
+});
+
+nodeTest("unknown clients and extra positional arguments report actionable errors", async (t) => {
+  const { dir } = await fixture(t);
+  await assert.rejects(
+    exec(process.execPath, [configBin, "unknown-client"]),
+    /Unknown client "unknown-client"/u,
+  );
+  for (const argument of ["extra", join(dir, "mcp.json")]) {
+    await assert.rejects(
+      exec(process.execPath, [configBin, "cursor", argument]),
+      (error) =>
+        isObject(error) &&
+        typeof error.stderr === "string" &&
+        /Unexpected extra positional argument/u.test(error.stderr) &&
+        /--out <path>/u.test(error.stderr),
+    );
+  }
+});

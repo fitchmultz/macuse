@@ -30,6 +30,15 @@ function safeHost(host: string): string {
   return chars.length > 96 ? `…${chars.slice(-95).join("")}` : name;
 }
 
+function codeEntryUnavailable(reason: string): Error {
+  return Object.assign(
+    new Error(
+      `${reason} Have the user enter the code directly on the verified site, never in chat.`,
+    ),
+    { code: "code_entry_unavailable" },
+  );
+}
+
 async function readOnce<R>(list: Watchable<{ readonly rows: readonly R[] }>, ctx: Context) {
   const watched = await list.watch(ctx);
   try {
@@ -65,14 +74,16 @@ export function roamCodeRequester(worker: object): MacuseDurableOptions["request
   }
   return async function requestRoamVerificationCode(host, signal, context) {
     if (!isContext(context)) {
-      throw new Error("Roam private code entry requires an active worker context.");
+      throw codeEntryUnavailable("Roam private code entry requires an active worker context.");
     }
     const combined =
       context.abortSignal === undefined ? signal : AbortSignal.any([context.abortSignal, signal]);
     const callContext = withAbortSignal(combined, context);
     const to = await recipients(callContext);
     if (to.length === 0) {
-      throw new Error("No directly shared participants can answer a private code prompt.");
+      throw codeEntryUnavailable(
+        "No directly shared participants can answer a private code prompt.",
+      );
     }
     const outcome = await worker.promptSecretAsAgents(
       {
@@ -84,6 +95,15 @@ export function roamCodeRequester(worker: object): MacuseDurableOptions["request
       },
       callContext,
     );
-    return outcome.kind === "answered" ? outcome.value : undefined;
+    switch (outcome.kind) {
+      case "answered":
+        return outcome.value;
+      case "declined":
+        throw codeEntryUnavailable("The private code prompt was declined.");
+      case "expired":
+        throw codeEntryUnavailable("The private code prompt expired.");
+      case "closed":
+        throw codeEntryUnavailable("The private code prompt was closed.");
+    }
   };
 }

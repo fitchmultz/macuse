@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/client";
@@ -132,4 +134,20 @@ nodeTest("macuse-mcp publishes concise client-neutral instructions on initialize
   } finally {
     await client.close();
   }
+});
+
+nodeTest("macuse-mcp reports protocol errors without failing shutdown", async () => {
+  const child = spawn(process.execPath, [mcpScript], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (/** @type {string} */ chunk) => {
+    stderr += chunk;
+  });
+  child.stdin.end('{"foo":1}\n');
+  /** @type {unknown[]} */
+  const closeEvent = await once(child, "close");
+  assert.equal(closeEvent[0], 0, stderr);
+  assert.match(stderr, /^macuse: /mu);
+  assert.doesNotMatch(stderr, /shutdown failed/u);
 });

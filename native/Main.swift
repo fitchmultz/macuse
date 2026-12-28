@@ -294,6 +294,13 @@ private let actionChanges =
     steps[index]["focusChanged"] = nullable(change.any)
     steps[index]["userFocusChanged"] = nullable(change.user)
   }
+  func recordPendingFocusEvidence(_ sampled: FocusState) {
+    guard let pending = pendingFocusCheck, ContinuousClock.now <= pending.deadline,
+      pending.before.change(to: sampled).user == true
+    else { return }
+    applyFocusUpdate(sampled, toStep: pending.stepIndex, before: pending.before)
+    pendingFocusCheck = nil
+  }
   @MainActor func awaitPendingFocus(
     pid: pid_t?, before: FocusState, revision startRevision: UInt64,
     deadline end: ContinuousClock.Instant
@@ -314,7 +321,8 @@ private let actionChanges =
     return latest
   }
   @MainActor func flushPendingFocus() async {
-    guard let pending = pendingFocusCheck, focus.change?.user != true,
+    guard focus.change?.user != true,
+      let pending = pendingFocusCheck,
       let delayed = try? await awaitPendingFocus(
         pid: pending.pid, before: pending.before, revision: pending.revision,
         deadline: pending.deadline)
@@ -322,9 +330,7 @@ private let actionChanges =
     // A background event can activate its recipient shortly after postToPid returns.
     // Waiting at most once at batch exit avoids stalling every step in a multi-step batch.
     _ = focus.record(nil, delayed)
-    if pending.stepIndex == steps.count - 1 {
-      applyFocusUpdate(delayed, toStep: pending.stepIndex, before: pending.before)
-    }
+    applyFocusUpdate(delayed, toStep: pending.stepIndex, before: pending.before)
   }
   for ((kind, input), liveRef) in zip(typedActions, liveRefs) {
     var action = input
@@ -333,12 +339,19 @@ private let actionChanges =
     defer { if !isPassiveStep(kind) { Screenshot.invalidateCache(afterAction: true) } }
     var pid: pid_t?
     var before: FocusState?
+    func recordBefore(_ sampled: FocusState) {
+      before = sampled
+      recordPendingFocusEvidence(sampled)
+      if !isPassiveStep(kind) { pendingFocusCheck = nil }
+    }
     var details: Object = [:]
     var focusRev: UInt64?
-    func isPendingBackgroundInput(sent: Bool, after: FocusState?) -> Bool {
-      guard sent, focusWake != nil, focusRev != nil, let before, let after, before.pid != pid,
-        details["method"] == nil,
-        details["delivery"] as? String == "background" || dispatch.postedBackgroundInput
+    func isPendingFocusInput(sent: Bool, after: FocusState?) -> Bool {
+      guard sent, focusWake != nil, focusRev != nil, let before, let after,
+        details["method"] == nil
+      else { return false }
+      let delivery = details["delivery"] as? String
+      guard delivery == "session" || delivery == "background" || dispatch.postedBackgroundInput
       else { return false }
       return before.change(to: after).user != true
     }
@@ -354,19 +367,19 @@ private let actionChanges =
       }
       if let wait = waits[steps.count] {
         pid = pinned?.pid ?? wait.snapshots.pinnedSnapshot?.pid ?? target["pid"] as? pid_t
-        before = focusState(pid)
+        recordBefore(focusState(pid))
         try await wait.runStep(
           target: target, pinned: &pinned, requestDeadline: requestDeadline, details: &details)
         wait.advanceTarget(&target, pinned: pinned)
       } else if let surface {
         if kind == "sleep" {
-          before = focusState(nil)
+          recordBefore(focusState(nil))
           try await delay(ms: action.integer("ms"))
           details = [:]
         } else {
           let ref = try action.string(kind == "drag" ? "fromRef" : "ref")
           pid = surface.elements[ref]?.owner.pid
-          before = try await sampleFocus(pid)
+          recordBefore(try await sampleFocus(pid))
           let filter: pid_t? = try p["pid"] == nil ? nil : p.integer("pid")
           @MainActor func resolve(_ ref: String) async throws -> SurfaceItem {
             let item = try await lookup {
@@ -435,7 +448,7 @@ private let actionChanges =
           target["windowId"] = pinned.id
           if wake != nil { arm(w.pid, [w.el, appAX(w.pid)]) }
         }
-        before = try await sampleFocus(pid)
+        recordBefore(try await sampleFocus(pid))
         if GlobalAction.rawInput.contains(kind) { focusRev = focusWake?.revision }
         details = try await dispatchAction(
           kind, action, w, store, dispatch, liveMatch: liveMatch, liveDrag: liveDrag,
@@ -456,7 +469,8 @@ private let actionChanges =
       let sent = dispatch.sent || details["dispatched"] as? Bool == true
       let after = try await sampleFocus(pid)
       let change = focus.record(before, after)
-      if isPendingBackgroundInput(sent: sent, after: after), let before, let rev = focusRev {
+      recordPendingFocusEvidence(after)
+      if isPendingFocusInput(sent: sent, after: after), let before, let rev = focusRev {
         pendingFocusCheck = (
           steps.count, pid, before, rev, ContinuousClock.now + .milliseconds(40)
         )
@@ -474,7 +488,8 @@ private let actionChanges =
       // A cancelled focus lookup must not replace the action's error or dispatch evidence.
       let after = try? await sampleFocus(pid)
       let change = after.flatMap { focus.record(before, $0) }
-      if isPendingBackgroundInput(sent: step.dispatched, after: after), let before, let rev = focusRev {
+      if let after { recordPendingFocusEvidence(after) }
+      if isPendingFocusInput(sent: step.dispatched, after: after), let before, let rev = focusRev {
         pendingFocusCheck = (
           steps.count, pid, before, rev, ContinuousClock.now + .milliseconds(40)
         )
@@ -555,11 +570,7 @@ private let actionChanges =
     // The app may take focus after dispatch, even if the follow-up observation failed.
     if let after = try? await sampleFocus(focus.last?.target) {
       _ = focus.record(nil, after)
-      if let pending = pendingFocusCheck, pending.stepIndex == steps.count - 1,
-        pending.before.change(to: after).user == true
-      {
-        applyFocusUpdate(after, toStep: pending.stepIndex, before: pending.before)
-      }
+      recordPendingFocusEvidence(after)
     }
   } else {
     await flushPendingFocus()

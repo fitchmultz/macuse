@@ -1312,28 +1312,23 @@ private let maxAcceptsPerWake = 32
     for waiter in waiters { waiter.resume() }
   }
 
-  func pause() {
-    guard phase == .active else { return }
-    phase = .suspended
-    source?.suspend()
-  }
-
-  func cancelAndUnlink() async {
-    if !cancelled {
-      await withCheckedContinuation { continuation in
-        cancelWaiters.append(continuation)
-        cancelSourceLocked(&phase, source)
-      }
+  func cancelAndUnlinkNow() {
+    switch phase {
+    case .active, .suspended:
+      cancelSourceLocked(&phase, source)
+    case .cancelled:
+      break
     }
     guard !unlinked else { return }
     unlinked = true
-    let socketPath = path
-    let socketDev = dev
-    let socketIno = ino
-    await withCheckedContinuation { done in
-      DispatchQueue(label: "macuse.daemon.unlink", qos: .utility).async {
-        unlinkSocketIfMatching(socketPath, dev: socketDev, ino: socketIno)
-        done.resume()
+    unlinkSocketIfMatching(path, dev: dev, ino: ino)
+  }
+
+  func cancelAndUnlink() async {
+    cancelAndUnlinkNow()
+    if !cancelled {
+      await withCheckedContinuation { continuation in
+        cancelWaiters.append(continuation)
       }
     }
   }
@@ -1411,7 +1406,7 @@ private let maxAcceptsPerWake = 32
     stopping = true
     idle?.cancel()
     idle = nil
-    listener?.pause()
+    listener?.cancelAndUnlinkNow()
     for session in sessions.values {
       session.markDaemonShutdown()
     }
@@ -1431,14 +1426,14 @@ private let maxAcceptsPerWake = 32
           await session.shutdownAndWait(daemonShutdown: true)
         }
       }
+      if let activeListener {
+        await activeListener.cancelAndUnlink()
+        listener = nil
+      }
       for shutdownTask in shutdownTasks {
         await shutdownTask.value
       }
       sessions.removeAll()
-      if let activeListener {
-        await activeListener.cancelAndUnlink()
-      }
-      listener = nil
     }
     stopTask = task
     await task.value

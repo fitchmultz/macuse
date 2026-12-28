@@ -160,6 +160,45 @@ nodeTest("nonzero LaunchServices exits fall back from daemon to stdio", async (t
   assert.equal(wrapper.mock.calls[0]?.arguments[1].includes("--daemon-socket"), true);
 });
 
+nodeTest("launch failures explain both LaunchServices and stdio errors", async (t) => {
+  const { launch, wrapper } = await fixture(t, true);
+  wrapper.mock.mockImplementation((file, args, options) => {
+    if (file === "/usr/bin/open") {
+      return start(process.execPath, ["-e", "process.exit(1)"], options);
+    }
+    return start(file, args, options);
+  });
+  await assert.rejects(launch(new AbortController().signal), {
+    name: "AggregateError",
+    message: /LaunchServices failed to launch helper \(exit 1\).*stdio fallback: .*ENOENT/u,
+  });
+});
+
+nodeTest("a long helper directory falls back to an isolated socket", async (t) => {
+  bundlePromise ??= loadBundle();
+  const { launchHelperSession } = await bundlePromise;
+  const app = join(tmpdir(), "長".repeat(40), "Offline.app");
+  const wrapper = t.mock.method(
+    platform,
+    "launch",
+    (/** @type {Parameters<typeof spawn>} */ ...[file, args, options]) => {
+      assert.equal(file, "/usr/bin/open");
+      assert.ok(args.includes("--socket"));
+      const path = args.at(-1);
+      assert.ok(path !== undefined);
+      const peer = createConnection(path);
+      t.after(() => {
+        peer.destroy();
+      });
+      return start(process.execPath, ["-e", "process.exit(0)"], options);
+    },
+  );
+  await using session = await launchHelperSession(app);
+  assert.equal(wrapper.mock.callCount(), 1);
+  assert.equal(session.transport, "socket");
+  assert.equal(session.sharedDaemon, undefined);
+});
+
 nodeTest(
   "permission errors from a daemon probe are not a reason to launch a new helper",
   async (t) => {

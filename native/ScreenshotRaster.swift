@@ -20,10 +20,15 @@ struct CaptureRequest: Sendable {
   var requested: Bool { ocr || image }
   var textOnly: Bool { ocr && !image }
 
+  static func requestsOCR(_ p: Object, key: String = "ocr") throws -> Bool {
+    let text = p[key] as? String == "text"
+    return try text || p.flag(key)
+  }
+
   init(_ p: Object, afterAction options: Object? = nil) throws {
     let key = options == nil ? "ocr" : "ocrAfter"
     let text = p[key] as? String == "text"
-    ocr = try text || p.flag(key)
+    ocr = try Self.requestsOCR(p, key: key)
     let geometry = options ?? p
     image = try p.flag(options == nil ? "screenshot" : "screenshotAfter")
       || geometry.flag("annotate") || p["saveImagePath"] != nil
@@ -277,6 +282,7 @@ struct ScreenshotRaster: Sendable {
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     request.usesLanguageCorrection = true
+    request.automaticallyDetectsLanguage = true
     try VNImageRequestHandler(cgImage: image).perform([request])
     guard let results = request.results else {
       throw RPCError(.captureUnavailable, "Vision did not return OCR results.")
@@ -377,28 +383,18 @@ struct ScreenshotRaster: Sendable {
       source = self
     }
 
-    // Only Vision requires a separate, clean snapshot of a resized image.
-    let clean: Self
-    if request.ocr && recognizedLines == nil && max(source.image.width, source.image.height) > maxDimension {
-      let resized = try await Self.process {
-        try source.rendered(maxDimension: maxDimension, marks: []).image
-      }
-      clean = Self(image: resized, logicalRect: source.logicalRect)
-    } else {
-      clean = source
-    }
     async let recognized: [OCRMatch] = request.ocr
-      ? Self.process { try recognizedLines ?? clean.recognize() } : []
+      ? Self.process { try recognizedLines ?? source.recognize() } : []
     if request.textOnly { return ["ocr": try await recognized.map(\.json)] }
     let marked = try await Self.process {
-      try clean.rendered(maxDimension: maxDimension, marks: marks ?? [])
+      try source.rendered(maxDimension: maxDimension, marks: marks ?? [])
     }
     let output = marked.image
     let bytes = try await Self.process { try output.encoded(format: format, quality: quality) }
     let digest = try await Self.process {
       SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
-    let rect = clean.logicalRect
+    let rect = source.logicalRect
     guard rect.hasPositiveFiniteBounds else {
       throw RPCError(.captureUnavailable, "Screenshot logical bounds are invalid.")
     }

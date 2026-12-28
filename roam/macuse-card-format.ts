@@ -1,5 +1,6 @@
 import type { CardCall, ItemCall, ToolCall } from "@earendil-works/pi-roam/v1/web/transcript";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
+import { sanitizeInlineText } from "../lib/inline-text.mjs";
 
 type Fields = Record<string, unknown>;
 type Call = ItemCall & { readonly diagnostics?: ToolCall["diagnostics"]; readonly parked?: true };
@@ -39,18 +40,12 @@ function evidence(call: Call): Fields {
 }
 
 // Strip terminal strings (including OSC links), CSI, BiDi controls, then remaining escapes and controls.
+function cleanInline(value: unknown): string {
+  return typeof value === "string" ? sanitizeInlineText(value) : "";
+}
+
 export function sanitizeInline(value: unknown): string {
-  if (typeof value !== "string") {
-    return "";
-  }
-  const line = value
-    .replaceAll(/(?:\x1b\]|\x9d).*?(?:\x07|\x1b\\|\x9c|$)/gsu, "")
-    .replaceAll(/(?:\x1b[PX^_]|[\x90\x98\x9e\x9f]).*?(?:\x1b\\|\x9c|$)/gsu, "")
-    .replaceAll(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/gu, "")
-    .replaceAll(/\x1b[ -/]*[0-~]/gu, "")
-    .replaceAll(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, "")
-    .replaceAll(/[\x00-\x1f\x7f-\x9f\s]+/gu, " ")
-    .trim();
+  const line = cleanInline(value);
   const chars = Array.from(line);
   return chars.length > 96 ? `${chars.slice(0, 95).join("").trimEnd()}…` : line;
 }
@@ -98,11 +93,14 @@ function targetOf(args: Fields, result: Fields): string {
   if (sanitizeInline(tab.title) !== "") {
     return sanitizeInline(tab.title);
   }
+  if (args.tabId !== undefined || args.tabIndex !== undefined) {
+    return "Browser tab";
+  }
   if (typeof args.windowId === "number") {
     return `Window ${args.windowId}`;
   }
-  if (args.tabId !== undefined || args.tabIndex !== undefined) {
-    return "Browser tab";
+  if (typeof args.pid === "number") {
+    return `PID ${args.pid}`;
   }
   return "";
 }
@@ -143,6 +141,7 @@ const verbs = new Map<string, readonly [string, string, string, string]>([
   ["wait", ["Waiting for", "Waited for", "a change", "Wait for"]],
   ["click", ["Clicking", "Clicked", "a control", "Click"]],
   ["press", ["Pressing", "Pressed", "a control", "Press"]],
+  ["action", ["Performing", "Performed", "an action", "Perform"]],
   ["type", ["Typing", "Typed", "text", "Type"]],
   ["paste", ["Pasting", "Pasted", "text", "Paste"]],
   ["read", ["Reading", "Read", "a control", "Read"]],
@@ -230,6 +229,14 @@ function actionObject(kind: string, action: Fields, control: string, target: str
   switch (kind) {
     case "wait":
       return conditionOf(action.condition);
+    case "action": {
+      const advertised = sanitizeInline(action.name);
+      const targetControl = first(control, target);
+      if (advertised === "") {
+        return targetControl;
+      }
+      return targetControl === "" ? advertised : `${advertised} on ${targetControl}`;
+    }
     case "click":
     case "hover":
     case "set_checked":
@@ -292,6 +299,16 @@ export function labelParts(call: CardCall): { kind: string; object: string; coun
   return { kind, object, count: 1 };
 }
 
+function macActionNoun(count: number): string {
+  if (count === 1) {
+    return "a Mac action";
+  }
+  if (count > 1) {
+    return `${count} Mac actions`;
+  }
+  return "Mac actions";
+}
+
 export function headline(object: string, kind: string, running: boolean, count: number): string {
   switch (kind) {
     case "macuse_list":
@@ -313,7 +330,7 @@ export function headline(object: string, kind: string, running: boolean, count: 
       if (pair !== undefined) {
         return `${running ? pair[0] : pair[1]} ${object === "" ? pair[2] : object}`.trimEnd();
       }
-      const what = count > 1 ? `${count} Mac actions` : "a Mac action";
+      const what = macActionNoun(count);
       return `${running ? "Running" : "Ran"} ${what}`;
     }
   }
@@ -324,25 +341,32 @@ export function plainHeadline(object: string, kind: string, count: number): stri
   if (pair !== undefined) {
     return `${pair[3]} ${object === "" ? pair[2] : object}`.trimEnd();
   }
-  const what = count > 1 ? `${count} Mac actions` : "a Mac action";
+  const what = macActionNoun(count);
   return `Run ${what}`;
 }
 
 export function usePlainHeadline(call: Call): boolean {
-  if (call.name !== "macuse_act" || call.status !== "error") {
+  if (call.name !== "macuse_act" && call.name !== "macuse_observe" && call.name !== "macuse_wait") {
     return false;
   }
-  if (actionsOf(argsOf(call)).length !== 1) {
-    return false;
-  }
-  if (call.details === undefined && call.output === undefined) {
+  if (call.status === "error" || call.status === "interrupted" || call.status === "cancelled") {
     return true;
   }
+  if (call.status !== "done") {
+    return false;
+  }
+  if (failure(call) !== undefined) {
+    return true;
+  }
+  if (call.name !== "macuse_act") {
+    return false;
+  }
   const result = evidence(call);
-  const failed = rows(result.steps).find(
-    (step) => step.status === "failed" || step.status === "refused",
+  return (
+    typeof result.completedCount === "number" &&
+    typeof result.totalCount === "number" &&
+    result.completedCount < result.totalCount
   );
-  return notDispatched(result, failed);
 }
 
 // Roam counts calls, not the steps in a batch or the things observed.
@@ -363,6 +387,13 @@ type Failure =
   | "wrongMac"
   | "focus"
   | "staleSnapshot"
+  | "targetNotFound"
+  | "ambiguousTarget"
+  | "targetChanged"
+  | "verificationFailed"
+  | "alreadyRecording"
+  | "invalidArgument"
+  | "sessionDetached"
   | "timeout"
   | "unavailable"
   | "notSent"
@@ -371,8 +402,15 @@ type Failure =
   | "failed";
 const reasons = new Map<string, Failure>([
   ["wrong_host", "wrongMac"],
+  ["session_detached", "sessionDetached"],
   ["focus_required", "focus"],
   ["stale_snapshot", "staleSnapshot"],
+  ["target_not_found", "targetNotFound"],
+  ["ambiguous_target", "ambiguousTarget"],
+  ["target_changed", "targetChanged"],
+  ["verification_failed", "verificationFailed"],
+  ["already_recording", "alreadyRecording"],
+  ["invalid_argument", "invalidArgument"],
   ["timeout", "timeout"],
   ["timed_out", "timeout"],
   ["permission_denied", "unavailable"],
@@ -413,10 +451,11 @@ function notDispatched(result: Fields, failed: Fields | undefined): boolean {
   );
 }
 
-function showNotSent(reason: Failure | undefined, result: Fields): boolean {
+function showNotSent(call: Call, reason: Failure | undefined, result: Fields): boolean {
   return (
-    reason === "notSent" ||
-    (reason !== "unknown" && reason !== "interrupted" && notDispatched(result, undefined))
+    call.name === "macuse_act" &&
+    (reason === "notSent" ||
+      (reason !== "unknown" && reason !== "interrupted" && notDispatched(result, undefined)))
   );
 }
 
@@ -433,7 +472,7 @@ function reasonOf(call: Call, result: Fields, steps: Fields[]) {
     return "interrupted";
   }
   if (notDispatched(result, failed)) {
-    return "notSent";
+    return call.name === "macuse_act" ? "notSent" : "failed";
   }
   return call.status === "error" || result.isError === true || failed !== undefined
     ? "failed"
@@ -568,6 +607,9 @@ function requestOf(call: Call, args: Fields, target: string): string {
     case "macuse_observe":
       return target === "" ? "Mac screen" : "";
     case "macuse_act":
+      if (call.args.kind === "cut") {
+        return "Action details truncated";
+      }
       return target === "" ? "Mac actions" : "";
     default:
       return headline("", call.name, call.status !== "done", 1);
@@ -583,6 +625,8 @@ export interface Detail {
   waitTimeout: boolean;
   disconnected: boolean;
   notSent: boolean;
+  summary: string;
+  truncatedActions: boolean;
   items: {
     index: number;
     kind: string;
@@ -621,8 +665,9 @@ export function detailOf(call: Call): Detail {
   const reason = reasonOf(call, result, steps);
   const focus = focusOf(result);
   const disconnected = result.stopReason === "disconnect";
+  const summary = disconnected ? cleanInline(result.summary) : "";
+  const truncatedActions = call.name === "macuse_act" && call.args.kind === "cut";
   const image = savedImage(result, call.subject);
-  const facts = factsOf(call, result);
   const completed = typeof result.completedCount === "number" ? result.completedCount : 0;
   const running = call.status === "running" && call.parked !== true;
   // Contact can be lost after any prefix. Missing results do not prove a step never ran.
@@ -650,15 +695,26 @@ export function detailOf(call: Call): Detail {
       pending: running && index === steps.length,
     };
   });
+  const baseFacts = factsOf(call, result);
+  let facts: string;
+  if (baseFacts !== "") {
+    facts = truncatedActions ? `${baseFacts} · Action details truncated` : baseFacts;
+  } else if (items.length === 0) {
+    facts = requestOf(call, args, target);
+  } else {
+    facts = truncatedActions ? "Action details truncated" : "";
+  }
   return {
     target,
     items,
-    facts: facts === "" && items.length === 0 ? requestOf(call, args, target) : facts,
+    facts,
     image,
     focus,
     reason,
     waitTimeout: isWaitTimeout(call, reason, items),
     disconnected,
-    notSent: showNotSent(reason, result),
+    notSent: showNotSent(call, reason, result),
+    summary,
+    truncatedActions,
   };
 }

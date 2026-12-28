@@ -1459,6 +1459,27 @@ nodeTest("observe requires a target unless using the default display", async () 
   assert.deepEqual(calls, [{ method: "observe", params: { scope: "display" } }]);
 });
 
+nodeTest("observe rejects displayId conflicts and explains missing menubar targets", async () => {
+  const { session, calls } = fixture({});
+  for (const invalid of [
+    { scope: "menubar", displayId: 1 },
+    { windowId: 7, displayId: 1 },
+    { pid: 42, displayId: 1 },
+    { app: "Fixture", displayId: 1 },
+  ]) {
+    const result = await session.callTool("macuse_observe", invalid);
+    assert.equal(result.structuredContent.outcome, "not_dispatched", JSON.stringify(invalid));
+    assert.equal(result.structuredContent.dispatched, false);
+  }
+  const missing = await session.callTool("macuse_observe", { scope: "menubar" });
+  assert.equal(missing.isError, true);
+  assert.equal(
+    missing.structuredContent.error?.message,
+    'scope: "menubar" requires windowId, pid, or app.',
+  );
+  assert.deepEqual(calls, []);
+});
+
 const clipboardRead = {
   scope: "clipboard",
   clipboard: { format: "text" },
@@ -2753,6 +2774,38 @@ nodeTest(
   },
 );
 
+nodeTest("target schemas reject fractional numeric identifiers", () => {
+  for (const [tool, input] of /** @type {const} */ ([
+    ["macuse_observe", { windowId: 1, pid: 1.5 }],
+    ["macuse_act", { windowId: 7, action: { type: "switch_tab", tabIndex: 1.5 } }],
+    [
+      "macuse_act",
+      {
+        windowId: 7,
+        action: { type: "drag", fromX: 0, fromY: 0, toX: 1, toY: 2, toWindowId: 1.5 },
+      },
+    ],
+    [
+      "macuse_act",
+      { windowId: 7, action: { type: "open_url", url: "https://example.test/", windowId: 1.5 } },
+    ],
+    ["macuse_observe", { displayId: 1.5 }],
+  ])) {
+    assert.throws(() => validatedInput(tool, input), Error, JSON.stringify(input));
+  }
+  for (const [branch, field] of /** @type {const} */ ([
+    ["app_quit", "pid"],
+    ["switch_tab", "tabIndex"],
+    ["drag", "toWindowId"],
+    ["open_url", "windowId"],
+  ])) {
+    const schema = actionBranch(branch).properties[field];
+    assert.ok(isObject(schema), `${branch}.${field}`);
+    assert.equal(schema.type, "number", `${branch}.${field}`);
+    assert.equal(schema.multipleOf, 1, `${branch}.${field}`);
+  }
+});
+
 nodeTest("clipboard waits take an optional count without targeting a window", async () => {
   const condition = { kind: "clipboard_changed" };
   const previous = { ...condition, changeCount: 0 };
@@ -3417,6 +3470,9 @@ nodeTest(
   async () => {
     const setValueBranch = actionBranch("set_value");
     assert.deepEqual(setValueBranch.required, ["type", "ref", "value"]);
+    assert.deepEqual(setValueBranch.properties.value, {
+      type: ["string", "number", "boolean"],
+    });
     assert.deepEqual(setValueBranch.properties.verify, {
       type: "string",
       enum: ["exact", "normalized", "changed", "none"],
@@ -3429,6 +3485,8 @@ nodeTest(
       { type: "set_value", ref: "e4", value: "hello", verify: "normalized" },
       { type: "set_value", ref: "e4", value: "100", verify: "changed" },
       { type: "set_value", ref: "e4", value: "secret", verify: "none" },
+      { type: "set_value", ref: "e4", value: 42 },
+      { type: "set_value", ref: "e4", value: false },
     ];
     const { session, calls } = fixture({
       steps: [
@@ -3454,6 +3512,19 @@ nodeTest(
       calls.map((call) => call.params.actions),
       validActions.map((action) => [action]),
     );
+
+    for (const badValue of [null, { nested: true }, [1], Number.POSITIVE_INFINITY]) {
+      const result = await session.callTool("macuse_act", {
+        windowId: 7,
+        snapshotId: "snap-1",
+        action: { type: "set_value", ref: "e4", value: badValue },
+      });
+      assert.equal(result.isError, true, JSON.stringify(badValue));
+      assert.equal(result.details.macuse.dispatched, false);
+      assert.equal(result.details.macuse.outcome, "not_dispatched");
+      assert.match(JSON.stringify(result.content), /value/u);
+    }
+    assert.equal(calls.length, validActions.length);
 
     for (const badVerify of ["fuzzy", "", 1, true]) {
       const result = await session.callTool("macuse_act", {
@@ -3692,6 +3763,54 @@ nodeTest(
     assert.deepEqual(calls, []);
   },
 );
+
+nodeTest("act rejects window-only observeOptions when displayId targets a display", async () => {
+  const { session, calls } = fixture({});
+  const action = { type: "sleep", ms: 0 };
+  for (const observeOptions of [
+    { annotate: true },
+    { diffFromSnapshotId: "baseline" },
+    { includeBrowserMetadata: true },
+    { rootRef: "e2" },
+    { rootRef: "e2", textRange: { location: 0, length: 1 } },
+    { cropRef: { role: "AXButton" } },
+    { cropRef: "e2" },
+  ]) {
+    const result = await session.callTool("macuse_act", {
+      displayId: 1,
+      action,
+      observeOptions,
+    });
+    assert.equal(
+      assertStructured(result).outcome,
+      "not_dispatched",
+      JSON.stringify(observeOptions),
+    );
+  }
+  assert.deepEqual(calls, []);
+  const allowed = { displayId: 1, action, observeOptions: { cropRect }, ocrAfter: "text" };
+  assert.equal((await session.callTool("macuse_act", allowed)).isError, false);
+  assert.equal(calls.length, 1);
+});
+
+nodeTest("act keeps window observation options when displayId is also present", async () => {
+  const { session, calls } = fixture({});
+  for (const target of [{ windowId: 7 }, { pid: 42 }, { app: "Fixture" }, { snapshotId: "s" }]) {
+    const observeOptions = {
+      annotate: true,
+      includeBrowserMetadata: true,
+      ...("snapshotId" in target ? { rootRef: "e2" } : {}),
+    };
+    const result = await session.callTool("macuse_act", {
+      ...target,
+      displayId: 1,
+      actions: [{ type: "sleep", ms: 0 }],
+      observeOptions,
+    });
+    assert.equal(result.isError, false, JSON.stringify(result.content));
+    assert.deepEqual(calls.at(-1)?.params.observeOptions, observeOptions);
+  }
+});
 
 nodeTest(
   "surface sleep with settleMs forwards snapshotId without windowId and preserves settle evidence",
@@ -4400,6 +4519,22 @@ nodeTest(
     assert.equal(valid.screenshot, undefined);
   },
 );
+
+nodeTest("clipboard observe accepts includeAx: true without forwarding it", async () => {
+  const { session, calls } = fixture({ clipboardData: "hello" });
+  const result = await session.callTool("macuse_observe", {
+    scope: "clipboard",
+    clipboard: { format: "text" },
+    includeAx: true,
+  });
+  assert.equal(result.isError, false, JSON.stringify(result.content));
+  assert.deepEqual(calls, [
+    {
+      method: "observe",
+      params: { scope: "clipboard", clipboard: { format: "text" }, cwd: process.cwd() },
+    },
+  ]);
+});
 
 nodeTest(
   "standalone macuse_wait enforces non-empty snapshotId and ref with shared validation",

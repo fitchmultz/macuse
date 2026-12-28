@@ -81,8 +81,31 @@ function bundleChecks({ bundlePath, signingMode }) {
   return [check("MacuseHelper.app installation", true, bundlePath), signing];
 }
 
-/** @param {Record<string, unknown>} reply @returns {Check[]} */
-function automationChecks({ automation, automationError }) {
+/** @returns {Check[]} */
+function unverifiedBundleChecks() {
+  const summary = "Unverified because Macuse Helper did not launch. See the ping error.";
+  return [
+    { name: "MacuseHelper.app installation", status: "skip", summary },
+    { name: "Helper code signing", status: "skip", summary },
+  ];
+}
+
+/** @param {string} status @param {boolean} prompt @returns {Check["status"]} */
+function automationStatus(status, prompt) {
+  if (status === "granted") {
+    return "pass";
+  }
+  if (status === "denied" || status === "unavailable") {
+    return "fail";
+  }
+  if (status === "not_determined") {
+    return prompt ? "fail" : "skip";
+  }
+  return "fail";
+}
+
+/** @param {Record<string, unknown>} reply @param {boolean} prompt @returns {Check[]} */
+function automationChecks({ automation, automationError }, prompt) {
   if (isObject(automationError) && typeof automationError.message === "string") {
     return [check("Browser Automation", false, automationError.message)];
   }
@@ -98,11 +121,14 @@ function automationChecks({ automation, automationError }) {
       },
     ];
   }
-  return automation.filter(isObject).map(({ bundleId, pid, status, hint }) => ({
-    name: `Browser Automation (${String(bundleId)}, PID ${String(pid)})`,
-    status: status === "granted" ? "pass" : "skip",
-    summary: typeof hint === "string" ? `${String(status)}. ${hint}` : String(status),
-  }));
+  return automation.filter(isObject).map(({ bundleId, pid, status, hint }) => {
+    const value = typeof status === "string" ? status : String(status);
+    return {
+      name: `Browser Automation (${String(bundleId)}, PID ${String(pid)})`,
+      status: automationStatus(value, prompt),
+      summary: typeof hint === "string" ? `${value}. ${hint}` : value,
+    };
+  });
 }
 
 /** @param {NativeClient} native @param {boolean} prompt @param {Check[]} checks @param {AbortSignal} signal */
@@ -127,10 +153,10 @@ async function checkPermissions(native, prompt, checks, signal) {
     const granted = "Granted to Macuse Helper.";
     const accessibilityHelp = prompt
       ? "Not granted. Approve Macuse Helper in System Settings > Privacy & Security > Accessibility."
-      : "Not granted. To inspect or control windows, allow Macuse Helper when asked for Accessibility.";
+      : "Not granted. Enable Macuse Helper in System Settings > Privacy & Security > Accessibility, or run macuse-doctor --prompt.";
     const screenHelp = prompt
       ? "Not granted. Approve Macuse Helper in System Settings > Privacy & Security > Screen & System Audio Recording."
-      : "Not granted. For screenshots or text recognition, allow Macuse Helper when asked for Screen Recording.";
+      : "Not granted. Enable Macuse Helper in System Settings > Privacy & Security > Screen & System Audio Recording, or run macuse-doctor --prompt.";
     checks.push(
       check(
         "Accessibility permission",
@@ -142,7 +168,7 @@ async function checkPermissions(native, prompt, checks, signal) {
         reply.screenCapture,
         reply.screenCapture ? granted : screenHelp,
       ),
-      ...automationChecks(reply),
+      ...automationChecks(reply, prompt),
     );
     return reply.accessibility;
   } catch (error) {
@@ -169,22 +195,49 @@ async function checkDiscovery(native, includeWindows, signal) {
     const count = Array.isArray(reply.windows) ? reply.windows.length : undefined;
     const unavailable = Array.isArray(reply.unavailable) ? reply.unavailable.length : 0;
     const windows = includeWindows
-      ? check(
-          "Window discovery",
-          count !== undefined,
-          count === undefined
-            ? "Window count is missing."
-            : `${count} windows; ${unavailable} apps could not be inspected.`,
-        )
+      ? windowDiscoveryCheck(count, unavailable)
       : {
           name: "Window discovery",
           status: /** @type {const} */ ("skip"),
           summary: "Accessibility permission not confirmed.",
         };
-    return [check("Display discovery", true, `${reply.displays.length} displays.`), windows];
+    const displays = reply.displays.length;
+    return [
+      check("Display discovery", displays > 0, `${countLabel(displays, "display")}.`),
+      windows,
+    ];
   } catch (error) {
     return [check("Display and window discovery", false, errorMessage(error))];
   }
+}
+
+/** @param {number} count @param {string} noun */
+function countLabel(count, noun) {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+/** @param {number | undefined} count @param {number} unavailable @returns {Check} */
+function windowDiscoveryCheck(count, unavailable) {
+  if (count === undefined) {
+    return check("Window discovery", false, "Window count is missing.");
+  }
+  const windows = countLabel(count, "window");
+  const apps = countLabel(unavailable, "app");
+  if (count === 0 && unavailable > 0) {
+    return check(
+      "Window discovery",
+      false,
+      `No accessible windows found; ${apps} could not be inspected.`,
+    );
+  }
+  if (count === 0) {
+    return check("Window discovery", true, "Desktop has no open windows.");
+  }
+  return check(
+    "Window discovery",
+    true,
+    unavailable === 0 ? `${windows} found.` : `${windows} found; ${apps} could not be inspected.`,
+  );
 }
 
 /** @param {boolean} prompt @returns {Promise<Check[] | undefined>} */
@@ -200,25 +253,24 @@ async function nativeChecks(prompt) {
   if (!isMac) {
     return checks;
   }
-  checks.push(
-    check("Apple silicon", process.arch === "arm64", `Node architecture: ${process.arch}.`),
+  const appleSilicon = check(
+    "Apple silicon",
+    process.arch === "arm64",
+    `Node architecture: ${process.arch}.`,
   );
-  if (sourceIdentity !== "") {
-    const compiler = commandCheck("Swift compiler (xcrun swiftc)", "/usr/bin/xcrun", [
-      "--find",
-      "swiftc",
-    ]);
-    checks.push(compiler);
-    if (compiler.status === "fail") {
-      return checks;
-    }
+  checks.push(appleSilicon);
+  if (appleSilicon.status === "fail") {
+    return checks;
   }
   return withSignals(async ({ signal }) => {
     const native = new NativeClient();
     await withCleanup(
       async () => {
         const ping = await pingHelper(native, signal);
-        checks.push(...bundleChecks(native.status()), ping);
+        checks.push(
+          ...(ping.status === "pass" ? bundleChecks(native.status()) : unverifiedBundleChecks()),
+          ping,
+        );
         if (ping.status === "pass") {
           const trusted = await checkPermissions(native, prompt, checks, signal);
           signal.throwIfAborted();

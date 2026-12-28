@@ -28,7 +28,7 @@ export type TargetCheck<T> =
   | { code: "wrong_host" | "stale_snapshot"; message: string };
 
 export type RuntimeTargets = {
-  readonly recordResult: (result: Record<string, unknown>) => void;
+  readonly recordResult: (result: Record<string, unknown>, request?: unknown) => void;
   readonly checkCall: <T>(tool: string, args: T) => TargetCheck<T>;
 };
 

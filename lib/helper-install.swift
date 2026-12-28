@@ -5,7 +5,6 @@ import os
 // Store the hash on the bundle so publishing the directory also publishes its stamp.
 let hashAttribute = "com.fitchmultz.macuse.build-hash"
 let commandTimeoutSeconds = 60
-let terminationGraceSeconds = 2
 
 func reportStderr(_ message: String) {
     message.withCString { pointer in
@@ -216,14 +215,7 @@ func sweepStaleStages(in base: URL, files: FileManager) {
     }
 }
 
-func stopAndWait(_ process: Process, exited: OSAllocatedUnfairLock<Bool>) {
-    if !exited.withLock({ $0 }) && process.isRunning {
-        process.terminate()
-    }
-    let graceDeadline = ContinuousClock.now + .seconds(terminationGraceSeconds)
-    while !exited.withLock({ $0 }) && ContinuousClock.now < graceDeadline {
-        Thread.sleep(forTimeInterval: 0.025)
-    }
+func killAndWait(_ process: Process, exited: OSAllocatedUnfairLock<Bool>) {
     if !exited.withLock({ $0 }) && process.isRunning {
         let pid = process.processIdentifier
         if kill(pid, SIGKILL) != 0 {
@@ -257,11 +249,11 @@ func run(_ path: String, _ arguments: [String], shutdown: ShutdownState) throws(
     let deadline = ContinuousClock.now + .seconds(commandTimeoutSeconds)
     while !exited.withLock({ $0 }) {
         if let sig = shutdown.signal {
-            stopAndWait(process, exited: exited)
+            killAndWait(process, exited: exited)
             throw .interrupted(signal: sig)
         }
         if ContinuousClock.now >= deadline {
-            stopAndWait(process, exited: exited)
+            killAndWait(process, exited: exited)
             throw .commandTimedOut(path: path, seconds: commandTimeoutSeconds)
         }
         Thread.sleep(forTimeInterval: 0.025)

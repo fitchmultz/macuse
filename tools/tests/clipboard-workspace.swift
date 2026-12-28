@@ -3,6 +3,12 @@ import CryptoKit
 
 private struct TestFailure: Error { let message: String }
 
+private final class EmptyPasteboardProvider: NSObject, NSPasteboardItemDataProvider {
+  func pasteboard(
+    _ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType
+  ) {}
+}
+
 private func check(_ truth: @autoclosure () throws -> Bool, _ message: String) throws {
   if try !truth() { throw TestFailure(message: message) }
 }
@@ -165,6 +171,7 @@ private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throw
     try await checkInterruptedPaste(on: board, changed: true)
     try checkFailedRestoreAfterNewCopy(on: board)
     try checkFailedRestoreWhileStillOwned(on: board)
+    try checkUnpreservablePasteboardBackup(on: board)
     print("Passed interrupted paste restoration on a background queue and preservation of a newer copy")
   }
 
@@ -177,14 +184,15 @@ private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throw
   @MainActor private static func checkFailedRestoreAfterNewCopy(on board: NSPasteboard) throws {
     board.clearContents()
     try check(board.setString("original", forType: .string), "Couldn't write original text")
+    let backup = try pasteboardBackup(board)
     let original = board.changeCount
-    let savedOriginal = try makeItem("original")
     let incoming1 = try makeItem("temporary-1")
     let restore = PendingPasteRestore { target, items in
       if items.first?.string(forType: .string) == "original" { return false }
       return target.writeObjects(items)
     }
-    try restore.writeTemporaryItem(incoming1, to: board, replacing: original, savedItems: [savedOriginal])
+    try restore.writeTemporaryItem(
+      incoming1, to: board, replacing: original, savedItems: backup)
     let tempCount = board.changeCount
     try expectFailure(.unknownOutcome) { _ = try restore.restoreIfOwned() }
     try check(board.changeCount != tempCount, "Failed restore should have taken ownership via clearContents")
@@ -192,10 +200,11 @@ private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throw
     // A new user copy advances changeCount past Macuse's failed restore generation.
     board.clearContents()
     try check(board.setString("user-copy", forType: .string), "Couldn't write new user copy")
+    let userBackup = try pasteboardBackup(board)
     let userCount = board.changeCount
-    let savedUserCopy = try makeItem("user-copy")
     let incoming2 = try makeItem("temporary-2")
-    try restore.writeTemporaryItem(incoming2, to: board, replacing: userCount, savedItems: [savedUserCopy])
+    try restore.writeTemporaryItem(
+      incoming2, to: board, replacing: userCount, savedItems: userBackup)
     try check(board.string(forType: .string) == "temporary-2", "Retry after new copy didn't write temporary item")
     try check(try restore.restoreIfOwned(), "Retry after new copy didn't restore")
     try check(board.string(forType: .string) == "user-copy", "Retry overwrote or lost the new user copy")
@@ -205,8 +214,8 @@ private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throw
   @MainActor private static func checkFailedRestoreWhileStillOwned(on board: NSPasteboard) throws {
     board.clearContents()
     try check(board.setString("original", forType: .string), "Couldn't write original text")
+    let backup = try pasteboardBackup(board)
     let original = board.changeCount
-    let savedOriginal = try makeItem("original")
     let incoming1 = try makeItem("temporary-1")
     var failOriginalRestore = true
     let restore = PendingPasteRestore { target, items in
@@ -216,20 +225,53 @@ private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throw
       }
       return target.writeObjects(items)
     }
-    try restore.writeTemporaryItem(incoming1, to: board, replacing: original, savedItems: [savedOriginal])
+    try restore.writeTemporaryItem(
+      incoming1, to: board, replacing: original, savedItems: backup)
     try expectFailure(.unknownOutcome) { _ = try restore.restoreIfOwned() }
     let ownedAfterFailure = board.changeCount
 
     // Another paste arrives while Macuse still owns the clipboard; its backup reflects
     // Macuse's cleared/temporary state, which must not replace the user's original saved items.
-    let bogusBackup = try makeItem("temporary-1")
+    let currentBackup = try pasteboardBackup(board)
     let incoming2 = try makeItem("temporary-2")
     try restore.writeTemporaryItem(
-      incoming2, to: board, replacing: ownedAfterFailure, savedItems: [bogusBackup])
+      incoming2, to: board, replacing: ownedAfterFailure, savedItems: currentBackup)
     try check(board.string(forType: .string) == "temporary-2", "Retry while owned didn't write temporary item")
     try check(try restore.restoreIfOwned(), "Retry while owned didn't restore original items")
     try check(board.string(forType: .string) == "original", "Retry while owned lost the original saved items")
     try check(try !restore.restoreIfOwned(), "Pending paste stayed active after restoring original items")
+  }
+
+  @MainActor private static func checkUnpreservablePasteboardBackup(on board: NSPasteboard) throws {
+    board.clearContents()
+    let promised = NSPasteboardItem()
+    let provider = EmptyPasteboardProvider()
+    try check(
+      promised.setDataProvider(provider, forTypes: [.string]),
+      "Couldn't prepare promised pasteboard item")
+    try check(board.writeObjects([promised]), "Couldn't write promised pasteboard item")
+    let promisedCount = board.changeCount
+    try check(board.pasteboardItems?.first?.types == [.string], "Promised item types missing")
+    try check(
+      board.pasteboardItems?.first?.data(forType: .string) == nil,
+      "Promised item unexpectedly materialized")
+    try expectFailure(.actionFailed) { _ = try pasteboardBackup(board) }
+    try check(
+      board.changeCount == promisedCount && board.pasteboardItems?.count == 1,
+      "Failed backup changed promised pasteboard content")
+
+    // Any unpreservable item refuses the whole backup, even alongside materialized items.
+    board.clearContents()
+    let ordinary = try makeItem("ordinary")
+    let mixedPromised = NSPasteboardItem()
+    let mixedProvider = EmptyPasteboardProvider()
+    try check(
+      mixedPromised.setDataProvider(mixedProvider, forTypes: [.string]),
+      "Couldn't prepare mixed promised item")
+    try check(board.writeObjects([ordinary, mixedPromised]), "Couldn't write mixed pasteboard items")
+    let mixedCount = board.changeCount
+    try expectFailure(.actionFailed) { _ = try pasteboardBackup(board) }
+    try check(board.changeCount == mixedCount, "Failed mixed backup changed the pasteboard")
   }
 
   @MainActor private static func checkInterruptedPaste(on board: NSPasteboard, changed: Bool)
@@ -237,13 +279,13 @@ private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throw
   {
     board.clearContents()
     try check(board.setString("original", forType: .string), "Couldn't write original text")
+    let backup = try pasteboardBackup(board)
     let original = board.changeCount
-    let saved = NSPasteboardItem()
-    try check(saved.setString("original", forType: .string), "Couldn't prepare original text")
     let incoming = NSPasteboardItem()
     try check(incoming.setString("temporary", forType: .string), "Couldn't prepare temporary text")
     let restore = PendingPasteRestore()
-    try restore.writeTemporaryItem(incoming, to: board, replacing: original, savedItems: [saved])
+    try restore.writeTemporaryItem(
+      incoming, to: board, replacing: original, savedItems: backup)
     let owned = board.changeCount
     try check(owned != original, "Temporary write didn't take ownership")
     try check(board.string(forType: .string) == "temporary", "Temporary write failed")

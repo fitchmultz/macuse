@@ -130,6 +130,51 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "deferringPolicyEvaluationSuppression records preserve deduplication and held grabs",
+  async () => {
+    const suppression = `cafe02[SetFrontProcessWithInfo]: [DeferringManager] Updating policy {
+    advicePolicy: .frontmost;
+    frontmostProcess: 0x0-0x46046 (DockDoor) mainConnectionID: B3103;
+} for reason: deferringPolicyEvaluationSuppression`;
+    assert.deepEqual(
+      await collect([
+        focus(policy),
+        focus(suppression, "2026-03-18 10:28:32.900000-0700"),
+        focus(policy, "2026-03-18 10:28:33.000000-0700"),
+      ]),
+      [change],
+    );
+    const rows = await collect([
+      focus(grab),
+      focus(suppression, "2026-03-18 10:28:32.900000-0700"),
+      focus(during, "2026-03-18 10:28:33.000000-0700"),
+      focus(release, "2026-03-18 10:28:34.000000-0700"),
+    ]);
+    assert.deepEqual(rows, [
+      {
+        at,
+        source: "history",
+        event: "StealKeyFocusReturningID",
+        frontmost: { app: "Example App" },
+        keyboardRecipient: utility,
+      },
+      {
+        ...change,
+        event: "SetFrontProcessWithInfo",
+        at: "2026-03-18T17:28:33.000Z",
+        keyboardRecipient: utility,
+      },
+      {
+        ...change,
+        event: "ReleaseKeyFocusWithID",
+        at: "2026-03-18T17:28:34.000Z",
+        keyboardRecipient: browser,
+      },
+    ]);
+  },
+);
+
 nodeTest("unobserved, released or mismatched grabs never supply a recipient", async () => {
   for (const lines of [
     [focus(during)],
@@ -171,6 +216,7 @@ nodeTest("focusHistory reaps a SIGTERM-ignoring child before settling", () => {
     const fakeChild = Object.assign(new EventEmitter(), {
       pid: 12345,
       stdout: new PassThrough(),
+      stderr: new PassThrough(),
       get exitCode() { return childState.exitCode; },
       get signalCode() { return childState.signalCode; },
       kill(sig = "SIGTERM") {
@@ -216,6 +262,55 @@ nodeTest("focusHistory reaps a SIGTERM-ignoring child before settling", () => {
     await gen.return(undefined);
     assert.equal(childState.closed, true, "child must be reaped before generator settles");
     assert.deepEqual(childState.killed, ["SIGTERM", "SIGKILL"]);
+  `;
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    encoding: "utf8",
+    timeout: 8000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr !== "" ? result.stderr : result.stdout);
+});
+
+nodeTest("focusHistory includes log stderr when the history command fails", () => {
+  const focusHistoryUrl = new URL("../../lib/focus-history.mjs", import.meta.url).href;
+  const script = `
+    import assert from "node:assert/strict";
+    import { registerHooks } from "node:module";
+    import { EventEmitter } from "node:events";
+    import { PassThrough } from "node:stream";
+    const fakeChild = Object.assign(new EventEmitter(), {
+      pid: 12345,
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      exitCode: null,
+      signalCode: null,
+      kill() { return true; },
+    });
+    const fakeModuleUrl = "data:text/javascript," + encodeURIComponent(
+      "export function spawn() { return globalThis.__macuseFakeChild; }",
+    );
+    globalThis.__macuseFakeChild = fakeChild;
+    registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier === "node:child_process") {
+          return { url: fakeModuleUrl, shortCircuit: true };
+        }
+        return next(specifier, context);
+      },
+    });
+    const { focusHistory } = await import(${JSON.stringify(focusHistoryUrl)});
+    fakeChild.stdout.end();
+    fakeChild.stderr.end("log: failed to access WindowServer: permission denied");
+    fakeChild.exitCode = 2;
+    const gen = focusHistory("1m", new AbortController().signal);
+    const pending = gen.next();
+    await new Promise((resolve) => setImmediate(resolve));
+    fakeChild.emit("close", 2, null);
+    await assert.rejects(pending, (error) =>
+      error instanceof Error &&
+      error.message.includes("Unable to read WindowServer focus history") &&
+      error.message.includes("permission denied")
+    );
   `;
   const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
     encoding: "utf8",

@@ -1,6 +1,13 @@
 import { evaluate } from "./evaluate.js";
 import { runPage } from "./page.js";
-import { forgetTab, moveTab, observeFocus, openWindowId, rememberTab } from "./tab-windows.js";
+import {
+  forgetTab,
+  inDedicatedWindow,
+  moveTab,
+  observeFocus,
+  openWindowId,
+  rememberTab,
+} from "./tab-windows.js";
 
 /** @typedef {Parameters<typeof runPage>[0]} PageStep */
 /** @typedef {{type:"page_open",url:string,timeoutMs:number} | {type:"page_navigate",url:string,timeoutMs:number}} Navigation */
@@ -421,9 +428,6 @@ async function navigationResult(tabId, step, initial) {
 
 /** @param {Navigation} step */
 async function open(step) {
-  if (!validTimeout(step.timeoutMs)) {
-    return failure("invalid_argument", "timeoutMs must be a positive safe integer.");
-  }
   let windowId;
   try {
     windowId = await openWindowId();
@@ -438,7 +442,13 @@ async function open(step) {
   if (windowId === undefined) {
     return failure("target_not_found", "No normal browser window is available for a new tab.");
   }
-  const tab = await chrome.tabs.create({ active: false, windowId, url: step.url });
+  let tab;
+  try {
+    tab = await chrome.tabs.create({ active: false, windowId, url: step.url });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return failure("action_failed", `Could not open a new tab: ${message}`, false);
+  }
   if (tab.id === undefined) {
     return failure("unknown_outcome", "Browser did not return the new tab ID.");
   }
@@ -460,9 +470,12 @@ async function run(tabId, step) {
   }
   if (step.type === "page_close") {
     if (tab.active) {
+      const detached = await inDedicatedWindow(tabId, tab.windowId);
       return failure(
         "focus_required",
-        "Closing the selected tab changes selection. Use close_tab for that action.",
+        detached
+          ? "Closing the selected tab changes selection. Use page_return to move it back to its original window first, or close_tab for that action."
+          : "Closing the selected tab changes selection. Use close_tab for that action.",
       );
     }
     await chrome.tabs.remove(tabId);
@@ -503,7 +516,7 @@ function preflightReply(tab, step) {
   if (tab.discarded || tab.frozen) {
     return failure(
       "target_changed",
-      "This tab is discarded or frozen and cannot run page actions.",
+      "This tab is discarded or frozen and cannot run page actions. Select or reload the tab in the browser, then re-run macuse_list.",
     );
   }
   if (tab.pendingUrl !== undefined) {
@@ -715,25 +728,29 @@ const stableConnectionMs = 5_000;
 let connection;
 /** @type {Set<chrome.runtime.Port>} */
 const popups = new Set();
-let connected = false;
+/** @typedef {"connecting" | "connected" | "unavailable"} ConnectionStatus */
+/** @type {ConnectionStatus} */
+let connectionStatus = "connecting";
 let retryAttempt = 0;
 /** @type {ReturnType<typeof setTimeout> | undefined} */
 let reconnectTimer;
 
-/** @param {chrome.runtime.Port} port @param {boolean} value */
-function postPopup(port, value) {
+/** @typedef {{status: ConnectionStatus}} PopupMessage */
+
+/** @param {chrome.runtime.Port} port @param {PopupMessage} message */
+function postPopup(port, message) {
   try {
-    port.postMessage(value);
+    port.postMessage(message);
   } catch {
     popups.delete(port);
   }
 }
 
-/** @param {boolean} ready */
-function updateConnection(ready) {
-  connected = ready;
+/** @param {ConnectionStatus} status */
+function updateConnection(status) {
+  connectionStatus = status;
   for (const port of popups) {
-    postPopup(port, ready);
+    postPopup(port, { status });
   }
 }
 
@@ -860,12 +877,15 @@ function connect(reconnecting = false) {
   if (connection) {
     return;
   }
+  if (connectionStatus !== "connecting") {
+    updateConnection("connecting");
+  }
   /** @type {chrome.runtime.Port} */
   let port;
   try {
     port = chrome.runtime.connectNative("com.fitchmultz.macuse");
   } catch {
-    updateConnection(false);
+    updateConnection("unavailable");
     // Avoid retrying synchronously on the same stack when connectNative throws immediately.
     retryAttempt = Math.max(retryAttempt, 1);
     scheduleReconnect();
@@ -882,8 +902,8 @@ function connect(reconnecting = false) {
     if (typeof message.id !== "string") {
       return;
     }
-    if (!connected) {
-      updateConnection(true);
+    if (connectionStatus !== "connected") {
+      updateConnection("connected");
     }
     if (!received) {
       received = true;
@@ -926,14 +946,16 @@ function connect(reconnecting = false) {
     const error = chrome.runtime.lastError;
     chunks.clear();
     connection = undefined;
-    updateConnection(false);
     if (received && Date.now() - connectedAt >= stableConnectionMs) {
       retryAttempt = 0;
     }
     // Reconnect after a working link drops (including handshake-only idle host exits),
     // not when setup failed before the first message.
     if (received || (!reconnecting && (!error || error.message === "Native host has exited."))) {
+      updateConnection("connecting");
       scheduleReconnect();
+    } else {
+      updateConnection("unavailable");
     }
   });
 }
@@ -941,10 +963,10 @@ function connect(reconnecting = false) {
 chrome.tabs.onRemoved.addListener(forgetTab);
 chrome.tabs.onReplaced.addListener((_id, oldId) => forgetTab(oldId));
 chrome.runtime.onConnect.addListener((port) => {
-  popups.add(port);
   port.onDisconnect.addListener(() => popups.delete(port));
   connect();
-  postPopup(port, connected);
+  popups.add(port);
+  postPopup(port, { status: connectionStatus });
 });
 chrome.runtime.onStartup.addListener(() => connect());
 if (typeof chrome.runtime.onInstalled === "object") {

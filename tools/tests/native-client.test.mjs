@@ -74,8 +74,8 @@ async function sharedClient(options) {
   }
 }
 
-/** @param {import("node:test").TestContext} t */
-async function listeningDaemon(t) {
+/** @param {import("node:test").TestContext} t @param {(socket:import("node:net").Socket) => void} [handle] */
+async function listeningDaemon(t, handle) {
   const dir = await mkdtemp(join(tmpdir(), "mu-rpc-"));
   const bundle = { ...(await fixtureBundle()), appPath: join(dir, "MacuseHelper.app") };
   ensureHelperBundle.mock.mockImplementation(async () => bundle);
@@ -85,6 +85,10 @@ async function listeningDaemon(t) {
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
     socket.write(JSON.stringify({ hello: true, pid: 4242, buildTag: bundle.buildTag }) + "\n");
+    if (handle !== undefined) {
+      handle(socket);
+      return;
+    }
     createInterface({ input: socket }).on("line", (line) => {
       const request = /** @type {unknown} */ (JSON.parse(line));
       assert.ok(isObject(request) && typeof request.method === "string");
@@ -100,7 +104,9 @@ async function listeningDaemon(t) {
     await server[Symbol.asyncDispose]();
     await rm(dir, { recursive: true, force: true });
   });
-  server.listen(daemonSocketPath(bundle.appPath));
+  const path = daemonSocketPath(bundle.appPath);
+  assert.ok(path !== undefined);
+  server.listen(path);
   await once(server, "listening");
 }
 
@@ -184,6 +190,7 @@ for (const restart of [false, true]) {
       gate.resolve();
       await operation;
       assert.equal(client.status().running, restart);
+      assert.equal(client.status().launchError, undefined);
     },
   );
 }
@@ -213,6 +220,7 @@ nodeTest("malformed daemon identities close once without dispatch", async (t) =>
     });
     assert.equal(sessions.closed, closed + 1);
     assert.equal(client.status().pid, undefined);
+    assert.match(client.status().launchError ?? "", /did not identify itself/u);
   }
   assert.equal(methods.length, start);
 });
@@ -311,7 +319,9 @@ nodeTest("cancel write and close failures do not hide a lost reply", async (t) =
 
 /** @param {string} appPath */
 async function openDaemon(appPath) {
-  const socket = await connectDaemon(daemonSocketPath(appPath), new AbortController().signal);
+  const path = daemonSocketPath(appPath);
+  assert.ok(path !== undefined);
+  const socket = await connectDaemon(path, new AbortController().signal);
   assert.ok(socket);
   return { ...socket, transport: "socket", sharedDaemon: true };
 }
@@ -443,6 +453,10 @@ nodeTest("non-abort helper startup errors keep their original code and message",
     assert.deepEqual(error.details, { outcome: "not_dispatched", dispatched: false });
     return true;
   });
+  assert.equal(client.status().launchError, failure.message);
+  delete sessions.bundleGate;
+  await client.call("list");
+  assert.equal(client.status().launchError, undefined);
 });
 
 nodeTest(
@@ -507,6 +521,7 @@ nodeTest("a stream write failure cannot rule out a partially dispatched mutation
     message: /Fixture stream write failed/u,
     details: { dispatched: true, outcome: "unknown" },
   });
+  assert.equal(client.status().launchError, undefined);
 });
 
 nodeTest("stop disconnects a shared socket; only restart requests daemon shutdown", async (t) => {
@@ -882,7 +897,123 @@ nodeTest("a long request deadline spans Node timers without repeating the action
   now++;
   t.mock.timers.tick(1);
   await pending;
-  assert.deepEqual(methods.slice(start), ["act"]);
+  assert.deepEqual(methods.slice(start), ["act", "cancel"]);
+});
+
+nodeTest("aborting an exclusive action sends its cancellation before daemon EOF", async (t) => {
+  const controller = new AbortController();
+  /** @type {Record<string, unknown>[]} */
+  const frames = [];
+  const ended = Promise.withResolvers();
+  await listeningDaemon(t, (socket) => {
+    createInterface({ input: socket }).on("line", (line) => {
+      const frame = /** @type {unknown} */ (JSON.parse(line));
+      assert.ok(isObject(frame));
+      frames.push(frame);
+      controller.abort();
+    });
+    socket.once("end", () => ended.resolve(undefined));
+  });
+  launchHelperSession.mock.mockImplementationOnce(openDaemon);
+  await using client = await sharedClient();
+  await assert.rejects(
+    client.call("act", { action: { type: "sleep", ms: 1000 } }, { signal: controller.signal }),
+    { code: "unknown_outcome", details: { dispatched: true, outcome: "unknown" } },
+  );
+  await ended.promise;
+  assert.equal(frames[0]?.method, "act");
+  assert.deepEqual(frames.slice(1), [{ cancel: frames[0].id }]);
+  assert.equal(client.status().running, false);
+});
+
+nodeTest(
+  "a stalled daemon cannot hold the queue after an exclusive abort",
+  { timeout: 5000 },
+  async (t) => {
+    await listeningDaemon(t, (socket) => socket.pause());
+    launchHelperSession.mock.mockImplementationOnce(openDaemon);
+    await using client = await sharedClient();
+    const controller = new AbortController();
+    const action = assert.rejects(
+      client.call(
+        "act",
+        { action: { type: "paste", text: "x".repeat(4 * 1024 * 1024) } },
+        { signal: controller.signal },
+      ),
+      { code: "unknown_outcome", details: { dispatched: true, outcome: "unknown" } },
+    );
+    await t.waitFor(async () => {
+      const session = await launchHelperSession.mock.calls.at(-1)?.result;
+      assert.equal(session?.output.writableNeedDrain, true);
+    });
+    const read = client.call("list");
+    controller.abort();
+    await action;
+    await read;
+    assert.equal(client.status().activeRequests, 0);
+  },
+);
+
+nodeTest("a timed-out recording expiry check retries on the same live helper", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const advance = async (/** @type {number} */ ms) => {
+    now += ms;
+    t.mock.timers.tick(ms);
+    await nextTurn();
+  };
+  await using client = new NativeClient({ idleTimeoutMs: 60 });
+  const release = hold(t, "record_status");
+  sessions.recordStatusReply = () => ({ active: false });
+  t.after(() => {
+    delete sessions.recordStatusReply;
+  });
+  const start = methods.length;
+  const opened = sessions.opened;
+  await client.call("record_start", { active: true, elapsedMs: 0, maxDurationSec: 1 });
+  await advance(1025);
+  await advance(5000);
+  release();
+  await advance(500);
+  await advance(60);
+  assert.deepEqual(methods.slice(start), [
+    "record_start",
+    "record_status",
+    "cancel",
+    "record_status",
+  ]);
+  assert.equal(sessions.opened, opened + 1);
+  assert.equal(client.status().running, false);
+});
+
+nodeTest("a disconnected recording clears status and joins cleanup before reconnect", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await using client = await sharedClient({ idleTimeoutMs: 60 });
+  await client.call("record_start", { active: true, maxDurationSec: 1 });
+  const session = await launchHelperSession.mock.calls.at(-1)?.result;
+  assert.ok(session);
+  const close = session.close;
+  const gate = Promise.withResolvers();
+  t.mock.method(session, "close", async () => {
+    await gate.promise;
+    await close();
+  });
+  session.input.push(null);
+  await nextTurn();
+  const lost = client.status();
+  assert.equal(lost.running, false);
+  assert.equal(lost.transport, undefined);
+  assert.equal(lost.sharedDaemon, undefined);
+  assert.equal(lost.pid, undefined);
+  const read = client.call("list");
+  const pending = await Promise.race([read, nextTurn("pending")]);
+  gate.resolve(undefined);
+  assert.equal(pending, "pending");
+  await read;
+  t.mock.timers.tick(60);
+  await nextTurn();
+  assert.equal(client.status().running, false);
 });
 
 nodeTest(
