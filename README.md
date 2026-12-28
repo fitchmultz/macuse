@@ -4,7 +4,7 @@ Macuse lets your coding agent work in Mac apps and browser tabs where you’re a
 
 ## Install and start
 
-You’ll need an Apple Silicon Mac running macOS 14.0+ and arm64 Node.js `24.22.3+` (24.x) or `26.13.1+`.
+You’ll need an Apple Silicon Mac running macOS 14.0+ and arm64 Node.js `24.22.3+` (24.x) or `26.13.1+`. CI qualifies Node 26; Node 24 remains within the declared range but is not CI-qualified.
 
 Using [Antigravity, Cursor, Claude Desktop, Claude Code, Codex or another MCP client](https://github.com/fitchmultz/macuse/blob/main/docs/reference/cursor-mcp-setup.md)? You can skip Pi and connect your client directly.
 
