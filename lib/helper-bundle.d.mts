@@ -9,6 +9,7 @@ export interface HelperSession {
   setPid?: (pid: number) => void;
   setReferenced: (active: boolean) => void;
   close: () => Promise<void>;
+  [Symbol.asyncDispose]: () => Promise<void>;
 }
 export function terminateHelperPid(pid: number | undefined, signal?: AbortSignal): Promise<void>;
 export function daemonSocketPath(appPath: string): string;
@@ -20,8 +21,8 @@ export function connectDaemon(
 export function ensureHelperBundle(signal?: AbortSignal): Promise<{
   appPath: string;
   bundleId: string;
-  signingMode: string;
-  buildTag?: string;
+  signingMode: "release" | "configured";
+  buildTag: string;
 }>;
 export function launchHelperSession(
   appPath: string,

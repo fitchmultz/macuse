@@ -14,21 +14,21 @@ export type ModelLike = {
   api: string;
   input?: readonly string[];
 };
-export const MACUSE_IMAGE_TOOLS: ReadonlySet<string>;
+export const MACUSE_IMAGE_TOOLS: Readonly<Pick<ReadonlySet<string>, "has">>;
 export function canRestoreMacuseImages(model: ModelLike | null | undefined): boolean;
 export function retainMacuseOriginals(
-  message: AgentMessage,
+  message: HookMessage | null | undefined,
   resizeOptions?: ModelImageResizeOptions,
 ): void | Promise<void>;
 export function restoreMacuseImages(
   payload: unknown,
-  retained: Map<string, AgentMessage>,
+  retained: ReadonlyMap<string, HookMessage | null>,
   model: ModelLike | null | undefined,
-): unknown;
+): { input: unknown[] } | undefined;
 export function macuseImageIndex(): {
   reset: () => void;
   messageEnd: (
-    message: AgentMessage,
+    message: HookMessage | null | undefined,
     resizeOptions?: ModelImageResizeOptions,
   ) => void | Promise<void>;
   select: (

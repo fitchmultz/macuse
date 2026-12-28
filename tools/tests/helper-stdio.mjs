@@ -8,6 +8,7 @@ import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { isObject } from "../../lib/guards.mjs";
+import { swiftTestArgs } from "../../lib/helper-build.mjs";
 import { MAX_RPC_FRAME_BYTES } from "../../lib/native-client.mjs";
 
 const exec = promisify(execFile);
@@ -27,6 +28,29 @@ function reader(lines) {
 }
 
 /**
+ * @param {import("node:child_process").ChildProcess} child
+ * @param {Promise<unknown[]>} exited
+ */
+async function terminateChild(child, exited) {
+  const settled = exited.catch(() => null);
+  if (child.exitCode !== null || child.signalCode !== null) {
+    await settled;
+    return;
+  }
+  child.kill("SIGTERM");
+  const timer = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+    }
+  }, 2_000);
+  try {
+    await settled;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * @param {string} binary
  * @param {Array<{ method: string, params: Record<string, unknown> }>} requests
  * @returns {Promise<Array<Record<string, unknown>>>}
@@ -38,14 +62,19 @@ async function runStdioRpc(binary, requests) {
   const lines = createInterface({ input: child.stdout });
   const read = reader(lines);
   const exited = once(child, "exit");
+  let completed = false;
   try {
     for (const [index, request] of requests.entries()) {
       child.stdin.write(`${JSON.stringify({ id: String(index + 1), ...request })}\n`);
       responses.push(await read());
     }
+    completed = true;
   } finally {
     lines.close();
     child.stdin.end();
+    if (!completed) {
+      await terminateChild(child, exited);
+    }
   }
   assert.deepEqual(await exited, [0, null]);
   return responses;
@@ -289,16 +318,23 @@ async function compileFlockHelper(dir) {
     [
       "import Darwin",
       "import Foundation",
-      "guard CommandLine.arguments.count == 2 else { exit(2) }",
-      "let fd = open(CommandLine.arguments[1], O_RDONLY | O_DIRECTORY | O_CLOEXEC)",
-      "guard fd >= 0, flock(fd, LOCK_EX) == 0 else { exit(3) }",
-      'FileHandle.standardOutput.write(Data("LOCKED\\n".utf8))',
-      "_ = FileHandle.standardInput.readDataToEndOfFile()",
-      "close(fd)",
+      "@main struct FlockHolder {",
+      "  static func main() {",
+      "    guard CommandLine.arguments.count == 2 else { exit(2) }",
+      "    let fd = open(CommandLine.arguments[1], O_RDONLY | O_DIRECTORY | O_CLOEXEC)",
+      "    guard fd >= 0, flock(fd, LOCK_EX) == 0 else { exit(3) }",
+      "    defer { close(fd) }",
+      '    FileHandle.standardOutput.write(Data("LOCKED\\n".utf8))',
+      "    _ = FileHandle.standardInput.readDataToEndOfFile()",
+      "  }",
+      "}",
       "",
     ].join("\n"),
   );
-  await exec("xcrun", ["swiftc", source, "-o", binary]);
+  await exec("xcrun", [...swiftTestArgs({ optimize: true }), source, "-o", binary], {
+    timeout: 60_000,
+    killSignal: "SIGKILL",
+  });
   return binary;
 }
 
@@ -644,8 +680,7 @@ async function checkDaemon(binary) {
     assert.deepEqual(await exited, [0, null]);
     await assert.rejects(stat(path), { code: "ENOENT" });
   } finally {
-    child.kill();
-    await exited;
+    await terminateChild(child, exited);
     await rm(dir, { recursive: true, force: true });
   }
 }

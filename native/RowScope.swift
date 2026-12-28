@@ -1,6 +1,6 @@
 import AppKit
 
-enum RowScope: String {
+enum RowScope: String, Sendable {
   case all, selected, visible
 
   init(_ action: Object) throws {
@@ -15,6 +15,12 @@ extension AXTableRows {
   func scopedRows(
     _ scope: RowScope, range: Range<Int>, total: Int
   ) throws -> [(index: Int, el: AXUIElement)] {
+    guard total >= 0 else {
+      throw RPCError(.actionFailed, "AXRows returned a negative row count.")
+    }
+    guard range.lowerBound >= 0, range.upperBound <= total else {
+      throw RPCError(.invalidArgument, "AXRows range is outside the table's \(total) rows.")
+    }
     let key: String
     switch scope {
     case .all: return Array(zip(range, try rows(range)))
@@ -42,13 +48,20 @@ extension AXTableRows {
     var result = [(index: Int, el: AXUIElement)]()
     var seen = Set<AXUIElement>()
     for span in indices.rangeView {
-      for (index, el) in zip(span, try rows(span)) {
+      var cursor = span.lowerBound
+      while cursor < span.upperBound {
         try check()
-        // Verify even out-of-page hints: a stale index could hide an in-page row.
-        if let positions, positions[index] != el { throw changed }
-        guard members.contains(el) else { continue }
-        guard seen.insert(el).inserted else { throw changed }
-        if range.contains(index) { result.append((index, el)) }
+        let step = min(span.upperBound - cursor, AXWalkDefaults.maxElements)
+        let chunk = cursor..<(cursor + step)
+        for (index, el) in zip(chunk, try rows(chunk)) {
+          try check()
+          // Verify even out-of-page hints: a stale index could hide an in-page row.
+          if let positions, positions[index] != el { throw changed }
+          guard members.contains(el) else { continue }
+          guard seen.insert(el).inserted else { throw changed }
+          if range.contains(index) { result.append((index, el)) }
+        }
+        cursor += step
       }
     }
     if range.count == total, seen.count != members.count { throw changed }
@@ -56,6 +69,9 @@ extension AXTableRows {
   }
 
   private func rowPositions(_ elements: [AXUIElement], total: Int) throws -> [Int: AXUIElement]? {
+    guard total >= 0 else {
+      throw RPCError(.actionFailed, "AXRows returned a negative row count.")
+    }
     var positions = [Int: AXUIElement]()
     for el in elements {
       try check()

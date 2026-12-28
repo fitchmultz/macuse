@@ -50,7 +50,8 @@ export const ensureHelperBundle = async () => {
   return {
     appPath: "/fixture.app",
     bundleId: "fixture",
-    signingMode: "fixture",
+    signingMode: "configured",
+    buildTag: "fixture",
   };
 };
 /** @param {string} _appPath @param {{promptOnFirstUse: boolean}} options @returns {Promise<import('../../lib/helper-bundle.mjs').HelperSession>} */
@@ -61,7 +62,9 @@ export async function launchHelperSession(_appPath, options) {
   sessions.opened++;
   sessions.promptOnFirstUse = options.promptOnFirstUse;
   if (sessions.helloPid !== undefined) {
-    input.write(JSON.stringify({ hello: true, pid: sessions.helloPid }) + "\n");
+    input.write(
+      JSON.stringify({ hello: true, pid: sessions.helloPid, buildTag: "fixture" }) + "\n",
+    );
   }
   requests.on("line", (line) => {
     const req = /** @type {unknown} */ (JSON.parse(line));
@@ -124,6 +127,12 @@ export async function launchHelperSession(_appPath, options) {
       void gate.then(write, () => input.end());
     }
   });
+  const close = async () => {
+    requests.close();
+    input.end();
+    output.end();
+    sessions.closed++;
+  };
   return {
     input,
     output,
@@ -134,11 +143,7 @@ export async function launchHelperSession(_appPath, options) {
     setReferenced() {
       /* PassThrough has no process handle. */
     },
-    close: async () => {
-      requests.close();
-      input.end();
-      output.end();
-      sessions.closed++;
-    },
+    [Symbol.asyncDispose]: close,
+    close,
   };
 }

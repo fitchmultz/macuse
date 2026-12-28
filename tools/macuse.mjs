@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
-import { constants } from "node:os";
+import { withCleanup, withSignals } from "./macuse-utils.mjs";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
@@ -90,37 +90,15 @@ async function runSessionLines(session, signal) {
   }
 }
 
-/** @param {(controller: AbortController) => Promise<void>} run */
-async function withSignals(run) {
-  const controller = new AbortController();
-  /** @param {NodeJS.Signals} signal */
-  const cancel = (signal) => {
-    process.exitCode = 128 + constants.signals[signal];
-    controller.abort();
-  };
-  const signals = /** @type {const} */ (["SIGINT", "SIGTERM", "SIGHUP"]);
-  for (const signal of signals) {
-    process.on(signal, cancel);
-  }
-  try {
-    await run(controller);
-  } finally {
-    for (const signal of signals) {
-      process.off(signal, cancel);
-    }
-  }
-}
-
 /** @param {(session: MacuseSession, signal: AbortSignal) => Promise<void>} run */
 async function withSession(run) {
   const { MacuseSession } = await import("../lib/macuse-session.mjs");
   await withSignals(async ({ signal }) => {
     const session = new MacuseSession();
-    try {
-      await run(session, signal);
-    } finally {
-      await session.stop();
-    }
+    await withCleanup(
+      () => run(session, signal),
+      () => session.stop(),
+    );
   });
 }
 
@@ -136,40 +114,41 @@ async function streamFocus(signal) {
     }
     dropped = 0;
   };
-  const stop = await listenFocusActions((row) => {
-    if (signal.aborted) {
-      return;
-    }
-    if (process.stdout.writableNeedDrain) {
-      dropped++;
-      if (dropped === 1) {
-        process.stdout.once("drain", reportDrops);
-      }
-      return;
-    }
-    print(row);
-  }, signal);
-  try {
-    while (!signal.aborted) {
-      while (process.stdout.writableNeedDrain) {
-        await once(process.stdout, "drain", { signal });
-      }
-      const reply = await client.call("focus_next", { promptAccessibility: false }, { signal });
-      if (!isObject(reply) || !isUnknownArray(reply.events) || !reply.events.every(isObject)) {
-        throw new Error("Invalid focus response.");
-      }
-      for (const row of reply.events) {
-        await printLine(row, signal);
-      }
-    }
-  } finally {
-    process.stdout.off("drain", reportDrops);
-    try {
-      await stop();
-    } finally {
+  await withCleanup(
+    async () => {
+      const stop = await listenFocusActions((row) => {
+        if (signal.aborted) {
+          return;
+        }
+        if (process.stdout.writableNeedDrain) {
+          dropped++;
+          if (dropped === 1) {
+            process.stdout.once("drain", reportDrops);
+          }
+          return;
+        }
+        print(row);
+      }, signal);
+      await withCleanup(async () => {
+        while (!signal.aborted) {
+          while (process.stdout.writableNeedDrain) {
+            await once(process.stdout, "drain", { signal });
+          }
+          const reply = await client.call("focus_next", { promptAccessibility: false }, { signal });
+          if (!isObject(reply) || !isUnknownArray(reply.events) || !reply.events.every(isObject)) {
+            throw new Error("Invalid focus response.");
+          }
+          for (const row of reply.events) {
+            await printLine(row, signal);
+          }
+        }
+      }, stop);
+    },
+    async () => {
+      process.stdout.off("drain", reportDrops);
       await client.stop();
-    }
-  }
+    },
+  );
 }
 
 /** @param {string | undefined} last @param {AbortController} controller */
@@ -268,10 +247,13 @@ async function main() {
   checkArguments(command, args, values);
   switch (command) {
     case "browser": {
-      const { installBrowserHost } = await import("../lib/browser-install.mjs");
-      const directory = await installBrowserHost();
-      process.stdout.write(
-        `Macuse is ready to link Chrome and Brave.
+      await withSignals(async ({ signal }) => {
+        const { installBrowserHost } = await import("../lib/browser-install.mjs");
+        signal.throwIfAborted();
+        const directory = await installBrowserHost();
+        signal.throwIfAborted();
+        process.stdout.write(
+          `Macuse is ready to link Chrome and Brave.
 
 Once per profile, click Add to Chrome or Add to Brave:
 https://chromewebstore.google.com/detail/macuse/nbjndgjgnjgibbdkofmeppjoakpfdjhl
@@ -282,7 +264,8 @@ Or for custom page_eval:
 3. Press Command-Shift-G, paste this path and select the folder:
 ${directory}
 `,
-      );
+        );
+      });
       break;
     }
     case "tools":

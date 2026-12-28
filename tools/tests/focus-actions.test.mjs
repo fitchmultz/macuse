@@ -10,24 +10,72 @@ import { listenFocusActions } from "../../lib/focus-actions.mjs";
 import { isObject } from "../../lib/guards.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
 
+/** @param {import("node:net").Server} server */
+function trackServerSockets(server) {
+  /** @type {Set<import("node:net").Socket>} */
+  const sockets = new Set();
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  return async () => {
+    for (const socket of sockets) {
+      socket.destroy();
+    }
+    if (!server.listening) {
+      return;
+    }
+    const closed = once(server, "close");
+    server.close();
+    await closed;
+  };
+}
+
 /** @param {import("node:test").TestContext} t */
 async function isolate(t) {
   const previous = process.env.HOME;
   const home = await mkdtemp("/tmp/macuse-focus-");
+  /** @type {Array<() => unknown>} */
+  const cleanups = [];
   process.env.HOME = home;
   t.after(async () => {
-    if (previous === undefined) {
-      delete process.env.HOME;
-    } else {
-      process.env.HOME = previous;
+    /** @type {unknown[]} */
+    const errors = [];
+    try {
+      for (const cleanup of [...cleanups].reverse()) {
+        try {
+          await cleanup();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+    } finally {
+      if (previous === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = previous;
+      }
+      await rm(home, { recursive: true, force: true });
     }
-    await rm(home, { recursive: true, force: true });
+    if (errors.length === 1) {
+      const [only] = errors;
+      throw only instanceof Error ? only : new Error(String(only));
+    }
+    if (errors.length > 1) {
+      throw new AggregateError(errors, "Test cleanup failed.");
+    }
   });
-  return home;
+  return {
+    home,
+    /** @type {(cleanup: () => unknown) => void} */
+    trackCleanup: (cleanup) => {
+      cleanups.push(cleanup);
+    },
+  };
 }
 
-/** @param {import("node:test").TestContext} t */
-async function watch(t) {
+/** @param {(cleanup: () => unknown) => void} trackCleanup */
+async function watch(trackCleanup) {
   const controller = new AbortController();
   const started = Promise.withResolvers();
   const ended = Promise.withResolvers();
@@ -37,7 +85,7 @@ async function watch(t) {
     rows.push(row);
     (row.event === "start" ? started : ended).resolve(row);
   }, controller.signal);
-  t.after(stop);
+  trackCleanup(stop);
   return { controller, stop, rows, started: started.promise, ended: ended.promise };
 }
 
@@ -60,7 +108,7 @@ nodeTest(
   "focus brackets native dispatch without exporting inputs or replies",
   { timeout: 5000 },
   async (t) => {
-    const home = await isolate(t);
+    const { home, trackCleanup } = await isolate(t);
     const gate = Promise.withResolvers();
     const reply = { dispatched: true, userFocusChanged: false, summary: "private" };
     let hold = false;
@@ -88,7 +136,7 @@ nodeTest(
     };
     assert.equal((await session.callTool("macuse_act", input)).isError, false);
     assert.deepEqual(await readdir(home), []);
-    const watcher = await watch(t);
+    const watcher = await watch((cleanup) => trackCleanup(cleanup));
     await session.callTool("macuse_act", { action: { type: "private" } });
     await session.callTool("macuse_list");
     hold = true;
@@ -119,8 +167,8 @@ nodeTest(
   "focus sees another CLI's linked click, never browser or page data",
   { timeout: 10000 },
   async (t) => {
-    const home = await isolate(t);
-    const watcher = await watch(t);
+    const { home, trackCleanup } = await isolate(t);
+    const watcher = await watch((cleanup) => trackCleanup(cleanup));
     const browserId = "aaaaaaaaaaaaaaaa";
     const server = createServer((socket) => {
       readFrames(socket, toBrowser, (id, { step }) => {
@@ -134,9 +182,10 @@ nodeTest(
         socket.end(Buffer.concat([header, body]));
       });
     });
+    const closeFocusServer = trackServerSockets(server);
     server.listen(join(await linkDirectory(false), `${browserId}.sock`));
     await once(server, "listening");
-    t.after(() => server.close());
+    trackCleanup(closeFocusServer);
     const request = {
       browserId,
       tabId: "7",
@@ -158,5 +207,60 @@ nodeTest(
       { clientPid: client.pid, actions: ["page_click"], allowFocus: false },
       null,
     );
+  },
+);
+
+nodeTest(
+  "listenFocusActions checks abort before creating the link directory",
+  { timeout: 5000 },
+  async (t) => {
+    const { home } = await isolate(t);
+    const controller = new AbortController();
+    controller.abort(new Error("cancelled"));
+    await assert.rejects(
+      () => listenFocusActions(() => undefined, controller.signal),
+      /cancelled/u,
+    );
+    assert.deepEqual(await readdir(home), []);
+  },
+);
+
+nodeTest(
+  "startFocusAction uses random safe-integer batch IDs across calls",
+  { timeout: 5000 },
+  async (t) => {
+    const { trackCleanup } = await isolate(t);
+    const controller = new AbortController();
+    /** @type {unknown[]} */
+    const batchIds = [];
+    const seenFour = Promise.withResolvers();
+    const stop = await listenFocusActions((row) => {
+      if (row.event === "start") {
+        batchIds.push(row.batchId);
+        if (batchIds.length === 4) {
+          seenFour.resolve(undefined);
+        }
+      }
+    }, controller.signal);
+    trackCleanup(() => stop());
+    const session = new MacuseSession({
+      nativeClient: {
+        call: async () => ({ dispatched: true, userFocusChanged: false }),
+        reset: async () => ({}),
+        stop: async () => undefined,
+        status: () => ({ running: false, activeRequests: 0 }),
+      },
+    });
+    const req = { windowId: 1, action: { type: "click", x: 1, y: 2 } };
+    for (let index = 0; index < 4; index++) {
+      assert.equal((await session.callTool("macuse_act", req)).isError, false);
+    }
+    await seenFour.promise;
+    assert.equal(batchIds.length, 4);
+    for (const id of batchIds) {
+      assert.ok(typeof id === "number" && Number.isSafeInteger(id) && id >= 1);
+    }
+    assert.ok(new Set(batchIds).size >= 2);
+    assert.notDeepEqual(batchIds, [1, 2, 3, 4]);
   },
 );

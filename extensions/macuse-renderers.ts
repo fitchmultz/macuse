@@ -35,6 +35,7 @@ import {
   readRowsLabel,
   recordField,
   resetContainer,
+  verification,
   rowContext,
   sanitizeInlineText,
   selectorLabel,
@@ -166,13 +167,13 @@ const actionLabel = (
     return [pageReadLabel(action, undefined), pageLabel(action)].filter(Boolean).join(" ");
   }
   if (type !== "select_menu") {
-    const label = richActionLabel(type, action);
+    const label = [richActionLabel(type, action), verification(action)].filter(Boolean).join(" ");
     return pathKey === "path" ? [label, actionContext(action)].filter(Boolean).join(" ") : label;
   }
   const path = arrayField(action, pathKey)
     .filter((segment) => typeof segment === "string")
     .join(" › ");
-  return path === "" ? type : `${type} ${path}`;
+  return [type, path, verification(action)].filter(Boolean).join(" ");
 };
 
 const surfaceLabels: Record<string, { call: string; singular: string; plural: string }> = {
@@ -567,12 +568,15 @@ const visibilityTags = (entry: Evidence): string[] => [
   entry.axAccessible === false ? "[CG-only]" : "",
 ];
 
+const countLabel = (count: number, plural: string): string =>
+  `${count} ${count === 1 ? plural.replace(/s$/u, "") : plural}`;
+
 const listLines = (meta: Evidence): string[] => {
   const groups = ["browsers", "windows", "apps", "displays"].flatMap((key) => {
     const entries = meta[key];
     return Array.isArray(entries) ? [{ key, entries: entries.filter(isRecord) }] : [];
   });
-  const counts = groups.map(({ key, entries }) => `${entries.length} ${key}`).join(" · ");
+  const counts = groups.map(({ key, entries }) => countLabel(entries.length, key)).join(" · ");
   const lines = groups.flatMap(({ key, entries }) =>
     entries.flatMap((entry) => {
       if (key === "browsers") {
@@ -687,7 +691,7 @@ const recordingCard = (meta: Evidence): string[] => {
     { key: "redactedCount", label: "redacted" },
   ].flatMap(({ key, label }) => {
     const count = numberField(meta, key);
-    return count === undefined ? [] : [`${count} ${label}`];
+    return count === undefined ? [] : [countLabel(count, label)];
   });
   const directory = stringField(meta, "directory");
   const paths = ["stepsPath", "eventsPath", "sessionPath"].flatMap((key) => {
@@ -740,7 +744,6 @@ const resultText = (
     return collapsed;
   }
   const blocks = extractTextBlocks(result.content);
-  // Native results end with JSON evidence; macuse_act can append a replay warning.
   for (const index of [blocks.length - 1, blocks.length - 2]) {
     const block = blocks[index];
     if (block === undefined) {

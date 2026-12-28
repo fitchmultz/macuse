@@ -124,7 +124,7 @@ struct WaitProbe {
     deadline: ContinuousClock.Instant?, waitEnd: ContinuousClock.Instant,
     now: ContinuousClock.Instant, isAnyOf: Bool
   ) -> Bool {
-    let missedDeadline = deadline != nil && (now >= deadline! || timedOut)
+    let missedDeadline = deadline.map { now >= $0 || timedOut } ?? false
     if missedDeadline && matched {
       matched = false
       matchedIndex = nil
@@ -144,7 +144,7 @@ struct WaitProbe {
     return matched || timedOut || now >= waitEnd
   }
 
-  mutating func attachChange(_ pending: PendingObservation, target: Object, store: SnapshotStore)
+  @MainActor mutating func attachChange(_ pending: PendingObservation, target: Object, store: SnapshotStore)
     throws
   {
     // includeAx controls delivery only. Matching always needs the full, unretained candidate.
@@ -156,7 +156,7 @@ struct WaitProbe {
     }
   }
 
-  mutating func attach(_ pending: PendingObservation, element: WaitElement?, store: SnapshotStore)
+  @MainActor mutating func attach(_ pending: PendingObservation, element: WaitElement?, store: SnapshotStore)
     throws
   {
     var pending = pending
@@ -205,6 +205,7 @@ func surfaceWaitProbe(
   scanSurface: (SurfaceScope, Object, ContinuousClock.Instant?) throws -> SurfaceObservation =
     scanSurface
 ) throws -> WaitProbe {
+  try Task.checkCancellation()
   var probe = WaitProbe(observation: ["scope": scope.rawValue])
   var scan: SurfaceObservation?
   var scanParams = target
@@ -218,6 +219,7 @@ func surfaceWaitProbe(
   var refOwnerPids = [pid_t]()
 
   for branch in branches {
+    try Task.checkCancellation()
     if let expected = branch.expected {
       if case .surface(_, let item) = expected {
         if !refOwnerPids.contains(item.owner.pid) { refOwnerPids.append(item.owner.pid) }
@@ -258,7 +260,9 @@ func surfaceWaitProbe(
   let activeTreeBranches = treeBranches.filter { $0.index < (refWinner?.branch.index ?? Int.max) }
   if !activeTreeBranches.isEmpty {
     do {
+      try Task.checkCancellation()
       let fresh = try scanSurface(scope, scanParams, deadline)
+      try Task.checkCancellation()
       scan = fresh
       let indexed = activeTreeBranches.map {
         IndexedWaitPredicate(index: $0.index, predicate: $0.predicate)
@@ -301,7 +305,7 @@ func surfaceWaitProbe(
     winner = nil
   }
 
-  if probe.timedOut || (winner != nil && deadline != nil && now() >= deadline!) {
+  if probe.timedOut || (winner != nil && deadline.map { now() >= $0 } == true) {
     probe.timedOut = true
     if let treeResult {
       probe.observation["visitedCount"] = treeResult.visitedCount
@@ -433,11 +437,11 @@ struct WindowWaitState {
   target: inout Object, branches: [ResolvedWaitBranch],
   state: inout WindowWaitState,
   deadline: ContinuousClock.Instant?,
-  now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
-  resolveWindow: ((Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil,
+  now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+  resolveWindow: (@Sendable (Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil,
   readOCR: @escaping WaitOCRReader = ocrPage,
-  pinnedWindow: @escaping (CGWindowID) -> CGEntry? = CGEntry.pinned,
-  readRefAttributes: @escaping (AXUIElement, [String]) -> AXBatch = AXBatch.init,
+  pinnedWindow: @escaping @Sendable (CGWindowID) -> CGEntry? = CGEntry.pinned,
+  readRefAttributes: @escaping @Sendable (AXUIElement, [String]) -> AXBatch = AXBatch.init,
   scanTree: (([IndexedWaitPredicate], NativeWindow, Int, ContinuousClock.Instant?) async throws -> MultiWaitResult)? = nil,
   captureChange: ((NativeWindow, (id: String, snapshot: WindowSnapshot)?, ContinuousClock.Instant?) async throws -> PendingObservation)? = nil
 ) async throws -> WaitProbe {
@@ -451,16 +455,17 @@ struct WindowWaitState {
   {
     do {
       // Resolve a selected parent and all its attached branches from one AX inventory per probe.
+      let params = JSONPayload(p)
       if includeChildren, inventory == nil, resolveWindow == nil {
         inventory = try await AXWorker.run {
           try discovery.windowInventory(
-            p, includeChildren: true, hasParentMatcher: childRole == nil && matchingTitle != nil)
+            params.object, includeChildren: true, hasParentMatcher: childRole == nil && matchingTitle != nil)
         }
       }
       return try await AXWorker.run { [inventory] in
-        if let resolveWindow { return try resolveWindow(p, childRole, matchingTitle) }
+        if let resolveWindow { return try resolveWindow(params.object, childRole, matchingTitle) }
         return try discovery.resolveWindow(
-          p, childRole: childRole, matchingTitle: matchingTitle, inventory: inventory)
+          params.object, childRole: childRole, matchingTitle: matchingTitle, inventory: inventory)
       }
     } catch let error as RPCError where error.code == .targetNotFound {
       // An ordered-out window (onScreen == false) can keep its CGWindowID after closing,
@@ -558,7 +563,7 @@ struct WindowWaitState {
       }
       if let childRole = branch.childRole {
         let childTitle: WindowTitleMatch? = branch.predicate.title.map { title in
-          { $0?.contains(title) == true }
+          { @Sendable candidate in candidate?.contains(title) == true }
         }
         let childWin = selectParent && baseWindow == nil ? nil
           : try await resolve(target, childRole: childRole, matchingTitle: childTitle)
@@ -620,8 +625,8 @@ struct WindowWaitState {
         if let existing = cachedBrowserURL {
           urlRes = existing
         } else {
-          urlRes = try await AXWorker.run { [target] in
-            try browserActiveURL(target, w, deadline: deadline, now: now)
+          urlRes = try await AXWorker.run { [params = JSONPayload(target)] in
+            try browserActiveURL(params.object, w, deadline: deadline, now: now)
           }
           cachedBrowserURL = urlRes
         }
@@ -655,9 +660,9 @@ struct WindowWaitState {
         guard let hits = reading.matches, hits.isEmpty == (kind == "ocr_absent") else { break }
         // A prior AX inventory predates capture and recognition. Resolve the pinned
         // window afresh even for absence, which has no match frame to validate.
-        let live = try await AXWorker.run { [target] in
-          if let resolveWindow { return try resolveWindow(target, nil, nil) }
-          return try Discovery().resolveWindow(target)
+        let live = try await AXWorker.run { [params = JSONPayload(target)] in
+          if let resolveWindow { return try resolveWindow(params.object, nil, nil) }
+          return try Discovery().resolveWindow(params.object)
         }
         try validateOCRFrame(live, w)
         winner = WindowBranchWin(
@@ -848,8 +853,8 @@ struct WindowWaitState {
   let anyChildWindow = childWindows.values.compactMap { $0 }.first
   probe.pid = baseWindow?.pid ?? anyChildWindow?.pid
   if probe.pid == nil {
-    probe.pid = try? await AXWorker.run { [target] in
-      try discovery.resolveApp(target).processIdentifier
+    probe.pid = try? await AXWorker.run { [params = JSONPayload(target)] in
+      try discovery.resolveApp(params.object).processIdentifier
     }
   }
 
@@ -880,7 +885,7 @@ struct ResolvedWaitSnapshots {
   let branches: [ResolvedWaitBranch]
 }
 
-func resolveWaitSnapshots(
+@MainActor func resolveWaitSnapshots(
   _ p: Object, parsed: ParsedWaitCondition, store: SnapshotStore
 ) throws -> ResolvedWaitSnapshots {
   let topId = try p["snapshotId"].map { _ in try p.string("snapshotId") }
@@ -998,7 +1003,7 @@ struct WaitPlan {
   let interval: Duration
   let explicitInterval: Bool
 
-  init(_ p: Object, store: SnapshotStore, batchTarget: Object? = nil, priorWindow: WindowSnapshot? = nil)
+  @MainActor init(_ p: Object, store: SnapshotStore, batchTarget: Object? = nil, priorWindow: WindowSnapshot? = nil)
     throws
   {
     timeoutMs = try optionalTimeoutMs(p) ?? 10_000
@@ -1057,7 +1062,7 @@ struct WaitPlan {
     pasteboard: NSPasteboard? = nil,
     readOCR: @escaping WaitOCRReader = ocrPage,
     target: Object, pinned: inout NativeWindow?, requestDeadline: DispatchTime?, details: inout Object,
-    resolveWindow: ((Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil
+    resolveWindow: (@Sendable (Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil
   ) async throws {
     try snapshots.pinnedSnapshot?.validatePreDispatchTarget(
       target: target, priorWindow: nil, pinned: pinned)
@@ -1134,7 +1139,7 @@ private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 
   requestDeadline: ContinuousClock.Instant? = nil,
   pasteboard: NSPasteboard?,
   readOCR: @escaping WaitOCRReader,
-  resolveWindow: ((Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil
+  resolveWindow: (@Sendable (Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil
 ) async throws -> WaitProbe {
   if plan.surface != nil { try requireAX() }
   if let s = plan.snapshots.pinnedSnapshot, target["windowId"] == nil {
@@ -1161,8 +1166,8 @@ private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 
         observation: ["scope": "clipboard", "changeCount": count], matched: count != baseline)
     }
     if let surface = plan.surface {
-      return try await AXWorker.run { [target] in
-        try surfaceWaitProbe(surface, target: target, branches: resolvedBranches, deadline: deadline)
+      return try await AXWorker.run { [params = JSONPayload(target)] in
+        try surfaceWaitProbe(surface, target: params.object, branches: resolvedBranches, deadline: deadline)
       }
     }
     return try await windowWaitProbe(
@@ -1222,7 +1227,7 @@ private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 
   _ p: Object, _ store: SnapshotStore, barrier: RPCQueue.Barrier,
   pasteboard: NSPasteboard? = nil,
   readOCR: @escaping WaitOCRReader = ocrPage,
-  resolveWindow: ((Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil
+  resolveWindow: (@Sendable (Object, String?, WindowTitleMatch?) throws -> NativeWindow)? = nil
 ) async throws -> Object {
   let plan = try WaitPlan(p, store: store)
   var target = p
@@ -1233,7 +1238,7 @@ private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 
     plan, target: &target, state: &state, start: start, barrier: barrier,
     pasteboard: pasteboard, readOCR: readOCR, resolveWindow: resolveWindow)
   if probe.matched, let postMatch = probe.postMatch {
-    try await barrier.withSharedRead {
+    try await barrier.withSharedRead(cancellable: true) {
       try Task.checkCancellation()
       switch postMatch {
       case .surface(let scope, let observeParams, let scan, let element):
@@ -1290,6 +1295,7 @@ private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 
       }
     }
   }
+  try Task.checkCancellation()
   var observation = probe.observation
   let capturedScreenshot = observation.removeValue(forKey: "screenshot")
   var result: Object = [

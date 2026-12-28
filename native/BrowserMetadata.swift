@@ -1,7 +1,7 @@
 import ApplicationServices
 import Foundation
 
-struct BrowserURLResult {
+struct BrowserURLResult: Sendable {
   let url: String?
   let source: String?
   let truncated: Bool
@@ -115,7 +115,7 @@ struct BrowserScan {
     }
     guard !walked.contains(el), admit(el, depth: depth) else { return }
     walked.insert(el)
-    AXUIElementSetMessagingTimeout(el, 2)
+    setAXMessagingTimeout(el, 2)
     var attrs = AXBatch(el, AXBatch.identity + [kAXURLAttribute])
     guard let role = attrs.role else {
       truncation.record(.axError)
@@ -146,7 +146,7 @@ struct BrowserScan {
       return
     }
     attrs.read([kAXTabsAttribute, kAXChildrenAttribute])
-    if let tabs = attrs[kAXTabsAttribute] as? [AXUIElement] {
+    if let tabs = checkedAXElements(attrs[kAXTabsAttribute]) {
       if declaredTabs == nil { declaredTabs = [] }
       for tab in tabs where !seenDeclaredTabs.contains(tab) {
         guard admit(tab, depth: depth + 1) else { break }
@@ -180,7 +180,7 @@ struct BrowserScan {
         truncated = true
         break
       }
-      AXUIElementSetMessagingTimeout(tab, 2)
+      setAXMessagingTimeout(tab, 2)
       tabs.append(tabMetadata(tab, identity: tabIdentities[tab]))
     }
     return [
@@ -202,40 +202,48 @@ func browserScanDeadline(
 }
 
 func browserMetadata(
-  _ window: NativeWindow, maxDepth: Int = 24, scripting: Object = [:],
+  _ window: NativeWindow, maxDepth: Int = 24, scripting: JSONPayload = JSONPayload([:]),
   deadline: ContinuousClock.Instant? = nil
-) -> Object {
-  if scripting["source"] as? String == "applescript", scripting["tabs"] != nil {
-    var out = scripting
+) -> JSONPayload {
+  let scriptingObject = scripting.object
+  if scriptingObject["source"] as? String == "applescript", scriptingObject["tabs"] != nil {
+    var out = scriptingObject
     if out["webAreaUrls"] == nil { out["webAreaUrls"] = [String]() }
     if out["truncated"] == nil { out["truncated"] = false }
-    return out
+    return JSONPayload(out)
   }
   var scan = BrowserScan(maxDepth: maxDepth, deadline: deadline)
   scan.walk(window.el)
-  return scan.result(document: window.document).merging(scripting) { _, scripted in scripted }
+  return JSONPayload(
+    scan.result(document: window.document).merging(scriptingObject) { _, scripted in scripted })
 }
 
 /// Keep both cross-app and same-app window scans in the requesting task's cancellation tree.
 func browserMetadataForApps(
-  _ appWindows: [(pid: pid_t, windows: [NativeWindow], scripted: [CGWindowID: Object])],
+  _ appWindows: [(pid: pid_t, windows: [NativeWindow], scripted: [CGWindowID: JSONPayload])],
   maxDepth: Int = 24, deadline: ContinuousClock.Instant? = nil
-) async -> [CGWindowID: Object] {
-  await withTaskGroup(of: (CGWindowID, Object?).self) { group in
+) async throws -> [CGWindowID: JSONPayload] {
+  try Task.checkCancellation()
+  return try await withThrowingTaskGroup(of: (CGWindowID, JSONPayload).self) { group in
     for app in appWindows {
       for window in app.windows where window.role == kAXWindowRole {
+        try Task.checkCancellation()
         guard let id = window.id else { continue }
-        let scripting = app.scripted[id] ?? [:]
+        let scripting = app.scripted[id] ?? JSONPayload([:])
         group.addTask {
-          let metadata = await AXWorker.run {
-            browserMetadata(window, maxDepth: maxDepth, scripting: scripting, deadline: deadline)
+          let metadata = try await AXWorker.run {
+            try Task.checkCancellation()
+            return browserMetadata(window, maxDepth: maxDepth, scripting: scripting, deadline: deadline)
           }
           return (id, metadata)
         }
       }
     }
-    var merged = [CGWindowID: Object]()
-    for await (id, metadata) in group { merged[id] = metadata }
+    var merged = [CGWindowID: JSONPayload]()
+    for try await (id, metadata) in group {
+      merged[id] = metadata
+    }
+    try Task.checkCancellation()
     return merged
   }
 }

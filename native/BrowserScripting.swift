@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import os
 
 private typealias Descriptor = NSAppleEventDescriptor
 
@@ -8,19 +9,19 @@ private func code(_ text: String) -> FourCharCode {
 }
 
 /// Store misses too: most applications have no browser scripting dictionary.
-final class BundleLookup<Value> {
-  private struct Identity: Hashable {
+final class BundleLookup<Value: Sendable>: Sendable {
+  private struct Identity: Hashable, Sendable {
     let id: String?, url: URL?
   }
-  private var entries = [Identity: Value]()
-  private let lock = NSLock()
+  private let entries = OSAllocatedUnfairLock<[Identity: Value]>(initialState: [:])
 
   func value(for app: NativeApp, detect: (String?, URL?) -> Value) -> Value {
     let key = Identity(id: app.bundleIdentifier, url: app.bundleURL)
-    return lock.withLock {
-      if let cached = entries[key] { return cached }
-      let result = detect(key.id, key.url)
-      entries.updateValue(result, forKey: key)
+    if let cached = entries.withLock({ $0[key] }) { return cached }
+    let result = detect(key.id, key.url)
+    return entries.withLock { state in
+      if let cached = state[key] { return cached }
+      state.updateValue(result, forKey: key)
       return result
     }
   }
@@ -113,23 +114,27 @@ private let automationHint =
 
 private let browserNotRunning = RPCError(.targetNotFound, "Browser is no longer running.")
 
-final class BrowserOperation: @unchecked Sendable {
+final class BrowserOperation: Sendable {
+  private struct State: Sendable {
+    var finished = false
+    var sent = false
+    var resumeCancelled: (@Sendable () -> Void)?
+  }
+
   let deadline: DispatchTime
-  private let lock = NSLock()
-  private var finished = false, sent = false
-  private var resumeCancelled: (@Sendable () -> Void)?
+  private let state = OSAllocatedUnfairLock(initialState: State())
 
   init(_ deadline: DispatchTime) { self.deadline = deadline }
 
   func check(mutating: Bool = false) throws {
-    try lock.withLock {
+    try state.withLock { state in
       // The caller has already settled. Don't convert this into per-window
       // metadata and keep scanning after cancellation or the watchdog.
-      guard !finished else { throw CancellationError() }
+      guard !state.finished else { throw CancellationError() }
       guard DispatchTime.now() < deadline else {
-        throw browserTimeout(dispatched: sent)
+        throw browserTimeout(dispatched: state.sent)
       }
-      sent = sent || mutating
+      state.sent = state.sent || mutating
     }
   }
 
@@ -145,26 +150,32 @@ final class BrowserOperation: @unchecked Sendable {
 
   // A wedged call cannot monopolize the RPC or start a mutation after timing out in the queue.
   func finish() -> Bool? {
-    lock.withLock {
-      guard !finished else { return nil }
-      finished = true
-      resumeCancelled = nil
-      return sent
+    state.withLock { state in
+      guard !state.finished else { return nil }
+      state.finished = true
+      state.resumeCancelled = nil
+      return state.sent
     }
   }
 
   func onCancel(_ resume: @escaping @Sendable () -> Void) {
-    lock.withLock { resumeCancelled = resume }
-    if Task.isCancelled { cancel() }
+    let installed = state.withLock { state -> Bool in
+      guard !state.finished else { return false }
+      state.resumeCancelled = resume
+      return true
+    }
+    if installed && Task.isCancelled { cancel() }
   }
 
   func cancel() {
     // Once a mutation has been dispatched, only a reply or its deadline
     // can classify the outcome. Reads can detach from a blocking AppleEvent.
-    let resume = lock.withLock { () -> (@Sendable () -> Void)? in
-      guard !sent, let resumeCancelled else { return nil }
-      finished = true
-      self.resumeCancelled = nil
+    let resume = state.withLock { state -> (@Sendable () -> Void)? in
+      guard !state.sent, !state.finished, let resumeCancelled = state.resumeCancelled else {
+        return nil
+      }
+      state.finished = true
+      state.resumeCancelled = nil
       return resumeCancelled
     }
     resume?()
@@ -200,8 +211,10 @@ func browserPageReply(_ value: NSAppleEventDescriptor, mutating: Bool) throws ->
 }
 
 private let browserQueue = DispatchQueue(
-  label: "macuse.browser.apple-events", qos: .userInitiated, attributes: .concurrent)
-private let automationPromptQueue = DispatchQueue(label: "macuse.browser.automation-prompt")
+  label: "macuse.browser.apple-events", qos: .userInitiated,
+  attributes: .concurrent, autoreleaseFrequency: .workItem)
+private let automationPromptQueue = DispatchQueue(
+  label: "macuse.browser.automation-prompt", autoreleaseFrequency: .workItem)
 
 func browserWorkBudgetMs(
   prompt: Bool = false, requestDeadline: DispatchTime? = nil, now: DispatchTime = .now()
@@ -222,7 +235,7 @@ func browserTimeoutTicks(until deadline: DispatchTime, now: DispatchTime = .now(
   return max(1, Int(ticks))
 }
 
-func browserWork<T>(
+func browserWork<T: Sendable>(
   prompt: Bool = false, requestDeadline: DispatchTime? = nil,
   _ work: @escaping @Sendable (BrowserOperation) throws -> T
 ) async -> (Result<T, Error>, Bool) {
@@ -231,21 +244,31 @@ func browserWork<T>(
   }
   let deadline = DispatchTime.now() + .milliseconds(budgetMs)
   let operation = BrowserOperation(deadline)
+  // DispatchSourceTimer releases its handler immediately on cancel, unlike DispatchWorkItem
+  // scheduled with asyncAfter (which libdispatch retains until the deadline expires).
+  var timer: DispatchSourceTimer?
+  defer { timer?.cancel() }
   return await withTaskCancellationHandler {
     await withCheckedContinuation { continuation in
       operation.onCancel { continuation.resume(returning: (.failure(CancellationError()), false)) }
-      let queue = prompt ? automationPromptQueue : browserQueue
-      queue.async {
-        let result = Result {
-          try operation.check()
-          return try work(operation)
-        }
-        if let sent = operation.finish() { continuation.resume(returning: (result, sent)) }
-      }
-      DispatchQueue.global().asyncAfter(deadline: deadline) {
+      let source = DispatchSource.makeTimerSource(queue: .global())
+      source.schedule(deadline: deadline)
+      source.setEventHandler {
         if let sent = operation.finish() {
           continuation.resume(returning: (.failure(browserTimeout(dispatched: sent)), sent))
         }
+      }
+      timer = source
+      source.resume()
+      let queue = prompt ? automationPromptQueue : browserQueue
+      queue.async {
+        let result: Result<T, Error> = autoreleasepool {
+          Result {
+            try operation.check()
+            return try work(operation)
+          }
+        }
+        if let sent = operation.finish() { continuation.resume(returning: (result, sent)) }
       }
     }
   } onCancel: {
@@ -255,28 +278,34 @@ func browserWork<T>(
 
 private func specifier(
   _ kind: FourCharCode, _ form: Int, _ selector: Descriptor, in container: Descriptor
-) -> Descriptor {
+) throws -> Descriptor {
   let record = Descriptor.record()
   record.setDescriptor(Descriptor(typeCode: kind), forKeyword: AEKeyword(keyAEDesiredClass))
   record.setDescriptor(Descriptor(enumCode: FourCharCode(form)), forKeyword: AEKeyword(keyAEKeyForm))
   record.setDescriptor(selector, forKeyword: AEKeyword(keyAEKeyData))
   record.setDescriptor(container, forKeyword: AEKeyword(keyAEContainer))
-  return record.coerce(toDescriptorType: typeObjectSpecifier)!
+  guard let coerced = record.coerce(toDescriptorType: typeObjectSpecifier) else {
+    throw RPCError(.actionFailed, "Failed to build AppleEvent object specifier.")
+  }
+  return coerced
 }
 
-private func property(_ key: FourCharCode, of object: Descriptor) -> Descriptor {
-  specifier(typeProperty, formPropertyID, Descriptor(typeCode: key), in: object)
+private func property(_ key: FourCharCode, of object: Descriptor) throws -> Descriptor {
+  try specifier(typeProperty, formPropertyID, Descriptor(typeCode: key), in: object)
 }
 
-private func every(_ kind: FourCharCode, in object: Descriptor) -> Descriptor {
+private func every(_ kind: FourCharCode, in object: Descriptor) throws -> Descriptor {
   let all = Descriptor(typeCode: FourCharCode(kAEAll))
-  let ordinal = Descriptor(descriptorType: typeAbsoluteOrdinal, data: all.data)!
-  return specifier(kind, formAbsolutePosition, ordinal, in: object)
+  guard let ordinal = Descriptor(descriptorType: typeAbsoluteOrdinal, data: all.data) else {
+    throw RPCError(.actionFailed, "Failed to build AppleEvent ordinal descriptor.")
+  }
+  return try specifier(kind, formAbsolutePosition, ordinal, in: object)
 }
 
 private extension NSAppleEventDescriptor {
   var items: [Descriptor] {
-    (0..<numberOfItems).compactMap { atIndex($0 + 1) }
+    guard numberOfItems > 0 else { return [] }
+    return (0..<numberOfItems).compactMap { atIndex($0 + 1) }
   }
 
   var browserString: String? {
@@ -300,31 +329,40 @@ private extension NSAppleEventDescriptor {
   }
 }
 
-private final class GrantedAutomationCache: @unchecked Sendable {
+private final class GrantedAutomationCache: Sendable {
   static let shared = GrantedAutomationCache()
-  private let lock = NSLock()
-  private var granted: [String: DispatchTime] = [:]
-  private let ttlNs: UInt64 = 15_000_000_000
+  private let granted = OSAllocatedUnfairLock<[String: DispatchTime]>(initialState: [:])
+  private let ttl: DispatchTimeInterval = .seconds(15)
+  private let maxEntries = 128
 
   func isGranted(pid: pid_t, birth: String) -> Bool {
     let key = "\(pid):\(birth)"
     let now = DispatchTime.now()
-    return lock.withLock {
-      guard let expiry = granted[key] else { return false }
+    return granted.withLock { entries in
+      guard let expiry = entries[key] else { return false }
       if now < expiry { return true }
-      granted.removeValue(forKey: key)
+      entries.removeValue(forKey: key)
       return false
     }
   }
 
   func markGranted(pid: pid_t, birth: String) {
     let key = "\(pid):\(birth)"
-    let expiry = DispatchTime.now() + .nanoseconds(Int(ttlNs))
-    lock.withLock { granted[key] = expiry }
+    let now = DispatchTime.now()
+    let expiry = now + ttl
+    granted.withLock { entries in
+      entries = entries.filter { now < $0.value }
+      if entries[key] == nil, entries.count >= maxEntries,
+        let oldest = entries.min(by: { $0.value < $1.value })?.key
+      {
+        entries.removeValue(forKey: oldest)
+      }
+      entries[key] = expiry
+    }
   }
 
   func invalidate(pid: pid_t, birth: String) {
-    _ = lock.withLock { granted.removeValue(forKey: "\(pid):\(birth)") }
+    _ = granted.withLock { $0.removeValue(forKey: "\(pid):\(birth)") }
   }
 }
 
@@ -337,8 +375,13 @@ private struct BrowserConnection {
     if !prompt && GrantedAutomationCache.shared.isGranted(pid: pid, birth: birth) {
       return .granted
     }
-    let result = AEDeterminePermissionToAutomateTarget(
-      address.aeDesc, typeWildCard, typeWildCard, prompt)
+    let target = address
+    let result = try withExtendedLifetime(target) { () throws -> OSStatus in
+      guard let targetDesc = target.aeDesc else {
+        throw RPCError(.actionFailed, "Failed to encode browser target descriptor.")
+      }
+      return AEDeterminePermissionToAutomateTarget(targetDesc, typeWildCard, typeWildCard, prompt)
+    }
     if let failure = browserTargetError(Int(result)) { throw failure }
     let status = AutomationPermission(status: result)
     if status == .granted {
@@ -363,17 +406,43 @@ private struct BrowserConnection {
 
   func send(_ event: Descriptor, mutating: Bool, page: BrowserFamily? = nil) throws -> Descriptor {
     var reply = AppleEvent()
+    AEInitializeDesc(&reply)
+    defer { AEDisposeDesc(&reply) }
     let ticks = browserTimeoutTicks(until: op.deadline)
     try op.checkTarget(pid: pid, birth: birth, mutating: mutating)
-    let status = AESendMessage(
-      event.aeDesc, &reply,
-      AESendMode(kAEWaitReply | kAENeverInteract | kAEDontReconnect | kAEDoNotPromptForUserConsent),
-      ticks)
-    let response = Descriptor(aeDescNoCopy: &reply)
-    let error = status == noErr
-      ? response.paramDescriptor(forKeyword: AEKeyword(keyErrorNumber))?.int32Value ?? noErr : status
+    let status = try withExtendedLifetime(event) { () throws -> OSStatus in
+      guard let eventDesc = event.aeDesc else {
+        throw RPCError(.actionFailed, "Failed to encode browser AppleEvent.")
+      }
+      return AESendMessage(
+        eventDesc, &reply,
+        AESendMode(kAEWaitReply | kAENeverInteract | kAEDontReconnect | kAEDoNotPromptForUserConsent),
+        ticks)
+    }
+    var error: Int32 = status
+    if status == noErr {
+      var errorDesc = AEDesc()
+      AEInitializeDesc(&errorDesc)
+      defer { AEDisposeDesc(&errorDesc) }
+      if AEGetParamDesc(&reply, AEKeyword(keyErrorNumber), typeSInt32, &errorDesc) == noErr {
+        var codeValue: Int32 = 0
+        let bytes = AEGetDescDataSize(&errorDesc)
+        if bytes == MemoryLayout<Int32>.size,
+          AEGetDescData(&errorDesc, &codeValue, bytes) == noErr
+        {
+          error = codeValue
+        }
+      }
+    }
     switch Int(error) {
-    case Int(noErr): return response.paramDescriptor(forKeyword: AEKeyword(keyDirectObject)) ?? Descriptor.null()
+    case Int(noErr):
+      var direct = AEDesc()
+      AEInitializeDesc(&direct)
+      if AEGetParamDesc(&reply, AEKeyword(keyDirectObject), typeWildCard, &direct) == noErr {
+        return Descriptor(aeDescNoCopy: &direct)
+      }
+      AEDisposeDesc(&direct)
+      return Descriptor.null()
     case errAEEventNotPermitted, errAEEventWouldRequireUserConsent:
       throw RPCError(.permissionDenied, automationHint)
     case errAETimeout: throw browserTimeout(dispatched: mutating)
@@ -512,13 +581,13 @@ private struct BrowserWindowCatalog {
     self.connection = connection
     self.family = family
     guard family == .chromium else { entries = []; return }
-    let all = every(cWindow, in: .null())
+    let all = try every(cWindow, in: .null())
     entries = try connection.withScalarFallback {
       let ids = try connection.column(pID, of: all)
       let names = try connection.column(pName, of: all, count: ids.count)
       let bounds = try connection.column(pBounds, of: all, count: ids.count)
       let modes = try connection.column(code("mode"), of: all, count: ids.count)
-      let active = property(family.currentTab, of: all)
+      let active = try property(family.currentTab, of: all)
       let urls = try connection.column(family.url, of: active, count: ids.count)
       let titles = try connection.column(pName, of: active, count: ids.count)
       return try ids.indices.map { i in
@@ -548,7 +617,7 @@ private struct BrowserWindowCatalog {
       throw RPCError(.targetChanged, "Browser scripting requires a window with a verified window ID.")
     }
     if family == .safari {
-      let window = specifier(cWindow, formUniqueID, Descriptor(int32: Int32(bitPattern: id)), in: .null())
+      let window = try specifier(cWindow, formUniqueID, Descriptor(int32: Int32(bitPattern: id)), in: .null())
       let liveID = try connection.get(property(pID, of: window)).int32Value
       guard UInt32(bitPattern: liveID) == id else {
         throw RPCError(.targetChanged, "Safari scripting window ID did not match the pinned window.")
@@ -567,7 +636,7 @@ private struct BrowserWindowCatalog {
     guard sessionID.browserString?.isEmpty == false else {
       throw RPCError(.targetChanged, "Chromium window did not supply a scripting ID.")
     }
-    let pinned = specifier(cWindow, formUniqueID, sessionID, in: .null())
+    let pinned = try specifier(cWindow, formUniqueID, sessionID, in: .null())
     if forMutation {
       let live = try Self.signature(pinned, connection: connection, family: family)
       guard live.matchesContent(signature) else {
@@ -580,7 +649,7 @@ private struct BrowserWindowCatalog {
   private static func signature(
     _ window: Descriptor, connection: BrowserConnection, family: BrowserFamily
   ) throws -> BrowserWindowSignature {
-    let active = property(family.currentTab, of: window)
+    let active = try property(family.currentTab, of: window)
     return try BrowserWindowSignature(
       index: Int(connection.get(property(pIndex, of: window)).int32Value),
       bounds: connection.get(property(pBounds, of: window)).qdBounds,
@@ -591,10 +660,10 @@ private struct BrowserWindowCatalog {
   }
 
   func metadata(_ window: Descriptor) throws -> Object {
-    let active = property(family.currentTab, of: window)
-    let index = family == .safari ? property(pIndex, of: active) : property(code("acTI"), of: window)
+    let active = try property(family.currentTab, of: window)
+    let index = try family == .safari ? property(pIndex, of: active) : property(code("acTI"), of: window)
     let selected = try connection.get(index).int32Value
-    let all = every(family.tabClass, in: window)
+    let all = try every(family.tabClass, in: window)
     func row(_ i: Int, _ title: String?, _ url: String?, _ id: String?) -> Object {
       var item: Object = [
         "title": nullable(title), "url": nullable(url),
@@ -642,7 +711,7 @@ private struct BrowserWindowCatalog {
       guard family == .chromium else {
         throw RPCError(.unsupportedAction, "Safari tabs are addressed by tabIndex.")
       }
-      let all = every(family.tabClass, in: window)
+      let all = try every(family.tabClass, in: window)
       let ids = try connection.withScalarFallback {
         try connection.column(pID, of: all)
       } scalar: {
@@ -651,12 +720,12 @@ private struct BrowserWindowCatalog {
       guard let offset = ids.firstIndex(where: { $0.browserString == tabId }) else {
         throw RPCError(.targetNotFound, "Tab ID not found in this window.")
       }
-      return (specifier(family.tabClass, formUniqueID, ids[offset], in: window), offset + 1)
+      return (try specifier(family.tabClass, formUniqueID, ids[offset], in: window), offset + 1)
     }
     guard let tabIndex, let position = Int32(exactly: tabIndex), position > 0 else {
       throw RPCError(.invalidArgument, "Supply a positive tabIndex or a tabId.")
     }
-    let requested = specifier(family.tabClass, formAbsolutePosition, Descriptor(int32: position), in: window)
+    let requested = try specifier(family.tabClass, formAbsolutePosition, Descriptor(int32: position), in: window)
     // Resolve once before dispatch. Chromium returns a stable tab specifier.
     let tab = try connection.get(requested)
     guard tab.descriptorType == typeObjectSpecifier else {
@@ -666,7 +735,7 @@ private struct BrowserWindowCatalog {
   }
 
   private func selectedTab(_ window: Descriptor) -> String? {
-    let active = property(family.currentTab, of: window)
+    guard let active = try? property(family.currentTab, of: window) else { return nil }
     if family == .safari {
       guard let index = try? connection.get(property(pIndex, of: active)).int32Value, index > 0
       else { return nil }
@@ -720,7 +789,7 @@ private struct BrowserWindowCatalog {
     let index: Int?
     if tabId == nil && tabIndex == nil && action == .reload {
       index = nil
-      tab = property(family.currentTab, of: window)
+      tab = try property(family.currentTab, of: window)
     } else {
       // AX validation can block. Chromium accepts only a live index for selection.
       if tabId != nil && action == .select { try validate() }
@@ -736,7 +805,7 @@ private struct BrowserWindowCatalog {
       try connection.send(kAESetData, direct: property(key, of: window),
         arguments: [AEKeyword(keyAEData): data], mutating: true)
       if let tabId {
-        let active = property(family.currentTab, of: window)
+        let active = try property(family.currentTab, of: window)
         guard try connection.get(property(pID, of: active)).browserString == tabId else {
           throw RPCError(.verificationFailed, "The browser selected a different tab. Observe again.")
         }
@@ -750,7 +819,7 @@ private struct BrowserWindowCatalog {
         try connection.send(code("Rlod"), direct: tab, mutating: true, eventClass: code("CrSu"))
       } else {
         // Safari has no reload command. Reassign the tab's existing URL.
-        let key = property(family.url, of: tab)
+        let key = try property(family.url, of: tab)
         let current = try connection.get(key)
         guard let raw = current.browserString, let url = URL(string: raw),
           ["http", "https"].contains(url.scheme?.lowercased()) else {
@@ -767,8 +836,11 @@ private struct BrowserWindowCatalog {
     let value = Descriptor(string: url.absoluteString)
     if newTab {
       let position = Descriptor.record()
-      position.setDescriptor(every(family.tabClass, in: window), forKeyword: AEKeyword(keyAEObject))
+      position.setDescriptor(try every(family.tabClass, in: window), forKeyword: AEKeyword(keyAEObject))
       position.setDescriptor(Descriptor(enumCode: FourCharCode(kAEEnd)), forKeyword: AEKeyword(keyAEPosition))
+      guard let insertion = position.coerce(toDescriptorType: typeInsertionLoc) else {
+        throw RPCError(.actionFailed, "Failed to build AppleEvent insertion location.")
+      }
       let properties = Descriptor.record()
       properties.setDescriptor(value, forKeyword: family.url)
       try validate()
@@ -776,11 +848,11 @@ private struct BrowserWindowCatalog {
         kAECreateElement,
         arguments: [
           AEKeyword(keyAEObjectClass): Descriptor(typeCode: family.tabClass),
-          AEKeyword(keyAEInsertHere): position.coerce(toDescriptorType: typeInsertionLoc)!,
+          AEKeyword(keyAEInsertHere): insertion,
           AEKeyword(keyAEPropData): properties,
         ], mutating: true)
     } else {
-      let active = property(family.currentTab, of: window)
+      let active = try property(family.currentTab, of: window)
       try validate()
       try connection.send(
         kAESetData, direct: property(family.url, of: active), arguments: [AEKeyword(keyAEData): value],
@@ -792,24 +864,37 @@ private struct BrowserWindowCatalog {
 @MainActor func browserAutomationPermissionReport(
   _ apps: [NativeApp], prompt: Bool, requestDeadline: DispatchTime? = nil
 ) async throws -> Object {
+  struct Entry: Sendable {
+    let pid: pid_t
+    let bundleId: String?
+    let status: String
+    let hint: String?
+  }
   let (result, _) = await browserWork(prompt: prompt, requestDeadline: requestDeadline) { op in
-    let entries = try apps.compactMap { app -> Object? in
+    let entries = try apps.compactMap { app -> Entry? in
       try op.check()
       guard BrowserFamily(app: app) != nil else { return nil }
       let pid = app.processIdentifier
       let status = (try? BrowserConnection(pid: pid, birth: processBirthToken(pid: pid), op: op)
         .permission(prompt: prompt)) ?? .unavailable
-      return [
-        "pid": pid, "bundleId": nullable(app.bundleIdentifier), "status": status.rawValue,
-        "hint": nullable(status == .granted ? nil : automationHint),
-      ]
+      return Entry(
+        pid: pid, bundleId: app.bundleIdentifier, status: status.rawValue,
+        hint: status == .granted ? nil : automationHint)
     }
     try op.check()
     return entries
   }
   try Task.checkCancellation()
   switch result {
-  case .success(let entries): return ["automation": entries]
+  case .success(let entries):
+    return [
+      "automation": entries.map {
+        [
+          "pid": $0.pid, "bundleId": nullable($0.bundleId), "status": $0.status,
+          "hint": nullable($0.hint),
+        ] as Object
+      }
+    ]
   case .failure(let error): return ["automationError": errorFor(error).json]
   }
 }
@@ -833,20 +918,22 @@ func browserPermission(
 private func browserPermission(
   _ w: NativeWindow, promptOnFirstUse: Bool, requestDeadline: DispatchTime?
 ) async throws -> AutomationPermission {
-  try await browserPermission(promptOnFirstUse: promptOnFirstUse, requestDeadline: requestDeadline) {
-    try BrowserConnection(pid: w.pid, birth: w.birth, op: $0).permission(prompt: $1)
+  let pid = w.pid, birth = w.birth
+  return try await browserPermission(promptOnFirstUse: promptOnFirstUse, requestDeadline: requestDeadline) {
+    try BrowserConnection(pid: pid, birth: birth, op: $0).permission(prompt: $1)
   }
 }
 
 @MainActor func scriptedBrowserMetadata(
   for windows: [NativeWindow], siblings _: [NativeWindow] = [],
   promptOnFirstUse: Bool = PermissionPrompt.onUse == .firstUse, requestDeadline: DispatchTime? = nil
-) async throws -> [CGWindowID: Object] {
+) async throws -> [CGWindowID: JSONPayload] {
   guard let first = windows.first(where: { $0.id != nil && $0.role == kAXWindowRole }),
     let family = BrowserFamily(app: first.app)
   else { return [:] }
-  func allWindows(_ info: Object) -> [CGWindowID: Object] {
-    Dictionary(uniqueKeysWithValues: Set(windows.compactMap(\.id)).map { ($0, info) })
+  func allWindows(_ info: Object) -> [CGWindowID: JSONPayload] {
+    let payload = JSONPayload(info)
+    return Dictionary(uniqueKeysWithValues: Set(windows.compactMap(\.id)).map { ($0, payload) })
   }
   let permission: AutomationPermission
   do {
@@ -859,10 +946,10 @@ private func browserPermission(
   guard permission == .granted else {
     return allWindows(["automationPermission": permission.rawValue, "automationHint": automationHint])
   }
-  let (result, _) = await browserWork(requestDeadline: requestDeadline) { op -> [CGWindowID: Object] in
+  let (result, _) = await browserWork(requestDeadline: requestDeadline) { op -> [CGWindowID: JSONPayload] in
     let connection = BrowserConnection(pid: first.pid, birth: first.birth, op: op)
     let catalog = try BrowserWindowCatalog(connection, family: family)
-    var result = [CGWindowID: Object]()
+    var result = [CGWindowID: JSONPayload]()
     for window in windows {
       try op.check()
       guard let id = window.id, window.role == kAXWindowRole else { continue }
@@ -872,11 +959,11 @@ private func browserPermission(
         var metadata = try catalog.metadata(scriptWindow.window)
         metadata["mode"] = scriptWindow.mode
         try target.checkIdentity(op)
-        result[id] = metadata
+        result[id] = JSONPayload(metadata)
       } catch let error as RPCError {
-        result[id] = [
+        result[id] = JSONPayload([
           "automationPermission": permission.rawValue, "automationError": error.json,
-        ]
+        ])
       }
     }
     return result
@@ -890,7 +977,7 @@ private func browserPermission(
 
 private enum TabAction { case select, close, reload }
 
-@MainActor private func withBrowserWindow<T>(
+@MainActor private func withBrowserWindow<T: Sendable>(
   _ w: NativeWindow, dispatch: ActionDispatch, requestDeadline: DispatchTime?,
   perform: @escaping @Sendable (BrowserWindowCatalog, Descriptor, () throws -> Void) throws -> T
 ) async throws -> T {
@@ -914,6 +1001,10 @@ private enum TabAction { case select, close, reload }
 }
 
 @MainActor func browserPage(_ params: Object) async throws -> Object {
+  struct PageResult: Sendable {
+    let reply: Result<String, Error>
+    let info: JSONPayload
+  }
   let deadline = requestWorkDeadline(try optionalTimeoutMs(params))
   let windowId = try params.integer("windowId", as: CGWindowID.self)
   let tabIndex: Int? = try params["tabIndex"].map { _ in try params.integer("tabIndex") }
@@ -924,20 +1015,24 @@ private enum TabAction { case select, close, reload }
     (tabIndex == nil) != (tabId == nil), tabId?.isEmpty != true, (tabIndex ?? 1) > 0
   else { throw RPCError(.invalidArgument, "Expected windowId, one tabId or tabIndex, script and mutating.") }
   let w = try await AXWorker.run { try Discovery().resolveWindow(["windowId": windowId]) }
-  let before = await AXWorker.run { focusState(w.pid) }
+  let pid = w.pid
+  let before = await AXWorker.run { focusState(pid) }
   let dispatch = ActionDispatch()
   let reply: Result<String, Error>
   var info: Object
   do {
-    (reply, info) = try await withBrowserWindow(w, dispatch: dispatch, requestDeadline: deadline) {
-      try $0.page(window: $1, tabIndex: tabIndex, tabId: tabId, script: script,
+    let outcome = try await withBrowserWindow(w, dispatch: dispatch, requestDeadline: deadline) {
+      let (res, meta) = try $0.page(window: $1, tabIndex: tabIndex, tabId: tabId, script: script,
         mutating: mutating, validate: $2)
+      return PageResult(reply: res, info: JSONPayload(meta))
     }
+    reply = outcome.reply
+    info = outcome.info.object
   } catch {
     reply = .failure(error)
     info = ["browserTabChanged": NSNull()]
   }
-  let after = await AXWorker.run { focusState(w.pid) }
+  let after = await AXWorker.run { focusState(pid) }
   let change = before.flatMap { state in after.map { state.change(to: $0) } }
   info["focusChanged"] = nullable(change?.any)
   info["userFocusChanged"] = nullable(change?.user)

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
@@ -27,6 +27,10 @@ nodeTest("store ZIP is reproducible and ships only packaged page actions", async
   await writeFile(zip, "old output");
   await build("America/Chicago");
   assert.deepEqual(await readFile(zip), original);
+  assert.deepEqual(
+    (await readdir(directory)).filter((name) => name.endsWith(".tmp")),
+    [],
+  );
   const { stdout } = await exec("unzip", ["-Z1", zip]);
   const entries = stdout.trim().split("\n");
   assert.deepEqual(entries, browserFiles);
@@ -124,4 +128,43 @@ nodeTest("store ZIP is reproducible and ships only packaged page actions", async
       tabs: [],
     },
   ]);
+});
+
+nodeTest("failed atomic publish preserves an existing ZIP and leaves no .tmp file", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "macuse-store-fail-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const zip = join(directory, "existing.zip");
+  const sentinel = "preserved zip contents";
+  await writeFile(zip, sentinel);
+  const pkgUrl = pathToFileURL(join(import.meta.dirname, "../package-browser-extension.mjs")).href;
+  const fsStub =
+    "data:text/javascript," +
+    encodeURIComponent(
+      `export * from "node:fs/promises"; export async function rename() { throw new Error("Simulated publish failure"); }`,
+    );
+  const hook =
+    "data:text/javascript," +
+    encodeURIComponent(`
+      import { registerHooks } from "node:module";
+      registerHooks({
+        resolve(specifier, context, next) {
+          return context.parentURL === ${JSON.stringify(pkgUrl)} && specifier === "node:fs/promises"
+            ? { url: ${JSON.stringify(fsStub)}, shortCircuit: true }
+            : next(specifier, context);
+        },
+      });
+    `);
+  await assert.rejects(
+    exec(
+      process.execPath,
+      ["--import", hook, join(import.meta.dirname, "../package-browser-extension.mjs"), zip],
+      { cwd: directory, env: { ...process.env, TZ: "UTC" } },
+    ),
+    /Simulated publish failure/u,
+  );
+  assert.equal(await readFile(zip, "utf8"), sentinel);
+  assert.deepEqual(
+    (await readdir(directory)).filter((name) => name.endsWith(".tmp")),
+    [],
+  );
 });

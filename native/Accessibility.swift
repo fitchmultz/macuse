@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import os
 import Carbon.HIToolbox
 
 func axPid(_ el: AXUIElement) -> pid_t? {
@@ -47,8 +48,10 @@ struct AXBatch {
     read(keys)
   }
 
+  func didRead(_ key: String) -> Bool { values[key] != nil }
+
   mutating func read(_ keys: [String]) {
-    let missing = keys.filter { values[$0] == nil }
+    let missing = keys.filter { !didRead($0) }
     if missing.isEmpty || Task.isCancelled { return }
     var raw: CFArray?
     let rc = AXUIElementCopyMultipleAttributeValues(el, missing as CFArray, [], &raw)
@@ -63,9 +66,9 @@ struct AXBatch {
     for (key, item) in zip(keys, items) {
       if CFGetTypeID(item) == CFNullGetTypeID() {
         values[key] = (.noValue, false, nil)
-      } else if CFGetTypeID(item) == AXValueGetTypeID(), AXValueGetType(item as! AXValue) == .axError {
+      } else if let value = checkedCF(item, as: AXValue.self), AXValueGetType(value) == .axError {
         var error = AXError.failure
-        let decoded = AXValueGetValue(item as! AXValue, .axError, &error)
+        let decoded = AXValueGetValue(value, .axError, &error)
         values[key] = (error, decoded && error == .failure, nil)
       } else {
         values[key] = (.success, false, item)
@@ -92,7 +95,10 @@ struct AXBatch {
   }
 
   func checked(_ key: String) throws -> CFTypeRef? {
-    guard let (rc, _, value) = values[key] else { return nil }
+    guard let (rc, _, value) = values[key] else {
+      try Task.checkCancellation()
+      throw RPCError(.actionFailed, "No AX read was performed for \(key).")
+    }
     if rc == .noValue || rc == .attributeUnsupported { return nil }
     guard rc == .success else {
       throw RPCError(rc == .apiDisabled ? .permissionDenied : .actionFailed,
@@ -131,7 +137,7 @@ struct AXBatch {
   func children(truncation: inout TruncationTracker) -> [AXUIElement] {
     do {
       guard let raw = try checked(kAXChildrenAttribute) else { return [] }
-      if let list = raw as? [AXUIElement] { return list }
+      if let list = checkedAXElements(raw) { return list }
     } catch { /* Record an incomplete walk rather than concluding absence. */ }
     truncation.record(.axError)
     return []
@@ -140,6 +146,62 @@ struct AXBatch {
   func count(_ key: String) -> Int? {
     var count = 0
     return AXUIElementGetAttributeValueCount(el, key as CFString, &count) == .success ? count : nil
+  }
+}
+
+// Freeze a wait's cached prefix before transferring it to the next AX job.
+// Nonportable presentation attributes stay uncached, so projection reads them on demand.
+extension AXBatch {
+  struct Seed: Sendable {
+    private enum Field: Sendable {
+      case text(String), number(NSNumber), attributed(String), element(AXReference), children([AXReference])
+      case point(CGPoint), size(CGSize), range(CFRange)
+
+      init?(_ raw: CFTypeRef) {
+        if let element = checkedCF(raw, as: AXUIElement.self) {
+          self = .element(AXReference(wrappedValue: element))
+        } else if let value = checkedCF(raw, as: AXValue.self) {
+          var point = CGPoint.zero, size = CGSize.zero
+          if AXValueGetValue(value, .cgPoint, &point) { self = .point(point) }
+          else if AXValueGetValue(value, .cgSize, &size) { self = .size(size) }
+          else if let range = axRange(raw) { self = .range(range) }
+          else { return nil }
+        } else if let list = checkedAXElements(raw) { self = .children(list.map(AXReference.init)) }
+        else if let text = raw as? String { self = .text(text) }
+        else if let number = raw as? NSNumber { self = .number(number) }
+        else if let rich = raw as? NSAttributedString { self = .attributed(rich.string) }
+        else { return nil }
+      }
+
+      var value: CFTypeRef? {
+        switch self {
+        case .text(let text): return text as CFString
+        case .number(let n): return n
+        case .attributed(let text): return NSAttributedString(string: text)
+        case .element(let ref): return ref.wrappedValue
+        case .children(let children): return children.map(\.wrappedValue) as CFArray
+        case .point(var point): return AXValueCreate(.cgPoint, &point)
+        case .size(var size): return AXValueCreate(.cgSize, &size)
+        case .range(var range): return AXValueCreate(.cfRange, &range)
+        }
+      }
+    }
+    private let fields: [String: (AXError, Bool, Field?)]
+    @AXReference var element: AXUIElement
+
+    init(_ batch: AXBatch) {
+      _element = AXReference(wrappedValue: batch.el)
+      fields = batch.values.compactMapValues { slot in
+        let field = slot.value.flatMap(Field.init)
+        if slot.value != nil && field == nil { return nil }
+        return (slot.code, slot.slotFailure, field)
+      }
+    }
+    func makeBatch() -> AXBatch {
+      var batch = AXBatch(element, [])
+      batch.values = fields.mapValues { ($0.0, $0.1, $0.2?.value) }
+      return batch
+    }
   }
 }
 
@@ -156,11 +218,11 @@ func axRange(_ el: AXUIElement, _ attribute: String) -> CFRange? {
   axRange(ax(el, attribute))
 }
 func axRange(_ raw: CFTypeRef?) -> CFRange? {
-  guard let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
-  let val = raw as! AXValue
+  guard let val = checkedCF(raw, as: AXValue.self) else { return nil }
   guard AXValueGetType(val) == .cfRange else { return nil }
   var range = CFRange(location: 0, length: 0)
-  guard AXValueGetValue(val, .cfRange, &range), range.location >= 0, range.length >= 0 else {
+  guard AXValueGetValue(val, .cfRange, &range), range.location >= 0, range.length >= 0,
+    range.length <= Int.max - range.location else {
     return nil
   }
   return range
@@ -216,19 +278,23 @@ func focusedDialogWindowId(in app: AXUIElement, excluding window: NativeWindow) 
 func resolveMenuCommand(path: [String], pid: pid_t) throws -> (
   el: AXUIElement, matchedPath: [String]
 ) {
-  guard let root = try readAX(appAX(pid), kAXMenuBarAttribute),
-    CFGetTypeID(root) == AXUIElementGetTypeID()
+  try Task.checkCancellation()
+  guard (1...AXWalkDefaults.maximumDepth).contains(path.count) else {
+    throw RPCError(.invalidArgument, "A menu path requires 1...\(AXWalkDefaults.maximumDepth) entries.")
+  }
+  guard var el = checkedCF(try readAX(appAX(pid), kAXMenuBarAttribute), as: AXUIElement.self)
   else { throw RPCError(.targetNotFound, "Menu bar unavailable for pid \(pid).") }
   func ellipsis(_ title: String) -> String {
     title.hasSuffix("...") ? String(title.dropLast(3)) + "…" : title
   }
-  var el = (root as! AXUIElement)
   var matched = [String]()
   for (index, segment) in path.enumerated() {
+    try Task.checkCancellation()
     let role = index == 0 ? kAXMenuBarItemRole : kAXMenuItemRole
     let container = try index == 0 ? el : submenu(of: el)
     var titles = [(el: AXUIElement, title: String)]()
     for child in try container.map(childrenAX) ?? [] {
+      try Task.checkCancellation()
       if try readAX(child, kAXRoleAttribute) as? String == role,
         let title = try readAX(child, kAXTitleAttribute) as? String
       {
@@ -261,14 +327,15 @@ func resolveMenuCommand(path: [String], pid: pid_t) throws -> (
 }
 
 struct StoredElement {
-  let el: AXUIElement, role: String, enabled: Bool?, secure: Bool, inWebArea: Bool
+  @AXReference var el: AXUIElement
+  let role: String, enabled: Bool?, secure: Bool, inWebArea: Bool
   let pid: pid_t, birthToken: String?
 
   init(
     el: AXUIElement, role: String, enabled: Bool?, secure: Bool, inWebArea: Bool,
     hostPid: pid_t, remoteBirths: inout [pid_t: String?]
   ) {
-    self.el = el
+    _el = AXReference(wrappedValue: el)
     self.role = role
     self.enabled = enabled
     self.secure = secure
@@ -286,7 +353,7 @@ struct StoredElement {
 
   // Reuse the verified process pin rather than looking up a new birth token after the wait.
   fileprivate init(refreshing previous: Self, role: String, enabled: Bool?, secure: Bool) {
-    el = previous.el
+    _el = previous._el
     pid = previous.pid
     birthToken = previous.birthToken
     inWebArea = previous.inWebArea
@@ -369,6 +436,7 @@ struct AXFilter: Equatable {
 }
 
 enum AXWalkDefaults {
+  static let maximumDepth = 120
   static let unfilteredMaxDepth = 24
   static let filteredMaxDepth = 48
   static let maxElements = 600
@@ -418,7 +486,8 @@ struct AXProjection: Equatable {
   }
 }
 struct ObservedElement {
-  let ref: String, stored: StoredElement, fields: Object
+  let ref: String, stored: StoredElement
+  @JSONPayload var fields: Object
   var record: Object { fields.merging(["ref": ref]) { _, ref in ref } }
 
   func changes(from before: Self) -> Object {
@@ -437,14 +506,16 @@ struct ObservedElement {
 struct WindowSnapshot {
   let pid: pid_t, birthToken: String, windowId: CGWindowID,
     windowDocument: String?, windowFrame: CGRect?
-  let windowElement: AXUIElement, menuBar: AXUIElement?
+  @AXReference var windowElement: AXUIElement
+  @OptionalAXReference var menuBar: AXUIElement?
   var elements: [String: StoredElement]
-  let root: AXUIElement, projection: AXProjection, records: [ObservedElement],
+  @AXReference var root: AXUIElement
+  let projection: AXProjection, records: [ObservedElement],
     truncated: Bool, truncatedReasons: [TruncationReason]
   // A filtered subtree can omit its own root from records. Keep its process and web
   // context so a later change probe doesn't need the original rootRef snapshot.
   var rootEntry: StoredElement? = nil
-  var windowMetadata: Object? = nil
+  @OptionalJSONPayload var windowMetadata: Object? = nil
 
   private func pins(_ w: NativeWindow) -> Bool {
     w.pid == pid && w.birth == birthToken && w.id == windowId && CFEqual(w.el, windowElement)
@@ -776,7 +847,7 @@ struct SurfaceSnapshot {
     case .notifications:
       let ncApp = appAX(owner.pid)
       let ncWindows =
-        ((try? readAX(ncApp, kAXWindowsAttribute) as? [AXUIElement]) ?? [])
+        (checkedAXElements(try? readAX(ncApp, kAXWindowsAttribute)) ?? [])
         + ((try? childrenAX(ncApp)) ?? [])
       guard ncWindows.contains(where: { CFEqual($0, owner.root) }),
         CFEqual(entry.el, owner.root) || belongs()
@@ -829,7 +900,7 @@ struct PendingObservation {
     fields["screenshot"] = screenshot.isEmpty ? nil : screenshot
   }
 
-  func retain(in store: SnapshotStore) throws -> Object {
+  @MainActor func retain(in store: SnapshotStore) throws -> Object {
     try Task.checkCancellation()
     var result = fields
     if let snapshot { result["snapshotId"] = store.retain(snapshot) }
@@ -837,8 +908,7 @@ struct PendingObservation {
   }
 }
 
-final class SnapshotStore: @unchecked Sendable {
-  private let lock = NSLock()
+@MainActor final class SnapshotStore {
   private var snapshots: [(id: String, target: Snapshot)] = []
 
   // A parallel observation can evict a source between read steps or before observeAfter.
@@ -850,13 +920,11 @@ final class SnapshotStore: @unchecked Sendable {
     ].compactMap { $0 as? String }
     guard !ids.isEmpty else { return self }
     let inputs = SnapshotStore()
-    inputs.snapshots = lock.withLock { snapshots.filter { ids.contains($0.id) } }
+    inputs.snapshots = snapshots.filter { ids.contains($0.id) }
     return inputs
   }
 
   func get(_ id: String) throws -> Snapshot {
-    lock.lock()
-    defer { lock.unlock() }
     guard let s = snapshots.first(where: { $0.id == id }) else {
       throw RPCError(.staleSnapshot, "Snapshot expired or unknown. Observe again.")
     }
@@ -864,16 +932,12 @@ final class SnapshotStore: @unchecked Sendable {
   }
   func retain(_ snapshot: Snapshot) -> String {
     let id = UUID().uuidString
-    lock.lock()
-    defer { lock.unlock() }
     snapshots.append((id, snapshot))
     // Bound retained AXUIElement IPC handles in long sessions while keeping recent multi-window snapshots alive.
     if snapshots.count > 64 { snapshots.removeFirst() }
     return id
   }
   func clear() -> Int {
-    lock.lock()
-    defer { lock.unlock() }
     let count = snapshots.count
     snapshots.removeAll()
     return count
@@ -917,7 +981,7 @@ struct AXScopeScan {
 
   mutating func attributes(_ el: AXUIElement) -> AXBatch {
     if let attrs = batches[el] { return attrs }
-    AXUIElementSetMessagingTimeout(el, 2)
+    setAXMessagingTimeout(el, 2)
     let attrs = readAttributes(el, AXBatch.identity + [kAXChildrenAttribute, kAXParentAttribute])
     batches[el] = attrs
     return attrs
@@ -937,9 +1001,10 @@ struct AXScopeScan {
     while cursor != root {
       try checkDeadline()
       guard let raw = try attributes(cursor).checked(kAXParentAttribute) else { return nil }
-      guard seen.insert(cursor).inserted, CFGetTypeID(raw) == AXUIElementGetTypeID()
+      guard seen.count < AXWalkDefaults.maximumDepth, seen.insert(cursor).inserted,
+        let parent = checkedCF(raw, as: AXUIElement.self)
       else { throw RPCError(.targetNotFound, "Cannot verify the enclosing element.") }
-      cursor = raw as! AXUIElement
+      cursor = parent
       ancestors.append(cursor)
     }
     return ancestors
@@ -974,11 +1039,20 @@ struct AXScopeScan {
   // A label may follow the candidate in a sibling cell. Read ahead only in the
   // requested container and reuse both the attributes and the result for later hits.
   private mutating func containsText(_ scope: AXWithin, under ancestor: AXUIElement) throws -> Bool {
-    var pending = [ancestor]
+    var pending = [(ancestor, 0)]
     var seen = Set<AXUIElement>()
-    while let el = pending.popLast() {
+    var truncated = false
+    while let (el, depth) = pending.popLast() {
       try checkDeadline()
+      if depth > AXWalkDefaults.maximumDepth {
+        truncated = true
+        continue
+      }
       guard seen.insert(el).inserted else { continue }
+      if seen.count > AXWalkDefaults.filteredVisitLimit {
+        truncated = true
+        break
+      }
       var attrs = attributes(el)
       guard try attrs.checked(kAXRoleAttribute) is String else {
         throw RPCError(.targetNotFound, "Cannot verify the enclosing text.")
@@ -991,11 +1065,18 @@ struct AXScopeScan {
         return true
       }
       if let raw = try attrs.checked(kAXChildrenAttribute) {
-        guard let children = raw as? [AXUIElement] else {
+        guard let children = checkedAXElements(raw) else {
           throw RPCError(.targetNotFound, "Cannot verify the enclosing children.")
         }
-        pending.append(contentsOf: children.reversed())
+        let remaining = AXWalkDefaults.filteredVisitLimit - pending.count
+        if children.count > remaining { truncated = true }
+        for child in children.prefix(remaining).reversed() {
+          pending.append((child, depth + 1))
+        }
       }
+    }
+    if truncated {
+      throw RPCError(.targetNotFound, "Could not verify the enclosing text within the AX walk budget.")
     }
     return false
   }
@@ -1014,8 +1095,9 @@ struct WaitPredicate {
   ]
   static let leafKinds: Set<String> = elementKinds.union(windowKinds).union(ocrKinds)
 
-  let kind: String, role: String?, title: String?, text: String?, matchMode: TextMatchMode,
-    value: Any?
+  let kind: String, role: String?, title: String?, text: String?, matchMode: TextMatchMode
+  private let expected: JSONValue?
+  var value: Any? { expected?.foundation }
   let within: AXWithin?
   let ocr: OCRQuery?
 
@@ -1053,7 +1135,7 @@ struct WaitPredicate {
       matchMode = query.mode
       role = nil
       title = nil
-      value = nil
+      expected = nil
       within = nil
       return
     }
@@ -1092,7 +1174,7 @@ struct WaitPredicate {
     } else {
       matchMode = .contains
     }
-    value = condition["value"]
+    expected = condition["value"].flatMap(JSONValue.init)
     if kind == "element_value", value == nil {
       throw RPCError(.invalidArgument, "element_value needs value.")
     }
@@ -1134,7 +1216,7 @@ struct WaitPredicate {
 
 struct ParsedWaitBranch {
   let index: Int
-  let raw: Object
+  @JSONPayload var raw: Object
   let predicate: WaitPredicate
   let snapshotId: String?
   let ref: String?
@@ -1425,7 +1507,7 @@ struct Tree {
   private(set) var projectedCount = 0
   let refOffset: Int, maxRecords: Int, visitLimit: Int
   let deadline: ContinuousClock.Instant?
-  let now: () -> ContinuousClock.Instant
+  let now: @Sendable () -> ContinuousClock.Instant
   // Only wait probes that may deliver an observation keep their visited prefix.
   // Replay uses the same children/attributes and reads only missing projection fields.
   var waitPrefix: [AXUIElement: AXBatch]?
@@ -1435,7 +1517,7 @@ struct Tree {
     marks = [ScreenshotMark]()
   var focusedRef: String?, truncation = TruncationTracker(), emptyWebArea = false,
     sawPopulatedWebArea = false, sawBrowserChrome = false, lazyWebPending = false
-  private var refreshEmptyWebArea: ((AXUIElement) -> AXBatch)?
+  private var refreshEmptyWebArea: (@Sendable (AXUIElement) -> AXBatch)?
   private var rendererReady: Bool {
     guard refreshEmptyWebArea != nil else { return sawPopulatedWebArea }
     return (sawPopulatedWebArea || emptyWebArea) && !lazyWebPending
@@ -1464,7 +1546,7 @@ struct Tree {
     waitIndexCap: Int = Int.max,
     refOffset: Int = 0, maxRecords: Int? = nil, visitLimit: Int? = nil,
     deadline: ContinuousClock.Instant? = nil,
-    now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
+    now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
   ) {
     self.projection = projection
     self.focused = focused
@@ -1521,7 +1603,7 @@ struct Tree {
     if let cached = scopeScan?.attributes(el) ?? cachedPrefix[el] {
       base = cached
     } else {
-      AXUIElementSetMessagingTimeout(el, 2)
+      setAXMessagingTimeout(el, 2)
       base = AXBatch(el, outerTablesOnly ? AXBatch.identity : AXBatch.identity + [kAXChildrenAttribute])
     }
     guard !expired() else { return }
@@ -1834,21 +1916,35 @@ extension Tree {
       && (!hasWaitPredicates || hasUndecidedWaitPredicate)
   }
 
-  func scanned(root: AXUIElement, web: Bool) async throws -> Tree {
-    guard let tree = await AXWorker.run({
-      var tree = self
-      tree.walk(root, depth: 0, indent: 0, web: web)
+  @MainActor func scanned(root: AXUIElement, web: Bool) async throws -> Tree {
+    let target = AXReference(wrappedValue: root)
+    let focus = focused.map(AXReference.init)
+    let mark = markWindow.map { (AXReference(wrappedValue: $0.root), $0.origin) }
+    let seed = cachedPrefix.map { (AXReference(wrappedValue: $0.key), AXBatch.Seed($0.value)) }
+    let retainPrefix = waitPrefix != nil
+    return try await AXWorker.run {
+      [projection, menu, renderLines, hostPid, waitPredicates, liveRef, waitIndexCap,
+       refOffset, maxRecords, visitLimit, deadline, now, refreshEmptyWebArea] in
+      try Task.checkCancellation()
+      var tree = Tree(
+        projection: projection, focused: focus?.wrappedValue, menu: menu, renderLines: renderLines,
+        markWindow: mark.map { ($0.0.wrappedValue, $0.1) }, hostPid: hostPid,
+        liveRef: liveRef, waitPredicates: waitPredicates, waitIndexCap: waitIndexCap,
+        refOffset: refOffset, maxRecords: maxRecords, visitLimit: visitLimit, deadline: deadline, now: now)
+      tree.refreshEmptyWebArea = refreshEmptyWebArea
+      if retainPrefix { tree.waitPrefix = [:] }
+      for (key, batch) in seed { tree.cachedPrefix[key.wrappedValue] = batch.makeBatch() }
+      tree.walk(target.wrappedValue, depth: 0, indent: 0, web: web)
       tree.scopeScan = nil
       return tree
-    }) else { throw CancellationError() }
-    return tree
+    }
   }
 
   @MainActor func collect(
     root: AXUIElement, window: NativeWindow, web: Bool, manual: Bool,
     lazyWebWakeUntil: inout ContinuousClock.Instant?,
     isLazyHost: (NativeApp) -> Bool = supportsLazyWebAccessibility,
-    readEmptyWebArea: @escaping (AXUIElement) -> AXBatch = {
+    readEmptyWebArea: @escaping @Sendable (AXUIElement) -> AXBatch = {
       AXBatch($0, [kAXLoadedAttribute, kAXChildrenAttribute])
     },
     wakeLazyAX: (pid_t) async -> Bool = { pid in
@@ -2139,7 +2235,7 @@ enum WaitRef {
 @MainActor func waitMatchAny(
   _ predicates: [IndexedWaitPredicate], in w: NativeWindow,
   indexCap: Int = Int.max, deadline: ContinuousClock.Instant? = nil,
-  now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
+  now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
   lazyWebWakeUntil: inout ContinuousClock.Instant?, retainPrefix: Bool = false
 ) async throws -> MultiWaitResult {
   var base = try Tree(
@@ -2156,7 +2252,7 @@ enum WaitRef {
 @MainActor func waitMatchAny(
   _ predicates: [IndexedWaitPredicate], in w: NativeWindow,
   indexCap: Int = Int.max, deadline: ContinuousClock.Instant? = nil,
-  now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now }
+  now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
 ) async throws -> MultiWaitResult {
   var lazyWebWakeUntil: ContinuousClock.Instant?
   return try await waitMatchAny(
@@ -2212,7 +2308,7 @@ struct SurfaceObservation {
     self.unavailable = unavailable
   }
 
-  var screenFrame: CGRect? {
+  private static func screenFrame(_ snapshot: SurfaceSnapshot) -> CGRect? {
     // Extras roots can span the entire menu bar; capture the visible items instead.
     let elements = snapshot.scope == .extras
       ? snapshot.elements.values.map { $0.stored.el } : snapshot.uniqueOwners.map(\.root)
@@ -2226,14 +2322,14 @@ struct SurfaceObservation {
     return bounds.isMeasurable ? bounds : nil
   }
 
-  func observationWithCapture(
+  @MainActor func observationWithCapture(
     _ p: Object, deadline: ContinuousClock.Instant? = nil
   ) async throws -> PendingObservation {
     var result = try p.flag("includeAx", true) ? observation.withAXText()
       : PendingObservation(fields: ["scope": snapshot.scope.rawValue], snapshot: nil)
     if try CaptureRequest(p).requested {
-      let frame = try await AXWorker.run {
-        guard let frame = screenFrame else {
+      let frame = try await AXWorker.run { [snapshot] in
+        guard let frame = Self.screenFrame(snapshot) else {
           try Task.checkCancellation()
           throw RPCError(.captureUnavailable, "No measurable surface to capture.")
         }
@@ -2384,10 +2480,12 @@ struct SurfaceObservation {
   }
 }
 
-func scanSurfaceAsync(
+@MainActor func scanSurfaceAsync(
   _ scope: SurfaceScope, _ p: Object, deadline: ContinuousClock.Instant? = nil
 ) async throws -> SurfaceObservation {
-  try await AXWorker.run { try scanSurface(scope, p, deadline: deadline) }
+  try await AXWorker.run { [params = JSONPayload(p)] in
+    try scanSurface(scope, params.object, deadline: deadline)
+  }
 }
 
 func scanSurface(
@@ -2578,7 +2676,7 @@ private func notificationsSnapshot(_ p: Object, deadline: ContinuousClock.Instan
   func addWindow(_ el: AXUIElement) {
     if !windows.contains(where: { CFEqual($0, el) }) { windows.append(el) }
   }
-  if let wins = try readAX(ncApp, kAXWindowsAttribute) as? [AXUIElement] {
+  if let wins = checkedAXElements(try readAX(ncApp, kAXWindowsAttribute)) {
     for win in wins { addWindow(win) }
   }
   for child in try childrenAX(ncApp)
@@ -2645,7 +2743,7 @@ private func openMenus(
   }
   func optionalChildren(_ el: AXUIElement) -> [AXUIElement] {
     guard !expired() else { return [] }
-    return (ax(el, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+    return checkedAXElements(ax(el, kAXChildrenAttribute)) ?? []
   }
 
   let directChildren = try childrenAX(appEl)
@@ -2655,7 +2753,7 @@ private func openMenus(
   }
 
   if expired() { return [] }
-  var windows = (ax(appEl, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+  var windows = checkedAXElements(ax(appEl, kAXWindowsAttribute)) ?? []
   for child in directChildren {
     if expired() { return [] }
     let role = ax(child, kAXRoleAttribute) as? String
@@ -2916,18 +3014,18 @@ private func menusSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) thro
   let popups = Dictionary(grouping: discovery.cg.filter {
     $0.onScreen && $0.layer == popupLevel && $0.frame.isMeasurable
   }, by: \.pid)
-  let lock = NSLock()
-  var scans = Array<Result<[AXUIElement], Error>>(repeating: .success([]), count: targets.count)
+  let scans = OSAllocatedUnfairLock(initialState:
+    Array<Result<[AXReference], Error>>(repeating: .success([]), count: targets.count))
   DispatchQueue.concurrentPerform(iterations: targets.count) { i in
     let app = targets[i]
     let result = Result {
       try openMenus(
         for: app, popups: popups[app.processIdentifier] ?? [], deadline: deadline,
-        isCancelled: isCancelled)
+        isCancelled: isCancelled).map(AXReference.init)
     }
-    lock.withLock { scans[i] = result }
+    scans.withLock { $0[i] = result }
   }
-  inventory: for (app, scan) in zip(targets, scans) {
+  inventory: for (app, scan) in zip(targets, scans.withLock { $0 }) {
     try Task.checkCancellation()
     if let deadline, ContinuousClock.now >= deadline {
       truncation.record(.timeout)
@@ -2938,7 +3036,8 @@ private func menusSnapshot(_ p: Object, deadline: ContinuousClock.Instant?) thro
       let menus = try scan.get()
       guard !menus.isEmpty else { continue }
       let birth = try processBirthToken(pid: pid)
-      for menuEl in menus {
+      for menuRef in menus {
+        let menuEl = menuRef.wrappedValue
         if let deadline, ContinuousClock.now >= deadline {
           truncation.record(.timeout)
           break inventory
@@ -2991,7 +3090,7 @@ private func usesWindowReferences(_ p: Object) -> Bool {
 }
 
 // Pin the shared root/text/crop source before window discovery can suspend and evict it.
-func windowReferenceSnapshot(
+@MainActor func windowReferenceSnapshot(
   _ p: Object, _ store: SnapshotStore, baseline: (id: String, snapshot: WindowSnapshot)?
 ) throws -> WindowSnapshot? {
   guard usesWindowReferences(p) else { return nil }
@@ -3046,14 +3145,14 @@ func windowReferenceSnapshot(
   waitPrefix: [AXUIElement: AXBatch]?
 ) async throws -> PendingObservation {
   guard let wid = w.id else { throw RPCError(.targetChanged, "No verified window ID.") }
-  let markWindow: (root: AXUIElement, origin: CGPoint)?
+  let markOrigin: CGPoint?
   if collectMarks != nil {
     guard let frame = w.frame, frame.isMeasurable else {
       throw RPCError(.captureUnavailable, "Window has no measurable bounds for annotation.")
     }
-    markWindow = (w.el, frame.origin)
+    markOrigin = frame.origin
   } else {
-    markWindow = nil
+    markOrigin = nil
   }
   let (base, menuRoot, entry) = try await AXWorker.run {
     let app = appAX(w.pid)
@@ -3091,7 +3190,7 @@ func windowReferenceSnapshot(
     }
     let base = Tree(
       projection: projection, focused: axElement(app, kAXFocusedUIElementAttribute),
-      menu: menu, renderLines: baseline == nil, markWindow: markWindow, hostPid: w.pid,
+      menu: menu, renderLines: baseline == nil, markWindow: markOrigin.map { (w.el, $0) }, hostPid: w.pid,
       deadline: deadline)
     return (base, menuRoot, entry)
   }
@@ -3111,15 +3210,39 @@ func windowReferenceSnapshot(
       lazyWebWakeUntil: &lazyWebWakeUntil)
   }
   collectMarks?(tree.marks)
+  let output = WindowProjection(tree)
+  let menuRef = menuRoot.map(AXReference.init)
   guard let result = await AXWorker.run({
     windowObservation(
-      w, wid: wid, tree: tree, menuRoot: menuRoot, entry: entry, baseline: baseline)
+      w, wid: wid, tree: output, menuRoot: menuRef?.wrappedValue, entry: entry, baseline: baseline)
   }) else { throw CancellationError() }
   return result
 }
 
 func windowObservation(
   _ w: NativeWindow, wid: CGWindowID, tree: Tree, menuRoot: AXUIElement?, entry: StoredElement?,
+  baseline: (id: String, snapshot: WindowSnapshot)?
+) -> PendingObservation {
+  windowObservation(
+    w, wid: wid, tree: WindowProjection(tree), menuRoot: menuRoot, entry: entry, baseline: baseline)
+}
+
+private struct WindowProjection: Sendable {
+  let records: [ObservedElement], lines: [String], projection: AXProjection, visitedCount: Int
+  let focusedRef: String?, truncated: Bool, truncatedReasons: [TruncationReason]
+  init(_ tree: Tree) {
+    records = tree.records
+    lines = tree.lines
+    projection = tree.projection
+    visitedCount = tree.visitedCount
+    focusedRef = tree.focusedRef
+    truncated = tree.truncated
+    truncatedReasons = tree.truncatedReasons
+  }
+}
+
+private func windowObservation(
+  _ w: NativeWindow, wid: CGWindowID, tree: WindowProjection, menuRoot: AXUIElement?, entry: StoredElement?,
   baseline: (id: String, snapshot: WindowSnapshot)?
 ) -> PendingObservation {
   let windowMetadata = w.json
@@ -3155,7 +3278,7 @@ func windowObservation(
 
 typealias TextSlice = (data: Object, text: String, section: String)
 
-func resolveWindowReferences(
+@MainActor func resolveWindowReferences(
   _ w: NativeWindow, prior: WindowSnapshot?,
   textRange: TextRangeRequest?, geometry: ObserveGeometry?
 ) async throws -> (textSlice: TextSlice?, crop: CGRect?) {
@@ -3374,7 +3497,7 @@ struct TextRangeRequest {
   }
 }
 
-func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
+@MainActor func diffBaseline(_ p: Object, _ store: SnapshotStore) throws -> (
   id: String, snapshot: WindowSnapshot
 )? {
   guard p["diffFromSnapshotId"] != nil else { return nil }
@@ -3492,7 +3615,7 @@ struct ActObservePlan {
     return obs
   }
 
-  func validatePreDispatch(
+  @MainActor func validatePreDispatch(
     topParams p: Object, target: Object, surface: SurfaceSnapshot?, priorWindow: WindowSnapshot?,
     pinned: NativeWindow? = nil, store: SnapshotStore
   ) throws {
@@ -3597,7 +3720,7 @@ struct ActObservePlan {
     }
   }
 
-  func preflightLiveWindow(
+  @MainActor func preflightLiveWindow(
     topParams p: Object,
     actions: [(String, Object)],
     preflightTarget: Object,

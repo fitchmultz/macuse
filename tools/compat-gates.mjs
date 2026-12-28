@@ -1,4 +1,4 @@
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 
 /** @typedef {{ name: string, command: string, args: string[] }} Gate */
 
@@ -6,14 +6,16 @@ const nativeTests = [
   "clipboard-workspace",
   "helper-bundle",
   "native-observation",
+  "objc-bridge",
   "observer-wake",
   "recorder",
   "screenshot-raster",
 ];
+const macOnlyRuntimeTests = ["pi-lifecycle"];
 const runtimeTests = [
   "native-client",
   "pi-extension",
-  ...(process.platform === "darwin" ? ["pi-lifecycle"] : []),
+  ...(process.platform === "darwin" ? macOnlyRuntimeTests : []),
 ];
 const portableTests = readdirSync(new URL("./tests/", import.meta.url))
   .filter((file) => file.endsWith(".test.mjs"))
@@ -21,15 +23,28 @@ const portableTests = readdirSync(new URL("./tests/", import.meta.url))
   .map((file) => file.slice(0, -".test.mjs".length))
   .filter(
     (name) =>
-      name !== "recorder-live" && !nativeTests.includes(name) && !runtimeTests.includes(name),
+      name !== "recorder-live" &&
+      !nativeTests.includes(name) &&
+      !runtimeTests.includes(name) &&
+      !macOnlyRuntimeTests.includes(name),
   );
 
 /** @param {string} name @param {string[]} tests @returns {Gate} */
 function testGate(name, tests) {
+  if (tests.length === 0) {
+    throw new Error(`Test gate ${name} discovered no test files`);
+  }
+  const files = tests.map((test) => {
+    const file = `tools/tests/${test}.test.mjs`;
+    if (!existsSync(new URL(`./tests/${test}.test.mjs`, import.meta.url))) {
+      throw new Error(`Test gate ${name} references missing file ${file}`);
+    }
+    return file;
+  });
   return {
     name,
     command: "node",
-    args: ["--test", ...tests.map((test) => `tools/tests/${test}.test.mjs`)],
+    args: ["--test", ...files],
   };
 }
 
@@ -52,6 +67,10 @@ export const staticGates = [
   { name: "package", command: "npm", args: ["run", "pack:check"] },
 ];
 
+export const workflowGates = [
+  { name: "workflows", command: "npm", args: ["run", "check:workflows"] },
+];
+
 export const nativeGates = [testGate("native", nativeTests)];
 
 // pi-compatibility.yml passes PI_PACKAGE_DIR for official Pi and Fitch Pi.
@@ -69,4 +88,6 @@ export const runtimeGates = [
 ];
 
 // The local host is the development host, so typecheck it only once.
-export const compatGates = [...new Set([...staticGates, ...nativeGates, ...runtimeGates])];
+export const compatGates = [
+  ...new Set([...staticGates, ...workflowGates, ...nativeGates, ...runtimeGates]),
+];

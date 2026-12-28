@@ -2,6 +2,12 @@ import AppKit
 import Darwin
 import os
 
+@MainActor private func captureAlongsideAX(
+  _ params: JSONPayload, _ window: NativeWindow, deadline: ContinuousClock.Instant?
+) async throws -> JSONPayload {
+  try await JSONPayload(screenshot(params.object, window, deadline: deadline))
+}
+
 @MainActor func observe(
   _ p: Object, _ store: SnapshotStore, geometry: ObserveGeometry? = nil, pinned: NativeWindow? = nil,
   requestDeadline: DispatchTime? = nil
@@ -54,12 +60,16 @@ import os
     !includeBrowserMetadata, !annotate, pinned == nil, prior == nil, baseline == nil,
     textRange == nil, p["snapshotId"] == nil, geometry?.cropRef == nil
   {
-    let capture = try await AXWorker.run { try Discovery(deadline: deadline).resolveCaptureWindow(p) }
+    let capture = try await AXWorker.run { [params = JSONPayload(p)] in
+      try Discovery(deadline: deadline).resolveCaptureWindow(params.object)
+    }
     var result = PendingObservation(fields: ["window": capture.json], snapshot: nil)
     result.attachScreenshot(try await screenshot(p, capture.window, crop: geometry?.cropRect, deadline: deadline))
     return result
   }
-  let w = try await AXWorker.run { try Discovery(deadline: deadline).resolveWindow(p) }
+  let w = try await AXWorker.run { [params = JSONPayload(p)] in
+    try Discovery(deadline: deadline).resolveWindow(params.object)
+  }
   if let pinned, !sameWindow(w, pinned) {
     throw RPCError(.targetChanged, "Post-action window or process identity changed.")
   }
@@ -69,20 +79,20 @@ import os
   if includeBrowserMetadata {
     let depth = try p.int("maxDepth", 24)
     let scripting = try await scriptedBrowserMetadata(for: [w], requestDeadline: requestDeadline)
-    browser = await AXWorker.run {
+    browser = (await AXWorker.run {
       browserMetadata(
-        w, maxDepth: depth, scripting: w.id.flatMap { scripting[$0] } ?? [:],
+        w, maxDepth: depth, scripting: w.id.flatMap { scripting[$0] } ?? JSONPayload([:]),
         deadline: deadline)
-    }
+    })?.object
   } else {
     browser = nil
   }
   var result: PendingObservation
   if includeAx && wantScreenshot && !annotate && crop == nil && geometry?.cropRef == nil {
-    async let ax = snapshot(p, w, prior: prior, baseline: baseline, deadline: deadline)
-    async let image = screenshot(p, w, deadline: deadline)
-    result = try await ax.withAXText()
-    result.attachScreenshot(try await image)
+    let params = JSONPayload(p)
+    async let image = captureAlongsideAX(params, w, deadline: deadline)
+    result = try await snapshot(p, w, prior: prior, baseline: baseline, deadline: deadline).withAXText()
+    result.attachScreenshot(try await image.object)
   } else {
     var marks: [ScreenshotMark]?
     if includeAx {
@@ -165,14 +175,16 @@ private let actionChanges =
   var launchTarget: BatchLaunch?
   let store = sessionStore.actionInputs(for: request, observeOptions: observePlan.options)
   let sharedRead = request.isRead
-  @MainActor func lookup<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+  @MainActor func lookup<T: Sendable>(_ work: @escaping @Sendable () throws -> sending T) async throws -> T {
     guard sharedRead else { return try work() }
     let result = try await AXWorker.run(work)
     try Task.checkCancellation()
     return result
   }
   @MainActor func resolveActionWindow(_ target: Object) async throws -> NativeWindow {
-    try await lookup { try Discovery(deadline: windowDeadline).resolveWindow(target) }
+    try await lookup { [target = JSONPayload(target)] in
+      try Discovery(deadline: windowDeadline).resolveWindow(target.object)
+    }
   }
   @MainActor func sampleFocus(_ pid: pid_t?) async throws -> FocusState {
     try await lookup { focusState(pid) }
@@ -619,7 +631,7 @@ private let actionChanges =
     {
       throw failure.error
     }
-    typealias BrowserWindows = (pid: pid_t, windows: [NativeWindow], scripted: [CGWindowID: Object])
+    typealias BrowserWindows = (pid: pid_t, windows: [NativeWindow], scripted: [CGWindowID: JSONPayload])
     let scripted = try await withThrowingTaskGroup(of: BrowserWindows.self) { group in
       for app in browserApps {
         group.addTask {
@@ -629,20 +641,22 @@ private let actionChanges =
           return (app.pid, app.windows, metadata)
         }
       }
-      return try await group.reduce(into: [BrowserWindows]()) { $0.append($1) }
+      var results: [BrowserWindows] = []
+      for try await result in group { results.append(result) }
+      return results
     }
     let deadline = browserScanDeadline(from: requestDeadline)
-    let browser = await browserMetadataForApps(scripted, deadline: deadline)
+    let browser = try await browserMetadataForApps(scripted, deadline: deadline)
     try Task.checkCancellation()
     var records = cgOnly.filter { $0["isOnScreen"] as? Bool == true }
     for window in windows {
       var json = window.json
       if includeBrowserTabs, window.role == kAXWindowRole {
         if let id = window.id {
-          json["browser"] = browser[id]
+          json["browser"] = browser[id]?.object
         } else if BrowserFamily(app: window.app) != nil {
           // AX can expose a browser window without a matching Core Graphics ID.
-          json["browser"] = await AXWorker.run { browserMetadata(window, deadline: deadline) }
+          json["browser"] = (await AXWorker.run { browserMetadata(window, deadline: deadline) })?.object
         }
       }
       records.append(json)
@@ -659,7 +673,7 @@ private let actionChanges =
   return result
 }
 
-@MainActor private func dispatch(
+@MainActor func dispatch(
   _ request: RPCRequest, _ session: RPCSession
 ) async throws -> Object {
   let method = request.method
@@ -672,7 +686,6 @@ private let actionChanges =
   if method == "observe" || method == "snapshot" { try params.validateWalkLimits() }
   switch method {
   case "ping": return session.info.merging(["pong": true, "version": "1.0"]) { a, _ in a }
-  case "shutdown": return ["shutdown": true]
   case "permissions":
     let requestDeadline = requestWorkDeadline(try optionalTimeoutMs(params))
     let prompts = try PermissionRequests(params, onUse: nil)
@@ -699,14 +712,16 @@ private let actionChanges =
       return try await scanSurfaceAsync(surface, params, deadline: deadline).observation.retain(in: store)
     }
     let prior = try windowReferenceSnapshot(params, store, baseline: baseline)
-    let window = try await AXWorker.run { try Discovery(deadline: deadline).resolveWindow(params) }
+    let window = try await AXWorker.run { [params = JSONPayload(params)] in
+      try Discovery(deadline: deadline).resolveWindow(params.object)
+    }
     return try await snapshot(params, window, prior: prior, baseline: baseline, deadline: deadline)
       .retain(in: store)
   case "screenshot":
     let deadline = browserScanDeadline(from: requestWorkDeadline(try optionalTimeoutMs(params)))
     let display = params["scope"] as? String == "display" || params["displayId"] != nil
-    let w = try await display ? nil : AXWorker.run {
-      try Discovery(deadline: deadline).resolveCaptureWindow(params).window
+    let w = try await display ? nil : AXWorker.run { [params = JSONPayload(params)] in
+      try Discovery(deadline: deadline).resolveCaptureWindow(params.object).window
     }
     return try await screenshot(params, w, deadline: deadline)
   case "act":
@@ -735,334 +750,5 @@ private let actionChanges =
   case "reset_snapshots":
     return ["reset": true, "cleared": store.clear()]
   default: throw RPCError(.invalidArgument, "Unknown RPC method \(method).")
-  }
-}
-
-private func helperBuildTag() -> String {
-  let bundle = Bundle.main
-  if let tag = ProcessInfo.processInfo.environment["MACUSE_BUILD_TAG"]
-    ?? bundle.object(forInfoDictionaryKey: "MacuseBuildTag") as? String
-  { return tag }
-  let attribute = "com.fitchmultz.macuse.build-hash"
-  let length = getxattr(bundle.bundlePath, attribute, nil, 0, 0, XATTR_NOFOLLOW)
-  if length > 0 {
-    var bytes = [UInt8](repeating: 0, count: length)
-    if getxattr(bundle.bundlePath, attribute, &bytes, length, 0, XATTR_NOFOLLOW) == length {
-      return String(decoding: bytes, as: UTF8.self)
-    }
-  }
-  return bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "development"
-}
-
-private func disconnectAndExit() -> Never {
-  PendingPasteRestore.shared.restoreOnDisconnect()
-  WorkflowRecorder.shared.disconnect()
-  Shortcut.terminateAndExit()
-}
-
-// Matches MAX_RPC_FRAME_BYTES in lib/native-client.mjs (above Node's constants.MAX_STRING_LENGTH
-// for Apple Events browser_page payloads in lib/browser-pages.mjs) while bounding untrusted input.
-private let maxRPCFrameBytes = 512 * 1024 * 1024
-
-/// A single serial input source owns the frame buffer. Only the new chunk is
-/// searched for delimiters, even when a request spans many reads.
-private final class RPCSession: @unchecked Sendable {
-  let store = SnapshotStore()
-  @MainActor var focus: FocusTrace?
-  let info: Object
-  let recording = WorkflowRecorder.Session()
-  var barrier: RPCQueue.Barrier { requests.barrier }
-  private let requests: RPCQueue
-  private let writer: ResponseWriter
-  private let daemon: Daemon?
-  private var frame = Data()
-  private var bytes = [UInt8](repeating: 0, count: 64 * 1024)
-
-  init(input: Int32, output: Int32, info: Object, daemon: Daemon? = nil) {
-    self.info = info
-    self.daemon = daemon
-    requests = RPCQueue(barrier: daemon?.barrier ?? RPCQueue.Barrier())
-    writer = ResponseWriter(output)
-    if input == output {
-      writer.send(info.merging(["hello": true]) { a, _ in a })
-    }
-    let queue = DispatchQueue(label: "macuse.rpc.read", qos: .userInitiated)
-    let source = DispatchSource.makeReadSource(fileDescriptor: input, queue: queue)
-    source.setEventHandler { [self] in
-      let n = Darwin.read(input, &bytes, bytes.count)
-      if n < 0 && (errno == EINTR || errno == EAGAIN) { return }
-      guard n > 0 else { source.cancel(); return }
-      var start = 0
-      for i in 0..<n where bytes[i] == 10 {
-        if i - start > maxRPCFrameBytes - frame.count {
-          rejectOversizedFrame(source)
-          return
-        }
-        frame.append(contentsOf: bytes[start..<i])
-        receive(frame)
-        frame.removeAll(keepingCapacity: true)
-        start = i + 1
-      }
-      if n - start > maxRPCFrameBytes - frame.count {
-        rejectOversizedFrame(source)
-        return
-      }
-      frame.append(contentsOf: bytes[start..<n])
-    }
-    source.setCancelHandler { [self] in
-      guard let daemon else { disconnectAndExit() }
-      let tasks = requests.cancelAll()
-      writer.close()
-      Task { @MainActor in
-        for task in tasks { await task.value }
-        await focus?.invalidate()
-        _ = store.clear()
-        daemon.disconnected(recording)
-      }
-    }
-    source.resume()
-  }
-
-  private func rejectOversizedFrame(_ source: DispatchSourceRead) {
-    frame.removeAll(keepingCapacity: false)
-    source.suspend()
-    let finished = OSAllocatedUnfairLock(initialState: false)
-    let finish = {
-      guard finished.withLock({ let first = !$0; $0 = true; return first }) else { return }
-      source.cancel()
-      source.resume()
-    }
-    let error = RPCError(
-      .invalidArgument,
-      "RPC frame exceeds maximum size of \(maxRPCFrameBytes) bytes.")
-    writer.send(["id": "", "ok": false, "error": error.json], completion: finish)
-    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(100), execute: finish)
-  }
-
-  private func receive(_ line: Data) {
-    var id = ""
-    do {
-      guard let request = (try? JSONSerialization.jsonObject(with: line)) as? Object else {
-        throw RPCError(.invalidArgument, "Expected RPC object.")
-      }
-      if let cancel = request["cancel"] as? String {
-        requests.cancel(cancel)
-        return
-      }
-      id = try request.string("id")
-      let method = try request.string("method")
-      guard let params = request["params"] as? Object else {
-        throw RPCError(.invalidArgument, "Expected params object.")
-      }
-      let rpc = RPCRequest(method, params)
-      requests.enqueue(id: id, request: rpc) { [self, id] in
-        do {
-          try Task.checkCancellation()
-          let result = try await PermissionPrompt.$request.withValue(PermissionPrompt.override(params)) {
-            try await dispatch(rpc, self)
-          }
-          let response: Object = ["id": id, "ok": true, "result": result]
-          if method == "shutdown" {
-            await withCheckedContinuation { done in
-              writer.send(response) { done.resume() }
-            }
-            daemon?.stop()
-            disconnectAndExit()
-          }
-          writer.send(response)
-        } catch { writer.send(["id": id, "ok": false, "error": errorFor(error).json]) }
-      }
-    } catch { writer.send(["id": id, "ok": false, "error": errorFor(error).json]) }
-  }
-}
-
-private struct BoundSocket {
-  let fd: Int32
-  let dev: dev_t
-  let ino: ino_t
-}
-
-private func withUnixAddress<T>(
-  _ path: String, _ body: (UnsafePointer<sockaddr>, socklen_t) -> T
-) -> T {
-  var address = sockaddr_un()
-  address.sun_family = sa_family_t(AF_UNIX)
-  let bytes = Array(path.utf8) + [UInt8(0)]
-  guard bytes.count <= MemoryLayout.size(ofValue: address.sun_path) else { exit(1) }
-  withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
-  let length = socklen_t(MemoryLayout<sockaddr_un>.size)
-  address.sun_len = UInt8(length)
-  return withUnsafePointer(to: &address) { pointer in
-    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { body($0, length) }
-  }
-}
-
-private func withParentDirectoryLock<T>(_ path: String, _ body: () -> T) -> T? {
-  let parent = URL(fileURLWithPath: path).deletingLastPathComponent()
-  let directory = open(parent.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-  guard directory >= 0 else { return nil }
-  defer { close(directory) }
-  var result: Int32
-  repeat {
-    result = flock(directory, LOCK_EX)
-  } while result < 0 && errno == EINTR
-  guard result == 0 else { return nil }
-  return body()
-}
-
-private func unlinkSocketIfMatching(_ path: String, dev: dev_t, ino: ino_t) {
-  _ = withParentDirectoryLock(path) {
-    var entry = stat()
-    guard lstat(path, &entry) == 0,
-      entry.st_mode & S_IFMT == S_IFSOCK,
-      entry.st_dev == dev,
-      entry.st_ino == ino
-    else { return }
-    _ = unlink(path)
-  }
-}
-
-private func connectUnixSocket(_ path: String) -> Int32 {
-  let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-  guard fd >= 0 else { exit(1) }
-  withUnixAddress(path) { addr, length in
-    guard Darwin.connect(fd, addr, length) == 0 else { exit(1) }
-  }
-  return fd
-}
-
-private func bindUnixSocket(_ path: String) -> BoundSocket {
-  let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-  guard fd >= 0 else { exit(1) }
-  let identity = withUnixAddress(path) { addr, length in
-    // Serialize simultaneous launches through bind/listen, including stale
-    // socket recovery. Never replace a regular file or a live endpoint.
-    withParentDirectoryLock(path) {
-      var entry = stat()
-      if lstat(path, &entry) == 0 {
-        guard entry.st_mode & S_IFMT == S_IFSOCK else { exit(1) }
-        let probe = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-        guard probe >= 0 else { exit(1) }
-        defer { close(probe) }
-        guard Darwin.connect(probe, addr, length) < 0, errno == ECONNREFUSED,
-          unlink(path) == 0 else { exit(1) }
-      }
-      let mask = umask(0o177)
-      let bound = Darwin.bind(fd, addr, length)
-      umask(mask)
-      var boundStat = stat()
-      guard bound == 0, chmod(path, 0o600) == 0, listen(fd, SOMAXCONN) == 0,
-        fcntl(fd, F_SETFL, O_NONBLOCK) == 0,
-        lstat(path, &boundStat) == 0, boundStat.st_mode & S_IFMT == S_IFSOCK
-      else { exit(1) }
-      return (boundStat.st_dev, boundStat.st_ino)
-    }
-  }
-  guard let identity else { exit(1) }
-  return BoundSocket(fd: fd, dev: identity.0, ino: identity.1)
-}
-
-private final class Daemon: @unchecked Sendable {
-  let barrier = RPCQueue.Barrier()
-  private let queue = DispatchQueue(label: "macuse.daemon")
-  private let cancelGroup = DispatchGroup()
-  private let fd: Int32
-  private let listener: DispatchSourceRead
-  private let idleMs = Int(ProcessInfo.processInfo.environment["MACUSE_DAEMON_IDLE_MS"] ?? "") ?? 300_000
-  private var idle: DispatchWorkItem?
-  private var clients = 0
-
-  init(path: String, info: Object) {
-    let bound = bindUnixSocket(path)
-    fd = bound.fd
-    listener = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-    let cancelGroup = self.cancelGroup
-    cancelGroup.enter()
-    listener.setEventHandler { [self] in
-      let peer = accept(fd, nil, nil)
-      guard peer >= 0 else { return }
-      var uid: uid_t = 0, gid: gid_t = 0
-      guard getpeereid(peer, &uid, &gid) == 0, uid == getuid() else {
-        close(peer)
-        return
-      }
-      idle?.cancel()
-      idle = nil
-      clients += 1
-      _ = RPCSession(input: peer, output: peer, info: info, daemon: self)
-    }
-    listener.setCancelHandler {
-      close(bound.fd)
-      unlinkSocketIfMatching(path, dev: bound.dev, ino: bound.ino)
-      cancelGroup.leave()
-    }
-    scheduleIdleExit()
-    listener.resume()
-  }
-
-  func disconnected(_ recording: WorkflowRecorder.Session) {
-    queue.async { [self] in
-      WorkflowRecorder.shared.disconnect(recording)
-      clients -= 1
-      if clients == 0 { scheduleIdleExit() }
-    }
-  }
-
-  private func scheduleIdleExit() {
-    guard idleMs > 0, !WorkflowRecorder.shared.isRecording else { return }
-    let work = DispatchWorkItem { [self] in
-      guard clients == 0, !WorkflowRecorder.shared.isRecording else { return }
-      listener.cancel()
-      DispatchQueue.global().async { [self] in
-        cancelGroup.wait()
-        disconnectAndExit()
-      }
-    }
-    idle = work
-    queue.asyncAfter(deadline: .now() + .milliseconds(idleMs), execute: work)
-  }
-
-  func stop() {
-    listener.cancel()
-    cancelGroup.wait()
-  }
-}
-
-@main enum MacuseHelper {
-  @MainActor static func main() {
-    signal(SIGPIPE, SIG_IGN)
-    signal(SIGTERM, SIG_IGN)
-    let app = NSApplication.shared
-    app.setActivationPolicy(.prohibited)
-    _ = NotificationCenter.default.addObserver(
-      forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: nil
-    ) { _ in Screenshot.invalidateCache() }
-    let args = CommandLine.arguments
-    let daemonMode = args.contains("--daemon-socket")
-    let info: Object = [
-      "pid": getpid(), "buildTag": helperBuildTag(), "daemon": daemonMode,
-      "transport": args.contains("--stdio") ? "stdio" : "socket",
-      "appPath": Bundle.main.bundlePath,
-    ]
-    let daemon: Daemon?
-    if let i = args.firstIndex(of: "--daemon-socket"), args.indices.contains(i + 1) {
-      daemon = Daemon(path: args[i + 1], info: info)
-    } else if let i = args.firstIndex(of: "--socket"), args.indices.contains(i + 1) {
-      daemon = nil
-      let socket = connectUnixSocket(args[i + 1])
-      _ = RPCSession(input: socket, output: socket, info: info)
-    } else if args.contains("--stdio") {
-      daemon = nil
-      _ = RPCSession(input: STDIN_FILENO, output: STDOUT_FILENO, info: info)
-    } else {
-      exit(1)
-    }
-    let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
-    termination.setEventHandler {
-      daemon?.stop()
-      disconnectAndExit()
-    }
-    termination.resume()
-    withExtendedLifetime(termination) { app.run() }
   }
 }

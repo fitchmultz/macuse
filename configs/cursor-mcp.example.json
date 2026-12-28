@@ -1,9 +1,0 @@
-{
-  "mcpServers": {
-    "macuse": {
-      "command": "node",
-      "args": ["/Users/yourname/Projects/macuse/tools/macuse-mcp.mjs"],
-      "env": { "MACUSE_CWD": "/Users/yourname/Projects/macuse" }
-    }
-  }
-}

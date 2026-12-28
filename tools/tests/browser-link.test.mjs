@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { constants } from "node:buffer";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
+import { getEventListeners, once } from "node:events";
 import {
   lstat,
   mkdir,
@@ -9,11 +9,15 @@ import {
   readdir,
   rm,
   rmdir,
+  stat,
   symlink,
   truncate,
   writeFile,
 } from "node:fs/promises";
+import { connect } from "node:net";
+import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
+import { Readable } from "node:stream";
 import nodeTest from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -21,7 +25,13 @@ import { pageActionNames } from "../../lib/browser-actions.mjs";
 import { storeVersion } from "../../lib/browser-install.mjs";
 import { listBrowsers, preflightBrowser, sendBrowserStep } from "../../lib/browser-link.mjs";
 import { runBrowserPages } from "../../lib/browser-pages.mjs";
-import { extensionIdsByInstallation, fromBrowser, linkDirectory } from "../../lib/browser-wire.mjs";
+import {
+  chunkMaxTotal,
+  extensionIdsByInstallation,
+  fromBrowser,
+  linkDirectory,
+  readFrames,
+} from "../../lib/browser-wire.mjs";
 import { isObject } from "../../lib/guards.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
 import { NativeRpcError } from "../../lib/native-client.mjs";
@@ -104,12 +114,9 @@ async function* requests(output) {
 /** @param {import('node:test').TestContext} t @param {boolean} [longHome] */
 async function fixture(t, longHome = false) {
   const previous = process.env.HOME;
-  const home = await mkdtemp(longHome ? `/tmp/macuse-link-${"界".repeat(8)}` : "/tmp/macuse-link-");
-  process.env.HOME = home;
-  const dir = longHome
-    ? await linkDirectory(true)
-    : join(home, "Library", "Application Support", "macuse", "links");
-  /** @type {import('node:child_process').ChildProcessWithoutNullStreams[]} */
+  /** @type {{home?: string, dir?: string}} */
+  const dirs = {};
+  /** @type {{child: import('node:child_process').ChildProcessWithoutNullStreams, exited: Promise<unknown[]>}[]} */
   const children = [];
   t.after(async () => {
     if (previous === undefined) {
@@ -117,17 +124,31 @@ async function fixture(t, longHome = false) {
     } else {
       process.env.HOME = previous;
     }
-    for (const child of children) {
+    for (const { child, exited } of children) {
       if (child.exitCode === null && child.signalCode === null) {
         child.kill();
-        await once(child, "exit");
       }
+      await exited;
     }
-    await rm(home, { recursive: true, force: true });
-    if (longHome && !dir.startsWith(`${home}/`)) {
-      await rmdir(dir);
+    if (dirs.home !== undefined) {
+      await rm(dirs.home, { recursive: true, force: true });
+    }
+    if (
+      longHome &&
+      dirs.dir !== undefined &&
+      dirs.home !== undefined &&
+      !dirs.dir.startsWith(`${dirs.home}/`)
+    ) {
+      await rmdir(dirs.dir);
     }
   });
+  const home = await mkdtemp(longHome ? `/tmp/macuse-link-${"界".repeat(8)}` : "/tmp/macuse-link-");
+  dirs.home = home;
+  process.env.HOME = home;
+  const dir = longHome
+    ? await linkDirectory(true)
+    : join(home, "Library", "Application Support", "macuse", "links");
+  dirs.dir = dir;
   /** @param {string} [origin] @param {{browser:string,renderer:string}} [paths] */
   const launch = async (origin, paths) => {
     const names = new Set(await readdir(dir).catch(() => []));
@@ -143,7 +164,8 @@ async function fixture(t, longHome = false) {
         env: { ...process.env, TMPDIR: home },
       },
     );
-    children.push(child);
+    const exited = once(child, "exit");
+    children.push({ child, exited });
     const socket = await t.waitFor(async () => {
       const entry = (await readdir(dir)).find((name) => !names.has(name));
       assert.ok(entry !== undefined && entry.endsWith(".sock"));
@@ -156,7 +178,7 @@ async function fixture(t, longHome = false) {
       return result.value;
     };
     assert.deepEqual(await next(), { id: "" });
-    return { child, browserId: socket.slice(0, -5), next, socket: join(dir, socket) };
+    return { child, exited, browserId: socket.slice(0, -5), next, socket: join(dir, socket) };
   };
   return { launch, dir, home };
 }
@@ -1002,7 +1024,7 @@ nodeTest(
     first.child.stdin.write(frame({ id: (await first.next()).id, ...refused }));
     assert.deepEqual(await pinned, { browserId: first.browserId, ...refused });
     other.child.kill("SIGKILL");
-    await once(other.child, "exit");
+    await other.exited;
     const stale = await sendBrowserStep(
       { browserId: other.browserId, tabId: tab.tabId },
       click,
@@ -1077,5 +1099,276 @@ nodeTest(
       assert.equal(result.dispatched, true);
       assert.ok(isObject(result.error) && result.error.code === "unknown_outcome");
     }
+  },
+);
+
+nodeTest("readFrames rejects empty id, truncated body, and preserves parse cause", async () => {
+  assert.equal(chunkMaxTotal, 256);
+  const cases = [
+    { data: frame({ id: "" }), match: /Invalid browser message/u },
+    {
+      data: (() => {
+        const header = Buffer.alloc(4);
+        header.writeUInt32LE(20);
+        return Buffer.concat([header, Buffer.from("{bad")]);
+      })(),
+      match: /Invalid browser message/u,
+    },
+    {
+      data: (() => {
+        const body = Buffer.from("{not json");
+        const header = Buffer.alloc(4);
+        header.writeUInt32LE(body.length);
+        return Buffer.concat([header, body]);
+      })(),
+      checkCause: true,
+    },
+  ];
+  for (const item of cases) {
+    const stream = Readable.from([item.data], { objectMode: false });
+    const errPromise = once(stream, "error");
+    readFrames(stream, fromBrowser, () => {
+      assert.fail("should not emit invalid frame");
+    });
+    const [err] = /** @type {unknown[]} */ (await errPromise);
+    assert.ok(err instanceof Error);
+    if (item.checkCause === true) {
+      assert.ok(err.cause instanceof SyntaxError);
+    } else if (item.match !== undefined) {
+      assert.match(err.cause instanceof Error ? err.cause.message : "", item.match);
+    }
+  }
+});
+
+nodeTest(
+  "browser host shuts down half-open clients on SIGTERM/SIGINT, sets 0600 socket, and bounds clients",
+  { timeout: 10_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    for (const sig of /** @type {const} */ (["SIGTERM", "SIGINT"])) {
+      const hostProc = await launch();
+      assert.equal((await stat(hostProc.socket)).mode & 0o777, 0o600);
+      const client = connect(hostProc.socket);
+      client.on("error", () => undefined);
+      await once(client, "connect");
+      // Pause reading and back up the server's write side with a large reply before signaling.
+      client.pause();
+      client.write(frame({ id: `drain-${sig}`, tabId: tab.tabId, step: { type: "page_read" } }));
+      const req = await hostProc.next();
+      hostProc.child.stdin.write(
+        frame({ id: req.id, tabId: tab.tabId, text: "x".repeat(8 * 1024 * 1024) }),
+      );
+      await delay(50);
+      client.end();
+      await delay(20);
+      hostProc.child.kill(sig);
+      const [code, signalCode] = /** @type {unknown[]} */ (await hostProc.exited);
+      assert.equal(code, 128 + osConstants.signals[sig]);
+      assert.equal(signalCode, null);
+      await assert.rejects(lstat(hostProc.socket), { code: "ENOENT" });
+      client.destroy();
+    }
+
+    // Keep maxClients (64) sockets open, verify the 65th is closed by the host, then recover.
+    const hostProc = await launch();
+    const sockets = Array.from({ length: 64 }, () => {
+      const s = connect(hostProc.socket);
+      s.on("error", () => undefined);
+      return s;
+    });
+    await Promise.all(sockets.map((s) => once(s, "connect")));
+    const extra = connect(hostProc.socket);
+    extra.on("error", () => undefined);
+    await once(extra, "close");
+    const closes = sockets.map((s) => once(s, "close"));
+    for (const s of sockets) {
+      s.destroy();
+    }
+    await Promise.all(closes);
+    const list = listBrowsers({}, signal());
+    hostProc.child.stdin.write(
+      frame({ id: (await hostProc.next()).id, browser: "Chrome", tabs: [] }),
+    );
+    const result = await list;
+    assert.equal(result.browsers.length, 1);
+  },
+);
+
+nodeTest(
+  "link layer rejects empty error tabId, unsafe tab ints, unverified page_open, and releases abort listener",
+  { timeout: 10_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const { child, browserId, next } = await launch();
+    const abort = new AbortController();
+    const emptyErrTab = sendBrowserStep({ browserId, tabId: tab.tabId }, click, abort.signal);
+    const req = await next();
+    child.stdin.write(
+      frame({
+        id: req.id,
+        tabId: "",
+        dispatched: false,
+        error: { code: "action_failed", message: "bad" },
+      }),
+    );
+    const errRes = await emptyErrTab;
+    assert.equal(errRes.dispatched, true);
+    assert.ok(isObject(errRes.error) && errRes.error.code === "unknown_outcome");
+    assert.equal(getEventListeners(abort.signal, "abort").length, 0);
+
+    // Unsafe integer index/browserWindowId rejected in inventory.
+    const unsafeList = listBrowsers({}, signal());
+    child.stdin.write(
+      frame({
+        id: (await next()).id,
+        browser: "Chrome",
+        tabs: [{ ...tab, browserWindowId: Number.MAX_SAFE_INTEGER + 1 }],
+      }),
+    );
+    const unsafeRes = await unsafeList;
+    assert.equal(unsafeRes.browsers.length, 0);
+    assert.equal(unsafeRes.unavailable.length, 1);
+
+    // page_open without dispatched: true is rejected instead of synthesizing dispatched: true.
+    const unconfirmedOpen = runBrowserPages(
+      { browserId, actions: [{ type: "page_open", url: "https://example.org/" }] },
+      {
+        call: async () => {
+          throw new Error("unused");
+        },
+        reset: async () => ({}),
+        stop: async () => undefined,
+        status: () => ({ running: false, activeRequests: 0 }),
+      },
+      { signal: signal() },
+    );
+    child.stdin.write(
+      frame({
+        id: (await next()).id,
+        browser: "Chrome",
+        extensionVersion: storeVersion,
+        installation: "store",
+        pageEvalAvailable: false,
+        supportedActions: pageActionNames.filter((name) => name !== "page_eval"),
+        tabs: [],
+      }),
+    );
+    child.stdin.write(frame({ id: (await next()).id, tabId: "7" }));
+    const openRes = await unconfirmedOpen;
+    assert.equal(openRes.isError, true);
+    assert.ok(openRes.isError);
+    assert.ok("outcome" in openRes && openRes.outcome === "unknown");
+  },
+);
+
+nodeTest(
+  "browser host exits promptly on SIGTERM when stdout is paused with queued outbound writes",
+  { timeout: 10_000 },
+  async (t) => {
+    const previous = process.env.HOME;
+    /** @type {{home?: string, child?: import('node:child_process').ChildProcessWithoutNullStreams, exited?: Promise<unknown[]>}} */
+    const state = {};
+    t.after(async () => {
+      if (previous === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = previous;
+      }
+      if (
+        state.child !== undefined &&
+        state.child.exitCode === null &&
+        state.child.signalCode === null
+      ) {
+        state.child.kill("SIGKILL");
+      }
+      if (state.exited !== undefined) {
+        await state.exited;
+      }
+      if (state.home !== undefined) {
+        await rm(state.home, { recursive: true, force: true });
+      }
+    });
+    const home = await mkdtemp("/tmp/macuse-stdout-");
+    state.home = home;
+    process.env.HOME = home;
+    const dir = join(home, "Library", "Application Support", "macuse", "links");
+    const child = spawn(process.execPath, [host], {
+      cwd: home,
+      env: { ...process.env, TMPDIR: home },
+    });
+    const exited = once(child, "exit");
+    state.child = child;
+    state.exited = exited;
+    const socket = await t.waitFor(async () => {
+      const entry = (await readdir(dir)).find((name) => name.endsWith(".sock"));
+      assert.ok(entry !== undefined);
+      return join(dir, entry);
+    });
+    // Consume the initial readiness frame, then pause stdout so outbound chunks back up.
+    await once(child.stdout, "data");
+    child.stdout.pause();
+    const client = connect(socket);
+    client.on("error", () => undefined);
+    await once(client, "connect");
+    client.write(
+      frame({
+        id: "blocked-stdout",
+        tabId: tab.tabId,
+        step: { type: "page_fill", value: "x".repeat(8 * 1024 * 1024) },
+      }),
+    );
+    await delay(100);
+    child.kill("SIGTERM");
+    const [code, signalCode] = /** @type {unknown[]} */ (await exited);
+    assert.equal(code, 128 + osConstants.signals.SIGTERM);
+    assert.equal(signalCode, null);
+    await assert.rejects(lstat(socket), { code: "ENOENT" });
+    client.destroy();
+  },
+);
+
+nodeTest(
+  "browser host drains a 4 MiB reply completely on graceful stdin EOF while the client pauses briefly",
+  { timeout: 10_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const hostProc = await launch();
+    const client = connect(hostProc.socket);
+    client.on("error", () => undefined);
+    await once(client, "connect");
+    client.pause();
+    client.write(
+      frame({
+        id: "eval-4m",
+        tabId: tab.tabId,
+        step: { type: "page_eval", expression: "big" },
+      }),
+    );
+    const req = await hostProc.next();
+    const value = "a".repeat(4 * 1024 * 1024);
+    const replyBody = JSON.stringify({ id: req.id, tabId: tab.tabId, value });
+    const expectedFrame = frame({ id: req.id, tabId: tab.tabId, value });
+    hostProc.child.stdin.end(expectedFrame);
+    // Pause long enough for EOF handling to run before the client drains the socket buffer.
+    await delay(150);
+    /** @type {Buffer[]} */
+    const chunks = [];
+    client.on("data", (chunk) => chunks.push(chunk));
+    const closed = once(client, "end");
+    client.resume();
+    await closed;
+    const [code, signalCode] = /** @type {unknown[]} */ (await hostProc.exited);
+    assert.equal(code, 0);
+    assert.equal(signalCode, null);
+    await assert.rejects(lstat(hostProc.socket), { code: "ENOENT" });
+    const received = Buffer.concat(chunks);
+    assert.equal(received.length, 4 + Buffer.byteLength(replyBody));
+    assert.equal(received.readUInt32LE(0), Buffer.byteLength(replyBody));
+    assert.deepEqual(JSON.parse(received.subarray(4).toString("utf8")), {
+      id: req.id,
+      tabId: tab.tabId,
+      value,
+    });
+    client.destroy();
   },
 );

@@ -3,9 +3,75 @@ import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { isObject } from "../../lib/guards.mjs";
 import { focusGuidance } from "../../lib/tools.mjs";
 
 const mcpScript = fileURLToPath(new URL("../macuse-mcp.mjs", import.meta.url));
+
+nodeTest(
+  "MCP retries failed session initialization and bounds oversized dispatch evidence",
+  async () => {
+    const session = new URL("../../lib/macuse-session.mjs", import.meta.url).href;
+    const replacement = `
+    import { failureResult } from ${JSON.stringify(session)};
+    export { failureResult };
+    let calls = 0;
+    export class MacuseSession {
+      constructor() {
+        if (++calls === 1) throw new Error("startup unavailable");
+      }
+      async callTool(name) {
+        const result = failureResult(name, "x".repeat(11_000_000), "unknown");
+        result.structuredContent.error.code = "unknown_outcome";
+        Object.assign(result.structuredContent, {
+          browserTabChanged: false, browserFocusChanged: true, dispatched: true,
+          steps: [{ type: "page_click", status: "unknown", dispatched: true, error: { code: "unknown_outcome" }, focusBefore: "x".repeat(11_000_000) }],
+        });
+        return result;
+      }
+      async stop() {}
+    }
+  `;
+    const preload = `
+    import { registerHooks } from "node:module";
+    registerHooks({ resolve(specifier, context, next) {
+      return context.parentURL?.endsWith("/macuse-mcp.mjs") && specifier.endsWith("/macuse-session.mjs")
+        ? { url: ${JSON.stringify(`data:text/javascript,${encodeURIComponent(replacement)}`)}, shortCircuit: true }
+        : next(specifier, context);
+    } });
+  `;
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, mcpScript],
+    });
+    const client = new Client({ name: "macuse-recovery", version: "1" });
+    try {
+      await client.connect(transport);
+      const request = { name: "macuse_act", arguments: {} };
+      const first = await client.callTool(request);
+      assert.ok(isObject(first.structuredContent));
+      assert.equal(first.structuredContent.outcome, "not_dispatched");
+      const retry = await client.callTool(request);
+      assert.ok(isObject(retry.structuredContent));
+      assert.equal(retry.structuredContent.outcome, "unknown");
+      assert.ok(isObject(retry.structuredContent.error));
+      assert.equal(retry.structuredContent.error.code, "unknown_outcome");
+      assert.equal(retry.structuredContent.dispatched, true);
+      assert.equal(retry.structuredContent.browserTabChanged, false);
+      assert.equal(retry.structuredContent.browserFocusChanged, true);
+      assert.deepEqual(retry.structuredContent.steps, [
+        {
+          type: "page_click",
+          status: "unknown",
+          dispatched: true,
+          error: { code: "unknown_outcome" },
+        },
+      ]);
+    } finally {
+      await client.close();
+    }
+  },
+);
 
 nodeTest("macuse-mcp publishes concise client-neutral instructions on initialize", async () => {
   const transport = new StdioClientTransport({

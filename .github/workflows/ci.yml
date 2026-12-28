@@ -34,18 +34,78 @@ jobs:
           set -euo pipefail
           PM="$(node -p 'require(process.env.GITHUB_WORKSPACE + "/package.json").packageManager')"
           npm exec --yes --package="$PM" -- npm install --global "$PM"
+      - name: Install checksum-verified shellcheck and actionlint
+        run: |
+          set -euo pipefail
+          tools_dir="$(mktemp -d)"
+          child_pid=""
+          cleanup() {
+            local status=$?
+            if [[ -n "$child_pid" ]]; then
+              kill -TERM -- "$child_pid" 2>/dev/null || true
+              wait "$child_pid" 2>/dev/null || true
+            fi
+            rm -rf -- "$tools_dir"
+            exit "$status"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          run_step() {
+            "$@" &
+            child_pid=$!
+            local rc=0
+            wait "$child_pid" || rc=$?
+            child_pid=""
+            return "$rc"
+          }
+          run_step curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz" \
+            -o "$tools_dir/shellcheck.tar.xz"
+          run_step curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz" \
+            -o "$tools_dir/actionlint.tar.gz"
+          printf '%s  %s\n' \
+            "28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754" "$tools_dir/shellcheck.tar.xz" \
+            "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8" "$tools_dir/actionlint.tar.gz" \
+            | sha256sum -c -
+          run_step tar -xJf "$tools_dir/shellcheck.tar.xz" -C "$tools_dir"
+          run_step tar -xzf "$tools_dir/actionlint.tar.gz" -C "$tools_dir"
+          mkdir -p "$RUNNER_TEMP/lint-tools"
+          install -m 755 "$tools_dir/shellcheck-v0.12.0/shellcheck" "$RUNNER_TEMP/lint-tools/shellcheck"
+          install -m 755 "$tools_dir/actionlint" "$RUNNER_TEMP/lint-tools/actionlint"
+          echo "$RUNNER_TEMP/lint-tools" >> "$GITHUB_PATH"
       - run: npm ci --ignore-scripts
+      - name: Audit committed lockfile
+        run: npm audit --package-lock-only
       - name: Verify fresh dependency resolution without the committed lockfile
         run: |
           set -euo pipefail
           fresh="$(mktemp -d)"
-          trap 'rm -rf -- "$fresh"' EXIT
+          child_pid=""
+          cleanup() {
+            local status=$?
+            if [[ -n "$child_pid" ]]; then
+              kill -TERM -- "$child_pid" 2>/dev/null || true
+              wait "$child_pid" 2>/dev/null || true
+            fi
+            rm -rf -- "$fresh"
+            exit "$status"
+          }
+          trap cleanup EXIT
           trap 'exit 130' INT
           trap 'exit 143' TERM
+          run_step() {
+            "$@" &
+            child_pid=$!
+            local rc=0
+            wait "$child_pid" || rc=$?
+            child_pid=""
+            return "$rc"
+          }
           cp package.json "$fresh/package.json"
-          npm install --prefix "$fresh" --ignore-scripts
-          npm ls --prefix "$fresh" undici --all
-          npm audit --prefix "$fresh" --omit=dev --package-lock-only
+          run_step npm install --prefix "$fresh" --ignore-scripts
+          run_step npm ls --prefix "$fresh" undici --all
+          run_step npm audit --prefix "$fresh" --omit=dev --package-lock-only
+      - run: npm run check:workflows
       - run: npm run check:static
         env:
           PI_OFFLINE: "1"
@@ -55,7 +115,7 @@ jobs:
   native-hosts:
     name: Native and Pi hosts (macOS)
     runs-on: macos-latest
-    timeout-minutes: 6
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,6 +125,11 @@ jobs:
           node-version: "26"
           check-latest: true
           cache: npm
+      - name: Report Xcode and Swift toolchain versions
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun swiftc --version
       - name: Use the reviewed npm resolver
         working-directory: ${{ runner.temp }}
         run: |
@@ -72,4 +137,6 @@ jobs:
           PM="$(node -p 'require(process.env.GITHUB_WORKSPACE + "/package.json").packageManager')"
           npm exec --yes --package="$PM" -- npm install --global "$PM"
       - run: npm ci --ignore-scripts
+      - name: Verify engineering policy and macOS waiver expiry
+        run: node tools/check-engineering-policy.mjs
       - run: npm run check:native

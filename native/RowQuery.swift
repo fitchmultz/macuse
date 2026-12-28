@@ -1,9 +1,9 @@
 import Foundation
 
-private typealias RowPredicate<Column> = (column: Column, text: String, mode: TextMatchMode)
+private typealias RowPredicate<Column: Sendable> = (column: Column, text: String, mode: TextMatchMode)
 
-struct RowQuery {
-  private enum Column {
+struct RowQuery: Sendable {
+  private enum Column: Sendable {
     case index(Int), header(String)
 
     init(_ raw: Any) throws {
@@ -51,8 +51,8 @@ struct RowQuery {
     } ?? []
   }
 
-  func resolve(names: [String], count: Int?) throws -> ResolvedRowQuery {
-    lazy var headers = Dictionary(grouping: names.indices) { names[$0] }
+  func resolve(names: [Int: String], count: Int?) throws -> ResolvedRowQuery {
+    lazy var headers = Dictionary(grouping: names, by: \.value).mapValues { $0.map(\.key) }
     func index(_ column: Column) throws -> Int {
       let index: Int
       switch column {
@@ -80,7 +80,7 @@ struct RowQuery {
   }
 }
 
-struct ResolvedRowQuery {
+struct ResolvedRowQuery: Sendable {
   let projection: [Int]?
   fileprivate let predicates: [RowPredicate<Int>]
   var predicateIndices: Set<Int> { Set(predicates.map(\.column)) }
@@ -93,7 +93,7 @@ struct ResolvedRowQuery {
     }
   }
 
-  func project(_ cells: [String]) -> [String] {
-    projection?.map { cells.indices.contains($0) ? cells[$0] : "" } ?? cells
+  func project(header: (Int) -> String) -> [String]? {
+    projection?.map(header)
   }
 }

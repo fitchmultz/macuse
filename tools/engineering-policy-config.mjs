@@ -1,8 +1,18 @@
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { parse as parseYaml } from "yaml";
-import { staticGates, nativeGates, runtimeGates } from "./compat-gates.mjs";
+import { helperSwiftArgs } from "../lib/helper-build.mjs";
+import {
+  compatGates,
+  staticGates,
+  workflowGates,
+  nativeGates,
+  runtimeGates,
+} from "./compat-gates.mjs";
+import { checkWaiverRules, loadWaivers } from "./engineering-policy-directives.mjs";
+
+/** @typedef {import("./engineering-policy-directives.mjs").WaiverEntry} WaiverEntry */
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 function isRecord(value) {
@@ -43,6 +53,86 @@ const requiredJsPlugins = ["./tools/oxlint-suppressions-plugin.mjs"];
 const requiredPolicyRules = ["repo-policy/no-disables", "repo-policy/no-nested-node-test"];
 const requiredCategories = ["correctness", "suspicious", "perf"];
 const retiredRuleNames = ["max-lines-per-function", "max-statements"];
+const firstPartyWorkflowPrefix = "fitchmultz/.github/.github/workflows/";
+const firstPartyWorkflowPattern = /^fitchmultz\/\.github\/\.github\/workflows\/[^/@]+\.yml@main$/u;
+const pinnedActionPattern = /^[^@]+@[a-f0-9]{40}$/u;
+const macOnlyRuntimeTestFiles = new Set(["tools/tests/pi-lifecycle.test.mjs"]);
+
+const testNoUnnecessaryCondition = [
+  "error",
+  {
+    checkTypePredicates: false,
+    allowConstantLoopConditions: "only-allowed-literals",
+  },
+];
+const testDTypeCommentRule = [
+  "error",
+  {
+    "ts-check": false,
+    "ts-expect-error": "allow-with-description",
+    "ts-ignore": true,
+    "ts-nocheck": true,
+    minimumDescriptionLength: 10,
+  },
+];
+
+const testProfileRules = {
+  "no-empty-function": "off",
+  "typescript/no-unnecessary-condition": testNoUnnecessaryCondition,
+  complexity: ["error", { max: 20, variant: "modified" }],
+  "max-depth": ["error", { max: 5 }],
+  "max-params": ["error", { max: 8 }],
+  "max-lines": "off",
+};
+
+const rootV62Rules = {
+  "no-param-reassign": ["error", { props: false }],
+  "import/no-cycle": ["error", { ignoreTypes: true }],
+  "no-empty-function": "error",
+  "unicorn/require-post-message-target-origin": "off",
+  complexity: ["error", { max: 15, variant: "modified" }],
+  "max-depth": ["error", { max: 4 }],
+  "max-params": ["error", { max: 7 }],
+  "max-lines": ["error", { max: 1000, skipBlankLines: true, skipComments: true }],
+};
+
+// Standard profile overrides locked to Strict Oxlint and Oxfmt Standard v6.2.
+/** @type {Array<{ id: string, files: string[], rules: Record<string, unknown> }>} */
+const standardOverrides = [
+  {
+    id: "tests",
+    files: [
+      "**/*.test.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+      "**/*.spec.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+      "**/__tests__/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+      "**/test/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+      "**/tests/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+      "**/test-support/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+      "**/test-fixtures/**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+      "**/*.test-fixtures.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+      "**/*.test-support.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
+    ],
+    rules: testProfileRules,
+  },
+  {
+    id: "declarations",
+    files: ["**/*.d.{ts,mts,cts}"],
+    rules: {
+      complexity: "off",
+      "max-depth": "off",
+      "max-params": "off",
+      "max-lines": "off",
+    },
+  },
+  {
+    id: "type-tests",
+    files: ["**/*.test-d.{ts,mts,cts}", "**/*.spec-d.{ts,mts,cts}"],
+    rules: {
+      "typescript/ban-ts-comment": testDTypeCommentRule,
+      ...testProfileRules,
+    },
+  },
+];
 
 /** @param {unknown} rule @returns {boolean} */
 function allowsNodeTestOnly(rule) {
@@ -146,20 +236,107 @@ function checkLintOverride(override) {
   }
 }
 
-/** @param {unknown} overrides */
-function checkRawOverrides(overrides) {
-  if (!Array.isArray(overrides)) {
-    return;
-  }
-  for (const override of overrides) {
-    if (isRecord(override) && override.jsPlugins !== undefined) {
-      throw new Error("Oxlint override must not reconfigure jsPlugins");
-    }
-  }
+/**
+ * @param {Record<string, unknown>} raw
+ * @param {{ id: string, files: string[], rules: Record<string, unknown> }} spec
+ */
+function checkStandardOverrideShape(raw, spec) {
+  same(`Oxlint override keys for ${spec.id}`, Object.keys(raw).sort(), ["files", "rules"]);
+  same(`Oxlint standard override rules for ${spec.id}`, raw.rules, spec.rules);
 }
 
-/** @param {Record<string, unknown>} rawConfig */
-function checkRawLintPolicy(rawConfig) {
+/**
+ * @param {Record<string, unknown>} raw
+ * @param {string[]} files
+ * @param {WaiverEntry[]} waiverOverrides
+ * @param {Set<string>} matchedWaivers
+ * @returns {string}
+ */
+function checkWaiverOverrideEntry(raw, files, waiverOverrides, matchedWaivers) {
+  const waiver = waiverOverrides.find(
+    (entry) => entry.kind === "oxlint-override" && isDeepStrictEqual(entry.files, files),
+  );
+  if (waiver === undefined || waiver.kind !== "oxlint-override") {
+    throw new Error(`Unregistered Oxlint override for ${files.join(", ")}`);
+  }
+  if (matchedWaivers.has(waiver.id)) {
+    throw new Error(`Duplicate Oxlint waiver override for ${waiver.id}`);
+  }
+  checkWaiverRules(waiver.id, waiver.rule, waiver.rules);
+  same(`Oxlint override keys for ${waiver.id}`, Object.keys(raw).sort(), ["files", "rules"]);
+  same(`Oxlint waiver override ${waiver.id}`, raw.rules, waiver.rules);
+  matchedWaivers.add(waiver.id);
+  return waiver.id;
+}
+
+const overridePrecedenceOrder = [
+  "QX-012",
+  "tests",
+  "QX-013",
+  "QX-008",
+  "declarations",
+  "type-tests",
+];
+
+/** @param {unknown} value @returns {value is string[]} */
+function isStringArray(value) {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string");
+}
+
+/**
+ * @param {unknown} raw
+ * @param {WaiverEntry[]} waiverOverrides
+ * @param {{ standard: Set<string>, waivers: Set<string>, order: string[] }} matched
+ */
+function validateOverrideEntry(raw, waiverOverrides, matched) {
+  if (!isRecord(raw) || !isStringArray(raw.files)) {
+    throw new Error("Oxlint override must declare a string files array");
+  }
+  const spec = standardOverrides.find((entry) => isDeepStrictEqual(entry.files, raw.files));
+  if (spec !== undefined) {
+    if (matched.standard.has(spec.id)) {
+      throw new Error(`Duplicate Oxlint standard override for ${spec.id}`);
+    }
+    checkStandardOverrideShape(raw, spec);
+    matched.standard.add(spec.id);
+    matched.order.push(spec.id);
+    return;
+  }
+  matched.order.push(checkWaiverOverrideEntry(raw, raw.files, waiverOverrides, matched.waivers));
+}
+
+/** @param {unknown} overrides @param {WaiverEntry[]} waivers */
+function checkRawOverrides(overrides, waivers) {
+  if (!Array.isArray(overrides)) {
+    throw new Error("Oxlint overrides missing");
+  }
+  for (const override of overrides) {
+    checkLintOverride(override);
+  }
+  const waiverOverrides = waivers.filter((waiver) => waiver.kind === "oxlint-override");
+  /** @type {{ standard: Set<string>, waivers: Set<string>, order: string[] }} */
+  const matched = { standard: new Set(), waivers: new Set(), order: [] };
+  for (const raw of overrides) {
+    validateOverrideEntry(raw, waiverOverrides, matched);
+  }
+  if (matched.standard.size !== standardOverrides.length) {
+    throw new Error("Oxlint is missing one or more standard profile overrides");
+  }
+  for (const waiver of waiverOverrides) {
+    if (!matched.waivers.has(waiver.id)) {
+      throw new Error(`Stale Oxlint override waiver ${waiver.id}`);
+    }
+  }
+  const activeIds = new Set([...matched.standard, ...matched.waivers]);
+  same(
+    "Oxlint override order",
+    matched.order,
+    overridePrecedenceOrder.filter((id) => activeIds.has(id)),
+  );
+}
+
+/** @param {Record<string, unknown>} rawConfig @param {WaiverEntry[]} waivers */
+function checkRawLintPolicy(rawConfig, waivers) {
   if (!Array.isArray(rawConfig.jsPlugins)) {
     throw new Error("Oxlint jsPlugins must be an array");
   }
@@ -176,12 +353,16 @@ function checkRawLintPolicy(rawConfig) {
       throw new Error(`Oxlint root rule ${policyRule}: policy mismatch`);
     }
   }
-  checkRawOverrides(rawConfig.overrides);
+  for (const [rule, expected] of Object.entries(rootV62Rules)) {
+    same(`Oxlint root rule ${rule}`, rawConfig.rules[rule], expected);
+  }
+  checkRawOverrides(rawConfig.overrides, waivers);
 }
 
-function checkLintConfig() {
+/** @param {WaiverEntry[]} waivers */
+function checkLintConfig(waivers) {
   const rawConfig = jsonObject(".oxlintrc.json");
-  checkRawLintPolicy(rawConfig);
+  checkRawLintPolicy(rawConfig, waivers);
   const config = resolvedLintConfig();
   checkLintPluginsAndCategories(config);
   checkLintOptions(config);
@@ -207,25 +388,49 @@ function checkLintConfig() {
   for (const override of config.overrides) {
     checkLintOverride(override);
   }
-  /** @type {unknown} */
-  const testOverride = config.overrides.find(
-    (entry) =>
-      isRecord(entry) &&
-      isRecord(entry.rules) &&
-      allowsNodeTestOnly(entry.rules["typescript/no-floating-promises"]),
-  );
-  if (testOverride === undefined) {
-    throw new Error("Oxlint test override missing scoped nodeTest floating-promise allowance");
+}
+
+/** @param {readonly string[]} args @returns {boolean} */
+export function isSwift6(args) {
+  let versionIndex = -1;
+  for (let index = 0; index < args.length; index += 1) {
+    if (args[index] === "-swift-version") {
+      if (versionIndex !== -1) {
+        return false;
+      }
+      versionIndex = index;
+    }
+  }
+  return versionIndex !== -1 && args[versionIndex + 1] === "6";
+}
+
+/** @param {WaiverEntry[]} waivers */
+function checkCompilerFlagWaivers(waivers) {
+  if (!isSwift6(helperSwiftArgs)) {
+    throw new Error("helperSwiftArgs must enable -swift-version 6 (QX-014 is retired)");
+  }
+  const flagWaivers = waivers.filter((waiver) => waiver.kind === "compiler-flag");
+  if (flagWaivers.length > 0) {
+    throw new Error(
+      `Retired/unexpected compiler-flag waiver(s) with Swift 6 active: ${flagWaivers.map((w) => w.id).join(", ")}`,
+    );
   }
 }
 
 function checkFormatter() {
   const config = jsonObject(".oxfmtrc.json");
+  same("Oxfmt printWidth", config.printWidth, 100);
+  same("Oxfmt tabWidth", config.tabWidth, 2);
+  same("Oxfmt useTabs", config.useTabs, false);
   same("Oxfmt semi", config.semi, true);
   same("Oxfmt singleQuote", config.singleQuote, false);
+  same("Oxfmt trailingComma", config.trailingComma, "all");
   same("Oxfmt endOfLine", config.endOfLine, "lf");
   same("Oxfmt insertFinalNewline", config.insertFinalNewline, true);
+  same("Oxfmt sortImports", config.sortImports, false);
   same("Oxfmt sortPackageJson", config.sortPackageJson, true);
+  same("Oxfmt sortTailwindcss", config.sortTailwindcss, false);
+  same("Oxfmt jsdoc", config.jsdoc, false);
 }
 
 /** @type {[string,string,string[]]} */
@@ -240,12 +445,20 @@ function checkGates() {
   const mac = process.platform === "darwin";
   const offline = readdirSync("tools/tests")
     .filter((file) => file.endsWith(".test.mjs") && file !== "recorder-live.test.mjs")
-    .map((file) => `tools/tests/${file}`);
-  const scheduled = [...staticGates, ...nativeGates, ...runtimeGates]
+    .map((file) => `tools/tests/${file}`)
+    .filter((file) => mac || !macOnlyRuntimeTestFiles.has(file));
+  const scheduled = [...staticGates, ...workflowGates, ...nativeGates, ...runtimeGates]
     .filter((gate) => gate.command === "node" && gate.args[0] === "--test")
     .flatMap((gate) => gate.args.slice(1));
   // Compare sorted lists, not sets: repeated files must fail just like omissions.
   same("Offline test coverage", scheduled.sort(), offline.sort());
+  const expectedCompat = [
+    ...new Set([...staticGates, ...workflowGates, ...nativeGates, ...runtimeGates]),
+  ];
+  if (expectedCompat.length === 0) {
+    throw new Error("compatGates must not be empty");
+  }
+  same("Compatibility gates union", compatGates, expectedCompat);
   same(
     "Static gates",
     staticGates.map(({ name, command, args }) => [
@@ -268,6 +481,11 @@ function checkGates() {
     ],
   );
   same(
+    "Workflow gates",
+    workflowGates.map((gate) => [gate.name, gate.command, gate.args]),
+    [["workflows", "npm", ["run", "check:workflows"]]],
+  );
+  same(
     "Native gates",
     nativeGates.map((gate) => [gate.name, gate.command, gate.args]),
     [
@@ -275,6 +493,7 @@ function checkGates() {
         "clipboard-workspace",
         "helper-bundle",
         "native-observation",
+        "objc-bridge",
         "observer-wake",
         "recorder",
         "screenshot-raster",
@@ -304,16 +523,20 @@ function checkScripts() {
     throw new Error("Missing package scripts");
   }
   const required = {
+    build: "node scripts/build.mjs",
+    prepare: "node scripts/prepare.mjs",
     lint: "oxlint --deny-warnings .",
+    "lint:agent": "oxlint --deny-warnings --format=agent .",
     "format:check": "oxfmt --check .",
     check: "node tools/check-compat.mjs",
     "check:compat": "node tools/check-compat.mjs",
     "check:static": "node tools/check-compat.mjs static",
     "check:native": "node tools/check-compat.mjs native",
     "check:runtime": "node tools/check-compat.mjs runtime",
+    "check:workflows": "node tools/check-compat.mjs workflows",
     typecheck: "tsc --noEmit && tsc --noEmit -p tsconfig.declarations.json",
     test: "node --test tools/tests/*.test.mjs",
-    "pack:check": "npm pack --dry-run",
+    "pack:check": "npm pack --dry-run --ignore-scripts",
     ci: "npm run check:compat && node tools/validate-macuse.mjs quick",
   };
   for (const [name, command] of Object.entries(required)) {
@@ -322,26 +545,132 @@ function checkScripts() {
   checkGates();
 }
 
-function checkCi() {
-  const workflow = /** @type {unknown} */ (
-    parseYaml(readFileSync(".github/workflows/ci.yml", "utf8"))
-  );
-  if (!isRecord(workflow) || !isRecord(workflow.jobs) || !isRecord(workflow.jobs.contracts)) {
-    throw new Error("CI contracts job is missing");
+/** @param {unknown} env @param {string} label */
+function rejectCompatHostEnv(env, label) {
+  if (isRecord(env) && "PI_COMPAT_HOST" in env) {
+    throw new Error(`${label} may not inject PI_COMPAT_HOST`);
   }
-  same("CI triggers", workflow.on, {
-    pull_request: { branches: ["main"] },
-    push: { branches: ["main"] },
-    workflow_dispatch: null,
-  });
-  checkCiJob(workflow.jobs.contracts, "static");
-  checkCiJob(workflow.jobs["native-hosts"], "native");
 }
 
-/** @param {unknown} job @param {string} phase */
-function checkCiJob(job, phase) {
+/** @param {unknown} uses @param {string} label */
+function checkPinnedUses(uses, label) {
+  if (typeof uses !== "string") {
+    throw new Error(`${label} must specify uses as a string`);
+  }
+  if (uses.startsWith(firstPartyWorkflowPrefix)) {
+    if (!firstPartyWorkflowPattern.test(uses)) {
+      throw new Error(`${label} must reference first-party workflows at @main`);
+    }
+    return;
+  }
+  if (!pinnedActionPattern.test(uses)) {
+    throw new Error(`${label} must pin uses to a full 40-hex commit SHA`);
+  }
+}
+
+/** @param {unknown} workflow @param {string} file */
+function checkReadPermissions(workflow, file) {
+  if (!isRecord(workflow)) {
+    throw new Error(`${file} must be a YAML object`);
+  }
+  same(`${file} permissions`, workflow.permissions, { contents: "read" });
+}
+
+/** @param {unknown} job @param {string} label */
+function checkJobPermissions(job, label) {
+  if (isRecord(job) && job.permissions !== undefined) {
+    same(`${label} permissions`, job.permissions, { contents: "read" });
+  }
+}
+
+/** @param {unknown} step @param {string} jobName */
+function checkCiStep(step, jobName) {
+  if (!isRecord(step)) {
+    throw new Error(`CI ${jobName} step must be an object`);
+  }
+  if (step.uses !== undefined) {
+    checkPinnedUses(step.uses, `CI ${jobName} step`);
+  }
+  rejectCompatHostEnv(step.env, `CI ${jobName} step`);
+}
+
+/** @param {unknown} steps @param {string} jobName */
+function checkContractsSupplyChain(steps, jobName) {
+  if (!Array.isArray(steps)) {
+    throw new Error(`CI ${jobName} steps are missing`);
+  }
+  const hasAudit = steps.some(
+    (step) =>
+      isRecord(step) &&
+      typeof step.run === "string" &&
+      step.run.trim() === "npm audit --package-lock-only" &&
+      step.if === undefined &&
+      step.shell === undefined &&
+      step["continue-on-error"] === undefined,
+  );
+  if (!hasAudit) {
+    throw new Error(`CI ${jobName} job must audit the committed lockfile with npm audit`);
+  }
+  const workflowsIndex = steps.findIndex(
+    (step) => isRecord(step) && step.run === "npm run check:workflows",
+  );
+  const toolsIndex = steps.findIndex(
+    (step) =>
+      isRecord(step) &&
+      typeof step.run === "string" &&
+      step.run.includes("shellcheck") &&
+      step.run.includes("actionlint") &&
+      step.run.includes("sha256sum -c"),
+  );
+  if (toolsIndex === -1 || workflowsIndex === -1 || toolsIndex >= workflowsIndex) {
+    throw new Error(
+      `CI ${jobName} job must install checksum-verified shellcheck and actionlint before check:workflows`,
+    );
+  }
+}
+
+/** @param {unknown[]} steps @param {string} jobName @param {string} phase */
+function checkAcceptanceStep(steps, jobName, phase) {
+  const matches = steps.filter((step) => isRecord(step) && step.run === `npm run check:${phase}`);
+  if (matches.length !== 1) {
+    throw new Error(`CI ${jobName} must run ${phase} acceptance exactly once`);
+  }
+  const step = matches[0];
+  if (
+    !isRecord(step) ||
+    step.if !== undefined ||
+    step["continue-on-error"] !== undefined ||
+    step.shell !== undefined
+  ) {
+    throw new Error(`CI ${jobName} acceptance step may not skip or ignore failure`);
+  }
+}
+
+/** @param {unknown} steps @param {string} jobName */
+function checkNativePolicyStep(steps, jobName) {
+  if (!Array.isArray(steps)) {
+    throw new Error(`CI ${jobName} steps are missing`);
+  }
+  const hasPolicy = steps.some(
+    (step) =>
+      isRecord(step) &&
+      typeof step.run === "string" &&
+      step.run.trim() === "node tools/check-engineering-policy.mjs" &&
+      step.if === undefined &&
+      step.shell === undefined &&
+      step["continue-on-error"] === undefined,
+  );
+  if (!hasPolicy) {
+    throw new Error(
+      `CI ${jobName} job must run node tools/check-engineering-policy.mjs without skipping or ignoring failure`,
+    );
+  }
+}
+
+/** @param {unknown} job @param {string} jobName @param {string} phase */
+function checkCiJob(job, jobName, phase) {
   if (!isRecord(job)) {
-    throw new Error(`Missing CI job for ${phase}`);
+    throw new Error(`Missing CI ${jobName} job for ${phase}`);
   }
   if (
     job.if !== undefined ||
@@ -349,34 +678,95 @@ function checkCiJob(job, phase) {
     job.strategy !== undefined ||
     job["continue-on-error"] !== undefined
   ) {
-    throw new Error("CI contracts job may not skip or ignore failure");
+    throw new Error(`CI ${jobName} job may not skip or ignore failure`);
   }
-
-  checkCiSteps(job.steps, phase);
-}
-
-/** @param {unknown} steps @param {string} phase */
-function checkCiSteps(steps, phase) {
-  if (!Array.isArray(steps)) {
-    throw new Error("CI contracts steps are missing");
+  rejectCompatHostEnv(job.env, `CI ${jobName} job`);
+  checkJobPermissions(job, `CI ${jobName} job`);
+  if (!Array.isArray(job.steps)) {
+    throw new Error(`CI ${jobName} steps are missing`);
   }
-  const matches = steps.filter((step) => isRecord(step) && step.run === `npm run check:${phase}`);
-  if (matches.length !== 1) {
-    throw new Error(`CI must run ${phase} acceptance exactly once`);
+  for (const step of job.steps) {
+    checkCiStep(step, jobName);
   }
-  const step = /** @type {unknown} */ (matches[0]);
-  if (
-    !isRecord(step) ||
-    step.if !== undefined ||
-    step["continue-on-error"] !== undefined ||
-    step.shell !== undefined
-  ) {
-    throw new Error("CI acceptance step may not skip or ignore failure");
+  checkAcceptanceStep(job.steps, jobName, phase);
+  if (phase === "static") {
+    checkAcceptanceStep(job.steps, jobName, "workflows");
+    checkContractsSupplyChain(job.steps, jobName);
+  }
+  if (phase === "native") {
+    checkNativePolicyStep(job.steps, jobName);
   }
 }
 
-export function checkPolicyConfig() {
-  checkLintConfig();
+/** @param {unknown} defaults @param {string} label */
+function rejectDefaultShell(defaults, label) {
+  if (isRecord(defaults) && isRecord(defaults.run) && defaults.run.shell !== undefined) {
+    throw new Error(`${label} may not override defaults.run.shell`);
+  }
+}
+
+/** @param {Record<string, unknown>} jobs @param {string} file */
+function checkAllWorkflowJobs(jobs, file) {
+  for (const [jobName, job] of Object.entries(jobs)) {
+    if (!isRecord(job)) {
+      throw new Error(`${file} job ${jobName} must be an object`);
+    }
+    if (job["continue-on-error"] !== undefined) {
+      throw new Error(`${file} job ${jobName} may not ignore failure`);
+    }
+    rejectCompatHostEnv(job.env, `${file} job ${jobName}`);
+    rejectDefaultShell(job.defaults, `${file} job ${jobName}`);
+    checkJobPermissions(job, `${file} job ${jobName}`);
+    if (job.uses !== undefined) {
+      checkPinnedUses(job.uses, `${file} job ${jobName}`);
+    }
+    if (Array.isArray(job.steps)) {
+      for (const step of job.steps) {
+        checkCiStep(step, `${file} ${jobName}`);
+      }
+    }
+  }
+}
+
+function checkPiCompatibilityWorkflow() {
+  const file = ".github/workflows/pi-compatibility.yml";
+  if (!existsSync(file)) {
+    throw new Error(`Missing workflow ${file}`);
+  }
+  const workflow = /** @type {unknown} */ (parseYaml(readFileSync(file, "utf8")));
+  checkReadPermissions(workflow, file);
+  if (!isRecord(workflow) || !isRecord(workflow.jobs)) {
+    throw new Error(`${file} jobs are missing`);
+  }
+  rejectCompatHostEnv(workflow.env, file);
+  rejectDefaultShell(workflow.defaults, file);
+  checkAllWorkflowJobs(workflow.jobs, file);
+}
+
+function checkCi() {
+  const file = ".github/workflows/ci.yml";
+  const workflow = /** @type {unknown} */ (parseYaml(readFileSync(file, "utf8")));
+  checkReadPermissions(workflow, file);
+  if (!isRecord(workflow) || !isRecord(workflow.jobs)) {
+    throw new Error("CI jobs are missing");
+  }
+  rejectCompatHostEnv(workflow.env, "CI workflow");
+  rejectDefaultShell(workflow.defaults, "CI workflow");
+  same("CI triggers", workflow.on, {
+    pull_request: { branches: ["main"] },
+    push: { branches: ["main"] },
+    workflow_dispatch: null,
+  });
+  checkAllWorkflowJobs(workflow.jobs, file);
+  checkCiJob(workflow.jobs.contracts, "contracts", "static");
+  checkCiJob(workflow.jobs["native-hosts"], "native-hosts", "native");
+  checkPiCompatibilityWorkflow();
+}
+
+/** @param {WaiverEntry[]} [waivers] */
+export function checkPolicyConfig(waivers = loadWaivers()) {
+  checkLintConfig(waivers);
+  checkCompilerFlagWaivers(waivers);
   checkFormatter();
   checkScripts();
   checkCi();

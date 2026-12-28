@@ -298,17 +298,16 @@ function onReadOnlyContext(
 }
 
 /** The image request map lives here so no caller reassigns shared state. */
-const attachImageHooks = (
-  pi: ExtensionAPI,
-  imageIndex: ReturnType<typeof macuseImageIndex>,
-): ImageHookHandle => {
+const attachImageHooks = (pi: ExtensionAPI): ImageHookHandle => {
+  let generation = 0;
+  let imageIndex = macuseImageIndex();
   let requestImages: ImageRequestMap = new Map();
   const resetImages = (): void => {
+    generation++;
     imageIndex.reset();
+    // A pending message_end may append a proof only to its original index.
+    imageIndex = macuseImageIndex();
     requestImages.clear();
-  };
-  const setRequestImages = (images: ImageRequestMap): void => {
-    requestImages = images;
   };
   pi.on("message_end", (event, ctx) =>
     imageIndex.messageEnd(event.message, ctx.model?.inputLimits?.images?.resize),
@@ -319,13 +318,19 @@ const attachImageHooks = (
       requestImages.clear();
       return;
     }
+    const atSelection = generation;
     const selected = imageIndex.select(
       ctx.sessionManager,
       event.messages,
       ctx.model?.inputLimits?.images?.resize,
     );
     if (selected instanceof Promise) {
-      return selected.then(setRequestImages);
+      return selected.then((images) => {
+        if (generation === atSelection) {
+          requestImages = images;
+        }
+        return;
+      });
     }
     requestImages = selected;
   });
@@ -359,7 +364,24 @@ const attachProcessCleanup = (stop: () => Promise<void>): (() => void) => {
     process.stderr.write(`macuse cleanup failed: ${sanitizeInlineText(String(error))}\n`);
   };
   const finishSignal = async (signal: NodeJS.Signals): Promise<void> => {
-    await stop().catch(reportError);
+    // Restore normal signal behavior immediately so a second signal can interrupt a stuck stop.
+    for (const name of signals) {
+      process.off(name, onSignal);
+    }
+    if (process.listenerCount(signal) > 0) {
+      await stop().catch(reportError);
+      return;
+    }
+    const timeout = setTimeout(() => {
+      if (process.listenerCount(signal) === 0) {
+        process.kill(process.pid, signal);
+      }
+    }, 5000).unref();
+    try {
+      await stop().catch(reportError);
+    } finally {
+      clearTimeout(timeout);
+    }
     // Leave an existing Pi/host signal handler in charge of shutting down the host.
     if (process.listenerCount(signal) === 0) {
       process.kill(process.pid, signal);
@@ -418,7 +440,14 @@ const createRuntime = (): MacuseRuntime => {
       );
       detachCleanup ??= attachProcessCleanup(stop);
       const owned = pending;
-      const current = await owned;
+      const current = await owned.catch((error: unknown) => {
+        if (owned === pending) {
+          pending = undefined;
+          detachCleanup?.();
+          detachCleanup = undefined;
+        }
+        throw error;
+      });
       if (owned !== pending) {
         throw new Error("macuse session stopped before dispatch.");
       }
@@ -639,12 +668,11 @@ function macuse(pi: ExtensionAPI): void {
   // Keep macOS guidance in one stable section instead of duplicating per-tool rules
   // or churning <rules> when deferred tools load mid-turn via tool_search.
   pi.on("before_agent_start", (event, ctx) => {
-    const options = event.systemPromptOptions;
-    const section = selectMacosSection(pi, options);
+    const section = selectMacosSection(pi, event.systemPromptOptions);
     if (section !== undefined) {
-      options.sections.macos = section;
+      event.systemPromptOptions.sections.macos = section;
       for (const { name } of tools) {
-        options.toolGuidelines[name] = [];
+        event.systemPromptOptions.toolGuidelines[name] = [];
       }
     }
     if (ctx.hasUI && !warnedUnreachable && !deferredToolsReachable(pi)) {
@@ -658,7 +686,7 @@ function macuse(pi: ExtensionAPI): void {
 
   registerOwnedTools(pi, runtime);
   attachResultMarker(pi, ownedToolNames);
-  const images = attachImageHooks(pi, macuseImageIndex());
+  const images = attachImageHooks(pi);
   attachSessionLifecycle(pi, runtime, images);
   registerCommands(pi, runtime);
 }

@@ -100,18 +100,60 @@ nodeTest("published and session schemas agree on page controls, modifiers and up
   }
 });
 
+/** @param {import("node:net").Server} server */
+function trackServerSockets(server) {
+  /** @type {Set<import("node:net").Socket>} */
+  const sockets = new Set();
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  return async () => {
+    for (const socket of sockets) {
+      socket.destroy();
+    }
+    if (!server.listening) {
+      return;
+    }
+    const closed = once(server, "close");
+    server.close();
+    await closed;
+  };
+}
+
 /** @param {import("node:test").TestContext} t @param {Record<string,unknown>} [capabilities] */
 async function linkedSession(t, capabilities = { pageEvalAvailable: false }) {
   const previous = process.env.HOME;
   const cwd = await mkdtemp("/tmp/macuse-page-");
+  /** @type {Array<() => unknown>} */
+  const cleanups = [];
   process.env.HOME = cwd;
   t.after(async () => {
-    if (previous === undefined) {
-      delete process.env.HOME;
-    } else {
-      process.env.HOME = previous;
+    /** @type {unknown[]} */
+    const errors = [];
+    try {
+      for (const cleanup of [...cleanups].reverse()) {
+        try {
+          await cleanup();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+    } finally {
+      if (previous === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = previous;
+      }
+      await rm(cwd, { recursive: true, force: true });
     }
-    await rm(cwd, { recursive: true, force: true });
+    if (errors.length === 1) {
+      const [only] = errors;
+      throw only instanceof Error ? only : new Error(String(only));
+    }
+    if (errors.length > 1) {
+      throw new AggregateError(errors, "Test cleanup failed.");
+    }
   });
   /** @type {Record<string, unknown>[]} */
   const steps = [];
@@ -141,20 +183,31 @@ async function linkedSession(t, capabilities = { pageEvalAvailable: false }) {
       socket.end(Buffer.concat([header, body]));
     });
   });
+  const closeLinkedServer = trackServerSockets(server);
   server.listen(join(await linkDirectory(true), "aaaaaaaaaaaaaaaa.sock"));
   await once(server, "listening");
-  t.after(() => server.close());
-  return { session: new MacuseSession({ cwd }), steps, cwd };
+  const session = new MacuseSession({ cwd });
+  cleanups.push(closeLinkedServer, () => session.stop());
+  return {
+    session,
+    steps,
+    cwd,
+    /** @type {(cleanup: () => unknown) => void} */
+    trackCleanup: (cleanup) => {
+      cleanups.push(cleanup);
+    },
+  };
 }
 
 nodeTest(
   "macuse_list returns healthy profiles before a stalled link exhausts the session deadline",
   async (t) => {
-    const { session } = await linkedSession(t);
+    const { session, trackCleanup } = await linkedSession(t);
     const stalled = createServer((socket) => socket.resume());
+    const closeStalled = trackServerSockets(stalled);
     stalled.listen(join(await linkDirectory(true), "bbbbbbbbbbbbbbbb.sock"));
     await once(stalled, "listening");
-    t.after(() => stalled.close());
+    trackCleanup(() => closeStalled());
     const result = await session.callTool(
       "macuse_list",
       {

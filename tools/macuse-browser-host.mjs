@@ -1,7 +1,10 @@
 import { randomBytes } from "node:crypto";
+import { chmodSync, unlinkSync } from "node:fs";
 import { createServer } from "node:net";
+import { constants as osConstants } from "node:os";
 import { join } from "node:path";
 import {
+  chunkMaxTotal,
   extensionIdsByInstallation,
   fromBrowser,
   linkDirectory,
@@ -11,6 +14,9 @@ import {
 import { isObject } from "../lib/guards.mjs";
 
 const chunkSliceChars = 600_000;
+const drainGraceMs = 2_000;
+const maxClients = 64;
+const maxPending = 64;
 
 /** @param {Buffer} body @param {import("node:stream").Writable} [output] */
 function writeFrame(body, output = process.stdout) {
@@ -54,25 +60,44 @@ function slicePayload(text, chunkId) {
   return slices;
 }
 
-/** @param {Buffer} body */
-function writePayload(body) {
+/** @param {string} id @param {import("node:net").Socket} socket @param {string} code @param {string} message */
+function sendError(id, socket, code, message) {
+  writeFrame(
+    Buffer.from(JSON.stringify({ id, dispatched: false, error: { code, message } })),
+    socket,
+  );
+  socket.end();
+}
+
+/** @param {Buffer} body @param {string} id @param {import("node:net").Socket} socket */
+function writePayload(body, id, socket) {
   // Older workers accept full native frames but ignore chunk envelopes.
   if (body.length <= toBrowser) {
     writeFrame(body);
-    return;
+    return true;
   }
   const chunkId = randomBytes(8).toString("hex");
   const slices = slicePayload(body.toString("utf8"), chunkId);
   const total = slices.length;
+  if (total > chunkMaxTotal) {
+    sendError(
+      id,
+      socket,
+      "invalid_argument",
+      "Encoded browser request exceeds maximum chunk count.",
+    );
+    return false;
+  }
   for (const [index, slice] of slices.entries()) {
     writeFrame(Buffer.from(JSON.stringify({ __macuseChunk: chunkId, index, total, slice })));
   }
+  return true;
 }
 
 // One native messaging port per connected profile. Never reuse a previous port's address.
-process.umask(0o077);
 const directory = await linkDirectory(true);
 const browserId = randomBytes(8).toString("hex");
+const socketPath = join(directory, `${browserId}.sock`);
 // Chrome supplies the caller origin as the first argument, even for older workers.
 // https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging
 const installation = Object.entries(extensionIdsByInstallation).find(
@@ -82,8 +107,92 @@ const installation = Object.entries(extensionIdsByInstallation).find(
 const clients = new Set();
 /** @type {Map<string, {socket: import('node:net').Socket, inventory:boolean}>} */
 const pending = new Map();
+let ownsSocket = false;
+let draining = false;
+let stopping = false;
+/** @type {NodeJS.Timeout | undefined} */
+let drainTimer;
+
+function removeSocket() {
+  if (!ownsSocket) {
+    return;
+  }
+  ownsSocket = false;
+  try {
+    unlinkSync(socketPath);
+  } catch (error) {
+    if (!isObject(error) || error.code !== "ENOENT") {
+      throw error;
+    }
+  }
+}
+
+/** @param {number} [exitCode] */
+function stop(exitCode) {
+  if (exitCode !== undefined && process.exitCode === undefined) {
+    process.exitCode = exitCode;
+  }
+  if (stopping) {
+    return;
+  }
+  stopping = true;
+  if (drainTimer !== undefined) {
+    clearTimeout(drainTimer);
+    drainTimer = undefined;
+  }
+  if (!draining) {
+    server.close();
+  }
+  pending.clear();
+  for (const socket of clients) {
+    socket.destroy();
+  }
+  clients.clear();
+  process.stdin.destroy();
+  process.stdout.destroy();
+  // Node keeps stdio PipeWrap/SimpleWriteWrap ref'd when a paused reader blocks draining.
+  // process.exit runs the synchronous "exit" listener (removeSocket) before terminating.
+  process.exit(process.exitCode ?? 0);
+}
+
+function drainAndStop() {
+  if (stopping || draining) {
+    return;
+  }
+  draining = true;
+  server.close();
+  pending.clear();
+  /** @type {Set<import("node:net").Socket>} */
+  const drainingSockets = new Set();
+  /** @param {import("node:net").Socket} socket */
+  const settle = (socket) => {
+    if (drainingSockets.delete(socket) && drainingSockets.size === 0) {
+      stop();
+    }
+  };
+  for (const socket of clients) {
+    if (!socket.writableEnded) {
+      socket.end();
+    }
+    if (socket.destroyed || socket.writableFinished) {
+      continue;
+    }
+    drainingSockets.add(socket);
+    socket.once("finish", () => settle(socket));
+    socket.once("close", () => settle(socket));
+  }
+  if (drainingSockets.size === 0) {
+    stop();
+    return;
+  }
+  drainTimer = setTimeout(() => stop(), drainGraceMs).unref();
+}
 
 const server = createServer((socket) => {
+  if (stopping || draining || clients.size >= maxClients) {
+    socket.destroy();
+    return;
+  }
   clients.add(socket);
   /** @type {string | undefined} */
   let requestId;
@@ -106,26 +215,28 @@ const server = createServer((socket) => {
       socket.destroy();
       return;
     }
+    if (stopping || draining) {
+      return;
+    }
+    if (pending.size >= maxPending) {
+      sendError(id, socket, "action_failed", "Too many concurrent browser requests.");
+      return;
+    }
     requestId = id;
-    pending.set(id, { socket, inventory: step.type === "page_tabs" });
-    writePayload(body);
+    if (writePayload(body, id, socket)) {
+      pending.set(id, { socket, inventory: step.type === "page_tabs" });
+    }
   });
 });
 
-function stop() {
-  server.close();
-  for (const socket of clients) {
-    if (!socket.writableEnded) {
-      socket.destroy();
-    }
-  }
-  process.stdin.destroy();
-}
-
-process.once("SIGTERM", stop);
-process.stdin.on("error", stop);
-process.stdin.once("end", stop);
-process.stdout.on("error", stop);
+process.once("exit", removeSocket);
+process.once("SIGINT", () => stop(128 + osConstants.signals.SIGINT));
+process.once("SIGTERM", () => stop(128 + osConstants.signals.SIGTERM));
+process.once("SIGHUP", () => stop(128 + osConstants.signals.SIGHUP));
+process.stdin.on("error", () => stop());
+process.stdin.once("end", () => drainAndStop());
+process.stdout.on("error", () => stop());
+server.on("error", () => stop(1));
 readFrames(process.stdin, fromBrowser, (id, message, header, body) => {
   const request = pending.get(id);
   if (request !== undefined) {
@@ -137,7 +248,12 @@ readFrames(process.stdin, fromBrowser, (id, message, header, body) => {
       installation !== message.installation &&
       Array.isArray(message.tabs)
     ) {
-      writeFrame(Buffer.from(JSON.stringify({ ...message, installation })), socket);
+      const rewritten = Buffer.from(JSON.stringify({ ...message, installation }));
+      if (rewritten.length > fromBrowser) {
+        sendError(id, socket, "action_failed", "Browser tab inventory exceeds maximum length.");
+        return;
+      }
+      writeFrame(rewritten, socket);
       socket.end();
       return;
     }
@@ -145,7 +261,16 @@ readFrames(process.stdin, fromBrowser, (id, message, header, body) => {
     socket.end(body);
   }
 });
-server.listen(join(directory, `${browserId}.sock`), () => {
-  // An empty request ID announces readiness without soliciting a reply from older workers.
-  writeFrame(Buffer.from('{"id":""}'));
+server.listen(socketPath, () => {
+  ownsSocket = true;
+  try {
+    chmodSync(socketPath, 0o600);
+  } catch {
+    stop(1);
+    return;
+  }
+  if (!stopping) {
+    // An empty request ID announces readiness without soliciting a reply from older workers.
+    writeFrame(Buffer.from('{"id":""}'));
+  }
 });

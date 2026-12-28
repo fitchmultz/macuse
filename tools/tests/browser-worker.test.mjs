@@ -371,3 +371,444 @@ nodeTest(
     assert.equal(connectNative.mock.callCount(), 2);
   },
 );
+
+nodeTest(
+  "worker guards timeoutMs, storage read errors, dead popups, sync connectNative throws, and parseTabId",
+  async (t) => {
+    const onMessage = event();
+    const onDisconnect = event();
+    const onConnect = event();
+    const onStartup = event();
+    const createTab = t.mock.fn(() => ({ id: 9 }));
+    const postNative = t.mock.fn();
+    let failConnect = true;
+    let failStorage = false;
+    let failSessionGet = false;
+    const connectNative = t.mock.fn(() => {
+      if (failConnect) {
+        throw new Error("Native host unavailable");
+      }
+      return { onMessage, onDisconnect, postMessage: postNative };
+    });
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        runtime: {
+          connectNative,
+          getManifest: () => manifest,
+          onStartup,
+          onConnect,
+        },
+        tabs: {
+          create: createTab,
+          get: async () => ({
+            id: 8,
+            windowId: 1,
+            index: 0,
+            active: false,
+            url: "https://example.org/",
+          }),
+          query: async () => [],
+          onRemoved: event(),
+          onReplaced: event(),
+          onActivated: event(),
+          onCreated: event(),
+        },
+        windows: {
+          WINDOW_ID_NONE: -1,
+          onFocusChanged: event(),
+          getAll: async () => [],
+          getLastFocused: async () => ({
+            id: 1,
+            tabs: [{ id: 9, windowId: 1, index: 0, active: true }],
+          }),
+        },
+        storage: {
+          local: {
+            get: async () => {
+              if (failStorage) {
+                throw new Error("Storage offline");
+              }
+              return { enabled: true };
+            },
+          },
+          session: {
+            get: async () => {
+              if (failSessionGet) {
+                throw new Error("Session storage offline");
+              }
+              return {};
+            },
+            set: async () => undefined,
+            remove: async () => undefined,
+          },
+        },
+        scripting: { executeScript: async () => [] },
+      },
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+    const workerPath = new URL("../../browser/worker.js?remediation=1", import.meta.url).href;
+    await import(workerPath);
+    assert.equal(connectNative.mock.callCount(), 1);
+    failConnect = false;
+    // Advance the scheduled backoff timer directly to prove scheduleReconnect fired after sync throw.
+    t.mock.timers.tick(250);
+    assert.equal(connectNative.mock.callCount(), 2);
+    t.mock.timers.reset();
+    let popupPosts = 0;
+    const deadPopup = {
+      postMessage: t.mock.fn(() => {
+        popupPosts += 1;
+        if (popupPosts > 1) {
+          throw new Error("Popup disconnected");
+        }
+      }),
+      onDisconnect: event(),
+    };
+    onConnect.fire(deadPopup);
+    assert.equal(connectNative.mock.callCount(), 2);
+    assert.equal(deadPopup.postMessage.mock.callCount(), 1);
+    onMessage.fire({ id: "" });
+    assert.equal(deadPopup.postMessage.mock.callCount(), 2);
+
+    // Invalid timeoutMs (1e16 exceeds MAX_SAFE_INTEGER) rejected before tabs.create.
+    onMessage.fire({
+      id: "bad-open",
+      step: { type: "page_open", url: "https://example.org/", timeoutMs: 1e16 },
+    });
+    await nextTurn();
+    assert.equal(createTab.mock.callCount(), 0);
+    assert.partialDeepStrictEqual(postNative.mock.calls.at(-1)?.arguments, [
+      { id: "bad-open", error: { code: "invalid_argument" }, dispatched: false },
+    ]);
+
+    // Pre-dispatch storage read failure returns action_failed with dispatched: false.
+    failStorage = true;
+    onMessage.fire({
+      id: "storage-fail",
+      tabId: "8",
+      step: { type: "page_click", target: { css: "button" } },
+    });
+    await nextTurn();
+    assert.partialDeepStrictEqual(postNative.mock.calls.at(-1)?.arguments, [
+      { id: "storage-fail", error: { code: "action_failed" }, dispatched: false },
+    ]);
+    failStorage = false;
+
+    // Pre-dispatch session storage read failure in page_open returns action_failed, not target_not_found.
+    failSessionGet = true;
+    onMessage.fire({
+      id: "session-open-fail",
+      step: { type: "page_open", url: "https://example.org/", timeoutMs: 5000 },
+    });
+    await nextTurn();
+    assert.equal(createTab.mock.callCount(), 0);
+    assert.partialDeepStrictEqual(postNative.mock.calls.at(-1)?.arguments, [
+      { id: "session-open-fail", error: { code: "action_failed" }, dispatched: false },
+    ]);
+    failSessionGet = false;
+
+    // Empty and leading-zero tab IDs rejected cleanly.
+    for (const badTabId of ["", "01"]) {
+      onMessage.fire({ id: `bad-${badTabId}`, tabId: badTabId, step: { type: "page_close" } });
+      await nextTurn();
+      assert.partialDeepStrictEqual(postNative.mock.calls.at(-1)?.arguments, [
+        { id: `bad-${badTabId}`, error: { code: "invalid_argument" }, dispatched: false },
+      ]);
+    }
+    // Subsequent broadcasts skip the dead popup port after postPopup deleted it.
+    onDisconnect.fire();
+    assert.equal(deadPopup.postMessage.mock.callCount(), 2);
+  },
+);
+
+nodeTest("evaluate.js rejects non-safe-integer timeoutMs before AbortSignal.timeout", async (t) => {
+  const { evaluate } = await import("../../browser/evaluate.js");
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "chrome");
+  });
+  const res = await evaluate(1, "42", 1e16);
+  assert.partialDeepStrictEqual(res, { error: { code: "invalid_argument" } });
+});
+
+nodeTest(
+  "tab-windows reconciles stale shown state, propagates openWindowId read errors, and reports storage write failures",
+  async (t) => {
+    /** @type {Map<string, unknown>} */
+    const session = new Map();
+    let failGet = false;
+    let failSet = false;
+    let failMove = false;
+    let failQueryWindow4 = false;
+    /** @type {Record<number, {id:number, windowId:number, index:number, active:boolean}>} */
+    const tabsById = {
+      5: { id: 5, windowId: 1, index: 0, active: true },
+      9: { id: 9, windowId: 1, index: 1, active: false },
+    };
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        storage: {
+          session: {
+            get: async (/** @type {string} */ k) => {
+              if (failGet) {
+                throw new Error("read failed");
+              }
+              return { [k]: session.get(k) };
+            },
+            set: async (/** @type {Record<string, unknown>} */ obj) => {
+              if (failSet) {
+                throw new Error("write failed");
+              }
+              for (const [k, v] of Object.entries(obj)) {
+                session.set(k, v);
+              }
+            },
+            remove: async (/** @type {string} */ k) => {
+              session.delete(k);
+            },
+          },
+        },
+        tabs: {
+          get: async (/** @type {number} */ id) => {
+            const item = tabsById[id];
+            return item === undefined ? undefined : { ...item };
+          },
+          query: async (/** @type {{windowId?: number}} */ { windowId }) => {
+            if (failQueryWindow4 && windowId === 4) {
+              throw new Error("query failed");
+            }
+            return Object.values(tabsById)
+              .filter((tab) => tab.windowId === windowId)
+              .map((tab) => Object.assign({}, tab));
+          },
+          move: async (
+            /** @type {number} */ id,
+            /** @type {{windowId: number, index: number}} */ { windowId, index },
+          ) => {
+            if (failMove) {
+              throw new Error("move failed");
+            }
+            const item = tabsById[id];
+            if (item !== undefined) {
+              item.windowId = windowId;
+              item.index = index;
+              item.active = false;
+            }
+          },
+        },
+        windows: {
+          getLastFocused: async () => ({ id: 4, tabs: [tabsById[9]] }),
+          create: async (/** @type {{tabId: number}} */ { tabId }) => {
+            const item = tabsById[tabId];
+            if (item !== undefined) {
+              item.windowId = 4;
+              item.index = 0;
+              item.active = true;
+            }
+            return { id: 4 };
+          },
+        },
+      },
+    });
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+    const { moveTab, openWindowId } = await import("../../browser/tab-windows.js");
+
+    // Stale home.shown when tab 9 is actually back in window 1 reconciles and allows page_show.
+    session.set("tab:9", { windowId: 1, shown: { windowId: 4, index: 1 } });
+    const shown = await moveTab(9, { type: "page_show" });
+    assert.partialDeepStrictEqual(shown, { browserWindowId: 4, verified: true, dispatched: true });
+
+    // openWindowId propagates storage read errors instead of swallowing them.
+    failGet = true;
+    await assert.rejects(openWindowId(), /read failed/u);
+    failGet = false;
+
+    // putBack preserves verified success even when clearing storage.session fails.
+    failSet = true;
+    const returned = await moveTab(9, { type: "page_return" });
+    assert.partialDeepStrictEqual(returned, {
+      browserWindowId: 1,
+      dispatched: true,
+      verified: true,
+    });
+    assert.deepEqual(session.get("tab:9"), { windowId: 1, shown: { windowId: 4, index: 1 } });
+    failSet = false;
+
+    // detach rolls the tab back immediately if saving fails, even if post-move query fails.
+    session.set("tab:9", { windowId: 1 });
+    failSet = true;
+    failQueryWindow4 = true;
+    const rolledBack = await moveTab(9, { type: "page_show" });
+    assert.partialDeepStrictEqual(rolledBack, {
+      dispatched: true,
+      verified: false,
+      error: { code: "action_failed" },
+    });
+    assert.deepEqual(tabsById[9], { id: 9, windowId: 1, index: 1, active: false });
+    failQueryWindow4 = false;
+
+    // detach reports unknown_outcome if both saving and rollback fail.
+    failMove = true;
+    const detached = await moveTab(9, { type: "page_show" });
+    assert.partialDeepStrictEqual(detached, {
+      dispatched: true,
+      verified: false,
+      error: { code: "unknown_outcome" },
+    });
+    failMove = false;
+  },
+);
+
+nodeTest(
+  "popup.js handles onDisconnect, storage.local.get failure, and out-of-order tab counts",
+  async (t) => {
+    const onMessage = event();
+    const onDisconnect = event();
+    /** @type {((tabs: unknown[]) => void)[]} */
+    const queryResolvers = [];
+    const makeEl = () => ({
+      textContent: "",
+      hidden: false,
+      checked: true,
+      disabled: true,
+      classes: new Set(),
+      classList: {
+        /** @param {string} name @param {boolean} on */
+        toggle(name, on) {
+          if (on) {
+            this._set.add(name);
+          } else {
+            this._set.delete(name);
+          }
+        },
+        /** @type {Set<string>} */
+        _set: new Set(),
+      },
+      addEventListener: () => undefined,
+    });
+    class FakeInput extends Object {}
+    class FakeButton extends Object {}
+    class FakeHTMLElement extends Object {}
+    const toggle = Object.assign(new FakeInput(), makeEl());
+    const retry = Object.assign(new FakeButton(), makeEl(), {
+      hidden: true,
+      disabled: false,
+      /** @type {(() => void) | undefined} */
+      onClick: undefined,
+      addEventListener(/** @type {string} */ name, /** @type {() => void} */ handler) {
+        if (name === "click") {
+          this.onClick = handler;
+        }
+      },
+    });
+    const sharing = makeEl();
+    const connection = makeEl();
+    const setup = Object.assign(new FakeHTMLElement(), makeEl());
+    const tabs = makeEl();
+    /** @type {Map<string, unknown>} */
+    const elements = new Map([
+      ["#enabled", toggle],
+      ["#retry", retry],
+      ["#sharing", sharing],
+      ["#connection", connection],
+      ["#setup", setup],
+      ["#tabs", tabs],
+    ]);
+    let storageReads = 0;
+    let resolveStorage = false;
+    const onCreated = event();
+    Object.defineProperty(globalThis, "HTMLInputElement", { configurable: true, value: FakeInput });
+    Object.defineProperty(globalThis, "HTMLButtonElement", {
+      configurable: true,
+      value: FakeButton,
+    });
+    Object.defineProperty(globalThis, "HTMLElement", {
+      configurable: true,
+      value: FakeHTMLElement,
+    });
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      value: { querySelector: (/** @type {string} */ sel) => elements.get(sel) ?? null },
+    });
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        runtime: { connect: () => ({ onMessage, onDisconnect }) },
+        storage: {
+          local: {
+            get: () => {
+              storageReads += 1;
+              if (storageReads === 1) {
+                throw new Error("Extension context invalidated");
+              }
+              if (!resolveStorage) {
+                return Promise.reject(new Error("storage unavailable"));
+              }
+              return Promise.resolve({ enabled: false });
+            },
+            set: async () => undefined,
+            onChanged: event(),
+          },
+        },
+        tabs: {
+          query: () =>
+            new Promise((resolve) => {
+              queryResolvers.push(resolve);
+            }),
+          onCreated,
+          onRemoved: event(),
+          onUpdated: event(),
+        },
+      },
+    });
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+      Reflect.deleteProperty(globalThis, "document");
+      Reflect.deleteProperty(globalThis, "HTMLInputElement");
+      Reflect.deleteProperty(globalThis, "HTMLButtonElement");
+      Reflect.deleteProperty(globalThis, "HTMLElement");
+    });
+    await import("../../browser/popup.js");
+    await nextTurn();
+    assert.equal(storageReads, 1);
+    assert.equal(sharing.textContent, "Sharing status unavailable");
+    assert.equal(toggle.disabled, true);
+    assert.equal(retry.hidden, true);
+    await t.waitFor(() => {
+      assert.equal(storageReads, 2);
+      assert.equal(retry.hidden, false);
+    });
+    assert.equal(retry.disabled, false);
+    assert.equal(toggle.disabled, true);
+    resolveStorage = true;
+    retry.onClick?.();
+    await t.waitFor(() => {
+      assert.equal(storageReads, 3);
+      assert.equal(toggle.disabled, false);
+    });
+    assert.equal(toggle.checked, false);
+    assert.equal(sharing.textContent, "Sharing paused");
+    assert.equal(retry.hidden, true);
+    onMessage.fire(true);
+    assert.equal(connection.textContent, "Connected");
+    assert.equal(setup.hidden, true);
+    onDisconnect.fire();
+    assert.equal(connection.textContent, "Not connected");
+    assert.equal(setup.hidden, false);
+
+    onCreated.fire();
+    assert.equal(queryResolvers.length, 2);
+    queryResolvers[1]?.([{}, {}, {}]);
+    await nextTurn();
+    assert.equal(tabs.textContent, "3 open web tabs");
+    queryResolvers[0]?.([{}]);
+    await nextTurn();
+    assert.equal(tabs.textContent, "3 open web tabs");
+  },
+);

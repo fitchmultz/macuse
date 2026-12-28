@@ -18,6 +18,7 @@ import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { isObject } from "../../lib/guards.mjs";
+import { writeAtomic } from "../macuse-utils.mjs";
 
 const exec = promisify(execFile);
 const configBin = fileURLToPath(new URL("../macuse-config.mjs", import.meta.url));
@@ -44,21 +45,29 @@ nodeTest(
     await chmod(path, 0o640);
     const inject = `
     import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    if (process.env.MACUSE_TEST_WRITE_FAILURE === "fsync") {
+      fs.fsyncSync = () => { throw new Error("fsync failed"); };
+    }
     const write = fs.writeSync;
     fs.writeSync = (fd, data, ...args) => {
-      if (typeof data === "string" && data.includes('"mcpServers"')) {
+      if (process.env.MACUSE_TEST_WRITE_FAILURE !== "fsync" && typeof data === "string" && data.includes('"mcpServers"')) {
         const written = write(fd, data.slice(0, 12), ...args);
         if (process.env.MACUSE_TEST_WRITE_FAILURE === "EFBIG") {
           throw Object.assign(new Error("EFBIG: file too large"), {code: "EFBIG"});
         }
-        return written;
+        return process.env.MACUSE_TEST_WRITE_FAILURE === "misreported" ? Buffer.byteLength(data) : written;
       }
       return write(fd, data, ...args);
     };
+    syncBuiltinESMExports();
   `;
+    const utils = new URL("../macuse-utils.mjs", import.meta.url).href;
     for (const [failure, message] of /** @type {const} */ ([
       ["EFBIG", /EFBIG/u],
       ["short", /Short write/u],
+      ["misreported", /Short write/u],
+      ["fsync", /fsync failed/u],
     ])) {
       await assert.rejects(
         exec(
@@ -74,12 +83,43 @@ nodeTest(
         ),
         message,
       );
+      await assert.rejects(
+        exec(
+          process.execPath,
+          [
+            "--import",
+            `data:text/javascript,${encodeURIComponent(inject)}`,
+            "--input-type=module",
+            "-e",
+            `import { writeJsonFile } from ${JSON.stringify(utils)}; writeJsonFile(process.argv[1], { mcpServers: {} });`,
+            path,
+          ],
+          { env: { ...process.env, MACUSE_TEST_WRITE_FAILURE: failure } },
+        ),
+        message,
+      );
       assert.equal(await readFile(path, "utf8"), original);
       assert.equal((await stat(path)).mode & 0o777, 0o640);
       assert.deepEqual(await readdir(dir), ["mcp_config.json"]);
     }
   },
 );
+
+nodeTest("atomic writes reject dangling links and preserve existing targets' modes", async (t) => {
+  const { dir, path } = await fixture(t);
+  const target = join(dir, "target.json");
+  await symlink("target.json", path);
+  assert.throws(() => writeAtomic(path, "{}"), { code: "ENOENT" });
+  assert.equal(await readlink(path), "target.json");
+  assert.deepEqual(await readdir(dir), ["mcp_config.json"]);
+
+  await writeFile(target, "old");
+  await chmod(target, 0o600);
+  writeAtomic(path, "new");
+  assert.equal(await readlink(path), "target.json");
+  assert.equal(await readFile(target, "utf8"), "new");
+  assert.equal((await stat(target)).mode & 0o777, 0o600);
+});
 
 nodeTest("installing through dangling config symlinks creates their final target", async (t) => {
   const { dir, path, run } = await fixture(t);
@@ -115,6 +155,42 @@ nodeTest("cyclic config symlinks are rejected without replacing the links", asyn
   assert.equal(await readlink(path), "target.json");
   assert.equal(await readlink(target), "mcp_config.json");
   assert.deepEqual((await readdir(dir)).sort(), ["mcp_config.json", "target.json"]);
+});
+
+nodeTest("an interrupted lock waiter removes its owner and prints no success path", async (t) => {
+  const { path, dir } = await fixture(t);
+  await writeFile(`${path}.lock`, String(process.pid));
+  const interrupt = `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const link = fs.linkSync;
+    fs.linkSync = (...args) => {
+      process.kill(process.pid, "SIGTERM");
+      return link(...args);
+    };
+    syncBuiltinESMExports();
+  `;
+  await assert.rejects(
+    exec(process.execPath, [
+      "--import",
+      `data:text/javascript,${encodeURIComponent(interrupt)}`,
+      configBin,
+      "--out",
+      path,
+    ]),
+    (error) => isObject(error) && error.code === 143 && error.stdout === "" && error.stderr === "",
+  );
+  assert.deepEqual(await readdir(dir), ["mcp_config.json.lock"]);
+  assert.equal(await readFile(`${path}.lock`, "utf8"), String(process.pid));
+});
+
+nodeTest("empty and corrupt owner files are recovered under the reaper lock", async (t) => {
+  const { path, dir, run } = await fixture(t);
+  for (const contents of ["", "invalid pid"]) {
+    await writeFile(`${path}.lock`, contents);
+    await run();
+    assert.deepEqual(await readdir(dir), ["mcp_config.json"]);
+  }
 });
 
 nodeTest(

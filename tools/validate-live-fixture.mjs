@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
-import { isObject, isUnknownArray } from "../lib/guards.mjs";
-import { MacuseSession } from "../lib/macuse-session.mjs";
+import { isObject } from "../lib/guards.mjs";
+import { MacuseSession as Session } from "../lib/macuse-session.mjs";
+import { validationSession, withCleanup, withSignals } from "./macuse-utils.mjs";
+/** @typedef {ReturnType<typeof validationSession>} MacuseSession */
 import { NativeClient } from "../lib/native-client.mjs";
-import { startStatusItemFixture, startTwoWindowFixture } from "./actuator-fixture.mjs";
+import {
+  checked,
+  records,
+  startStatusItemFixture,
+  startTwoWindowFixture,
+  stopFixture,
+  waitState,
+} from "./actuator-fixture.mjs";
 import {
   validateOpenMenuSurface,
   validatePopoverSurface,
@@ -13,28 +22,6 @@ import {
 import { validateRichTextAndOutline, validateRowQueries } from "./validate-rich-text-outline.mjs";
 
 /** @typedef {Awaited<ReturnType<typeof startTwoWindowFixture>>} Fixture */
-/** @param {unknown} value */
-function records(value) {
-  assert.ok(isUnknownArray(value) && value.every(isObject));
-  return value;
-}
-/** @param {MacuseSession} session @param {string} tool @param {Record<string,unknown>} input */
-async function checked(session, tool, input) {
-  const result = await session.callTool(tool, input);
-  assert.equal(result.isError, false, JSON.stringify(result.details.macuse));
-  return result.details.macuse;
-}
-/** @param {Fixture} fixture @param {(state:import('./actuator-fixture.mjs').FixtureState)=>boolean} predicate */
-async function waitState(fixture, predicate) {
-  const end = Date.now() + 3000;
-  let state = await fixture.readState();
-  while (!predicate(state) && Date.now() < end) {
-    await delay(40);
-    state = await fixture.readState();
-  }
-  assert.ok(predicate(state), JSON.stringify(state));
-  return state;
-}
 /** @param {MacuseSession} session @param {Fixture} fixture */
 async function discover(session, fixture) {
   const listing = await checked(session, "macuse_list", { pid: fixture.pid });
@@ -286,44 +273,45 @@ function changedValue(observation, identifier, { beforeRef, before, after }) {
 }
 /**
  * @param {Pinned["target"]} target
- * @param {string} identifier
- * @param {string} value
+ * @param {{ identifier: string, value: string, signal: AbortSignal }} options
  * @param {() => Promise<void>} change
  */
-async function waitForFieldChange(target, identifier, value, change) {
+async function waitForFieldChange(target, { identifier, value, signal }, change) {
   // Mutations fence reads within one session; observe the change from a second session.
-  const watcher = new MacuseSession();
-  try {
-    await checked(watcher, "macuse_wait", {
-      ...target,
-      condition: { kind: "window_present" },
-      includeAx: false,
-    });
-    const [read, write] = await Promise.allSettled([
-      checked(watcher, "macuse_wait", {
+  const owner = new Session();
+  const watcher = validationSession(owner, signal);
+  await withCleanup(
+    async () => {
+      await checked(watcher, "macuse_wait", {
         ...target,
-        intervalMs: 5000,
-        timeoutMs: 7000,
+        condition: { kind: "window_present" },
         includeAx: false,
-        condition: { kind: "element_value", text: identifier, value },
-      }),
-      delay(300).then(change),
-    ]);
-    if (write.status === "rejected") {
-      throw new Error("Fixture field change failed", { cause: write.reason });
-    }
-    if (read.status === "rejected") {
-      throw new Error("Fixture wait failed", { cause: read.reason });
-    }
-    const wait = read.value;
-    assert.equal(wait.matched, true);
-    assert.ok(
-      typeof wait.elapsedMs === "number" && wait.elapsedMs < 5000,
-      "Notification must beat the fallback poll",
-    );
-  } finally {
-    await watcher.stop();
-  }
+      });
+      const [read, write] = await Promise.allSettled([
+        checked(watcher, "macuse_wait", {
+          ...target,
+          intervalMs: 5000,
+          timeoutMs: 7000,
+          includeAx: false,
+          condition: { kind: "element_value", text: identifier, value },
+        }),
+        delay(300, undefined, { signal }).then(change),
+      ]);
+      if (write.status === "rejected") {
+        throw new Error("Fixture field change failed", { cause: write.reason });
+      }
+      if (read.status === "rejected") {
+        throw new Error("Fixture wait failed", { cause: read.reason });
+      }
+      const wait = read.value;
+      assert.equal(wait.matched, true);
+      assert.ok(
+        typeof wait.elapsedMs === "number" && wait.elapsedMs < 5000,
+        "Notification must beat the fallback poll",
+      );
+    },
+    () => owner.stop(),
+  );
 }
 
 /** @param {MacuseSession} session @param {Pinned} pinned @param {Fixture} fixture */
@@ -362,51 +350,56 @@ async function observationDiffs(session, pinned, fixture) {
     assert.equal(records(result.elements).find((el) => el.identifier === identifier)?.value, value);
     await waitState(fixture, (state) => state.windowB.agentInputValue === value);
   };
-  try {
-    await waitForFieldChange(pinned.target, identifier, marker, () =>
-      setValue(full.snapshotId, field.ref, marker),
-    );
-    const delta = await observe({
-      diffFromSnapshotId: full.snapshotId,
-      compact: true,
-      interactiveOnly: false,
-      includeBounds: false,
-      maxDepth: 24,
-      maxElements: 600,
-    });
-    assert.notEqual(delta.snapshotId, full.snapshotId);
-    assert.ok(isObject(delta.window) && delta.window.windowId === pinned.target.windowId);
-    assert.equal(delta.elements, undefined);
-    assert.equal(diffOf(delta).fromSnapshotId, full.snapshotId);
-    assert.deepEqual([diffOf(delta).baselineTruncated, delta.truncated], [false, false]);
-    const values = { before: original, after: marker };
-    const newRef = changedValue(delta, identifier, { ...values, beforeRef: field.ref });
+  await withCleanup(
+    async () => {
+      await waitForFieldChange(
+        pinned.target,
+        { identifier, value: marker, signal: session.signal },
+        () => setValue(full.snapshotId, field.ref, marker),
+      );
+      const delta = await observe({
+        diffFromSnapshotId: full.snapshotId,
+        compact: true,
+        interactiveOnly: false,
+        includeBounds: false,
+        maxDepth: 24,
+        maxElements: 600,
+      });
+      assert.notEqual(delta.snapshotId, full.snapshotId);
+      assert.ok(isObject(delta.window) && delta.window.windowId === pinned.target.windowId);
+      assert.equal(delta.elements, undefined);
+      assert.equal(diffOf(delta).fromSnapshotId, full.snapshotId);
+      assert.deepEqual([diffOf(delta).baselineTruncated, delta.truncated], [false, false]);
+      const values = { before: original, after: marker };
+      const newRef = changedValue(delta, identifier, { ...values, beforeRef: field.ref });
 
-    const scoped = await observe({
-      diffFromSnapshotId: subtree.snapshotId,
-      snapshotId: filtered.snapshotId,
-      rootRef: renumbered.ref,
-    });
-    changedValue(scoped, identifier, { ...values, beforeRef: "e1" });
-    const entered = await observe({ diffFromSnapshotId: filteredOut.snapshotId, query: marker });
-    const added = records(diffOf(entered).added).find(
-      (element) => element.identifier === identifier,
-    );
-    assert.ok(added && typeof added.ref === "string");
-    assert.equal(added.value, marker);
+      const scoped = await observe({
+        diffFromSnapshotId: subtree.snapshotId,
+        snapshotId: filtered.snapshotId,
+        rootRef: renumbered.ref,
+      });
+      changedValue(scoped, identifier, { ...values, beforeRef: "e1" });
+      const entered = await observe({ diffFromSnapshotId: filteredOut.snapshotId, query: marker });
+      const added = records(diffOf(entered).added).find(
+        (element) => element.identifier === identifier,
+      );
+      assert.ok(added && typeof added.ref === "string");
+      assert.equal(added.value, marker);
 
-    // A diff that reports no changes still retains every fresh element for actions.
-    const empty = await observe({ diffFromSnapshotId: delta.snapshotId });
-    const { added: appeared, removed, changed } = diffOf(empty);
-    assert.deepEqual([appeared, removed, changed], [[], [], []]);
-    await setValue(empty.snapshotId, newRef, original);
-    const left = await observe({ diffFromSnapshotId: entered.snapshotId, query: marker });
-    assert.deepEqual(diffOf(left).removed, [added]);
-  } finally {
-    if ((await fixture.readState()).windowB.agentInputValue !== original) {
-      await setValue(full.snapshotId, field.ref, original);
-    }
-  }
+      // A diff that reports no changes still retains every fresh element for actions.
+      const empty = await observe({ diffFromSnapshotId: delta.snapshotId });
+      const { added: appeared, removed, changed } = diffOf(empty);
+      assert.deepEqual([appeared, removed, changed], [[], [], []]);
+      await setValue(empty.snapshotId, newRef, original);
+      const left = await observe({ diffFromSnapshotId: entered.snapshotId, query: marker });
+      assert.deepEqual(diffOf(left).removed, [added]);
+    },
+    async () => {
+      if ((await fixture.readState()).windowB.agentInputValue !== original) {
+        await setValue(full.snapshotId, field.ref, original);
+      }
+    },
+  );
   assert.equal((await fixture.readState()).windowA.isKey, true);
 }
 /** @param {Pinned} pinned @param {Fixture} fixture */
@@ -615,54 +608,50 @@ async function extrasIdentity(session) {
   assert.equal(desktop.window, undefined);
 
   const title = "MX";
-  const first = await startStatusItemFixture(title);
-  try {
-    const second = await startStatusItemFixture(title);
-    try {
-      await waitForStatusItem(session, first, title);
-      await waitForStatusItem(session, second, title);
-      const snap = await checked(session, "macuse_observe", { scope: "extras", query: title });
-      const items = records(snap.elements);
-      /** @param {Fixture} fixture */
-      const ref = (fixture) => {
-        const matches = items.filter(
-          (el) => el.pid === fixture.pid && el.bundleId === fixture.bundleId && el.title === title,
-        );
-        assert.ok(
-          matches.length === 1 && typeof matches[0]?.ref === "string",
-          `Missing owned status item for PID ${fixture.pid}`,
-        );
-        return matches[0].ref;
-      };
-      const a = ref(first),
-        b = ref(second);
-      assert.notEqual(a, b);
-      assert.notEqual(first.pid, second.pid);
-      const args = {
-        snapshotId: snap.snapshotId,
-      };
-      await first.stop();
-      assertExited(first.pid);
-      assertRefused(
-        await session.callTool("macuse_act", { ...args, action: { type: "press", ref: a } }),
-        "target_changed",
+  const first = await startStatusItemFixture(title, session.signal);
+  await withCleanup(
+    async () => {
+      const second = await startStatusItemFixture(title, session.signal);
+      await withCleanup(
+        async () => {
+          await waitForStatusItem(session, first, title);
+          await waitForStatusItem(session, second, title);
+          const snap = await checked(session, "macuse_observe", { scope: "extras", query: title });
+          const items = records(snap.elements);
+          /** @param {Fixture} fixture */
+          const ref = (fixture) => {
+            const matches = items.filter(
+              (el) =>
+                el.pid === fixture.pid && el.bundleId === fixture.bundleId && el.title === title,
+            );
+            assert.ok(
+              matches.length === 1 && typeof matches[0]?.ref === "string",
+              `Missing owned status item for PID ${fixture.pid}`,
+            );
+            return matches[0].ref;
+          };
+          const a = ref(first),
+            b = ref(second);
+          assert.notEqual(a, b);
+          assert.notEqual(first.pid, second.pid);
+          const args = {
+            snapshotId: snap.snapshotId,
+          };
+          await stopFixture(first);
+          assertRefused(
+            await session.callTool("macuse_act", { ...args, action: { type: "press", ref: a } }),
+            "target_changed",
+          );
+          await checked(session, "macuse_act", { ...args, action: { type: "press", ref: b } });
+          const state = await waitState(second, (s) => s.menuInvocations === 1);
+          assert.equal(state.lastMenuCommand, title);
+        },
+        () => stopFixture(second),
       );
-      await checked(session, "macuse_act", { ...args, action: { type: "press", ref: b } });
-      const state = await waitState(second, (s) => s.menuInvocations === 1);
-      assert.equal(state.lastMenuCommand, title);
-    } finally {
-      await second.stop();
-      assertExited(second.pid);
-    }
-  } finally {
-    await first.stop();
-    assertExited(first.pid);
-  }
+    },
+    () => stopFixture(first),
+  );
   return { desktopItems: records(desktop.elements).length, identicalStatusItems: 2 };
-}
-/** @param {number} pid */
-function assertExited(pid) {
-  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, `PID ${pid} did not exit`);
 }
 
 /** @param {unknown} match @param {string} label */
@@ -730,37 +719,40 @@ async function checkOcrDrag(session, fixture, windowA) {
 /** @param {MacuseSession} session @param {Fixture} fixture @param {Pinned} pinned */
 async function checkOcrActions(session, fixture, pinned) {
   // A click in another window of the frontmost app can take key focus.
-  const foreground = await startTwoWindowFixture({ titlePrefix: "OCR Keyboard Owner" });
-  try {
-    const before = await waitState(foreground, (s) => s.windowA.isKey);
-    const target = await waitState(fixture, (s) => !s.windowA.isKey && !s.windowB.isKey);
-    const label = "Increment";
-    const result = await checked(session, "macuse_act", {
-      windowId: pinned.target.windowId,
-      allowFocus: false,
-      action: { type: "click", ref: { ocr: label } },
-    });
-    const step = records(result.steps)[0];
-    assert.equal(step?.delivery, "background");
-    assert.equal(step.dispatched, true);
-    assert.equal(step.focusChanged, false);
-    assertOcrMatch(step.ocrMatch, label);
-    const after = await waitState(
-      fixture,
-      (s) => s.windowB.pressCount === target.windowB.pressCount + 1,
-    );
-    assert.equal(after.windowB.isKey, false);
-    await checkOcrDrag(session, fixture, pinned.windowA);
-    assert.deepEqual((await foreground.readState()).windowA, before.windowA);
-  } finally {
-    await foreground.stop();
-    assertExited(foreground.pid);
-  }
+  const foreground = await startTwoWindowFixture({
+    titlePrefix: "OCR Keyboard Owner",
+    signal: session.signal,
+  });
+  await withCleanup(
+    async () => {
+      const before = await waitState(foreground, (s) => s.windowA.isKey);
+      const target = await waitState(fixture, (s) => !s.windowA.isKey && !s.windowB.isKey);
+      const label = "Increment";
+      const result = await checked(session, "macuse_act", {
+        windowId: pinned.target.windowId,
+        allowFocus: false,
+        action: { type: "click", ref: { ocr: label } },
+      });
+      const step = records(result.steps)[0];
+      assert.equal(step?.delivery, "background");
+      assert.equal(step.dispatched, true);
+      assert.equal(step.focusChanged, false);
+      assertOcrMatch(step.ocrMatch, label);
+      const after = await waitState(
+        fixture,
+        (s) => s.windowB.pressCount === target.windowB.pressCount + 1,
+      );
+      assert.equal(after.windowB.isKey, false);
+      await checkOcrDrag(session, fixture, pinned.windowA);
+      assert.deepEqual((await foreground.readState()).windowA, before.windowA);
+    },
+    () => stopFixture(foreground),
+  );
 }
 
 /** @param {MacuseSession} session @param {NativeClient} client @param {Pinned} pinned @param {Fixture} fixture */
 async function checkCaptureAndOcr(session, client, pinned, fixture) {
-  const access = await client.call("permissions");
+  const access = await client.call("permissions", {}, { signal: session.signal });
   assert.ok(isObject(access));
   if (access.screenCapture !== true) {
     return "not granted";
@@ -788,81 +780,86 @@ async function checkCaptureAndOcr(session, client, pinned, fixture) {
 }
 
 export async function liveFixture({ withCapture = false } = {}) {
-  const nativeClient = new NativeClient();
-  const session = new MacuseSession({ nativeClient });
-  const fixture = await startTwoWindowFixture({ paintedBoard: withCapture });
-  try {
-    const ping = await nativeClient.call("ping");
-    assert.ok(isObject(ping) && typeof ping.pid === "number");
-    await waitState(fixture, (s) => s.windowA.isKey && !s.windowB.isKey);
-    const pinned = await discover(session, fixture);
-    await backgroundActions(pinned, fixture);
-    const richTextAndOutline = await validateRichTextAndOutline(session, pinned, fixture);
-    await refusals(pinned, fixture);
-    await observationDiffs(session, pinned, fixture);
-    await observationDiffValidation(session, pinned);
-    await titleTargets(session, pinned, fixture);
-    await orderedActions(session, pinned, fixture);
-    await namedRows(session, pinned, fixture);
-    const waited = await checked(session, "macuse_wait", {
-      ...pinned.target,
-      condition: { kind: "title_contains", text: fixture.windowB.title },
-    });
-    assert.equal(waited.matched, true);
-    const waitedEl = await checked(session, "macuse_wait", {
-      ...pinned.target,
-      condition: { kind: "element_present", role: "AXButton", text: "agent-button" },
-    });
-    assert.equal(waitedEl.matched, true);
-    assert.ok(isObject(waitedEl.observation) && isObject(waitedEl.observation.element));
-    const waitedRef = waitedEl.observation.element.ref;
-    const waitedSnapId = waitedEl.observation.snapshotId;
-    assert.equal(typeof waitedRef, "string");
-    assert.equal(typeof waitedSnapId, "string");
-    const waitedSnapMatch = records(waitedEl.observation.elements).find(
-      (el) => el.ref === waitedRef,
+  return withSignals(async ({ signal }) => {
+    const fixture = await startTwoWindowFixture({ paintedBoard: withCapture, signal });
+    return withCleanup(
+      async () => {
+        signal.throwIfAborted();
+        const nativeClient = new NativeClient();
+        const owner = new Session({ nativeClient });
+        const session = validationSession(owner, signal);
+        return withCleanup(
+          async () => {
+            const ping = await nativeClient.call("ping", {}, { signal });
+            assert.ok(isObject(ping) && typeof ping.pid === "number");
+            await waitState(fixture, (s) => s.windowA.isKey && !s.windowB.isKey);
+            const pinned = await discover(session, fixture);
+            await backgroundActions(pinned, fixture);
+            const richTextAndOutline = await validateRichTextAndOutline(session, pinned, fixture);
+            await refusals(pinned, fixture);
+            await observationDiffs(session, pinned, fixture);
+            await observationDiffValidation(session, pinned);
+            await titleTargets(session, pinned, fixture);
+            await orderedActions(session, pinned, fixture);
+            await namedRows(session, pinned, fixture);
+            const waited = await checked(session, "macuse_wait", {
+              ...pinned.target,
+              condition: { kind: "title_contains", text: fixture.windowB.title },
+            });
+            assert.equal(waited.matched, true);
+            const waitedEl = await checked(session, "macuse_wait", {
+              ...pinned.target,
+              condition: { kind: "element_present", role: "AXButton", text: "agent-button" },
+            });
+            assert.equal(waitedEl.matched, true);
+            assert.ok(isObject(waitedEl.observation) && isObject(waitedEl.observation.element));
+            const waitedRef = waitedEl.observation.element.ref;
+            const waitedSnapId = waitedEl.observation.snapshotId;
+            assert.equal(typeof waitedRef, "string");
+            assert.equal(typeof waitedSnapId, "string");
+            const waitedSnapMatch = records(waitedEl.observation.elements).find(
+              (el) => el.ref === waitedRef,
+            );
+            assert.equal(waitedSnapMatch?.identifier, "agent-button");
+            const state = await fixture.readState();
+            assert.equal(state.windowA.isKey, true, JSON.stringify(state));
+            await menuCommands(session, pinned, fixture);
+            const extras = await extrasIdentity(session);
+            const sheet = await validateSheetSurface(session, pinned, fixture);
+            const popover = await validatePopoverSurface(session, pinned, fixture);
+            const openMenu = await validateOpenMenuSurface(session, pinned, fixture);
+            const systemSurfaces = await validateReadOnlySystemSurfaces(session);
+            const captureAndOcr = withCapture
+              ? await checkCaptureAndOcr(session, nativeClient, pinned, fixture)
+              : "skipped (pass --with-capture to opt in)";
+            await inactiveTab(session, pinned, fixture);
+            await owner.stop();
+            assert.equal(nativeClient.status().running, false);
+            return {
+              windows: 2,
+              backgroundActions: 5,
+              richTextAndOutline,
+              focusRefusals: 8,
+              observationDiffs: true,
+              titleTargets: true,
+              orderedActions: true,
+              namedRows: true,
+              menuCommand: true,
+              extras,
+              sheet,
+              popover,
+              openMenu,
+              systemSurfaces,
+              wait: true,
+              captureAndOcr,
+              inactiveTab: true,
+              helperDisconnected: true,
+            };
+          },
+          () => owner.stop(),
+        );
+      },
+      () => stopFixture(fixture),
     );
-    assert.equal(waitedSnapMatch?.identifier, "agent-button");
-    const state = await fixture.readState();
-    assert.equal(state.windowA.isKey, true, JSON.stringify(state));
-    await menuCommands(session, pinned, fixture);
-    const extras = await extrasIdentity(session);
-    const sheet = await validateSheetSurface(session, pinned, fixture);
-    const popover = await validatePopoverSurface(session, pinned, fixture);
-    const openMenu = await validateOpenMenuSurface(session, pinned, fixture);
-    const systemSurfaces = await validateReadOnlySystemSurfaces(session);
-    const captureAndOcr = withCapture
-      ? await checkCaptureAndOcr(session, nativeClient, pinned, fixture)
-      : "skipped (pass --with-capture to opt in)";
-    await inactiveTab(session, pinned, fixture);
-    await session.stop();
-    assert.equal(nativeClient.status().running, false);
-    return {
-      windows: 2,
-      backgroundActions: 5,
-      richTextAndOutline,
-      focusRefusals: 8,
-      observationDiffs: true,
-      titleTargets: true,
-      orderedActions: true,
-      namedRows: true,
-      menuCommand: true,
-      extras,
-      sheet,
-      popover,
-      openMenu,
-      systemSurfaces,
-      wait: true,
-      captureAndOcr,
-      inactiveTab: true,
-      helperDisconnected: true,
-    };
-  } finally {
-    try {
-      await session.stop();
-    } finally {
-      await fixture.stop();
-      assertExited(fixture.pid);
-    }
-  }
+  });
 }

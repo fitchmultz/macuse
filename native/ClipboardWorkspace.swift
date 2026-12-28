@@ -4,59 +4,88 @@ import ImageIO
 import UniformTypeIdentifiers
 import os
 
-struct PendingPasteRestore {
-  static let shared = Self()
+@MainActor final class PendingPasteRestore {
+  static let shared = PendingPasteRestore()
 
   private struct Pending {
     let board: NSPasteboard, ownedChangeCount: Int, savedItems: [NSPasteboardItem]
   }
 
-  private struct State {
-    var pending: Pending?
-    var disconnecting = false
+  private var pending: Pending?
+  private var disconnecting = false
+  private let writeObjects: @MainActor (NSPasteboard, [NSPasteboardItem]) -> Bool
 
-    mutating func restoreIfOwned() throws -> Bool {
-      let restore = pending
-      pending = nil
-      guard let restore, restore.board.changeCount == restore.ownedChangeCount else { return false }
-      restore.board.clearContents()
-      guard restore.savedItems.isEmpty || restore.board.writeObjects(restore.savedItems) else {
-        throw RPCError(.unknownOutcome, "Could not restore the saved pasteboard.")
-      }
-      return true
+  init(
+    writeObjects: @escaping @MainActor (NSPasteboard, [NSPasteboardItem]) -> Bool = {
+      $0.writeObjects($1)
     }
+  ) {
+    self.writeObjects = writeObjects
   }
-
-  private let state = OSAllocatedUnfairLock(uncheckedState: State())
 
   func writeTemporaryItem(
     _ incoming: NSPasteboardItem, to board: NSPasteboard, replacing originalChangeCount: Int,
     savedItems: [NSPasteboardItem]
   ) throws {
-    try state.withLockUnchecked { state in
-      guard !state.disconnecting else { throw CancellationError() }
-      guard board.changeCount == originalChangeCount else {
-        throw RPCError(.targetChanged, "Pasteboard changed while saving it.")
+    guard !disconnecting else { throw CancellationError() }
+    var preservedItems = savedItems
+    if let existing = pending {
+      if existing.board.changeCount != existing.ownedChangeCount {
+        // A newer copy superseded the failed restore.
+        pending = nil
+      } else if existing.board === board {
+        // Macuse still owns the clipboard; keep the original saved items instead of
+        // overwriting them with the temporary paste.
+        preservedItems = existing.savedItems
+      } else {
+        throw RPCError(.actionFailed, "A temporary pasteboard restore is still pending.")
       }
-      let owned = board.clearContents()
-      state.pending = Pending(board: board, ownedChangeCount: owned, savedItems: savedItems)
-      guard board.writeObjects([incoming]) else {
-        _ = try? state.restoreIfOwned()
-        throw RPCError(.actionFailed, "Cannot write temporary pasteboard.", ["dispatched": true])
-      }
-      state.pending = Pending(board: board, ownedChangeCount: board.changeCount, savedItems: savedItems)
     }
+    guard board.changeCount == originalChangeCount else {
+      throw RPCError(.targetChanged, "Pasteboard changed while saving it.")
+    }
+    let owned = board.clearContents()
+    pending = Pending(board: board, ownedChangeCount: owned, savedItems: preservedItems)
+    guard writeObjects(board, [incoming]) else {
+      _ = try restoreIfOwned()
+      throw RPCError(.actionFailed, "Cannot write temporary pasteboard.", ["dispatched": true])
+    }
+    pending = Pending(board: board, ownedChangeCount: board.changeCount, savedItems: preservedItems)
   }
 
   func restoreIfOwned() throws -> Bool {
-    try state.withLockUnchecked { try $0.restoreIfOwned() }
+    guard let restore = pending else { return false }
+    let board = restore.board
+    guard board.changeCount == restore.ownedChangeCount else {
+      // A newer copy supersedes this restore and must never be overwritten.
+      pending = nil
+      return false
+    }
+    // Clearing takes ownership again. Keep the new count so a failed write can be retried.
+    let owned = board.clearContents()
+    pending = Pending(board: board, ownedChangeCount: owned, savedItems: restore.savedItems)
+    guard restore.savedItems.isEmpty || writeObjects(board, restore.savedItems) else {
+      throw RPCError(.unknownOutcome, "Could not restore the saved pasteboard.", ["dispatched": true])
+    }
+    pending = nil
+    return true
   }
 
-  func restoreOnDisconnect() {
-    // Hold the lock through the restore so exit cannot interrupt an in-flight normal restore.
-    state.withLockUnchecked { state in
-      state.disconnecting = true
-      _ = try? state.restoreIfOwned()
+  nonisolated func restoreOnDisconnect() {
+    // A synchronous disconnect must finish restoration before the process exits.
+    if Thread.isMainThread {
+      MainActor.assumeIsolated { disconnect() }
+    } else {
+      DispatchQueue.main.sync { disconnect() }
+    }
+  }
+
+  private func disconnect() {
+    disconnecting = true
+    do {
+      _ = try restoreIfOwned()
+    } catch {
+      Logger().error("Failed to restore the pasteboard on disconnect: \(error)")
     }
   }
 }
@@ -85,30 +114,43 @@ func existingPath(_ path: String, cwd: String? = nil) throws -> URL {
 
 // A private sibling directory lets Shortcuts create its own output file (or none).
 // Publishing from the same volume keeps both replacement and exclusive creation atomic.
-struct StagedArtifact {
+struct StagedArtifact: ~Copyable, Sendable {
   let destination: URL, directory: URL, file: URL
   let overwrite: Bool
 
   init(_ path: String, cwd: String? = nil, overwrite: Bool = true) throws {
-    destination = try localPath(path, cwd: cwd)
-    self.overwrite = overwrite
+    let destination = try localPath(path, cwd: cwd)
     if !overwrite {
       var info = stat()
       guard lstat(destination.path, &info) != 0, errno == ENOENT else {
         throw RPCError(.invalidArgument, "Output path already exists or is inaccessible.")
       }
     }
-    directory = destination.deletingLastPathComponent()
+    let staging = destination.deletingLastPathComponent()
       .appendingPathComponent(".macuse-\(UUID().uuidString)", isDirectory: true)
-    file = directory.appendingPathComponent(destination.lastPathComponent)
-    guard mkdir(directory.path, 0o700) == 0 else {
+    guard mkdir(staging.path, 0o700) == 0 else {
       throw RPCError(.actionFailed, "Cannot create private output staging directory.")
+    }
+    self.destination = destination
+    self.overwrite = overwrite
+    directory = staging
+    file = staging.appendingPathComponent(destination.lastPathComponent)
+  }
+
+  deinit { Self.clean(directory) }
+
+  // Process exit bypasses deinit, so shutdown also cleans the registered directories.
+  static func clean(_ directory: URL) {
+    do {
+      try FileManager.default.removeItem(at: directory)
+    } catch CocoaError.fileNoSuchFile {
+      return
+    } catch {
+      Logger().error("Failed to remove an output staging directory: \(error)")
     }
   }
 
-  func clean() { try? FileManager.default.removeItem(at: directory) }
-
-  func publish(expected: Data? = nil) throws -> Object {
+  consuming func publish(expected: Data? = nil) throws -> [String: any Sendable] {
     var info = stat()
     guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
       info.st_nlink == 1, chmod(file.path, 0o600) == 0
@@ -295,9 +337,9 @@ func readClipboard(_ request: Object, from board: NSPasteboard) throws -> Object
   if let path {
     let stage = try StagedArtifact(
       path, cwd: request["cwd"] as? String, overwrite: request.flag("overwrite", true))
-    defer { stage.clean() }
     try bytes.write(to: stage.file, options: .withoutOverwriting)
-    result["artifact"] = try stage.publish(expected: bytes).merging(dimensions) { a, _ in a }
+    let artifact: Object = try stage.publish(expected: bytes)
+    result["artifact"] = artifact.merging(dimensions) { a, _ in a }
   } else if format == "png" {
     var image = dimensions
     image["base64"] = bytes.base64EncodedString()

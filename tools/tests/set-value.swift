@@ -1,21 +1,21 @@
 import AppKit
 import Foundation
 
-enum SetValueTest {
-  @MainActor static func run() async throws {
+@MainActor enum SetValueTest {
+  static func run() async throws {
     try checkVerifyModeParsing()
     try await checkReadText()
     try checkLiteralReplacement()
     try await checkTextOccurrences()
     try checkAutomaticSelectionText()
     try checkSelectionWrite()
-    checkKeyboardRecipient()
+    try checkKeyboardRecipient()
     try checkChildKeyboardRecipient()
-    checkExactAndWebAreaNormalization()
-    checkNormalizedMode()
-    checkChangedMode()
-    checkVerificationErrorFormatting()
-    checkSecureFieldVerificationAndRedaction()
+    try checkExactAndWebAreaNormalization()
+    try checkNormalizedMode()
+    try checkChangedMode()
+    try checkVerificationErrorFormatting()
+    try checkSecureFieldVerificationAndRedaction()
     try await checkPerformSetValuePreDispatchValidation()
     try await checkSetCheckedPreflight()
     try await checkControlValues()
@@ -25,16 +25,16 @@ enum SetValueTest {
 
   private static func expectError(
     _ code: ErrorCode, _ label: String, _ block: () async throws -> Void
-  ) async {
+  ) async throws {
     do {
       try await block()
-      preconditionFailure("\(label): expected \(code.rawValue) error")
+      throw TestFailure("\(label): expected \(code.rawValue) error")
     } catch let error as RPCError {
-      precondition(
+      try require(
         error.code == code,
         "\(label): expected \(code.rawValue), got \(error.code.rawValue) (\(error.message))")
     } catch {
-      preconditionFailure("\(label): unexpected error \(error)")
+      throw TestFailure("\(label): unexpected error \(error)")
     }
   }
 
@@ -44,29 +44,29 @@ enum SetValueTest {
     let mNormalized = try SetValueVerifyMode.parse(["verify": "normalized"])
     let mChanged = try SetValueVerifyMode.parse(["verify": "changed"])
     let mNone = try SetValueVerifyMode.parse(["verify": "none"])
-    precondition(mDefault == .exact)
-    precondition(mExact == .exact)
-    precondition(mNormalized == .normalized)
-    precondition(mChanged == .changed)
-    precondition(mNone == .none)
+    try require(mDefault == .exact)
+    try require(mExact == .exact)
+    try require(mNormalized == .normalized)
+    try require(mChanged == .changed)
+    try require(mNone == .none)
     for bad: Any in ["fuzzy", "", 123, true] {
       do {
         _ = try SetValueVerifyMode.parse(["verify": bad])
-        preconditionFailure("Expected invalidArgument for \(bad)")
+        throw TestFailure("Expected invalidArgument for \(bad)")
       } catch let error as RPCError {
-        precondition(error.code == .invalidArgument)
+        try require(error.code == .invalidArgument)
       }
     }
   }
 
-  @MainActor private static func checkReadText() async throws {
+  private static func checkReadText() async throws {
     let action: Object = [
       "type": "read_text", "ref": ["role": kAXTextAreaRole, "childRole": kAXSheetRole],
     ]
-    let live = try LiveActionRef(action)!
-    precondition(live.childRole == kAXSheetRole)
+    let live = try requireValue(LiveActionRef(action))
+    try require(live.childRole == kAXSheetRole)
     let next = ActionDispatch(following: [("read_text", action), ("key", ["key": "return"])])
-    precondition(next.needsKeyboardRecipient)
+    try require(next.needsKeyboardRecipient)
 
     let pid = getpid()
     let el = AXUIElementCreateApplication(pid)
@@ -81,11 +81,11 @@ enum SetValueTest {
       renderLines: false, markWindow: nil, hostPid: pid, liveRef: live)
     tree.liveMatches = [ref]
     let disabled = try live.uniqueMatch(in: tree)
-    precondition(disabled?.enabled == false)
+    try require(disabled?.enabled == false)
 
     var attrs = AXBatch(el, [])
     attrs.merge(AXBatch.identity + [kAXTitleAttribute], [
-      kAXTextAreaRole as CFString, kCFNull!, "Not the value" as CFString,
+      kAXTextAreaRole as CFString, kCFNull, "Not the value" as CFString,
     ])
     func read() throws -> String {
       try readTextValue(ref) { _, key in try attrs.checked(key) }
@@ -93,45 +93,45 @@ enum SetValueTest {
     for expected in ["", String(repeating: "\t🦊 é e\u{301}\r\n", count: 200)] {
       attrs.merge([kAXValueAttribute], [expected as CFString])
       let text = try read()
-      precondition(text.utf16.elementsEqual(expected.utf16))
+      try require(text.utf16.elementsEqual(expected.utf16))
     }
-    for value: CFTypeRef in [kCFNull!, NSNumber(value: 42)] {
+    for value: CFTypeRef in [kCFNull, NSNumber(value: 42)] {
       attrs.merge([kAXValueAttribute], [value])
-      await expectError(.unsupportedAction, "no string AXValue") { _ = try read() }
+      try await expectError(.unsupportedAction, "no string AXValue") { _ = try read() }
     }
     attrs.merge([kAXValueAttribute], nil, status: .cannotComplete)
-    await expectError(.actionFailed, "unavailable AXValue") { _ = try read() }
+    try await expectError(.actionFailed, "unavailable AXValue") { _ = try read() }
     func query(_ kind: String, _ action: Object) throws -> Object {
       try TextRead(kind, action).read(ref) { _, key in try attrs.checked(key) }
     }
     attrs.merge([kAXSelectedTextAttribute], ["only this" as CFString])
     let selected = try query("read_text", ["selectionOnly": true])
-    precondition(selected["text"] as? String == "only this")
+    try require(selected["text"] as? String == "only this")
     let value = "a🦊e\u{301}👨‍👧\r\nababa"
     attrs.merge([kAXValueAttribute], [value as CFString])
     let full = try query("read_text", ["selectionOnly": false])
-    precondition(sameValue(full["text"], value))
+    try require(sameValue(full["text"], value))
     let part = try query("read_text", ["selectionOnly": false, "range": ["location": 1, "length": 4]])
-    precondition(sameValue(part["text"], "🦊e\u{301}"))
+    try require(sameValue(part["text"], "🦊e\u{301}"))
     let empty = try query("read_text", ["range": ["location": 17, "length": 0]])
-    precondition(empty["text"] as? String == "")
+    try require(empty["text"] as? String == "")
     for (location, length) in [(0, 2), (4, 0), (5, 2), (11, 1), (17, 1)] {
-      await expectError(.invalidArgument, "split or out of bounds") {
+      try await expectError(.invalidArgument, "split or out of bounds") {
         _ = try query("read_text", ["range": ["location": location, "length": length]])
       }
     }
     let found = try query("find_text", ["text": "aba"])
-    precondition(found["matchCount"] as? Int == 1 && found["hasMore"] as? Bool == false)
-    precondition(found["ranges"] as? [[String: Int]] == [["location": 12, "length": 3]])
+    try require(found["matchCount"] as? Int == 1 && found["hasMore"] as? Bool == false)
+    try require(found["ranges"] as? [[String: Int]] == [["location": 12, "length": 3]])
     let repeated = try query("find_text", ["text": "a"])
-    precondition(repeated["matchCount"] as? Int == 4)
-    precondition(repeated["ranges"] as? [[String: Int]] == [0, 12, 14, 16].map {
+    try require(repeated["matchCount"] as? Int == 4)
+    try require(repeated["ranges"] as? [[String: Int]] == [0, 12, 14, 16].map {
       ["location": $0, "length": 1]
     })
     for needle in ["A", "e", "👧", "é", "\n"] {
       let missing = try query("find_text", ["text": needle])
-      precondition(missing["matchCount"] as? Int == 0 && (missing["ranges"] as? [Object])?.isEmpty == true)
-      precondition(missing["hasMore"] as? Bool == false)
+      try require(missing["matchCount"] as? Int == 0 && (missing["ranges"] as? [Object])?.isEmpty == true)
+      try require(missing["hasMore"] as? Bool == false)
     }
     try await checkFindPages(ref, attrs)
     let selection = TextSelection(value: "🦊 🦊", range: NSRange(location: 3, length: 2))
@@ -150,43 +150,43 @@ enum SetValueTest {
     }
     try verify("🦊")
     try verify(nil)
-    await expectError(.targetChanged, "selection moved to an identical occurrence during value read") {
+    try await expectError(.targetChanged, "selection moved to an identical occurrence during value read") {
       try verify("🦊", moveDuringRead: true)
     }
-    await expectError(.verificationFailed, "stale selected text at the requested range") {
+    try await expectError(.verificationFailed, "stale selected text at the requested range") {
       try verify("🦉")
     }
     attrs.merge([kAXSubroleAttribute], ["AXSecureTextArea" as CFString])
-    await expectError(.permissionDenied, "secure selection readback") { try verify("🦊") }
-    await expectError(.permissionDenied, "live secure subrole before value access") { _ = try read() }
-    await expectError(.permissionDenied, "secure selection") {
+    try await expectError(.permissionDenied, "secure selection readback") { try verify("🦊") }
+    try await expectError(.permissionDenied, "live secure subrole before value access") { _ = try read() }
+    try await expectError(.permissionDenied, "secure selection") {
       _ = try query("read_text", ["selectionOnly": true])
     }
-    await expectError(.permissionDenied, "secure search") {
+    try await expectError(.permissionDenied, "secure search") {
       _ = try query("find_text", ["text": "aba"])
     }
     attrs.merge([kAXSubroleAttribute], nil, status: .apiDisabled)
-    await expectError(.permissionDenied, "unavailable security metadata") { _ = try read() }
+    try await expectError(.permissionDenied, "unavailable security metadata") { _ = try read() }
 
     let window = NativeWindow(
       app: NativeApp(pid: pid), birth: "fixture", el: el, id: 42, cg: nil,
       role: kAXSheetRole, title: nil, document: nil, frame: nil, minimized: false, focused: false,
       main: false, parentWindowId: 1, parentEl: AXUIElementCreateSystemWide())
     let dispatch = ActionDispatch()
-    await expectError(.permissionDenied, "secure read_text step") {
+    try await expectError(.permissionDenied, "secure read_text step") {
       _ = try await dispatchAction(
         "read_text", action, window, SnapshotStore(), dispatch,
         liveMatch: .element(field(secure: true)), onElement: { _ in })
     }
     let owner = SurfaceOwner(pid: pid, birth: "fixture", bundleId: nil, appName: nil, root: el)
     let item = SurfaceItem(owner: owner, stored: field(secure: true), subrole: "AXSecureTextArea")
-    await expectError(.permissionDenied, "secure surface read_text step") {
+    try await expectError(.permissionDenied, "secure surface read_text step") {
       _ = try await dispatchSurfaceAction("read_text", ["ref": "e1"], item, dispatch)
     }
-    precondition(!dispatch.sent)
+    try require(!dispatch.sent)
   }
 
-  @MainActor private static func checkFindPages(_ ref: StoredElement, _ attrs: AXBatch) async throws {
+  private static func checkFindPages(_ ref: StoredElement, _ attrs: AXBatch) async throws {
     func find(_ value: String, _ action: Object) throws -> Object {
       try TextRead("find_text", action).read(ref) { _, key in
         if key == kAXValueAttribute { return value as CFString }
@@ -198,8 +198,8 @@ enum SetValueTest {
       var action = options
       action["text"] = "aa"
       let result = try find("🦊aaaaa🦊aa🦊aa", action)
-      precondition(result["matchCount"] as? Int == 4 && result["hasMore"] as? Bool == more)
-      precondition(result["ranges"] as? [[String: Int]] == locations.map { ["location": $0, "length": 2] })
+      try require(result["matchCount"] as? Int == 4 && result["hasMore"] as? Bool == more)
+      try require(result["ranges"] as? [[String: Int]] == locations.map { ["location": $0, "length": 2] })
     }
     try page(["count": 1], [2], more: true)
     try page(["start": 1, "count": 2], [4, 9], more: true)
@@ -208,9 +208,9 @@ enum SetValueTest {
     try page(["start": 4, "count": 0], [], more: false)
     try page(["start": 1 << 62, "count": 1 << 62], [], more: false)
     let total = try find(String(repeating: " ", count: 100_000), ["text": " ", "count": 0])
-    precondition(total["matchCount"] as? Int == 100_000 && total["hasMore"] as? Bool == true)
-    precondition((total["ranges"] as? [Object])?.isEmpty == true)
-    await expectError(.actionFailed, "expired find_text scan") {
+    try require(total["matchCount"] as? Int == 100_000 && total["hasMore"] as? Bool == true)
+    try require((total["ranges"] as? [Object])?.isEmpty == true)
+    try await expectError(.actionFailed, "expired find_text scan") {
       _ = try TextRead("find_text", ["text": "a"]).read(ref, deadline: .now()) { _, key in
         try attrs.checked(key)
       }
@@ -218,7 +218,7 @@ enum SetValueTest {
 
     for key in ["start", "count"] {
       for invalid: Any in [-1, 1.5, true, "1", NSNull()] {
-        await expectError(.invalidArgument, "invalid find_text \(key)") {
+        try await expectError(.invalidArgument, "invalid find_text \(key)") {
           _ = try TextRead("find_text", ["text": "x", key: invalid])
         }
       }
@@ -231,11 +231,11 @@ enum SetValueTest {
     }
     let text = "🦊 é e\u{301}\r\nΩ🎉\tEND"
     let match = try uniqueLiteralRange(of: "e\u{301}\r\nΩ🎉", in: text)
-    precondition(match == NSRange(location: 5, length: 7))
+    try require(match == NSRange(location: 5, length: 7))
     let composed = try uniqueLiteralRange(of: "é", in: text)
-    precondition(composed == NSRange(location: 3, length: 1))
+    try require(composed == NSRange(location: 3, length: 1))
     let literal = try uniqueLiteralRange(of: "A.*", in: "a.* A.*")
-    precondition(literal == NSRange(location: 4, length: 3))
+    try require(literal == NSRange(location: 4, length: 3))
 
     for (source, needle, code) in [
       ("abc", "", ErrorCode.invalidArgument),
@@ -248,15 +248,15 @@ enum SetValueTest {
     ] {
       do {
         _ = try uniqueLiteralRange(of: needle, in: source)
-        preconditionFailure("Expected \(code.rawValue) for literal match")
+        throw TestFailure("Expected \(code.rawValue) for literal match")
       } catch let error as RPCError {
-        precondition(error.code == code)
-        precondition(!error.message.contains("secret") && error.details == nil)
+        try require(error.code == code)
+        try require(!error.message.contains("secret") && error.details == nil)
       }
     }
   }
 
-  @MainActor private static func checkTextOccurrences() async throws {
+  private static func checkTextOccurrences() async throws {
     let invalid: [(String, Object)] = [
       ("read_text", ["selectionOnly": true, "range": ["location": 0, "length": 1]]),
       ("read_text", ["selectionOnly": "false"]),
@@ -269,7 +269,7 @@ enum SetValueTest {
       ("replace_text", ["oldText": "x", "newText": "", "occurrence": 0]),
     ]
     for (kind, args) in invalid {
-      await expectError(.invalidArgument, "preflight \(kind)") {
+      try await expectError(.invalidArgument, "preflight \(kind)") {
         var action = args
         action["ref"] = ["role": kAXTextAreaRole]
         _ = try GlobalAction.preflightTarget(
@@ -279,26 +279,26 @@ enum SetValueTest {
     let text = "🦊aaaaa"
     let select = try LiteralTextEdit("select_text", ["text": "aa", "occurrence": 2])
     let result = try await select.apply(to: text) { $0.value }
-    precondition(result["selectedRange"] as? [String: Int] == ["location": 4, "length": 2])
-    precondition(result["verified"] as? Bool == true)
+    try require(result["selectedRange"] as? [String: Int] == ["location": 4, "length": 2])
+    try require(result["verified"] as? Bool == true)
     func replace(_ occurrence: Any, with newText: String = "") throws -> LiteralTextEdit {
       try LiteralTextEdit("replace_text", ["oldText": "aa", "newText": newText, "occurrence": occurrence])
     }
     let last = try replace("last").ranges(in: text)
-    precondition(last == [NSRange(location: 4, length: 2)])
-    await expectError(.targetNotFound, "missing occurrence") {
+    try require(last == [NSRange(location: 4, length: 2)])
+    try await expectError(.targetNotFound, "missing occurrence") {
       _ = try replace(3).ranges(in: text)
     }
     let edit = try replace("all", with: "aa🦊")
     var value = text, locations = [Int]()
     let all = try await edit.apply(to: text) { selection in
-      precondition(sameValue(value, selection.value))
+      try require(sameValue(value, selection.value))
       locations.append(selection.range.location)
-      value = (value as NSString).replacingCharacters(in: selection.range, with: edit.replacement!)
+      value = (value as NSString).replacingCharacters(in: selection.range, with: try requireValue(edit.replacement))
       return value
     }
-    precondition(locations == [4, 2] && value == "🦊aa🦊aa🦊a")
-    precondition(all["replacedCount"] as? Int == 2 && all["newLength"] as? Int == 4)
+    try require(locations == [4, 2] && value == "🦊aa🦊aa🦊a")
+    try require(all["replacedCount"] as? Int == 2 && all["newLength"] as? Int == 4)
     locations.removeAll()
     do {
       _ = try await replace("all").apply(to: "aaaaaa") { selection in
@@ -306,10 +306,10 @@ enum SetValueTest {
         if locations.count == 2 { throw RPCError(.unknownOutcome, "AX timeout") }
         return (selection.value as NSString).replacingCharacters(in: selection.range, with: "")
       }
-      preconditionFailure("Expected the second replacement to stop the edit")
+      throw TestFailure("Expected the second replacement to stop the edit")
     } catch let error as RPCError {
-      precondition(error.code == .unknownOutcome && locations == [4, 2])
-      precondition(error.details as? [String: Int] == ["replacedCount": 1, "matchCount": 3])
+      try require(error.code == .unknownOutcome && locations == [4, 2])
+      try require(error.details as? [String: Int] == ["replacedCount": 1, "matchCount": 3])
     }
     locations.removeAll()
     var instant = DispatchTime.now()
@@ -324,17 +324,17 @@ enum SetValueTest {
         instant = deadline
         return value
       }
-      preconditionFailure("A new selection must not start after the request budget expires")
+      throw TestFailure("A new selection must not start after the request budget expires")
     } catch let error as RPCError {
-      precondition(error.code == .actionFailed && locations == [4] && value == "aaaa")
-      precondition(error.details as? [String: Int] == ["replacedCount": 1, "matchCount": 3])
+      try require(error.code == .actionFailed && locations == [4] && value == "aaaa")
+      try require(error.details as? [String: Int] == ["replacedCount": 1, "matchCount": 3])
     }
-    await expectError(.actionFailed, "expired before first selection") {
+    try await expectError(.actionFailed, "expired before first selection") {
       _ = try await select.apply(to: text, requestDeadline: .now()) { _ in
-        preconditionFailure("Expired select_text must not move the selection")
+        throw TestFailure("Expired select_text must not move the selection")
       }
     }
-    await expectError(.targetChanged, "a replacement joined the previous grapheme") {
+    try await expectError(.targetChanged, "a replacement joined the previous grapheme") {
       _ = try await replace("all", with: "\u{301}").apply(to: "aaaa") { selection in
         (selection.value as NSString).replacingCharacters(in: selection.range, with: "\u{301}")
       }
@@ -362,7 +362,7 @@ enum SetValueTest {
     ]
     for (kind, params, expected) in cases {
       let literal = try InputDelivery(params).selectionText(kind, params)
-      precondition(literal == expected, "Unexpected AX route for \(kind) \(params)")
+      try require(literal == expected, "Unexpected AX route for \(kind) \(params)")
     }
   }
 
@@ -378,18 +378,18 @@ enum SetValueTest {
       selection.inputAttribute(
         role: role, inWebArea: web, writableValue: writable, allowFieldSelection: focused)
     }
-    precondition(method(empty) == kAXValueAttribute)
-    precondition(method(entire) == kAXValueAttribute)
-    precondition(method(entire, role: kAXTextAreaRole) == kAXSelectedTextAttribute)
-    precondition(method(entire, web: true) == kAXSelectedTextAttribute)
-    precondition(method(entire, writable: false) == nil)
-    precondition(method(entire, writable: false, focused: true) == kAXSelectedTextAttribute)
-    precondition(method(part) == nil)
-    precondition(method(part, focused: true) == kAXSelectedTextAttribute)
-    precondition(method(part, role: kAXTextAreaRole) == kAXSelectedTextAttribute)
+    try require(method(empty) == kAXValueAttribute)
+    try require(method(entire) == kAXValueAttribute)
+    try require(method(entire, role: kAXTextAreaRole) == kAXSelectedTextAttribute)
+    try require(method(entire, web: true) == kAXSelectedTextAttribute)
+    try require(method(entire, writable: false) == nil)
+    try require(method(entire, writable: false, focused: true) == kAXSelectedTextAttribute)
+    try require(method(part) == nil)
+    try require(method(part, focused: true) == kAXSelectedTextAttribute)
+    try require(method(part, role: kAXTextAreaRole) == kAXSelectedTextAttribute)
     let caret = TextSelection(value: value, range: empty.range)
-    precondition(method(caret) == nil)
-    precondition(method(caret, focused: true) == kAXSelectedTextAttribute)
+    try require(method(caret) == nil)
+    try require(method(caret, focused: true) == kAXSelectedTextAttribute)
 
     let same = CFRange(location: 1, length: 2)
     try part.checkUnchanged(value: value, range: same)
@@ -399,40 +399,43 @@ enum SetValueTest {
     ] {
       do {
         try part.checkUnchanged(value: text, range: range)
-        preconditionFailure("A changed value or selection must not use keyboard fallback")
+        throw TestFailure("A changed value or selection must not use keyboard fallback")
       } catch let error as RPCError {
-        precondition(error.code == .targetChanged)
+        try require(error.code == .targetChanged)
       }
     }
   }
 
-  private static func checkKeyboardRecipient() {
+  private static func checkKeyboardRecipient() throws {
     let enter: (String, Object) = ("key", ["key": "return"])
     let delay: (String, Object) = ("sleep", ["ms": 20])
     let wait: (String, Object) = ("wait", ["condition": ["kind": "window_present"]])
     let media: (String, Object) = ("key", ["key": "volume_up"])
     for (kind, params) in [enter, ("type", ["text": "x"]), ("paste", ["text": "y"])] {
-      precondition(ActionDispatch(following: [(kind, params)]).needsKeyboardRecipient)
+      try require(ActionDispatch(following: [(kind, params)]).needsKeyboardRecipient)
       let delayed = ActionDispatch(following: [delay, delay, (kind, params)])
-      precondition(delayed.needsKeyboardRecipient)
-      precondition(ActionDispatch(following: [wait, (kind, params)]).needsKeyboardRecipient)
+      try require(delayed.needsKeyboardRecipient)
+      try require(ActionDispatch(following: [wait, (kind, params)]).needsKeyboardRecipient)
       var targeted = params
       targeted["ref"] = "e2"
-      precondition(!ActionDispatch(following: [(kind, targeted)]).needsKeyboardRecipient)
+      try require(!ActionDispatch(following: [(kind, targeted)]).needsKeyboardRecipient)
     }
-    precondition(!ActionDispatch().needsKeyboardRecipient)
-    precondition(!ActionDispatch(following: [delay]).needsKeyboardRecipient)
-    precondition(!ActionDispatch(following: [media]).needsKeyboardRecipient)
-    precondition(ActionDispatch(following: [media, enter]).needsKeyboardRecipient)
-    precondition(!ActionDispatch(following: [("click", ["ref": "e2"]), enter]).needsKeyboardRecipient)
+    try require(!ActionDispatch().needsKeyboardRecipient)
+    try require(!ActionDispatch(following: [delay]).needsKeyboardRecipient)
+    try require(!ActionDispatch(following: [media]).needsKeyboardRecipient)
+    try require(ActionDispatch(following: [media, enter]).needsKeyboardRecipient)
+    try require(!ActionDispatch(following: [("click", ["ref": "e2"]), enter]).needsKeyboardRecipient)
   }
 
   private static func checkChildKeyboardRecipient() throws {
     let parent = AXUIElementCreateApplication(getpid())
     let field = AXUIElementCreateSystemWide()
-    func sheet(id: CGWindowID = 42, element: AXUIElement = field, owner: AXUIElement = parent)
-      -> NativeWindow
-    {
+    let parentRef = AXReference(wrappedValue: parent)
+    let fieldRef = AXReference(wrappedValue: field)
+    func sheet(
+      id: CGWindowID = 42, element: AXUIElement = fieldRef.wrappedValue,
+      owner: AXUIElement = parentRef.wrappedValue
+    ) -> NativeWindow {
       NativeWindow(
         app: NativeApp(pid: getpid()), birth: "fixture", el: element, id: id, cg: nil,
         role: kAXSheetRole, title: nil, document: nil, frame: nil, minimized: false, focused: false,
@@ -443,7 +446,7 @@ enum SetValueTest {
     let target: Object = ["ref": ["childRole": kAXSheetRole, "role": kAXTextFieldRole]]
     func step(_ kind: String, _ action: Object, child: NativeWindow? = nil) throws -> NativeWindow? {
       try recipient.followUp(kind, action, liveChild: child) { role in
-        precondition(role == kAXSheetRole)
+        try require(role == kAXSheetRole)
         return sheet()
       }
     }
@@ -451,48 +454,48 @@ enum SetValueTest {
     let sleep = try step("sleep", ["ms": 70])
     let wait = try step("wait", ["condition": ["kind": "window_present"]])
     let media = try step("key", ["key": "volume_up"])
-    precondition(first == nil && sleep == nil && wait == nil && media == nil)
+    try require(first == nil && sleep == nil && wait == nil && media == nil)
     for kind in ["type", "key", "paste"] {
       let next = try step(kind, [:])
-      precondition(next.map { sameWindow($0, original) } == true)
+      try require(next.map { sameWindow($0, original) } == true)
     }
     for replacement in [sheet(id: 43), sheet(element: parent), sheet(owner: field)] {
       do {
         _ = try recipient.followUp("key", ["key": "return"], liveChild: nil) { _ in replacement }
-        preconditionFailure("A changed or detached sheet must not receive dependent input")
+        throw TestFailure("A changed or detached sheet must not receive dependent input")
       } catch let error as RPCError {
-        precondition(error.code == .targetChanged)
+        try require(error.code == .targetChanged)
       }
     }
     for (kind, action) in [("click", target), ("type", ["ref": "e2"])] {
       _ = try step("paste", target, child: original)
       _ = try step(kind, action)
       let next = try step("key", ["key": "return"])
-      precondition(next == nil)
+      try require(next == nil)
     }
   }
 
-  private static func checkExactAndWebAreaNormalization() {
+  private static func checkExactAndWebAreaNormalization() throws {
     // Exact native string (including surrogate pair) and CFType-strict numbers.
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .exact, expected: "Verified Ω🦊", inWebArea: false, before: nil,
         sample: .scalar("Verified Ω🦊")) == .exact)
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .exact, expected: NSNumber(value: 42), inWebArea: false, before: nil,
         sample: .scalar(NSNumber(value: 42))) == .exact)
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .exact, expected: kCFBooleanTrue as NSNumber, inWebArea: false, before: nil,
         sample: .scalar(NSNumber(value: 1))) == nil)
 
     // Native exact refuses invisible markers and CRLF normalization.
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .exact, expected: "@Gemini hello", inWebArea: false, before: nil,
         sample: .scalar("\u{FEFF}@Gemini\u{200B} hello")) == nil)
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .exact, expected: "a\r\nb", inWebArea: false, before: nil,
         sample: .scalar("a\nb")) == nil)
@@ -502,18 +505,18 @@ enum SetValueTest {
     let webMatch = evaluateSetValueReadback(
       mode: .exact, expected: "@Gemini hello\r\nworld", inWebArea: true, before: nil,
       sample: .scalar(webActual))
-    precondition(webMatch == .normalized)
+    try require(webMatch == .normalized)
     let webResult = setValueSuccessResult(matched: .normalized, sample: .scalar(webActual))
-    precondition(webResult["verified"] as? Bool == true)
-    precondition(webResult["readbackMatched"] as? String == "normalized")
-    precondition(webResult["actualValue"] as? String == webActual)
-    precondition(webResult["actualValueTruncated"] == nil)
+    try require(webResult["verified"] as? Bool == true)
+    try require(webResult["readbackMatched"] as? String == "normalized")
+    try require(webResult["actualValue"] as? String == webActual)
+    try require(webResult["actualValueTruncated"] == nil)
 
     // Exact match result omits actualValue.
     let exactResult = setValueSuccessResult(matched: .exact, sample: .scalar("ok"))
-    precondition(exactResult["verified"] as? Bool == true)
-    precondition(exactResult["readbackMatched"] as? String == "exact")
-    precondition(exactResult["actualValue"] == nil)
+    try require(exactResult["verified"] as? Bool == true)
+    try require(exactResult["readbackMatched"] as? String == "exact")
+    try require(exactResult["actualValue"] == nil)
 
     // Visible diffs still fail closed in AXWebArea under exact.
     for (expected, actual) in [
@@ -522,7 +525,7 @@ enum SetValueTest {
       ("hello", "hello "),
       ("abcdef", "abc"),
     ] {
-      precondition(
+      try require(
         evaluateSetValueReadback(
           mode: .exact, expected: expected, inWebArea: true, before: nil,
           sample: .scalar(actual)) == nil,
@@ -530,32 +533,32 @@ enum SetValueTest {
     }
   }
 
-  private static func checkNormalizedMode() {
+  private static func checkNormalizedMode() throws {
     // Strips FEFF/200B before trimming whitespace, normalizes CRLF -> LF.
     let actual = "\u{FEFF}  hello\nworld \u{200B}\n"
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .normalized, expected: "hello\r\nworld", inWebArea: false, before: nil,
         sample: .scalar(actual)) == .normalized)
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .normalized, expected: "100", inWebArea: false, before: nil,
         sample: .scalar("$100")) == nil)
 
     // CFBoolean <-> NSNumber 1/0 normalization.
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .normalized, expected: kCFBooleanTrue as NSNumber, inWebArea: false, before: nil,
         sample: .scalar(NSNumber(value: 1))) == .normalized)
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .normalized, expected: kCFBooleanFalse as NSNumber, inWebArea: false, before: nil,
         sample: .scalar(NSNumber(value: 0))) == .normalized)
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .normalized, expected: NSNumber(value: 1), inWebArea: false, before: nil,
         sample: .scalar(kCFBooleanTrue as NSNumber)) == .normalized)
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .normalized, expected: kCFBooleanTrue as NSNumber, inWebArea: false, before: nil,
         sample: .scalar(NSNumber(value: 2))) == nil)
@@ -564,143 +567,143 @@ enum SetValueTest {
     let longValue = String(repeating: "a", count: 499) + "🦊tail"
     let result = setValueSuccessResult(matched: .normalized, sample: .scalar(longValue))
     let bounded = result["actualValue"] as? String
-    precondition(bounded == String(repeating: "a", count: 499))
-    precondition(result["actualValueTruncated"] as? Bool == true)
+    try require(bounded == String(repeating: "a", count: 499))
+    try require(result["actualValueTruncated"] as? Bool == true)
   }
 
-  private static func checkChangedMode() {
+  private static func checkChangedMode() throws {
     // classifyAXValueResult distinguishes .success, .noValue, and other AXErrors.
     if case .scalar(let s as String) = classifyAXValueResult(.success, "hello" as CFString) {
-      precondition(s == "hello")
+      try require(s == "hello")
     } else {
-      preconditionFailure("Expected .scalar string for .success")
+      throw TestFailure("Expected .scalar string for .success")
     }
     if case .scalar(let n as NSNumber) = classifyAXValueResult(.success, NSNumber(value: 7)) {
-      precondition(n == 7)
+      try require(n == 7)
     } else {
-      preconditionFailure("Expected .scalar number for .success")
+      throw TestFailure("Expected .scalar number for .success")
     }
     if case .absent = classifyAXValueResult(.noValue, nil) {
     } else {
-      preconditionFailure("Expected .absent for .noValue")
+      throw TestFailure("Expected .absent for .noValue")
     }
     if case .unreadable(let rc) = classifyAXValueResult(.cannotComplete, nil) {
-      precondition(rc == .cannotComplete)
+      try require(rc == .cannotComplete)
     } else {
-      preconditionFailure("Expected .unreadable(.cannotComplete)")
+      throw TestFailure("Expected .unreadable(.cannotComplete)")
     }
     if case .unreadable(let rc) = classifyAXValueResult(.attributeUnsupported, nil) {
-      precondition(rc == .attributeUnsupported)
+      try require(rc == .attributeUnsupported)
     } else {
-      preconditionFailure("Expected .unreadable(.attributeUnsupported)")
+      throw TestFailure("Expected .unreadable(.attributeUnsupported)")
     }
     if case .unreadable(let rc) = classifyAXValueResult(.invalidUIElement, nil) {
-      precondition(rc == .invalidUIElement)
+      try require(rc == .invalidUIElement)
     } else {
-      preconditionFailure("Expected .unreadable(.invalidUIElement)")
+      throw TestFailure("Expected .unreadable(.invalidUIElement)")
     }
     var pt = CGPoint(x: 1, y: 2)
     if let axVal = AXValueCreate(.cgPoint, &pt),
       case .nonScalar(let desc) = classifyAXValueResult(.success, axVal)
     {
-      precondition(!desc.isEmpty)
+      try require(!desc.isEmpty)
     } else {
-      preconditionFailure("Expected .nonScalar for AXValue")
+      throw TestFailure("Expected .nonScalar for AXValue")
     }
 
     // Reformatted value changed from before -> pass.
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .changed, expected: "100", inWebArea: false, before: .scalar(""),
         sample: .scalar("$100")) == .changed)
     // Unchanged value that already equals requested -> pass.
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .changed, expected: "100", inWebArea: false, before: .scalar("100"),
         sample: .scalar("100")) == .changed)
     // Ignored write (unchanged AND != requested) -> fail.
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .changed, expected: "200", inWebArea: false, before: .scalar("$100"),
         sample: .scalar("$100")) == nil)
     // Absent before and absent after -> fail.
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .changed, expected: "100", inWebArea: false, before: .absent,
         sample: .absent) == nil)
     // Absent before -> scalar after -> pass.
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .changed, expected: "100", inWebArea: false, before: .absent,
         sample: .scalar("$100")) == .changed)
     // Scalar before -> absent after -> pass with null actualValue.
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .changed, expected: "", inWebArea: false, before: .scalar("old"),
         sample: .absent) == .changed)
     let absentSuccess = setValueSuccessResult(matched: .changed, sample: .absent)
-    precondition(absentSuccess["actualValue"] is NSNull)
+    try require(absentSuccess["actualValue"] is NSNull)
     // Redacted live readback NEVER matches.
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .changed, expected: "abc", inWebArea: false, before: .scalar("old"),
         sample: .redacted) == nil)
     // Unreadable post-write readback NEVER satisfies changed (nor exact/normalized).
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .changed, expected: "new", inWebArea: false, before: .scalar("old"),
         sample: .unreadable(.cannotComplete)) == nil)
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .changed, expected: "", inWebArea: false, before: .scalar("old"),
         sample: .unreadable(.attributeUnsupported)) == nil)
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .changed, expected: "100", inWebArea: false, before: .absent,
         sample: .unreadable(.cannotComplete)) == nil)
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .exact, expected: "100", inWebArea: false, before: nil,
         sample: .unreadable(.cannotComplete)) == nil)
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .normalized, expected: "100", inWebArea: false, before: nil,
         sample: .unreadable(.cannotComplete)) == nil)
     // Unreadable pre-write baseline fails closed even when post-write read succeeds.
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .changed, expected: "100", inWebArea: false,
         before: .unreadable(.cannotComplete), sample: .scalar("$100")) == nil)
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .changed, expected: "100", inWebArea: false,
         before: .unreadable(.cannotComplete), sample: .scalar("100")) == nil)
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .changed, expected: "100", inWebArea: false,
         before: .unreadable(.cannotComplete), sample: .absent) == nil)
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .changed, expected: "100", inWebArea: false,
         before: .unreadable(.cannotComplete), sample: .unreadable(.cannotComplete)) == nil)
     // Missing baseline in changed mode also fails closed.
-    precondition(
+    try require(
       evaluateSetValueReadback(
         mode: .changed, expected: "100", inWebArea: false, before: nil,
         sample: .scalar("$100")) == nil)
   }
 
-  private static func checkVerificationErrorFormatting() {
+  private static func checkVerificationErrorFormatting() throws {
     // Short string actual.
     let shortErr = setValueVerificationError(
       mode: .exact, sample: .scalar("$100"), dispatched: true)
-    precondition(shortErr.code == .verificationFailed)
-    precondition(shortErr.message.contains("$100"))
+    try require(shortErr.code == .verificationFailed)
+    try require(shortErr.message.contains("$100"))
     let shortDetails = shortErr.details as? Object
-    precondition(shortDetails?["dispatched"] as? Bool == true)
-    precondition(shortDetails?["verify"] as? String == "exact")
-    precondition(shortDetails?["actual"] as? String == "$100")
-    precondition(shortDetails?["actualTruncated"] == nil)
+    try require(shortDetails?["dispatched"] as? Bool == true)
+    try require(shortDetails?["verify"] as? String == "exact")
+    try require(shortDetails?["actual"] as? String == "$100")
+    try require(shortDetails?["actualTruncated"] == nil)
 
     // Long string (>500 UTF-16 units) with surrogate pairs at boundaries 120 and 500.
     let longActual =
@@ -708,22 +711,22 @@ enum SetValueTest {
       + String(repeating: "y", count: 378) + "🦊tail"
     let longErr = setValueVerificationError(
       mode: .exact, sample: .scalar(longActual), dispatched: true)
-    precondition(longErr.message.hasSuffix("..."))
-    precondition(!longErr.message.contains("tail"))
-    precondition(!longErr.message.contains("🦊"))
+    try require(longErr.message.hasSuffix("..."))
+    try require(!longErr.message.contains("tail"))
+    try require(!longErr.message.contains("🦊"))
     let longDetails = longErr.details as? Object
-    precondition(longDetails?["dispatched"] as? Bool == true)
-    precondition(longDetails?["actualTruncated"] as? Bool == true)
-    let boundedActual = longDetails?["actual"] as? String
-    precondition(boundedActual != nil && boundedActual!.utf16.count <= 500)
-    precondition(boundedActual == String(repeating: "x", count: 119) + "🦊" + String(repeating: "y", count: 378))
+    try require(longDetails?["dispatched"] as? Bool == true)
+    try require(longDetails?["actualTruncated"] as? Bool == true)
+    let boundedActual = try requireValue(longDetails?["actual"] as? String)
+    try require(boundedActual.utf16.count <= 500)
+    try require(boundedActual == String(repeating: "x", count: 119) + "🦊" + String(repeating: "y", count: 378))
 
     // Numeric & boolean actual.
     let boolErr = setValueVerificationError(
       mode: .exact, sample: .scalar(kCFBooleanFalse as NSNumber), dispatched: true)
-    precondition(boolErr.message.contains("false"))
+    try require(boolErr.message.contains("false"))
     let boolDetails = boolErr.details as? Object
-    precondition(
+    try require(
       (boolDetails?["actual"] as? NSNumber).map {
         CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue == false
       } == true)
@@ -736,192 +739,192 @@ enum SetValueTest {
     ] {
       let num = NSNumber(value: raw)
       let err = setValueVerificationError(mode: .exact, sample: .scalar(num), dispatched: true)
-      precondition(err.code == .verificationFailed)
-      precondition(err.message.contains("actual \(expectedType)"))
+      try require(err.code == .verificationFailed)
+      try require(err.message.contains("actual \(expectedType)"))
       let errDetails = err.details as? Object
-      precondition(errDetails?["actual"] is NSNull)
-      precondition(errDetails?["actualType"] as? String == expectedType)
-      precondition(JSONSerialization.isValidJSONObject(err.json))
-      precondition((try? JSONSerialization.data(withJSONObject: err.json)) != nil)
+      try require(errDetails?["actual"] is NSNull)
+      try require(errDetails?["actualType"] as? String == expectedType)
+      try require(JSONSerialization.isValidJSONObject(err.json))
+      try require((try? JSONSerialization.data(withJSONObject: err.json)) != nil)
 
       let ok = setValueSuccessResult(matched: .changed, sample: .scalar(num))
-      precondition(ok["actualValue"] is NSNull)
-      precondition(ok["actualValueType"] as? String == expectedType)
-      precondition(JSONSerialization.isValidJSONObject(ok))
-      precondition((try? JSONSerialization.data(withJSONObject: ok)) != nil)
+      try require(ok["actualValue"] is NSNull)
+      try require(ok["actualValueType"] as? String == expectedType)
+      try require(JSONSerialization.isValidJSONObject(ok))
+      try require((try? JSONSerialization.data(withJSONObject: ok)) != nil)
     }
 
     // Absent (nil) actual.
     let nilErr = setValueVerificationError(mode: .changed, sample: .absent, dispatched: true)
-    precondition(nilErr.message.contains("actual nil"))
+    try require(nilErr.message.contains("actual nil"))
     let nilDetails = nilErr.details as? Object
-    precondition(nilDetails?["actual"] is NSNull)
-    precondition(nilDetails?["actualType"] as? String == "nil")
-    precondition(nilDetails?["dispatched"] as? Bool == true)
+    try require(nilDetails?["actual"] is NSNull)
+    try require(nilDetails?["actualType"] as? String == "nil")
+    try require(nilDetails?["dispatched"] as? Bool == true)
 
     // Non-scalar actual.
     let nonScalarErr = setValueVerificationError(
       mode: .exact, sample: .nonScalar("AXValue"), dispatched: true)
-    precondition(nonScalarErr.message.contains("AXValue"))
+    try require(nonScalarErr.message.contains("AXValue"))
     let nonScalarDetails = nonScalarErr.details as? Object
-    precondition(nonScalarDetails?["actual"] is NSNull)
-    precondition(nonScalarDetails?["actualType"] as? String == "AXValue")
+    try require(nonScalarDetails?["actual"] is NSNull)
+    try require(nonScalarDetails?["actualType"] as? String == "AXValue")
 
     // Unreadable post-write AX error.
     let unreadableErr = setValueVerificationError(
       mode: .changed, sample: .unreadable(.cannotComplete), dispatched: true)
-    precondition(unreadableErr.code == .verificationFailed)
-    precondition(unreadableErr.message.contains("\(AXError.cannotComplete.rawValue)"))
+    try require(unreadableErr.code == .verificationFailed)
+    try require(unreadableErr.message.contains("\(AXError.cannotComplete.rawValue)"))
     let unreadableDetails = unreadableErr.details as? Object
-    precondition(unreadableDetails?["dispatched"] as? Bool == true)
-    precondition(unreadableDetails?["actual"] is NSNull)
-    precondition(unreadableDetails?["actualType"] as? String == "unreadable")
-    precondition(unreadableDetails?["axError"] as? Int == Int(AXError.cannotComplete.rawValue))
+    try require(unreadableDetails?["dispatched"] as? Bool == true)
+    try require(unreadableDetails?["actual"] is NSNull)
+    try require(unreadableDetails?["actualType"] as? String == "unreadable")
+    try require(unreadableDetails?["axError"] as? Int == Int(AXError.cannotComplete.rawValue))
 
     // Unreadable pre-write baseline error.
     let baselineErr = setValueVerificationError(
       mode: .changed, sample: .unreadable(.attributeUnsupported), dispatched: false,
       baselineUnreadable: true)
-    precondition(baselineErr.code == .verificationFailed)
-    precondition(baselineErr.message.contains("baseline"))
+    try require(baselineErr.code == .verificationFailed)
+    try require(baselineErr.message.contains("baseline"))
     let baselineDetails = baselineErr.details as? Object
-    precondition(baselineDetails?["dispatched"] as? Bool == false)
-    precondition(baselineDetails?["baselineUnreadable"] as? Bool == true)
-    precondition(baselineDetails?["actualType"] as? String == "unreadable")
-    precondition(
+    try require(baselineDetails?["dispatched"] as? Bool == false)
+    try require(baselineDetails?["baselineUnreadable"] as? Bool == true)
+    try require(baselineDetails?["actualType"] as? String == "unreadable")
+    try require(
       baselineDetails?["axError"] as? Int == Int(AXError.attributeUnsupported.rawValue))
 
     // Live-redacted secure field.
     let redactedErr = setValueVerificationError(mode: .exact, sample: .redacted, dispatched: true)
-    precondition(redactedErr.message.contains("redacted"))
+    try require(redactedErr.message.contains("redacted"))
     let redactedDetails = redactedErr.details as? Object
-    precondition(redactedDetails?["actualRedacted"] as? Bool == true)
-    precondition(redactedDetails?["secure"] as? Bool == true)
-    precondition(redactedDetails?["actual"] == nil)
-    precondition(redactedDetails?["dispatched"] as? Bool == true)
+    try require(redactedDetails?["actualRedacted"] as? Bool == true)
+    try require(redactedDetails?["secure"] as? Bool == true)
+    try require(redactedDetails?["actual"] == nil)
+    try require(redactedDetails?["dispatched"] as? Bool == true)
   }
 
-  private static func checkSecureFieldVerificationAndRedaction() {
+  private static func checkSecureFieldVerificationAndRedaction() throws {
     let appEl = AXUIElementCreateApplication(getpid())
 
     // sampleSecureAXLength ONLY reads AXNumberOfCharacters, accepts 0, and NEVER reads AXValue.
     var queriedAttrs = [String]()
     let zeroCount = sampleSecureAXLength(appEl) { _, attr in
       queriedAttrs.append(attr)
-      precondition(attr == kAXNumberOfCharactersAttribute, "Unexpected secure attr read: \(attr)")
+      expect(attr == kAXNumberOfCharactersAttribute, "Unexpected secure attr read: \(attr)")
       return (.success, NSNumber(value: 0))
     }
-    precondition(zeroCount == 0)
-    precondition(queriedAttrs == [kAXNumberOfCharactersAttribute])
-    precondition(
+    try require(zeroCount == 0)
+    try require(queriedAttrs == [kAXNumberOfCharactersAttribute])
+    try require(
       evaluateSecureSetValueLength(
         mode: .exact, expectedLength: 0, beforeLength: nil, actualLength: zeroCount) == .length)
 
     queriedAttrs.removeAll()
     let positiveCount = sampleSecureAXLength(appEl) { _, attr in
       queriedAttrs.append(attr)
-      precondition(attr == kAXNumberOfCharactersAttribute, "Unexpected secure attr read: \(attr)")
+      expect(attr == kAXNumberOfCharactersAttribute, "Unexpected secure attr read: \(attr)")
       return (.success, NSNumber(value: 14))
     }
-    precondition(positiveCount == 14)
-    precondition(queriedAttrs == [kAXNumberOfCharactersAttribute])
+    try require(positiveCount == 14)
+    try require(queriedAttrs == [kAXNumberOfCharactersAttribute])
 
     // When AXNumberOfCharacters is unavailable, return nil without touching AXValue.
     for rc: AXError in [.attributeUnsupported, .noValue, .cannotComplete] {
       queriedAttrs.removeAll()
       let missing = sampleSecureAXLength(appEl) { _, attr in
         queriedAttrs.append(attr)
-        precondition(attr != kAXValueAttribute, "Secure verification must never read AXValue")
+        expect(attr != kAXValueAttribute, "Secure verification must never read AXValue")
         return (rc, nil)
       }
-      precondition(missing == nil)
-      precondition(queriedAttrs == [kAXNumberOfCharactersAttribute])
-      precondition(
+      try require(missing == nil)
+      try require(queriedAttrs == [kAXNumberOfCharactersAttribute])
+      try require(
         evaluateSecureSetValueLength(
           mode: .exact, expectedLength: 8, beforeLength: nil, actualLength: missing) == nil)
     }
 
     // Reject negative counts and booleans.
-    precondition(
+    try require(
       sampleSecureAXLength(appEl) { _, _ in (.success, NSNumber(value: -1)) } == nil)
-    precondition(
+    try require(
       sampleSecureAXLength(appEl) { _, _ in (.success, kCFBooleanFalse) } == nil)
 
     // Exact / normalized verify length only.
-    precondition(
+    try require(
       evaluateSecureSetValueLength(
         mode: .exact, expectedLength: 10, beforeLength: nil, actualLength: 10) == .length)
-    precondition(
+    try require(
       evaluateSecureSetValueLength(
         mode: .exact, expectedLength: 10, beforeLength: nil, actualLength: 8) == nil)
-    precondition(
+    try require(
       evaluateSecureSetValueLength(
         mode: .exact, expectedLength: 10, beforeLength: nil, actualLength: nil) == nil)
-    precondition(
+    try require(
       evaluateSecureSetValueLength(
         mode: .normalized, expectedLength: 5, beforeLength: nil, actualLength: 5) == .length)
 
     // Changed mode on secure field: requires a readable baseline and a different post-write count.
-    precondition(
+    try require(
       evaluateSecureSetValueLength(
         mode: .changed, expectedLength: 10, beforeLength: 0, actualLength: 8) == .changed)
-    precondition(
+    try require(
       evaluateSecureSetValueLength(
         mode: .changed, expectedLength: 8, beforeLength: 8, actualLength: 8) == nil)
-    precondition(
+    try require(
       evaluateSecureSetValueLength(
         mode: .changed, expectedLength: 10, beforeLength: 8, actualLength: 8) == nil)
-    precondition(
+    try require(
       evaluateSecureSetValueLength(
         mode: .changed, expectedLength: 10, beforeLength: 0, actualLength: nil) == nil)
-    precondition(
+    try require(
       evaluateSecureSetValueLength(
         mode: .changed, expectedLength: 10, beforeLength: nil, actualLength: 8) == nil)
-    precondition(
+    try require(
       evaluateSecureSetValueLength(
         mode: .changed, expectedLength: 0, beforeLength: 5, actualLength: 0) == .changed)
 
     let errBaseline = secureSetValueVerificationError(
       mode: .changed, expectedLength: 8, actualLength: nil, dispatched: false,
       baselineUnreadable: true)
-    precondition(errBaseline.code == .verificationFailed)
+    try require(errBaseline.code == .verificationFailed)
     let baselineDetails = errBaseline.details as? Object
-    precondition(baselineDetails?["dispatched"] as? Bool == false)
-    precondition(baselineDetails?["baselineUnreadable"] as? Bool == true)
-    precondition(baselineDetails?["secure"] as? Bool == true)
-    precondition(baselineDetails?["actualRedacted"] as? Bool == true)
+    try require(baselineDetails?["dispatched"] as? Bool == false)
+    try require(baselineDetails?["baselineUnreadable"] as? Bool == true)
+    try require(baselineDetails?["secure"] as? Bool == true)
+    try require(baselineDetails?["actualRedacted"] as? Bool == true)
 
     // Error details never contain secret text or actual value.
     let errWithLen = secureSetValueVerificationError(
       mode: .exact, expectedLength: 12, actualLength: 4, dispatched: true)
-    precondition(errWithLen.code == .verificationFailed)
-    precondition(errWithLen.message.contains("expected length 12, actual length 4"))
-    precondition(errWithLen.message.contains("redacted"))
+    try require(errWithLen.code == .verificationFailed)
+    try require(errWithLen.message.contains("expected length 12, actual length 4"))
+    try require(errWithLen.message.contains("redacted"))
     let detailsWithLen = errWithLen.details as? Object
-    precondition(detailsWithLen?["dispatched"] as? Bool == true)
-    precondition(detailsWithLen?["secure"] as? Bool == true)
-    precondition(detailsWithLen?["actualRedacted"] as? Bool == true)
-    precondition(detailsWithLen?["expectedLength"] as? Int == 12)
-    precondition(detailsWithLen?["actualLength"] as? Int == 4)
-    precondition(detailsWithLen?["actual"] == nil)
+    try require(detailsWithLen?["dispatched"] as? Bool == true)
+    try require(detailsWithLen?["secure"] as? Bool == true)
+    try require(detailsWithLen?["actualRedacted"] as? Bool == true)
+    try require(detailsWithLen?["expectedLength"] as? Int == 12)
+    try require(detailsWithLen?["actualLength"] as? Int == 4)
+    try require(detailsWithLen?["actual"] == nil)
 
     let errNoLen = secureSetValueVerificationError(
       mode: .exact, expectedLength: 12, actualLength: nil, dispatched: true)
     let detailsNoLen = errNoLen.details as? Object
-    precondition(detailsNoLen?["secure"] as? Bool == true)
-    precondition(detailsNoLen?["actualRedacted"] as? Bool == true)
-    precondition(detailsNoLen?["actualType"] as? String == "nil")
-    precondition(detailsNoLen?["actual"] == nil)
+    try require(detailsNoLen?["secure"] as? Bool == true)
+    try require(detailsNoLen?["actualRedacted"] as? Bool == true)
+    try require(detailsNoLen?["actualType"] as? String == "nil")
+    try require(detailsNoLen?["actual"] == nil)
 
     // Secure field line in AX observation renders settable + secure without any value.
     let line = AXText.treeLine(
       ref: "e3", role: "AXSecureTextField",
       fields: ["title": "Password", "settable": true, "secure": true, "actions": [String]()],
       notificationContainer: false, frame: nil, indent: 0)
-    precondition(line == #"[e3] AXSecureTextField "Password" (settable, secure)"#, "Got: \(line)")
+    try require(line == #"[e3] AXSecureTextField "Password" (settable, secure)"#, "Got: \(line)")
   }
 
-  @MainActor private static func checkPerformSetValuePreDispatchValidation() async throws {
+  private static func checkPerformSetValuePreDispatchValidation() async throws {
     var remoteBirths = [pid_t: String?]()
     let pid = getpid()
     let appEl = AXUIElementCreateApplication(pid)
@@ -933,35 +936,35 @@ enum SetValueTest {
       hostPid: pid, remoteBirths: &remoteBirths)
 
     let d1 = ActionDispatch()
-    await expectError(.invalidArgument, "invalid verify mode") {
+    try await expectError(.invalidArgument, "invalid verify mode") {
       _ = try await performSetValue(
         ["value": "abc", "verify": "bogus"], pid: pid, ref: normalRef, dispatch: d1)
     }
-    precondition(!d1.sent)
+    try require(!d1.sent)
 
     let d2 = ActionDispatch()
-    await expectError(.invalidArgument, "non-scalar value") {
+    try await expectError(.invalidArgument, "non-scalar value") {
       _ = try await performSetValue(
         ["value": ["nested"]], pid: pid, ref: normalRef, dispatch: d2)
     }
-    precondition(!d2.sent)
+    try require(!d2.sent)
 
     let d3 = ActionDispatch()
-    await expectError(.invalidArgument, "non-string secure value") {
+    try await expectError(.invalidArgument, "non-string secure value") {
       _ = try await performSetValue(
         ["value": NSNumber(value: 1234)], pid: pid, ref: secureRef, dispatch: d3)
     }
-    precondition(!d3.sent)
+    try require(!d3.sent)
 
     let d4 = ActionDispatch()
     do {
       _ = try await performTextEdit(
         "replace_text", ["oldText": "secret", "newText": ""], pid: pid, ref: secureRef, dispatch: d4)
-      preconditionFailure("Expected secure literal replacement to be rejected")
+      throw TestFailure("Expected secure literal replacement to be rejected")
     } catch let error as RPCError {
-      precondition(error.code == .permissionDenied && !error.message.contains("secret") && error.details == nil)
+      try require(error.code == .permissionDenied && !error.message.contains("secret") && error.details == nil)
     }
-    precondition(!d4.sent)
+    try require(!d4.sent)
   }
 
   private static func checkSetCheckedPreflight() async throws {
@@ -974,7 +977,7 @@ enum SetValueTest {
         for: request.actions.get(), baseTarget: request.params, store: SnapshotStore())
     }
     for invalid: Any? in [nil, NSNull(), 0, 1, "false"] {
-      await expectError(.invalidArgument, "invalid set_checked must reject the batch before press") {
+      try await expectError(.invalidArgument, "invalid set_checked must reject the batch before press") {
         try preflight(invalid)
       }
     }
@@ -990,19 +993,19 @@ enum SetValueTest {
       hostPid: pid, remoteBirths: &births)
     var disabled = AXBatch(el, [])
     disabled.merge(AXBatch.identity + [kAXEnabledAttribute, kAXValueAttribute], [
-      kAXCheckBoxRole as CFString, NSNull(), kCFBooleanFalse!, NSNumber(value: 1),
+      kAXCheckBoxRole as CFString, NSNull(), kCFBooleanFalse, NSNumber(value: 1),
     ])
     for kind in ["read_value", "read_text", "find_text", "read_rows"] {
       try ref.validateState(disabled, hostPid: pid, access: ElementAccess(kind))
     }
     let value = try readScalarValue(ref) { _, key in disabled[key] }
-    precondition(value as? Int == 1)
+    try require(value as? Int == 1)
 
     func reject(_ attrs: AXBatch, _ kind: String, owner: pid_t = Int32.max) throws {
       do {
         try ref.validateState(attrs, hostPid: owner, access: ElementAccess(kind))
-        preconditionFailure("Unexpectedly accepted changed \(kind) target")
-      } catch let error as RPCError { precondition(error.code == .targetChanged) }
+        throw TestFailure("Unexpectedly accepted changed \(kind) target")
+      } catch let error as RPCError { try require(error.code == .targetChanged) }
     }
     try reject(disabled, "set_checked")
     try reject(disabled, "hover")
@@ -1015,7 +1018,7 @@ enum SetValueTest {
     try reject(changed, "read_value")
   }
 
-  @MainActor private static func checkControlValues() async throws {
+  private static func checkControlValues() async throws {
     try checkRetainedReadState()
     let pid = getpid()
     let el = AXUIElementCreateApplication(pid)
@@ -1023,69 +1026,71 @@ enum SetValueTest {
     let ref = StoredElement(
       el: el, role: kAXCheckBoxRole, enabled: true, secure: false, inWebArea: false,
       hostPid: pid, remoteBirths: &births)
-    let read = try LiveActionRef(["type": "read_value", "ref": ["role": kAXCheckBoxRole]])!
-    precondition(!read.enabledRequired && isPassiveStep("read_value"))
-    precondition(ElementAccess("set_checked") == .requireEnabled && !isPassiveStep("set_checked"))
+    let read = try requireValue(LiveActionRef(["type": "read_value", "ref": ["role": kAXCheckBoxRole]]))
+    try require(!read.enabledRequired && isPassiveStep("read_value"))
+    try require(ElementAccess("set_checked") == .requireEnabled && !isPassiveStep("set_checked"))
 
     var role = kAXCheckBoxRole
     var subrole: String?
     var value: CFTypeRef?
     var reads = 0
     func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
-      precondition(element == el)
+      expect(element == el, "Unexpected control element")
       switch key {
       case kAXRoleAttribute: return role as CFString
       case kAXSubroleAttribute: return subrole as CFString?
       case kAXValueAttribute:
         reads += 1
         return value
-      default: preconditionFailure("Unexpected control read: \(key)")
+      default:
+        TestFailure.record(TestFailure("Unexpected control read: \(key)"))
+        return nil
       }
     }
     for scalar: CFTypeRef in [
       "" as CFString, String(repeating: "🦊\r\n", count: 300) as CFString,
-      kCFBooleanFalse!, kCFBooleanTrue!, NSNumber(value: 0), NSNumber(value: 1),
+      kCFBooleanFalse, kCFBooleanTrue, NSNumber(value: 0), NSNumber(value: 1),
       NSNumber(value: 2), NSNumber(value: 0.25),
     ] {
       value = scalar
       let actual = try readScalarValue(ref, readAttribute: attribute)
-      precondition(sameValue(actual, scalar), "Must preserve AX scalar types and complete strings")
+      try require(sameValue(actual, scalar), "Must preserve AX scalar types and complete strings")
     }
     for invalid: CFTypeRef? in [nil, el, NSNumber(value: Double.infinity), NSNumber(value: Double.nan)] {
       value = invalid
-      await expectError(.unsupportedAction, "missing, composite or nonfinite AXValue") {
+      try await expectError(.unsupportedAction, "missing, composite or nonfinite AXValue") {
         _ = try readScalarValue(ref, readAttribute: attribute)
       }
     }
     var writes = [Bool]()
     func set(_ p: Object) async throws -> Object {
       try await performSetChecked(p, pid: pid, ref: ref, readAttribute: attribute) { target, checked in
-        precondition(target == el)
+        try require(target == el)
         writes.append(checked)
       }
     }
     for invalid: Object in [[:], ["checked": 0], ["checked": "false"]] {
-      await expectError(.invalidArgument, "explicit checked boolean required") { _ = try await set(invalid) }
+      try await expectError(.invalidArgument, "explicit checked boolean required") { _ = try await set(invalid) }
     }
     reads = 0
     subrole = "AXSecureTextField"
-    await expectError(.permissionDenied, "live secure subrole") {
+    try await expectError(.permissionDenied, "live secure subrole") {
       _ = try readScalarValue(ref, readAttribute: attribute)
     }
-    await expectError(.permissionDenied, "secure control") { _ = try await set(["checked": true]) }
-    precondition(reads == 0)
+    try await expectError(.permissionDenied, "secure control") { _ = try await set(["checked": true]) }
+    try require(reads == 0)
     subrole = nil
     for invalid: CFTypeRef? in [nil, NSNumber(value: 2), NSNumber(value: -1), "mixed" as CFString] {
       value = invalid
-      await expectError(.unsupportedAction, "unknown or mixed state") { _ = try await set(["checked": false]) }
+      try await expectError(.unsupportedAction, "unknown or mixed state") { _ = try await set(["checked": false]) }
     }
     role = kAXButtonRole
     value = NSNumber(value: 0)
-    await expectError(.unsupportedAction, "ordinary button") { _ = try await set(["checked": true]) }
+    try await expectError(.unsupportedAction, "ordinary button") { _ = try await set(["checked": true]) }
     subrole = kAXSwitchSubrole
     value = "Off" as CFString
     let off = try await set(["checked": false])
-    precondition(off["checked"] as? Bool == false && off["verified"] as? Bool == true && writes.isEmpty)
+    try require(off["checked"] as? Bool == false && off["verified"] as? Bool == true && writes.isEmpty)
 
     // An independent change between the initial read and dispatch must not be toggled back.
     _ = try await performSetChecked(
@@ -1094,7 +1099,7 @@ enum SetValueTest {
         let result = attribute(element, key)
         if key == kAXValueAttribute { value = "On" as CFString }
         return result
-      }, write: { _, _ in preconditionFailure("Pressed a switch that was already on") })
+      }, write: { _, _ in throw TestFailure("Pressed a switch that was already on") })
 
     // First readback is still stale. Only verification, never the press, should repeat.
     role = kAXCheckBoxRole
@@ -1107,16 +1112,17 @@ enum SetValueTest {
         if key == kAXValueAttribute && !writes.isEmpty { value = kCFBooleanTrue }
         return result
       }, write: { _, checked in writes.append(checked) })
-    precondition(on["checked"] as? Bool == true && on["verified"] as? Bool == true)
+    try require(on["checked"] as? Bool == true && on["verified"] as? Bool == true)
     _ = try await set(["checked": true])
-    precondition(writes == [true])
-    await expectError(.verificationFailed, "unchanged state after dispatch") {
+    try require(writes == [true])
+    try await expectError(.verificationFailed, "unchanged state after dispatch") {
       _ = try await set(["checked": false])
     }
-    precondition(writes == [true, false])
+    try require(writes == [true, false])
+    try TestFailure.checkCallbacks()
   }
 
-  @MainActor private static func checkWriteAndVerifyAXAsyncNativeFormatter() async throws {
+  private static func checkWriteAndVerifyAXAsyncNativeFormatter() async throws {
     let pid = getpid()
     let appEl = AXUIElementCreateApplication(pid)
 
@@ -1138,7 +1144,7 @@ enum SetValueTest {
           mode: .changed, expected: "100", inWebArea: false, before: .scalar("old"),
           sample: .scalar(value)) == .changed
       })
-    precondition(verified, "Expected async native formatter update to verify under changed mode")
-    precondition(checks >= 2, "Expected at least one retry after initial stale read")
+    try require(verified, "Expected async native formatter update to verify under changed mode")
+    try require(checks >= 2, "Expected at least one retry after initial stale read")
   }
 }

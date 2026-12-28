@@ -1,8 +1,11 @@
 import AppKit
 import ApplicationServices
+import os
 
-struct AXWatch: Hashable {
-  let pid: pid_t, element: AXUIElement, notification: String
+struct AXWatch: Hashable, Sendable {
+  let pid: pid_t
+  @AXReference var element: AXUIElement
+  let notification: String
 
   static func on(_ pid: pid_t, _ element: AXUIElement, _ notifications: [String]) -> [Self] {
     notifications.map { Self(pid: pid, element: element, notification: $0) }
@@ -11,7 +14,7 @@ struct AXWatch: Hashable {
 
 let treeChanges = AXWake.treeChanges
 
-/// One request owns the observer, its callback context and its single stream consumer.
+/// The owner must call invalidate() on the main actor at request or session teardown.
 @MainActor final class AXWake {
   nonisolated static let treeChanges: [String] = [
     kAXCreatedNotification, kAXUIElementDestroyedNotification,
@@ -49,7 +52,8 @@ let treeChanges = AXWake.treeChanges
   private let subscriptions = AXSubscriptions()
   private var workspaceTokens = [NSObjectProtocol](), workspacePID: pid_t?
   private var timer: Task<Void, Never>?
-  private var invalidated = false
+  private var waiting = false
+  private(set) var invalidated = false
   var onNotification: ((AXUIElement, String) -> Void)?
   var onActivation: ((NSRunningApplication) -> Void)?
   private(set) var revision: UInt64 = 0
@@ -70,33 +74,44 @@ let treeChanges = AXWake.treeChanges
 
 /// Mutate from one executor. Registration can involve IPC; callbacks always run on main.
 final class AXSubscriptions {
+  // AX does not retain refcon. Keep the weak context alive by observer identity instead:
+  // even a late callback can look it up without dereferencing a retired pointer.
+  private struct Context: Sendable {
+    weak var wake: AXWake?
+  }
+  private static let contexts = OSAllocatedUnfairLock(initialState: [ObjectIdentifier: Context]())
   private var observers = [pid_t: AXObserver]()
-  private var requested = Set<AXWatch>(), installed = Set<AXWatch>()
+  private var installed = Set<AXWatch>()
   var hasInstalledWatches: Bool { !installed.isEmpty }
 
-  private func observer(for pid: pid_t) -> AXObserver? {
+  deinit { invalidate() }
+
+  private func observer(for pid: pid_t, wake: AXWake) -> AXObserver? {
     if let existing = observers[pid] { return existing }
     var observer: AXObserver?
     let rc = AXObserverCreate(
       pid,
-      { _, element, notification, context in
-        guard let context else { return }
+      { observer, element, notification, _ in
+        let key = ObjectIdentifier(observer)
+        guard let wake = AXSubscriptions.contexts.withLock({ $0[key] })?.wake else { return }
+        let subject = AXReference(wrappedValue: element)
+        let name = notification as String
         MainActor.assumeIsolated {
-          let wake = Unmanaged<AXWake>.fromOpaque(context).takeUnretainedValue()
-          wake.onNotification?(element, notification as String)
+          wake.onNotification?(subject.wrappedValue, name)
           wake.signal()
         }
       }, &observer)
     guard rc == .success, let observer else { return nil }
+    let key = ObjectIdentifier(observer)
+    Self.contexts.withLock { $0[key] = Context(wake: wake) }
     CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
     observers[pid] = observer
     return observer
   }
 
-  @discardableResult func setWatches(_ watches: [AXWatch], wake: AXWake) -> Bool {
-    guard !Task.isCancelled || watches.isEmpty else { return false }
-    let desired = Set(watches)
-    if !desired.isEmpty && desired == requested && Set(observers.keys) == Set(desired.map(\.pid)) { return false }
+  func invalidate() { removeWatches(except: []) }
+
+  private func removeWatches(except desired: Set<AXWatch>) {
     for watch in installed.subtracting(desired) {
       if let observer = observers[watch.pid], kill(watch.pid, 0) == 0 || errno == EPERM {
         AXObserverRemoveNotification(observer, watch.element, watch.notification as CFString)
@@ -106,27 +121,29 @@ final class AXSubscriptions {
     let pids = Set(desired.map(\.pid))
     for (pid, observer) in observers where !pids.contains(pid) {
       CFRunLoopSourceInvalidate(AXObserverGetRunLoopSource(observer))
+      let key = ObjectIdentifier(observer)
+      Self.contexts.withLock { $0[key] = nil }
       observers.removeValue(forKey: pid)
     }
+  }
+
+  @discardableResult func setWatches(_ watches: [AXWatch], wake: AXWake) -> Bool {
+    let desired = Set(watches)
+    removeWatches(except: desired)
     var added = false
     var unavailable = Set<pid_t>()
-    requested.formIntersection(desired)
-    for watch in desired.subtracting(requested) where !unavailable.contains(watch.pid) {
-      guard let observer = observer(for: watch.pid) else {
+    for watch in desired.subtracting(installed) where !unavailable.contains(watch.pid) {
+      if Task.isCancelled { break }
+      guard let observer = observer(for: watch.pid, wake: wake) else {
         unavailable.insert(watch.pid)
         continue
       }
       let rc = AXObserverAddNotification(
-        observer, watch.element, watch.notification as CFString,
-        Unmanaged.passUnretained(wake).toOpaque())
-      if rc == .cannotComplete {
-        unavailable.insert(watch.pid)
-        continue
-      }
-      requested.insert(watch)
-      if rc == .success {
+        observer, watch.element, watch.notification as CFString, nil)
+      if rc == .cannotComplete { unavailable.insert(watch.pid) }
+      if rc == .success || rc == .notificationAlreadyRegistered {
         installed.insert(watch)
-        added = true
+        if rc == .success { added = true }
       }
     }
     return added
@@ -182,8 +199,11 @@ extension AXWake {
     until deadline: ContinuousClock.Instant
   ) async throws {
     try Task.checkCancellation()
+    guard !waiting else { throw RPCError(.invalidArgument, "An AX wait is already pending.") }
+    waiting = true
     var armed: ContinuousClock.Instant?
     defer {
+      waiting = false
       timer?.cancel()
       timer = nil
     }
@@ -234,11 +254,11 @@ extension AXWake {
 
   func invalidate() {
     guard !invalidated else { return }
-    setWatches([])
-    stopWatchingWorkspace()
+    invalidated = true
     onActivation = nil
     onNotification = nil
-    invalidated = true
+    subscriptions.invalidate()
+    stopWatchingWorkspace()
     timer?.cancel()
     continuation.finish()
   }

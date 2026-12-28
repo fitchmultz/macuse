@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import nodeTest from "node:test";
 import { historyRows } from "../../lib/focus-history.mjs";
 
@@ -158,3 +159,68 @@ nodeTest(
     assert.deepEqual(await collect(lines), [{ ...change, event: "unclassified" }]);
   },
 );
+
+nodeTest("focusHistory reaps a SIGTERM-ignoring child before settling", () => {
+  const focusHistoryUrl = new URL("../../lib/focus-history.mjs", import.meta.url).href;
+  const script = `
+    import assert from "node:assert/strict";
+    import { registerHooks } from "node:module";
+    import { EventEmitter } from "node:events";
+    import { PassThrough } from "node:stream";
+    let childState = { killed: [], exitCode: null, signalCode: null, closed: false };
+    const fakeChild = Object.assign(new EventEmitter(), {
+      pid: 12345,
+      stdout: new PassThrough(),
+      get exitCode() { return childState.exitCode; },
+      get signalCode() { return childState.signalCode; },
+      kill(sig = "SIGTERM") {
+        childState.killed.push(sig);
+        if (sig === "SIGKILL") {
+          queueMicrotask(() => {
+            childState.signalCode = "SIGKILL";
+            childState.closed = true;
+            this.stdout.end();
+            this.emit("close", null, "SIGKILL");
+          });
+        }
+        return true;
+      },
+    });
+    const fakeModuleUrl = "data:text/javascript," + encodeURIComponent(\`
+      export function spawn() { return globalThis.__macuseFakeChild; }
+    \`);
+    globalThis.__macuseFakeChild = fakeChild;
+    registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier === "node:child_process") {
+          return { url: fakeModuleUrl, shortCircuit: true };
+        }
+        return next(specifier, context);
+      },
+    });
+    const { focusHistory } = await import(${JSON.stringify(focusHistoryUrl)});
+    const controller = new AbortController();
+    fakeChild.stdout.write(JSON.stringify({
+      timestamp: "2026-03-18 10:28:32.847910-0700",
+      threadID: 12,
+      subsystem: "com.apple.SkyLight.processes",
+      category: "Focus",
+      eventMessage: ${JSON.stringify(policy)},
+    }) + "\\n");
+    const gen = focusHistory("1m", controller.signal);
+    const first = await gen.next();
+    assert.equal(first.done, false);
+    // An error while pid is defined must not prematurely settle reaping before close.
+    fakeChild.on("error", () => undefined);
+    fakeChild.emit("error", new Error("transient"));
+    await gen.return(undefined);
+    assert.equal(childState.closed, true, "child must be reaped before generator settles");
+    assert.deepEqual(childState.killed, ["SIGTERM", "SIGKILL"]);
+  `;
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    encoding: "utf8",
+    timeout: 8000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr !== "" ? result.stderr : result.stdout);
+});

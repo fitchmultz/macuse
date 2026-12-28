@@ -24,7 +24,8 @@ import {
   launchHelperSession as launchFixture,
 } from "./native-stream-fixture.mjs";
 const hooks = mockHelperBundle();
-const { NativeClient, NativeRpcError } = await import("../../lib/native-client.mjs");
+const { NativeClient, NativeRpcError, MAX_RPC_FRAME_BYTES } =
+  await import("../../lib/native-client.mjs");
 hooks.deregister();
 
 // Reuse the split-frame transport, with socket ownership and a fake daemon PID.
@@ -78,8 +79,12 @@ async function listeningDaemon(t) {
   const dir = await mkdtemp(join(tmpdir(), "mu-rpc-"));
   const bundle = { ...(await fixtureBundle()), appPath: join(dir, "MacuseHelper.app") };
   ensureHelperBundle.mock.mockImplementation(async () => bundle);
+  /** @type {Set<import("node:net").Socket>} */
+  const sockets = new Set();
   const server = createServer((socket) => {
-    socket.write(JSON.stringify({ hello: true, pid: 4242 }) + "\n");
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    socket.write(JSON.stringify({ hello: true, pid: 4242, buildTag: bundle.buildTag }) + "\n");
     createInterface({ input: socket }).on("line", (line) => {
       const request = /** @type {unknown} */ (JSON.parse(line));
       assert.ok(isObject(request) && typeof request.method === "string");
@@ -89,7 +94,10 @@ async function listeningDaemon(t) {
   });
   t.after(async () => {
     ensureHelperBundle.mock.restore();
-    server.close();
+    for (const socket of sockets) {
+      socket.destroy();
+    }
+    await server[Symbol.asyncDispose]();
     await rm(dir, { recursive: true, force: true });
   });
   server.listen(daemonSocketPath(bundle.appPath));
@@ -113,6 +121,194 @@ const waitInput = {
   condition: { kind: "window_title", text: "ready", matchMode: "exact" },
 };
 
+nodeTest("idle deadlines above Node's maximum are clamped for both inputs", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const limit = 2 ** 31 - 1;
+  t.mock.property(process, "env", { ...process.env, MACUSE_IDLE_TIMEOUT_MS: String(limit + 1) });
+  for (const options of [undefined, { idleTimeoutMs: limit + 1 }]) {
+    const client = new NativeClient(options);
+    t.after(() => client.stop());
+    await client.call("list");
+    t.mock.timers.tick(limit - 1);
+    await nextTurn();
+    assert.equal(client.status().running, true);
+    t.mock.timers.tick(1);
+    await nextTurn();
+    assert.equal(client.status().running, false);
+  }
+});
+
+nodeTest("invalid options and throwing getters preserve their pre-dispatch cause", async () => {
+  const client = new NativeClient({ promptOnFirstUse: true });
+  const failure = new Error("unreadable");
+  const params = {
+    get value() {
+      throw failure;
+    },
+  };
+  for (const method of ["list", "ping"]) {
+    await assert.rejects(client.call(method, params), {
+      name: "NativeRpcError",
+      details: { outcome: "not_dispatched" },
+      cause: failure,
+    });
+  }
+  await assert.rejects(client.call("ping", {}, { timeoutMs: -1 }), (error) => {
+    assert.ok(error instanceof NativeRpcError && error.cause instanceof RangeError);
+    assert.deepEqual(error.details, { outcome: "not_dispatched" });
+    return true;
+  });
+});
+
+for (const restart of [false, true]) {
+  nodeTest(
+    `${restart ? "restart" : "stop"} joins an abandoned startup before continuing`,
+    async (t) => {
+      const client = new NativeClient({ stdio: true });
+      /** @type {PromiseWithResolvers<void>} */
+      const gate = Promise.withResolvers();
+      sessions.bundleGate = gate.promise;
+      t.after(() => {
+        delete sessions.bundleGate;
+        gate.resolve();
+        return client.stop();
+      });
+      const call = assert.rejects(client.call("list"), { details: { outcome: "not_dispatched" } });
+      await nextTurn();
+      delete sessions.bundleGate;
+      const opened = sessions.opened;
+      const operation = restart ? client.reset({ restart }) : client.stop();
+      await call;
+      assert.equal(await Promise.race([operation, nextTurn("pending")]), "pending");
+      assert.equal(sessions.opened, opened);
+      gate.resolve();
+      await operation;
+      assert.equal(client.status().running, restart);
+    },
+  );
+}
+
+nodeTest("malformed daemon identities close once without dispatch", async (t) => {
+  const start = methods.length;
+  for (const fields of [
+    { appPath: "bad\0path" },
+    { appPath: 1 },
+    { pid: -1 },
+    { pid: 0 },
+    { pid: 1.5 },
+    { pid: 2 ** 53 },
+  ]) {
+    const client = await sharedClient();
+    t.after(() => client.stop());
+    const closed = sessions.closed;
+    launchHelperSession.mock.mockImplementationOnce(async (...args) => {
+      const session = await launchFixture(...args);
+      session.input.push(
+        `${JSON.stringify({ hello: true, pid: 123, buildTag: "fixture", ...fields })}\n`,
+      );
+      return { ...session, transport: "socket", sharedDaemon: true };
+    });
+    await assert.rejects(client.call("list"), {
+      details: { outcome: "not_dispatched", dispatched: false },
+    });
+    assert.equal(sessions.closed, closed + 1);
+    assert.equal(client.status().pid, undefined);
+  }
+  assert.equal(methods.length, start);
+});
+
+nodeTest("ping never replaces a valid helper PID with invalid data", async (t) => {
+  const client = await sharedClient();
+  t.after(() => client.stop());
+  await client.call("list");
+  const session = await launchHelperSession.mock.calls.at(-1)?.result;
+  assert.ok(session);
+  for (const pid of [-1, 0, 1.5, 2 ** 53]) {
+    const patch = t.mock.method(session.output, "write", (/** @type {string} */ line) => {
+      const request = /** @type {unknown} */ (JSON.parse(line));
+      assert.ok(isObject(request));
+      session.input.push(`${JSON.stringify({ id: request.id, ok: true, result: { pid } })}\n`);
+      return true;
+    });
+    await client.call("ping");
+    patch.mock.restore();
+    assert.equal(client.status().pid, 123);
+  }
+});
+
+nodeTest("a broken idle transport and async disposal each close exactly once", async (t) => {
+  const closed = sessions.closed;
+  {
+    const client = await sharedClient();
+    t.after(() => client.stop());
+    await client.call("list");
+    const session = await launchHelperSession.mock.calls.at(-1)?.result;
+    assert.ok(session);
+    session.input.push("invalid\n");
+    await nextTurn();
+    assert.equal(sessions.closed, closed + 1);
+  }
+  {
+    await using client = new NativeClient();
+    await client.call("list");
+  }
+  assert.equal(sessions.closed, closed + 2);
+});
+
+nodeTest(
+  "an oversized incoming frame closes transport and rejects every pending read",
+  async (t) => {
+    hold(t, "wait");
+    hold(t, "list");
+    await using client = await sharedClient();
+    const reads = ["wait", "list"].map((method) =>
+      assert.rejects(client.call(method), {
+        code: "unknown_outcome",
+        message: /maximum size/u,
+      }),
+    );
+    await nextTurn();
+    const session = await launchHelperSession.mock.calls.at(-1)?.result;
+    assert.ok(session);
+    const closed = sessions.closed;
+    const block = Buffer.alloc(1024 * 1024, 97);
+    for (let total = 0; total < MAX_RPC_FRAME_BYTES; total += block.length) {
+      session.input.emit("data", block);
+    }
+    assert.equal(client.status().running, true);
+    session.input.emit("data", Buffer.from("x"));
+    await Promise.all(reads);
+    assert.equal(sessions.closed, closed + 1);
+  },
+);
+
+nodeTest("cancel write and close failures do not hide a lost reply", async (t) => {
+  hold(t, "wait");
+  const client = await sharedClient();
+  t.after(() => client.stop());
+  const controller = new AbortController();
+  const failure = new Error("cancel failed");
+  const request = assert.rejects(client.call("wait", {}, { signal: controller.signal }), {
+    code: "unknown_outcome",
+    cause: failure,
+    details: { outcome: "unknown", dispatched: true },
+  });
+  await nextTurn();
+  const session = await launchHelperSession.mock.calls.at(-1)?.result;
+  assert.ok(session);
+  const close = session.close;
+  t.mock.method(session, "close", async () => {
+    await close();
+    throw new Error("close failed");
+  });
+  t.mock.method(session.output, "write", () => {
+    throw failure;
+  });
+  controller.abort();
+  await request;
+  assert.equal(client.status().running, false);
+});
+
 /** @param {string} appPath */
 async function openDaemon(appPath) {
   const socket = await connectDaemon(daemonSocketPath(appPath), new AbortController().signal);
@@ -125,8 +321,7 @@ nodeTest(
   async (t) => {
     await listeningDaemon(t);
     launchHelperSession.mock.mockImplementationOnce(openDaemon);
-    const client = await sharedClient();
-    t.after(() => client.stop());
+    await using client = await sharedClient();
     const first = client.call("list");
     const key = { type: "key", key: "a" };
     const params = { actions: [key], screenshotAfter: false };
@@ -340,8 +535,7 @@ nodeTest(
   "fresh restart waits for the listening daemon to exit before opening a replacement",
   async (t) => {
     await listeningDaemon(t);
-    const client = await sharedClient();
-    t.after(() => client.stop());
+    await using client = await sharedClient();
     const start = methods.length;
     const launches = launchHelperSession.mock.callCount();
     /** @type {PromiseWithResolvers<number>} */
@@ -367,8 +561,7 @@ nodeTest(
   "restart fails without relaunching if the original daemon cannot be terminated",
   async (t) => {
     await listeningDaemon(t);
-    const client = await sharedClient();
-    t.after(() => client.stop());
+    await using client = await sharedClient();
     const launches = launchHelperSession.mock.callCount();
     t.mock.timers.enable({ apis: ["Date"] });
     const kill = t.mock.method(process, "kill", () => {
@@ -391,10 +584,8 @@ nodeTest(
     await listeningDaemon(t);
     launchHelperSession.mock.mockImplementation(openDaemon);
     t.after(() => launchHelperSession.mock.restore());
-    const interactive = await sharedClient({ promptOnFirstUse: true });
-    const unattended = await sharedClient({ promptOnFirstUse: false });
-    t.after(() => interactive.stop());
-    t.after(() => unattended.stop());
+    await using interactive = await sharedClient({ promptOnFirstUse: true });
+    await using unattended = await sharedClient({ promptOnFirstUse: false });
     for (const method of ["list", "observe", "act", "wait", "record_start"]) {
       assert.deepEqual(await interactive.call(method), { promptOnFirstUse: true });
       assert.deepEqual(await unattended.call(method), { promptOnFirstUse: false });
@@ -420,11 +611,12 @@ nodeTest(
     ensureHelperBundle.mock.mockImplementation(async () => bundle);
     launchHelperSession.mock.mockImplementation(async () => {
       const session = await launchFixture(appPath, { promptOnFirstUse: false });
-      session.input.push(`${JSON.stringify({ hello: true, pid: 4242, appPath: canonical })}\n`);
+      session.input.push(
+        `${JSON.stringify({ hello: true, pid: 4242, appPath: canonical, buildTag: bundle.buildTag })}\n`,
+      );
       return { ...session, transport: "socket", sharedDaemon: true };
     });
-    const client = await sharedClient();
-    t.after(() => client.stop());
+    await using client = await sharedClient();
     const before = methods.length;
     await client.call("list");
     assert.deepEqual(methods.slice(before), ["list"]);
@@ -491,10 +683,10 @@ nodeTest(
       };
     });
     const abortClient = await sharedClient();
-    const pendingCall = abortClient.call("list");
+    const pendingCall = assert.rejects(abortClient.call("list"));
     await Promise.resolve();
     await abortClient.stop();
-    await assert.rejects(pendingCall);
+    await pendingCall;
     assert.equal(closedPending, 1);
   },
 );

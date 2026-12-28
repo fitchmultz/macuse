@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Darwin
+import os
 
 func processExists(_ pid: pid_t) -> Bool {
   pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)
@@ -37,9 +38,41 @@ func readAX(_ element: AXUIElement, _ key: String) throws -> CFTypeRef? {
   }
   return value
 }
+protocol AXObject: AnyObject {
+  static var axTypeID: CFTypeID { get }
+}
+
+extension AXUIElement: AXObject {
+  static var axTypeID: CFTypeID { AXUIElementGetTypeID() }
+}
+
+extension AXValue: AXObject {
+  static var axTypeID: CFTypeID { AXValueGetTypeID() }
+}
+
+// The Swift runtime accepts arbitrary CF objects in a conditional cast to an AX type.
+// Check the type ID before asking Swift for the corresponding reference.
+func checkedCF<T: AXObject>(_ raw: CFTypeRef?, as type: T.Type) -> T? {
+  guard let raw, CFGetTypeID(raw) == type.axTypeID else { return nil }
+  return raw as? T
+}
+
+func checkedAXElements(_ raw: CFTypeRef?) -> [AXUIElement]? {
+  guard let raw, CFGetTypeID(raw) == CFArrayGetTypeID(), let values = raw as? [CFTypeRef] else {
+    return nil
+  }
+  var elements = [AXUIElement]()
+  elements.reserveCapacity(values.count)
+  for value in values {
+    guard let element = checkedCF(value, as: AXUIElement.self) else { return nil }
+    elements.append(element)
+  }
+  return elements
+}
+
 private func readAXElements(_ el: AXUIElement, _ key: String) throws -> [AXUIElement] {
   guard let value = try readAX(el, key) else { return [] }
-  guard let children = value as? [AXUIElement] else {
+  guard let children = checkedAXElements(value) else {
     throw RPCError(.actionFailed, "\(key) did not contain elements.")
   }
   return children
@@ -48,21 +81,20 @@ func childrenAX(_ el: AXUIElement) throws -> [AXUIElement] {
   try readAXElements(el, kAXChildrenAttribute)
 }
 func axElement(_ element: AXUIElement, _ key: String) -> AXUIElement? {
-  guard let v = ax(element, key), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
-  return (v as! AXUIElement)
+  checkedCF(ax(element, key), as: AXUIElement.self)
 }
 func axFrame(_ element: AXUIElement) -> CGRect? {
   axFrame(check: {}) { ax(element, $0) }
 }
 func axFrame(check: () throws -> Void, read: (String) -> CFTypeRef?) rethrows -> CGRect? {
   try check()
-  guard let p = read(kAXPositionAttribute), CFGetTypeID(p) == AXValueGetTypeID() else { return nil }
+  guard let p = checkedCF(read(kAXPositionAttribute), as: AXValue.self) else { return nil }
   try check()
-  guard let s = read(kAXSizeAttribute), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
+  guard let s = checkedCF(read(kAXSizeAttribute), as: AXValue.self) else { return nil }
   var pos = CGPoint.zero
   var size = CGSize.zero
-  guard AXValueGetValue(p as! AXValue, .cgPoint, &pos),
-    AXValueGetValue(s as! AXValue, .cgSize, &size)
+  guard AXValueGetValue(p, .cgPoint, &pos), AXValueGetValue(s, .cgSize, &size),
+    pos.x.isFinite, pos.y.isFinite, size.width.isFinite, size.height.isFinite
   else { return nil }
   return CGRect(origin: pos, size: size)
 }
@@ -110,8 +142,7 @@ enum PermissionPrompt {
     trusted: () -> Bool = AXIsProcessTrusted,
     bundle: URL = Bundle.main.bundleURL,
     request: () -> Bool = {
-      AXIsProcessTrustedWithOptions(
-        [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+      AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
     }
   ) -> Bool {
     if trusted() { return true }
@@ -305,15 +336,19 @@ struct NativeApp {
   var localizedName: String? {
     if let name = running?.localizedName { return name }
     var bytes = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-    guard proc_name(processIdentifier, &bytes, UInt32(bytes.count)) > 0 else { return nil }
-    return bytes.withUnsafeBufferPointer { $0.baseAddress.flatMap(String.init(validatingUTF8:)) }
+    let length = Int(proc_name(processIdentifier, &bytes, UInt32(bytes.count)))
+    guard length > 0, length <= bytes.count else { return nil }
+    return String(bytes: bytes.prefix(length).prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), encoding: .utf8)
   }
 }
-struct NativeWindow {
-  let app: NativeApp, birth: String, el: AXUIElement, id: CGWindowID?, cg: CGEntry?
+struct NativeWindow: Sendable {
+  let app: NativeApp, birth: String
+  @AXReference var el: AXUIElement
+  let id: CGWindowID?, cg: CGEntry?
   let role: String?, title: String?, document: String?, frame: CGRect?
   let minimized: Bool, focused: Bool, main: Bool
-  let parentWindowId: CGWindowID?, parentEl: AXUIElement?
+  let parentWindowId: CGWindowID?
+  @OptionalAXReference var parentEl: AXUIElement?
   var subrole: String? = nil
   var fullScreen: Bool? = nil
   var displayId: UInt32? = nil
@@ -390,7 +425,13 @@ struct WindowHandles {
   }
 
   let pid: pid_t, birth: String
-  private(set) var elements = [CGWindowID: AXUIElement]()
+  fileprivate private(set) var refs = [CGWindowID: AXReference]()
+  var elements: [CGWindowID: AXUIElement] { refs.mapValues(\.wrappedValue) }
+
+  init(pid: pid_t, birth: String) {
+    self.pid = pid
+    self.birth = birth
+  }
 
   mutating func remember(_ window: NativeWindow) -> Bool {
     guard window.pid == pid, window.role == kAXWindowRole,
@@ -400,15 +441,15 @@ struct WindowHandles {
   }
 
   mutating func remember(_ el: AXUIElement, id: CGWindowID, birth: String) -> Bool {
-    guard self.birth == birth, elements[id] != el else { return false }
+    guard self.birth == birth, refs[id]?.wrappedValue != el else { return false }
     // A window can acquire a new WindowServer ID when moving between tab groups.
     forget(el)
-    elements[id] = el
+    refs[id] = AXReference(wrappedValue: el)
     return true
   }
 
   mutating func forget(_ element: AXUIElement) {
-    if let id = elements.first(where: { $0.value == element })?.key { elements[id] = nil }
+    if let id = refs.first(where: { $0.value.wrappedValue == element })?.key { refs[id] = nil }
   }
 
   func missing(
@@ -419,7 +460,7 @@ struct WindowHandles {
     let seen = Set(current.compactMap(\.id)), active = Set(current.map(\.el))
     return try entries.compactMap { entry in
       if case .parent(let id) = lookup, entry.id != id { return nil }
-      guard entry.pid == pid, !seen.contains(entry.id), let el = elements[entry.id], !active.contains(el)
+      guard entry.pid == pid, !seen.contains(entry.id), let el = refs[entry.id]?.wrappedValue, !active.contains(el)
       else { return nil }
       do {
         let (owner, id, role) = try identify(el)
@@ -433,123 +474,209 @@ struct WindowHandles {
   }
 }
 
-private final class RetainedWindows: @unchecked Sendable {
+final class RetainedWindows: Sendable {
   static let shared = RetainedWindows()
-  private let lock = NSLock()
-  private var processes = [pid_t: Process]()
+  private struct Entry: Sendable {
+    let process: Process
+    var handles: WindowHandles
+    var creations: CreationWatch?
+  }
+  private let processes = OSAllocatedUnfairLock(initialState: [pid_t: Entry]())
 
-  // Transfer only the callback's immutable CF references to the AX worker.
-  private struct Creation: @unchecked Sendable {
-    let observer: AXObserver, element: AXUIElement
+  private struct Registration: ~Copyable {
+    let observer: AXObserver
+    deinit { CFRunLoopSourceInvalidate(AXObserverGetRunLoopSource(observer)) }
   }
 
-  private final class Process {
-    let observer: AXObserver, exit: DispatchSourceProcess
-    var handles: WindowHandles
-    var watchingCreations = false
+  // Creation observation must already be live when targeted discovery takes
+  // its first inventory. A process may already have close watches from a list,
+  // so give the app subscription an independent, synchronously installed source.
+  private enum CreationWatch: Sendable {
+    case installing(ObjectIdentifier, DispatchGroup)
+    case active(CreationSource)
 
-    init?(pid: pid_t, birth: String) {
-      var observer: AXObserver?
-      guard AXObserverCreate(pid, { observer, el, name, _ in
-        if name as String == kAXWindowCreatedNotification {
-          let event = Creation(observer: observer, element: el)
-          Task {
-            await AXWorker.run { RetainedWindows.shared.created(event) }
-          }
-        } else if name as String == kAXUIElementDestroyedNotification {
-          RetainedWindows.shared.destroyed(observer, el)
-        }
-      }, &observer) == .success, let observer else { return nil }
-      self.observer = observer
-      handles = WindowHandles(pid: pid, birth: birth)
-      exit = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit)
+    var id: ObjectIdentifier {
+      switch self {
+      case .installing(let id, _): return id
+      case .active(let source): return source.id
+      }
+    }
+
+    func wait() {
+      if case .installing(_, let ready) = self { ready.wait() }
+    }
+  }
+
+  private actor CreationSource {
+    nonisolated let id: ObjectIdentifier
+    private let registration: Registration
+
+    init?(pid: pid_t, app: AXReference, publish: (ObjectIdentifier) -> Bool) {
+      var raw: AXObserver?
+      guard AXObserverCreate(pid, { observer, element, _, _ in
+        RetainedWindows.shared.created(ObjectIdentifier(observer), AXReference(wrappedValue: element))
+      }, &raw) == .success, let raw else { return nil }
+      let status = AXObserverAddNotification(raw, app.wrappedValue, kAXWindowCreatedNotification as CFString, nil)
+      guard status == .success || status == .notificationAlreadyRegistered else { return nil }
+      id = ObjectIdentifier(raw)
+      registration = Registration(observer: raw)
+      guard publish(id) else { return nil }
+      let source = AXObserverGetRunLoopSource(raw)
+      let loop = CFRunLoopGetMain()
+      CFRunLoopAddSource(loop, source, .commonModes)
+      guard CFRunLoopContainsSource(loop, source, .defaultMode) else { return nil }
+    }
+  }
+
+  // Close registrations are serialized off the main thread. Only the immutable
+  // observer identity is shared with the registry and the run-loop callback.
+  private actor Process {
+    nonisolated let executor = DispatchSerialQueue(label: "macuse.window-watch", qos: .utility)
+    nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
+    nonisolated let id: ObjectIdentifier
+    private struct Exit: ~Copyable {
+      let source: DispatchSourceProcess
+      deinit { source.cancel() }
+    }
+    private let exitWatch: Exit
+    private let registration: Registration
+
+    init?(pid: pid_t) {
+      var raw: AXObserver?
+      guard AXObserverCreate(pid, { observer, element, _, _ in
+        RetainedWindows.shared.destroyed(ObjectIdentifier(observer), AXReference(wrappedValue: element))
+      }, &raw) == .success, let raw else { return nil }
+      id = ObjectIdentifier(raw)
+      let exit = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit)
+      registration = Registration(observer: raw)
+      exitWatch = Exit(source: exit)
       exit.setEventHandler { [weak self] in
-        if let self { RetainedWindows.shared.exited(pid, self) }
+        if let self { RetainedWindows.shared.remove(pid, self) }
       }
       exit.activate()
-      CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+      CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(raw), .commonModes)
     }
 
-    deinit {
-      exit.cancel()
-      CFRunLoopSourceInvalidate(AXObserverGetRunLoopSource(observer))
-    }
-  }
-
-  private func exited(_ pid: pid_t, _ process: Process) {
-    lock.withLock {
-      if processes[pid] === process { processes[pid] = nil }
+    func watchClose(_ ref: AXReference) -> Bool {
+      let status = AXObserverAddNotification(
+        registration.observer, ref.wrappedValue, kAXUIElementDestroyedNotification as CFString, nil)
+      return status == .success || status == .notificationAlreadyRegistered
     }
   }
 
-  // Called with the registry lock held. Only an explicit app/window target
-  // subscribes to future creations; a general list just pins the windows it saw.
+  func invalidate() {
+    let old = processes.withLock { entries in
+      defer { entries.removeAll() }
+      return entries
+    }
+    withExtendedLifetime(old) {}
+  }
+
+  private func remove(_ pid: pid_t, _ process: Process) {
+    let old = processes.withLock { entries -> Entry? in
+      guard entries[pid]?.process === process else { return nil }
+      return entries.removeValue(forKey: pid)
+    }
+    withExtendedLifetime(old) {}
+  }
+
   private func process(_ pid: pid_t, birth: String) -> Process? {
-    if processes[pid]?.handles.birth != birth {
-      guard (try? processBirthToken(pid: pid)) == birth else { return nil }
-      processes[pid] = Process(pid: pid, birth: birth)
+    let existing = processes.withLock { $0[pid] }
+    if let existing, existing.handles.birth == birth { return existing.process }
+    guard (try? processBirthToken(pid: pid)) == birth, let candidate = Process(pid: pid),
+      (try? processBirthToken(pid: pid)) == birth else { return nil }
+    return withExtendedLifetime(existing) {
+      processes.withLock { entries in
+        if let current = entries[pid], current.handles.birth == birth { return current.process }
+        guard entries[pid]?.process.id == existing?.process.id else { return nil }
+        entries[pid] = Entry(process: candidate, handles: WindowHandles(pid: pid, birth: birth))
+        return candidate
+      }
     }
-    return processes[pid]
   }
 
   func watchCreations(_ app: AXUIElement, pid: pid_t, birth: String) {
-    let observer: AXObserver? = lock.withLock {
-      guard let process = process(pid, birth: birth), !process.watchingCreations else { return nil }
-      process.watchingCreations = true
-      return process.observer
+    if let current = processes.withLock({ $0[pid] }), current.handles.birth == birth,
+      let watch = current.creations {
+      watch.wait()
+      return
     }
-    guard let observer else { return }
-    let result = AXObserverAddNotification(observer, app, kAXWindowCreatedNotification as CFString, nil)
-    if result == .cannotComplete {
-      lock.withLock {
-        if processes[pid]?.observer === observer { processes[pid]?.watchingCreations = false }
+    guard let process = process(pid, birth: birth) else { return }
+    let ready = DispatchGroup()
+    ready.enter()
+    defer { ready.leave() }
+    // Publish the callback identity before enabling delivery. Concurrent
+    // discoveries join the winning registration outside the registry lock.
+    let source = CreationSource(pid: pid, app: AXReference(wrappedValue: app)) { id in
+      let installed = processes.withLock { entries -> CreationWatch? in
+        guard entries[pid]?.process === process else { return nil }
+        if let existing = entries[pid]?.creations { return existing }
+        let watch = CreationWatch.installing(id, ready)
+        entries[pid]?.creations = watch
+        return watch
+      }
+      if installed?.id == id { return true }
+      installed?.wait()
+      return false
+    }
+    processes.withLock { entries in
+      if case .installing(_, let group) = entries[pid]?.creations, group === ready {
+        entries[pid]?.creations = source.map(CreationWatch.active)
       }
     }
   }
 
-  private func created(_ event: Creation) {
-    // AXWindowCreated delivers the window itself. No enumeration, title, or
-    // content read; the WindowServer owner is checked when used, as for inventories.
-    let el = event.element
-    guard let pid = axPid(el), ax(el, kAXRoleAttribute) as? String == kAXWindowRole,
-      let id = axWindowId(for: el), let birth = try? processBirthToken(pid: pid)
-    else { return }
-    let added = lock.withLock {
-      guard let process = processes[pid], process.observer === event.observer else { return false }
-      return process.handles.remember(el, id: id, birth: birth)
-    }
-    if added { watchClose(event.observer, el) }
+  private func created(_ id: ObjectIdentifier, _ ref: AXReference) {
+    // Keep the sender alive through the asynchronous lookup. An observer address
+    // alone can be reused when an application exits and opens again.
+    guard let sender = processes.withLock({ entries in
+      entries.values.first { $0.creations?.id == id }?.process
+    }) else { return }
+    Task { await AXWorker.run { self.rememberCreation(sender, ref) } }
   }
 
-  private func destroyed(_ observer: AXObserver, _ element: AXUIElement) {
-    // A destroyed element supports CFEqual but no AX queries, including its PID.
-    lock.withLock {
-      guard let (pid, process) = processes.first(where: { $0.value.observer === observer }) else { return }
-      process.handles.forget(element)
-      if process.handles.elements.isEmpty && !process.watchingCreations { processes[pid] = nil }
+  private func rememberCreation(_ sender: Process, _ ref: AXReference) {
+    let el = ref.wrappedValue
+    guard let pid = axPid(el), ax(el, kAXRoleAttribute) as? String == kAXWindowRole,
+      let window = axWindowId(for: el), let birth = try? processBirthToken(pid: pid)
+    else { return }
+    let added = processes.withLock { entries in
+      entries[pid]?.process === sender
+        && entries[pid]?.handles.remember(ref.wrappedValue, id: window, birth: birth) == true
     }
+    if added { watchClose(sender, ref) }
+  }
+
+  private func destroyed(_ id: ObjectIdentifier, _ ref: AXReference) {
+    let old = processes.withLock { entries -> Entry? in
+      guard let pid = entries.first(where: { $0.value.process.id == id })?.key else { return nil }
+      entries[pid]?.handles.forget(ref.wrappedValue)
+      guard entries[pid]?.handles.refs.isEmpty == true, entries[pid]?.creations == nil
+      else { return nil }
+      return entries.removeValue(forKey: pid)
+    }
+    withExtendedLifetime(old) {}
   }
 
   func remember(_ window: NativeWindow) {
-    guard window.role == kAXWindowRole, window.parentEl == nil, window.cg != nil else { return }
-    let observer: AXObserver? = lock.withLock {
-      guard let process = process(window.pid, birth: window.birth), process.handles.remember(window)
-      else { return nil }
-      return process.observer
-    }
-    if let observer { watchClose(observer, window.el) }
+    guard window.role == kAXWindowRole, window.parentEl == nil, window.cg != nil,
+      let process = process(window.pid, birth: window.birth), processes.withLock({ entries in
+        entries[window.pid]?.process === process && entries[window.pid]?.handles.remember(window) == true
+      })
+    else { return }
+    watchClose(process, AXReference(wrappedValue: window.el))
   }
 
-  private func watchClose(_ observer: AXObserver, _ el: AXUIElement) {
-    let result = AXObserverAddNotification(
-      observer, el, kAXUIElementDestroyedNotification as CFString, nil)
-    if result != .success && result != .notificationAlreadyRegistered {
-      destroyed(observer, el)
+  private func watchClose(_ process: Process, _ ref: AXReference) {
+    Task {
+      if await !process.watchClose(ref) {
+        destroyed(process.id, ref)
+      }
     }
   }
 
   func handles(_ pid: pid_t) -> WindowHandles? {
-    lock.withLock { processes[pid]?.handles }
+    processes.withLock { $0[pid]?.handles }
   }
 
   func identify(_ el: AXUIElement, in handles: WindowHandles) throws -> (pid_t?, CGWindowID?, String?) {
@@ -561,9 +688,10 @@ private final class RetainedWindows: @unchecked Sendable {
       }
       return (axPid(el), lookup.id, role)
     } catch let error as RPCError where error.axError == .invalidUIElement {
-      lock.withLock {
-        if let process = processes[handles.pid], process.handles.birth == handles.birth {
-          process.handles.forget(el)
+      let ref = AXReference(wrappedValue: el)
+      processes.withLock { entries in
+        if entries[handles.pid]?.handles.birth == handles.birth {
+          entries[handles.pid]?.handles.forget(ref.wrappedValue)
         }
       }
       return (nil, nil, nil)
@@ -575,7 +703,8 @@ private final class RetainedWindows: @unchecked Sendable {
 /// target takes its geometry from the current lookup, not a prior observation.
 struct CaptureWindow {
   let id: CGWindowID, pid: pid_t, birth: String, frame: CGRect
-  let cg: CGEntry?, displayId: CGDirectDisplayID?, element: AXUIElement?
+  let cg: CGEntry?, displayId: CGDirectDisplayID?
+  @OptionalAXReference var element: AXUIElement?
 
   init(_ w: NativeWindow) throws {
     guard !w.minimized else {
@@ -590,7 +719,7 @@ struct CaptureWindow {
     self.frame = frame
     cg = w.cg
     displayId = w.visibility == .onScreen ? w.displayId : nil
-    element = w.el
+    _element = OptionalAXReference(wrappedValue: w.el)
   }
 
   init(_ entry: CGEntry, birth: String, displayId: CGDirectDisplayID) {
@@ -600,12 +729,13 @@ struct CaptureWindow {
     frame = entry.frame
     cg = entry
     self.displayId = displayId
-    element = nil
+    _element = OptionalAXReference(wrappedValue: nil)
   }
 }
 
 struct SurfaceOwner {
-  let pid: pid_t, birth: String, bundleId: String?, appName: String?, root: AXUIElement
+  let pid: pid_t, birth: String, bundleId: String?, appName: String?
+  @AXReference var root: AXUIElement
 }
 func extrasItems(under root: AXUIElement, check: () throws -> Void = Task.checkCancellation)
   throws -> [AXUIElement]
@@ -643,7 +773,7 @@ func shouldIgnoreUnfilteredSurfaceFailure(
     && isKnownAXInaccessibleSystemDaemon(bundleIdentifier: bundleIdentifier)
 }
 
-typealias WindowTitleMatch = (String?) -> Bool
+typealias WindowTitleMatch = @Sendable (String?) -> Bool
 
 // A title selects an initial window. Once pinned, edits and navigation may change it.
 func windowTitleSelector(_ target: Object) throws -> WindowTitleMatch? {
@@ -746,51 +876,40 @@ func scanNestedSurfaces(
 }
 
 /// Per-request inventory. AX work never runs while the inventory lock is held.
-final class Discovery {
-  private let lock = NSLock()
-  private var inventory: [CGEntry]?
-  private var applications: [NativeApp]?
-  private var activeDisplays: [ActiveDisplay]?
+final class Discovery: Sendable {
+  private let inventory: OSAllocatedUnfairLock<[CGEntry]?>
+  private let applications: OSAllocatedUnfairLock<[NativeApp]?>
+  private let activeDisplays: OSAllocatedUnfairLock<[ActiveDisplay]?>
   private let deadline: ContinuousClock.Instant?
 
   init(
     inventory: [CGEntry]? = nil, displays: [ActiveDisplay]? = nil, applications: [NativeApp]? = nil,
     deadline: ContinuousClock.Instant? = nil
   ) {
-    self.inventory = inventory
-    self.activeDisplays = displays
-    self.applications = applications
+    self.inventory = OSAllocatedUnfairLock(initialState: inventory)
+    self.activeDisplays = OSAllocatedUnfairLock(initialState: displays)
+    self.applications = OSAllocatedUnfairLock(initialState: applications)
     self.deadline = deadline
   }
 
-  var displays: [ActiveDisplay] {
-    lock.withLock {
-      if let activeDisplays { return activeDisplays }
-      let list = activeDisplayBounds()
-      activeDisplays = list
-      return list
+  private func cached<T: Sendable>(_ slot: OSAllocatedUnfairLock<T?>, load: () -> T) -> T {
+    if let value = slot.withLock({ $0 }) { return value }
+    let value = load()
+    return slot.withLock { current in
+      if let current { return current }
+      current = value
+      return value
     }
   }
-
-  var cg: [CGEntry] {
-    lock.withLock {
-      if let inventory { return inventory }
-      let entries = CGEntry.inventory()
-      inventory = entries
-      return entries
-    }
-  }
+  var displays: [ActiveDisplay] { cached(activeDisplays, load: activeDisplayBounds) }
+  var cg: [CGEntry] { cached(inventory) { CGEntry.inventory() } }
 
   var apps: [NativeApp] {
-    let entries = cg
-    return lock.withLock {
-      if let applications { return applications }
-      let visible = Set(entries.lazy.filter { $0.onScreen && $0.frame.isMeasurable }.map(\.pid))
-      let apps = NSWorkspace.shared.runningApplications.filter {
+    cached(applications) {
+      let visible = Set(cg.lazy.filter { $0.onScreen && $0.frame.isMeasurable }.map(\.pid))
+      return NSWorkspace.shared.runningApplications.filter {
         !$0.isTerminated && ($0.activationPolicy != .prohibited || visible.contains($0.processIdentifier))
       }.map(NativeApp.init)
-      applications = apps
-      return apps
     }
   }
   func appCandidate(_ app: NativeApp) -> Object {
@@ -855,7 +974,7 @@ final class Discovery {
     -> [Result<[NativeWindow], Error>]
   {
     let cancelled = AXWorker.cancellationCheck
-    func inventory(_ app: NativeApp) -> Result<[NativeWindow], Error> {
+    @Sendable func inventory(_ app: NativeApp) -> Result<[NativeWindow], Error> {
       Result {
         try windows(app, retained: includeOffSpace ? .listing : nil, targeted: targeted) {
           if cancelled() { throw CancellationError() }
@@ -865,17 +984,17 @@ final class Discovery {
     guard targets.count > 1 else { return targets.map(inventory) }
     let cgPids = Set(cg.map(\.pid))
     // A worker can finish in any order. Keep failures alongside their original PID.
-    let resultLock = NSLock()
-    var results = Array<Result<[NativeWindow], Error>>(repeating: .success([]), count: targets.count)
+    let results = OSAllocatedUnfairLock(initialState:
+      Array<Result<[NativeWindow], Error>>(repeating: .success([]), count: targets.count))
     DispatchQueue.concurrentPerform(iterations: targets.count) { i in
       let app = targets[i]
       if !targeted, app.running?.activationPolicy != .regular && !cgPids.contains(app.processIdentifier) {
         return
       }
       let result = inventory(app)
-      resultLock.withLock { results[i] = result }
+      results.withLock { $0[i] = result }
     }
-    return results
+    return results.withLock { $0 }
   }
 
   func windows(
@@ -903,7 +1022,7 @@ final class Discovery {
       try check()
       let (rc, raw) = axResult(el, key)
       if rc == .attributeUnsupported || rc == .noValue { return [] }
-      guard rc == .success, let items = raw as? [AXUIElement] else { return [] }
+      guard rc == .success, let items = checkedAXElements(raw) else { return [] }
       return items
     }
     // Reuse direct roles, but reread lists: AX can publish a sheet or child
@@ -950,8 +1069,9 @@ final class Discovery {
     }
 
     try check()
-    let appWindows = try readAXElements(a, kAXWindowsAttribute)
     if targeted { RetainedWindows.shared.watchCreations(a, pid: pid, birth: birth) }
+    try check()
+    let appWindows = try readAXElements(a, kAXWindowsAttribute)
     if let pinned {
       for el in appWindows where try lookup(el) == pinned.id {
         try addCandidate(el)
@@ -1144,7 +1264,7 @@ final class Discovery {
       for (el, entry) in missing {
         let cand = Candidate(el: el, role: kAXWindowRole, id: entry.id)
         let window = try makeWindow(cand, entry.id, entry, nil, focused)
-        guard RetainedWindows.shared.handles(pid)?.elements[entry.id] == el,
+        guard RetainedWindows.shared.handles(pid)?.refs[entry.id]?.wrappedValue == el,
           try processBirthToken(pid: pid) == birth else { continue }
         results.append(window)
       }
@@ -1233,33 +1353,36 @@ final class Discovery {
   func extrasOwners(_ p: Object) throws -> (owners: [SurfaceOwner], unavailable: [Object]) {
     let singleTarget = p["pid"] != nil || p["app"] != nil
     let targets = try singleTarget ? [resolveApp(p)] : apps
-    func probe(_ app: NativeApp) -> Result<SurfaceOwner?, Error> {
+    let cancelled = AXWorker.cancellationCheck
+    @Sendable func probe(_ app: NativeApp) -> Result<SurfaceOwner?, Error> {
       let pid = app.processIdentifier
       return Result {
+        if cancelled() { throw CancellationError() }
         guard let value = try readAX(appAX(pid), kAXExtrasMenuBarAttribute) else { return nil }
-        guard CFGetTypeID(value) == AXUIElementGetTypeID() else {
+        guard let root = checkedCF(value, as: AXUIElement.self) else {
           throw RPCError(.actionFailed, "Invalid AXExtrasMenuBar root.")
         }
         return try SurfaceOwner(
           pid: pid, birth: processBirthToken(pid: pid),
-          bundleId: app.bundleIdentifier, appName: app.localizedName, root: value as! AXUIElement)
+          bundleId: app.bundleIdentifier, appName: app.localizedName, root: root)
       }
     }
     let probed: [Result<SurfaceOwner?, Error>]
     if targets.count <= 1 {
       probed = targets.map(probe)
     } else {
-      let resultLock = NSLock()
-      var buffer = Array<Result<SurfaceOwner?, Error>>(repeating: .success(nil), count: targets.count)
+      let buffer = OSAllocatedUnfairLock(initialState:
+        Array<Result<SurfaceOwner?, Error>>(repeating: .success(nil), count: targets.count))
       DispatchQueue.concurrentPerform(iterations: targets.count) { i in
         let res = probe(targets[i])
-        resultLock.withLock { buffer[i] = res }
+        buffer.withLock { $0[i] = res }
       }
-      probed = buffer
+      probed = buffer.withLock { $0 }
     }
     var owners = [SurfaceOwner]()
     var unavailable = [Object]()
     for (app, result) in zip(targets, probed) {
+      try Task.checkCancellation()
       do {
         if let owner = try result.get() {
           owners.append(owner)

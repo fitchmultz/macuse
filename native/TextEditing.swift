@@ -7,7 +7,8 @@ private extension NSRange {
   // AX offsets count UTF-16 code units. Require both ends to be Swift Character
   // boundaries too, including for empty ranges and multi-scalar emoji.
   func coversWholeCharacters(in text: String) -> Bool {
-    upperBound <= text.utf16.count
+    location >= 0 && length >= 0 && location <= text.utf16.count
+      && length <= text.utf16.count - location
       && String.Index(utf16Offset: location, in: text).samePosition(in: text) != nil
       && String.Index(utf16Offset: upperBound, in: text).samePosition(in: text) != nil
   }

@@ -3,6 +3,8 @@ import {
   Text,
   replaceControlCharacters,
   stripTerminalSequences,
+  sliceByColumn,
+  visibleWidth,
   truncateToWidth,
   type Component,
 } from "@earendil-works/pi-tui";
@@ -70,10 +72,11 @@ export const clipInline = (value: string, maxWidth = 72): string =>
   truncateToWidth(sanitizeInlineText(value), maxWidth, "...");
 
 /** Sanitize and clip a quoted literal while preserving leading and trailing spaces. */
-export const clipLiteralInline = (value: string, maxWidth = 24): string =>
-  stripTerminalSequences(
-    truncateToWidth(replaceControlCharacters(stripTerminalSequences(value)), maxWidth, "..."),
-  );
+export const clipLiteralInline = (value: string, maxWidth = 24): string => {
+  const plain = replaceControlCharacters(stripTerminalSequences(value));
+  // truncateToWidth adds ANSI reset sequences that would leak into JSON-quoted labels.
+  return visibleWidth(plain) <= maxWidth ? plain : `${sliceByColumn(plain, 0, maxWidth - 3)}...`;
+};
 
 type Evidence = Record<string, unknown>;
 
@@ -314,7 +317,7 @@ export const rangeLabel = (range: Evidence | undefined): string | undefined => {
   return loc === undefined || len === undefined ? undefined : `${loc}..${loc + len}`;
 };
 
-const verification = (action: Evidence | undefined): string => {
+export const verification = (action: Evidence | undefined): string => {
   const verified = booleanField(action, "verified");
   if (verified === undefined) {
     return "";
@@ -396,7 +399,7 @@ export const dataActionLabel = (type: string, action: Evidence | undefined): str
     default:
       return type;
   }
-  return [type, detail, verification(action)].filter(Boolean).join(" ");
+  return [type, detail].filter(Boolean).join(" ");
 };
 
 const dragEndpoint = (action: Evidence, side: "from" | "to"): string => {

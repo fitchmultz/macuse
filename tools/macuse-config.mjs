@@ -1,26 +1,27 @@
 #!/usr/bin/env node
 import { randomUUID } from "node:crypto";
 import {
-  closeSync,
   linkSync,
   lstatSync,
-  mkdtempSync,
-  openSync,
   readFileSync,
   readlinkSync,
   realpathSync,
-  renameSync,
   rmSync,
   statSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { applyEdits, modify, parseTree } from "jsonc-parser";
-import writeFileAtomic from "write-file-atomic";
-import { ensureDir, REPO_ROOT, VERSION } from "./macuse-utils.mjs";
+import {
+  ensureDir,
+  REPO_ROOT,
+  VERSION,
+  withCleanup,
+  withSignals,
+  writeAtomic,
+} from "./macuse-utils.mjs";
 
 const supportedClients = new Set([
   "antigravity",
@@ -184,7 +185,8 @@ function lockOwnerIsDead(path) {
   try {
     const pid = Number(readFileSync(path, "utf8"));
     if (!Number.isInteger(pid) || pid <= 0 || pid > 2_147_483_647) {
-      return false;
+      // linkSync publishes only complete owner records, so malformed locks cannot be in progress.
+      return true;
     }
     process.kill(pid, 0);
     return false;
@@ -213,62 +215,40 @@ function publishLock(owner, path) {
   }
 }
 
-/** @param {string} path @param {number} deadline */
-async function reapLock(path, deadline) {
-  // Serialize stale-lock recovery. Another writer may have replaced the dead owner
-  // since the first check, so recheck after claiming the recovery lock.
-  const release = await acquireLock(`${path}.reap`, deadline);
-  try {
-    if (lockOwnerIsDead(path)) {
-      unlinkSync(path);
-    }
-  } finally {
-    release();
-  }
-}
-
-/** @param {string} path @param {number} deadline @returns {Promise<() => void>} */
-async function acquireLock(path, deadline) {
-  // Atomic writes alone lost 6 of 12 concurrent registrations; proper-lockfile hasn't been maintained since 2021.
+/**
+ * @param {string} path
+ * @param {{deadline: number, signal: AbortSignal}} options
+ * @param {() => Promise<void>} run
+ * @returns {Promise<void>}
+ */
+async function withLock(path, options, run) {
+  const { deadline, signal } = options;
   const owner = `${path}.${randomUUID()}`;
-  const fd = openSync(owner, "wx", 0o600);
-  try {
-    try {
-      writeFileSync(fd, `${process.pid}\n`);
-    } finally {
-      closeSync(fd);
-    }
-    let backoff = 5;
-    do {
-      if (publishLock(owner, path)) {
-        return () => unlinkSync(path);
-      }
-      if (lockOwnerIsDead(path)) {
-        await reapLock(path, deadline);
-      }
-      await delay(backoff);
-      backoff = Math.min(80, backoff * 2);
-    } while (performance.now() < deadline);
-    throw new Error(`Timed out waiting for config lock ${path}.`);
-  } finally {
-    unlinkSync(owner);
-  }
-}
-
-/** @param {string} path @param {string} content @param {number | undefined} mode */
-function writeAtomic(path, content, mode) {
-  // write-file-atomic@8 ignores short writes; verify its staged output before publishing.
-  const staging = mkdtempSync(resolve(dirname(path), ".macuse-config-"));
-  const stagedPath = resolve(staging, basename(path));
-  try {
-    writeFileAtomic.sync(stagedPath, content, { mode: mode ?? 0o600 });
-    if (statSync(stagedPath).size !== Buffer.byteLength(content)) {
-      throw new Error(`Short write while saving config ${path}.`);
-    }
-    renameSync(stagedPath, path);
-  } finally {
-    rmSync(staging, { recursive: true, force: true });
-  }
+  await withCleanup(
+    async () => {
+      writeFileSync(owner, `${process.pid}\n`, { flag: "wx", mode: 0o600 });
+      let backoff = 5;
+      do {
+        signal.throwIfAborted();
+        if (publishLock(owner, path)) {
+          await withCleanup(run, () => rmSync(path, { force: true }));
+          return;
+        }
+        if (lockOwnerIsDead(path)) {
+          // Recheck while serialized: another writer might have replaced the dead owner.
+          await withLock(`${path}.reap`, options, async () => {
+            if (lockOwnerIsDead(path)) {
+              rmSync(path, { force: true });
+            }
+          });
+        }
+        await delay(backoff, undefined, { signal });
+        backoff = Math.min(80, backoff * 2);
+      } while (performance.now() < deadline);
+      throw new Error(`Timed out waiting for config lock ${path}.`);
+    },
+    () => rmSync(owner, { force: true }),
+  );
 }
 
 /** @param {string} path */
@@ -295,16 +275,15 @@ async function writeJsonConfig(outPath, server) {
   const path = resolve(outPath);
   ensureDir(dirname(path));
   const target = configPath(path);
-  const release = await acquireLock(`${target}.lock`, performance.now() + 10_000);
-  try {
-    const info = statSync(target, { throwIfNoEntry: false });
-    const raw = info === undefined ? "" : readFileSync(target, "utf8");
-    const merged = mergeConfig(raw, target, server);
-    writeAtomic(target, merged, info?.mode);
-  } finally {
-    release();
-  }
-  return path;
+  return withSignals(async ({ signal }) => {
+    await withLock(`${target}.lock`, { deadline: performance.now() + 10_000, signal }, async () => {
+      const info = statSync(target, { throwIfNoEntry: false });
+      const raw = info === undefined ? "" : readFileSync(target, "utf8");
+      const merged = mergeConfig(raw, target, server);
+      writeAtomic(target, merged, 0o600);
+    });
+    return path;
+  });
 }
 
 /** @param {string} client @param {string} cwd @returns {ServerEntry} */
@@ -360,7 +339,9 @@ async function main() {
     entry: serverEntry,
     pretty: values.pretty === true,
   });
-  process.stdout.write(`${path}\n`);
+  if (path !== undefined) {
+    process.stdout.write(`${path}\n`);
+  }
 }
 
 try {
@@ -369,5 +350,5 @@ try {
   process.stderr.write(
     `macuse-config: ${error instanceof Error ? error.message : String(error)}\n`,
   );
-  process.exitCode = 1;
+  process.exitCode ??= 1;
 }

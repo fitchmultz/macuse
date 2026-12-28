@@ -4,93 +4,207 @@ import CryptoKit
 import Foundation
 import ImageIO
 
+private struct TestFailure: Error { let message: String }
+
+private func check(_ truth: @autoclosure () throws -> Bool, _ message: String) throws {
+  if try !truth() { throw TestFailure(message: message) }
+}
+
+private func requireString(_ object: Object, _ key: String, _ context: String = "") throws -> String {
+  guard let value = object[key] as? String else {
+    throw TestFailure(message: "Expected String for \(key)\(context.isEmpty ? "" : " in \(context)")")
+  }
+  return value
+}
+
+private func requireInt(_ object: Object, _ key: String, _ context: String = "") throws -> Int {
+  guard let value = object[key] as? Int else {
+    throw TestFailure(message: "Expected Int for \(key)\(context.isEmpty ? "" : " in \(context)")")
+  }
+  return value
+}
+
+private func requireCGFloat(_ object: Object, _ key: String, _ context: String = "") throws -> CGFloat {
+  guard let value = object[key] as? CGFloat else {
+    throw TestFailure(message: "Expected CGFloat for \(key)\(context.isEmpty ? "" : " in \(context)")")
+  }
+  return value
+}
+
+private func requireObjectArray(
+  _ object: Object, _ key: String, _ context: String = ""
+) throws -> [Object] {
+  guard let value = object[key] as? [Object] else {
+    throw TestFailure(
+      message: "Expected [Object] for \(key)\(context.isEmpty ? "" : " in \(context)")")
+  }
+  return value
+}
+
+private func requireRectMap(_ value: Any?, _ label: String) throws -> [String: CGFloat] {
+  guard let map = value as? [String: CGFloat] else {
+    throw TestFailure(message: "Expected [String: CGFloat] for \(label)")
+  }
+  return map
+}
+
+private func requireCGImage(_ context: CGContext, _ label: String) throws -> CGImage {
+  guard let image = context.makeImage() else {
+    throw TestFailure(message: "Failed to make CGImage for \(label)")
+  }
+  return image
+}
+
+private func requireCrop(_ image: CGImage, to rect: CGRect, _ label: String) throws -> CGImage {
+  guard let cropped = image.cropping(to: rect) else {
+    throw TestFailure(message: "Failed to crop CGImage for \(label)")
+  }
+  return cropped
+}
+
+private func requireMatch(_ match: OCRMatch?, _ label: String) throws -> OCRMatch {
+  guard let match else {
+    throw TestFailure(message: "Expected OCR match for \(label)")
+  }
+  return match
+}
+
 // Offline: compile with native/{Protocol,ScreenshotRaster}.swift. No capture or AX code is linked.
 @main struct ScreenshotRasterTests {
-  static func canvas(_ width: Int, _ height: Int) -> CGContext {
-    CGContext(
-      data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+  static func canvas(_ width: Int, _ height: Int) throws -> CGContext {
+    guard
+      let context = CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else {
+      throw TestFailure(message: "Failed to allocate CGContext(\(width)x\(height))")
+    }
+    return context
   }
 
-  static func decode(_ result: Object) -> CGImage {
-    let data = Data(base64Encoded: result["base64"] as! String)!
-    precondition(result["bytes"] as! Int == data.count)
-    precondition(
-      result["sha256"] as! String
-        == SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
-    let source = CGImageSourceCreateWithData(data as CFData, nil)!
-    let image = CGImageSourceCreateImageAtIndex(source, 0, nil)!
-    precondition(image.width == result["width"] as! Int && image.height == result["height"] as! Int)
+  static func decode(_ result: Object) throws -> CGImage {
+    let encoded = try requireString(result, "base64", "decode")
+    guard let data = Data(base64Encoded: encoded) else {
+      throw TestFailure(message: "Invalid base64 image payload")
+    }
+    try check(try requireInt(result, "bytes", "decode") == data.count, "Byte count mismatch")
+    try check(
+      try requireString(result, "sha256", "decode")
+        == SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
+      "SHA-256 mismatch")
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+      throw TestFailure(message: "Failed to create CGImageSource from image bytes")
+    }
+    guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+      throw TestFailure(message: "Failed to decode CGImage at index 0")
+    }
+    try check(
+      try image.width == requireInt(result, "width", "decode")
+        && image.height == requireInt(result, "height", "decode"),
+      "Decoded image dimensions mismatch")
     return image
   }
 
-  static func pixel(_ image: CGImage, x: Int, y: Int) -> [UInt8] {
-    let pixel = image.cropping(to: CGRect(x: x, y: y, width: 1, height: 1))!
-    let context = canvas(1, 1)
-    context.draw(pixel, in: CGRect(x: 0, y: 0, width: 1, height: 1))
-    return Array(
-      UnsafeBufferPointer(start: context.data!.assumingMemoryBound(to: UInt8.self), count: 4))
+  static func pixel(_ image: CGImage, x: Int, y: Int) throws -> [UInt8] {
+    let cropped = try requireCrop(image, to: CGRect(x: x, y: y, width: 1, height: 1), "pixel(\(x),\(y))")
+    var bytes = [UInt8](repeating: 0, count: 4)
+    let bytesPerRow = try bytes.withUnsafeMutableBytes { buffer -> Int in
+      guard let base = buffer.baseAddress,
+        let context = CGContext(
+          data: base, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+          space: CGColorSpaceCreateDeviceRGB(),
+          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+      else {
+        throw TestFailure(message: "Failed to allocate 1x1 pixel canvas")
+      }
+      context.draw(cropped, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+      return context.bytesPerRow
+    }
+    try check(bytesPerRow >= 4, "Pixel canvas bytesPerRow too small: \(bytesPerRow)")
+    return bytes
   }
 
   static func testDimensionLimits() async throws {
     let raster = ScreenshotRaster(
-      image: canvas(10_000, 10).makeImage()!,
+      image: try requireCGImage(try canvas(10_000, 10), "dimension limit source"),
       logicalRect: CGRect(x: 0, y: 0, width: 5000, height: 5))
     for (limit, width, height) in [(1, 1, 1), (9000, 9000, 9), (9_007_199_254_740_991, 10_000, 10)] {
       let p: Object = ["maxImageDimension": limit, "format": "png"]
       try p.validateImageLimits()
       let result = try await raster.result(p, crop: nil, maxDimension: limit, marks: nil)
-      let image = decode(result)
-      precondition(image.width == width && image.height == height)
-      precondition(result["logicalWidth"] as? CGFloat == 5000 && result["logicalHeight"] as? CGFloat == 5)
+      let image = try decode(result)
+      try check(image.width == width && image.height == height, "Unexpected size for limit \(limit)")
+      try check(
+        result["logicalWidth"] as? CGFloat == 5000 && result["logicalHeight"] as? CGFloat == 5,
+        "Logical dimensions changed under limit \(limit)")
     }
   }
 
   static func testSampling() async throws {
     // Unequal x/y sampling exposes accidental use of one pixel scale for both axes.
-    let context = canvas(400, 300)
+    let context = try canvas(400, 300)
     context.setFillColor(CGColor.white)
     context.fill(CGRect(x: 0, y: 0, width: 400, height: 300))
     context.setFillColor(CGColor.black)
     context.fill(CGRect(x: 360, y: 290, width: 40, height: 10))
     let raster = ScreenshotRaster(
-      image: context.makeImage()!, logicalRect: CGRect(x: 0, y: 0, width: 200, height: 100))
+      image: try requireCGImage(context, "sampling source"),
+      logicalRect: CGRect(x: 0, y: 0, width: 200, height: 100))
     let crop = CGRect(x: 180.25, y: -3.25, width: 50, height: 25.5)
     let png: Object = ["format": "png"]
     let result = try await raster.result(png, crop: crop, maxDimension: 1920, marks: nil)
-    let rect = result["cropRect"] as! [String: CGFloat]
-    precondition(rect["x"] == 180 && rect["y"] == 0 && rect["width"] == 20)
-    precondition(abs(rect["height"]! - 67.0 / 3) < 1e-10)
-    let image = decode(result)
-    precondition(image.width == 40 && image.height == 67)
-    precondition(pixel(image, x: 0, y: 0) == [0, 0, 0, 255])
-    precondition(pixel(image, x: 0, y: 10) == [255, 255, 255, 255])
+    let rect = try requireRectMap(result["cropRect"], "result.cropRect")
+    guard let rectHeight = rect["height"] else {
+      throw TestFailure(message: "Missing cropRect height")
+    }
+    try check(
+      rect["x"] == 180 && rect["y"] == 0 && rect["width"] == 20,
+      "Unexpected cropRect bounds: \(rect)")
+    try check(abs(rectHeight - 67.0 / 3) < 1e-10, "Unexpected cropRect height: \(rectHeight)")
+    let image = try decode(result)
+    try check(image.width == 40 && image.height == 67, "Unexpected cropped image dimensions")
+    try check(try pixel(image, x: 0, y: 0) == [0, 0, 0, 255], "Expected black top-left pixel")
+    try check(try pixel(image, x: 0, y: 10) == [255, 255, 255, 255], "Expected white interior pixel")
     let small = try await raster.result([:], crop: crop, maxDimension: 20, marks: nil)
-    let thumbnail = decode(small)
-    precondition(
-      thumbnail.width == 12 && thumbnail.height == 20
-        && small["mimeType"] as! String == "image/jpeg")
-    precondition(small["cropRect"] as! [String: CGFloat] == rect)
+    let thumbnail = try decode(small)
+    let smallMimeType = try requireString(small, "mimeType", "small")
+    try check(
+      thumbnail.width == 12 && thumbnail.height == 20 && smallMimeType == "image/jpeg",
+      "Unexpected thumbnail size or MIME type")
+    try check(
+      try requireRectMap(small["cropRect"], "small.cropRect") == rect,
+      "Thumbnail cropRect diverged")
     // The source rectangle passed to SCK must describe exactly the pixels software would sample.
     let source = try ScreenshotCrop(
       crop, in: raster.logicalRect, pixelSize: CGSize(width: 400, height: 300))
-    precondition(source.pixels == CGRect(x: 360, y: 0, width: 40, height: 67))
-    precondition(source.logicalRect.json as! [String: CGFloat] == rect)
-    precondition(screenshotSize(source.pixels.size, maxDimension: 20) == CGSize(width: 12, height: 20))
+    try check(source.pixels == CGRect(x: 360, y: 0, width: 40, height: 67), "Unexpected SCK source pixels")
+    try check(
+      try requireRectMap(source.logicalRect.json, "source.logicalRect") == rect,
+      "SCK logical rect diverged")
+    try check(
+      screenshotSize(source.pixels.size, maxDimension: 20) == CGSize(width: 12, height: 20),
+      "Unexpected thumbnail resize calculation")
     let captured = ScreenshotRaster(
-      image: raster.image.cropping(to: source.pixels)!, logicalRect: source.logicalRect,
+      image: try requireCrop(raster.image, to: source.pixels, "sck source crop"),
+      logicalRect: source.logicalRect,
       requestedCrop: source.logicalRect)
     let fast = try await captured.result(
       png, crop: captured.requestedCrop, maxDimension: 1920, marks: nil)
-    precondition(fast["cropRect"] as! [String: CGFloat] == rect)
-    precondition(fast["sha256"] as! String == result["sha256"] as! String)
+    try check(
+      try requireRectMap(fast["cropRect"], "fast.cropRect") == rect,
+      "Pre-cropped cropRect diverged")
+    try check(
+      try requireString(fast, "sha256", "fast") == requireString(result, "sha256", "result"),
+      "Pre-cropped output bytes differed from software crop")
     for x in [200, 201] {
       do {
         _ = try await raster.result(
           png, crop: CGRect(x: x, y: 10, width: 5, height: 5), maxDimension: 100, marks: nil)
-        preconditionFailure("An empty intersection returned a screenshot.")
+        throw TestFailure(message: "An empty intersection returned a screenshot.")
       } catch let error as RPCError {
-        precondition(error.code == .captureUnavailable)
+        try check(
+          error.code == .captureUnavailable,
+          "Expected captureUnavailable, got \(error.code)")
       }
     }
   }
@@ -119,20 +233,22 @@ import ImageIO
     ])
     let target = OCRQuery(text: "Card", sameRowAs: "Staging", sameColumnAs: "Queue")
     let match = try page.uniqueMatch(target)
-    precondition(match?.frame == card.frame, "Even one point of positive overlap counts on each axis.")
+    try check(match?.frame == card.frame, "Even one point of positive overlap counts on each axis.")
     let touched = try page.matches(OCRQuery(text: "Touch", sameRowAs: "Staging", sameColumnAs: "Queue"))
-    precondition(touched?.isEmpty == true, "Edge contact must not count as overlap.")
+    try check(touched?.isEmpty == true, "Edge contact must not count as overlap.")
     let moved = try page.uniqueMatch(OCRQuery(text: "Card", sameRowAs: "Staging", sameColumnAs: "Ready"))
-    precondition(moved?.frame.minX == 250 && moved?.frame.minY == 100)
+    try check(moved?.frame.minX == 250 && moved?.frame.minY == 100, "Moved card mismatch")
     for query in [
       OCRQuery(text: "Card", sameRowAs: "Staging"), OCRQuery(text: "Card", sameColumnAs: "Queue"),
     ] {
       let hits = try page.matches(query)
-      precondition(hits?.count == 2)
+      try check(hits?.count == 2, "Expected 2 hits for single-axis query")
       do {
         _ = try page.uniqueMatch(query)
-        preconditionFailure("One axis did not uniquely identify a card.")
-      } catch let error as RPCError { precondition(error.code == .ambiguousTarget) }
+        throw TestFailure(message: "One axis did not uniquely identify a card.")
+      } catch let error as RPCError {
+        try check(error.code == .ambiguousTarget, "Expected ambiguousTarget, got \(error.code)")
+      }
     }
     for query in [
       OCRQuery(text: "Card", sameRowAs: "staging"),
@@ -140,20 +256,22 @@ import ImageIO
       OCRQuery(text: "Missing", mode: .contains, sameRowAs: "Staging", sameColumnAs: "ead"),
     ] {
       let hits = try page.matches(query)
-      precondition(hits == nil, "Anchor matching must be exact, regardless of target mode.")
+      try check(hits == nil, "Anchor matching must be exact, regardless of target mode.")
     }
     for query in [
       OCRQuery(text: "Missing", sameRowAs: "Card"), OCRQuery(text: "Queue", sameColumnAs: "Card"),
     ] {
       do {
         _ = try page.matches(query)
-        preconditionFailure("An ambiguous anchor must not prove presence or absence.")
-      } catch let error as RPCError { precondition(error.code == .ambiguousTarget) }
+        throw TestFailure(message: "An ambiguous anchor must not prove presence or absence.")
+      } catch let error as RPCError {
+        try check(error.code == .ambiguousTarget, "Expected ambiguousTarget, got \(error.code)")
+      }
     }
   }
 
   static func testOCRMatching() async throws {
-    let context = canvas(840, 650)
+    let context = try canvas(840, 650)
     context.setFillColor(CGColor.white)
     context.fill(CGRect(x: 0, y: 0, width: 840, height: 650))
     draw("Launch Review Archive", in: context, x: 40, y: 570)
@@ -163,76 +281,116 @@ import ImageIO
     draw("Keep", in: context, x: 150, y: 170)
     draw("Banana", in: context, x: 40, y: 70)
     let raster = ScreenshotRaster(
-      image: context.makeImage()!, logicalRect: CGRect(x: 100, y: 200, width: 420, height: 325))
+      image: try requireCGImage(context, "OCR matching source"),
+      logicalRect: CGRect(x: 100, y: 200, width: 420, height: 325))
 
     let page = try await raster.ocrPage(retainingImage: true)
     let labels = OCRPage(lines: page.lines)
-    let line = try page.uniqueMatch(OCRQuery(text: "Launch Review Archive"))!
+    let line = try requireMatch(
+      try page.uniqueMatch(OCRQuery(text: "Launch Review Archive")), "Launch Review Archive")
     let json = line.json
-    precondition(json["text"] as? String == "Launch Review Archive" && json["confidence"] is Float)
-    precondition(json["frame"] as! [String: CGFloat] == line.frame.json as! [String: CGFloat])
-    precondition(json["center"] as! [String: CGFloat] == ["x": line.frame.midX, "y": line.frame.midY])
-    precondition((115...125).contains(line.frame.minX) && (228...238).contains(line.frame.midY))
+    try check(
+      json["text"] as? String == "Launch Review Archive" && json["confidence"] is Float,
+      "Unexpected OCR JSON fields")
+    try check(
+      try requireRectMap(json["frame"], "line.frame")
+        == requireRectMap(line.frame.json, "line.frame.json"),
+      "OCR JSON frame mismatch")
+    try check(
+      try requireRectMap(json["center"], "line.center")
+        == ["x": line.frame.midX, "y": line.frame.midY],
+      "OCR JSON center mismatch")
+    try check(
+      (115...125).contains(line.frame.minX) && (228...238).contains(line.frame.midY),
+      "OCR line bounds outside expected range: \(line.frame)")
     // Subword matches must hit the first and last words, never "Review" in the middle.
-    let launch = try labels.uniqueMatch(OCRQuery(text: "Laun", mode: .prefix))!
-    let archive = try labels.uniqueMatch(OCRQuery(text: "chive", mode: .contains))!
-    precondition(launch.text == "Launch Review Archive" && archive.text == "Launch Review Archive")
-    precondition((120...180).contains(launch.frame.midX) && (245...310).contains(archive.frame.midX))
-    precondition((228...238).contains(launch.frame.midY) && (228...238).contains(archive.frame.midY))
+    let launch = try requireMatch(
+      try labels.uniqueMatch(OCRQuery(text: "Laun", mode: .prefix)), "Laun prefix")
+    let archive = try requireMatch(
+      try labels.uniqueMatch(OCRQuery(text: "chive", mode: .contains)), "chive contains")
+    try check(
+      launch.text == "Launch Review Archive" && archive.text == "Launch Review Archive",
+      "Subword match returned unexpected line text")
+    try check(
+      (120...180).contains(launch.frame.midX) && (245...310).contains(archive.frame.midX),
+      "Subword match X bounds mismatch")
+    try check(
+      (228...238).contains(launch.frame.midY) && (228...238).contains(archive.frame.midY),
+      "Subword match Y bounds mismatch")
     for (text, mode) in [
       ("Launch", TextMatchMode.exact), ("Archive", .prefix), ("launch", .contains),
       ("Missing", .exact),
     ] {
       let match = try page.uniqueMatch(OCRQuery(text: text, mode: mode))
-      precondition(match == nil)
+      try check(match == nil, "Unexpected match for \(text) (\(mode))")
     }
     let repeated = try page.uniqueMatch(OCRQuery(text: "Save Save"))
-    precondition(repeated != nil, "The repeated words must be recognized as a single line.")
-    let second = try page.uniqueMatch(OCRQuery(text: "Save", mode: .contains, sameColumnAs: "Keep"))
-    precondition(second?.text == "Save Save" && (175...210).contains(second!.frame.midX))
+    try check(repeated != nil, "The repeated words must be recognized as a single line.")
+    let second = try requireMatch(
+      try page.uniqueMatch(OCRQuery(text: "Save", mode: .contains, sameColumnAs: "Keep")),
+      "Save sameColumnAs Keep")
+    try check(
+      second.text == "Save Save" && (175...210).contains(second.frame.midX),
+      "Column-scoped Save match unexpected: \(second.frame)")
     for (text, mode) in [("Window Sample", TextMatchMode.exact), ("Save", .contains), ("ana", .contains)] {
       let query = OCRQuery(text: text, mode: mode)
       let hits = try page.matches(query)
-      precondition(hits?.count == 2, "Count both occurrences of \(text), even when they overlap.")
+      try check(hits?.count == 2, "Count both occurrences of \(text), even when they overlap.")
       do {
         _ = try page.uniqueMatch(query)
-        preconditionFailure("A duplicate label was not rejected.")
+        throw TestFailure(message: "A duplicate label was not rejected.")
       } catch let error as RPCError {
-        precondition(error.code == .ambiguousTarget)
+        try check(error.code == .ambiguousTarget, "Expected ambiguousTarget, got \(error.code)")
       }
     }
     // A thumbnail cannot be recognized at this size. Reuse the probe's original lines and bounds.
     let thumbnail = try await page.result(["maxImageDimension": 32, "ocr": true])
-    precondition(decode(thumbnail).width == 32)
-    let lines = thumbnail["ocr"] as! [Object]
-    let exported = lines.first { $0["text"] as? String == line.text }!
-    precondition(exported["frame"] as! [String: CGFloat] == line.frame.json as! [String: CGFloat])
+    try check(try decode(thumbnail).width == 32, "Thumbnail width was not 32")
+    let lines = try requireObjectArray(thumbnail, "ocr", "thumbnail")
+    guard let exported = lines.first(where: { $0["text"] as? String == line.text }) else {
+      throw TestFailure(message: "Thumbnail OCR missing expected line \(line.text)")
+    }
+    try check(
+      try requireRectMap(exported["frame"], "exported.frame")
+        == requireRectMap(line.frame.json, "line.frame.json"),
+      "Thumbnail OCR frame diverged")
     let imageOnly = try await page.result(["maxImageDimension": 32])
-    precondition(imageOnly["ocr"] == nil && imageOnly["sha256"] as! String == thumbnail["sha256"] as! String)
+    let imageOnlyHash = try requireString(imageOnly, "sha256", "imageOnly")
+    let thumbnailHash = try requireString(thumbnail, "sha256", "thumbnail")
+    try check(
+      imageOnly["ocr"] == nil && imageOnlyHash == thumbnailHash,
+      "Image-only result differed from thumbnail with OCR")
     for option: Object in [["screenshot": true], ["saveImagePath": "out.jpg"]] {
       var request = option
       request["ocr"] = "text"
       request["maxImageDimension"] = 32
       let requested = try await page.result(request)
-      precondition(requested["sha256"] as! String == thumbnail["sha256"] as! String)
-      precondition(CFEqual(requested["ocr"] as! CFArray, lines as CFArray))
+      try check(
+        try requireString(requested, "sha256", "requested")
+          == requireString(thumbnail, "sha256", "thumbnail"),
+        "Requested OCR thumbnail bytes differed")
+      let requestedLines = try requireObjectArray(requested, "ocr", "requested")
+      try check(
+        CFEqual(requestedLines as CFArray, lines as CFArray),
+        "Requested OCR lines differed from thumbnail OCR")
     }
   }
 
   static func testMarksAndOCR() async throws {
-    let context = canvas(760, 480)
+    let context = try canvas(760, 480)
     context.setFillColor(CGColor.white)
     context.fill(CGRect(x: 0, y: 0, width: 760, height: 480))
     draw("Outside Crop", in: context, x: 40, y: 400)
     draw("Window Sample", in: context, x: 230, y: 210)
     let raster = ScreenshotRaster(
-      image: context.makeImage()!, logicalRect: CGRect(x: 0, y: 0, width: 380, height: 240))
+      image: try requireCGImage(context, "marks source"),
+      logicalRect: CGRect(x: 0, y: 0, width: 380, height: 240))
     let crop = CGRect(x: 100, y: 100, width: 210, height: 100)
     let options: Object = ["screenshotFormat": "png", "ocr": true]
     let clean = try await raster.result(options, crop: crop, maxDimension: 315, marks: nil)
     let textOnly = try await raster.result(
       ["ocr": "text", "screenshot": false], crop: crop, maxDimension: 315, marks: nil)
-    precondition(Set(textOnly.keys) == ["ocr"])
+    try check(Set(textOnly.keys) == ["ocr"], "Text-only response returned unexpected keys")
     let anchor = CGRect(x: 110, y: 120, width: 36, height: 20)
     let marks = [
       ScreenshotMark(ref: "e1234", frame: anchor),
@@ -243,50 +401,84 @@ import ImageIO
     let marked = try await raster.result(
       ["screenshotFormat": "png", "ocr": "text", "annotate": true],
       crop: crop, maxDimension: 315, marks: marks)
-    precondition(marked["marksDrawn"] as! Int == 1 && marked["marksOmitted"] as! Int == 3)
-    precondition(clean["marksDrawn"] == nil && clean["marksOmitted"] == nil)
-    let cleanImage = decode(clean)
-    let markedImage = decode(marked)
-    precondition(cleanImage.width == 315 && cleanImage.height == 150)
-    precondition(pixel(cleanImage, x: 16, y: 28) == [255, 255, 255, 255])
-    precondition(pixel(markedImage, x: 16, y: 28) == [0, 0, 0, 255])
+    try check(
+      try requireInt(marked, "marksDrawn", "marked") == 1
+        && requireInt(marked, "marksOmitted", "marked") == 3,
+      "Unexpected marked badge counts")
+    try check(clean["marksDrawn"] == nil && clean["marksOmitted"] == nil, "Clean image reported mark counts")
+    let cleanImage = try decode(clean)
+    let markedImage = try decode(marked)
+    try check(cleanImage.width == 315 && cleanImage.height == 150, "Unexpected clean dimensions")
+    try check(try pixel(cleanImage, x: 16, y: 28) == [255, 255, 255, 255], "Clean pixel not white")
+    try check(try pixel(markedImage, x: 16, y: 28) == [0, 0, 0, 255], "Marked badge pixel not black")
     let fused = try await raster.result(
       ["format": "png"], crop: crop, maxDimension: 315, marks: marks)
-    precondition(fused["sha256"] as! String == marked["sha256"] as! String)
-    precondition(fused["marksDrawn"] as! Int == 1 && fused["marksOmitted"] as! Int == 3)
-    precondition(fused["ocr"] == nil && marked["mimeType"] as? String == "image/png")
+    try check(
+      try requireString(fused, "sha256", "fused") == requireString(marked, "sha256", "marked"),
+      "Fused annotated bytes differed")
+    try check(
+      try requireInt(fused, "marksDrawn", "fused") == 1
+        && requireInt(fused, "marksOmitted", "fused") == 3,
+      "Fused mark counts mismatch")
+    try check(
+      fused["ocr"] == nil && marked["mimeType"] as? String == "image/png",
+      "Fused OCR or MIME type mismatch")
     let firstOnly = try await raster.result(
       ["format": "png"], crop: crop, maxDimension: 315, marks: [marks[0]])
-    precondition(firstOnly["sha256"] as! String == fused["sha256"] as! String)
+    try check(
+      try requireString(firstOnly, "sha256", "firstOnly")
+        == requireString(fused, "sha256", "fused"),
+      "Colliding marks affected output bytes")
     for result in [clean, marked, textOnly] {
-      let ocr = result["ocr"] as! [Object]
-      precondition(ocr.count == 1 && ocr[0]["text"] as? String == "Window Sample")
-      precondition(ocr[0]["confidence"] is Float)
-      let frame = ocr[0]["frame"] as! [String: CGFloat]
-      let center = ocr[0]["center"] as! [String: CGFloat]
-      precondition((110...120).contains(frame["x"]!) && (116...126).contains(frame["y"]!))
-      precondition(
-        center["x"] == frame["x"]! + frame["width"]! / 2
-          && center["y"] == frame["y"]! + frame["height"]! / 2)
+      let ocr = try requireObjectArray(result, "ocr", "marks")
+      try check(
+        ocr.count == 1 && ocr[0]["text"] as? String == "Window Sample",
+        "Unexpected OCR output in marked comparison")
+      try check(ocr[0]["confidence"] is Float, "Missing OCR confidence float")
+      let frame = try requireRectMap(ocr[0]["frame"], "ocr.frame")
+      let center = try requireRectMap(ocr[0]["center"], "ocr.center")
+      let fx = try requireCGFloat(ocr[0]["frame"] as? Object ?? [:], "x", "ocr.frame")
+      let fy = try requireCGFloat(ocr[0]["frame"] as? Object ?? [:], "y", "ocr.frame")
+      let fw = try requireCGFloat(ocr[0]["frame"] as? Object ?? [:], "width", "ocr.frame")
+      let fh = try requireCGFloat(ocr[0]["frame"] as? Object ?? [:], "height", "ocr.frame")
+      try check(frame.count == 4, "Unexpected frame dictionary keys")
+      try check((110...120).contains(fx) && (116...126).contains(fy), "OCR frame origin out of range")
+      try check(
+        center["x"] == fx + fw / 2 && center["y"] == fy + fh / 2,
+        "OCR center did not match frame midpoint")
     }
     let control = CGRect(x: 110, y: 116, width: 145, height: 28)
     let label = [ScreenshotMark(ref: "e1234", frame: control)]
     let png: Object = ["format": "png"]
     let tight = try await raster.result(png, crop: control, maxDimension: 315, marks: label)
     let unmarked = try await raster.result(png, crop: control, maxDimension: 315, marks: nil)
-    precondition(
-      tight["marksDrawn"] as! Int == 0 && tight["marksOmitted"] as! Int == 1,
+    try check(
+      try requireInt(tight, "marksDrawn", "tight") == 0
+        && requireInt(tight, "marksOmitted", "tight") == 1,
       "A control filling the crop must not be covered by its badge.")
-    precondition(tight["base64"] as! String == unmarked["base64"] as! String)
+    try check(
+      try requireString(tight, "base64", "tight") == requireString(unmarked, "base64", "unmarked"),
+      "Tight crop unexpectedly modified image bytes")
     let roomBelow = CGRect(x: 110, y: 116, width: 145, height: 50)
     let below = try await raster.result(png, crop: roomBelow, maxDimension: 315, marks: label)
-    precondition(below["marksDrawn"] as! Int == 1 && below["marksOmitted"] as! Int == 0)
-    precondition(pixel(decode(below), x: 1, y: 57) == [0, 0, 0, 255])
+    try check(
+      try requireInt(below, "marksDrawn", "below") == 1
+        && requireInt(below, "marksOmitted", "below") == 0,
+      "Expected badge drawn below control")
+    try check(
+      try pixel(try decode(below), x: 1, y: 57) == [0, 0, 0, 255],
+      "Expected black badge pixel below control")
     let plain = try await raster.result(["format": "png"], crop: nil, maxDimension: 1920, marks: nil)
     let empty = try await raster.result(["format": "png"], crop: nil, maxDimension: 1920, marks: [])
-    precondition(
-      empty["cropRect"] == nil && plain["sha256"] as! String == empty["sha256"] as! String)
-    precondition(empty["marksDrawn"] as! Int == 0 && empty["marksOmitted"] as! Int == 0)
+    let plainHash = try requireString(plain, "sha256", "plain")
+    let emptyHash = try requireString(empty, "sha256", "empty")
+    try check(
+      empty["cropRect"] == nil && plainHash == emptyHash,
+      "Empty marks array changed output")
+    try check(
+      try requireInt(empty, "marksDrawn", "empty") == 0
+        && requireInt(empty, "marksOmitted", "empty") == 0,
+      "Empty marks array reported non-zero counts")
   }
 
   static func main() async throws {
