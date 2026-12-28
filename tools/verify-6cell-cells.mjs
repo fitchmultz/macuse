@@ -127,6 +127,7 @@ function stagePlugin() {
   const stage = join(scratch, "package");
   for (const path of [
     "package.json",
+    "tsconfig.json",
     "roam",
     "lib",
     "dist",
@@ -159,10 +160,7 @@ function stagePlugin() {
   });
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   const findings = records(JSON.parse(result.stdout));
-  assert.deepEqual(
-    findings.filter(({ level }) => level === "error"),
-    [],
-  );
+  assert.deepEqual(findings, []);
   // chord.plugins declares roam/ relative to the package. The package is the
   // plugin root so that Chord can also bundle its sibling lib/durable/core.mjs.
   return { plugin: stage, findings };

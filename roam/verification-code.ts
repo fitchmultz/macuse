@@ -1,0 +1,89 @@
+import {
+  type Context,
+  NO_THING,
+  type PersonId,
+  ShareList,
+  type Watchable,
+  withAbortSignal,
+} from "@earendil-works/pi-roam/v1";
+import { chord } from "@earendil-works/pi-roam/v1/worker";
+import type { DurableContext, MacuseDurableOptions } from "../lib/durable/types.d.mts";
+
+// Official Roam 1.12.0 has neither the export nor its types.
+type SecretPrompt = (
+  args: { to: PersonId[]; title: string; description: string; inputMode: "numeric" },
+  context: Context,
+) => Promise<{ kind: "answered"; value: string } | { kind: "declined" | "expired" | "closed" }>;
+
+function supportsSecrets(worker: object): worker is { promptSecretAsAgents: SecretPrompt } {
+  return "promptSecretAsAgents" in worker && typeof worker.promptSecretAsAgents === "function";
+}
+
+function isContext(context?: DurableContext): context is Context {
+  return context !== undefined && "value" in context && typeof context.value === "function";
+}
+
+function safeHost(host: string): string {
+  const name = host.replaceAll(/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/gu, "").trim();
+  // Keep the domain and port visible even with a long subdomain.
+  const chars = Array.from(name);
+  return chars.length > 96 ? `…${chars.slice(-95).join("")}` : name;
+}
+
+async function readOnce<R>(list: Watchable<{ readonly rows: readonly R[] }>, ctx: Context) {
+  const watched = await list.watch(ctx);
+  try {
+    return watched.value.rows;
+  } finally {
+    await watched.stop();
+  }
+}
+
+// ShareList computes each listed person's effective role and drops "none" overrides.
+// Normal session workers cannot read unmanaged Group.members (and expanding managed
+// groups could re-introduce a direct "none" override and fail the whole prompt).
+function recipients(context: Context): Promise<PersonId[]> {
+  return chord(async (ctx) => {
+    if (ctx.principal?.kind !== "worker") {
+      return [];
+    }
+    const share = await ctx.get(ShareList, { workspace: ctx.principal.session, thing: NO_THING });
+    const rows = await readOnce(share.list, ctx);
+    const people = new Set<PersonId>();
+    for (const { party, role } of rows) {
+      if (party.kind === "person" && role !== "viewer") {
+        people.add(party.person);
+      }
+    }
+    return [...people];
+  }, context);
+}
+
+export function roamCodeRequester(worker: object): MacuseDurableOptions["requestCode"] {
+  if (!supportsSecrets(worker)) {
+    return;
+  }
+  return async function requestRoamVerificationCode(host, signal, context) {
+    if (!isContext(context)) {
+      throw new Error("Roam private code entry requires an active worker context.");
+    }
+    const combined =
+      context.abortSignal === undefined ? signal : AbortSignal.any([context.abortSignal, signal]);
+    const callContext = withAbortSignal(combined, context);
+    const to = await recipients(callContext);
+    if (to.length === 0) {
+      throw new Error("No directly shared participants can answer a private code prompt.");
+    }
+    const outcome = await worker.promptSecretAsAgents(
+      {
+        to,
+        title: `Sign-in code: ${safeHost(host)}`,
+        description:
+          "Enter the numeric verification code here. It goes directly to the sign-in field and is never saved to the transcript.",
+        inputMode: "numeric",
+      },
+      callContext,
+    );
+    return outcome.kind === "answered" ? outcome.value : undefined;
+  };
+}

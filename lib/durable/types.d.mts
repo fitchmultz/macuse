@@ -1,4 +1,5 @@
 import type { JsonObject, JsonValue } from "@earendil-works/pi-ai";
+import type { ExecutionTarget } from "../host-locality.mjs";
 import type { Content, MacuseSession, MacuseStructuredContent } from "../macuse-session.mjs";
 import type { ToolSpec } from "../tools.mjs";
 
@@ -6,8 +7,7 @@ export type DurableContext = {
   readonly abortSignal?: AbortSignal | undefined;
 };
 
-export type DurableExecutionEnv = {
-  readonly id: string;
+export type DurableExecutionEnv = ExecutionTarget & {
   readonly cwd: string;
 };
 
@@ -234,7 +234,7 @@ export type MacuseDurableOptions = {
       }) => MacuseSessionLike | Promise<MacuseSessionLike>)
     | undefined;
   readonly requestCode?:
-    | ((host: string, signal: AbortSignal) => Promise<string | undefined>)
+    | ((host: string, signal: AbortSignal, context?: DurableContext) => Promise<string | undefined>)
     | undefined;
 };
 

@@ -3,11 +3,12 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { pluginFile } from "@earendil-works/chord/plugins";
 import { contribute, defineFacet } from "@earendil-works/pi-roam/v1";
-import { defineDoc, defineExtension, defineTool, section } from "@earendil-works/pi-roam/v1/worker";
+import * as roamWorker from "@earendil-works/pi-roam/v1/worker";
 import { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
 import { createMacuseDurableHostWithPrimitives } from "../lib/durable/core.mjs";
 import type { MacuseDurableOptions, MacuseSessionLike } from "../lib/durable/types.d.mts";
 import { macusePlugin } from "./plugin.ts";
+import { roamCodeRequester } from "./verification-code.ts";
 
 type SessionOptions = Parameters<NonNullable<MacuseDurableOptions["createSession"]>>[0];
 type SessionConstructor = new (options: SessionOptions) => MacuseSessionLike;
@@ -60,15 +61,13 @@ export default defineFacet((host) => {
       return new Session(options);
     }
 
-    const { extension, controller } = createMacuseDurableHostWithPrimitives(
-      { defineDoc, defineExtension, defineTool, section },
-      {
-        name: macusePlugin.id("agent"),
-        host: "roam",
-        requireLocalEnv: true,
-        createSession: (options) => createMacuseSession(options),
-      },
-    );
+    const { extension, controller } = createMacuseDurableHostWithPrimitives(roamWorker, {
+      name: macusePlugin.id("agent"),
+      host: "roam",
+      requireLocalEnv: true,
+      requestCode: roamCodeRequester(roamWorker),
+      createSession: (options) => createMacuseSession(options),
+    });
     self.open(
       () => Promise.resolve(controller),
       (active) => active.stopAll(),
