@@ -971,14 +971,12 @@ nodeTest(
       folder: ids.folder("/workspace"),
     };
     let failLocalEnvLookup = false;
-    class RemoteLinuxEnv extends NodeExecutionEnv {
-      /** @override */
-      id = "ssh:linux-box";
-      os = "linux";
-      arch = "x64";
-    }
     const localEnv = new NodeExecutionEnv({ cwd: "/workspace" });
-    const remoteEnv = new RemoteLinuxEnv({ cwd: "/workspace" });
+    const remoteEnv = Object.assign(new NodeExecutionEnv({ cwd: "/workspace" }), {
+      id: "ssh:linux-box",
+      os: "linux",
+      arch: "x64",
+    });
     const durable = await Harness.open(
       new MemoryStorage(),
       {
