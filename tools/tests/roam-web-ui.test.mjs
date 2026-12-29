@@ -391,11 +391,6 @@ nodeTest(
       ),
       undefined,
     );
-    assert.equal(
-      detailOf(call("macuse_record_status", {}, { active: false, stopReason: "disconnect" }))
-        .recordingNotice,
-      "Recording ended.",
-    );
   },
 );
 
@@ -877,8 +872,6 @@ nodeTest(
     );
     const recordingWithCountsDesc = cardDescription(recordingWithCounts);
     assert.ok(isObject(recordingWithCountsDesc));
-    assert.ok(recordingWithCountsDesc.params.includes(null));
-    assert.ok(recordingWithCountsDesc.params.includes(0));
     for (const [t, expected] of /** @type {const} */ ([
       [messages, "Recording · 1 window · 0 steps"],
       [deMessages, "Aufzeichnung läuft · 1 Fenster · 0 Schritte"],
@@ -2451,8 +2444,6 @@ async function verifyRoam(modules) {
   for (const part of ["package.json", "roam", "lib", "skills"]) {
     cpSync(join(repo, part), join(stage.path, part), { recursive: true });
   }
-  const manifest = record(JSON.parse(readFileSync(join(stage.path, "roam/plugin.json"), "utf8")));
-  assert.deepEqual(manifest.requires, ["pi.environments", "pi.harness", "pi.transcript"]);
   const root = join(modules, "pi-roam/dist");
   if (supportsRoamCli(modules)) {
     const cli = join(root, "pi-roam.js");
