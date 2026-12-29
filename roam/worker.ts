@@ -15,6 +15,7 @@ import { createMacuseDurableHostWithPrimitives } from "../lib/durable/core.mjs";
 import type { MacuseDurableOptions, MacuseSessionLike } from "../lib/durable/types.d.mts";
 import type { SessionOptions as MacuseSessionOptions } from "../lib/macuse-session.d.mts";
 import {
+  effectiveDisabledTools,
   MacuseSettingsKind,
   type MacuseSettingsState,
   normalizeDisabled,
@@ -156,7 +157,12 @@ export default defineFacet((host, facet) => {
 
     let pendingStop: Promise<void> = Promise.resolve();
     const queueStop = (): void => {
-      pendingStop = pendingStop.then(() => controller.stopAll()).catch(() => undefined);
+      pendingStop = pendingStop.then(
+        () => controller.stopAll(),
+        () => controller.stopAll(),
+      );
+      // Observe rejections so Node does not emit unhandledRejection before ready/dispatch awaits it.
+      pendingStop.catch(() => undefined);
     };
     const awaitPendingStop = async (): Promise<void> => {
       let settled = pendingStop;
@@ -210,14 +216,16 @@ export default defineFacet((host, facet) => {
       runtimeOptions = nextRuntime;
 
       const baseTools = baseExtension.tools ?? [];
+      const hadRecordStop = allowedTools === undefined || allowedTools.has("macuse_record_stop");
       if (read === undefined) {
         allowedTools = new Set();
       } else {
-        const disabled = new Set<string>(read.disabled.value);
+        const disabled = new Set<string>(effectiveDisabledTools(read.disabled.value));
         allowedTools = new Set(
           baseTools.filter((tool) => !disabled.has(tool.name)).map((tool) => tool.name),
         );
       }
+      const recordStopDisabled = hadRecordStop && !allowedTools.has("macuse_record_stop");
 
       const configured = buildExtension(
         baseExtension,
@@ -225,7 +233,7 @@ export default defineFacet((host, facet) => {
         isToolAllowed,
         awaitPendingStop,
       );
-      if (runtimeChanged || (configured.tools?.length ?? 0) === 0) {
+      if (runtimeChanged || recordStopDisabled || (configured.tools?.length ?? 0) === 0) {
         queueStop();
       }
       wanted.set([configured]);

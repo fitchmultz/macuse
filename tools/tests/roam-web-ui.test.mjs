@@ -17,6 +17,7 @@ import { dirname, join } from "node:path";
 import nodeTest from "node:test";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { Window } from "happy-dom";
 import { defineRegistry } from "@earendil-works/chord";
 import { testPlugin } from "@earendil-works/chord/plugins";
 import {
@@ -848,7 +849,10 @@ function verifySettingsPageRendering(
       },
     }),
   );
-  assert.match(editableSettingsHtml, /Apple Silicon Macs \(darwin\/arm64\)/u);
+  assert.match(
+    editableSettingsHtml,
+    /Available only for sessions running on an Apple Silicon Mac\. Sessions on other machines offer no Macuse tools\./u,
+  );
   assert.match(editableSettingsHtml, /Direct tools/u);
   assert.match(editableSettingsHtml, /Workflow recording/u);
   assert.match(editableSettingsHtml, /Runtime behavior/u);
@@ -864,6 +868,29 @@ function verifySettingsPageRendering(
   assert.match(
     editableSettingsHtml,
     /data-macuse-setting="permissionPrompts" data-row="pick" data-value="default" data-editable="true" data-options="default:Default \(env\)\|on:On\|off:Off"/u,
+  );
+
+  // Disabling macuse_record_stop disables macuse_record_start in the UI with a clear explanation.
+  const stopDisabledHtml = renderToStaticMarkup(
+    createElement(SettingsComponent, {
+      workspace: "ws-1",
+      thing: "th-2",
+      readOnly: false,
+      kept: null,
+      route: { value: undefined, set: () => undefined },
+      held: {
+        data: { disabled: ["macuse_record_stop"], idleTimeoutMs: null, permissionPrompts: null },
+        can: { edit: { switchTool: async () => [], configure: async () => null } },
+      },
+    }),
+  );
+  assert.match(
+    stopDisabledHtml,
+    /data-macuse-setting="macuse_record_start" data-row="switch" data-checked="false" data-disabled="true" data-editable="false"/u,
+  );
+  assert.match(
+    stopDisabledHtml,
+    /Unavailable while Stop workflow recording is off so active recordings can always be stopped\./u,
   );
 
   const readOnlySettingsHtml = renderToStaticMarkup(
@@ -909,8 +936,9 @@ function textProp(value) {
 
 /**
  * @param {(type: unknown, props: Record<string, unknown>, ...children: unknown[]) => unknown} createElement
+ * @param {{ onIdleChange?: ((next: string) => void) | undefined }} [capture]
  */
-function settingsRowStubs(createElement) {
+function settingsRowStubs(createElement, capture) {
   /** @param {string} tag */
   const box =
     (tag) =>
@@ -936,6 +964,7 @@ function settingsRowStubs(createElement) {
             ...(isObject(props.data) ? props.data : {}),
             "data-row": "switch",
             "data-checked": String(Boolean(props.checked)),
+            "data-disabled": String(Boolean(props.disabled)),
             "data-editable": String(typeof props.onChange === "function"),
           },
           props.label,
@@ -951,13 +980,17 @@ function settingsRowStubs(createElement) {
             ...(isObject(props.data) ? props.data : {}),
             "data-row": "check",
             "data-checked": String(Boolean(props.checked)),
+            "data-disabled": String(Boolean(props.disabled)),
           },
           props.label,
         ),
     InputRow:
       /** @param {Record<string, unknown>} props */
-      (props) =>
-        createElement(
+      (props) => {
+        if (capture !== undefined && hostFunction(props.onChange)) {
+          capture.onIdleChange = props.onChange;
+        }
+        return createElement(
           "li",
           {
             ...(isObject(props.data) ? props.data : {}),
@@ -966,7 +999,8 @@ function settingsRowStubs(createElement) {
           },
           props.label,
           props.end,
-        ),
+        );
+      },
     ValueRow:
       /** @param {Record<string, unknown>} props */
       (props) =>
@@ -1007,6 +1041,102 @@ function settingsRowStubs(createElement) {
       (props) =>
         props.text === undefined ? null : createElement("p", { role: "alert" }, props.text),
   };
+}
+
+/**
+ * Mount MacuseSettingsMake with a real React 19 client root, real useMakeState, and parent useState
+ * onState to prove MakeForm never enters an infinite render loop across mount or draft updates.
+ * @param {Record<string, unknown>} react
+ * @param {Record<string, unknown>} reactDomClient
+ * @param {unknown} MakeComponent
+ * @param {{ onIdleChange?: ((next: string) => void) | undefined }} capture
+ */
+async function verifyMakeFormStability(react, reactDomClient, MakeComponent, capture) {
+  const { act, createElement, useState } = react;
+  const { createRoot } = reactDomClient;
+  assert.ok(
+    hostFunction(act) &&
+      hostFunction(createElement) &&
+      hostFunction(useState) &&
+      hostFunction(createRoot) &&
+      hostFunction(MakeComponent),
+  );
+
+  const happyWindow = new Window();
+  /** @type {Array<[string, unknown]>} */
+  const prevGlobals = [
+    ["window", Reflect.get(globalThis, "window")],
+    ["document", Reflect.get(globalThis, "document")],
+    ["Node", Reflect.get(globalThis, "Node")],
+    ["HTMLElement", Reflect.get(globalThis, "HTMLElement")],
+    ["IS_REACT_ACT_ENVIRONMENT", Reflect.get(globalThis, "IS_REACT_ACT_ENVIRONMENT")],
+  ];
+  Reflect.set(globalThis, "window", happyWindow);
+  Reflect.set(globalThis, "document", happyWindow.document);
+  Reflect.set(globalThis, "Node", happyWindow.Node);
+  Reflect.set(globalThis, "HTMLElement", happyWindow.HTMLElement);
+  Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
+
+  let parentRenders = 0;
+  /** @type {unknown} */
+  let reportedState;
+  const Parent = () => {
+    parentRenders += 1;
+    const statePair = useState(null);
+    assert.ok(isUnknownArray(statePair) && hostFunction(statePair[1]));
+    reportedState = statePair[0];
+    return createElement(MakeComponent, {
+      workspace: "ws-1",
+      blocked: false,
+      onState: statePair[1],
+    });
+  };
+
+  const container = happyWindow.document.createElement("div");
+  happyWindow.document.body.append(container);
+  const root = record(createRoot(container));
+  const { render, unmount } = root;
+  assert.ok(hostFunction(render) && hostFunction(unmount));
+  try {
+    await act(async () => {
+      render.call(root, createElement(Parent, {}));
+    });
+    assert.ok(parentRenders <= 4, `MakeForm render count exploded on mount: ${parentRenders}`);
+    assert.deepEqual(reportedState, {
+      kind: "ready",
+      input: { disabled: [], idleTimeoutMs: null, permissionPrompts: null },
+    });
+    assert.ok(typeof capture.onIdleChange === "function");
+
+    const beforeInvalid = parentRenders;
+    await act(async () => {
+      capture.onIdleChange?.("not-a-number");
+    });
+    assert.ok(parentRenders - beforeInvalid <= 4);
+    assert.equal(record(reportedState).kind, "missing");
+
+    const beforeValid = parentRenders;
+    await act(async () => {
+      capture.onIdleChange?.("5000");
+    });
+    assert.ok(parentRenders - beforeValid <= 4);
+    assert.deepEqual(reportedState, {
+      kind: "ready",
+      input: { disabled: [], idleTimeoutMs: 5000, permissionPrompts: null },
+    });
+  } finally {
+    await act(async () => {
+      unmount.call(root);
+    });
+    await happyWindow.happyDOM.close();
+    for (const [key, value] of prevGlobals) {
+      if (value === undefined) {
+        Reflect.deleteProperty(globalThis, key);
+      } else {
+        Reflect.set(globalThis, key, value);
+      }
+    }
+  }
 }
 
 /** @param {Map<string, unknown[]>} registries */
@@ -1188,6 +1318,14 @@ async function verifyWeb(root, evaluate, built, plugin) {
     );
   /** @type {Record<string, unknown> | undefined} */
   let renderedSettingsParts;
+  /** @type {{ onIdleChange?: ((next: string) => void) | undefined }} */
+  const rowCapture = {};
+  /** @param {string} key @param {...unknown} args */
+  const stableTranslate = (key, ...args) => {
+    const entryValue = en[key];
+    return hostFunction(entryValue) ? String(entryValue(...args)) : String(entryValue);
+  };
+  const stableMessages = { t: stableTranslate, locale: "en" };
   const renderPackages = {
     ...realHostPackages,
     "@earendil-works/elanor-react": {
@@ -1207,18 +1345,10 @@ async function verifyWeb(root, evaluate, built, plugin) {
       thingPage: (_self, _kind, parts) => {
         renderedSettingsParts = record(parts);
       },
-      useMessages: () => ({
-        /** @param {string} key @param {...unknown} args */
-        t: (key, ...args) => {
-          const entryValue = en[key];
-          return hostFunction(entryValue) ? String(entryValue(...args)) : String(entryValue);
-        },
-        locale: "en",
-      }),
+      useMessages: () => stableMessages,
       useAction: () => ({ pending: false, error: undefined, run: async () => ({ kind: "done" }) }),
-      useMakeState: () => undefined,
       useOverriddenStart: () => ({ start: undefined }),
-      ...settingsRowStubs(createElement),
+      ...settingsRowStubs(createElement, rowCapture),
       CheckIcon: iconStub("check"),
       ComputerIcon: iconStub("computer"),
       ErrorIcon: iconStub("error"),
@@ -1267,6 +1397,12 @@ async function verifyWeb(root, evaluate, built, plugin) {
     record(renderedSettingsParts.make).component,
     createElement,
     (element) => String(renderToStaticMarkup(element)),
+  );
+  await verifyMakeFormStability(
+    react,
+    await load(req.resolve("react-dom/client")),
+    record(renderedSettingsParts.make).component,
+    rowCapture,
   );
   const renderedCards = new Map(
     renderedList.map(record).map((row) => [String(row.tool), record(row.card)]),

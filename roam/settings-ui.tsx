@@ -31,6 +31,7 @@ import {
   applySettingsChange,
   DEFAULT_MACUSE_SETTINGS,
   editIdleTimeoutDraft,
+  effectiveDisabledTools,
   formatIdleTimeoutInput,
   MACUSE_DIRECT_TOOLS,
   MACUSE_RECORDING_TOOLS,
@@ -95,6 +96,8 @@ function ToolGroup({
   readonly row: typeof CheckRow | typeof SwitchRow;
 }): ReactElement {
   const { t } = useMessages(messages);
+  const recordStopOff = disabled.includes("macuse_record_stop");
+  const effectiveDisabled = effectiveDisabledTools(disabled);
   return (
     <>
       <RowHeading>{heading}</RowHeading>
@@ -102,15 +105,16 @@ function ToolGroup({
         {tools.map((tool) => {
           const [labelKey, noteKey] = TOOL_LABELS[tool];
           const action = actions?.[tool];
+          const requiresStop = tool === "macuse_record_start" && recordStopOff;
           return (
             <Fragment key={tool}>
               <Row
-                checked={!disabled.includes(tool)}
+                checked={!effectiveDisabled.includes(tool)}
                 data={{ "data-macuse-setting": tool }}
-                description={t(noteKey)}
-                disabled={action?.pending === true}
+                description={t(requiresStop ? "toolRecordStartRequiresStop" : noteKey)}
+                disabled={action?.pending === true || requiresStop}
                 label={t(labelKey)}
-                {...(onToggle === undefined
+                {...(onToggle === undefined || requiresStop
                   ? {}
                   : { onChange: (on: boolean) => onToggle(tool, on) })}
               />

@@ -32,6 +32,7 @@ import {
   applySettingsChange,
   DEFAULT_MACUSE_SETTINGS,
   editIdleTimeoutDraft,
+  effectiveDisabledTools,
   formatIdleTimeoutInput,
   MACUSE_DIRECT_TOOLS,
   MACUSE_RECORDING_TOOLS,
@@ -55,6 +56,7 @@ const REPO_ROOT = realpathSync(join(import.meta.dirname, "../.."));
  *   stopped: number;
  *   readonly stopWaiters: Set<() => void>;
  *   stopGate?: Promise<void> | undefined;
+ *   stopError?: Error | undefined;
  *   onStopStarted?: (() => void) | undefined;
  * }} SessionSpy
  */
@@ -104,6 +106,9 @@ export class MacuseSession {
     spy.onStopStarted?.();
     if (spy.stopGate !== undefined) {
       await spy.stopGate;
+    }
+    if (spy.stopError !== undefined) {
+      throw spy.stopError;
     }
     spy.stopped += 1;
     for (const notify of spy.stopWaiters) {
@@ -261,6 +266,11 @@ nodeTest(
       "macuse_list",
       "macuse_record_stop",
     ]);
+    assert.deepEqual(effectiveDisabledTools(["macuse_record_stop"]), [
+      "macuse_record_start",
+      "macuse_record_stop",
+    ]);
+    assert.deepEqual(effectiveDisabledTools(["macuse_record_start"]), ["macuse_record_start"]);
     assert.deepEqual(switched([], "macuse_act", false), ["macuse_act"]);
     assert.deepEqual(switched(["macuse_act", "macuse_wait"], "macuse_act", true), ["macuse_wait"]);
 
@@ -771,5 +781,132 @@ nodeTest(
     assert.equal(dispatchCount(), 1);
     assert.equal(spy.options.length, 1);
     assert.equal(stopCount(), 1);
+  },
+);
+
+nodeTest(
+  "Roam worker disables macuse_record_start with macuse_record_stop, tears down active sessions, and surfaces failed stopAll",
+  async (t) => {
+    const spyKeyName = `macuse.roam.settings.stopfail.${process.pid}.${Date.now()}`;
+    const spy = createSessionSpy();
+    const stopCount = () => spy.stopped;
+    const dispatchCount = () => spy.dispatched;
+    Reflect.set(globalThis, Symbol.for(spyKeyName), spy);
+    const pluginRoot = stagePluginWithSpy(spyKeyName);
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, Symbol.for(spyKeyName));
+      rmSync(pluginRoot, { recursive: true, force: true });
+    });
+
+    const server = await testServer({ plugins: [pluginRoot, TEST_MODEL_PROVIDER] }, context);
+    t.after(() => server.close(context));
+    const harness = await testHarness(
+      server,
+      { plugins: [pluginRoot, TEST_MODEL_PROVIDER] },
+      context,
+    );
+    t.after(() => harness.close(context));
+
+    const by = await owner(server, context);
+    const seed = await seededSettings(server);
+    await harness.held(
+      seed.thing,
+      (held) => held.granted.has("read"),
+      within("initial Macuse seed held", context),
+    );
+    await waitForOfferedTools(
+      harness,
+      (names) => names.length === MACUSE_TOOLS.length,
+      "all Macuse tools",
+    );
+
+    // 1. Start a session, capture macuse_record_start, then disable ONLY macuse_record_stop.
+    const capturedRecordStart = await getOfferedTool(harness, "macuse_record_start");
+    const initialList = await executeOfferedTool(harness, "macuse_list", server.home);
+    assert.equal(initialList.isError, false);
+    assert.equal(dispatchCount(), 1);
+    assert.equal(stopCount(), 0);
+
+    await server.host.root(
+      async (ctx) => {
+        const edit = withTicks(await ctx.get(MacuseSettingsKind.contract, seed), "edit");
+        assert.ok(edit !== undefined);
+        await edit.switchTool({ tool: "macuse_record_stop", on: false }, ctx);
+      },
+      context,
+      { principal: by },
+    );
+
+    // Both macuse_record_stop AND macuse_record_start are removed from offered tools,
+    // captured macuse_record_start is refused, and the active session is torn down.
+    await waitForOfferedTools(
+      harness,
+      (names) =>
+        names.length === MACUSE_TOOLS.length - 2 &&
+        !names.includes("macuse_record_stop") &&
+        !names.includes("macuse_record_start"),
+      "record_start removed alongside record_stop",
+    );
+    await waitForStops(spy, 1, "active session torn down when record_stop disabled");
+    await assert.rejects(invokeTool(capturedRecordStart, server.home), /disabled in settings/i);
+    assert.equal(dispatchCount(), 1);
+
+    // 2. Start a fresh session, then fail stopAll() on a runtime change.
+    const secondList = await executeOfferedTool(harness, "macuse_list", server.home);
+    assert.equal(secondList.isError, false);
+    assert.equal(dispatchCount(), 2);
+
+    /** @type {PromiseWithResolvers<void>} */
+    const failStopStarted = Promise.withResolvers();
+    spy.stopError = new Error("helper stop failed");
+    spy.onStopStarted = () => {
+      spy.onStopStarted = undefined;
+      failStopStarted.resolve();
+    };
+    await server.host.root(
+      async (ctx) => {
+        const edit = withTicks(await ctx.get(MacuseSettingsKind.contract, seed), "edit");
+        assert.ok(edit !== undefined);
+        await edit.configure({ idleTimeoutMs: 45_000 }, ctx);
+      },
+      context,
+      { principal: by },
+    );
+    await awaitWithContext(failStopStarted.promise, within("failed stopAll start", context));
+    await nextTick();
+
+    // Dispatch guard surfaces the teardown error instead of swallowing it or calling the dirty session.
+    await assert.rejects(
+      executeOfferedTool(harness, "macuse_list", server.home),
+      /helper stop failed/u,
+    );
+    assert.equal(dispatchCount(), 2);
+
+    // 3. Once the failure clears, a subsequent teardown recovers cleanly and dispatch succeeds again.
+    spy.stopError = undefined;
+    const beforeRecovery = (await harness.host.registry(HarnessPlugins, context)).value.get(
+      "fitchmultz.macuse.agent",
+    )?.value;
+    await server.host.root(
+      async (ctx) => {
+        const edit = withTicks(await ctx.get(MacuseSettingsKind.contract, seed), "edit");
+        assert.ok(edit !== undefined);
+        await edit.configure({ idleTimeoutMs: 90_000 }, ctx);
+      },
+      context,
+      { principal: by },
+    );
+    await until(
+      await harness.host.registry(HarnessPlugins, context),
+      (map) => {
+        const current = map.get("fitchmultz.macuse.agent")?.value;
+        return current !== undefined && current !== beforeRecovery;
+      },
+      within("recovered extension after prior stopAll failure", context),
+    );
+    const recovered = await executeOfferedTool(harness, "macuse_list", server.home);
+    assert.equal(recovered.isError, false);
+    assert.equal(dispatchCount(), 3);
+    assert.equal(spy.options.at(-1)?.idleTimeoutMs, 90_000);
   },
 );

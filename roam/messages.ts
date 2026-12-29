@@ -56,7 +56,7 @@ export const messages = macusePlugin.messages({
     tickRead: "See Macuse settings",
     tickEdit: "Change Macuse settings and switch tools on or off",
     settingsNote:
-      "Runs only on local Apple Silicon Macs (darwin/arm64). Other hosts offer no Macuse tools. Settings in a closer workspace take precedence.",
+      "Available only for sessions running on an Apple Silicon Mac. Sessions on other machines offer no Macuse tools. Settings in a closer workspace take precedence.",
     groupDirectTools: "Direct tools",
     groupRecordingTools: "Workflow recording",
     groupRuntime: "Runtime behavior",
@@ -72,6 +72,8 @@ export const messages = macusePlugin.messages({
     toolResetNote: "Clear held snapshots or restart the local Macuse helper.",
     toolRecordStart: "Start workflow recording",
     toolRecordStartNote: "Record a timed desktop workflow for review or replay.",
+    toolRecordStartRequiresStop:
+      "Unavailable while Stop workflow recording is off so active recordings can always be stopped.",
     toolRecordStatus: "Check workflow recording",
     toolRecordStatusNote:
       "Check whether a workflow recording is active and how many steps were captured.",

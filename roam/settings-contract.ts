@@ -104,6 +104,13 @@ export function normalizeDisabled(off: readonly MacuseToolName[]): MacuseToolNam
   return MACUSE_TOOLS.filter((name) => off.includes(name));
 }
 
+export function effectiveDisabledTools(off: readonly MacuseToolName[]): MacuseToolName[] {
+  const stopOff = off.includes("macuse_record_stop");
+  return MACUSE_TOOLS.filter(
+    (name) => off.includes(name) || (stopOff && name === "macuse_record_start"),
+  );
+}
+
 export function switched(
   off: readonly MacuseToolName[],
   tool: MacuseToolName,
