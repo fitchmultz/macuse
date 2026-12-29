@@ -22,6 +22,7 @@ import { defineRegistry } from "@earendil-works/chord";
 import { testPlugin } from "@earendil-works/chord/plugins";
 import {
   BACKGROUND_CONTEXT,
+  createLanguage,
   NO_THING,
   Server,
   SessionId,
@@ -64,8 +65,15 @@ import { roamCodeRequester } from "../../roam/verification-code.ts";
 const offline = compile(SessionId).validate("offline");
 assert.ok(offline.ok);
 const session = offline.value;
-const longRecordingSummary =
-  "Previous workflow recording on macOS host studio-mac-office.fitch.local does not carry across to host laptop-travel.fitch.local.";
+const recordingHostId = "studio-mac-office.fitch.local";
+const currentHostId = "laptop-travel.fitch.local";
+const recordingHandoffMessage = `Previous workflow recording on macOS host ${recordingHostId} does not carry across to host ${currentHostId}.`;
+const germanRecordingHandoffMessage = `Die vorherige Ablaufaufzeichnung auf dem Mac ${recordingHostId} kann auf dem Mac ${currentHostId} nicht fortgesetzt werden.`;
+const deMessages = messages.in(
+  createLanguage("de", { catalogs: new Map(), own: new Map(), locales: ["de"] }, ({ key }) =>
+    assert.fail(`Missing German translation: ${key}`),
+  ),
+);
 
 /** @param {string} name @param {Args} [args] @param {Args} [result] @returns {Call} */
 function call(name, args = {}, result = {}) {
@@ -385,31 +393,40 @@ nodeTest(
     );
     assert.equal(
       detailOf(call("macuse_record_status", {}, { active: false, stopReason: "disconnect" }))
-        .disconnected,
-      true,
+        .recordingNotice,
+      "Recording ended.",
     );
   },
 );
 
-nodeTest("Roam keeps long stored recording summaries sanitized and intact", () => {
-  assert.ok(longRecordingSummary.length > 96);
-  const detail = detailOf(
-    call(
+nodeTest("Roam localizes disconnected recordings from structured evidence", () => {
+  for (const [host, en, de] of /** @type {const} */ ([
+    [undefined, "Recording ended.", "Aufzeichnung beendet."],
+    [
+      currentHostId,
+      "Previous workflow recording ended when the host process restarted or disconnected.",
+      "Die vorherige Ablaufaufzeichnung endete durch einen Neustart oder eine unterbrochene Verbindung zum Mac.",
+    ],
+    [`\x1b[1m${recordingHostId}\x07`, recordingHandoffMessage, germanRecordingHandoffMessage],
+  ])) {
+    const input = call(
       "macuse_record_status",
       {},
       {
         active: false,
         stopReason: "disconnect",
-        summary: `\x1b[1m${longRecordingSummary.replace("host studio", "host\nstudio")}\x07`,
+        hostId: currentHostId,
+        ...(host === undefined ? {} : { recordingHostId: host }),
+        summary: recordingHandoffMessage,
       },
-    ),
-  );
-  assert.equal(detail.disconnected, true);
-  assert.equal(detail.summary, longRecordingSummary);
-  assert.equal(
-    detailOf(call("macuse_record_status", {}, { active: false, stopReason: "disconnect" })).summary,
-    "",
-  );
+    );
+    const description = cardDescription(input);
+    assert.ok(isObject(description));
+    assert.equal(messages.render(description), en);
+    assert.equal(deMessages.render(description), de);
+    assert.equal(detailOf(input).recordingNotice, en);
+    assert.equal(detailOf(input, deMessages).recordingNotice, de);
+  }
 });
 
 nodeTest("Roam classifies explicit structured failure codes", () => {
@@ -849,18 +866,26 @@ nodeTest(
       "Text in der Menüleiste eingefügt",
     );
 
-    const recordingWithCountsDesc = cardDescription(
-      call("macuse_record_status", {}, { active: true, windows: [{}], stepCount: 3 }),
+    const recordingWithCounts = call(
+      "macuse_record_status",
+      {},
+      {
+        active: true,
+        windows: [{}],
+        stepCount: 0,
+      },
     );
+    const recordingWithCountsDesc = cardDescription(recordingWithCounts);
     assert.ok(isObject(recordingWithCountsDesc));
-    assert.equal(
-      renderMessageWithCatalog(enCatalog, recordingWithCountsDesc),
-      "Recording · 1 window · 3 steps",
-    );
-    assert.equal(
-      renderMessageWithCatalog(deCatalog, recordingWithCountsDesc),
-      "Aufzeichnung läuft · 1 Fenster · 3 Schritte",
-    );
+    assert.ok(recordingWithCountsDesc.params.includes(null));
+    assert.ok(recordingWithCountsDesc.params.includes(0));
+    for (const [t, expected] of /** @type {const} */ ([
+      [messages, "Recording · 1 window · 0 steps"],
+      [deMessages, "Aufzeichnung läuft · 1 Fenster · 0 Schritte"],
+    ])) {
+      assert.equal(t.render(recordingWithCountsDesc), expected);
+      assert.equal(detailOf(recordingWithCounts, t).facts, expected);
+    }
 
     // Combined collapsed descriptions stay translatable in both EN and DE, including truncated args + partial completion.
     const truncatedPartial = call(
@@ -1632,10 +1657,15 @@ async function verifyWeb(root, evaluate, built, plugin) {
     {
       active: false,
       stopReason: "disconnect",
-      summary: `\x1b[1m${longRecordingSummary}\x07`,
+      hostId: currentHostId,
+      recordingHostId,
+      summary: recordingHandoffMessage,
     },
   );
-  assert.equal(recordCard.description(summaryCall), longRecordingSummary);
+  assert.equal(
+    renderMessageWithCatalog(de, recordCard.description(summaryCall)),
+    germanRecordingHandoffMessage,
+  );
   assert.equal(
     record(
       recordCard.description(
@@ -1666,15 +1696,7 @@ async function verifyWeb(root, evaluate, built, plugin) {
   let renderedSettingsParts;
   /** @type {{ onIdleChange?: ((next: string) => void) | undefined }} */
   const rowCapture = {};
-  /** @param {Record<string, unknown>} catalog */
-  const translatorFor =
-    (catalog) =>
-    /** @param {string} key @param {...unknown} args */
-    (key, ...args) => {
-      const entryValue = catalog[key];
-      return hostFunction(entryValue) ? String(entryValue(...args)) : String(entryValue);
-    };
-  let activeMessages = { t: translatorFor(en), locale: "en" };
+  let activeMessages = { t: messages.in(undefined), locale: "en" };
   const renderPackages = {
     ...realHostPackages,
     "@earendil-works/elanor-react": {
@@ -1986,7 +2008,16 @@ async function verifyWeb(root, evaluate, built, plugin) {
   assert.doesNotMatch(runningHtml, /2\. Pressed a control/u);
 
   // Switch active locale to German and verify settings + tool cards render localized German copy.
-  activeMessages = { t: translatorFor(de), locale: "de" };
+  activeMessages = { t: deMessages, locale: "de" };
+  const renderedRecording = renderedCards.get("macuse_record_status");
+  assert.ok(renderedRecording !== undefined);
+  assert.ok(hostFunction(renderedRecording.item));
+  assert.ok(hostFunction(renderedRecording.detail));
+  for (const RecordingCard of [renderedRecording.item, renderedRecording.detail]) {
+    const html = String(renderToStaticMarkup(createElement(RecordingCard, { call: summaryCall })));
+    assert.ok(html.includes(germanRecordingHandoffMessage));
+  }
+
   const SettingsComponent = record(renderedSettingsParts.settings).component;
   assert.ok(hostFunction(SettingsComponent));
   const deSettingsHtml = String(

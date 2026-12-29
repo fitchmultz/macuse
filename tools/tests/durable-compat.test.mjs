@@ -1205,6 +1205,8 @@ for (const hostId of ["mac-a", "mac-b"]) {
       assert.notEqual(controller.runtimeId, source.controller.runtimeId);
       const status = await requireTool(extension, "macuse_record_status").execute({}, api(), {});
       assert.equal(status.structuredOutput?.stopReason, "disconnect");
+      assert.equal(status.details?.macuse.recordingHostId, "mac-a");
+      assert.equal(status.details.macuse.hostId, hostId);
       assert.equal(destination.getCallCount(), 0);
 
       /** @param {string} tool @param {Record<string,unknown>} args @param {string} [error] */

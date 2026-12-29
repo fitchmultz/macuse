@@ -7,7 +7,13 @@ import type {
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { sanitizeInlineText } from "../lib/inline-text.mjs";
-import { type MacuseTranslator, messages, SURFACE_SCOPES } from "./messages.ts";
+import {
+  type CountTuple,
+  type MacuseTranslator,
+  messages,
+  type StaticFactKey,
+  SURFACE_SCOPES,
+} from "./messages.ts";
 
 type Fields = Record<string, unknown>;
 type Call = ItemCall & { readonly diagnostics?: ToolCall["diagnostics"]; readonly parked?: true };
@@ -20,6 +26,8 @@ type TargetSpec =
   | { readonly kind: "browserTab"; readonly arg: "" }
   | { readonly kind: "windowId"; readonly arg: string }
   | { readonly kind: "pid"; readonly arg: string };
+
+const NO_TARGET: TargetSpec = { kind: "raw", arg: "" };
 
 type ObjectSpec =
   | { readonly kind: "raw"; readonly text: string }
@@ -118,7 +126,7 @@ function targetSpecOf(args: Fields, result: Fields): TargetSpec {
   if (typeof args.pid === "number") {
     return { kind: "pid", arg: String(args.pid) };
   }
-  return { kind: "raw", arg: "" };
+  return NO_TARGET;
 }
 
 function renderTarget(spec: TargetSpec, t: MacuseTranslator): string {
@@ -532,26 +540,17 @@ export function file(call: Call): string | undefined {
   return savedImage(evidence(call), call.subject)?.path;
 }
 
-type CountTuple = readonly [
-  apps: number,
-  windows: number,
-  tabs: number,
-  displays: number,
-  elements: number,
-  steps: number,
-];
-
 function countTuple(result: Fields): CountTuple {
   const windows = rows(result.windows);
   const browsers = [...rows(result.browsers), ...windows.map((window) => record(window.browser))];
   const tabs = browsers.reduce((n, browser) => n + rows(browser.tabs).length, 0);
   return [
-    isUnknownArray(result.apps) ? result.apps.length : -1,
-    isUnknownArray(result.windows) ? windows.length : -1,
-    isUnknownArray(result.browsers) || tabs > 0 ? tabs : -1,
-    isUnknownArray(result.displays) ? result.displays.length : -1,
-    isUnknownArray(result.elements) ? result.elements.length : -1,
-    typeof result.stepCount === "number" ? result.stepCount : -1,
+    isUnknownArray(result.apps) ? result.apps.length : null,
+    isUnknownArray(result.windows) ? windows.length : null,
+    isUnknownArray(result.browsers) || tabs > 0 ? tabs : null,
+    isUnknownArray(result.displays) ? result.displays.length : null,
+    isUnknownArray(result.elements) ? result.elements.length : null,
+    typeof result.stepCount === "number" && result.stepCount >= 0 ? result.stepCount : null,
   ];
 }
 
@@ -570,18 +569,6 @@ function focusOf(result: Fields) {
   }
   return;
 }
-
-type StaticFactKey =
-  | "factWindowClosed"
-  | "factConditionMet"
-  | "factClearedSnapshots"
-  | "factActionDetailsTruncated"
-  | "requestMacTargets"
-  | "requestMacuseSession"
-  | "requestRestartHelper"
-  | "requestResetSession"
-  | "requestMacScreen"
-  | "requestMacActions";
 
 type FactSpec =
   | { readonly kind: "none" }
@@ -687,7 +674,7 @@ function selectFactSpec(
       truncated,
     };
   }
-  if (counts.some((count) => count >= 0) || closed) {
+  if (counts.some((count) => count !== null) || closed) {
     return { kind: "counts", counts, closed, truncated };
   }
   if (itemCount === 0) {
@@ -696,70 +683,26 @@ function selectFactSpec(
   return truncated ? { kind: "static", key: "factActionDetailsTruncated" } : { kind: "none" };
 }
 
-function renderFactSpec(spec: FactSpec, t: MacuseTranslator): string {
-  switch (spec.kind) {
-    case "none":
-      return "";
-    case "recording":
-      return [spec.active ? t("factRecording") : t("factNotRecording"), t("counts", ...spec.counts)]
-        .filter(Boolean)
-        .join(" · ");
-    case "static":
-      return t(spec.key);
-    case "completed":
-      return [
-        t("factCompletedOf", spec.completed, spec.total),
-        spec.closed ? t("factWindowClosed") : "",
-        spec.truncated ? t("factActionDetailsTruncated") : "",
-      ]
-        .filter(Boolean)
-        .join(" · ");
-    case "counts":
-      return [
-        t("counts", ...spec.counts),
-        spec.closed ? t("factWindowClosed") : "",
-        spec.truncated ? t("factActionDetailsTruncated") : "",
-      ]
-        .filter(Boolean)
-        .join(" · ");
-    case "listScope":
-      return t("listScope", spec.apps, spec.windows, spec.displays, spec.tabs, spec.query);
-    case "wait":
-      return t("headlineWait", spec.text, spec.condKind, spec.running, false);
-    case "headline":
-      return t("headline", "", spec.tool, spec.running, 1);
-  }
-}
-
 function factSpecMessage(
   spec: FactSpec,
-  targetSpec: TargetSpec,
-  metadata: string,
-): MessageData | string | undefined {
+  targetSpec: TargetSpec = NO_TARGET,
+  metadata = "",
+): MessageData | undefined {
+  const { kind, arg } = targetSpec;
   switch (spec.kind) {
-    case "none": {
-      if (targetSpec.kind !== "raw") {
-        return messages.message("contextFact", targetSpec.kind, targetSpec.arg, "", metadata);
-      }
-      const line = [targetSpec.arg, metadata].filter(Boolean).join(" · ");
-      return line === "" ? undefined : line;
-    }
+    case "none":
+      return hasTargetSpec(targetSpec) || metadata !== ""
+        ? messages.message("contextFact", kind, arg, null, metadata)
+        : undefined;
     case "recording":
-      return messages.message(
-        "contextRecording",
-        targetSpec.kind,
-        targetSpec.arg,
-        spec.active,
-        spec.counts.join(","),
-        metadata,
-      );
+      return messages.message("contextRecording", kind, arg, spec.active, metadata, ...spec.counts);
     case "static":
-      return messages.message("contextFact", targetSpec.kind, targetSpec.arg, spec.key, metadata);
+      return messages.message("contextFact", kind, arg, spec.key, metadata);
     case "completed":
       return messages.message(
         "contextCompleted",
-        targetSpec.kind,
-        targetSpec.arg,
+        kind,
+        arg,
         spec.completed,
         spec.total,
         spec.closed,
@@ -769,17 +712,17 @@ function factSpecMessage(
     case "counts":
       return messages.message(
         "contextCounts",
-        targetSpec.kind,
-        targetSpec.arg,
-        spec.counts.join(","),
+        kind,
+        arg,
         spec.closed,
         spec.truncated,
         metadata,
+        ...spec.counts,
       );
     case "listScope":
       return messages.message(
         "contextListScope",
-        targetSpec.arg,
+        arg,
         spec.apps,
         spec.windows,
         spec.displays,
@@ -789,23 +732,30 @@ function factSpecMessage(
     case "wait":
       return messages.message(
         "contextWait",
-        targetSpec.kind,
-        targetSpec.arg,
+        kind,
+        arg,
         spec.condKind,
         spec.text,
         spec.running,
         metadata,
       );
     case "headline":
-      return messages.message(
-        "contextHeadline",
-        targetSpec.kind,
-        targetSpec.arg,
-        spec.tool,
-        spec.running,
-        metadata,
-      );
+      return messages.message("contextHeadline", kind, arg, spec.tool, spec.running, metadata);
   }
+}
+
+function recordingNoticeOf(result: Fields): MessageData | undefined {
+  if (result.stopReason !== "disconnect") {
+    return;
+  }
+  const previousHost = cleanInline(result.recordingHostId);
+  const currentHost = cleanInline(result.hostId);
+  if (previousHost !== "" && currentHost !== "" && previousHost !== currentHost) {
+    return messages.message("disconnectedAcrossHosts", previousHost, currentHost);
+  }
+  return messages.message(
+    result.recordingHostId === undefined ? "disconnected" : "disconnectedFromHost",
+  );
 }
 
 const recovery = {
@@ -849,9 +799,8 @@ interface CallContext {
   readonly focus: ReturnType<typeof focusOf>;
   readonly reason: Failure | undefined;
   readonly waitTimeout: boolean;
-  readonly disconnected: boolean;
+  readonly recordingNotice: MessageData | undefined;
   readonly notSent: boolean;
-  readonly summary: string;
   readonly truncatedActions: boolean;
   readonly completed: number;
 }
@@ -863,9 +812,8 @@ export interface Detail {
   focus: ReturnType<typeof focusOf>;
   reason: Failure | undefined;
   waitTimeout: boolean;
-  disconnected: boolean;
+  recordingNotice: string | undefined;
   notSent: boolean;
-  summary: string;
   truncatedActions: boolean;
   items: {
     index: number;
@@ -926,8 +874,6 @@ function contextOf(call: Call): CallContext {
   const actions = actionsOf(args);
   const reason = reasonOf(call, result, steps);
   const focus = focusOf(result);
-  const disconnected = result.stopReason === "disconnect";
-  const summary = disconnected ? cleanInline(result.summary) : "";
   const truncatedActions = call.name === "macuse_act" && call.args.kind === "cut";
   const image = savedImage(result, call.subject);
   const completed = typeof result.completedCount === "number" ? result.completedCount : 0;
@@ -950,22 +896,21 @@ function contextOf(call: Call): CallContext {
     focus,
     reason,
     waitTimeout: isWaitTimeout(call, reason, actions, steps, completed),
-    disconnected,
+    recordingNotice: recordingNoticeOf(result),
     notSent: showNotSent(call, reason, result),
-    summary,
     truncatedActions,
     completed,
   };
 }
 
-export function cardDescription(call: Call): MessageData | string | undefined {
+export function cardDescription(call: Call): MessageData | undefined {
   const ctx = contextOf(call);
   const recover = recoveryKey(ctx);
   if (recover !== undefined) {
     return messages.message(recover);
   }
-  if (ctx.disconnected) {
-    return ctx.summary === "" ? messages.message("disconnected") : ctx.summary;
+  if (ctx.recordingNotice !== undefined) {
+    return ctx.recordingNotice;
   }
   if (ctx.focus !== undefined) {
     return messages.message(ctx.focus);
@@ -976,6 +921,7 @@ export function cardDescription(call: Call): MessageData | string | undefined {
 export function detailOf(call: Call, t: MacuseTranslator = messages): Detail {
   const ctx = contextOf(call);
   const target = renderTarget(ctx.targetSpec, t);
+  const fact = factSpecMessage(ctx.factSpec);
   const running = call.status === "running" && call.parked !== true;
   // Contact can be lost after any prefix. Missing results do not prove a step never ran.
   const missingOutcomes =
@@ -984,13 +930,12 @@ export function detailOf(call: Call, t: MacuseTranslator = messages): Detail {
     ctx.reason === "unknown" ||
     (ctx.steps.length === 0 && ctx.reason !== undefined && ctx.result.outcome !== "not_dispatched");
   const succeeded = call.status === "done" && ctx.reason === undefined;
-  const emptyTarget: TargetSpec = { kind: "raw", arg: "" };
   const items = Array.from(
     { length: Math.max(ctx.actions.length, ctx.steps.length) },
     (_, index) => {
       const step = ctx.steps[index];
       const action = ctx.actions[index] ?? step ?? {};
-      const spec = actionSpec(action, emptyTarget);
+      const spec = actionSpec(action, NO_TARGET);
       const done =
         step?.status === "ok" || index < ctx.completed || (step === undefined && succeeded);
       const unconfirmed =
@@ -1010,14 +955,13 @@ export function detailOf(call: Call, t: MacuseTranslator = messages): Detail {
   return {
     target,
     items,
-    facts: renderFactSpec(ctx.factSpec, t),
+    facts: fact === undefined ? "" : t.render(fact),
     image: ctx.image,
     focus: ctx.focus,
     reason: ctx.reason,
     waitTimeout: ctx.waitTimeout,
-    disconnected: ctx.disconnected,
+    recordingNotice: ctx.recordingNotice === undefined ? undefined : t.render(ctx.recordingNotice),
     notSent: ctx.notSent,
-    summary: ctx.summary,
     truncatedActions: ctx.truncatedActions,
   };
 }

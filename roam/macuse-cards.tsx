@@ -1,5 +1,5 @@
 import { FileCard, Stack, Text } from "@earendil-works/elanor-react";
-import { lastName, type MessageData } from "@earendil-works/pi-roam/v1";
+import { lastName } from "@earendil-works/pi-roam/v1";
 import {
   CheckIcon,
   ComputerIcon,
@@ -34,10 +34,6 @@ import { messages } from "./messages.ts";
 
 function label(call: CardCall, running: boolean): Label {
   return cardLabel(call, running);
-}
-
-function description(call: ToolCall): MessageData | string | undefined {
-  return cardDescription(call);
 }
 
 function Screenshot({ detail }: { readonly detail: Detail }) {
@@ -81,8 +77,8 @@ function MacuseArtifactCard({ call }: { readonly call: ItemCall }) {
   let caption: string;
   if (detail.reason !== undefined) {
     caption = [t(detail.reason), detail.target].filter(Boolean).join(" · ");
-  } else if (detail.disconnected) {
-    caption = detail.summary === "" ? t("disconnected") : detail.summary;
+  } else if (detail.recordingNotice !== undefined) {
+    caption = detail.recordingNotice;
   } else {
     const summary = detail.facts === title ? "" : detail.facts;
     caption = [detail.target, summary].filter(Boolean).join(" · ");
@@ -136,8 +132,8 @@ function Notices({
     <>
       {recover !== undefined && <Notice error>{t(recover)}</Notice>}
       {detail.notSent && detail.reason !== "notSent" && <Notice>{t("recoverNotSent")}</Notice>}
-      {!artifact && detail.disconnected && (
-        <Notice>{detail.summary === "" ? t("disconnected") : detail.summary}</Notice>
+      {!artifact && detail.recordingNotice !== undefined && (
+        <Notice>{detail.recordingNotice}</Notice>
       )}
       {detail.focus !== undefined && <Notice>{t(detail.focus)}</Notice>}
     </>
@@ -218,7 +214,7 @@ export function macuseCard(tool: string): ToolCard {
   return {
     describe: (call) => label(call, false),
     running: (call) => label(call, true),
-    description,
+    description: cardDescription,
     failure: (call) => {
       const reason = failure(call);
       return reason === undefined ? undefined : messages.message(reason);
