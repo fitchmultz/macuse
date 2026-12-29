@@ -335,7 +335,7 @@ export default defineFacet((host, facet) => {
       locations: Readonly<Record<string, Location>>,
       ctx: Context,
     ): Promise<void> => {
-      if (isAborted(ctx) || !hasNativeTools) {
+      if (isAborted(ctx) || !hasNativeTools || open !== harness.value) {
         return;
       }
       const targets = uniqueLocationsByMachine(locations);
@@ -348,7 +348,12 @@ export default defineFacet((host, facet) => {
       const generation = ++probeGeneration;
       probeSettled.set(false);
       const result = await probeHostCompatibility(open, locations, currentVerifiedMachine, ctx);
-      if (isAborted(ctx) || generation !== probeGeneration || open.locations.value !== locations) {
+      if (
+        isAborted(ctx) ||
+        open !== harness.value ||
+        generation !== probeGeneration ||
+        open.locations.value !== locations
+      ) {
         return;
       }
       currentVerifiedMachine = result.verifiedMachine;
@@ -458,9 +463,13 @@ export default defineFacet((host, facet) => {
 
       return {
         ready: async (ctx) => {
-          const open = await until(harness, (session) => session !== undefined, ctx);
           while (!isAborted(ctx)) {
-            if (open !== undefined && !probeSettled.value) {
+            const open =
+              harness.value ?? (await until(harness, (session) => session !== undefined, ctx));
+            if (open === undefined) {
+              continue;
+            }
+            if (!probeSettled.value) {
               if (activeProbe === undefined) {
                 runHostProbe(open, open.locations.value, ctx).catch(() => undefined);
               }
@@ -475,6 +484,7 @@ export default defineFacet((host, facet) => {
             );
             await awaitPendingStop(true);
             if (
+              harness.value === open &&
               probeSettled.value &&
               plugins.value.get(configured.name)?.value === wanted.value[0] &&
               settledTarget === wanted.value[0]
