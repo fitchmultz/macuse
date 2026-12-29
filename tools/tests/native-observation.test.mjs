@@ -33,22 +33,32 @@ function killChildGroup(child, signal) {
  * @param {string[]} args
  * @param {number} timeoutMs
  * @param {NodeJS.ProcessEnv} [env]
+ * @param {AbortSignal} [abortSignal]
  */
-async function run(command, args, timeoutMs, env = process.env) {
+async function run(command, args, timeoutMs, env = process.env, abortSignal) {
+  abortSignal?.throwIfAborted();
   // Isolate compiler workers and test subprocesses in their own group for reaping.
   const child = spawn(command, args, { detached: true, env, stdio: ["ignore", "pipe", "inherit"] });
   let stdout = "";
   child.stdout.setEncoding("utf8").on("data", (/** @type {string} */ chunk) => {
     stdout += chunk;
   });
-  const state = /** @type {{ timedOut: boolean, signal: NodeJS.Signals | undefined }} */ ({
-    timedOut: false,
-    signal: undefined,
-  });
+  const state =
+    /** @type {{ timedOut: boolean, aborted: boolean, signal: NodeJS.Signals | undefined }} */ ({
+      timedOut: false,
+      aborted: false,
+      signal: undefined,
+    });
   const timeout = setTimeout(() => {
     state.timedOut = true;
     killChildGroup(child, "SIGKILL");
   }, timeoutMs);
+  const onAbort = () => {
+    state.aborted = true;
+    clearTimeout(timeout);
+    killChildGroup(child, "SIGKILL");
+  };
+  abortSignal?.addEventListener("abort", onAbort, { once: true });
   const signals = /** @type {const} */ (["SIGINT", "SIGTERM"]);
   /** @param {NodeJS.Signals} signal */
   function onSignal(signal) {
@@ -59,6 +69,7 @@ async function run(command, args, timeoutMs, env = process.env) {
     killChildGroup(child, "SIGKILL");
   }
   const detach = () => {
+    abortSignal?.removeEventListener("abort", onAbort);
     for (const signal of signals) {
       process.off(signal, onSignal);
     }
@@ -70,6 +81,9 @@ async function run(command, args, timeoutMs, env = process.env) {
     const result = await once(child, "close");
     if (state.signal !== undefined) {
       throw new Error(`${command} interrupted by ${state.signal}`);
+    }
+    if (state.aborted) {
+      throw new Error(`${command} aborted`, { cause: abortSignal?.reason });
     }
     assert.ok(!state.timedOut, `${command} timed out after ${timeoutMs}ms`);
     assert.deepEqual(result, [0, null], `${command} failed`);
@@ -176,21 +190,37 @@ function checkOutput(stdout) {
   assert.match(stdout, /Passed shortcut post-exit pipe drain with open descendant/u);
 }
 
+const compileTimeoutMs = 300_000;
+const runTimeoutMs = 30_000;
+const suiteTimeoutMs = modes.length * (compileTimeoutMs + runTimeoutMs) + 30_000;
+
 nodeTest(
   "native observation, set_value and wait conditions work offline",
-  { skip: process.platform !== "darwin" },
+  { skip: process.platform !== "darwin", timeout: suiteTimeoutMs },
   async (t) => {
     for (const { name, args, env } of modes) {
       await t.test(name, async (subtest) => {
         const dir = await mkdtemp(join(tmpdir(), "macuse-native-observation-"));
         subtest.after(() => rm(dir, { recursive: true, force: true }));
         const binary = join(dir, "native-observation-test");
-        await run("xcrun", [...args, ...objcBridgeFlags, ...inputs, "-o", binary], 300_000);
-        const stdout = await run(binary, [], 30_000, {
-          ...process.env,
-          ...env,
-          TMPDIR: dir,
-        });
+        await run(
+          "xcrun",
+          [...args, ...objcBridgeFlags, ...inputs, "-o", binary],
+          compileTimeoutMs,
+          process.env,
+          subtest.signal,
+        );
+        const stdout = await run(
+          binary,
+          [],
+          runTimeoutMs,
+          {
+            ...process.env,
+            ...env,
+            TMPDIR: dir,
+          },
+          subtest.signal,
+        );
         checkOutput(stdout);
       });
     }
