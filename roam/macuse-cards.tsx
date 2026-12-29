@@ -18,62 +18,26 @@ import {
   type ToolCard,
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import {
-  cardFallbackDescription,
+  cardDescription,
   cardLabel,
   type Detail,
   detailOf,
   failure,
   file,
   labelParts,
+  recoveryKey,
   sanitizeInline,
   usePlainHeadline,
 } from "./macuse-card-format.ts";
 import styles from "./macuse-cards.module.css";
 import { messages } from "./messages.ts";
 
-const recovery = {
-  wrongMac: "recoverWrongMac",
-  focus: "recoverFocus",
-  staleSnapshot: "recoverStaleSnapshot",
-  targetNotFound: "recoverTargetNotFound",
-  ambiguousTarget: "recoverAmbiguousTarget",
-  targetChanged: "recoverTargetChanged",
-  verificationFailed: "recoverVerificationFailed",
-  alreadyRecording: "recoverAlreadyRecording",
-  invalidArgument: "recoverInvalidArgument",
-  sessionDetached: "recoverSessionDetached",
-  timeout: "recoverTimeout",
-  notSent: "recoverNotSent",
-  unknown: "recoverUnknown",
-  unavailable: "recoverUnavailable",
-  failed: "recoverFailed",
-  interrupted: "recoverInterrupted",
-} as const;
-
-function recoveryKey(detail: Detail) {
-  if (detail.reason === undefined) {
-    return;
-  }
-  return detail.waitTimeout ? "recoverWaitTimeout" : recovery[detail.reason];
-}
-
 function label(call: CardCall, running: boolean): Label {
   return cardLabel(call, running);
 }
 
 function description(call: ToolCall): MessageData | string | undefined {
-  const detail = detailOf(call);
-  const recover = recoveryKey(detail);
-  if (recover !== undefined) {
-    return messages.message(recover);
-  }
-  if (detail.disconnected) {
-    return detail.summary === "" ? messages.message("disconnected") : detail.summary;
-  }
-  if (detail.focus !== undefined) {
-    return messages.message(detail.focus);
-  }
-  return cardFallbackDescription(call);
+  return cardDescription(call);
 }
 
 function Screenshot({ detail }: { readonly detail: Detail }) {

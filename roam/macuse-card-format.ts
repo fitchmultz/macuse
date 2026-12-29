@@ -241,6 +241,11 @@ function renderObjectSpec(spec: ObjectSpec, t: MacuseTranslator): string {
   }
 }
 
+function actionKindOf(action: Fields): string {
+  const type = sanitizeInline(action.type);
+  return actionKinds.get(type) ?? type;
+}
+
 function actionSpec(
   action: Fields,
   target: TargetSpec,
@@ -249,8 +254,7 @@ function actionSpec(
   readonly object: ObjectSpec;
   readonly count: number;
 } {
-  const type = sanitizeInline(action.type);
-  const kind = actionKinds.get(type) ?? type;
+  const kind = actionKindOf(action);
   const selector = record(action.target ?? action.ref);
   const control = first(selector.name, selector.text, selector.ocr);
   return { kind, object: actionObjectSpec(kind, action, control, target), count: 1 };
@@ -804,15 +808,52 @@ function factSpecMessage(
   }
 }
 
-export function cardFallbackDescription(call: Call): MessageData | string | undefined {
-  const args = argsOf(call);
-  const result = evidence(call);
-  const targetSpec = targetSpecOf(args, result);
-  const metadata = savedImage(result, call.subject)?.metadata ?? "";
-  const truncated = call.name === "macuse_act" && call.args.kind === "cut";
-  const itemCount = Math.max(actionsOf(args).length, rows(result.steps).length);
-  const spec = selectFactSpec(call, args, result, hasTargetSpec(targetSpec), itemCount, truncated);
-  return factSpecMessage(spec, targetSpec, metadata);
+const recovery = {
+  wrongMac: "recoverWrongMac",
+  focus: "recoverFocus",
+  staleSnapshot: "recoverStaleSnapshot",
+  targetNotFound: "recoverTargetNotFound",
+  ambiguousTarget: "recoverAmbiguousTarget",
+  targetChanged: "recoverTargetChanged",
+  verificationFailed: "recoverVerificationFailed",
+  alreadyRecording: "recoverAlreadyRecording",
+  invalidArgument: "recoverInvalidArgument",
+  sessionDetached: "recoverSessionDetached",
+  timeout: "recoverTimeout",
+  notSent: "recoverNotSent",
+  unknown: "recoverUnknown",
+  unavailable: "recoverUnavailable",
+  failed: "recoverFailed",
+  interrupted: "recoverInterrupted",
+} as const;
+
+export type RecoveryMessageKey = (typeof recovery)[Failure] | "recoverWaitTimeout";
+
+export function recoveryKey(detail: {
+  readonly reason: Failure | undefined;
+  readonly waitTimeout: boolean;
+}): RecoveryMessageKey | undefined {
+  if (detail.reason === undefined) {
+    return;
+  }
+  return detail.waitTimeout ? "recoverWaitTimeout" : recovery[detail.reason];
+}
+
+interface CallContext {
+  readonly result: Fields;
+  readonly actions: readonly Fields[];
+  readonly steps: readonly Fields[];
+  readonly targetSpec: TargetSpec;
+  readonly factSpec: FactSpec;
+  readonly image: ReturnType<typeof savedImage>;
+  readonly focus: ReturnType<typeof focusOf>;
+  readonly reason: Failure | undefined;
+  readonly waitTimeout: boolean;
+  readonly disconnected: boolean;
+  readonly notSent: boolean;
+  readonly summary: string;
+  readonly truncatedActions: boolean;
+  readonly completed: number;
 }
 
 export interface Detail {
@@ -841,25 +882,46 @@ function isWaitKind(kind: string): boolean {
   return kind === "wait" || kind === "page_wait";
 }
 
-function isWaitTimeout(call: Call, reason: Failure | undefined, items: Detail["items"]): boolean {
+function isWaitTimeout(
+  call: Call,
+  reason: Failure | undefined,
+  actions: readonly Fields[],
+  steps: readonly Fields[],
+  completed: number,
+): boolean {
   if (reason !== "timeout") {
     return false;
   }
   if (call.name === "macuse_wait") {
     return true;
   }
-  const failedItem = items.find((item) => item.failed);
-  if (failedItem !== undefined) {
-    return isWaitKind(failedItem.kind);
+  const count = Math.max(actions.length, steps.length);
+  for (let index = 0; index < count; index += 1) {
+    const step = steps[index];
+    if (
+      step !== undefined &&
+      step.status !== "ok" &&
+      index >= completed &&
+      !unknownOutcome(step.status)
+    ) {
+      return isWaitKind(actionKindOf(actions[index] ?? step));
+    }
   }
-  return items.length > 0 && items.every((item) => isWaitKind(item.kind));
+  if (count === 0) {
+    return false;
+  }
+  for (let index = 0; index < count; index += 1) {
+    if (!isWaitKind(actionKindOf(actions[index] ?? steps[index] ?? {}))) {
+      return false;
+    }
+  }
+  return true;
 }
 
-export function detailOf(call: Call, t: MacuseTranslator = messages): Detail {
+function contextOf(call: Call): CallContext {
   const args = argsOf(call);
   const result = evidence(call);
   const targetSpec = targetSpecOf(args, result);
-  const target = renderTarget(targetSpec, t);
   const steps = rows(result.steps);
   const actions = actionsOf(args);
   const reason = reasonOf(call, result, steps);
@@ -869,53 +931,98 @@ export function detailOf(call: Call, t: MacuseTranslator = messages): Detail {
   const truncatedActions = call.name === "macuse_act" && call.args.kind === "cut";
   const image = savedImage(result, call.subject);
   const completed = typeof result.completedCount === "number" ? result.completedCount : 0;
-  const running = call.status === "running" && call.parked !== true;
-  // Contact can be lost after any prefix. Missing results do not prove a step never ran.
-  const missingOutcomes =
-    call.status === "interrupted" ||
-    reason === "interrupted" ||
-    reason === "unknown" ||
-    (steps.length === 0 && reason !== undefined && result.outcome !== "not_dispatched");
-  const succeeded = call.status === "done" && reason === undefined;
-  const emptyTarget: TargetSpec = { kind: "raw", arg: "" };
-  const items = Array.from({ length: Math.max(actions.length, steps.length) }, (_, index) => {
-    const step = steps[index];
-    const action = actions[index] ?? step ?? {};
-    const spec = actionSpec(action, emptyTarget);
-    const done = step?.status === "ok" || index < completed || (step === undefined && succeeded);
-    const unconfirmed =
-      !done && ((step === undefined && missingOutcomes) || unknownOutcome(step?.status));
-    const failed = !done && !unconfirmed && step !== undefined;
-    return {
-      index,
-      kind: spec.kind,
-      object: renderObjectSpec(spec.object, t),
-      done,
-      failed,
-      unconfirmed,
-      pending: running && index === steps.length,
-    };
-  });
+  const itemCount = Math.max(actions.length, steps.length);
   const factSpec = selectFactSpec(
     call,
     args,
     result,
     hasTargetSpec(targetSpec),
-    items.length,
+    itemCount,
     truncatedActions,
   );
-  const facts = renderFactSpec(factSpec, t);
   return {
-    target,
-    items,
-    facts,
+    result,
+    actions,
+    steps,
+    targetSpec,
+    factSpec,
     image,
     focus,
     reason,
-    waitTimeout: isWaitTimeout(call, reason, items),
+    waitTimeout: isWaitTimeout(call, reason, actions, steps, completed),
     disconnected,
     notSent: showNotSent(call, reason, result),
     summary,
     truncatedActions,
+    completed,
+  };
+}
+
+export function cardFallbackDescription(call: Call): MessageData | string | undefined {
+  const ctx = contextOf(call);
+  return factSpecMessage(ctx.factSpec, ctx.targetSpec, ctx.image?.metadata ?? "");
+}
+
+export function cardDescription(call: Call): MessageData | string | undefined {
+  const ctx = contextOf(call);
+  const recover = recoveryKey(ctx);
+  if (recover !== undefined) {
+    return messages.message(recover);
+  }
+  if (ctx.disconnected) {
+    return ctx.summary === "" ? messages.message("disconnected") : ctx.summary;
+  }
+  if (ctx.focus !== undefined) {
+    return messages.message(ctx.focus);
+  }
+  return factSpecMessage(ctx.factSpec, ctx.targetSpec, ctx.image?.metadata ?? "");
+}
+
+export function detailOf(call: Call, t: MacuseTranslator = messages): Detail {
+  const ctx = contextOf(call);
+  const target = renderTarget(ctx.targetSpec, t);
+  const running = call.status === "running" && call.parked !== true;
+  // Contact can be lost after any prefix. Missing results do not prove a step never ran.
+  const missingOutcomes =
+    call.status === "interrupted" ||
+    ctx.reason === "interrupted" ||
+    ctx.reason === "unknown" ||
+    (ctx.steps.length === 0 && ctx.reason !== undefined && ctx.result.outcome !== "not_dispatched");
+  const succeeded = call.status === "done" && ctx.reason === undefined;
+  const emptyTarget: TargetSpec = { kind: "raw", arg: "" };
+  const items = Array.from(
+    { length: Math.max(ctx.actions.length, ctx.steps.length) },
+    (_, index) => {
+      const step = ctx.steps[index];
+      const action = ctx.actions[index] ?? step ?? {};
+      const spec = actionSpec(action, emptyTarget);
+      const done =
+        step?.status === "ok" || index < ctx.completed || (step === undefined && succeeded);
+      const unconfirmed =
+        !done && ((step === undefined && missingOutcomes) || unknownOutcome(step?.status));
+      const failed = !done && !unconfirmed && step !== undefined;
+      return {
+        index,
+        kind: spec.kind,
+        object: renderObjectSpec(spec.object, t),
+        done,
+        failed,
+        unconfirmed,
+        pending: running && index === ctx.steps.length,
+      };
+    },
+  );
+  return {
+    target,
+    items,
+    facts: renderFactSpec(ctx.factSpec, t),
+    image: ctx.image,
+    focus: ctx.focus,
+    reason: ctx.reason,
+    waitTimeout: ctx.waitTimeout,
+    disconnected: ctx.disconnected,
+    notSent: ctx.notSent,
+    summary: ctx.summary,
+    truncatedActions: ctx.truncatedActions,
   };
 }
