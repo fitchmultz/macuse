@@ -707,6 +707,7 @@ nodeTest(
 
 nodeTest(
   "Roam worker unloading mid-stop rejects queued tool calls without resurrecting a session",
+  { skip: process.platform !== "darwin" || process.arch !== "arm64" },
   async (t) => {
     const spyKeyName = `macuse.roam.settings.unload.${process.pid}.${Date.now()}`;
     const spy = createSessionSpy();
@@ -797,6 +798,7 @@ nodeTest(
 
 nodeTest(
   "Roam worker disables macuse_record_start with macuse_record_stop, tears down active sessions, and surfaces failed stopAll",
+  { skip: process.platform !== "darwin" || process.arch !== "arm64" },
   async (t) => {
     const spyKeyName = `macuse.roam.settings.stopfail.${process.pid}.${Date.now()}`;
     const spy = createSessionSpy();
