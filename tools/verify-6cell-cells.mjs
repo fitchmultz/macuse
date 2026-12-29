@@ -211,25 +211,66 @@ async function resultFor(conversation, context, id) {
   return record(matches[0]);
 }
 
-/** @param {unknown} harness @param {Fields} worker @param {Fields} ai @param {unknown} context @param {string} id */
-async function probeRoam(harness, worker, ai, context, id) {
-  const code = `const namespace = await describeNamespace("fitchmultz__macuse");
-return JSON.stringify({ names: namespace.tools, result: await tools.macuse_act(${JSON.stringify(invalid)}) });`;
-  /** @type {string[]} */
-  const offered = [];
-  call(harness, "respond", [
-    /** @param {unknown} request */
-    (request) => {
-      const tools = call(ai, "getCurrentTools", record(request).messages);
-      offered.push(...records(tools).map((tool) => string(tool.name)));
-      return toolMessage(worker, "codemode", { code }, id);
-    },
-    done(worker),
-  ]);
+/**
+ * @param {unknown} harness
+ * @param {Fields} worker
+ * @param {Fields} ai
+ * @param {unknown} context
+ * @param {boolean} expectToolSearch
+ * @param {string} id
+ */
+async function probeRoam(harness, worker, ai, context, expectToolSearch, id) {
+  const namespace = "fitchmultz__macuse";
+  const code = `const namespace = ${JSON.stringify(namespace)};
+const { tools: names } = await describeNamespace(namespace);
+const declarations = await api(namespace);
+const matches = await searchTools("macuse_act", { namespace });
+return JSON.stringify({
+  names,
+  declared: names.filter(name => declarations.includes(name)),
+  found: matches.some(({ name }) => name === "macuse_act"),
+  result: await tools.macuse_act(${JSON.stringify(invalid)}),
+});`;
+  /** @type {Set<string>} */
+  const offered = new Set();
+  // Check outside the faux response factory so a mismatch is reported as a test failure.
+  const initial = { toolSearch: false };
+  const searchId = `${id}-search`;
+  const search = toolMessage(worker, "tool_search", { query: "macuse_act", namespace }, searchId);
+  const script = toolMessage(worker, "codemode", { code }, id);
+  /** @param {unknown} request */
+  const captureOfferedTools = (request) => {
+    for (const { name } of records(call(ai, "getCurrentTools", record(request).messages))) {
+      offered.add(string(name));
+    }
+  };
+  /** @param {unknown} request */
+  const first = (request) => {
+    captureOfferedTools(request);
+    initial.toolSearch = offered.has("tool_search");
+    return expectToolSearch ? search : script;
+  };
+  /** @param {unknown} request */
+  const afterSearch = (request) => {
+    captureOfferedTools(request);
+    return script;
+  };
+  /** @param {unknown} request */
+  const answer = (request) => {
+    captureOfferedTools(request);
+    return done(worker);
+  };
+  call(harness, "respond", expectToolSearch ? [first, afterSearch, answer] : [first, answer]);
   const settled = record(await call(harness, "ask", id, context));
+  const { toolSearch } = initial;
+  assert.ok(
+    toolSearch === expectToolSearch,
+    `${id}: expected tool_search ${expectToolSearch ? "present" : "absent"} on the initial request`,
+  );
   assert.equal(settled.status, "done", JSON.stringify(settled));
-  const direct = offered.filter((tool) => tool.startsWith("macuse_")).sort();
+  const direct = [...offered].filter((tool) => tool.startsWith("macuse_")).sort();
   assert.deepEqual(direct, []);
+  assert.ok(offered.has("codemode"));
   const sections = call(harness, "sections");
   const guidance = string(call(sections, "get", "macos"));
   assert.match(guidance, /api\("fitchmultz__macuse"\)/u);
@@ -247,18 +288,28 @@ return JSON.stringify({ names: namespace.tools, result: await tools.macuse_act($
   }
   const opened = record(await call(harness, "harness", context));
   const conversation = await call(opened.durable, "root", context);
+  if (expectToolSearch) {
+    const result = await resultFor(conversation, context, searchId);
+    assert.equal(result.isError, false, JSON.stringify(result));
+    assert.match(string(records(result.content).at(-1)?.text), /tools\.macuse_act/u);
+  }
   const response = await resultFor(conversation, context, id);
   assert.equal(response.isError, false, JSON.stringify(response));
-  const { names, result } = record(JSON.parse(string(records(response.content).at(-1)?.text)));
+  const { names, declared, found, result } = record(
+    JSON.parse(string(records(response.content).at(-1)?.text)),
+  );
   assert.ok(isUnknownArray(names));
   const codeMode = names.map(string).sort();
   assert.deepEqual(codeMode, all);
+  assert.ok(isUnknownArray(declared));
+  assert.deepEqual(declared.map(string).sort(), all);
+  assert.equal(found, true);
   const evidence = record(result);
   assert.equal(evidence.isError, true);
   assert.equal(record(evidence.error).message, validationMessage);
   assert.equal(evidence.outcome, "not_dispatched");
   assert.equal(evidence.dispatched, false);
-  return { direct, codeMode, outcome: evidence.outcome };
+  return { direct, codeMode, toolSearch, outcome: evidence.outcome };
 }
 
 /** @param {string} stage @param {Fields} api */
@@ -327,7 +378,8 @@ async function verifyWebFacet(stage, api) {
   return { cards, translations };
 }
 
-async function roam() {
+/** @param {{ expectToolSearch: boolean }} options */
+async function roam({ expectToolSearch }) {
   const { plugin, cliCheck } = stagePlugin();
   const api = join(root, "dist/src/api/v1");
   const ai = await load(join(dependency("pi-ai").realpath, "dist/index.js"));
@@ -355,9 +407,11 @@ async function roam() {
       context,
     );
     try {
-      const before = await probeRoam(harness, worker, ai, context, "before-restart");
+      /** @param {string} id */
+      const probe = (id) => probeRoam(harness, worker, ai, context, expectToolSearch, id);
+      const before = await probe("before-restart");
       await call(harness, "restart", context);
-      const after = await probeRoam(harness, worker, ai, context, "after-restart");
+      const after = await probe("after-restart");
       assert.ok(isDeepStrictEqual(after, before), "Roam exposure changed after restart");
       return { plugin: "fitchmultz.macuse", cliCheck, web, ...before, restart: "passed" };
     } finally {
@@ -894,8 +948,11 @@ async function main() {
   if (cell === 7) {
     return connectedMac();
   }
-  if (cell === 5 || cell === 6) {
-    return roam();
+  if (cell === 5) {
+    return roam({ expectToolSearch: false });
+  }
+  if (cell === 6) {
+    return roam({ expectToolSearch: true });
   }
   if (cell === 3 || cell === 4) {
     return verifyDurable();

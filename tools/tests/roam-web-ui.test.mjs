@@ -2271,6 +2271,20 @@ export class MacuseSession {
       ),
     };
 
+    /** @param {Record<string, unknown>} extension @param {string} name */
+    const findScriptTool = (extension, name) => {
+      const { namespace, tools: registered } = extension;
+      assert.equal(record(namespace).name, "fitchmultz__macuse");
+      assert.ok(isUnknownArray(registered));
+      assert.equal(registered.length, tools.length);
+      const registrations = registered.map(record);
+      for (const tool of registrations) {
+        assert.notEqual(tool.direct, true);
+        assert.deepEqual(tool.callers, ["tools"]);
+      }
+      return record(registrations.find((tool) => tool.name === name));
+    };
+
     const getTool = async (name = "macuse_list") => {
       assert.ok(host !== undefined && hostFunction(host.registry));
       const reg = record(await host.registry(HarnessPlugins, context));
@@ -2289,14 +2303,11 @@ export class MacuseSession {
         }
         const current = record(record(entry).value);
         if (isUnknownArray(current.tools) && current.tools.length === tools.length) {
-          return record(current.tools.find((t) => record(t).name === name));
+          return findScriptTool(current, name);
         }
         await nextTick();
       }
-      const ext = record(record(entry).value);
-      assert.ok(isUnknownArray(ext.tools));
-      assert.equal(ext.tools.length, tools.length);
-      return record(ext.tools.find((t) => record(t).name === name));
+      return findScriptTool(record(record(entry).value), name);
     };
 
     /** @type {Map<string, Record<string, unknown>>} */
@@ -2409,6 +2420,8 @@ async function verifyRoam(modules) {
   for (const part of ["package.json", "roam", "lib", "skills"]) {
     cpSync(join(repo, part), join(stage.path, part), { recursive: true });
   }
+  const manifest = record(JSON.parse(readFileSync(join(stage.path, "roam/plugin.json"), "utf8")));
+  assert.deepEqual(manifest.requires, ["pi.environments", "pi.harness", "pi.transcript"]);
   const root = join(modules, "pi-roam/dist");
   if (supportsRoamCli(modules)) {
     const cli = join(root, "pi-roam.js");

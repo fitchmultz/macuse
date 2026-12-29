@@ -112,6 +112,7 @@ function buildExtension(
   for (const tool of filtered) {
     guarded.push({
       ...tool,
+      callers: ["tools"],
       execute: async (
         args: Parameters<typeof tool.execute>[0],
         api: Parameters<typeof tool.execute>[1],
