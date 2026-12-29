@@ -235,7 +235,7 @@ function renderObjectSpec(spec: ObjectSpec, t: MacuseTranslator): string {
     case "actionOn":
       return t("actionOn", spec.advertised, renderTarget(spec.target, t));
     case "inField":
-      return t("actionIn", renderTarget(spec.target, t));
+      return t("actionIn", spec.target.kind, spec.target.arg);
     case "host":
       return spec.verb === "page_open" ? t("actionFor", spec.host) : t("actionTo", spec.host);
   }
@@ -528,16 +528,16 @@ export function file(call: Call): string | undefined {
   return savedImage(evidence(call), call.subject)?.path;
 }
 
-function countTuple(
-  result: Fields,
-): readonly [
+type CountTuple = readonly [
   apps: number,
   windows: number,
   tabs: number,
   displays: number,
   elements: number,
   steps: number,
-] {
+];
+
+function countTuple(result: Fields): CountTuple {
   const windows = rows(result.windows);
   const browsers = [...rows(result.browsers), ...windows.map((window) => record(window.browser))];
   const tabs = browsers.reduce((n, browser) => n + rows(browser.tabs).length, 0);
@@ -567,199 +567,241 @@ function focusOf(result: Fields) {
   return;
 }
 
-function factsOf(call: Call, result: Fields, t: MacuseTranslator): string {
-  const counts = t("counts", ...countTuple(result));
-  if (call.name.startsWith("macuse_record_") && typeof result.active === "boolean") {
-    return [result.active ? t("factRecording") : t("factNotRecording"), counts]
-      .filter(Boolean)
-      .join(" · ");
-  }
-  if (result.matched === true) {
-    return record(result.matchedCondition).kind === "window_absent"
-      ? t("factWindowClosed")
-      : t("factConditionMet");
-  }
-  if (call.name === "macuse_reset" && call.status === "done") {
-    return t("factClearedSnapshots");
-  }
-  const closed = result.observationSkipped === "window_closed" ? t("factWindowClosed") : "";
-  if (typeof result.completedCount === "number" && typeof result.totalCount === "number") {
-    return [t("factCompletedOf", result.completedCount, result.totalCount), closed]
-      .filter(Boolean)
-      .join(" · ");
-  }
-  return [counts, closed].filter(Boolean).join(" · ");
-}
+type StaticFactKey =
+  | "factWindowClosed"
+  | "factConditionMet"
+  | "factClearedSnapshots"
+  | "factActionDetailsTruncated"
+  | "requestMacTargets"
+  | "requestMacuseSession"
+  | "requestRestartHelper"
+  | "requestResetSession"
+  | "requestMacScreen"
+  | "requestMacActions";
 
-function requestOf(call: Call, args: Fields, target: string, t: MacuseTranslator): string {
+type FactSpec =
+  | { readonly kind: "none" }
+  | { readonly kind: "recording"; readonly active: boolean; readonly counts: CountTuple }
+  | { readonly kind: "static"; readonly key: StaticFactKey }
+  | {
+      readonly kind: "completed";
+      readonly completed: number;
+      readonly total: number;
+      readonly closed: boolean;
+      readonly truncated: boolean;
+    }
+  | {
+      readonly kind: "counts";
+      readonly counts: CountTuple;
+      readonly closed: boolean;
+      readonly truncated: boolean;
+    }
+  | {
+      readonly kind: "listScope";
+      readonly apps: boolean;
+      readonly windows: boolean;
+      readonly displays: boolean;
+      readonly tabs: boolean;
+      readonly query: string;
+    }
+  | {
+      readonly kind: "wait";
+      readonly condKind: string;
+      readonly text: string;
+      readonly running: boolean;
+    }
+  | { readonly kind: "headline"; readonly tool: string; readonly running: boolean };
+
+function selectRequestFactSpec(call: Call, args: Fields, hasTarget: boolean): FactSpec {
   switch (call.name) {
     case "macuse_list":
       return call.args.kind === "cut"
-        ? t("requestMacTargets")
-        : t(
-            "listScope",
-            args.includeApps !== false,
-            args.includeWindows !== false,
-            args.includeDisplays === true,
-            args.includeBrowserTabs === true,
-            sanitizeInline(args.query),
-          );
+        ? { kind: "static", key: "requestMacTargets" }
+        : {
+            kind: "listScope",
+            apps: args.includeApps !== false,
+            windows: args.includeWindows !== false,
+            displays: args.includeDisplays === true,
+            tabs: args.includeBrowserTabs === true,
+            query: sanitizeInline(args.query),
+          };
     case "macuse_reset":
       if (call.args.kind === "cut") {
-        return t("requestMacuseSession");
+        return { kind: "static", key: "requestMacuseSession" };
       }
-      return args.restart === true ? t("requestRestartHelper") : t("requestResetSession");
+      return {
+        kind: "static",
+        key: args.restart === true ? "requestRestartHelper" : "requestResetSession",
+      };
     case "macuse_wait": {
       const { condKind, text } = conditionSpecOf(args.condition);
-      return t("headlineWait", text, condKind, call.status !== "done", false);
+      return { kind: "wait", condKind, text, running: call.status !== "done" };
     }
     case "macuse_observe":
-      return target === "" ? t("requestMacScreen") : "";
+      return hasTarget ? { kind: "none" } : { kind: "static", key: "requestMacScreen" };
     case "macuse_act":
       if (call.args.kind === "cut") {
-        return t("factActionDetailsTruncated");
+        return { kind: "static", key: "factActionDetailsTruncated" };
       }
-      return target === "" ? t("requestMacActions") : "";
+      return hasTarget ? { kind: "none" } : { kind: "static", key: "requestMacActions" };
     default:
-      return t("headline", "", call.name, call.status !== "done", 1);
+      return { kind: "headline", tool: call.name, running: call.status !== "done" };
   }
 }
 
-function requestDescriptionMessage(
+function selectFactSpec(
   call: Call,
   args: Fields,
+  result: Fields,
+  hasTarget: boolean,
+  itemCount: number,
+  truncated: boolean,
+): FactSpec {
+  const counts = countTuple(result);
+  const closed = result.observationSkipped === "window_closed";
+  if (call.name.startsWith("macuse_record_") && typeof result.active === "boolean") {
+    return { kind: "recording", active: result.active, counts };
+  }
+  if (result.matched === true) {
+    return {
+      kind: "static",
+      key:
+        record(result.matchedCondition).kind === "window_absent"
+          ? "factWindowClosed"
+          : "factConditionMet",
+    };
+  }
+  if (call.name === "macuse_reset" && call.status === "done") {
+    return { kind: "static", key: "factClearedSnapshots" };
+  }
+  if (typeof result.completedCount === "number" && typeof result.totalCount === "number") {
+    return {
+      kind: "completed",
+      completed: result.completedCount,
+      total: result.totalCount,
+      closed,
+      truncated,
+    };
+  }
+  if (counts.some((count) => count >= 0) || closed) {
+    return { kind: "counts", counts, closed, truncated };
+  }
+  if (itemCount === 0) {
+    return selectRequestFactSpec(call, args, hasTarget);
+  }
+  return truncated ? { kind: "static", key: "factActionDetailsTruncated" } : { kind: "none" };
+}
+
+function renderFactSpec(spec: FactSpec, t: MacuseTranslator): string {
+  switch (spec.kind) {
+    case "none":
+      return "";
+    case "recording":
+      return [spec.active ? t("factRecording") : t("factNotRecording"), t("counts", ...spec.counts)]
+        .filter(Boolean)
+        .join(" · ");
+    case "static":
+      return t(spec.key);
+    case "completed":
+      return [
+        t("factCompletedOf", spec.completed, spec.total),
+        spec.closed ? t("factWindowClosed") : "",
+        spec.truncated ? t("factActionDetailsTruncated") : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    case "counts":
+      return [
+        t("counts", ...spec.counts),
+        spec.closed ? t("factWindowClosed") : "",
+        spec.truncated ? t("factActionDetailsTruncated") : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    case "listScope":
+      return t("listScope", spec.apps, spec.windows, spec.displays, spec.tabs, spec.query);
+    case "wait":
+      return t("headlineWait", spec.text, spec.condKind, spec.running, false);
+    case "headline":
+      return t("headline", "", spec.tool, spec.running, 1);
+  }
+}
+
+function factSpecMessage(
+  spec: FactSpec,
   targetSpec: TargetSpec,
   metadata: string,
-): MessageData {
-  const hasTarget = targetSpec.kind !== "raw" || targetSpec.arg !== "";
-  switch (call.name) {
-    case "macuse_list":
-      return call.args.kind === "cut"
-        ? messages.message(
-            "contextFact",
-            targetSpec.kind,
-            targetSpec.arg,
-            "requestMacTargets",
-            metadata,
-          )
-        : messages.message(
-            "contextListScope",
-            targetSpec.arg,
-            args.includeApps !== false,
-            args.includeWindows !== false,
-            args.includeDisplays === true,
-            args.includeBrowserTabs === true,
-            sanitizeInline(args.query),
-          );
-    case "macuse_reset": {
-      let key: string;
-      if (call.args.kind === "cut") {
-        key = "requestMacuseSession";
-      } else {
-        key = args.restart === true ? "requestRestartHelper" : "requestResetSession";
+): MessageData | string | undefined {
+  switch (spec.kind) {
+    case "none": {
+      if (targetSpec.kind !== "raw") {
+        return messages.message("contextFact", targetSpec.kind, targetSpec.arg, "", metadata);
       }
-      return messages.message("contextFact", targetSpec.kind, targetSpec.arg, key, metadata);
+      const line = [targetSpec.arg, metadata].filter(Boolean).join(" · ");
+      return line === "" ? undefined : line;
     }
-    case "macuse_wait": {
-      const { condKind, text } = conditionSpecOf(args.condition);
+    case "recording":
+      return messages.message(
+        "contextRecording",
+        targetSpec.kind,
+        targetSpec.arg,
+        spec.active,
+        spec.counts[5],
+        metadata,
+      );
+    case "static":
+      return messages.message("contextFact", targetSpec.kind, targetSpec.arg, spec.key, metadata);
+    case "completed":
+      return messages.message(
+        "contextCompleted",
+        targetSpec.kind,
+        targetSpec.arg,
+        spec.completed,
+        spec.total,
+        spec.closed,
+        spec.truncated,
+        metadata,
+      );
+    case "counts":
+      return messages.message(
+        "contextCounts",
+        targetSpec.kind,
+        targetSpec.arg,
+        spec.counts.join(","),
+        spec.closed,
+        spec.truncated,
+        metadata,
+      );
+    case "listScope":
+      return messages.message(
+        "contextListScope",
+        targetSpec.arg,
+        spec.apps,
+        spec.windows,
+        spec.displays,
+        spec.tabs,
+        spec.query,
+      );
+    case "wait":
       return messages.message(
         "contextWait",
         targetSpec.kind,
         targetSpec.arg,
-        condKind,
-        text,
-        call.status !== "done",
+        spec.condKind,
+        spec.text,
+        spec.running,
         metadata,
       );
-    }
-    case "macuse_observe":
-      return messages.message(
-        "contextFact",
-        targetSpec.kind,
-        targetSpec.arg,
-        hasTarget ? "" : "requestMacScreen",
-        metadata,
-      );
-    case "macuse_act": {
-      let key = "";
-      if (call.args.kind === "cut") {
-        key = "factActionDetailsTruncated";
-      } else if (!hasTarget) {
-        key = "requestMacActions";
-      }
-      return messages.message("contextFact", targetSpec.kind, targetSpec.arg, key, metadata);
-    }
-    default:
+    case "headline":
       return messages.message(
         "contextHeadline",
         targetSpec.kind,
         targetSpec.arg,
-        call.name,
-        call.status !== "done",
+        spec.tool,
+        spec.running,
         metadata,
       );
   }
-}
-
-function settledFactDescription(
-  call: Call,
-  result: Fields,
-  targetSpec: TargetSpec,
-  metadata: string,
-  truncated: boolean,
-): MessageData | undefined {
-  const counts = countTuple(result);
-  const closed = result.observationSkipped === "window_closed";
-  if (call.name.startsWith("macuse_record_") && typeof result.active === "boolean") {
-    return messages.message(
-      "contextRecording",
-      targetSpec.kind,
-      targetSpec.arg,
-      result.active,
-      counts[5],
-      metadata,
-    );
-  }
-  if (result.matched === true) {
-    const key =
-      record(result.matchedCondition).kind === "window_absent"
-        ? "factWindowClosed"
-        : "factConditionMet";
-    return messages.message("contextFact", targetSpec.kind, targetSpec.arg, key, metadata);
-  }
-  if (call.name === "macuse_reset" && call.status === "done") {
-    return messages.message(
-      "contextFact",
-      targetSpec.kind,
-      targetSpec.arg,
-      "factClearedSnapshots",
-      metadata,
-    );
-  }
-  if (typeof result.completedCount === "number" && typeof result.totalCount === "number") {
-    return messages.message(
-      "contextCompleted",
-      targetSpec.kind,
-      targetSpec.arg,
-      result.completedCount,
-      result.totalCount,
-      closed,
-      truncated,
-      metadata,
-    );
-  }
-  if (counts.some((count) => count >= 0) || closed) {
-    return messages.message(
-      "contextCounts",
-      targetSpec.kind,
-      targetSpec.arg,
-      counts.join(","),
-      closed,
-      truncated,
-      metadata,
-    );
-  }
-  return;
 }
 
 export function cardFallbackDescription(call: Call): MessageData | string | undefined {
@@ -768,28 +810,9 @@ export function cardFallbackDescription(call: Call): MessageData | string | unde
   const targetSpec = targetSpecOf(args, result);
   const metadata = savedImage(result, call.subject)?.metadata ?? "";
   const truncated = call.name === "macuse_act" && call.args.kind === "cut";
-  const settled = settledFactDescription(call, result, targetSpec, metadata, truncated);
-  if (settled !== undefined) {
-    return settled;
-  }
   const itemCount = Math.max(actionsOf(args).length, rows(result.steps).length);
-  if (itemCount === 0) {
-    return requestDescriptionMessage(call, args, targetSpec, metadata);
-  }
-  if (truncated) {
-    return messages.message(
-      "contextFact",
-      targetSpec.kind,
-      targetSpec.arg,
-      "factActionDetailsTruncated",
-      metadata,
-    );
-  }
-  if (targetSpec.kind !== "raw") {
-    return messages.message("contextFact", targetSpec.kind, targetSpec.arg, "", metadata);
-  }
-  const line = [targetSpec.arg, metadata].filter(Boolean).join(" · ");
-  return line === "" ? undefined : line;
+  const spec = selectFactSpec(call, args, result, hasTargetSpec(targetSpec), itemCount, truncated);
+  return factSpecMessage(spec, targetSpec, metadata);
 }
 
 export interface Detail {
@@ -832,29 +855,11 @@ function isWaitTimeout(call: Call, reason: Failure | undefined, items: Detail["i
   return items.length > 0 && items.every((item) => isWaitKind(item.kind));
 }
 
-function composeFacts(
-  call: Call,
-  args: Fields,
-  result: Fields,
-  target: string,
-  itemCount: number,
-  truncatedActions: boolean,
-  t: MacuseTranslator,
-): string {
-  const baseFacts = factsOf(call, result, t);
-  if (baseFacts !== "") {
-    return truncatedActions ? `${baseFacts} · ${t("factActionDetailsTruncated")}` : baseFacts;
-  }
-  if (itemCount === 0) {
-    return requestOf(call, args, target, t);
-  }
-  return truncatedActions ? t("factActionDetailsTruncated") : "";
-}
-
 export function detailOf(call: Call, t: MacuseTranslator = messages): Detail {
   const args = argsOf(call);
   const result = evidence(call);
-  const target = renderTarget(targetSpecOf(args, result), t);
+  const targetSpec = targetSpecOf(args, result);
+  const target = renderTarget(targetSpec, t);
   const steps = rows(result.steps);
   const actions = actionsOf(args);
   const reason = reasonOf(call, result, steps);
@@ -891,7 +896,15 @@ export function detailOf(call: Call, t: MacuseTranslator = messages): Detail {
       pending: running && index === steps.length,
     };
   });
-  const facts = composeFacts(call, args, result, target, items.length, truncatedActions, t);
+  const factSpec = selectFactSpec(
+    call,
+    args,
+    result,
+    hasTargetSpec(targetSpec),
+    items.length,
+    truncatedActions,
+  );
+  const facts = renderFactSpec(factSpec, t);
   return {
     target,
     items,

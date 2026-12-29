@@ -433,6 +433,14 @@ function formatTarget(words: LocaleTargetWords, kind: string, arg: string): stri
 const enTarget = (kind: string, arg: string): string => formatTarget(EN_TARGET_WORDS, kind, arg);
 const deTarget = (kind: string, arg: string): string => formatTarget(DE_TARGET_WORDS, kind, arg);
 
+function enInTarget(kind: string, arg: string): string {
+  return `in ${enTarget(kind, arg)}`;
+}
+
+function deInTarget(kind: string, arg: string): string {
+  return kind === "browserTab" ? "im Browser-Tab" : `in ${deTarget(kind, arg)}`;
+}
+
 function formatCounts(
   entries: readonly (readonly [count: number, singular: string, plural: string])[],
 ): string {
@@ -586,61 +594,99 @@ function deRunSummary(tool: string, count: number, place: "first" | "later"): st
   return count > 1 ? `${start} ${formatNumber(count)}-mal ${verb}` : `${start} ${verb}`;
 }
 
-export const messages = macusePlugin.messages({
-  en: {
-    headline: enHeadline,
-    plainHeadline: enPlainHeadline,
-    headlineWait: (text: string, condKind: string, running: boolean, plain: boolean) => {
-      const object = enCondition(condKind, text);
-      return plain ? enPlainHeadline(object, "wait", 1) : enHeadline(object, "wait", running, 1);
-    },
+interface LocaleCardPack {
+  readonly headline: (object: string, kind: string, running: boolean, count: number) => string;
+  readonly plainHeadline: (object: string, kind: string, count: number) => string;
+  readonly runSummary: (tool: string, count: number, place: "first" | "later") => string;
+  readonly target: (kind: string, arg: string) => string;
+  readonly inTarget: (kind: string, arg: string) => string;
+  readonly condition: (kind: string, text: string) => string;
+  readonly counts: (
+    apps: number,
+    windows: number,
+    tabs: number,
+    displays: number,
+    elements: number,
+    steps: number,
+  ) => string;
+  readonly listScope: (
+    apps: boolean,
+    windows: boolean,
+    displays: boolean,
+    tabs: boolean,
+    query: string,
+  ) => string;
+  readonly facts: typeof EN_STATIC_FACTS | typeof DE_STATIC_FACTS;
+  readonly onPrep: string;
+  readonly forPrep: string;
+  readonly toPrep: string;
+  readonly completedOf: (completed: number, total: number) => string;
+}
+
+function buildCardMessages(pack: LocaleCardPack) {
+  const {
+    headline,
+    plainHeadline,
+    runSummary,
+    target,
+    inTarget,
+    condition,
+    counts,
+    listScope,
+    facts,
+    onPrep,
+    forPrep,
+    toPrep,
+    completedOf,
+  } = pack;
+  const pickHeadline = (object: string, kind: string, running: boolean, plain: boolean): string =>
+    plain ? plainHeadline(object, kind, 1) : headline(object, kind, running, 1);
+
+  return {
+    headline,
+    plainHeadline,
+    headlineWait: (text: string, condKind: string, running: boolean, plain: boolean) =>
+      pickHeadline(condition(condKind, text), "wait", running, plain),
     headlineTarget: (
       targetKind: string,
       targetArg: string,
       kind: string,
       running: boolean,
       plain: boolean,
-    ) => {
-      const object = enTarget(targetKind, targetArg);
-      return plain ? enPlainHeadline(object, kind, 1) : enHeadline(object, kind, running, 1);
-    },
-    headlineHost: (host: string, kind: string, running: boolean, plain: boolean) => {
-      const object = `${kind === "page_open" ? "for" : "to"} ${host}`;
-      return plain ? enPlainHeadline(object, kind, 1) : enHeadline(object, kind, running, 1);
-    },
+    ) => pickHeadline(target(targetKind, targetArg), kind, running, plain),
+    headlineHost: (host: string, kind: string, running: boolean, plain: boolean) =>
+      pickHeadline(`${kind === "page_open" ? forPrep : toPrep} ${host}`, kind, running, plain),
     headlineInField: (
       targetArg: string,
       targetKind: string,
       kind: string,
       running: boolean,
       plain: boolean,
-    ) => {
-      const object = `in ${enTarget(targetKind, targetArg)}`;
-      return plain ? enPlainHeadline(object, kind, 1) : enHeadline(object, kind, running, 1);
-    },
+    ) => pickHeadline(inTarget(targetKind, targetArg), kind, running, plain),
     headlineAction: (
       advertised: string,
       targetKind: string,
       targetArg: string,
       running: boolean,
       plain: boolean,
-    ) => {
-      const object = `${advertised} on ${enTarget(targetKind, targetArg)}`;
-      return plain
-        ? enPlainHeadline(object, "action", 1)
-        : enHeadline(object, "action", running, 1);
-    },
-    runSummary: enRunSummary,
-    target: enTarget,
-    condition: enCondition,
-    actionOn: (advertised: string, target: string) => `${advertised} on ${target}`,
-    actionIn: (field: string) => `in ${field}`,
-    actionFor: (host: string) => `for ${host}`,
-    actionTo: (host: string) => `to ${host}`,
-    counts: enCounts,
-    listScope: enListScope,
+    ) =>
+      pickHeadline(
+        `${advertised} ${onPrep} ${target(targetKind, targetArg)}`,
+        "action",
+        running,
+        plain,
+      ),
+    runSummary,
+    target,
+    condition,
+    actionOn: (advertised: string, targetText: string) => `${advertised} ${onPrep} ${targetText}`,
+    actionIn: inTarget,
+    actionFor: (host: string) => `${forPrep} ${host}`,
+    actionTo: (host: string) => `${toPrep} ${host}`,
+    counts,
+    listScope,
     contextFact: (targetKind: string, targetArg: string, factKey: string, metadata: string) =>
-      joinParts(enTarget(targetKind, targetArg), staticFact(EN_STATIC_FACTS, factKey), metadata),
+      joinParts(target(targetKind, targetArg), staticFact(facts, factKey), metadata),
     contextCompleted: (
       targetKind: string,
       targetArg: string,
@@ -651,10 +697,10 @@ export const messages = macusePlugin.messages({
       metadata: string,
     ) =>
       joinParts(
-        enTarget(targetKind, targetArg),
-        `${formatNumber(completed)} of ${formatNumber(total)} completed`,
-        closed ? "Window closed" : "",
-        truncated ? "Action details truncated" : "",
+        target(targetKind, targetArg),
+        completedOf(completed, total),
+        closed ? facts.factWindowClosed : "",
+        truncated ? facts.factActionDetailsTruncated : "",
         metadata,
       ),
     contextRecording: (
@@ -665,9 +711,9 @@ export const messages = macusePlugin.messages({
       metadata: string,
     ) =>
       joinParts(
-        enTarget(targetKind, targetArg),
-        active ? "Recording" : "Not recording",
-        steps >= 0 ? enCounts(-1, -1, -1, -1, -1, steps) : "",
+        target(targetKind, targetArg),
+        active ? facts.factRecording : facts.factNotRecording,
+        steps >= 0 ? counts(-1, -1, -1, -1, -1, steps) : "",
         metadata,
       ),
     contextCounts: (
@@ -679,10 +725,10 @@ export const messages = macusePlugin.messages({
       metadata: string,
     ) =>
       joinParts(
-        enTarget(targetKind, targetArg),
-        enCounts(...parseCounts(countCsv)),
-        closed ? "Window closed" : "",
-        truncated ? "Action details truncated" : "",
+        target(targetKind, targetArg),
+        counts(...parseCounts(countCsv)),
+        closed ? facts.factWindowClosed : "",
+        truncated ? facts.factActionDetailsTruncated : "",
         metadata,
       ),
     contextListScope: (
@@ -692,7 +738,7 @@ export const messages = macusePlugin.messages({
       displays: boolean,
       tabs: boolean,
       query: string,
-    ) => joinParts(targetArg, enListScope(apps, windows, displays, tabs, query)),
+    ) => joinParts(targetArg, listScope(apps, windows, displays, tabs, query)),
     contextWait: (
       targetKind: string,
       targetArg: string,
@@ -702,8 +748,8 @@ export const messages = macusePlugin.messages({
       metadata: string,
     ) =>
       joinParts(
-        enTarget(targetKind, targetArg),
-        enHeadline(enCondition(condKind, condText), "wait", running, 1),
+        target(targetKind, targetArg),
+        headline(condition(condKind, condText), "wait", running, 1),
         metadata,
       ),
     contextHeadline: (
@@ -712,10 +758,30 @@ export const messages = macusePlugin.messages({
       tool: string,
       running: boolean,
       metadata: string,
-    ) => joinParts(enTarget(targetKind, targetArg), enHeadline("", tool, running, 1), metadata),
-    ...EN_STATIC_FACTS,
-    factCompletedOf: (completed: number, total: number) =>
-      `${formatNumber(completed)} of ${formatNumber(total)} completed`,
+    ) => joinParts(target(targetKind, targetArg), headline("", tool, running, 1), metadata),
+    ...facts,
+    factCompletedOf: completedOf,
+  };
+}
+
+export const messages = macusePlugin.messages({
+  en: {
+    ...buildCardMessages({
+      headline: enHeadline,
+      plainHeadline: enPlainHeadline,
+      runSummary: enRunSummary,
+      target: enTarget,
+      inTarget: enInTarget,
+      condition: enCondition,
+      counts: enCounts,
+      listScope: enListScope,
+      facts: EN_STATIC_FACTS,
+      onPrep: "on",
+      forPrep: "for",
+      toPrep: "to",
+      completedOf: (completed: number, total: number) =>
+        `${formatNumber(completed)} of ${formatNumber(total)} completed`,
+    }),
     screenshot: "Saved screenshot",
     noScreenshot: "No screenshot saved",
     disconnected: "Recording ended.",
@@ -807,134 +873,22 @@ export const messages = macusePlugin.messages({
     save: "Save",
   },
   de: {
-    headline: deHeadline,
-    plainHeadline: dePlainHeadline,
-    headlineWait: (text: string, condKind: string, running: boolean, plain: boolean) => {
-      const object = deCondition(condKind, text);
-      return plain ? dePlainHeadline(object, "wait", 1) : deHeadline(object, "wait", running, 1);
-    },
-    headlineTarget: (
-      targetKind: string,
-      targetArg: string,
-      kind: string,
-      running: boolean,
-      plain: boolean,
-    ) => {
-      const object = deTarget(targetKind, targetArg);
-      return plain ? dePlainHeadline(object, kind, 1) : deHeadline(object, kind, running, 1);
-    },
-    headlineHost: (host: string, kind: string, running: boolean, plain: boolean) => {
-      const object = `${kind === "page_open" ? "für" : "zu"} ${host}`;
-      return plain ? dePlainHeadline(object, kind, 1) : deHeadline(object, kind, running, 1);
-    },
-    headlineInField: (
-      targetArg: string,
-      targetKind: string,
-      kind: string,
-      running: boolean,
-      plain: boolean,
-    ) => {
-      const object = `in ${deTarget(targetKind, targetArg)}`;
-      return plain ? dePlainHeadline(object, kind, 1) : deHeadline(object, kind, running, 1);
-    },
-    headlineAction: (
-      advertised: string,
-      targetKind: string,
-      targetArg: string,
-      running: boolean,
-      plain: boolean,
-    ) => {
-      const object = `${advertised} auf ${deTarget(targetKind, targetArg)}`;
-      return plain
-        ? dePlainHeadline(object, "action", 1)
-        : deHeadline(object, "action", running, 1);
-    },
-    runSummary: deRunSummary,
-    target: deTarget,
-    condition: deCondition,
-    actionOn: (advertised: string, target: string) => `${advertised} auf ${target}`,
-    actionIn: (field: string) => `in ${field}`,
-    actionFor: (host: string) => `für ${host}`,
-    actionTo: (host: string) => `zu ${host}`,
-    counts: deCounts,
-    listScope: deListScope,
-    contextFact: (targetKind: string, targetArg: string, factKey: string, metadata: string) =>
-      joinParts(deTarget(targetKind, targetArg), staticFact(DE_STATIC_FACTS, factKey), metadata),
-    contextCompleted: (
-      targetKind: string,
-      targetArg: string,
-      completed: number,
-      total: number,
-      closed: boolean,
-      truncated: boolean,
-      metadata: string,
-    ) =>
-      joinParts(
-        deTarget(targetKind, targetArg),
+    ...buildCardMessages({
+      headline: deHeadline,
+      plainHeadline: dePlainHeadline,
+      runSummary: deRunSummary,
+      target: deTarget,
+      inTarget: deInTarget,
+      condition: deCondition,
+      counts: deCounts,
+      listScope: deListScope,
+      facts: DE_STATIC_FACTS,
+      onPrep: "auf",
+      forPrep: "für",
+      toPrep: "zu",
+      completedOf: (completed: number, total: number) =>
         `${formatNumber(completed)} von ${formatNumber(total)} abgeschlossen`,
-        closed ? "Fenster geschlossen" : "",
-        truncated ? "Aktionsdetails gekürzt" : "",
-        metadata,
-      ),
-    contextRecording: (
-      targetKind: string,
-      targetArg: string,
-      active: boolean,
-      steps: number,
-      metadata: string,
-    ) =>
-      joinParts(
-        deTarget(targetKind, targetArg),
-        active ? "Aufzeichnung läuft" : "Keine Aufzeichnung",
-        steps >= 0 ? deCounts(-1, -1, -1, -1, -1, steps) : "",
-        metadata,
-      ),
-    contextCounts: (
-      targetKind: string,
-      targetArg: string,
-      countCsv: string,
-      closed: boolean,
-      truncated: boolean,
-      metadata: string,
-    ) =>
-      joinParts(
-        deTarget(targetKind, targetArg),
-        deCounts(...parseCounts(countCsv)),
-        closed ? "Fenster geschlossen" : "",
-        truncated ? "Aktionsdetails gekürzt" : "",
-        metadata,
-      ),
-    contextListScope: (
-      targetArg: string,
-      apps: boolean,
-      windows: boolean,
-      displays: boolean,
-      tabs: boolean,
-      query: string,
-    ) => joinParts(targetArg, deListScope(apps, windows, displays, tabs, query)),
-    contextWait: (
-      targetKind: string,
-      targetArg: string,
-      condKind: string,
-      condText: string,
-      running: boolean,
-      metadata: string,
-    ) =>
-      joinParts(
-        deTarget(targetKind, targetArg),
-        deHeadline(deCondition(condKind, condText), "wait", running, 1),
-        metadata,
-      ),
-    contextHeadline: (
-      targetKind: string,
-      targetArg: string,
-      tool: string,
-      running: boolean,
-      metadata: string,
-    ) => joinParts(deTarget(targetKind, targetArg), deHeadline("", tool, running, 1), metadata),
-    ...DE_STATIC_FACTS,
-    factCompletedOf: (completed: number, total: number) =>
-      `${formatNumber(completed)} von ${formatNumber(total)} abgeschlossen`,
+    }),
     screenshot: "Bildschirmfoto gespeichert",
     noScreenshot: "Kein Bildschirmfoto gespeichert",
     disconnected: "Aufzeichnung beendet.",

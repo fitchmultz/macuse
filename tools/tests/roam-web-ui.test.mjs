@@ -763,7 +763,7 @@ nodeTest(
     assert.equal(renderMessageWithCatalog(enCatalog, tabFillLabel.verb), "Typed in Browser tab");
     assert.equal(
       renderMessageWithCatalog(deCatalog, tabFillLabel.verb),
-      "Text in Browser-Tab eingegeben",
+      "Text im Browser-Tab eingegeben",
     );
 
     const windowPasteLabel = cardLabel(
@@ -800,6 +800,19 @@ nodeTest(
     assert.equal(
       renderMessageWithCatalog(deCatalog, rawFillLabel.verb),
       "Text in Search eingegeben",
+    );
+
+    // App-supplied control name literally named "Browser-Tab" stays intact ("in Browser-Tab").
+    const rawBrowserTabLabel = cardLabel(
+      call("macuse_act", {
+        action: { type: "page_fill", target: { name: "Browser-Tab" }, value: "secret" },
+      }),
+      false,
+    );
+    assert.equal(rawBrowserTabLabel.object, "Browser-Tab");
+    assert.equal(
+      renderMessageWithCatalog(deCatalog, rawBrowserTabLabel.verb),
+      "Text in Browser-Tab eingegeben",
     );
 
     assert.equal(
