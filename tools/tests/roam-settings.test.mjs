@@ -787,7 +787,7 @@ nodeTest(
       stopGate.resolve();
     }
 
-    await assert.rejects(blockedCall, /disabled|no longer active|forbidden/i);
+    await assert.rejects(blockedCall, /Macuse is no longer active in this session\./u);
     await reloadDone;
     assert.equal(dispatchCount(), 1);
     assert.equal(spy.options.length, 1);
@@ -927,32 +927,27 @@ nodeTest(
     );
     assert.equal(dispatchCount(), 2);
 
-    // 3. Once the failure clears, a subsequent teardown recovers cleanly and dispatch succeeds again.
+    // 3. Once the failure clears, re-enabling a tool (without a new runtime knob change) retries
+    //    teardown and recovers cleanly so dispatch succeeds again.
     spy.stopError = undefined;
-    const beforeRecovery = (await harness.host.registry(HarnessPlugins, context)).value.get(
-      "fitchmultz.macuse.agent",
-    )?.value;
     await server.host.root(
       async (ctx) => {
         const edit = withTicks(await ctx.get(MacuseSettingsKind.contract, seed), "edit");
         assert.ok(edit !== undefined);
-        await edit.configure({ idleTimeoutMs: 90_000 }, ctx);
+        await edit.switchTool({ tool: "macuse_record_stop", on: true }, ctx);
       },
       context,
       { principal: by },
     );
-    await until(
-      await harness.host.registry(HarnessPlugins, context),
-      (map) => {
-        const current = map.get("fitchmultz.macuse.agent")?.value;
-        return current !== undefined && current !== beforeRecovery;
-      },
-      within("recovered extension after prior stopAll failure", context),
+    await waitForOfferedTools(
+      harness,
+      (names) => names.length === MACUSE_TOOLS.length,
+      "all Macuse tools restored after re-enabling record_stop",
     );
     const recovered = await executeOfferedTool(harness, "macuse_list", server.home);
     assert.equal(recovered.isError, false);
     assert.equal(dispatchCount(), 3);
-    assert.equal(spy.options.at(-1)?.idleTimeoutMs, 90_000);
+    assert.equal(spy.options.at(-1)?.idleTimeoutMs, 60_000);
   },
 );
 
@@ -966,10 +961,16 @@ nodeTest(
       folder: ids.folder("/workspace"),
     };
     /** @type {import("@earendil-works/pi-roam/v1/harness").Location} */
+    const unverifiedLocation = {
+      machine: ids.thing("unverified-remote", Machine),
+      folder: ids.folder("/workspace"),
+    };
+    /** @type {import("@earendil-works/pi-roam/v1/harness").Location} */
     const localLocation = {
       machine: ids.thing("local-mac", Machine),
       folder: ids.folder("/workspace"),
     };
+    let failLocalEnvLookup = false;
     class RemoteLinuxEnv extends NodeExecutionEnv {
       /** @override */
       id = "ssh:linux-box";
@@ -1082,7 +1083,13 @@ nodeTest(
           locations,
           env: async (location) => {
             if (location.machine === localLocation.machine) {
+              if (failLocalEnvLookup) {
+                return;
+              }
               return localEnv;
+            }
+            if (location.machine === unverifiedLocation.machine) {
+              return;
             }
             remoteProbeStarted.resolve();
             if (remoteProbeGate !== undefined) {
@@ -1160,8 +1167,26 @@ nodeTest(
     staleGate.resolve();
     await nextTick();
     assert.equal(offeredCount(), MACUSE_TOOLS.length);
+    const capturedLocalTool = await getOfferedTool(harness, "macuse_list");
 
-    // 3. Switching back to remote Linux withdraws all Macuse tools again.
+    // 3. Transient env failure on the SAME verified local Mac preserves compatibility,
+    //    while switching to an unverified remote machine whose env returns undefined hides tools.
+    failLocalEnvLookup = true;
+    setLocations({ main: { ...localLocation, folder: ids.folder("/workspace/sub") } });
+    await nextTick();
+    assert.equal(offeredCount(), MACUSE_TOOLS.length);
+    failLocalEnvLookup = false;
+
+    setLocations({ main: unverifiedLocation });
+    await until(
+      plugins,
+      (map) => (map.get("fitchmultz.macuse.agent")?.value.tools?.length ?? -1) === 0,
+      within("Macuse hidden on unverified machine with transient env failure", context),
+    );
+    assert.equal(offeredCount(), 0);
+
+    // 4. Switching back to remote Linux withdraws all Macuse tools and refuses a captured tool
+    //    handle with the host-incompatibility error (never claiming "disabled in settings").
     setLocations({ main: remoteLocation });
     await until(
       plugins,
@@ -1169,5 +1194,54 @@ nodeTest(
       within("Macuse withdrawn again on remote Linux host", context),
     );
     assert.equal(offeredCount(), 0);
+    await assert.rejects(
+      invokeTool(capturedLocalTool, server.home),
+      /available only when the session runs on an Apple Silicon Mac/u,
+    );
+
+    // 5. Replacing SessionHarness with a new OpenHarness is observed cleanly without blocking.
+    const replacementSessionFacet = defineFacet((h) => {
+      contribute(h, "test.harness.replacement", (self) => {
+        /** @type {Record<string, import("@earendil-works/pi-roam/v1/harness").Location>} */
+        const replacementInitial = { main: localLocation };
+        const rawLocations = self.writable(replacementInitial);
+        const locations = self.derive([rawLocations], ([current]) => current);
+        /** @type {import("@earendil-works/pi-roam/v1/worker/harness").Deadline} */
+        const initialDeadline = { wakeAt: undefined };
+        const deadline = self.writable(initialDeadline);
+        const active = self.writable(false);
+        /** @type {import("@earendil-works/pi-roam/v1/worker/harness").OpenHarness} */
+        const replacementOpen = {
+          durable,
+          closing: false,
+          deadline,
+          active,
+          objects: undefined,
+          location: async () => undefined,
+          locations,
+          env: async () => localEnv,
+          ready: async () => undefined,
+          submit: async () => {
+            throw new Error("unused in test");
+          },
+        };
+        self.contribute(SessionHarness, replacementOpen);
+      });
+    });
+    await harness.host.reload(
+      [
+        { name: "pi.harness", facet: stubHarness },
+        { name: "test.session", facet: replacementSessionFacet },
+        { name: "fitchmultz.macuse", facet: workerFacet },
+      ],
+      context,
+    );
+    await until(
+      plugins,
+      (map) =>
+        (map.get("fitchmultz.macuse.agent")?.value.tools?.length ?? 0) === MACUSE_TOOLS.length,
+      within("Macuse restored on replacement SessionHarness", context),
+    );
+    assert.equal(offeredCount(), MACUSE_TOOLS.length);
   },
 );
