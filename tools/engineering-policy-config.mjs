@@ -751,8 +751,40 @@ function checkWorkflow(file, label = file) {
   return { triggers: workflow.on, jobs: workflow.jobs };
 }
 
+function checkScopeWorkflow() {
+  const scope = checkWorkflow(scopeWorkflow);
+  same("Scope triggers", scope.triggers, {
+    workflow_call: {
+      outputs: {
+        "docs-only": { value: "${{ jobs.scope.outputs.docs-only }}" },
+      },
+    },
+  });
+  const job = scope.jobs.scope;
+  if (!isRecord(job) || !Array.isArray(job.steps)) {
+    throw new Error(`${scopeWorkflow} scope job is missing`);
+  }
+  if (job.if !== undefined || job.strategy !== undefined) {
+    throw new Error(`${scopeWorkflow} scope job may not skip or expand`);
+  }
+  same("Scope job outputs", job.outputs, {
+    "docs-only": "${{ steps.diff.outputs.docs-only }}",
+  });
+  const diffSteps = job.steps.filter((step) => isRecord(step) && step.id === "diff");
+  if (diffSteps.length !== 1) {
+    throw new Error(`${scopeWorkflow} must define diff step exactly once`);
+  }
+  same("Scope diff step", diffSteps[0], {
+    id: "diff",
+    env: {
+      BASE_SHA: "${{ github.event.pull_request.base.sha || github.event.before }}",
+    },
+    run: "bash .github/scripts/ci-scope.sh",
+  });
+}
+
 function checkCi() {
-  checkWorkflow(scopeWorkflow);
+  checkScopeWorkflow();
   const workflow = checkWorkflow(".github/workflows/ci.yml", "CI workflow");
   same("CI triggers", workflow.triggers, {
     pull_request: { branches: ["main"] },

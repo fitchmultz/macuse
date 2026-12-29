@@ -1007,6 +1007,27 @@ nodeTest(
         "true",
         () => assertPolicyFails(workspace, /Pi compatibility gate: policy mismatch/),
       );
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci-scope.yml",
+        "value: ${{ jobs.scope.outputs.docs-only }}",
+        "value: 'true'",
+        () => assertPolicyFails(workspace, /Scope triggers: policy mismatch/),
+      );
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci-scope.yml",
+        "docs-only: ${{ steps.diff.outputs.docs-only }}",
+        "docs-only: 'true'",
+        () => assertPolicyFails(workspace, /Scope job outputs: policy mismatch/),
+      );
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci-scope.yml",
+        "run: bash .github/scripts/ci-scope.sh",
+        'run: echo "docs-only=true" >> "$GITHUB_OUTPUT"',
+        () => assertPolicyFails(workspace, /Scope diff step: policy mismatch/),
+      );
     });
 
     await t.test("enforces workflow lint step presence, modifiers, and ordering", () => {
