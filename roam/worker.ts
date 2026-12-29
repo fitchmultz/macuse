@@ -374,23 +374,31 @@ export default defineFacet((host, facet) => {
 
       return {
         ready: async (ctx) => {
-          await awaitPendingStop();
           const open = await until(harness, (session) => session !== undefined, ctx);
-          if (open !== undefined && !probeSettled.value) {
-            if (activeProbe === undefined) {
-              runHostProbe(open, open.locations.value, ctx).catch(() => undefined);
+          while (!isAborted(ctx)) {
+            await awaitPendingStop();
+            if (open !== undefined && !probeSettled.value) {
+              if (activeProbe === undefined) {
+                runHostProbe(open, open.locations.value, ctx).catch(() => undefined);
+              }
+              await until(probeSettled, (settled) => settled, ctx);
             }
-            await until(probeSettled, (settled) => settled, ctx);
+            const settledTarget = wanted.value[0];
+            await until(
+              plugins,
+              (value) =>
+                probeSettled.value && value.get(configured.name)?.value === wanted.value[0],
+              ctx,
+            );
+            await awaitPendingStop();
+            if (
+              probeSettled.value &&
+              plugins.value.get(configured.name)?.value === wanted.value[0] &&
+              settledTarget === wanted.value[0]
+            ) {
+              return;
+            }
           }
-          await awaitPendingStop();
-          await until(
-            plugins,
-            (value) => {
-              const current = value.get(configured.name)?.value;
-              return probeSettled.value && current === wanted.value[0];
-            },
-            ctx,
-          );
         },
         again: againWhen<MacuseSettingsState[keyof MacuseSettingsState], string>(
           read === undefined ? [] : SETTINGS_READ.map((key) => read[key]),
