@@ -4,7 +4,7 @@ The `fitchmultz.macuse` plugin lets Pi Roam agents read and control Mac apps and
 
 - Server facet (`roam/server.ts`): registers the seeded `Macuse` settings thing (`fitchmultz.macuse.settings`, implementing `AgentTools`) with workspace overrides, `pi.json` policy values, and edit locks, and contributes the `@macuse` skill on Fitch Pi Roam. On hosts without plugin skills, install `skills/macuse` under `~/.config/pi/skills/` on the execution machine.
 - Worker facet (`roam/worker.ts`): watches the nearest readable `Macuse` settings thing, offers enabled tools through code mode (`return await api("fitchmultz__macuse")`), and applies effective runtime settings to local sessions. Reloading or disabling the plugin, hiding Macuse at a workspace, or changing runtime settings closes local sessions.
-- Web facet (`roam/web.tsx`): registers the native Global Settings -> **Agent tools** -> **Macuse** screen, transcript tool cards, inline screenshot galleries, standalone saved-screenshot artifact cards, and English and German copy.
+- Web facet (`roam/web.tsx`): registers the native Global Settings -> **Agent tools** -> **Macuse** screen, transcript tool cards, inline screenshot galleries, standalone saved-screenshot artifact cards, and English copy.
 
 ## Settings
 

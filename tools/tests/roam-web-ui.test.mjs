@@ -1025,16 +1025,9 @@ function verifySettingsRegistration(registries) {
   const english = record(
     registries.get("chord.translations")?.find((row) => record(row).locale === "en"),
   );
-  const german = record(
-    registries.get("chord.translations")?.find((row) => record(row).locale === "de"),
-  );
   const en = record(english.messages);
-  const de = record(german.messages);
-  assert.deepEqual(Object.keys(de).sort(), Object.keys(en).sort());
   assert.equal(en.kindTitle, "Macuse");
-  assert.equal(de.kindTitle, "Macuse");
   assert.equal(en.permissionPromptsDefault, "Default (env)");
-  assert.equal(de.permissionPromptsDefault, "Standard (Umgebung)");
   return en;
 }
 
