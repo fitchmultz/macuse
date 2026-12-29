@@ -110,6 +110,7 @@ function buildExtension(
         api: Parameters<typeof tool.execute>[1],
         ctx: Parameters<typeof tool.execute>[2],
       ) => {
+        assertToolDispatchable(tool.name);
         await awaitPendingStop();
         assertToolDispatchable(tool.name);
         return tool.execute(args, api, ctx);
@@ -336,6 +337,13 @@ export default defineFacet((host, facet) => {
     ): Promise<void> => {
       if (isAborted(ctx) || !hasNativeTools) {
         return;
+      }
+      const targets = uniqueLocationsByMachine(locations);
+      if (
+        currentVerifiedMachine !== undefined &&
+        targets.some((location) => location.machine !== currentVerifiedMachine)
+      ) {
+        currentVerifiedMachine = undefined;
       }
       const generation = ++probeGeneration;
       probeSettled.set(false);
