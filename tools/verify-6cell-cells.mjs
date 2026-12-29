@@ -213,23 +213,43 @@ async function resultFor(conversation, context, id) {
 
 /** @param {unknown} harness @param {Fields} worker @param {Fields} ai @param {unknown} context @param {string} id */
 async function probeRoam(harness, worker, ai, context, id) {
-  const code = `const namespace = await describeNamespace("fitchmultz__macuse");
-return JSON.stringify({ names: namespace.tools, result: await tools.macuse_act(${JSON.stringify(invalid)}) });`;
-  /** @type {string[]} */
-  const offered = [];
-  call(harness, "respond", [
-    /** @param {unknown} request */
-    (request) => {
-      const tools = call(ai, "getCurrentTools", record(request).messages);
-      offered.push(...records(tools).map((tool) => string(tool.name)));
+  const namespace = "fitchmultz__macuse";
+  const code = `const namespace = ${JSON.stringify(namespace)};
+const { tools: names } = await describeNamespace(namespace);
+const declarations = await api(namespace);
+const matches = await searchTools("macuse_act", { namespace });
+return JSON.stringify({
+  names,
+  declared: names.filter(name => declarations.includes(name)),
+  found: matches.some(({ name }) => name === "macuse_act"),
+  result: await tools.macuse_act(${JSON.stringify(invalid)}),
+});`;
+  /** @type {Set<string>} */
+  const offered = new Set();
+  const searchId = `${id}-search`;
+  const run = { searched: false, scripted: false };
+  /** @param {unknown} request */
+  const step = (request) => {
+    const tools = records(call(ai, "getCurrentTools", record(request).messages));
+    for (const tool of tools) {
+      offered.add(string(tool.name));
+    }
+    if (!run.scripted && !run.searched && offered.has("tool_search")) {
+      run.searched = true;
+      return toolMessage(worker, "tool_search", { query: "macuse_act", namespace }, searchId);
+    }
+    if (!run.scripted) {
+      run.scripted = true;
       return toolMessage(worker, "codemode", { code }, id);
-    },
-    done(worker),
-  ]);
+    }
+    return done(worker);
+  };
+  call(harness, "respond", [step, step, step]);
   const settled = record(await call(harness, "ask", id, context));
   assert.equal(settled.status, "done", JSON.stringify(settled));
-  const direct = offered.filter((tool) => tool.startsWith("macuse_")).sort();
+  const direct = [...offered].filter((tool) => tool.startsWith("macuse_")).sort();
   assert.deepEqual(direct, []);
+  assert.ok(offered.has("codemode"));
   const sections = call(harness, "sections");
   const guidance = string(call(sections, "get", "macos"));
   assert.match(guidance, /api\("fitchmultz__macuse"\)/u);
@@ -247,18 +267,28 @@ return JSON.stringify({ names: namespace.tools, result: await tools.macuse_act($
   }
   const opened = record(await call(harness, "harness", context));
   const conversation = await call(opened.durable, "root", context);
+  if (run.searched) {
+    const search = await resultFor(conversation, context, searchId);
+    assert.equal(search.isError, false, JSON.stringify(search));
+    assert.match(string(records(search.content).at(-1)?.text), /tools\.macuse_act/u);
+  }
   const response = await resultFor(conversation, context, id);
   assert.equal(response.isError, false, JSON.stringify(response));
-  const { names, result } = record(JSON.parse(string(records(response.content).at(-1)?.text)));
+  const { names, declared, found, result } = record(
+    JSON.parse(string(records(response.content).at(-1)?.text)),
+  );
   assert.ok(isUnknownArray(names));
   const codeMode = names.map(string).sort();
   assert.deepEqual(codeMode, all);
+  assert.ok(isUnknownArray(declared));
+  assert.deepEqual(declared.map(string).sort(), all);
+  assert.equal(found, true);
   const evidence = record(result);
   assert.equal(evidence.isError, true);
   assert.equal(record(evidence.error).message, validationMessage);
   assert.equal(evidence.outcome, "not_dispatched");
   assert.equal(evidence.dispatched, false);
-  return { direct, codeMode, outcome: evidence.outcome };
+  return { direct, codeMode, toolSearch: run.searched, outcome: evidence.outcome };
 }
 
 /** @param {string} stage @param {Fields} api */
