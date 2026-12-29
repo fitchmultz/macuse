@@ -3,7 +3,9 @@ import { cpSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
+import { setImmediate as nextTick } from "node:timers/promises";
 import {
+  awaitWithContext,
   BACKGROUND_CONTEXT as context,
   idOf,
   until,
@@ -49,6 +51,7 @@ const REPO_ROOT = realpathSync(join(import.meta.dirname, "../.."));
 /**
  * @typedef {{
  *   readonly options: Array<Record<string, unknown>>;
+ *   dispatched: number;
  *   stopped: number;
  *   stopGate?: Promise<void> | undefined;
  *   onStopStarted?: (() => void) | undefined;
@@ -73,6 +76,7 @@ export class MacuseSession {
     spy.options.push({ ...options });
   }
   async callTool(tool) {
+    spy.dispatched += 1;
     return {
       content: [{ type: "text", text: "ok" }],
       details: { macuse: { tool, apps: [], windows: [] } },
@@ -142,7 +146,7 @@ async function waitForOfferedTools(harness, predicate, label) {
 
 /** @returns {SessionSpy} */
 function createSessionSpy() {
-  return { options: [], stopped: 0 };
+  return { options: [], dispatched: 0, stopped: 0 };
 }
 
 /** @param {unknown} fn @returns {fn is (...args: unknown[]) => unknown} */
@@ -153,14 +157,21 @@ function isCallable(fn) {
 /**
  * @param {import("@earendil-works/pi-roam/v1/testing").TestHarness} harness
  * @param {string} toolName
- * @param {string} cwd
  */
-async function executeOfferedTool(harness, toolName, cwd) {
+async function getOfferedTool(harness, toolName) {
   const plugins = await harness.host.registry(HarnessPlugins, context);
   const ext = plugins.value.get("fitchmultz.macuse.agent")?.value;
   assert.ok(ext !== undefined && isUnknownArray(ext.tools));
   const tool = ext.tools.find((candidate) => candidate.name === toolName);
   assert.ok(tool !== undefined);
+  return tool;
+}
+
+/**
+ * @param {object} tool
+ * @param {string} cwd
+ */
+async function invokeTool(tool, cwd) {
   /** @type {unknown} */
   const execute = Reflect.get(tool, "execute");
   assert.ok(isCallable(execute));
@@ -194,6 +205,15 @@ async function executeOfferedTool(harness, toolName, cwd) {
   );
   assert.ok(isObject(raw));
   return raw;
+}
+
+/**
+ * @param {import("@earendil-works/pi-roam/v1/testing").TestHarness} harness
+ * @param {string} toolName
+ * @param {string} cwd
+ */
+async function executeOfferedTool(harness, toolName, cwd) {
+  return invokeTool(await getOfferedTool(harness, toolName), cwd);
 }
 
 nodeTest(
@@ -427,6 +447,7 @@ nodeTest(
     const spyKeyName = `macuse.roam.settings.worker.${process.pid}.${Date.now()}`;
     const spy = createSessionSpy();
     const stopCount = () => spy.stopped;
+    const dispatchCount = () => spy.dispatched;
     Reflect.set(globalThis, Symbol.for(spyKeyName), spy);
     const pluginRoot = stagePluginWithSpy(spyKeyName);
     t.after(() => {
@@ -486,8 +507,9 @@ nodeTest(
     assert.equal(filtered.tools.includes("macuse_list"), true);
     assert.equal(stopCount(), 0);
 
-    // 3. Updating runtime knobs stops active sessions; a call arriving mid-stop waits for teardown
-    //    before constructing a fresh MacuseSession with the new timeout/prompt options.
+    // 3. Updating runtime knobs stops active sessions; a captured tool call arriving mid-stop
+    //    waits for teardown before dispatching or constructing a fresh MacuseSession.
+    const capturedListTool = await getOfferedTool(harness, "macuse_list");
     /** @type {PromiseWithResolvers<void>} */
     const stopGate = Promise.withResolvers();
     /** @type {PromiseWithResolvers<void>} */
@@ -497,25 +519,34 @@ nodeTest(
       spy.onStopStarted = undefined;
       stopStarted.resolve();
     };
-    await server.host.root(
-      async (ctx) => {
-        const edit = withTicks(await ctx.get(MacuseSettingsKind.contract, seed), "edit");
-        assert.ok(edit !== undefined);
-        await edit.configure({ idleTimeoutMs: 120_000, permissionPrompts: false }, ctx);
-      },
-      context,
-      { principal: by },
-    );
-    await stopStarted.promise;
-    const midStopCall = executeOfferedTool(harness, "macuse_list", server.home);
-    await Promise.resolve();
-    // While stopAll() is still running, no new session has been constructed yet.
-    assert.equal(spy.options.length, 1);
-    spy.stopGate = undefined;
-    stopGate.resolve();
+    /** @type {Promise<Record<string, unknown>>} */
+    let midStopCall;
+    try {
+      await server.host.root(
+        async (ctx) => {
+          const edit = withTicks(await ctx.get(MacuseSettingsKind.contract, seed), "edit");
+          assert.ok(edit !== undefined);
+          await edit.configure({ idleTimeoutMs: 120_000, permissionPrompts: false }, ctx);
+        },
+        context,
+        { principal: by },
+      );
+      await awaitWithContext(stopStarted.promise, within("stopAll start", context));
+      assert.equal(dispatchCount(), 1);
+      midStopCall = invokeTool(capturedListTool, server.home);
+      await nextTick();
+      // While stopAll() is still running, neither a new dispatch nor a new session has occurred.
+      assert.equal(dispatchCount(), 1);
+      assert.equal(spy.options.length, 1);
+    } finally {
+      spy.onStopStarted = undefined;
+      spy.stopGate = undefined;
+      stopGate.resolve();
+    }
     const secondResult = await midStopCall;
     assert.equal(secondResult.isError, false);
     assert.equal(stopCount(), 1);
+    assert.equal(dispatchCount(), 2);
     assert.equal(spy.options.length, 2);
     const secondOptions = spy.options[1];
     assert.ok(secondOptions !== undefined);
