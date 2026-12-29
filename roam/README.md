@@ -21,7 +21,9 @@ Low-level helper path, signing, and host identity variables (`MACUSE_HELPER_DIR`
 
 `@fitchmultz/macuse` is private (`package.json` sets `"private": true`). Install it from Git (`git:github.com/fitchmultz/macuse`) or a full checkout so `lib/macuse-session.mjs` and the native helper assets are available alongside `roam/`.
 
-Start the conversation on the Apple Silicon Mac you want to control. It can be Roam's own Mac or a remote Mac connected through Roam. Intel Macs, Linux, and Android don't offer Macuse tools. On a remote Mac, install Macuse with `pi install git:github.com/fitchmultz/macuse` or make the installed `macuse` CLI available on its `PATH`. The remote Mac needs arm64 Node.js and a signed-in macOS desktop, and uses its own apps, browser profiles, and permission grants. Screenshots saved to files and other file paths are on that Mac.
+Start the conversation on the Apple Silicon Mac you want to control. It can be Roam's own Mac or a remote Mac connected through Roam. On a remote Mac, install Macuse with `pi install git:github.com/fitchmultz/macuse` or make the installed `macuse` CLI available on its `PATH`. The remote Mac needs arm64 Node.js and a signed-in macOS desktop, and uses its own apps, browser profiles, and permission grants. Screenshots saved to files and other file paths are on that Mac.
+
+When Macuse is enabled, Official Roam 1.12 registers its tools for the whole session if any conversation uses a supported Mac. Code mode can list them in a conversation running on Linux, Android, or an Intel Mac in the same session, but Macuse refuses those calls before they reach a helper.
 
 On Roam hosts with private prompts, `page_enter_code` opens a single-use **Sign-in code** drawer for people listed with participant or higher access on the session’s share list (including owners). Viewers and group-only members do not receive the drawer; enter the code directly on the verified site instead. Check the host before entering the code. The answer goes to the sign-in field without appearing in chat or saved session history. Sites can submit it immediately.
 

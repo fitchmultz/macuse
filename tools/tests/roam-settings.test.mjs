@@ -1445,7 +1445,32 @@ nodeTest(
       },
     );
 
-    // Switching away disconnects the old remote bridge; Intel never gets tools or a probe.
+    await t.test(
+      "Macuse only dispatches to the supported Mac in a mixed-host session",
+      async () => {
+        changeLocations({ 1: remoteMacLocation, 2: remoteLocation, 3: intelMacLocation });
+        await readyFn(context);
+        const list = await getOfferedTool(harness, "macuse_list");
+        const unavailable = /available only when the session runs on an Apple Silicon Mac/u;
+        await assert.rejects(
+          invokeTool(list, remoteEnv.cwd, remoteEnv, { conversationId: "2", docs }),
+          unavailable,
+        );
+        await assert.rejects(
+          invokeTool(list, intelMac.cwd, intelMac, { conversationId: "3", docs }),
+          unavailable,
+        );
+        const again = await invokeTool(list, remoteMac.cwd, remoteMac, primary);
+        assert.deepEqual(again.output, remoteResult.output);
+        assert.deepEqual(remoteCloses, [legacyMac.id]);
+        assert.deepEqual(
+          starts.map(({ id }) => id),
+          [remoteMac.id, legacyMac.id],
+        );
+      },
+    );
+
+    // Switching the last supported conversation away disconnects its bridge and hides the tools.
     setLocations({ 1: intelMacLocation });
     await waitForOfferedTools(harness, (names) => names.length === 0, "Intel Mac is incompatible");
     await awaitWithContext(started.exited, within("remote bridge closed on switch", context));
