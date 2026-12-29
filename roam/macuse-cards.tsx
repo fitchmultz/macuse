@@ -18,66 +18,26 @@ import {
   type ToolCard,
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import {
+  cardDescription,
+  cardLabel,
   type Detail,
   detailOf,
   failure,
   file,
   labelParts,
+  recoveryKey,
   sanitizeInline,
   usePlainHeadline,
 } from "./macuse-card-format.ts";
 import styles from "./macuse-cards.module.css";
 import { messages } from "./messages.ts";
 
-const recovery = {
-  wrongMac: "recoverWrongMac",
-  focus: "recoverFocus",
-  staleSnapshot: "recoverStaleSnapshot",
-  targetNotFound: "recoverTargetNotFound",
-  ambiguousTarget: "recoverAmbiguousTarget",
-  targetChanged: "recoverTargetChanged",
-  verificationFailed: "recoverVerificationFailed",
-  alreadyRecording: "recoverAlreadyRecording",
-  invalidArgument: "recoverInvalidArgument",
-  sessionDetached: "recoverSessionDetached",
-  timeout: "recoverTimeout",
-  notSent: "recoverNotSent",
-  unknown: "recoverUnknown",
-  unavailable: "recoverUnavailable",
-  failed: "recoverFailed",
-  interrupted: "recoverInterrupted",
-} as const;
-
-function recoveryKey(detail: Detail) {
-  if (detail.reason === undefined) {
-    return;
-  }
-  return detail.waitTimeout ? "recoverWaitTimeout" : recovery[detail.reason];
-}
-
 function label(call: CardCall, running: boolean): Label {
-  const { kind, object, count } = labelParts(call);
-  const verb =
-    !running && usePlainHeadline(call)
-      ? messages.message("plainHeadline", object, kind, count)
-      : messages.message("headline", object, kind, running, count);
-  return object === "" ? { kind: "tool", verb } : { kind: "tool", verb, object };
+  return cardLabel(call, running);
 }
 
 function description(call: ToolCall): MessageData | string | undefined {
-  const detail = detailOf(call);
-  const recover = recoveryKey(detail);
-  if (recover !== undefined) {
-    return messages.message(recover);
-  }
-  if (detail.disconnected) {
-    return detail.summary === "" ? messages.message("disconnected") : detail.summary;
-  }
-  if (detail.focus !== undefined) {
-    return messages.message(detail.focus);
-  }
-  const line = [detail.target, detail.facts, detail.image?.metadata].filter(Boolean).join(" · ");
-  return line === "" ? undefined : line;
+  return cardDescription(call);
 }
 
 function Screenshot({ detail }: { readonly detail: Detail }) {
@@ -105,7 +65,7 @@ function Screenshot({ detail }: { readonly detail: Detail }) {
 
 function MacuseArtifactCard({ call }: { readonly call: ItemCall }) {
   const { t } = useMessages(messages);
-  const detail = detailOf(call);
+  const detail = detailOf(call, t);
   if (detail.image !== undefined) {
     return (
       <Stack align="stretch" gap="small" className={styles.panel}>
@@ -114,7 +74,7 @@ function MacuseArtifactCard({ call }: { readonly call: ItemCall }) {
       </Stack>
     );
   }
-  const { kind, object, count } = labelParts(call);
+  const { kind, object, count } = labelParts(call, t);
   const title = usePlainHeadline(call)
     ? t("plainHeadline", object, kind, count)
     : t("headline", object, kind, false, count);
@@ -224,7 +184,8 @@ function Step({ item, live }: { readonly item: Detail["items"][number]; readonly
 }
 
 function MacuseDetail({ call }: { readonly call: ToolCall | NestedCall }) {
-  const detail = detailOf(call);
+  const { t } = useMessages(messages);
+  const detail = detailOf(call, t);
   const { target, facts, image, items } = detail;
   const context = [target, facts, image?.metadata].filter(Boolean).join(" · ");
   const live = call.status === "running" || call.status === "pending" || call.status === "parked";
