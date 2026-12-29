@@ -100,18 +100,11 @@ function loadSessionConstructor(): SessionConstructor {
 
 function buildExtension(
   baseExtension: Extension,
-  enabledTools: ReadonlySet<string> | undefined,
+  enabledTools: ReadonlySet<string>,
   assertToolDispatchable: (name: string) => void,
   prepareDispatch: (api: ToolApi, ctx: Context) => Promise<void>,
 ): Extension {
-  const baseTools = baseExtension.tools ?? [];
-  if (enabledTools !== undefined && enabledTools.size === 0) {
-    return { name: baseExtension.name, tools: [], sections: [] };
-  }
-  const filtered =
-    enabledTools === undefined
-      ? baseTools
-      : baseTools.filter((tool) => enabledTools.has(tool.name));
+  const filtered = (baseExtension.tools ?? []).filter((tool) => enabledTools.has(tool.name));
   if (filtered.length === 0) {
     return { name: baseExtension.name, tools: [], sections: [] };
   }
@@ -159,7 +152,7 @@ export default defineFacet((host, facet) => {
     const processes = self.registry(MachineProcesses);
     let Session: SessionConstructor | undefined;
     let runtimeOptions: RuntimeOptions = { idleTimeoutMs: null, permissionPrompts: null };
-    let allowedTools: ReadonlySet<string> | undefined;
+    let allowedTools: ReadonlySet<string> = new Set();
     let disposed = false;
     const isDisposed = (): boolean => disposed;
     const isAborted = (ctx: Context): boolean => ctx.abortSignal?.aborted === true || isDisposed();
@@ -177,7 +170,10 @@ export default defineFacet((host, facet) => {
       );
     }
 
-    function createMacuseSession({ cwd, env }: DurableSessionOptions): MacuseSessionLike {
+    function createMacuseSession(
+      { cwd, env }: DurableSessionOptions,
+      onDisconnect: () => void,
+    ): MacuseSessionLike {
       if (disposed) {
         throw forbidden("Macuse is no longer active in this session.");
       }
@@ -211,7 +207,7 @@ export default defineFacet((host, facet) => {
             },
             ctx,
           );
-        });
+        }, onDisconnect);
       }
       Session ??= loadSessionConstructor();
       return new Session({ cwd, ...settings });
@@ -226,7 +222,7 @@ export default defineFacet((host, facet) => {
         requireLocalEnv: true,
         supportsEnvironment,
         requestCode: roamCodeRequester(roamWorker),
-        createSession: (options) => createMacuseSession(options),
+        createSession: createMacuseSession,
       },
     );
 
@@ -314,10 +310,10 @@ export default defineFacet((host, facet) => {
         settled = pendingStop;
       }
     };
-    let locationWatchAbort: AbortController | undefined;
+    let locationWatch: { open: OpenHarness; controller: AbortController } | undefined;
     const stopLocationWatch = (): void => {
-      locationWatchAbort?.abort();
-      locationWatchAbort = undefined;
+      locationWatch?.controller.abort();
+      locationWatch = undefined;
     };
     self.open(
       () => Promise.resolve(controller),
@@ -330,16 +326,15 @@ export default defineFacet((host, facet) => {
       },
     );
 
-    const hasNativeTools = (baseExtension.tools?.length ?? 0) > 0;
     let hostCompatible = false;
-    const hostReady = self.writable<boolean>(!hasNativeTools);
+    const hostReady = self.writable<boolean>(true);
     let probeGeneration = 0;
     const emptyExtension: Extension = { name: baseExtension.name, tools: [], sections: [] };
     const assertToolDispatchable = (name: string): void => {
       if (disposed) {
         throw forbidden("Macuse is no longer active in this session.");
       }
-      if (allowedTools !== undefined && !allowedTools.has(name)) {
+      if (!allowedTools.has(name)) {
         throw forbidden("This Macuse tool is disabled in settings.");
       }
     };
@@ -420,7 +415,7 @@ export default defineFacet((host, facet) => {
       locations: Readonly<Record<string, Location>>,
       ctx: Context,
     ): Promise<void> => {
-      if (isAborted(ctx) || !hasNativeTools || open !== harness.value) {
+      if (isAborted(ctx) || allowedTools.size === 0 || open !== harness.value) {
         return;
       }
       const generation = ++probeGeneration;
@@ -513,40 +508,36 @@ export default defineFacet((host, facet) => {
       }
     };
 
-    self.on(wanted, async ({ value }, ctx) => {
-      const open = await until(harness, (session) => session !== undefined, ctx);
-      if (open === undefined || isAborted(ctx)) {
-        return;
+    self.on(wanted, ({ value }, ctx) => {
+      if (!isAborted(ctx)) {
+        installed.set(hostCompatible && harness.value !== undefined ? value : [emptyExtension]);
       }
-      installed.set(hostCompatible ? value : [emptyExtension]);
     });
 
-    self.on(harness, ({ value: open }) => {
-      if (locationWatchAbort !== undefined) {
-        queueStop();
-      }
+    const reconcileLocationWatch = (open: OpenHarness | undefined): void => {
       stopLocationWatch();
       verifiedHosts = new Map();
       localDefault = false;
       hostCompatible = false;
-      if (!hasNativeTools) {
-        return;
-      }
-      if (open === undefined) {
-        if (!disposed) {
-          probeGeneration += 1;
-          hostReady.set(false);
-          installed.set([emptyExtension]);
-          publishWanted();
-          queueStop();
-        }
-        return;
-      }
-      const watchController = new AbortController();
-      locationWatchAbort = watchController;
-      hostReady.set(false);
+      const enabled = allowedTools.size > 0;
+      hostReady.set(!enabled);
       installed.set([emptyExtension]);
-      watchHarnessLocations(open, watchController.signal).catch(() => undefined);
+      if (enabled && open !== undefined) {
+        const watchController = new AbortController();
+        locationWatch = { open, controller: watchController };
+        watchHarnessLocations(open, watchController.signal).catch(() => undefined);
+      }
+    };
+
+    self.on(harness, ({ value: open }) => {
+      if (disposed || (locationWatch !== undefined && locationWatch.open === open)) {
+        return;
+      }
+      if (locationWatch !== undefined) {
+        queueStop();
+      }
+      reconcileLocationWatch(open);
+      publishWanted();
     });
 
     thingHarness(self, MacuseSettingsKind, (held) => {
@@ -565,7 +556,8 @@ export default defineFacet((host, facet) => {
       runtimeOptions = nextRuntime;
 
       const baseTools = baseExtension.tools ?? [];
-      const hadRecordStop = allowedTools === undefined || allowedTools.has("macuse_record_stop");
+      const wasEnabled = allowedTools.size > 0;
+      const hadRecordStop = allowedTools.has("macuse_record_stop");
       if (read === undefined) {
         allowedTools = new Set();
       } else {
@@ -574,8 +566,12 @@ export default defineFacet((host, facet) => {
           baseTools.filter((tool) => !disabled.has(tool.name)).map((tool) => tool.name),
         );
       }
+      const enabled = allowedTools.size > 0;
       const recordStopDisabled = hadRecordStop && !allowedTools.has("macuse_record_stop");
 
+      if (wasEnabled !== enabled) {
+        reconcileLocationWatch(harness.value);
+      }
       const configured = publishWanted();
       if (
         runtimeChanged ||
@@ -589,11 +585,7 @@ export default defineFacet((host, facet) => {
       return {
         ready: async (ctx) => {
           while (!isAborted(ctx)) {
-            const open =
-              harness.value ?? (await until(harness, (session) => session !== undefined, ctx));
-            if (open === undefined) {
-              continue;
-            }
+            const open = harness.value;
             if (!hostReady.value) {
               await until(hostReady, (ready) => ready, ctx);
             }

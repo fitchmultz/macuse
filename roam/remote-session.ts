@@ -91,7 +91,7 @@ function notDispatched(tool: string, message: string): MacuseResult {
   };
 }
 
-function openBridge(start: StartProcess, env: DurableExecutionEnv | undefined) {
+function openBridge(start: StartProcess, env: DurableExecutionEnv | undefined, onEnd: () => void) {
   const ended = new AbortController();
   const ready = Promise.withResolvers<undefined>();
   const calls = new Map<number, PendingCall>();
@@ -125,9 +125,12 @@ function openBridge(start: StartProcess, env: DurableExecutionEnv | undefined) {
   });
   const started = Promise.resolve().then(() => pipe.start());
   const stop = (cause = new Error("Macuse on the target Mac disconnected.")): Promise<void> => {
-    closing ??= Promise.resolve().then(() => pipe.close());
-    ended.abort(cause);
-    ready.reject(cause);
+    if (closing === undefined) {
+      closing = Promise.resolve().then(() => pipe.close());
+      ended.abort(cause);
+      ready.reject(cause);
+      onEnd();
+    }
     return closing;
   };
   const connected = awaitWithContext(Promise.all([started, ready.promise]), launchContext).then(
@@ -260,11 +263,13 @@ function openBridge(start: StartProcess, env: DurableExecutionEnv | undefined) {
 
 export class RemoteMacuseSession implements MacuseSessionLike {
   readonly #start: StartProcess;
+  readonly #onDisconnect: (() => void) | undefined;
   #bridge: ReturnType<typeof openBridge> | undefined;
   #stopped = false;
 
-  constructor(start: StartProcess) {
+  constructor(start: StartProcess, onDisconnect?: () => void) {
     this.#start = start;
+    this.#onDisconnect = onDisconnect;
   }
 
   async callTool(
@@ -273,17 +278,14 @@ export class RemoteMacuseSession implements MacuseSessionLike {
     options: DurableSessionCallOptions = {},
   ): Promise<MacuseResult> {
     const cancelled = () => options.signal?.aborted === true;
-    const prior = this.#bridge;
-    if (prior?.ended.aborted === true) {
-      await prior.stop();
-      if (this.#bridge === prior) {
-        this.#bridge = undefined;
-      }
-    }
     if (this.#stopped || cancelled()) {
       return notDispatched(tool, "Cancelled before dispatch.");
     }
-    this.#bridge ??= openBridge(this.#start, options.env);
+    this.#bridge ??= openBridge(this.#start, options.env, () => {
+      if (!this.#stopped) {
+        this.#onDisconnect?.();
+      }
+    });
     const bridge = this.#bridge;
     try {
       const signal = options.signal ?? bridge.ended;

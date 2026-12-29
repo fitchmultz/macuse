@@ -222,38 +222,45 @@ async function getOfferedTool(harness, toolName) {
  * @param {string} cwd
  * @param {import("../../lib/durable/types.d.mts").DurableExecutionEnv} [env]
  * @param {{ conversationId?: string; docs?: Map<string, Record<string, unknown>> }} [identity]
+ * @param {Record<string, unknown>} [args]
  */
 async function invokeTool(
   tool,
   cwd,
   env = { id: "node:local", os: process.platform, arch: process.arch, cwd },
   { conversationId = "conv-settings", docs = new Map() } = {},
+  args = {},
 ) {
   /** @type {unknown} */
   const execute = Reflect.get(tool, "execute");
   assert.ok(isCallable(execute));
-  /** @param {unknown} id */
-  const stateFor = (id) => {
-    const key = String(id);
+  /** @param {unknown} token @param {unknown} id */
+  const stateFor = (token, id) => {
+    assert.ok(isObject(token) && isObject(token.definition));
+    const { kind, initial } = token.definition;
+    const key = `${String(kind)}:${String(id)}`;
     let current = docs.get(key);
     if (current === undefined) {
-      current = {};
+      assert.ok(isCallable(initial));
+      const value = initial();
+      assert.ok(isObject(value));
+      current = value;
       docs.set(key, current);
     }
     return current;
   };
   const raw = await execute(
-    {},
+    args,
     {
       conversationId,
       env,
       /** @param {unknown} _key @param {unknown} value */
       memo: async (_key, value) => value,
-      /** @param {unknown} _doc @param {unknown} id */
-      snapshot: async (_doc, id) => ({ ...stateFor(id) }),
+      /** @param {unknown} doc @param {unknown} id */
+      snapshot: async (doc, id) => ({ ...stateFor(doc, id) }),
       /** @param {(tx: { doc: (doc: unknown, id: unknown) => Promise<Record<string, unknown>> }) => Promise<void>} fn */
       commit: async (fn) => {
-        await fn({ doc: async (_doc, id) => stateFor(id) });
+        await fn({ doc: async (doc, id) => stateFor(doc, id) });
       },
     },
     context,
@@ -1007,7 +1014,7 @@ nodeTest(
     let unameProbes = 0;
     let otherProbes = 0;
     let oldFolderRemoved = false;
-    /** @typedef {{ started: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> }} ProbeGate */
+    /** @typedef {{ started: PromiseWithResolvers<void>; release: PromiseWithResolvers<void>; signal?: AbortSignal | undefined }} ProbeGate */
     /** @type {ProbeGate | undefined} */
     let remoteMacProbe;
     /** @type {ProbeGate | undefined} */
@@ -1019,6 +1026,7 @@ nodeTest(
     /** @param {ProbeGate | undefined} gate @param {import("@earendil-works/pi-roam/v1").Context} ctx */
     const waitOnProbe = async (gate, ctx) => {
       if (gate !== undefined) {
+        gate.signal = ctx.abortSignal;
         gate.started.resolve();
         await awaitWithContext(gate.release.promise, ctx);
       }
@@ -1259,6 +1267,7 @@ nodeTest(
             /** @param {unknown} frame */
             const emit = (frame) => options.onStdout(Buffer.from(`${JSON.stringify(frame)}\n`));
             emit({ jsonrpc: "2.0", method: "ready" });
+            let recording = false;
             return {
               exited: exited.promise,
               closeStdin: close,
@@ -1269,6 +1278,9 @@ nodeTest(
                 const expectedCwd = oldFolderRemoved ? movedMac.cwd : legacyMac.cwd;
                 assert.equal(request.params.cwd, expectedCwd);
                 const tool = request.params.tool;
+                if (tool === "macuse_record_start") {
+                  recording = true;
+                }
                 emit({
                   jsonrpc: "2.0",
                   id: request.id,
@@ -1286,6 +1298,13 @@ nodeTest(
                       completedCount: null,
                       totalCount: null,
                       savedImage: null,
+                      ...(tool === "macuse_list" ? { windows: [{ windowId: 42 }] } : {}),
+                      ...(tool === "macuse_record_start" || tool === "macuse_record_status"
+                        ? { active: recording }
+                        : {}),
+                      ...(tool === "macuse_observe"
+                        ? { window: { windowId: 42 }, snapshotId: "old-snapshot" }
+                        : {}),
                     },
                   },
                 });
@@ -1315,7 +1334,22 @@ nodeTest(
       ],
       context,
     );
-    await awaitWithContext(remoteProbeStarted.promise, within("initial remote probe", context));
+    const partsReg = await harness.host.registry(ThingHarnessParts, context);
+    const macusePart = partsReg.value.get(MacuseSettingsKind.name)?.value.part;
+    assert.ok(macusePart !== undefined);
+    await t.test("unreadable settings settle empty without starting a remote probe", async () => {
+      assert.equal(
+        await Promise.race([remoteProbeStarted.promise.then(() => true), nextTick(false)]),
+        false,
+        "no host lookup should run without enabled tools",
+      );
+      const ready = macusePart([], sessionObjects).ready;
+      assert.ok(ready);
+      await ready(context);
+      assert.equal(offeredCount(), 0);
+    });
+    const partResult = macusePart(heldMacuse, sessionObjects);
+    await awaitWithContext(remoteProbeStarted.promise, within("enabled remote probe", context));
     await until(
       plugins,
       (map) => (map.get("fitchmultz.macuse.agent")?.value.tools?.length ?? -1) === 0,
@@ -1323,10 +1357,6 @@ nodeTest(
     );
     assert.equal(offeredCount(), 0);
     assert.deepEqual(plugins.value.get("fitchmultz.macuse.agent")?.value.sections ?? [], []);
-    const partsReg = await harness.host.registry(ThingHarnessParts, context);
-    const macusePart = partsReg.value.get(MacuseSettingsKind.name)?.value.part;
-    assert.ok(macusePart !== undefined);
-    const partResult = macusePart(heldMacuse, sessionObjects);
     let readySettled = false;
     const readyFn = partResult.ready;
     assert.ok(readyFn !== undefined);
@@ -1585,6 +1615,66 @@ nodeTest(
       "legacy remote Mac",
     );
     assert.equal(unameProbes, 2);
+
+    await t.test("disabling all tools cancels SSH probing until re-enabled", async () => {
+      /** @param {import("../../roam/settings-contract.ts").MacuseToolName[]} disabled */
+      const applyDisabled = async (disabled) => {
+        await server.host.root(
+          async (ctx) => {
+            const edit = withTicks(await ctx.get(MacuseSettingsKind.contract, seed), "edit");
+            assert.ok(edit);
+            await edit.configure({ disabled }, ctx);
+          },
+          context,
+          { principal: by },
+        );
+        await waitForOfferedTools(
+          heldHarness,
+          (names) => names.length === MACUSE_TOOLS.length - disabled.length,
+          "Macuse disabled-tool settings received",
+        );
+        const ready = macusePart(heldMacuse, sessionObjects).ready;
+        assert.ok(ready);
+        return ready;
+      };
+      /** @type {ProbeGate} */
+      const gate = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+      legacyMacProbe = gate;
+      try {
+        await waitForOfferedTools(
+          heldHarness,
+          (names) => names.length === MACUSE_TOOLS.length,
+          "initial Macuse tools before disabling",
+        );
+        changeLocations({ 1: legacyMacLocation, 2: remoteMacLocation });
+        await awaitWithContext(gate.started.promise, within("SSH uname started", context));
+        const disabledReady = await applyDisabled([...MACUSE_TOOLS]);
+        assert.equal(gate.signal?.aborted, true, "disabling tools must cancel in-flight uname");
+        await disabledReady(context);
+        assert.equal(offeredCount(), 0);
+
+        const before = unameProbes;
+        changeLocations({ 1: movedMacLocation });
+        await nextTick();
+        assert.equal(unameProbes, before, "location changes must not probe while disabled");
+        changeLocations({ 1: intelMacLocation });
+        const enabledReady = await applyDisabled([]);
+        await enabledReady(context);
+        assert.equal(unameProbes, before, "re-enable must probe the current Intel location");
+        assert.equal(offeredCount(), 0);
+      } finally {
+        legacyMacProbe = undefined;
+        gate.release.resolve();
+        await applyDisabled([]);
+        changeLocations({ 1: legacyMacLocation });
+        await waitForOfferedTools(
+          harness,
+          (names) => names.length === MACUSE_TOOLS.length,
+          "legacy Mac after settings restore",
+        );
+      }
+    });
+
     const legacyResult = await invokeTool(remoteList, legacyMac.cwd, legacyMac, primary);
     assert.equal(legacyResult.isError, false);
     assert.deepEqual(legacyResult.output, [{ type: "text", text: "on ssh:legacy-mac" }]);
@@ -1675,14 +1765,38 @@ nodeTest(
       );
     });
 
-    await t.test("a disconnected bridge relaunches in the new folder on the same Mac", async () => {
+    await t.test("bridge loss ends recording and expires snapshots before relaunch", async () => {
       const before = starts.length;
       await move({ 1: movedMacLocation }, "same Mac with a new working folder");
       oldFolderRemoved = true;
       assert.equal((await invokeTool(remoteList, movedMac.cwd, movedMac, primary)).isError, false);
       assert.equal(starts.length, before, "a folder move alone must keep the bridge alive");
+      const recordStart = await getOfferedTool(harness, "macuse_record_start");
+      const recordStatus = await getOfferedTool(harness, "macuse_record_status");
+      const recording = await invokeTool(recordStart, movedMac.cwd, movedMac, primary);
+      assert.ok(isObject(recording.structuredOutput));
+      assert.equal(recording.structuredOutput.active, true);
+      const observe = await getOfferedTool(harness, "macuse_observe");
+      const observation = await invokeTool(observe, movedMac.cwd, movedMac, primary, {
+        windowId: 42,
+      });
+      assert.ok(isObject(observation.structuredOutput));
+      assert.equal(observation.structuredOutput.snapshotId, "old-snapshot");
       legacyBridge.disconnect();
       await nextTick();
+      const stopped = await invokeTool(recordStatus, movedMac.cwd, movedMac, primary);
+      assert.ok(isObject(stopped.structuredOutput));
+      assert.equal(stopped.structuredOutput.stopReason, "disconnect");
+      assert.equal(stopped.structuredOutput.dispatched, false);
+      const act = await getOfferedTool(harness, "macuse_act");
+      const stale = await invokeTool(act, movedMac.cwd, movedMac, primary, {
+        windowId: 42,
+        snapshotId: "old-snapshot",
+        action: { type: "press", ref: "e1" },
+      });
+      assert.ok(isObject(stale.structuredOutput) && isObject(stale.structuredOutput.error));
+      assert.equal(stale.structuredOutput.error.code, "stale_snapshot");
+      assert.equal(starts.length, before, "status and stale actions must not launch a new bridge");
       const result = await invokeTool(remoteList, movedMac.cwd, movedMac, primary);
       assert.equal(result.isError, false, JSON.stringify(result.structuredOutput));
       assert.equal(starts.length, before + 1);

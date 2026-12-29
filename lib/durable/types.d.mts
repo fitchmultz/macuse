@@ -249,11 +249,15 @@ export type MacuseDurableOptions = {
   readonly arch?: string | undefined;
   /** Hosts that can start remote sessions may allow the execution environments they verified. */
   readonly supportsEnvironment?: ((env: DurableExecutionEnv) => boolean) | undefined;
+  /** A session can report an unexpected disconnect through its own callback. */
   readonly createSession?:
-    | ((options: {
-        readonly cwd?: string | undefined;
-        readonly env?: DurableExecutionEnv | undefined;
-      }) => MacuseSessionLike | Promise<MacuseSessionLike>)
+    | ((
+        options: {
+          readonly cwd?: string | undefined;
+          readonly env?: DurableExecutionEnv | undefined;
+        },
+        onDisconnect: () => void,
+      ) => MacuseSessionLike | Promise<MacuseSessionLike>)
     | undefined;
   readonly requestCode?:
     | ((host: string, signal: AbortSignal, context?: DurableContext) => Promise<string | undefined>)

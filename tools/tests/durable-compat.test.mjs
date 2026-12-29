@@ -731,19 +731,22 @@ nodeTest(
 );
 
 nodeTest(
-  "per-conversation MacuseSession isolation and stop cleanup operate independently",
+  "per-conversation MacuseSession stops and late disconnects leave replacement sessions alone",
   async () => {
     const primitives = createMockPrimitives();
     const store = createMockDurableStore();
     /** @type {FakeSessionRecord[]} */
     const created = [];
+    /** @type {(() => void)[]} */
+    const disconnects = [];
     const { extension, controller } = createMacuseDurableHostWithPrimitives(primitives, {
       platform: "darwin",
       arch: "arm64",
       hostId: "mac-isolation",
-      createSession: () => {
+      createSession: (_options, onDisconnect) => {
         const record = createFakeSession();
         created.push(record);
+        disconnects.push(onDisconnect);
         return record.session;
       },
     });
@@ -765,8 +768,17 @@ nodeTest(
     assert.equal(secondSession.getStopCount(), 0);
     assert.deepEqual(controller.activeConversationIds(), [secondId]);
 
+    await list.execute({}, store.createApi({ conversationId: "conv-a", env: localEnv }), {});
+    const [disconnectOld] = disconnects;
+    const replacement = created[2];
+    assert.ok(disconnectOld !== undefined && replacement !== undefined);
+    disconnectOld();
+    assert.deepEqual(controller.activeConversationIds().sort(), [firstId, secondId]);
+    assert.equal(replacement.getStopCount(), 0);
+
     await controller.stopAll();
     assert.equal(secondSession.getStopCount(), 1);
+    assert.equal(replacement.getStopCount(), 1);
     assert.deepEqual(controller.activeConversationIds(), []);
   },
 );
