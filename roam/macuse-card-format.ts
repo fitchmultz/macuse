@@ -25,8 +25,8 @@ type ObjectSpec =
   | { readonly kind: "raw"; readonly text: string }
   | { readonly kind: "target"; readonly target: TargetSpec }
   | { readonly kind: "condition"; readonly condKind: string; readonly text: string }
-  | { readonly kind: "actionOn"; readonly advertised: string; readonly target: string }
-  | { readonly kind: "inField"; readonly field: string }
+  | { readonly kind: "actionOn"; readonly advertised: string; readonly target: TargetSpec }
+  | { readonly kind: "inField"; readonly target: TargetSpec }
   | { readonly kind: "host"; readonly host: string; readonly verb: "page_open" | "page_navigate" };
 
 function record(value: unknown): Fields {
@@ -160,13 +160,20 @@ function hostOf(value: unknown): string {
   return typeof value === "string" ? sanitizeInline(URL.parse(value)?.hostname) : "";
 }
 
+function resolveControlTarget(control: string, target: TargetSpec): TargetSpec {
+  return control !== "" ? { kind: "raw", arg: control } : target;
+}
+
+function hasTargetSpec(target: TargetSpec): boolean {
+  return target.kind !== "raw" || target.arg !== "";
+}
+
 function actionObjectSpec(
   kind: string,
   action: Fields,
   control: string,
   target: TargetSpec,
 ): ObjectSpec {
-  const rawTarget = target.kind === "raw" ? target.arg : "";
   switch (kind) {
     case "wait": {
       const { condKind, text } = conditionSpecOf(action.condition);
@@ -174,16 +181,15 @@ function actionObjectSpec(
     }
     case "action": {
       const advertised = sanitizeInline(action.name);
-      const targetControl = first(control, rawTarget);
+      const resolved = resolveControlTarget(control, target);
       if (advertised === "") {
-        return targetControl !== ""
-          ? { kind: "raw", text: targetControl }
-          : { kind: "target", target };
+        return resolved.kind === "raw"
+          ? { kind: "raw", text: resolved.arg }
+          : { kind: "target", target: resolved };
       }
-      if (targetControl !== "") {
-        return { kind: "actionOn", advertised, target: targetControl };
-      }
-      return { kind: "raw", text: advertised };
+      return hasTargetSpec(resolved)
+        ? { kind: "actionOn", advertised, target: resolved }
+        : { kind: "raw", text: advertised };
     }
     case "click":
     case "hover":
@@ -193,15 +199,18 @@ function actionObjectSpec(
       return { kind: "raw", text: first(control, action.key) };
     case "type":
     case "paste": {
-      const field = first(control, rawTarget);
-      return field === "" ? { kind: "raw", text: "" } : { kind: "inField", field };
+      const resolved = resolveControlTarget(control, target);
+      return hasTargetSpec(resolved)
+        ? { kind: "inField", target: resolved }
+        : { kind: "raw", text: "" };
     }
     case "read":
-    case "page_read":
-      if (control !== "") {
-        return { kind: "raw", text: control };
-      }
-      return target.kind === "raw" ? { kind: "raw", text: target.arg } : { kind: "target", target };
+    case "page_read": {
+      const resolved = resolveControlTarget(control, target);
+      return resolved.kind === "raw"
+        ? { kind: "raw", text: resolved.arg }
+        : { kind: "target", target: resolved };
+    }
     case "page_open":
     case "page_navigate": {
       const host = hostOf(action.url);
@@ -224,9 +233,9 @@ function renderObjectSpec(spec: ObjectSpec, t: MacuseTranslator): string {
     case "condition":
       return t("condition", spec.condKind, spec.text);
     case "actionOn":
-      return t("actionOn", spec.advertised, spec.target);
+      return t("actionOn", spec.advertised, renderTarget(spec.target, t));
     case "inField":
-      return t("actionIn", spec.field);
+      return t("actionIn", renderTarget(spec.target, t));
     case "host":
       return spec.verb === "page_open" ? t("actionFor", spec.host) : t("actionTo", spec.host);
   }
@@ -325,16 +334,30 @@ export function cardLabel(call: CardCall, running: boolean): Label {
         verb: messages.message("headlineHost", object.host, object.verb, running, plain),
         object: object.host,
       };
-    case "inField":
-      return {
-        kind: "tool",
-        verb: messages.message("headlineInField", object.field, kind, running, plain),
-        object: object.field,
-      };
+    case "inField": {
+      const verb = messages.message(
+        "headlineInField",
+        object.target.arg,
+        object.target.kind,
+        kind,
+        running,
+        plain,
+      );
+      return object.target.kind === "raw"
+        ? { kind: "tool", verb, object: object.target.arg }
+        : { kind: "tool", verb };
+    }
     case "actionOn":
       return {
         kind: "tool",
-        verb: messages.message("headlineAction", object.advertised, object.target, running, plain),
+        verb: messages.message(
+          "headlineAction",
+          object.advertised,
+          object.target.kind,
+          object.target.arg,
+          running,
+          plain,
+        ),
       };
   }
 }

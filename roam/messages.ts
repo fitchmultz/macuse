@@ -608,12 +608,24 @@ export const messages = macusePlugin.messages({
       const object = `${kind === "page_open" ? "for" : "to"} ${host}`;
       return plain ? enPlainHeadline(object, kind, 1) : enHeadline(object, kind, running, 1);
     },
-    headlineInField: (field: string, kind: string, running: boolean, plain: boolean) => {
-      const object = `in ${field}`;
+    headlineInField: (
+      targetArg: string,
+      targetKind: string,
+      kind: string,
+      running: boolean,
+      plain: boolean,
+    ) => {
+      const object = `in ${enTarget(targetKind, targetArg)}`;
       return plain ? enPlainHeadline(object, kind, 1) : enHeadline(object, kind, running, 1);
     },
-    headlineAction: (advertised: string, target: string, running: boolean, plain: boolean) => {
-      const object = `${advertised} on ${target}`;
+    headlineAction: (
+      advertised: string,
+      targetKind: string,
+      targetArg: string,
+      running: boolean,
+      plain: boolean,
+    ) => {
+      const object = `${advertised} on ${enTarget(targetKind, targetArg)}`;
       return plain
         ? enPlainHeadline(object, "action", 1)
         : enHeadline(object, "action", running, 1);
@@ -815,12 +827,24 @@ export const messages = macusePlugin.messages({
       const object = `${kind === "page_open" ? "für" : "zu"} ${host}`;
       return plain ? dePlainHeadline(object, kind, 1) : deHeadline(object, kind, running, 1);
     },
-    headlineInField: (field: string, kind: string, running: boolean, plain: boolean) => {
-      const object = `in ${field}`;
+    headlineInField: (
+      targetArg: string,
+      targetKind: string,
+      kind: string,
+      running: boolean,
+      plain: boolean,
+    ) => {
+      const object = `in ${deTarget(targetKind, targetArg)}`;
       return plain ? dePlainHeadline(object, kind, 1) : deHeadline(object, kind, running, 1);
     },
-    headlineAction: (advertised: string, target: string, running: boolean, plain: boolean) => {
-      const object = `${advertised} auf ${target}`;
+    headlineAction: (
+      advertised: string,
+      targetKind: string,
+      targetArg: string,
+      running: boolean,
+      plain: boolean,
+    ) => {
+      const object = `${advertised} auf ${deTarget(targetKind, targetArg)}`;
       return plain
         ? dePlainHeadline(object, "action", 1)
         : deHeadline(object, "action", running, 1);
@@ -987,7 +1011,7 @@ export const messages = macusePlugin.messages({
       "Gespeicherte Bildschirmreferenzen leeren oder Macuse auf diesem Mac neu starten.",
     toolRecordStart: "Ablaufaufzeichnung starten",
     toolRecordStartNote:
-      "Einen zeitgesteuerten Desktop-Ablauf zur Prüfung oder Wiedergabe aufzeichnen.",
+      "Einen Desktop-Ablauf mit Zeitstempeln zur Prüfung oder Wiedergabe aufzeichnen.",
     toolRecordStartRequiresStop:
       "Aktiviere zuerst „Ablaufaufzeichnung stoppen“, damit laufende Aufzeichnungen jederzeit beendet werden können.",
     toolRecordStatus: "Aufzeichnungsstatus prüfen",

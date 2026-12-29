@@ -754,6 +754,59 @@ nodeTest(
       "Tab für example.com geöffnet",
     );
 
+    // Structured targets (browser tab / window id) are preserved in localized headlines for type, paste, and actions.
+    const tabFillLabel = cardLabel(
+      call("macuse_act", { tabId: "tab-1", action: { type: "page_fill", value: "secret" } }),
+      false,
+    );
+    assert.equal(tabFillLabel.object, undefined);
+    assert.equal(renderMessageWithCatalog(enCatalog, tabFillLabel.verb), "Typed in Browser tab");
+    assert.equal(
+      renderMessageWithCatalog(deCatalog, tabFillLabel.verb),
+      "Text in Browser-Tab eingegeben",
+    );
+
+    const windowPasteLabel = cardLabel(
+      call("macuse_act", { windowId: 7, action: { type: "paste" } }),
+      true,
+    );
+    assert.equal(renderMessageWithCatalog(enCatalog, windowPasteLabel.verb), "Pasting in Window 7");
+    assert.equal(
+      renderMessageWithCatalog(deCatalog, windowPasteLabel.verb),
+      "Text wird in Fenster 7 eingefügt",
+    );
+
+    const windowActionLabel = cardLabel(
+      call("macuse_act", { windowId: 7, action: { type: "action", name: "AXIncrement" } }),
+      false,
+    );
+    assert.equal(
+      renderMessageWithCatalog(enCatalog, windowActionLabel.verb),
+      "Performed AXIncrement on Window 7",
+    );
+    assert.equal(
+      renderMessageWithCatalog(deCatalog, windowActionLabel.verb),
+      "AXIncrement auf Fenster 7 ausgeführt",
+    );
+
+    const rawFillLabel = cardLabel(
+      call("macuse_act", {
+        action: { type: "page_fill", target: { name: "Search" }, value: "secret" },
+      }),
+      false,
+    );
+    assert.equal(rawFillLabel.object, "Search");
+    assert.equal(renderMessageWithCatalog(enCatalog, rawFillLabel.verb), "Typed in Search");
+    assert.equal(
+      renderMessageWithCatalog(deCatalog, rawFillLabel.verb),
+      "Text in Search eingegeben",
+    );
+
+    assert.equal(
+      deCatalog.toolRecordStartNote,
+      "Einen Desktop-Ablauf mit Zeitstempeln zur Prüfung oder Wiedergabe aufzeichnen.",
+    );
+
     // Combined collapsed descriptions stay translatable in both EN and DE, including truncated args + partial completion.
     const truncatedPartial = call(
       "macuse_act",
