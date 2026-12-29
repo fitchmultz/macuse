@@ -63,6 +63,7 @@ import {
 
 const REPO_ROOT = realpathSync(join(import.meta.dirname, "../.."));
 const ENVIRONMENTS = builtInPlugin("environments");
+const ROAM_TEST_TIMEOUT_MS = 60_000;
 
 /**
  * @typedef {{
@@ -280,6 +281,7 @@ async function executeOfferedTool(harness, toolName, cwd) {
 
 nodeTest(
   "Macuse Roam settings contract helpers stay aligned with tool inventory and UI state",
+  { timeout: ROAM_TEST_TIMEOUT_MS },
   () => {
     assert.deepEqual(
       [...MACUSE_DIRECT_TOOLS, ...MACUSE_RECORDING_TOOLS],
@@ -364,6 +366,7 @@ nodeTest(
 
 nodeTest(
   "Roam server persists Macuse settings across restarts, enforces roles, and supports pi.json policy locks",
+  { timeout: ROAM_TEST_TIMEOUT_MS },
   async (t) => {
     const spyKeyName = `macuse.roam.settings.server.${process.pid}.${Date.now()}`;
     const spy = createSessionSpy();
@@ -509,7 +512,10 @@ nodeTest(
 
 nodeTest(
   "Roam worker filters tools, applies idleTimeoutMs and permissionPrompts, honors overrides, and hides cleanly",
-  { skip: process.platform !== "darwin" || process.arch !== "arm64" },
+  {
+    skip: process.platform !== "darwin" || process.arch !== "arm64",
+    timeout: ROAM_TEST_TIMEOUT_MS,
+  },
   async (t) => {
     const spyKeyName = `macuse.roam.settings.worker.${process.pid}.${Date.now()}`;
     const spy = createSessionSpy();
@@ -724,7 +730,10 @@ nodeTest(
 
 nodeTest(
   "Roam worker unloading mid-stop rejects queued tool calls without resurrecting a session",
-  { skip: process.platform !== "darwin" || process.arch !== "arm64" },
+  {
+    skip: process.platform !== "darwin" || process.arch !== "arm64",
+    timeout: ROAM_TEST_TIMEOUT_MS,
+  },
   async (t) => {
     const spyKeyName = `macuse.roam.settings.unload.${process.pid}.${Date.now()}`;
     const spy = createSessionSpy();
@@ -815,7 +824,10 @@ nodeTest(
 
 nodeTest(
   "Roam worker disables macuse_record_start with macuse_record_stop, tears down active sessions, and surfaces failed stopAll",
-  { skip: process.platform !== "darwin" || process.arch !== "arm64" },
+  {
+    skip: process.platform !== "darwin" || process.arch !== "arm64",
+    timeout: ROAM_TEST_TIMEOUT_MS,
+  },
   async (t) => {
     const spyKeyName = `macuse.roam.settings.stopfail.${process.pid}.${Date.now()}`;
     const spy = createSessionSpy();
@@ -972,7 +984,10 @@ nodeTest(
 
 nodeTest(
   "Roam worker routes Macuse to local and remote Apple Silicon and hides it on incompatible hosts",
-  { skip: process.platform !== "darwin" || process.arch !== "arm64" },
+  {
+    skip: process.platform !== "darwin" || process.arch !== "arm64",
+    timeout: ROAM_TEST_TIMEOUT_MS,
+  },
   async (t) => {
     /** @type {import("@earendil-works/pi-roam/v1/harness").Location} */
     const remoteLocation = {
