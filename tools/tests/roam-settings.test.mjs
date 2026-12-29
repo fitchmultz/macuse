@@ -50,6 +50,8 @@ const REPO_ROOT = realpathSync(join(import.meta.dirname, "../.."));
  * @typedef {{
  *   readonly options: Array<Record<string, unknown>>;
  *   stopped: number;
+ *   stopGate?: Promise<void> | undefined;
+ *   onStopStarted?: (() => void) | undefined;
  * }} SessionSpy
  */
 
@@ -93,7 +95,13 @@ export class MacuseSession {
     };
   }
   async status() { return { native: { running: false, activeRequests: 0 } }; }
-  async stop() { spy.stopped += 1; }
+  async stop() {
+    spy.onStopStarted?.();
+    if (spy.stopGate !== undefined) {
+      await spy.stopGate;
+    }
+    spy.stopped += 1;
+  }
 }
 `,
   );
@@ -478,7 +486,17 @@ nodeTest(
     assert.equal(filtered.tools.includes("macuse_list"), true);
     assert.equal(stopCount(), 0);
 
-    // 3. Updating runtime knobs stops active sessions and passes effective options to MacuseSession.
+    // 3. Updating runtime knobs stops active sessions; a call arriving mid-stop waits for teardown
+    //    before constructing a fresh MacuseSession with the new timeout/prompt options.
+    /** @type {PromiseWithResolvers<void>} */
+    const stopGate = Promise.withResolvers();
+    /** @type {PromiseWithResolvers<void>} */
+    const stopStarted = Promise.withResolvers();
+    spy.stopGate = stopGate.promise;
+    spy.onStopStarted = () => {
+      spy.onStopStarted = undefined;
+      stopStarted.resolve();
+    };
     await server.host.root(
       async (ctx) => {
         const edit = withTicks(await ctx.get(MacuseSettingsKind.contract, seed), "edit");
@@ -488,13 +506,16 @@ nodeTest(
       context,
       { principal: by },
     );
-    await until(
-      await harness.host.registry(HarnessPlugins, context),
-      () => spy.stopped >= 1,
-      within("stopped session after runtime change", context),
-    );
-    const secondResult = await executeOfferedTool(harness, "macuse_list", server.home);
+    await stopStarted.promise;
+    const midStopCall = executeOfferedTool(harness, "macuse_list", server.home);
+    await Promise.resolve();
+    // While stopAll() is still running, no new session has been constructed yet.
+    assert.equal(spy.options.length, 1);
+    spy.stopGate = undefined;
+    stopGate.resolve();
+    const secondResult = await midStopCall;
     assert.equal(secondResult.isError, false);
+    assert.equal(stopCount(), 1);
     assert.equal(spy.options.length, 2);
     const secondOptions = spy.options[1];
     assert.ok(secondOptions !== undefined);

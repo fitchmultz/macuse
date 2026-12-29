@@ -75,6 +75,7 @@ function buildExtension(
   baseExtension: Extension,
   enabledTools: ReadonlySet<string> | undefined,
   isToolAllowed: (name: string) => boolean,
+  awaitPendingStop: () => Promise<void>,
 ): Extension {
   const baseTools = baseExtension.tools ?? [];
   if (enabledTools !== undefined && enabledTools.size === 0) {
@@ -91,11 +92,12 @@ function buildExtension(
   for (const tool of filtered) {
     guarded.push({
       ...tool,
-      execute: (
+      execute: async (
         args: Parameters<typeof tool.execute>[0],
         api: Parameters<typeof tool.execute>[1],
         ctx: Parameters<typeof tool.execute>[2],
       ) => {
+        await awaitPendingStop();
         if (!isToolAllowed(tool.name)) {
           throw forbidden("This Macuse tool is disabled in settings.");
         }
@@ -152,15 +154,27 @@ export default defineFacet((host, facet) => {
       (active) => active.stopAll(),
     );
 
+    let pendingStop: Promise<void> = Promise.resolve();
+    const awaitPendingStop = async (): Promise<void> => {
+      let settled = pendingStop;
+      while (true) {
+        await settled;
+        if (pendingStop === settled) {
+          return;
+        }
+        settled = pendingStop;
+      }
+    };
     const isToolAllowed = (name: string): boolean =>
       allowedTools === undefined || allowedTools.has(name);
-    const initial: readonly Extension[] = [buildExtension(baseExtension, undefined, isToolAllowed)];
+    const initial: readonly Extension[] = [
+      buildExtension(baseExtension, undefined, isToolAllowed, awaitPendingStop),
+    ];
     const wanted = self.writable<readonly Extension[]>(initial);
     const installed = self.writable<readonly Extension[]>(initial);
     self.contribute(HarnessPlugins, installed);
     const plugins = self.registry(HarnessPlugins);
     const harness = self.registry(SessionHarness);
-    let pendingStop: Promise<void> = Promise.resolve();
 
     self.on(wanted, async ({ value }, ctx) => {
       await until(harness, (session) => session !== undefined, ctx);
@@ -192,7 +206,12 @@ export default defineFacet((host, facet) => {
         );
       }
 
-      const configured = buildExtension(baseExtension, allowedTools, isToolAllowed);
+      const configured = buildExtension(
+        baseExtension,
+        allowedTools,
+        isToolAllowed,
+        awaitPendingStop,
+      );
       if (runtimeChanged || (configured.tools?.length ?? 0) === 0) {
         pendingStop = pendingStop.then(() => controller.stopAll()).catch(() => undefined);
       }
@@ -200,7 +219,7 @@ export default defineFacet((host, facet) => {
 
       return {
         ready: async (ctx) => {
-          await pendingStop;
+          await awaitPendingStop();
           await until(plugins, (value) => value.get(configured.name)?.value === configured, ctx);
         },
         again: againWhen<MacuseSettingsState[keyof MacuseSettingsState], string>(

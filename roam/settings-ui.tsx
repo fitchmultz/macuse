@@ -327,32 +327,28 @@ function LiveSettings({
     edit === undefined
       ? undefined
       : (change: SettingsUpdate): void => {
-          startTransition(() => {
+          startTransition(async () => {
             if ("tool" in change) {
               guess(change);
-              actions[change.tool]
-                .run((ctx) => edit.switchTool(change, ctx))
-                .catch(() => undefined);
+              await actions[change.tool].run((ctx) => edit.switchTool(change, ctx));
               return;
             }
             const { idleTimeoutMs, permissionPrompts } = change;
             if (idleTimeoutMs !== undefined) {
               const submitted = visibleIdleDraft;
-              actions.idleTimeoutMs
-                .run((ctx) => edit.configure({ idleTimeoutMs }, ctx))
-                .then((result) => {
-                  if (result.kind === "done") {
-                    setIdleDraft((cur) => settleIdleTimeoutDraft(cur, submitted));
-                  }
-                })
-                .catch(() => undefined);
+              const result = await actions.idleTimeoutMs.run((ctx) =>
+                edit.configure({ idleTimeoutMs }, ctx),
+              );
+              if (result.kind === "done") {
+                setIdleDraft((cur) => settleIdleTimeoutDraft(cur, submitted));
+              }
               return;
             }
             if (permissionPrompts !== undefined) {
               guess(change);
-              actions.permissionPrompts
-                .run((ctx) => edit.configure({ permissionPrompts }, ctx))
-                .catch(() => undefined);
+              await actions.permissionPrompts.run((ctx) =>
+                edit.configure({ permissionPrompts }, ctx),
+              );
             }
           });
         };
