@@ -437,9 +437,20 @@ function checkFormatter() {
 /** @type {[string,string,string[]]} */
 const typecheck = ["typecheck", "npm", ["run", "typecheck"]];
 
-/** @param {string} name @param {string[]} files @returns {[string,string,string[]]} */
-function tests(name, files) {
-  return [name, "node", ["--test", ...files.map((file) => `tools/tests/${file}.test.mjs`)]];
+const defaultTestTimeoutMs = 60_000;
+const nativeTestTimeoutMs = 600_000;
+
+/** @param {string} name @param {string[]} files @param {number} [timeoutMs] @returns {[string,string,string[]]} */
+function tests(name, files, timeoutMs = defaultTestTimeoutMs) {
+  return [
+    name,
+    "node",
+    [
+      "--test",
+      `--test-timeout=${timeoutMs}`,
+      ...files.map((file) => `tools/tests/${file}.test.mjs`),
+    ],
+  ];
 }
 
 function checkGates() {
@@ -450,7 +461,7 @@ function checkGates() {
     .filter((file) => mac || !macOnlyRuntimeTestFiles.has(file));
   const scheduled = [...staticGates, ...workflowGates, ...nativeGates, ...runtimeGates]
     .filter((gate) => gate.command === "node" && gate.args[0] === "--test")
-    .flatMap((gate) => gate.args.slice(1));
+    .flatMap((gate) => gate.args.slice(2));
   // Compare sorted lists, not sets: repeated files must fail just like omissions.
   same("Offline test coverage", scheduled.sort(), offline.sort());
   const expectedCompat = [
@@ -465,13 +476,13 @@ function checkGates() {
     staticGates.map(({ name, command, args }) => [
       name,
       command,
-      name === "portable" ? args.slice(0, 1) : args,
+      name === "portable" ? args.slice(0, 2) : args,
     ]),
     [
       ["build", "npm", ["run", "build"]],
       ["lint", "npm", ["run", "lint"]],
       typecheck,
-      ["portable", "node", ["--test"]],
+      ["portable", "node", ["--test", `--test-timeout=${defaultTestTimeoutMs}`]],
       ["format", "npm", ["run", "format:check"]],
       ...(process.env.PI_COMPAT_HOST === undefined
         ? [["lock-freshness", "node", ["tools/check-lock-freshness.mjs"]]]
@@ -490,15 +501,19 @@ function checkGates() {
     "Native gates",
     nativeGates.map((gate) => [gate.name, gate.command, gate.args]),
     [
-      tests("native", [
-        "clipboard-workspace",
-        "helper-bundle",
-        "native-observation",
-        "objc-bridge",
-        "observer-wake",
-        "recorder",
-        "screenshot-raster",
-      ]),
+      tests(
+        "native",
+        [
+          "clipboard-workspace",
+          "helper-bundle",
+          "native-observation",
+          "objc-bridge",
+          "observer-wake",
+          "recorder",
+          "screenshot-raster",
+        ],
+        nativeTestTimeoutMs,
+      ),
     ],
   );
   same(

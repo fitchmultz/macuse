@@ -50,12 +50,15 @@ function runWorkflowChecks() {
   );
 }
 
+const testTimeoutPattern = /^--test-timeout=[1-9]\d*$/u;
+
 /** @param {import("./compat-gates.mjs").Gate} gate */
 function assertTestGateValid(gate) {
   if (gate.command !== "node" || gate.args[0] !== "--test") {
     return;
   }
-  const testFiles = gate.args.slice(1);
+  const hasTimeout = testTimeoutPattern.test(gate.args[1] ?? "");
+  const testFiles = gate.args.slice(hasTimeout ? 2 : 1);
   if (testFiles.length === 0) {
     throw new Error(`Gate ${gate.name} has an empty test file list`);
   }

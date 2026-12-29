@@ -14,6 +14,38 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
   try requireValue(page["rows"] as? [Object], file: file, line: line)
 }
 
+@MainActor private final class ManagedTestProcess {
+  let process = Process()
+  private let exited = DispatchGroup()
+  private var started = false
+
+  func run(executablePath: String, arguments: [String]) throws {
+    process.executableURL = URL(fileURLWithPath: executablePath)
+    process.arguments = arguments
+    // Process.waitUntilExit() pumps RunLoop.current and can hang after isRunning becomes false.
+    let exited = self.exited
+    process.terminationHandler = { _ in exited.leave() }
+    exited.enter()
+    do {
+      try process.run()
+      started = true
+    } catch {
+      process.terminationHandler = nil
+      exited.leave()
+      throw error
+    }
+  }
+
+  func terminateAndWait() {
+    guard started else { return }
+    started = false
+    if process.isRunning {
+      process.terminate()
+    }
+    exited.wait()
+  }
+}
+
 @main @MainActor enum NativeObservationTest {
   static func main() async {
     do {
@@ -1359,19 +1391,16 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
 
   private static func checkAppFiltersAndLaunches() throws {
     // Two disposable command-line processes provide a real shared name and distinct birth tokens.
-    let processes = [Process(), Process()]
+    let processes = [ManagedTestProcess(), ManagedTestProcess()]
     defer {
-      for process in processes where process.isRunning {
-        process.terminate()
-        process.waitUntilExit()
+      for process in processes {
+        process.terminateAndWait()
       }
     }
     for process in processes {
-      process.executableURL = URL(fileURLWithPath: "/bin/sleep")
-      process.arguments = ["30"]
-      try process.run()
+      try process.run(executablePath: "/bin/sleep", arguments: ["30"])
     }
-    let pids = processes.map(\.processIdentifier)
+    let pids = processes.map(\.process.processIdentifier)
     let discovery = Discovery(inventory: [], applications: pids.map(NativeApp.init(pid:)) + [NativeApp(pid: getpid())])
     let listed = try discovery.listApps(["app": "SLEEP"])
     try require(listed.map(\.processIdentifier) == pids)
@@ -1405,8 +1434,7 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
       try BatchLaunch.bind(&target, from: launches)
       try require(NSDictionary(dictionary: target).isEqual(to: original))
     }
-    processes[1].terminate()
-    processes[1].waitUntilExit()
+    processes[1].terminateAndWait()
     try expectRPCError(.targetChanged, "Never rebind a dead launch to another running copy") {
       var target: Object = ["app": "Test"]
       try BatchLaunch.bind(&target, from: launches)
@@ -2114,26 +2142,28 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
     let task = Task { @MainActor in
       _ = try await Shortcut.execute(child, stage: nil)
     }
-    defer {
+    do {
+      let deadline = ContinuousClock.now + .seconds(2)
+      while !FileManager.default.fileExists(atPath: ready.path) {
+        try require(ContinuousClock.now < deadline, "Child failed to start")
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      task.cancel()
+      do {
+        try await task.value
+        throw TestFailure("Cancelled child reported success")
+      } catch let error as RPCError {
+        try require(error.code == .unknownOutcome)
+        try require(!child.isRunning && child.terminationStatus == SIGKILL)
+        try require(kill(child.processIdentifier, 0) == -1 && errno == ESRCH)
+      }
+    } catch {
       task.cancel()
       if child.isRunning {
         kill(child.processIdentifier, SIGKILL)
-        child.waitUntilExit()
       }
-    }
-    let deadline = ContinuousClock.now + .seconds(2)
-    while !FileManager.default.fileExists(atPath: ready.path) {
-      try require(ContinuousClock.now < deadline, "Child failed to start")
-      try await Task.sleep(for: .milliseconds(10))
-    }
-    task.cancel()
-    do {
-      try await task.value
-      throw TestFailure("Cancelled child reported success")
-    } catch let error as RPCError {
-      try require(error.code == .unknownOutcome)
-      try require(!child.isRunning && child.terminationStatus == SIGKILL)
-      try require(kill(child.processIdentifier, 0) == -1 && errno == ESRCH)
+      _ = await task.result
+      throw error
     }
   }
 

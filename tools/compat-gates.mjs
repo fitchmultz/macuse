@@ -29,8 +29,11 @@ const portableTests = readdirSync(new URL("./tests/", import.meta.url))
       !macOnlyRuntimeTests.includes(name),
   );
 
-/** @param {string} name @param {string[]} tests @returns {Gate} */
-function testGate(name, tests) {
+const defaultTestTimeoutMs = 60_000;
+const nativeTestTimeoutMs = 600_000;
+
+/** @param {string} name @param {string[]} tests @param {number} [timeoutMs] @returns {Gate} */
+function testGate(name, tests, timeoutMs = defaultTestTimeoutMs) {
   if (tests.length === 0) {
     throw new Error(`Test gate ${name} discovered no test files`);
   }
@@ -44,7 +47,7 @@ function testGate(name, tests) {
   return {
     name,
     command: "node",
-    args: ["--test", ...files],
+    args: ["--test", `--test-timeout=${timeoutMs}`, ...files],
   };
 }
 
@@ -71,7 +74,7 @@ export const workflowGates = [
   { name: "workflows", command: "npm", args: ["run", "check:workflows"] },
 ];
 
-export const nativeGates = [testGate("native", nativeTests)];
+export const nativeGates = [testGate("native", nativeTests, nativeTestTimeoutMs)];
 
 // pi-compatibility.yml passes PI_PACKAGE_DIR for official Pi and Fitch Pi.
 // Both check:compat and check:runtime qualify that selected host.
