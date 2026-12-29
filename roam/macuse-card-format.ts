@@ -746,7 +746,7 @@ function factSpecMessage(
         targetSpec.kind,
         targetSpec.arg,
         spec.active,
-        spec.counts[5],
+        spec.counts.join(","),
         metadata,
       );
     case "static":

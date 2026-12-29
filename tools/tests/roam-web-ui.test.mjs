@@ -773,7 +773,7 @@ nodeTest(
     assert.equal(renderMessageWithCatalog(enCatalog, windowPasteLabel.verb), "Pasting in Window 7");
     assert.equal(
       renderMessageWithCatalog(deCatalog, windowPasteLabel.verb),
-      "Text wird in Fenster 7 eingefügt",
+      "Text wird in das Fenster 7 eingefügt",
     );
 
     const windowActionLabel = cardLabel(
@@ -818,6 +818,28 @@ nodeTest(
     assert.equal(
       deCatalog.toolRecordStartNote,
       "Einen Desktop-Ablauf mit Zeitstempeln zur Prüfung oder Wiedergabe aufzeichnen.",
+    );
+
+    const menubarPasteLabel = cardLabel(
+      call("macuse_act", { scope: "menubar", action: { type: "paste" } }),
+      false,
+    );
+    assert.equal(
+      renderMessageWithCatalog(deCatalog, menubarPasteLabel.verb),
+      "Text in der Menüleiste eingefügt",
+    );
+
+    const recordingWithCountsDesc = cardFallbackDescription(
+      call("macuse_record_status", {}, { active: true, windows: [{}], stepCount: 3 }),
+    );
+    assert.ok(isObject(recordingWithCountsDesc));
+    assert.equal(
+      renderMessageWithCatalog(enCatalog, recordingWithCountsDesc),
+      "Recording · 1 window · 3 steps",
+    );
+    assert.equal(
+      renderMessageWithCatalog(deCatalog, recordingWithCountsDesc),
+      "Aufzeichnung läuft · 1 Fenster · 3 Schritte",
     );
 
     // Combined collapsed descriptions stay translatable in both EN and DE, including truncated args + partial completion.
@@ -1202,7 +1224,7 @@ function verifySettingsPageRendering(
   );
   assert.match(
     readOnlySettingsHtml,
-    /data-macuse-setting="idleTimeoutMs" data-row="value" data-value="Never disconnect"/u,
+    /data-macuse-setting="idleTimeoutMs" data-row="value" data-value="Off \(no idle disconnect\)"/u,
   );
   assert.match(
     readOnlySettingsHtml,

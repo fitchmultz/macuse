@@ -433,12 +433,36 @@ function formatTarget(words: LocaleTargetWords, kind: string, arg: string): stri
 const enTarget = (kind: string, arg: string): string => formatTarget(EN_TARGET_WORDS, kind, arg);
 const deTarget = (kind: string, arg: string): string => formatTarget(DE_TARGET_WORDS, kind, arg);
 
+const DE_IN_SURFACES = new Map<string, string>([
+  ["menubar", "in der Menüleiste"],
+  ["extras", "in den Menüleistenobjekten"],
+  ["menus", "in den Menüs"],
+  ["dock", "im Dock"],
+  ["notifications", "in den Mitteilungen"],
+  ["clipboard", "in der Zwischenablage"],
+]);
+
 function enInTarget(kind: string, arg: string): string {
   return `in ${enTarget(kind, arg)}`;
 }
 
 function deInTarget(kind: string, arg: string): string {
-  return kind === "browserTab" ? "im Browser-Tab" : `in ${deTarget(kind, arg)}`;
+  switch (kind) {
+    case "browserTab":
+      return "im Browser-Tab";
+    case "windowId":
+      return `in das Fenster ${arg}`;
+    case "display":
+      return "auf dem Bildschirm";
+    case "displayId":
+      return `auf dem Bildschirm ${arg}`;
+    case "pid":
+      return `im Prozess (PID ${arg})`;
+    case "surface":
+      return DE_IN_SURFACES.get(arg) ?? `in ${deTarget(kind, arg)}`;
+    default:
+      return `in ${arg}`;
+  }
 }
 
 function formatCounts(
@@ -707,13 +731,13 @@ function buildCardMessages(pack: LocaleCardPack) {
       targetKind: string,
       targetArg: string,
       active: boolean,
-      steps: number,
+      countCsv: string,
       metadata: string,
     ) =>
       joinParts(
         target(targetKind, targetArg),
         active ? facts.factRecording : facts.factNotRecording,
-        steps >= 0 ? counts(-1, -1, -1, -1, -1, steps) : "",
+        counts(...parseCounts(countCsv)),
         metadata,
       ),
     contextCounts: (
@@ -860,7 +884,7 @@ export const messages = macusePlugin.messages({
       "Milliseconds of inactivity before Macuse disconnects. Leave blank to use this Mac’s configured timeout (5 minutes by default), or enter 0 to stay connected.",
     idleTimeoutPlaceholder: "Mac default",
     idleTimeoutDefaultValue: "Mac default",
-    idleTimeoutDisabledValue: "Never disconnect",
+    idleTimeoutDisabledValue: "Off (no idle disconnect)",
     idleTimeoutValue: (ms: number) => `${formatNumber(ms)} ms`,
     idleTimeoutInvalid:
       "Enter a whole number of milliseconds between 0 and 2,147,483,647, or leave blank for the default.",
@@ -979,7 +1003,7 @@ export const messages = macusePlugin.messages({
       "Millisekunden ohne Aktivität, bevor Macuse die Verbindung trennt. Leer lassen für das konfigurierte Zeitlimit dieses Macs (standardmäßig 5 Minuten) oder 0 eingeben, um verbunden zu bleiben.",
     idleTimeoutPlaceholder: "Mac-Standard",
     idleTimeoutDefaultValue: "Mac-Standard",
-    idleTimeoutDisabledValue: "Nie trennen",
+    idleTimeoutDisabledValue: "Aus (keine Trennung bei Inaktivität)",
     idleTimeoutValue: (ms: number) => `${formatNumber(ms)} ms`,
     idleTimeoutInvalid:
       "Gib eine ganze Zahl in Millisekunden zwischen 0 und 2.147.483.647 ein oder lass das Feld für den Standard leer.",
