@@ -413,6 +413,7 @@ export default defineFacet((host, facet) => {
           probeSettled.set(false);
           installed.set([emptyExtension]);
           publishWanted();
+          queueStop();
         }
         return;
       }
