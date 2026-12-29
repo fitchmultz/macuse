@@ -35,6 +35,8 @@ import { createMacuseDurableExtensionWithPrimitives } from "../../lib/durable/co
 import { isObject, isUnknownArray } from "../../lib/guards.mjs";
 import { tools } from "../../lib/tools.mjs";
 import {
+  cardFallbackDescription,
+  cardLabel,
   detailOf,
   failure,
   file,
@@ -45,6 +47,15 @@ import {
   sanitizeInline,
   usePlainHeadline,
 } from "../../roam/macuse-card-format.ts";
+import {
+  MACUSE_CONDITION_KEYS,
+  MACUSE_DE_CONDITION_KEYS,
+  MACUSE_DE_SURFACE_KEYS,
+  MACUSE_DE_VERB_KEYS,
+  MACUSE_VERB_KEYS,
+  messages,
+  SURFACE_SCOPES,
+} from "../../roam/messages.ts";
 import { roamCodeRequester } from "../../roam/verification-code.ts";
 
 /** @typedef {import("@earendil-works/pi-roam/v1").JsonObject} Args */
@@ -626,6 +637,223 @@ nodeTest(
   },
 );
 
+/**
+ * @param {Record<string, unknown>} catalog
+ * @param {unknown} message
+ * @returns {string}
+ */
+function renderMessageWithCatalog(catalog, message) {
+  if (typeof message === "string") {
+    return message;
+  }
+  const data = record(message);
+  const key = String(data.key);
+  const params = isUnknownArray(data.params) ? data.params : [];
+  const entry = catalog[key];
+  assert.ok(entry !== undefined, `Missing catalog key: ${key}`);
+  if (hostFunction(entry)) {
+    return String(entry(...params));
+  }
+  assert.ok(typeof entry === "string", `Expected string for catalog key: ${key}`);
+  return entry;
+}
+
+nodeTest(
+  "Roam EN and DE catalogs maintain 1:1 parity, idiomatic German copy, and plain-English settings",
+  () => {
+    const enRow = messages.translations.find((row) => row.locale === "en");
+    const deRow = messages.translations.find((row) => row.locale === "de");
+    assert.ok(enRow !== undefined && deRow !== undefined);
+    const enCatalog = record(enRow.messages);
+    const deCatalog = record(deRow.messages);
+    const enKeys = Object.keys(enCatalog).sort((a, b) => a.localeCompare(b));
+    const deKeys = Object.keys(deCatalog).sort((a, b) => a.localeCompare(b));
+    assert.deepEqual(deKeys, enKeys);
+
+    for (const key of enKeys) {
+      assert.equal(typeof deCatalog[key], typeof enCatalog[key], key);
+      if (typeof enCatalog[key] === "string") {
+        assert.ok(enCatalog[key].trim() !== "", `Empty en.${key}`);
+        assert.ok(
+          typeof deCatalog[key] === "string" && deCatalog[key].trim() !== "",
+          `Empty de.${key}`,
+        );
+        for (const text of [enCatalog[key], deCatalog[key]]) {
+          assert.doesNotMatch(
+            text,
+            /MACUSE_IDLE_TIMEOUT_MS|MACUSE_NO_PERMISSION_PROMPT|Helper idle timeout|held snapshots|\(env\)/u,
+            `Developer jargon leaked in ${key}: ${text}`,
+          );
+        }
+      }
+    }
+
+    assert.deepEqual(
+      [...MACUSE_DE_VERB_KEYS].sort((a, b) => a.localeCompare(b)),
+      [...MACUSE_VERB_KEYS].sort((a, b) => a.localeCompare(b)),
+    );
+    assert.deepEqual(
+      [...MACUSE_DE_CONDITION_KEYS].sort((a, b) => a.localeCompare(b)),
+      [...MACUSE_CONDITION_KEYS].sort((a, b) => a.localeCompare(b)),
+    );
+    assert.deepEqual(
+      [...MACUSE_DE_SURFACE_KEYS].sort((a, b) => a.localeCompare(b)),
+      [...SURFACE_SCOPES].sort((a, b) => a.localeCompare(b)),
+    );
+
+    const enHeadlineFn = enCatalog.headline;
+    const deHeadlineFn = deCatalog.headline;
+    const enPlainFn = enCatalog.plainHeadline;
+    const dePlainFn = deCatalog.plainHeadline;
+    assert.ok(
+      hostFunction(enHeadlineFn) &&
+        hostFunction(deHeadlineFn) &&
+        hostFunction(enPlainFn) &&
+        hostFunction(dePlainFn),
+    );
+    for (const verb of MACUSE_VERB_KEYS) {
+      for (const object of ["", "Save"]) {
+        for (const running of [true, false]) {
+          const enText = String(enHeadlineFn(object, verb, running, 1));
+          const deText = String(deHeadlineFn(object, verb, running, 1));
+          assert.ok(enText.trim() !== "", `Empty en headline for ${verb}`);
+          assert.ok(deText.trim() !== "", `Empty de headline for ${verb}`);
+          assert.doesNotMatch(deText, /undefined/u, verb);
+        }
+        assert.ok(String(dePlainFn(object, verb, 1)).trim() !== "", `Empty de plain for ${verb}`);
+      }
+    }
+
+    // German cardLabel and cardFallbackDescription translate structured labels and combined collapsed descriptions.
+    const surfaceLabel = cardLabel(call("macuse_observe", { scope: "menubar" }), false);
+    assert.equal(renderMessageWithCatalog(enCatalog, surfaceLabel.verb), "Observed Menu bar");
+    assert.equal(renderMessageWithCatalog(deCatalog, surfaceLabel.verb), "Menüleiste beobachtet");
+
+    const waitLabel = cardLabel(
+      call("macuse_wait", { condition: { kind: "ocr_present", text: "Done" } }),
+      false,
+    );
+    assert.equal(waitLabel.object, "Done");
+    assert.equal(
+      renderMessageWithCatalog(enCatalog, waitLabel.verb),
+      "Waited for “Done” to appear",
+    );
+    assert.equal(
+      renderMessageWithCatalog(deCatalog, waitLabel.verb),
+      "Auf das Erscheinen von „Done“ gewartet",
+    );
+
+    const hostLabel = cardLabel(
+      call("macuse_act", { action: { type: "page_open", url: "https://example.com/a" } }),
+      false,
+    );
+    assert.equal(hostLabel.object, "example.com");
+    assert.equal(renderMessageWithCatalog(enCatalog, hostLabel.verb), "Opened tab for example.com");
+    assert.equal(
+      renderMessageWithCatalog(deCatalog, hostLabel.verb),
+      "Tab für example.com geöffnet",
+    );
+
+    // Combined collapsed descriptions stay translatable in both EN and DE, including truncated args + partial completion.
+    const truncatedPartial = call(
+      "macuse_act",
+      {},
+      {
+        completedCount: 1,
+        totalCount: 3,
+        observationSkipped: "window_closed",
+        savedImage: { path: "/tmp/a.png", width: 800, height: 600, mimeType: "image/png" },
+      },
+    );
+    const truncatedPartialCut = {
+      ...truncatedPartial,
+      args: { kind: /** @type {const} */ ("cut"), text: '{"actions":[' },
+    };
+    const cutDesc = cardFallbackDescription(truncatedPartialCut);
+    assert.ok(
+      isObject(cutDesc),
+      "Combined collapsed description must be a translatable MessageData",
+    );
+    assert.equal(
+      renderMessageWithCatalog(enCatalog, cutDesc),
+      "1 of 3 completed · Window closed · Action details truncated · 800 × 600 · PNG",
+    );
+    assert.equal(
+      renderMessageWithCatalog(deCatalog, cutDesc),
+      "1 von 3 abgeschlossen · Fenster geschlossen · Aktionsdetails gekürzt · 800 × 600 · PNG",
+    );
+
+    const targetlessTruncatedPartial = {
+      name: "macuse_act",
+      session,
+      status: /** @type {const} */ ("done"),
+      args: { kind: /** @type {const} */ ("cut"), text: '{"actions":[' },
+      details: { macuse: { completedCount: 2, totalCount: 4 } },
+    };
+    const targetlessDesc = cardFallbackDescription(targetlessTruncatedPartial);
+    assert.ok(isObject(targetlessDesc));
+    assert.equal(
+      renderMessageWithCatalog(enCatalog, targetlessDesc),
+      "2 of 4 completed · Action details truncated",
+    );
+    assert.equal(
+      renderMessageWithCatalog(deCatalog, targetlessDesc),
+      "2 von 4 abgeschlossen · Aktionsdetails gekürzt",
+    );
+
+    const displayObserveDesc = cardFallbackDescription(
+      call(
+        "macuse_observe",
+        { displayId: 2 },
+        {
+          elements: [{}, {}],
+          savedImage: { path: "/tmp/d.png", width: 1200, height: 800, mimeType: "image/png" },
+        },
+      ),
+    );
+    assert.ok(isObject(displayObserveDesc));
+    assert.equal(
+      renderMessageWithCatalog(enCatalog, displayObserveDesc),
+      "Display 2 · 2 elements · 1200 × 800 · PNG",
+    );
+    assert.equal(
+      renderMessageWithCatalog(deCatalog, displayObserveDesc),
+      "Bildschirm 2 · 2 Elemente · 1200 × 800 · PNG",
+    );
+
+    const listWithContextDesc = cardFallbackDescription({
+      ...call(
+        "macuse_list",
+        { app: "Brave" },
+        {
+          apps: [{}],
+          windows: [{}, {}],
+          observationSkipped: "window_closed",
+          savedImage: { path: "/tmp/l.png", width: 640, height: 480, mimeType: "image/png" },
+        },
+      ),
+    });
+    assert.ok(isObject(listWithContextDesc));
+    assert.equal(
+      renderMessageWithCatalog(enCatalog, listWithContextDesc),
+      "Brave · 1 app · 2 windows · Window closed · 640 × 480 · PNG",
+    );
+    assert.equal(
+      renderMessageWithCatalog(deCatalog, listWithContextDesc),
+      "Brave · 1 App · 2 Fenster · Fenster geschlossen · 640 × 480 · PNG",
+    );
+
+    const deRunSummary = deCatalog.runSummary;
+    assert.ok(hostFunction(deRunSummary));
+    assert.equal(deRunSummary("macuse_list", 1, "first"), "Mac-Ziele geprüft");
+    assert.equal(deRunSummary("macuse_observe", 2, "later"), "Mac 2-mal beobachtet");
+    assert.equal(deRunSummary("macuse_wait", 1, "first"), "Auf eine Änderung gewartet");
+    assert.equal(deRunSummary("macuse_wait", 2, "later"), "auf eine Änderung 2-mal gewartet");
+    assert.equal(enCatalog.idleTimeoutDefaultValue, "Mac default");
+    assert.equal(deCatalog.idleTimeoutDefaultValue, "Mac-Standard");
+  },
+);
+
 const repo = realpathSync(join(import.meta.dirname, "../.."));
 const hosts = process.env.MACUSE_MATRIX_HOSTS_DIR ?? "/Volumes/Scratch/pi-subagents-6cell-hosts";
 
@@ -853,9 +1081,9 @@ function verifySettingsPageRendering(
     editableSettingsHtml,
     /Macuse tools are available only when the session runs on an Apple Silicon Mac\. Settings in a closer workspace take precedence\./u,
   );
-  assert.match(editableSettingsHtml, /Direct tools/u);
+  assert.match(editableSettingsHtml, /Mac control/u);
   assert.match(editableSettingsHtml, /Workflow recording/u);
-  assert.match(editableSettingsHtml, /Runtime behavior/u);
+  assert.match(editableSettingsHtml, /Connection &amp; permissions/u);
   assert.match(
     editableSettingsHtml,
     /data-macuse-setting="macuse_list" data-row="switch" data-checked="true"/u,
@@ -867,7 +1095,7 @@ function verifySettingsPageRendering(
   assert.match(editableSettingsHtml, /data-macuse-setting="idleTimeoutMs" data-row="input"/u);
   assert.match(
     editableSettingsHtml,
-    /data-macuse-setting="permissionPrompts" data-row="pick" data-value="default" data-editable="true" data-options="default:Default \(env\)\|on:On\|off:Off"/u,
+    /data-macuse-setting="permissionPrompts" data-row="pick" data-value="default" data-editable="true" data-options="default:Use Mac default\|on:On\|off:Off"/u,
   );
 
   // Disabling macuse_record_stop disables macuse_record_start in the UI with a clear explanation.
@@ -890,7 +1118,7 @@ function verifySettingsPageRendering(
   );
   assert.match(
     stopDisabledHtml,
-    /Unavailable while Stop workflow recording is off so active recordings can always be stopped\./u,
+    /Turn on Stop workflow recording first so recordings can always be stopped\./u,
   );
 
   const readOnlySettingsHtml = renderToStaticMarkup(
@@ -908,7 +1136,7 @@ function verifySettingsPageRendering(
   );
   assert.match(
     readOnlySettingsHtml,
-    /data-macuse-setting="idleTimeoutMs" data-row="value" data-value="Disabled \(0 ms\)"/u,
+    /data-macuse-setting="idleTimeoutMs" data-row="value" data-value="Never disconnect"/u,
   );
   assert.match(
     readOnlySettingsHtml,
@@ -1155,10 +1383,20 @@ function verifySettingsRegistration(registries) {
   const english = record(
     registries.get("chord.translations")?.find((row) => record(row).locale === "en"),
   );
+  const german = record(
+    registries.get("chord.translations")?.find((row) => record(row).locale === "de"),
+  );
   const en = record(english.messages);
+  const de = record(german.messages);
+  assert.deepEqual(
+    Object.keys(de).sort((a, b) => a.localeCompare(b)),
+    Object.keys(en).sort((a, b) => a.localeCompare(b)),
+  );
   assert.equal(en.kindTitle, "Macuse");
-  assert.equal(en.permissionPromptsDefault, "Default (env)");
-  return en;
+  assert.equal(de.kindTitle, "Macuse");
+  assert.equal(en.permissionPromptsDefault, "Use Mac default");
+  assert.equal(de.permissionPromptsDefault, "Standard des Macs");
+  return { en, de };
 }
 
 /**
@@ -1200,7 +1438,7 @@ async function verifyWeb(root, evaluate, built, plugin) {
     registries.set(String(record(registry).name), values);
   }
   setup({}, { contribute });
-  const en = verifySettingsRegistration(registries);
+  const { en, de } = verifySettingsRegistration(registries);
   const cards = registries.get("pi.transcript.tool-cards")?.map(record);
   assert.deepEqual(
     cards?.map((row) => row.tool),
@@ -1320,12 +1558,15 @@ async function verifyWeb(root, evaluate, built, plugin) {
   let renderedSettingsParts;
   /** @type {{ onIdleChange?: ((next: string) => void) | undefined }} */
   const rowCapture = {};
-  /** @param {string} key @param {...unknown} args */
-  const stableTranslate = (key, ...args) => {
-    const entryValue = en[key];
-    return hostFunction(entryValue) ? String(entryValue(...args)) : String(entryValue);
-  };
-  const stableMessages = { t: stableTranslate, locale: "en" };
+  /** @param {Record<string, unknown>} catalog */
+  const translatorFor =
+    (catalog) =>
+    /** @param {string} key @param {...unknown} args */
+    (key, ...args) => {
+      const entryValue = catalog[key];
+      return hostFunction(entryValue) ? String(entryValue(...args)) : String(entryValue);
+    };
+  let activeMessages = { t: translatorFor(en), locale: "en" };
   const renderPackages = {
     ...realHostPackages,
     "@earendil-works/elanor-react": {
@@ -1345,7 +1586,7 @@ async function verifyWeb(root, evaluate, built, plugin) {
       thingPage: (_self, _kind, parts) => {
         renderedSettingsParts = record(parts);
       },
-      useMessages: () => stableMessages,
+      useMessages: () => activeMessages,
       useAction: () => ({ pending: false, error: undefined, run: async () => ({ kind: "done" }) }),
       useOverriddenStart: () => ({ start: undefined }),
       ...settingsRowStubs(createElement, rowCapture),
@@ -1635,6 +1876,79 @@ async function verifyWeb(root, evaluate, built, plugin) {
   const runningHtml = String(renderToStaticMarkup(createElement(ActDetail, { call: running })));
   assert.match(runningHtml, /2\. Pressing a control/u);
   assert.doesNotMatch(runningHtml, /2\. Pressed a control/u);
+
+  // Switch active locale to German and verify settings + tool cards render localized German copy.
+  activeMessages = { t: translatorFor(de), locale: "de" };
+  const SettingsComponent = record(renderedSettingsParts.settings).component;
+  assert.ok(hostFunction(SettingsComponent));
+  const deSettingsHtml = String(
+    renderToStaticMarkup(
+      createElement(SettingsComponent, {
+        workspace: "ws-1",
+        thing: "th-de",
+        readOnly: true,
+        kept: null,
+        route: { value: undefined, set: () => undefined },
+        held: {
+          data: { disabled: ["macuse_record_stop"], idleTimeoutMs: null, permissionPrompts: null },
+          can: { edit: { switchTool: async () => [], configure: async () => null } },
+        },
+      }),
+    ),
+  );
+  assert.match(deSettingsHtml, /Mac-Steuerung/u);
+  assert.match(deSettingsHtml, /Ablaufaufzeichnung/u);
+  assert.match(deSettingsHtml, /Verbindung &amp; Berechtigungen/u);
+  assert.match(deSettingsHtml, /Zeitlimit bei Inaktivität/u);
+  assert.match(deSettingsHtml, /data-value="Mac-Standard"/u);
+  assert.match(deSettingsHtml, /Standard des Macs/u);
+  assert.match(
+    deSettingsHtml,
+    /Aktiviere zuerst „Ablaufaufzeichnung stoppen“, damit laufende Aufzeichnungen jederzeit beendet werden können\./u,
+  );
+
+  const deArtifactHtml = artifactHtml(
+    call(
+      "macuse_wait",
+      {
+        saveImagePath: "/tmp/out.png",
+        scope: "menubar",
+        condition: { kind: "ocr_present", text: "Fertig" },
+      },
+      { matched: false },
+    ),
+  );
+  assert.match(deArtifactHtml, /Auf das Erscheinen von „Fertig“ warten/u);
+  assert.match(deArtifactHtml, /Zeit abgelaufen · Menüleiste/u);
+  assert.match(deArtifactHtml, /Das Warten endete, bevor die Bedingung erfüllt war\./u);
+
+  const deDetailHtml = String(
+    renderToStaticMarkup(
+      createElement(ActDetail, {
+        call: {
+          ...call(
+            "macuse_act",
+            {
+              displayId: 2,
+              actions: [{ type: "click", ref: { text: "Speichern" } }, { type: "type" }],
+            },
+            {
+              completedCount: 1,
+              totalCount: 2,
+              steps: [{ status: "ok" }, { status: "failed", error: { code: "focus_required" } }],
+            },
+          ),
+          toolCall: "tc-de",
+          output: "",
+          diagnostics: [],
+        },
+      }),
+    ),
+  );
+  assert.match(deDetailHtml, /Bildschirm 2 · 1 von 2 abgeschlossen/u);
+  assert.match(deDetailHtml, /1\. Speichern angeklickt/u);
+  assert.match(deDetailHtml, /2\. Fehlgeschlagen: Text eingeben/u);
+  assert.match(deDetailHtml, /Für diese Aktion muss die App im Vordergrund sein\./u);
 }
 
 /**
@@ -1768,7 +2082,20 @@ export class MacuseSession {
           if (PluginSkills !== undefined) {
             h.serve(PluginSkills, { compose: () => new Map() });
           }
-          h.serve(ThingHarnessParts, { compose: () => new Map() });
+          h.serve(ThingHarnessParts, {
+            /** @param {unknown[]} table */
+            compose: (table) => {
+              const map = new Map();
+              for (const entry of table) {
+                const row = record(entry);
+                const list = isUnknownArray(row.value) ? row.value.map(record) : [];
+                for (const item of list) {
+                  map.set(String(item.kind), { ...row, value: item });
+                }
+              }
+              return map;
+            },
+          });
           h.serve(SessionHarness, {
             /** @param {unknown[]} table */
             compose: (table) => (table.length === 0 ? undefined : record(table[0]).value),
@@ -1781,13 +2108,44 @@ export class MacuseSession {
             "test.session",
             /** @param {Record<string, unknown>} self */
             (self) => {
-              assert.ok(hostFunction(self.writable) && hostFunction(self.contribute));
+              assert.ok(
+                hostFunction(self.writable) &&
+                  hostFunction(self.contribute) &&
+                  hostFunction(self.registry) &&
+                  hostFunction(self.on),
+              );
               const locations = self.writable({});
               self.contribute(SessionHarness, {
                 locations,
                 location: async () => undefined,
                 env: async () => undefined,
               });
+              const defaultRef = {
+                granted: new Set(["read"]),
+                disabled: self.writable([]),
+                idleTimeoutMs: self.writable(null),
+                permissionPrompts: self.writable(null),
+              };
+              const parts = self.registry(ThingHarnessParts);
+              /** @type {unknown} */
+              let appliedPart;
+              self.on(
+                parts,
+                /** @param {{ value: unknown }} change */
+                ({ value }) => {
+                  if (!(value instanceof Map)) {
+                    return;
+                  }
+                  /** @type {unknown} */
+                  const entry = value.get("fitchmultz.macuse.settings");
+                  const part =
+                    isObject(entry) && isObject(entry.value) ? entry.value.part : undefined;
+                  if (hostFunction(part) && part !== appliedPart) {
+                    appliedPart = part;
+                    part([{ granted: defaultRef.granted, ref: defaultRef }]);
+                  }
+                },
+              );
             },
           );
           h.serve(HarnessPlugins, {
