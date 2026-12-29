@@ -255,8 +255,9 @@ export default defineFacet((host, facet) => {
     );
 
     let hostCompatible = (baseExtension.tools?.length ?? 0) > 0;
-    let hostProbeSettled = !hostCompatible;
+    const probeSettled = self.writable<boolean>(!hostCompatible);
     let probeGeneration = 0;
+    let activeProbe: Promise<void> | undefined;
     const emptyExtension: Extension = { name: baseExtension.name, tools: [], sections: [] };
     const isToolAllowed = (name: string): boolean =>
       !disposed && (allowedTools === undefined || allowedTools.has(name));
@@ -264,12 +265,14 @@ export default defineFacet((host, facet) => {
       hostCompatible
         ? buildExtension(baseExtension, allowedTools, isToolAllowed, awaitPendingStop)
         : emptyExtension;
+    const harness = self.registry(SessionHarness);
     const initial: readonly Extension[] = [buildCurrentExtension()];
     const wanted = self.writable<readonly Extension[]>(initial);
-    const installed = self.writable<readonly Extension[]>(initial);
+    const installed = self.writable<readonly Extension[]>(
+      harness.value !== undefined && !probeSettled.value ? [emptyExtension] : initial,
+    );
     self.contribute(HarnessPlugins, installed);
     const plugins = self.registry(HarnessPlugins);
-    const harness = self.registry(SessionHarness);
 
     const publishWanted = (): Extension => {
       const configured = buildCurrentExtension();
@@ -290,8 +293,8 @@ export default defineFacet((host, facet) => {
       if (isAborted(ctx) || generation !== probeGeneration || open.locations.value !== locations) {
         return;
       }
-      const firstSettle = !hostProbeSettled;
-      hostProbeSettled = true;
+      const firstSettle = !probeSettled.value;
+      probeSettled.set(true);
       if (nextCompatible === hostCompatible && !firstSettle) {
         return;
       }
@@ -302,12 +305,22 @@ export default defineFacet((host, facet) => {
       publishWanted();
     };
 
+    const runHostProbe = (
+      open: OpenHarness,
+      locations: Readonly<Record<string, Location>>,
+      ctx: Context,
+    ): Promise<void> => {
+      const probe = syncHostCompatibility(open, locations, ctx).catch(() => undefined);
+      activeProbe = probe;
+      return probe;
+    };
+
     self.on(wanted, async ({ value }, ctx) => {
       const open = await until(harness, (session) => session !== undefined, ctx);
       if (open === undefined || isAborted(ctx)) {
         return;
       }
-      if (!hostProbeSettled && Object.keys(open.locations.value).length > 0) {
+      if (!probeSettled.value) {
         installed.set([emptyExtension]);
         return;
       }
@@ -318,12 +331,12 @@ export default defineFacet((host, facet) => {
       if (open === undefined || (baseExtension.tools?.length ?? 0) === 0) {
         return;
       }
-      if (!hostProbeSettled && Object.keys(open.locations.value).length > 0) {
+      if (!probeSettled.value) {
         installed.set([emptyExtension]);
       }
       while (!isAborted(ctx)) {
         const current = open.locations.value;
-        const probe = syncHostCompatibility(open, current, ctx).catch(() => undefined);
+        const probe = runHostProbe(open, current, ctx);
         const changed = until(open.locations, (next) => next !== current, ctx);
         await Promise.race([probe, changed]);
         if (open.locations.value === current && !isAborted(ctx)) {
@@ -368,15 +381,18 @@ export default defineFacet((host, facet) => {
         ready: async (ctx) => {
           await awaitPendingStop();
           const open = await until(harness, (session) => session !== undefined, ctx);
-          if (open !== undefined && !hostProbeSettled) {
-            await syncHostCompatibility(open, open.locations.value, ctx);
+          if (open !== undefined && !probeSettled.value) {
+            if (activeProbe === undefined) {
+              runHostProbe(open, open.locations.value, ctx).catch(() => undefined);
+            }
+            await until(probeSettled, (settled) => settled, ctx);
           }
           await awaitPendingStop();
           await until(
             plugins,
             (value) => {
               const current = value.get(configured.name)?.value;
-              return current === configured || current === wanted.value[0];
+              return probeSettled.value && (current === configured || current === wanted.value[0]);
             },
             ctx,
           );

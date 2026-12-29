@@ -990,8 +990,39 @@ nodeTest(
     );
     t.after(() => durable.close(context));
 
-    const server = await testServer({ plugins: [TEST_MODEL_PROVIDER] }, context);
+    const spyKeyName = `macuse.roam.settings.host.${process.pid}.${Date.now()}`;
+    Reflect.set(globalThis, Symbol.for(spyKeyName), createSessionSpy());
+    const pluginRoot = stagePluginWithSpy(spyKeyName);
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, Symbol.for(spyKeyName));
+      rmSync(pluginRoot, { recursive: true, force: true });
+    });
+
+    const server = await testServer({ plugins: [pluginRoot, TEST_MODEL_PROVIDER] }, context);
     t.after(() => server.close(context));
+    const seed = await seededSettings(server);
+    const heldHarness = await testHarness(
+      server,
+      { plugins: [pluginRoot, TEST_MODEL_PROVIDER] },
+      context,
+    );
+    t.after(() => heldHarness.close(context));
+    await heldHarness.held(
+      seed.thing,
+      (held) => held.granted.has("read"),
+      within("initial Macuse seed held", context),
+    );
+    const holding = await heldHarness.host.registry(HeldThings, context);
+    const heldMacuse = holding.value?.things.get(MacuseSettingsKind.name);
+    assert.ok(heldMacuse !== undefined && heldMacuse.length > 0);
+    const sessionHarnessReg = await heldHarness.host.registry(SessionHarness, context);
+    const openBeforeReload = await until(
+      sessionHarnessReg,
+      (open) => open?.objects !== undefined,
+      within("initial harness objects", context),
+    );
+    const sessionObjects = openBeforeReload?.objects;
+    assert.ok(sessionObjects !== undefined);
     const harness = await testHarness(server, { plugins: [TEST_MODEL_PROVIDER] }, context);
     t.after(() => harness.close(context));
 
@@ -1007,7 +1038,17 @@ nodeTest(
     });
 
     const stubHarness = defineFacet((h) => {
-      h.serve(ThingHarnessParts, { compose: () => new Map() });
+      h.serve(ThingHarnessParts, {
+        compose: (table) => {
+          const map = new Map();
+          for (const entry of table) {
+            for (const item of entry.value) {
+              map.set(item.kind, { ...entry, value: item });
+            }
+          }
+          return map;
+        },
+      });
       h.serve(HarnessPlugins, {
         compose: (table) =>
           new Map(
@@ -1066,7 +1107,8 @@ nodeTest(
     const offeredCount = () =>
       plugins.value.get("fitchmultz.macuse.agent")?.value.tools?.length ?? 0;
 
-    // 1. While the initial remote Linux probe is still pending, Macuse withholds tools (0 offered).
+    // 1. While the initial remote Linux probe is still pending, Macuse withholds tools (0 offered)
+    //    and thingHarness.ready() stays pending until the active location's probe settles.
     await awaitWithContext(remoteProbeStarted.promise, within("initial remote probe", context));
     await until(
       plugins,
@@ -1075,17 +1117,27 @@ nodeTest(
     );
     assert.equal(offeredCount(), 0);
     assert.deepEqual(plugins.value.get("fitchmultz.macuse.agent")?.value.sections ?? [], []);
+    const partsReg = await harness.host.registry(ThingHarnessParts, context);
+    const macusePart = partsReg.value.get(MacuseSettingsKind.name)?.value.part;
+    assert.ok(macusePart !== undefined);
+    const partResult = macusePart(heldMacuse, sessionObjects);
+    let readySettled = false;
+    const readyFn = partResult.ready;
+    assert.ok(readyFn !== undefined);
+    const readyPromise = (async () => {
+      await readyFn(context);
+      readySettled = true;
+    })();
+    await nextTick();
+    assert.equal(readySettled, false);
 
-    // 2. Switching to local Apple Silicon WHILE the remote Linux probe is still pending restores
-    //    Macuse tools; when the stale remote probe later settles, it must NOT hide them again.
+    // 2. Switching to local Apple Silicon WHILE the remote Linux probe is still pending settles
+    //    ready() and restores all Macuse tools; when the stale remote probe later settles, it must
+    //    NOT hide them again.
     assert.ok(setLocations !== undefined);
     setLocations({ main: localLocation });
-    await until(
-      plugins,
-      (map) =>
-        (map.get("fitchmultz.macuse.agent")?.value.tools?.length ?? 0) === MACUSE_TOOLS.length,
-      within("Macuse restored on local Apple Silicon host", context),
-    );
+    await awaitWithContext(readyPromise, within("ready settles after local probe", context));
+    assert.equal(readySettled, true);
     assert.equal(offeredCount(), MACUSE_TOOLS.length);
 
     const staleGate = remoteProbeGate;
