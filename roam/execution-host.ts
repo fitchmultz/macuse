@@ -1,5 +1,5 @@
 import type { Context } from "@earendil-works/pi-roam/v1";
-import type { Location } from "@earendil-works/pi-roam/v1/harness";
+import type { ConversationKey, Location } from "@earendil-works/pi-roam/v1/harness";
 import type { ExecutionEnv } from "@earendil-works/pi-roam/v1/worker";
 import type { OpenHarness } from "@earendil-works/pi-roam/v1/worker/harness";
 import {
@@ -10,6 +10,7 @@ import {
 
 type Locations = Readonly<Record<string, Location>>;
 export type VerifiedHosts = ReadonlyMap<string, string>;
+export type ConversationTarget = { readonly location: Location; readonly envId: string };
 
 // Official Roam 1.12 does not publish these fields. Reject a known mismatch without running uname.
 export function targetMacPlatform({ os, arch }: ExecutionTarget): boolean | undefined {
@@ -86,9 +87,26 @@ export async function probeHosts(
   );
 }
 
-export function machinesChanged(previous: Locations, next: Locations): boolean {
-  return (
-    Object.keys(previous).length !== Object.keys(next).length ||
-    Object.entries(previous).some(([key, { machine }]) => next[key]?.machine !== machine)
+export async function includeInheritedLocations(
+  open: Pick<OpenHarness, "location">,
+  configured: Locations,
+  targets: ReadonlyMap<ConversationKey, ConversationTarget>,
+  ctx: Context,
+): Promise<Locations> {
+  // The location watch lists explicit choices. A running conversation can inherit another's.
+  const inherited = [...targets].filter(([key]) => configured[key] === undefined);
+  const resolved = await Promise.allSettled(
+    inherited.map(async ([key, target]) => {
+      const location = await open.location(key, ctx).catch(() => target.location);
+      return location === undefined ? undefined : ([key, location] as const);
+    }),
   );
+  return {
+    ...configured,
+    ...Object.fromEntries(
+      resolved.flatMap((entry) =>
+        entry.status === "fulfilled" && entry.value !== undefined ? [entry.value] : [],
+      ),
+    ),
+  };
 }

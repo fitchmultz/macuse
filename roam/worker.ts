@@ -12,7 +12,11 @@ import {
   withAbortSignal,
   withTicks,
 } from "@earendil-works/pi-roam/v1";
-import type { Location } from "@earendil-works/pi-roam/v1/harness";
+import {
+  conversationKey,
+  type ConversationKey,
+  type Location,
+} from "@earendil-works/pi-roam/v1/harness";
 import * as roamWorker from "@earendil-works/pi-roam/v1/worker";
 import type { ExecutionEnv, Extension } from "@earendil-works/pi-roam/v1/worker";
 import { MachineProcesses } from "@earendil-works/pi-roam/v1/worker/environments";
@@ -32,7 +36,8 @@ import type {
 import { isNativeMacosArm64 } from "../lib/host-locality.mjs";
 import type { SessionOptions as MacuseSessionOptions } from "../lib/macuse-session.d.mts";
 import {
-  machinesChanged,
+  type ConversationTarget,
+  includeInheritedLocations,
   probeHosts,
   targetMacPlatform,
   type VerifiedHosts,
@@ -50,6 +55,7 @@ import { RemoteMacuseSession } from "./remote-session.ts";
 import { roamCodeRequester } from "./verification-code.ts";
 
 type DurableSessionOptions = Parameters<NonNullable<MacuseDurableOptions["createSession"]>>[0];
+type ToolApi = Parameters<NonNullable<Extension["tools"]>[number]["execute"]>[1];
 type SessionConstructor = new (options: MacuseSessionOptions) => MacuseSessionLike;
 type RuntimeOptions = {
   readonly idleTimeoutMs: number | null;
@@ -96,7 +102,7 @@ function buildExtension(
   baseExtension: Extension,
   enabledTools: ReadonlySet<string> | undefined,
   assertToolDispatchable: (name: string) => void,
-  awaitPendingStop: () => Promise<void>,
+  prepareDispatch: (api: ToolApi, ctx: Context) => Promise<void>,
 ): Extension {
   const baseTools = baseExtension.tools ?? [];
   if (enabledTools !== undefined && enabledTools.size === 0) {
@@ -119,7 +125,7 @@ function buildExtension(
         ctx: Parameters<typeof tool.execute>[2],
       ) => {
         assertToolDispatchable(tool.name);
-        await awaitPendingStop();
+        await prepareDispatch(api, ctx);
         assertToolDispatchable(tool.name);
         return tool.execute(args, api, ctx);
       },
@@ -160,10 +166,11 @@ export default defineFacet((host, facet) => {
     let verifiedHosts: VerifiedHosts = new Map();
     let localDefault = false;
 
+    const usesLocalDefault = (env: DurableExecutionEnv) => localDefault && env.id === "node:local";
     function supportsEnvironment(env: DurableExecutionEnv): boolean {
       return (
         targetMacPlatform(env) !== false &&
-        ((localDefault && env.id === "node:local") || [...verifiedHosts.values()].includes(env.id))
+        (usesLocalDefault(env) || [...verifiedHosts.values()].includes(env.id))
       );
     }
 
@@ -219,11 +226,35 @@ export default defineFacet((host, facet) => {
       },
     );
 
+    const targets = new Map<ConversationKey, ConversationTarget>();
+    const targetStops = new Map<ConversationKey, Promise<void>>();
+    const stopConversation = (key: ConversationKey): void => {
+      targets.delete(key);
+      const stopping = controller.stopConversation(key);
+      targetStops.set(key, stopping);
+      void stopping.then(
+        () => targetStops.delete(key),
+        () => undefined, // The next call in this conversation will surface a failed stop.
+      );
+    };
+    const awaitConversationStop = async (key: ConversationKey): Promise<void> => {
+      const stopping = targetStops.get(key);
+      if (stopping !== undefined) {
+        try {
+          await stopping;
+        } finally {
+          if (targetStops.get(key) === stopping) {
+            targetStops.delete(key);
+          }
+        }
+      }
+    };
     let pendingStop: Promise<void> = Promise.resolve();
     let activeStops = 0;
     let pendingStopFailed = false;
     let stopFailureSurfaced = false;
     const queueStop = (): void => {
+      targets.clear();
       const chainedWhileActive = activeStops > 0;
       activeStops += 1;
       const runStop = async (hasPriorError: boolean, priorError?: unknown): Promise<void> => {
@@ -310,12 +341,41 @@ export default defineFacet((host, facet) => {
         throw forbidden("This Macuse tool is disabled in settings.");
       }
     };
-    const awaitDispatchStop = (): Promise<void> => awaitPendingStop(true);
+    const harness = self.registry(SessionHarness);
+    const prepareDispatch = async (
+      { conversationId, env }: ToolApi,
+      ctx: Context,
+    ): Promise<void> => {
+      const key = conversationKey(conversationId);
+      await awaitConversationStop(key);
+      await awaitPendingStop(true);
+      if (isDisposed() || env === undefined || !supportsEnvironment(env) || usesLocalDefault(env)) {
+        return;
+      }
+      const open = harness.value;
+      if (open === undefined) {
+        return;
+      }
+      const locations = open.locations.value;
+      const prior = targets.get(key);
+      const location =
+        locations[key] ??
+        (prior?.envId === env.id ? prior.location : await open.location(key, ctx));
+      if (isDisposed()) {
+        return;
+      }
+      if (open !== harness.value || locations !== open.locations.value || !probeSettled.value) {
+        throw forbidden("The conversation's Mac changed before dispatch.");
+      }
+      if (location === undefined || verifiedHosts.get(location.machine) !== env.id) {
+        throw forbidden("Macuse needs work access to the conversation's Apple Silicon Mac.");
+      }
+      targets.set(key, { location, envId: env.id });
+    };
     const buildCurrentExtension = (): Extension =>
       hostCompatible
-        ? buildExtension(baseExtension, allowedTools, assertToolDispatchable, awaitDispatchStop)
+        ? buildExtension(baseExtension, allowedTools, assertToolDispatchable, prepareDispatch)
         : emptyExtension;
-    const harness = self.registry(SessionHarness);
     const initial: readonly Extension[] = [buildCurrentExtension()];
     const wanted = self.writable<readonly Extension[]>(initial);
     const installed = self.writable<readonly Extension[]>([emptyExtension]);
@@ -338,21 +398,32 @@ export default defineFacet((host, facet) => {
       }
       const generation = ++probeGeneration;
       probeSettled.set(false);
-      const result = await probeHosts(open, locations, verifiedHosts, ctx);
-      if (
-        isAborted(ctx) ||
-        open !== harness.value ||
-        generation !== probeGeneration ||
-        open.locations.value !== locations
-      ) {
+      const current = () =>
+        !isAborted(ctx) &&
+        open === harness.value &&
+        generation === probeGeneration &&
+        open.locations.value === locations;
+      const effective = await includeInheritedLocations(open, locations, targets, ctx);
+      if (!current()) {
         return;
       }
-      // An unchanged location may still have a new environment identity after reconnection.
-      if ([...verifiedHosts].some(([machine, id]) => result.get(machine) !== id)) {
-        queueStop();
+      for (const [key, target] of targets) {
+        if (effective[key]?.machine !== target.location.machine) {
+          stopConversation(key);
+        }
+      }
+      const result = await probeHosts(open, effective, verifiedHosts, ctx);
+      if (!current()) {
+        return;
+      }
+      // A machine can get a different environment identity without changing folders.
+      for (const [key, target] of targets) {
+        if (result.get(target.location.machine) !== target.envId) {
+          stopConversation(key);
+        }
       }
       verifiedHosts = result;
-      localDefault = Object.keys(locations).length === 0 && isNativeMacosArm64();
+      localDefault = Object.keys(effective).length === 0 && isNativeMacosArm64();
       hostCompatible = result.size > 0 || localDefault;
       probeSettled.set(true);
       publishWanted();
@@ -370,15 +441,8 @@ export default defineFacet((host, facet) => {
 
     const watchHarnessLocations = async (open: OpenHarness, signal: AbortSignal): Promise<void> => {
       const ctx = withAbortSignal(signal, BACKGROUND_CONTEXT);
-      let previous: Readonly<Record<string, Location>> | undefined;
       while (!isAborted(ctx)) {
         const current = open.locations.value;
-        if (previous !== undefined && machinesChanged(previous, current)) {
-          queueStop();
-          const targets = new Set(Object.values(current).map(({ machine }) => String(machine)));
-          verifiedHosts = new Map([...verifiedHosts].filter(([machine]) => targets.has(machine)));
-        }
-        previous = current;
         const probeAbort = new AbortController();
         const probeCtx = withAbortSignal(AbortSignal.any([signal, probeAbort.signal]), ctx);
         const probe = runHostProbe(open, current, probeCtx);
