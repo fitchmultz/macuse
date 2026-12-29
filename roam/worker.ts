@@ -2,17 +2,34 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { pluginFile } from "@earendil-works/chord/plugins";
-import { contribute, defineFacet } from "@earendil-works/pi-roam/v1";
+import { contribute, defineFacet, forbidden, until, withTicks } from "@earendil-works/pi-roam/v1";
 import * as roamWorker from "@earendil-works/pi-roam/v1/worker";
-import { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
+import type { Extension } from "@earendil-works/pi-roam/v1/worker";
+import {
+  againWhen,
+  HarnessPlugins,
+  SessionHarness,
+  thingHarness,
+} from "@earendil-works/pi-roam/v1/worker/harness";
 import { createMacuseDurableHostWithPrimitives } from "../lib/durable/core.mjs";
 import type { MacuseDurableOptions, MacuseSessionLike } from "../lib/durable/types.d.mts";
+import type { SessionOptions as MacuseSessionOptions } from "../lib/macuse-session.d.mts";
+import {
+  MacuseSettingsKind,
+  type MacuseSettingsState,
+  normalizeDisabled,
+  SETTINGS_READ,
+} from "./settings-contract.ts";
 import { contributeSkills } from "./own.ts";
 import { macusePlugin } from "./plugin.ts";
 import { roamCodeRequester } from "./verification-code.ts";
 
-type SessionOptions = Parameters<NonNullable<MacuseDurableOptions["createSession"]>>[0];
-type SessionConstructor = new (options: SessionOptions) => MacuseSessionLike;
+type DurableSessionOptions = Parameters<NonNullable<MacuseDurableOptions["createSession"]>>[0];
+type SessionConstructor = new (options: MacuseSessionOptions) => MacuseSessionLike;
+type RuntimeOptions = {
+  readonly idleTimeoutMs: number | null;
+  readonly permissionPrompts: boolean | null;
+};
 
 function hasSessionConstructor(loaded: unknown): loaded is { MacuseSession: SessionConstructor } {
   if (
@@ -54,27 +71,143 @@ function loadSessionConstructor(): SessionConstructor {
   return loaded.MacuseSession;
 }
 
+function buildExtension(
+  baseExtension: Extension,
+  enabledTools: ReadonlySet<string> | undefined,
+  isToolAllowed: (name: string) => boolean,
+): Extension {
+  const baseTools = baseExtension.tools ?? [];
+  if (enabledTools !== undefined && enabledTools.size === 0) {
+    return { name: baseExtension.name, tools: [], sections: [] };
+  }
+  const filtered =
+    enabledTools === undefined
+      ? baseTools
+      : baseTools.filter((tool) => enabledTools.has(tool.name));
+  if (filtered.length === 0) {
+    return { name: baseExtension.name, tools: [], sections: [] };
+  }
+  const guarded: (typeof filtered)[number][] = [];
+  for (const tool of filtered) {
+    guarded.push({
+      ...tool,
+      execute: (
+        args: Parameters<typeof tool.execute>[0],
+        api: Parameters<typeof tool.execute>[1],
+        ctx: Parameters<typeof tool.execute>[2],
+      ) => {
+        if (!isToolAllowed(tool.name)) {
+          throw forbidden("This Macuse tool is disabled in settings.");
+        }
+        return tool.execute(args, api, ctx);
+      },
+    });
+  }
+  return {
+    ...baseExtension,
+    tools: guarded,
+  };
+}
+
+function settingsKey(value: MacuseSettingsState[keyof MacuseSettingsState]): string {
+  if (Array.isArray(value)) {
+    return normalizeDisabled(value).join(",");
+  }
+  return String(value);
+}
+
 export default defineFacet((host, facet) => {
   const roamSkillAvailable = contributeSkills(facet);
   contribute(host, macusePlugin.id("agent"), (self) => {
     let Session: SessionConstructor | undefined;
-    function createMacuseSession(options: SessionOptions): MacuseSessionLike {
+    let runtimeOptions: RuntimeOptions = { idleTimeoutMs: null, permissionPrompts: null };
+    let allowedTools: ReadonlySet<string> | undefined;
+
+    function createMacuseSession(options: DurableSessionOptions): MacuseSessionLike {
       Session ??= loadSessionConstructor();
-      return new Session(options);
+      return new Session({
+        ...options,
+        ...(runtimeOptions.idleTimeoutMs === null
+          ? {}
+          : { idleTimeoutMs: runtimeOptions.idleTimeoutMs }),
+        ...(runtimeOptions.permissionPrompts === null
+          ? {}
+          : { promptOnFirstUse: runtimeOptions.permissionPrompts }),
+      });
     }
 
-    const { extension, controller } = createMacuseDurableHostWithPrimitives(roamWorker, {
-      name: macusePlugin.id("agent"),
-      host: "roam",
-      roamSkillAvailable,
-      requireLocalEnv: true,
-      requestCode: roamCodeRequester(roamWorker),
-      createSession: (options) => createMacuseSession(options),
-    });
+    const { extension: baseExtension, controller } = createMacuseDurableHostWithPrimitives(
+      roamWorker,
+      {
+        name: macusePlugin.id("agent"),
+        host: "roam",
+        roamSkillAvailable,
+        requireLocalEnv: true,
+        requestCode: roamCodeRequester(roamWorker),
+        createSession: (options) => createMacuseSession(options),
+      },
+    );
     self.open(
       () => Promise.resolve(controller),
       (active) => active.stopAll(),
     );
-    self.contribute(HarnessPlugins, [extension]);
+
+    const isToolAllowed = (name: string): boolean =>
+      allowedTools === undefined || allowedTools.has(name);
+    const initial: readonly Extension[] = [buildExtension(baseExtension, undefined, isToolAllowed)];
+    const wanted = self.writable<readonly Extension[]>(initial);
+    const installed = self.writable<readonly Extension[]>(initial);
+    self.contribute(HarnessPlugins, installed);
+    const plugins = self.registry(HarnessPlugins);
+    const harness = self.registry(SessionHarness);
+    let pendingStop: Promise<void> = Promise.resolve();
+
+    self.on(wanted, async ({ value }, ctx) => {
+      await until(harness, (session) => session !== undefined, ctx);
+      installed.set(value);
+    });
+
+    thingHarness(self, MacuseSettingsKind, (held) => {
+      const thing = held.findLast(({ granted }) => granted.has("read"));
+      const read = thing === undefined ? undefined : withTicks(thing.ref, "read");
+      const nextRuntime: RuntimeOptions =
+        read === undefined
+          ? { idleTimeoutMs: null, permissionPrompts: null }
+          : {
+              idleTimeoutMs: read.idleTimeoutMs.value,
+              permissionPrompts: read.permissionPrompts.value,
+            };
+      const runtimeChanged =
+        nextRuntime.idleTimeoutMs !== runtimeOptions.idleTimeoutMs ||
+        nextRuntime.permissionPrompts !== runtimeOptions.permissionPrompts;
+      runtimeOptions = nextRuntime;
+
+      const baseTools = baseExtension.tools ?? [];
+      if (read === undefined) {
+        allowedTools = new Set();
+      } else {
+        const disabled = new Set<string>(read.disabled.value);
+        allowedTools = new Set(
+          baseTools.filter((tool) => !disabled.has(tool.name)).map((tool) => tool.name),
+        );
+      }
+
+      const configured = buildExtension(baseExtension, allowedTools, isToolAllowed);
+      if (runtimeChanged || (configured.tools?.length ?? 0) === 0) {
+        pendingStop = pendingStop.then(() => controller.stopAll()).catch(() => undefined);
+      }
+      wanted.set([configured]);
+
+      return {
+        ready: async (ctx) => {
+          await pendingStop;
+          await until(plugins, (value) => value.get(configured.name)?.value === configured, ctx);
+        },
+        again: againWhen<MacuseSettingsState[keyof MacuseSettingsState], string>(
+          read === undefined ? [] : SETTINGS_READ.map((key) => read[key]),
+          settingsKey,
+        ),
+      };
+    });
   });
 });

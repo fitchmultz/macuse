@@ -1,0 +1,607 @@
+import assert from "node:assert/strict";
+import { cpSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import nodeTest from "node:test";
+import {
+  BACKGROUND_CONTEXT as context,
+  idOf,
+  until,
+  withAbortSignal,
+  withTicks,
+  Workspace,
+} from "@earendil-works/pi-roam/v1";
+import { AgentTools } from "@earendil-works/pi-roam/v1/harness";
+import { makeThing, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
+import {
+  ids,
+  owner,
+  person,
+  PolicySnapshots,
+  TEST_MODEL_PROVIDER,
+  testHarness,
+  testServer,
+  within,
+} from "@earendil-works/pi-roam/v1/testing";
+import { HarnessPlugins, HeldThings } from "@earendil-works/pi-roam/v1/worker/harness";
+import { isObject, isUnknownArray } from "../../lib/guards.mjs";
+import { tools as macuseTools } from "../../lib/tools.mjs";
+import {
+  applySettingsChange,
+  DEFAULT_MACUSE_SETTINGS,
+  editIdleTimeoutDraft,
+  formatIdleTimeoutInput,
+  MACUSE_DIRECT_TOOLS,
+  MACUSE_RECORDING_TOOLS,
+  MACUSE_TOOLS,
+  MacuseSettingsKind,
+  MAX_IDLE_TIMEOUT_MS,
+  modeToPermissionPrompts,
+  normalizeDisabled,
+  parseIdleTimeoutInput,
+  permissionPromptsToMode,
+  settleIdleTimeoutDraft,
+  switched,
+} from "../../roam/settings-contract.ts";
+
+const REPO_ROOT = realpathSync(join(import.meta.dirname, "../.."));
+
+/**
+ * @typedef {{
+ *   readonly options: Array<Record<string, unknown>>;
+ *   stopped: number;
+ * }} SessionSpy
+ */
+
+/**
+ * Stage a self-contained copy of the Roam plugin with a spy MacuseSession module so worker tests
+ * observe exact runtime options and lifecycle teardown without touching live macOS apps.
+ * @param {string} spyKeyName
+ */
+function stagePluginWithSpy(spyKeyName) {
+  const dir = mkdtempSync(join(tmpdir(), "macuse-roam-settings-"));
+  for (const part of ["package.json", "roam", "lib", "skills"]) {
+    cpSync(join(REPO_ROOT, part), join(dir, part), { recursive: true });
+  }
+  writeFileSync(
+    join(dir, "lib", "macuse-session.mjs"),
+    `const spy = globalThis[Symbol.for(${JSON.stringify(spyKeyName)})];
+export class MacuseSession {
+  constructor(options = {}) {
+    spy.options.push({ ...options });
+  }
+  async callTool(tool) {
+    return {
+      content: [{ type: "text", text: "ok" }],
+      details: { macuse: { tool, apps: [], windows: [] } },
+      structuredContent: {
+        tool, isError: false, dispatched: true, outcome: null, error: null,
+        steps: [], completedCount: null, totalCount: null, savedImage: null,
+      },
+      isError: false,
+    };
+  }
+  async reset() {
+    return {
+      content: [{ type: "text", text: "ok" }],
+      details: { macuse: { tool: "macuse_reset" } },
+      structuredContent: {
+        tool: "macuse_reset", isError: false, dispatched: true, outcome: null, error: null,
+        steps: [], completedCount: null, totalCount: null, savedImage: null,
+      },
+      isError: false,
+    };
+  }
+  async status() { return { native: { running: false, activeRequests: 0 } }; }
+  async stop() { spy.stopped += 1; }
+}
+`,
+  );
+  return dir;
+}
+
+/** @param {import("@earendil-works/pi-roam/v1/testing").TestServer} server */
+async function seededSettings(server) {
+  return server.host.root(async (ctx) => {
+    const seed = await ctx.get(OneThing, { kind: MacuseSettingsKind.name });
+    const id = await until(seed.thing, (value) => value !== "", within("Macuse seed", ctx));
+    const workspace = await (await ctx.get(Things, {})).pi({}, ctx);
+    return { workspace, thing: ids.thing(id, MacuseSettingsKind) };
+  }, context);
+}
+
+/**
+ * @param {import("@earendil-works/pi-roam/v1/testing").TestHarness} harness
+ * @param {(tools: readonly string[]) => boolean} predicate
+ * @param {string} label
+ */
+async function waitForOfferedTools(harness, predicate, label) {
+  const plugins = await harness.host.registry(HarnessPlugins, context);
+  /** @param {typeof plugins.value} map */
+  const toolNames = (map) => {
+    const entry = map.get("fitchmultz.macuse.agent")?.value;
+    if (entry === undefined || !isUnknownArray(entry.tools)) {
+      return [];
+    }
+    return entry.tools.map((tool) => tool.name);
+  };
+  const finalMap = await until(plugins, (map) => predicate(toolNames(map)), within(label, context));
+  return {
+    tools: toolNames(finalMap),
+    extension: finalMap.get("fitchmultz.macuse.agent")?.value,
+  };
+}
+
+/** @returns {SessionSpy} */
+function createSessionSpy() {
+  return { options: [], stopped: 0 };
+}
+
+/** @param {unknown} fn @returns {fn is (...args: unknown[]) => unknown} */
+function isCallable(fn) {
+  return typeof fn === "function";
+}
+
+/**
+ * @param {import("@earendil-works/pi-roam/v1/testing").TestHarness} harness
+ * @param {string} toolName
+ * @param {string} cwd
+ */
+async function executeOfferedTool(harness, toolName, cwd) {
+  const plugins = await harness.host.registry(HarnessPlugins, context);
+  const ext = plugins.value.get("fitchmultz.macuse.agent")?.value;
+  assert.ok(ext !== undefined && isUnknownArray(ext.tools));
+  const tool = ext.tools.find((candidate) => candidate.name === toolName);
+  assert.ok(tool !== undefined);
+  /** @type {unknown} */
+  const execute = Reflect.get(tool, "execute");
+  assert.ok(isCallable(execute));
+  /** @type {Map<string, Record<string, unknown>>} */
+  const docs = new Map();
+  /** @param {unknown} id */
+  const stateFor = (id) => {
+    const key = String(id);
+    let current = docs.get(key);
+    if (current === undefined) {
+      current = {};
+      docs.set(key, current);
+    }
+    return current;
+  };
+  const raw = await execute(
+    {},
+    {
+      conversationId: "conv-settings",
+      env: { id: "node:local", os: process.platform, arch: process.arch, cwd },
+      /** @param {unknown} _key @param {unknown} value */
+      memo: async (_key, value) => value,
+      /** @param {unknown} _doc @param {unknown} id */
+      snapshot: async (_doc, id) => ({ ...stateFor(id) }),
+      /** @param {(tx: { doc: (doc: unknown, id: unknown) => Promise<Record<string, unknown>> }) => Promise<void>} fn */
+      commit: async (fn) => {
+        await fn({ doc: async (_doc, id) => stateFor(id) });
+      },
+    },
+    context,
+  );
+  assert.ok(isObject(raw));
+  return raw;
+}
+
+nodeTest(
+  "Macuse Roam settings contract helpers stay aligned with tool inventory and UI state",
+  () => {
+    assert.deepEqual(
+      [...MACUSE_DIRECT_TOOLS, ...MACUSE_RECORDING_TOOLS],
+      macuseTools.map((tool) => tool.name),
+    );
+    assert.equal(MacuseSettingsKind.name, "fitchmultz.macuse.settings");
+    assert.equal(MacuseSettingsKind.info.interface?.name, AgentTools.name);
+    assert.equal(MacuseSettingsKind.info.override, true);
+    assert.equal(MacuseSettingsKind.info.seed?.name, "Macuse");
+
+    assert.deepEqual(normalizeDisabled(["macuse_record_stop", "macuse_list", "macuse_list"]), [
+      "macuse_list",
+      "macuse_record_stop",
+    ]);
+    assert.deepEqual(switched([], "macuse_act", false), ["macuse_act"]);
+    assert.deepEqual(switched(["macuse_act", "macuse_wait"], "macuse_act", true), ["macuse_wait"]);
+
+    assert.deepEqual(parseIdleTimeoutInput(""), { ok: true, value: null });
+    assert.deepEqual(parseIdleTimeoutInput("   "), { ok: true, value: null });
+    assert.deepEqual(parseIdleTimeoutInput("0"), { ok: true, value: 0 });
+    assert.deepEqual(parseIdleTimeoutInput("300000"), { ok: true, value: 300_000 });
+    assert.deepEqual(parseIdleTimeoutInput(String(MAX_IDLE_TIMEOUT_MS)), {
+      ok: true,
+      value: MAX_IDLE_TIMEOUT_MS,
+    });
+    for (const invalid of ["-1", "1.5", "abc", "100ms", String(MAX_IDLE_TIMEOUT_MS + 1)]) {
+      assert.deepEqual(parseIdleTimeoutInput(invalid), { ok: false }, invalid);
+    }
+    assert.equal(formatIdleTimeoutInput(null), "");
+    assert.equal(formatIdleTimeoutInput(0), "0");
+    assert.equal(formatIdleTimeoutInput(45_000), "45000");
+
+    assert.equal(permissionPromptsToMode(null), "default");
+    assert.equal(permissionPromptsToMode(true), "on");
+    assert.equal(permissionPromptsToMode(false), "off");
+    assert.equal(modeToPermissionPrompts("default"), null);
+    assert.equal(modeToPermissionPrompts("on"), true);
+    assert.equal(modeToPermissionPrompts("off"), false);
+
+    const toggled = applySettingsChange(DEFAULT_MACUSE_SETTINGS, {
+      tool: "macuse_record_start",
+      on: false,
+    });
+    assert.deepEqual(toggled.disabled, ["macuse_record_start"]);
+    const updated = applySettingsChange(toggled, {
+      idleTimeoutMs: 60_000,
+      permissionPrompts: false,
+    });
+    assert.deepEqual(updated, {
+      disabled: ["macuse_record_start"],
+      idleTimeoutMs: 60_000,
+      permissionPrompts: false,
+    });
+    const restored = applySettingsChange(updated, {
+      idleTimeoutMs: null,
+      permissionPrompts: null,
+    });
+    assert.deepEqual(restored, {
+      disabled: ["macuse_record_start"],
+      idleTimeoutMs: null,
+      permissionPrompts: null,
+    });
+
+    // Clearing the idle timeout draft after save must not discard newer edits typed while in flight,
+    // including typing the previous committed value back while a save is pending.
+    assert.equal(editIdleTimeoutDraft("60000", "60000", false), undefined);
+    assert.equal(editIdleTimeoutDraft("90000", "60000", false), "90000");
+    assert.equal(editIdleTimeoutDraft("60000", "60000", true), "60000");
+    assert.equal(settleIdleTimeoutDraft("60000", "60000"), undefined);
+    assert.equal(settleIdleTimeoutDraft("90000", "60000"), "90000");
+    assert.equal(settleIdleTimeoutDraft("60000", "90000"), "60000");
+    assert.equal(settleIdleTimeoutDraft("", ""), undefined);
+    assert.equal(settleIdleTimeoutDraft("15000", ""), "15000");
+    assert.equal(settleIdleTimeoutDraft(undefined, "60000"), undefined);
+  },
+);
+
+nodeTest(
+  "Roam server persists Macuse settings across restarts, enforces roles, and supports pi.json policy locks",
+  async (t) => {
+    const spyKeyName = `macuse.roam.settings.server.${process.pid}.${Date.now()}`;
+    const spy = createSessionSpy();
+    Reflect.set(globalThis, Symbol.for(spyKeyName), spy);
+    const pluginRoot = stagePluginWithSpy(spyKeyName);
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, Symbol.for(spyKeyName));
+      rmSync(pluginRoot, { recursive: true, force: true });
+    });
+
+    let server = await testServer({ plugins: [pluginRoot, TEST_MODEL_PROVIDER] }, context);
+    t.after(async () => {
+      await server.close(context);
+    });
+
+    const by = await owner(server, context);
+    const seed = await seededSettings(server);
+
+    // Owner (admin) reads defaults and mutates switches + behavioral knobs.
+    await server.host.root(
+      async (ctx) => {
+        const ref = await ctx.get(MacuseSettingsKind.contract, seed);
+        assert.equal(ref.name.value, "Macuse");
+        const edit = withTicks(ref, "edit");
+        assert.ok(edit !== undefined);
+        assert.deepEqual(edit.disabled.value, []);
+        assert.equal(edit.idleTimeoutMs.value, null);
+        assert.equal(edit.permissionPrompts.value, null);
+
+        const afterOff = await edit.switchTool({ tool: "macuse_record_start", on: false }, ctx);
+        assert.deepEqual(afterOff, ["macuse_record_start"]);
+        await edit.configure({ idleTimeoutMs: 60_000, permissionPrompts: false }, ctx);
+      },
+      withAbortSignal(AbortSignal.timeout(15_000), context),
+      { principal: by },
+    );
+
+    // Viewer can read but does not receive edit ticks.
+    const viewerPrincipal = await person(server, { name: "Viewer" }, context);
+    await server.host.root(
+      async (ctx) => {
+        const share = withTicks(await ctx.get(Workspace, { workspace: seed.workspace }), "share");
+        assert.ok(share !== undefined);
+        await share.setRole(
+          {
+            thing: seed.thing,
+            party: { kind: "person", person: viewerPrincipal.person },
+            role: "viewer",
+          },
+          ctx,
+        );
+      },
+      context,
+      { principal: by },
+    );
+    await server.host.root(
+      async (ctx) => {
+        const ref = await ctx.get(MacuseSettingsKind.contract, seed);
+        assert.equal(withTicks(ref, "edit"), undefined);
+        const read = withTicks(ref, "read");
+        assert.ok(read !== undefined);
+        assert.deepEqual(read.disabled.value, ["macuse_record_start"]);
+        assert.equal(read.idleTimeoutMs.value, 60_000);
+        assert.equal(read.permissionPrompts.value, false);
+      },
+      context,
+      { principal: viewerPrincipal },
+    );
+
+    // Persisted settings survive a full server restart, and resetting back to null works.
+    server = await server.restart(context);
+    await server.host.root(
+      async (ctx) => {
+        const edit = withTicks(await ctx.get(MacuseSettingsKind.contract, seed), "edit");
+        assert.ok(edit !== undefined);
+        assert.deepEqual(edit.disabled.value, ["macuse_record_start"]);
+        assert.equal(edit.idleTimeoutMs.value, 60_000);
+        assert.equal(edit.permissionPrompts.value, false);
+        await edit.configure({ idleTimeoutMs: null, permissionPrompts: null }, ctx);
+      },
+      context,
+      { principal: by },
+    );
+
+    // pi.json policy pushes normalized disabled list + values and locks edits at commit.
+    const policyValue = {
+      disabled: ["macuse_record_stop", "macuse_list", "macuse_list"],
+      idleTimeoutMs: 45_000,
+      permissionPrompts: false,
+    };
+    const writePolicy = (/** @type {boolean} */ lock) => {
+      const kinds = { [MacuseSettingsKind.name]: { value: policyValue, lock } };
+      writeFileSync(join(server.dataDir, "pi.json"), JSON.stringify({ kinds }), { mode: 0o600 });
+    };
+
+    writePolicy(false);
+    await server.host.root(
+      async (ctx) => {
+        const edit = withTicks(await ctx.get(MacuseSettingsKind.contract, seed), "edit");
+        assert.ok(edit !== undefined);
+        await until(
+          edit.idleTimeoutMs,
+          (value) => value === 45_000,
+          within("unlocked Macuse policy", ctx),
+        );
+        assert.deepEqual(edit.disabled.value, ["macuse_list", "macuse_record_stop"]);
+        assert.equal(edit.permissionPrompts.value, false);
+      },
+      context,
+      { principal: by },
+    );
+
+    writePolicy(true);
+    await until(
+      await server.host.registry(PolicySnapshots, context),
+      (now) => now?.locked.has(MacuseSettingsKind.name) === true,
+      within("locked Macuse policy", context),
+    );
+    await server.host.root(
+      async (ctx) => {
+        const ref = await ctx.get(MacuseSettingsKind.contract, seed);
+        assert.equal(withTicks(ref, "edit"), undefined);
+        const read = withTicks(ref, "read");
+        assert.ok(read !== undefined);
+        assert.deepEqual(read.disabled.value, ["macuse_list", "macuse_record_stop"]);
+        assert.equal(read.idleTimeoutMs.value, 45_000);
+        assert.equal(read.permissionPrompts.value, false);
+      },
+      context,
+      { principal: by },
+    );
+    await server.host.root(async (ctx) => {
+      const edit = withTicks(await ctx.get(MacuseSettingsKind.contract, seed), "edit");
+      assert.ok(edit !== undefined);
+      await assert.rejects(edit.configure({ idleTimeoutMs: 1000 }, ctx), { code: "forbidden" });
+      await assert.rejects(edit.switchTool({ tool: "macuse_list", on: true }, ctx), {
+        code: "forbidden",
+      });
+    }, context);
+    assert.deepEqual(server.errors, []);
+  },
+);
+
+nodeTest(
+  "Roam worker filters tools, applies idleTimeoutMs and permissionPrompts, honors overrides, and hides cleanly",
+  { skip: process.platform !== "darwin" || process.arch !== "arm64" },
+  async (t) => {
+    const spyKeyName = `macuse.roam.settings.worker.${process.pid}.${Date.now()}`;
+    const spy = createSessionSpy();
+    const stopCount = () => spy.stopped;
+    Reflect.set(globalThis, Symbol.for(spyKeyName), spy);
+    const pluginRoot = stagePluginWithSpy(spyKeyName);
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, Symbol.for(spyKeyName));
+      rmSync(pluginRoot, { recursive: true, force: true });
+    });
+
+    const server = await testServer({ plugins: [pluginRoot, TEST_MODEL_PROVIDER] }, context);
+    t.after(() => server.close(context));
+    const harness = await testHarness(
+      server,
+      { plugins: [pluginRoot, TEST_MODEL_PROVIDER] },
+      context,
+    );
+    t.after(() => harness.close(context));
+
+    const by = await owner(server, context);
+    const seed = await seededSettings(server);
+    await harness.held(
+      seed.thing,
+      (held) => held.granted.has("read"),
+      within("seeded Macuse settings", context),
+    );
+
+    // 1. Default seed offers all 8 tools and leaves idleTimeoutMs/promptOnFirstUse unset (env fallback).
+    const initial = await waitForOfferedTools(
+      harness,
+      (names) => names.length === MACUSE_TOOLS.length,
+      "all Macuse tools",
+    );
+    assert.deepEqual(initial.tools, [...MACUSE_TOOLS]);
+    const firstResult = await executeOfferedTool(harness, "macuse_list", server.home);
+    assert.equal(firstResult.isError, false);
+    assert.equal(spy.options.length, 1);
+    assert.equal("idleTimeoutMs" in (spy.options[0] ?? {}), false);
+    assert.equal("promptOnFirstUse" in (spy.options[0] ?? {}), false);
+
+    // 2. Switching off two tools updates HarnessPlugins without tearing down the live session.
+    await server.host.root(
+      async (ctx) => {
+        const edit = withTicks(await ctx.get(MacuseSettingsKind.contract, seed), "edit");
+        assert.ok(edit !== undefined);
+        await edit.switchTool({ tool: "macuse_act", on: false }, ctx);
+        await edit.switchTool({ tool: "macuse_record_start", on: false }, ctx);
+      },
+      context,
+      { principal: by },
+    );
+    const filtered = await waitForOfferedTools(
+      harness,
+      (names) =>
+        names.length === MACUSE_TOOLS.length - 2 &&
+        !names.includes("macuse_act") &&
+        !names.includes("macuse_record_start"),
+      "filtered Macuse tools",
+    );
+    assert.equal(filtered.tools.includes("macuse_list"), true);
+    assert.equal(stopCount(), 0);
+
+    // 3. Updating runtime knobs stops active sessions and passes effective options to MacuseSession.
+    await server.host.root(
+      async (ctx) => {
+        const edit = withTicks(await ctx.get(MacuseSettingsKind.contract, seed), "edit");
+        assert.ok(edit !== undefined);
+        await edit.configure({ idleTimeoutMs: 120_000, permissionPrompts: false }, ctx);
+      },
+      context,
+      { principal: by },
+    );
+    await until(
+      await harness.host.registry(HarnessPlugins, context),
+      () => spy.stopped >= 1,
+      within("stopped session after runtime change", context),
+    );
+    const secondResult = await executeOfferedTool(harness, "macuse_list", server.home);
+    assert.equal(secondResult.isError, false);
+    assert.equal(spy.options.length, 2);
+    const secondOptions = spy.options[1];
+    assert.ok(secondOptions !== undefined);
+    assert.equal(secondOptions.idleTimeoutMs, 120_000);
+    assert.equal(secondOptions.promptOnFirstUse, false);
+
+    // 4. Restoring runtime knobs back to null omits both options again (env fallback).
+    await server.host.root(
+      async (ctx) => {
+        const edit = withTicks(await ctx.get(MacuseSettingsKind.contract, seed), "edit");
+        assert.ok(edit !== undefined);
+        await edit.configure({ idleTimeoutMs: null, permissionPrompts: null }, ctx);
+      },
+      context,
+      { principal: by },
+    );
+    await until(
+      await harness.host.registry(HarnessPlugins, context),
+      () => spy.stopped >= 2,
+      within("stopped session after null reset", context),
+    );
+    const thirdResult = await executeOfferedTool(harness, "macuse_list", server.home);
+    assert.equal(thirdResult.isError, false);
+    assert.equal(spy.options.length, 3);
+    assert.equal("idleTimeoutMs" in (spy.options[2] ?? {}), false);
+    assert.equal("promptOnFirstUse" in (spy.options[2] ?? {}), false);
+
+    // 5. Workspace override takes precedence over Pi's seed.
+    const { thing: overrideThing } = await server.host.root(
+      async (ctx) =>
+        makeThing(
+          await ctx.get(Things, {}),
+          MacuseSettingsKind,
+          {
+            workspace: harness.workspace,
+            name: "Macuse",
+            input: {
+              disabled: ["macuse_wait"],
+              idleTimeoutMs: 0,
+              permissionPrompts: true,
+            },
+            by: { kind: "person", person: by.person },
+          },
+          ctx,
+        ),
+      context,
+    );
+    await harness.held(
+      overrideThing,
+      (held) => held.granted.has("read"),
+      within("workspace Macuse override", context),
+    );
+    const overridden = await waitForOfferedTools(
+      harness,
+      (names) =>
+        names.length === MACUSE_TOOLS.length - 1 &&
+        !names.includes("macuse_wait") &&
+        names.includes("macuse_act"),
+      "overridden Macuse tools",
+    );
+    assert.equal(overridden.tools.includes("macuse_record_start"), true);
+    const fourthResult = await executeOfferedTool(harness, "macuse_list", server.home);
+    assert.equal(fourthResult.isError, false);
+    const lastOptions = spy.options.at(-1);
+    assert.ok(lastOptions !== undefined);
+    assert.equal(lastOptions.idleTimeoutMs, 0);
+    assert.equal(lastOptions.promptOnFirstUse, true);
+
+    // 6. Hiding Macuse in the workspace withdraws all Macuse tools and sections and stops sessions.
+    const holding = await harness.host.registry(HeldThings, context);
+    const stopsBeforeHide = stopCount();
+    await server.host.root(
+      async (ctx) => {
+        const share = withTicks(
+          await ctx.get(Workspace, { workspace: harness.workspace }),
+          "share",
+        );
+        const hide = withTicks(await ctx.get(Workspace, { workspace: harness.workspace }), "hide");
+        assert.ok(share !== undefined && hide !== undefined);
+        const party = /** @type {const} */ ({ kind: "agent", session: harness.session });
+        await share.setRole({ thing: overrideThing, party, role: "none" }, ctx);
+        await hide.hideThing({ thing: seed.thing, shown: false }, ctx);
+      },
+      context,
+      { principal: by },
+    );
+    await until(
+      holding,
+      (value) => (value?.things.get(MacuseSettingsKind.name)?.length ?? 0) === 0,
+      within("hidden Macuse settings", context),
+    );
+    const hidden = await waitForOfferedTools(
+      harness,
+      (names) => names.length === 0,
+      "no Macuse tools when hidden",
+    );
+    assert.deepEqual(hidden.extension?.sections ?? [], []);
+    assert.ok(stopCount() > stopsBeforeHide);
+
+    // Sanity check: idOf narrows MacuseSettingsKind cleanly.
+    assert.equal(
+      idOf(MacuseSettingsKind, {
+        thing: seed.thing,
+        kind: MacuseSettingsKind.name,
+        implements: AgentTools.name,
+      }),
+      seed.thing,
+    );
+  },
+);

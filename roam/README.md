@@ -2,9 +2,22 @@
 
 The `fitchmultz.macuse` plugin lets Pi Roam agents read and control Mac apps and signed-in browser tabs, working in the background when possible.
 
-- Server and worker facets: on Fitch Pi Roam, mention `@macuse` before or during a session to load the bundled skill. On hosts without plugin skills, install `skills/macuse` under `~/.config/pi/skills/` on the execution machine.
-- Worker facet (`roam/worker.ts`): offers all eight tools through code mode. Use `return await api("fitchmultz__macuse")` to discover them, then call `tools.macuse_list({})` or another tool by name. Reloading or disabling the plugin closes local sessions.
-- Web facet (`roam/web.tsx`): registers transcript tool cards, inline screenshot galleries, standalone saved-screenshot artifact cards, and English copy for every Macuse tool.
+- Server facet (`roam/server.ts`): registers the seeded `Macuse` settings thing (`fitchmultz.macuse.settings`, implementing `AgentTools`) with workspace overrides, `pi.json` policy values, and edit locks, and contributes the `@macuse` skill on Fitch Pi Roam. On hosts without plugin skills, install `skills/macuse` under `~/.config/pi/skills/` on the execution machine.
+- Worker facet (`roam/worker.ts`): watches the nearest readable `Macuse` settings thing, offers enabled tools through code mode (`return await api("fitchmultz__macuse")`), and applies effective runtime settings to local sessions. Reloading or disabling the plugin, hiding Macuse at a workspace, or changing runtime settings closes local sessions.
+- Web facet (`roam/web.tsx`): registers the native Global Settings -> **Agent tools** -> **Macuse** screen, transcript tool cards, inline screenshot galleries, standalone saved-screenshot artifact cards, and English and German copy.
+
+## Settings
+
+Admins can configure Macuse in Roam Global Settings -> **Agent tools** -> **Macuse**, override it per workspace (**Override here**), or hide it below a workspace (**Disable here**):
+
+- **Direct tools**: `macuse_list`, `macuse_observe`, `macuse_act`, `macuse_wait`, `macuse_reset`.
+- **Workflow recording**: `macuse_record_start`, `macuse_record_status`, `macuse_record_stop`.
+- **Helper idle timeout (ms)**: non-negative integer (`0` disables idle disconnect). Leave blank (`null`) to fall back to `MACUSE_IDLE_TIMEOUT_MS` or the `300000` ms default.
+- **macOS permission prompts on first use**: choose **Default (env)** (`null`, follows `MACUSE_NO_PERMISSION_PROMPT !== "1"`), **On** (`true`), or **Off** (`false`).
+
+Low-level helper path, signing, and host identity variables (`MACUSE_HELPER_DIR`, `MACUSE_HELPER_SIGN_IDENTITY`, `MACUSE_ISOLATED_HELPER`, `MACUSE_HOST_ID`) remain environment-only because macOS Screen Recording grants and helper identity are path-bound.
+
+## Host and install requirements
 
 `@fitchmultz/macuse` is private (`package.json` sets `"private": true`). Install it from Git (`git:github.com/fitchmultz/macuse`) or a full checkout so `lib/macuse-session.mjs` and the native helper assets are available alongside `roam/`.
 

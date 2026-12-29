@@ -22,6 +22,7 @@ import { testPlugin } from "@earendil-works/chord/plugins";
 import {
   BACKGROUND_CONTEXT,
   NO_THING,
+  Server,
   SessionId,
   ShareList,
   withAbortSignal,
@@ -817,6 +818,227 @@ function verifyFailureWords(en, actCard) {
 }
 
 /**
+ * @param {unknown} SettingsComponent
+ * @param {unknown} MakeComponent
+ * @param {(type: unknown, props: Record<string, unknown>, ...children: unknown[]) => unknown} createElement
+ * @param {(element: unknown) => string} renderToStaticMarkup
+ */
+function verifySettingsPageRendering(
+  SettingsComponent,
+  MakeComponent,
+  createElement,
+  renderToStaticMarkup,
+) {
+  assert.ok(hostFunction(SettingsComponent) && hostFunction(MakeComponent));
+  const editableSettingsHtml = renderToStaticMarkup(
+    createElement(SettingsComponent, {
+      workspace: "ws-1",
+      thing: "th-1",
+      readOnly: false,
+      kept: null,
+      route: { value: undefined, set: () => undefined },
+      held: {
+        data: { disabled: ["macuse_record_start"], idleTimeoutMs: null, permissionPrompts: null },
+        can: {
+          edit: {
+            switchTool: async () => [],
+            configure: async () => null,
+          },
+        },
+      },
+    }),
+  );
+  assert.match(editableSettingsHtml, /Apple Silicon Macs \(darwin\/arm64\)/u);
+  assert.match(editableSettingsHtml, /Direct tools/u);
+  assert.match(editableSettingsHtml, /Workflow recording/u);
+  assert.match(editableSettingsHtml, /Runtime behavior/u);
+  assert.match(
+    editableSettingsHtml,
+    /data-macuse-setting="macuse_list" data-row="switch" data-checked="true"/u,
+  );
+  assert.match(
+    editableSettingsHtml,
+    /data-macuse-setting="macuse_record_start" data-row="switch" data-checked="false"/u,
+  );
+  assert.match(editableSettingsHtml, /data-macuse-setting="idleTimeoutMs" data-row="input"/u);
+  assert.match(
+    editableSettingsHtml,
+    /data-macuse-setting="permissionPrompts" data-row="pick" data-value="default" data-editable="true" data-options="default:Default \(env\)\|on:On\|off:Off"/u,
+  );
+
+  const readOnlySettingsHtml = renderToStaticMarkup(
+    createElement(SettingsComponent, {
+      workspace: "ws-1",
+      thing: "th-1",
+      readOnly: true,
+      kept: null,
+      route: { value: undefined, set: () => undefined },
+      held: {
+        data: { disabled: [], idleTimeoutMs: 0, permissionPrompts: false },
+        can: { edit: { switchTool: async () => [], configure: async () => null } },
+      },
+    }),
+  );
+  assert.match(
+    readOnlySettingsHtml,
+    /data-macuse-setting="idleTimeoutMs" data-row="value" data-value="Disabled \(0 ms\)"/u,
+  );
+  assert.match(
+    readOnlySettingsHtml,
+    /data-macuse-setting="permissionPrompts" data-row="pick" data-value="off" data-editable="false"/u,
+  );
+
+  const makeHtml = renderToStaticMarkup(
+    createElement(MakeComponent, {
+      workspace: "ws-1",
+      blocked: false,
+      onState: () => undefined,
+    }),
+  );
+  assert.match(makeHtml, /data-macuse-setting="macuse_list" data-row="check" data-checked="true"/u);
+  assert.match(
+    makeHtml,
+    /data-macuse-setting="permissionPrompts" data-row="pick" data-value="default"/u,
+  );
+}
+
+/** @param {unknown} value */
+function textProp(value) {
+  return typeof value === "string" || typeof value === "number" ? String(value) : "";
+}
+
+/**
+ * @param {(type: unknown, props: Record<string, unknown>, ...children: unknown[]) => unknown} createElement
+ */
+function settingsRowStubs(createElement) {
+  /** @param {string} tag */
+  const box =
+    (tag) =>
+    /** @param {Record<string, unknown>} props */
+    (props) =>
+      createElement(tag, { className: props.className, role: props.role }, props.children);
+  return {
+    RowHeading: box("h3"),
+    RowNote:
+      /** @param {Record<string, unknown>} props */
+      (props) =>
+        createElement("p", { ...(isObject(props.data) ? props.data : {}) }, props.children),
+    RowList:
+      /** @param {Record<string, unknown>} props */
+      (props) =>
+        createElement("ul", { ...(isObject(props.data) ? props.data : {}) }, props.children),
+    SwitchRow:
+      /** @param {Record<string, unknown>} props */
+      (props) =>
+        createElement(
+          "li",
+          {
+            ...(isObject(props.data) ? props.data : {}),
+            "data-row": "switch",
+            "data-checked": String(Boolean(props.checked)),
+            "data-editable": String(typeof props.onChange === "function"),
+          },
+          props.label,
+          " — ",
+          props.description,
+        ),
+    CheckRow:
+      /** @param {Record<string, unknown>} props */
+      (props) =>
+        createElement(
+          "li",
+          {
+            ...(isObject(props.data) ? props.data : {}),
+            "data-row": "check",
+            "data-checked": String(Boolean(props.checked)),
+          },
+          props.label,
+        ),
+    InputRow:
+      /** @param {Record<string, unknown>} props */
+      (props) =>
+        createElement(
+          "li",
+          {
+            ...(isObject(props.data) ? props.data : {}),
+            "data-row": "input",
+            "data-value": textProp(props.value),
+          },
+          props.label,
+          props.end,
+        ),
+    ValueRow:
+      /** @param {Record<string, unknown>} props */
+      (props) =>
+        createElement(
+          "li",
+          {
+            ...(isObject(props.data) ? props.data : {}),
+            "data-row": "value",
+            "data-value": textProp(props.value),
+          },
+          props.label,
+          ": ",
+          props.value,
+        ),
+    PickRow:
+      /** @param {Record<string, unknown>} props */
+      (props) =>
+        createElement(
+          "li",
+          {
+            ...(isObject(props.data) ? props.data : {}),
+            "data-row": "pick",
+            "data-value": textProp(props.value),
+            "data-editable": String(typeof props.onPick === "function"),
+            "data-options": isUnknownArray(props.options)
+              ? props.options
+                  .map(record)
+                  .map((option) => `${textProp(option.value)}:${textProp(option.label)}`)
+                  .join("|")
+              : "",
+          },
+          props.label,
+          " — ",
+          props.description,
+        ),
+    ErrorLine:
+      /** @param {Record<string, unknown>} props */
+      (props) =>
+        props.text === undefined ? null : createElement("p", { role: "alert" }, props.text),
+  };
+}
+
+/** @param {Map<string, unknown[]>} registries */
+function verifySettingsRegistration(registries) {
+  const pages = registries.get("pi.things.pages")?.map(record);
+  assert.equal(pages?.length, 1);
+  const settingsPage = record(pages[0]);
+  assert.equal(settingsPage.kind, "fitchmultz.macuse.settings");
+  assert.equal(settingsPage.configuration, true);
+  assert.deepEqual(settingsPage.views, []);
+  assert.ok(hostFunction(settingsPage.settings));
+  assert.ok(hostFunction(settingsPage.make));
+  assert.equal(record(settingsPage.title).key, "kindTitle");
+  assert.equal(record(settingsPage.hiddenLine).key, "hiddenLine");
+
+  const english = record(
+    registries.get("chord.translations")?.find((row) => record(row).locale === "en"),
+  );
+  const german = record(
+    registries.get("chord.translations")?.find((row) => record(row).locale === "de"),
+  );
+  const en = record(english.messages);
+  const de = record(german.messages);
+  assert.deepEqual(Object.keys(de).sort(), Object.keys(en).sort());
+  assert.equal(en.kindTitle, "Macuse");
+  assert.equal(de.kindTitle, "Macuse");
+  assert.equal(en.permissionPromptsDefault, "Default (env)");
+  assert.equal(de.permissionPromptsDefault, "Standard (Umgebung)");
+  return en;
+}
+
+/**
  * @param {string} root
  * @param {unknown} evaluate
  * @param {unknown} built
@@ -835,11 +1057,13 @@ async function verifyWeb(root, evaluate, built, plugin) {
   assert.ok(hostFunction(renderToStaticMarkup) && hostFunction(createElement));
   const piV1 = await load(join(root, "src/api/v1/index.js"));
   const piWeb = await load(join(root, "src/api/v1/web.js"));
+  const piHarness = await load(join(root, "plugins/harness/contract.js"));
   const realHostPackages = {
     react,
     "react/jsx-runtime": jsxRuntime,
     "@earendil-works/elanor-react": await load(join(dirname(elanor), "dist/index.js")),
     "@earendil-works/pi-roam/v1": piV1,
+    "@earendil-works/pi-roam/v1/harness": piHarness,
     "@earendil-works/pi-roam/v1/web": piWeb,
   };
   assert.ok(hostFunction(evaluate));
@@ -853,6 +1077,7 @@ async function verifyWeb(root, evaluate, built, plugin) {
     registries.set(String(record(registry).name), values);
   }
   setup({}, { contribute });
+  const en = verifySettingsRegistration(registries);
   const cards = registries.get("pi.transcript.tool-cards")?.map(record);
   assert.deepEqual(
     cards?.map((row) => row.tool),
@@ -877,10 +1102,6 @@ async function verifyWeb(root, evaluate, built, plugin) {
   assert.equal(standalone({ kind: "cut", text: '{"saveImagePath":"",' }), false);
   assert.equal(standalone({ kind: "object", value: { saveImagePath: "  " } }), false);
   assert.equal(standalone({ kind: "object", value: { saveImagePath: "Screen.png" } }), true);
-  const english = record(
-    registries.get("chord.translations")?.find((row) => record(row).locale === "en"),
-  );
-  const en = record(english.messages);
   assert.ok(hostFunction(describe) && hostFunction(en.headline) && hostFunction(en.plainHeadline));
   assert.ok(hostFunction(en.stepFailed) && hostFunction(en.incomplete));
   assert.equal(en.stepFailed("Clicking Save"), "Failed: Clicking Save");
@@ -972,9 +1193,12 @@ async function verifyWeb(root, evaluate, built, plugin) {
       { className: props.className, role: props.role, "data-gap": props.gap },
       props.children,
     );
+  /** @type {Record<string, unknown> | undefined} */
+  let renderedSettingsParts;
   const renderPackages = {
     ...realHostPackages,
     "@earendil-works/elanor-react": {
+      Button: boxStub("button"),
       FileCard: {
         Root: boxStub("article"),
         Icon: boxStub("span"),
@@ -986,6 +1210,10 @@ async function verifyWeb(root, evaluate, built, plugin) {
     },
     "@earendil-works/pi-roam/v1/web": {
       ...piWeb,
+      /** @param {unknown} _self @param {unknown} _kind @param {unknown} parts */
+      thingPage: (_self, _kind, parts) => {
+        renderedSettingsParts = record(parts);
+      },
       useMessages: () => ({
         /** @param {string} key @param {...unknown} args */
         t: (key, ...args) => {
@@ -994,6 +1222,10 @@ async function verifyWeb(root, evaluate, built, plugin) {
         },
         locale: "en",
       }),
+      useAction: () => ({ pending: false, error: undefined, run: async () => ({ kind: "done" }) }),
+      useMakeState: () => undefined,
+      useOverriddenStart: () => ({ start: undefined }),
+      ...settingsRowStubs(createElement),
       CheckIcon: iconStub("check"),
       ComputerIcon: iconStub("computer"),
       ErrorIcon: iconStub("error"),
@@ -1035,6 +1267,13 @@ async function verifyWeb(root, evaluate, built, plugin) {
         }
       },
     },
+  );
+  assert.ok(renderedSettingsParts !== undefined);
+  verifySettingsPageRendering(
+    record(renderedSettingsParts.settings).component,
+    record(renderedSettingsParts.make).component,
+    createElement,
+    (element) => String(renderToStaticMarkup(element)),
   );
   const renderedCards = new Map(
     renderedList.map(record).map((row) => [String(row.tool), record(row.card)]),
@@ -1284,12 +1523,13 @@ async function verifyWorkerTeardown(modules, root, evaluate, built, plugin) {
   const chord = await load(join(modules, "chord/dist/index.js"));
   const { BACKGROUND_CONTEXT: context } = await load(join(modules, "chord/dist/context/index.js"));
   const piV1 = await load(join(root, "src/api/v1/index.js"));
+  const piHarnessCommon = await load(join(root, "plugins/harness/contract.js"));
   const piWorker = await load(join(root, "src/api/v1/worker.js"));
   const piHarness = await load(join(root, "plugins/harness/contract.worker.js"));
   const { PluginSkills } = await load(join(root, "plugins/prompt/contract.js"));
   const { createHost } = chord;
   const { defineFacet } = piV1;
-  const { HarnessPlugins } = piHarness;
+  const { HarnessPlugins, SessionHarness, ThingHarnessParts } = piHarness;
   assert.ok(hostFunction(createHost) && hostFunction(defineFacet) && hostFunction(evaluate));
 
   const spyKey = Symbol.for(`macuse.roam.teardown.${process.pid}.${Date.now()}.${Math.random()}`);
@@ -1367,6 +1607,7 @@ export class MacuseSession {
     const stagedPlugin = { ...record(plugin), dir: join(tempDir, "roam") };
     const hostPackages = {
       "@earendil-works/pi-roam/v1": piV1,
+      "@earendil-works/pi-roam/v1/harness": piHarnessCommon,
       "@earendil-works/pi-roam/v1/worker": piWorker,
       "@earendil-works/pi-roam/v1/worker/harness": piHarness,
     };
@@ -1391,6 +1632,8 @@ export class MacuseSession {
           if (PluginSkills !== undefined) {
             h.serve(PluginSkills, { compose: () => new Map() });
           }
+          h.serve(ThingHarnessParts, { compose: () => new Map() });
+          h.serve(SessionHarness, { compose: () => undefined });
           h.serve(HarnessPlugins, {
             /** @param {unknown[]} table */
             compose: (table) =>
@@ -1597,7 +1840,9 @@ nodeTest("Roam contributes only the Macuse skill before and during a session", a
   const PluginSkills = defineRegistry("pi.prompt.plugin-skills", { version: 1 });
   const modules = {
     "@earendil-works/pi-roam/v1": await import("@earendil-works/pi-roam/v1"),
+    "@earendil-works/pi-roam/v1/harness": await import("@earendil-works/pi-roam/v1/harness"),
     "@earendil-works/pi-roam/v1/prompt": { PluginSkills },
+    "@earendil-works/pi-roam/v1/server": await import("@earendil-works/pi-roam/v1/server"),
     "@earendil-works/pi-roam/v1/worker": roamWorker,
     "@earendil-works/pi-roam/v1/worker/harness":
       await import("@earendil-works/pi-roam/v1/worker/harness"),
@@ -1605,7 +1850,11 @@ nodeTest("Roam contributes only the Macuse skill before and during a session", a
   const api = { name: "@earendil-works/pi-roam", versions: ["v1"] };
   const text = readFileSync(join(repo, "skills/macuse/SKILL.md"), "utf8");
   for (const kind of ["server", "worker"]) {
-    const facet = await testPlugin(join(repo, "roam"), { kind, modules, api }, BACKGROUND_CONTEXT);
+    const facet = await testPlugin(
+      join(repo, "roam"),
+      { kind, modules, api, principal: { kind: "server" }, address: Server() },
+      BACKGROUND_CONTEXT,
+    );
     t.after(() => facet.close(BACKGROUND_CONTEXT));
     const entries = facet.contributions(PluginSkills);
     assert.equal(entries.length, 1, kind);
