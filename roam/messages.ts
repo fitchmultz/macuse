@@ -483,26 +483,28 @@ function deOnTarget(kind: string, arg: string): string {
   }
 }
 
+export type CountTuple = readonly [
+  apps: number | null,
+  windows: number | null,
+  tabs: number | null,
+  displays: number | null,
+  elements: number | null,
+  steps: number | null,
+];
+
 function formatCounts(
-  entries: readonly (readonly [count: number, singular: string, plural: string])[],
+  entries: readonly (readonly [count: number | null, singular: string, plural: string])[],
 ): string {
   const parts: string[] = [];
   for (const [count, singular, plural] of entries) {
-    if (count >= 0) {
+    if (count !== null) {
       parts.push(`${formatNumber(count)} ${count === 1 ? singular : plural}`);
     }
   }
   return parts.join(" · ");
 }
 
-function enCounts(
-  apps: number,
-  windows: number,
-  tabs: number,
-  displays: number,
-  elements: number,
-  steps: number,
-): string {
+function enCounts(...[apps, windows, tabs, displays, elements, steps]: CountTuple): string {
   return formatCounts([
     [apps, "app", "apps"],
     [windows, "window", "windows"],
@@ -513,14 +515,7 @@ function enCounts(
   ]);
 }
 
-function deCounts(
-  apps: number,
-  windows: number,
-  tabs: number,
-  displays: number,
-  elements: number,
-  steps: number,
-): string {
+function deCounts(...[apps, windows, tabs, displays, elements, steps]: CountTuple): string {
   return formatCounts([
     [apps, "App", "Apps"],
     [windows, "Fenster", "Fenster"],
@@ -569,18 +564,6 @@ function deListScope(
   return query === "" ? scope : `${scope} · „${query}“`;
 }
 
-function parseCounts(csv: string): readonly [number, number, number, number, number, number] {
-  const parts = csv.split(",").map((part) => Number(part));
-  return [
-    parts[0] ?? -1,
-    parts[1] ?? -1,
-    parts[2] ?? -1,
-    parts[3] ?? -1,
-    parts[4] ?? -1,
-    parts[5] ?? -1,
-  ];
-}
-
 function joinParts(...parts: string[]): string {
   return parts.filter(Boolean).join(" · ");
 }
@@ -615,9 +598,7 @@ const DE_STATIC_FACTS = {
   requestMacActions: "Mac-Aktionen",
 } as const;
 
-function staticFact(facts: Record<string, string>, key: string): string {
-  return Object.hasOwn(facts, key) ? (facts[key] ?? "") : "";
-}
+export type StaticFactKey = keyof typeof EN_STATIC_FACTS;
 
 function enRunSummary(tool: string, count: number, place: "first" | "later"): string {
   const action = EN_SUMMARIES.get(tool) ?? enHeadline("", tool, false, 1);
@@ -644,14 +625,7 @@ interface LocaleCardPack {
   readonly inTarget: (kind: string, arg: string) => string;
   readonly onTarget: (kind: string, arg: string) => string;
   readonly condition: (kind: string, text: string) => string;
-  readonly counts: (
-    apps: number,
-    windows: number,
-    tabs: number,
-    displays: number,
-    elements: number,
-    steps: number,
-  ) => string;
+  readonly counts: (...values: CountTuple) => string;
   readonly listScope: (
     apps: boolean,
     windows: boolean,
@@ -659,7 +633,7 @@ interface LocaleCardPack {
     tabs: boolean,
     query: string,
   ) => string;
-  readonly facts: typeof EN_STATIC_FACTS | typeof DE_STATIC_FACTS;
+  readonly facts: Readonly<Record<StaticFactKey, string>>;
   readonly forPrep: string;
   readonly toPrep: string;
   readonly completedOf: (completed: number, total: number) => string;
@@ -720,10 +694,12 @@ function buildCardMessages(pack: LocaleCardPack) {
     actionIn: inTarget,
     actionFor: (host: string) => `${forPrep} ${host}`,
     actionTo: (host: string) => `${toPrep} ${host}`,
-    counts,
-    listScope,
-    contextFact: (targetKind: string, targetArg: string, factKey: string, metadata: string) =>
-      joinParts(target(targetKind, targetArg), staticFact(facts, factKey), metadata),
+    contextFact: (
+      targetKind: string,
+      targetArg: string,
+      factKey: StaticFactKey | null,
+      metadata: string,
+    ) => joinParts(target(targetKind, targetArg), factKey === null ? "" : facts[factKey], metadata),
     contextCompleted: (
       targetKind: string,
       targetArg: string,
@@ -744,26 +720,26 @@ function buildCardMessages(pack: LocaleCardPack) {
       targetKind: string,
       targetArg: string,
       active: boolean,
-      countCsv: string,
       metadata: string,
+      ...reported: CountTuple
     ) =>
       joinParts(
         target(targetKind, targetArg),
         active ? facts.factRecording : facts.factNotRecording,
-        counts(...parseCounts(countCsv)),
+        counts(...reported),
         metadata,
       ),
     contextCounts: (
       targetKind: string,
       targetArg: string,
-      countCsv: string,
       closed: boolean,
       truncated: boolean,
       metadata: string,
+      ...reported: CountTuple
     ) =>
       joinParts(
         target(targetKind, targetArg),
-        counts(...parseCounts(countCsv)),
+        counts(...reported),
         closed ? facts.factWindowClosed : "",
         truncated ? facts.factActionDetailsTruncated : "",
         metadata,
@@ -796,8 +772,6 @@ function buildCardMessages(pack: LocaleCardPack) {
       running: boolean,
       metadata: string,
     ) => joinParts(target(targetKind, targetArg), headline("", tool, running, 1), metadata),
-    ...facts,
-    factCompletedOf: completedOf,
   };
 }
 
@@ -822,6 +796,10 @@ export const messages = macusePlugin.messages({
     screenshot: "Saved screenshot",
     noScreenshot: "No screenshot saved",
     disconnected: "Recording ended.",
+    disconnectedFromHost:
+      "Previous workflow recording ended when the host process restarted or disconnected.",
+    disconnectedAcrossHosts: (previousHost: string, currentHost: string) =>
+      `Previous workflow recording on macOS host ${previousHost} does not carry across to host ${currentHost}.`,
     focusMoved: "Focus moved on the Mac.",
     windowFocus: "Window focus changed.",
     browserFocus: "Browser focus changed.",
@@ -929,6 +907,10 @@ export const messages = macusePlugin.messages({
     screenshot: "Bildschirmfoto gespeichert",
     noScreenshot: "Kein Bildschirmfoto gespeichert",
     disconnected: "Aufzeichnung beendet.",
+    disconnectedFromHost:
+      "Die vorherige Ablaufaufzeichnung endete durch einen Neustart oder eine unterbrochene Verbindung zum Mac.",
+    disconnectedAcrossHosts: (previousHost: string, currentHost: string) =>
+      `Die vorherige Ablaufaufzeichnung auf dem Mac ${previousHost} kann auf dem Mac ${currentHost} nicht fortgesetzt werden.`,
     focusMoved: "Der Fokus auf dem Mac hat sich verschoben.",
     windowFocus: "Der Fensterfokus hat sich geändert.",
     browserFocus: "Der Browser-Fokus hat sich geändert.",
