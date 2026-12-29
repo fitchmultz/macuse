@@ -424,6 +424,7 @@ export default defineFacet((host, facet) => {
         return;
       }
       const generation = ++probeGeneration;
+      hostReady.set(false);
       const current = () =>
         !isAborted(ctx) &&
         open === harness.value &&

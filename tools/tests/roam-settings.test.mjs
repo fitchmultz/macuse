@@ -1639,10 +1639,16 @@ nodeTest(
         { 1: legacyMacLocation, 4: remoteLocation },
         "inherited locations reconciled",
       );
+      const ready = gate.started.promise.then(() => readyFn(context));
       try {
         await awaitWithContext(
           gate.started.promise,
           within("existing inherited lookup started", context),
+        );
+        assert.equal(
+          await Promise.race([ready.then(() => true), nextTick(false)]),
+          false,
+          "readiness must wait for the inherited location lookup",
         );
         assert.equal(
           (await invokeTool(remoteList, legacyMac.cwd, legacyMac, third)).isError,
@@ -1652,6 +1658,7 @@ nodeTest(
         inheritedLocationLookup = undefined;
         gate.release.resolve(undefined);
         await changing;
+        await ready;
       }
       const fresh = starts.at(-1);
       assert.ok(fresh !== undefined && fresh !== existing);

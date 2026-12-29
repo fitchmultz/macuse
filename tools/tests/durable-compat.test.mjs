@@ -617,7 +617,7 @@ nodeTest(
       }
       return makeSessionResult(tool);
     });
-    const { extension } = createMacuseDurableHostWithPrimitives(primitives, {
+    const { extension, controller } = createMacuseDurableHostWithPrimitives(primitives, {
       platform: "darwin",
       arch: "arm64",
       hostId: "mac-replay",
@@ -700,6 +700,32 @@ nodeTest(
     const listTwo = await list.execute({}, safeApi, ctx);
     assert.equal(listOne.isError, false);
     assert.equal(listTwo.isError, false);
+    assert.equal(fake.getCallCount(), 4);
+
+    const memo = actApi.memo;
+    assert.ok(memo);
+    const readingMemo = Promise.withResolvers();
+    const releaseMemo = Promise.withResolvers();
+    const replayDuringStop = act.execute(
+      { windowId: 7, action: { type: "press", ref: "e1" } },
+      {
+        ...actApi,
+        memo: async (key, value, context) => {
+          readingMemo.resolve(undefined);
+          await releaseMemo.promise;
+          return memo(key, value, context);
+        },
+      },
+      ctx,
+    );
+    await readingMemo.promise;
+    try {
+      await controller.stopConversation(actApi.conversationId);
+      assert.equal(fake.getStopCount(), 1);
+    } finally {
+      releaseMemo.resolve(undefined);
+    }
+    assertUnknownOutcome(await replayDuringStop);
     assert.equal(fake.getCallCount(), 4);
   },
 );
