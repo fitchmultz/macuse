@@ -1657,9 +1657,14 @@ async function verifyWorkerTeardown(modules, root, evaluate, built, plugin) {
   const piHarness = await load(join(root, "plugins/harness/contract.worker.js"));
   const { PluginSkills } = await load(join(root, "plugins/prompt/contract.js"));
   const { createHost } = chord;
-  const { defineFacet } = piV1;
+  const { defineFacet, contribute } = piV1;
   const { HarnessPlugins, SessionHarness, ThingHarnessParts } = piHarness;
-  assert.ok(hostFunction(createHost) && hostFunction(defineFacet) && hostFunction(evaluate));
+  assert.ok(
+    hostFunction(createHost) &&
+      hostFunction(defineFacet) &&
+      hostFunction(contribute) &&
+      hostFunction(evaluate),
+  );
 
   const spyKey = Symbol.for(`macuse.roam.teardown.${process.pid}.${Date.now()}.${Math.random()}`);
   /** @type {(() => void)[]} */
@@ -1762,7 +1767,20 @@ export class MacuseSession {
             h.serve(PluginSkills, { compose: () => new Map() });
           }
           h.serve(ThingHarnessParts, { compose: () => new Map() });
-          h.serve(SessionHarness, { compose: () => undefined });
+          h.serve(SessionHarness, {
+            /** @param {unknown[]} table */
+            compose: (table) => (table.length === 0 ? undefined : record(table[0]).value),
+          });
+          contribute(
+            h,
+            "test.session",
+            /** @param {Record<string, unknown>} self */
+            (self) => {
+              assert.ok(hostFunction(self.writable) && hostFunction(self.contribute));
+              const locations = self.writable({});
+              self.contribute(SessionHarness, { locations, env: async () => undefined });
+            },
+          );
           h.serve(HarnessPlugins, {
             /** @param {unknown[]} table */
             compose: (table) =>
@@ -1783,9 +1801,22 @@ export class MacuseSession {
       const reg = record(await host.registry(HarnessPlugins, context));
       assert.ok(reg.value instanceof Map);
       /** @type {unknown} */
-      const entry = reg.value.get("fitchmultz.macuse.agent");
+      let entry = reg.value.get("fitchmultz.macuse.agent");
       if (entry === undefined) {
         return;
+      }
+      // Wait briefly for the initial host-compatibility probe to publish the extension tools.
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        entry = reg.value.get("fitchmultz.macuse.agent");
+        if (entry === undefined) {
+          return;
+        }
+        const current = record(record(entry).value);
+        if (isUnknownArray(current.tools) && current.tools.length === tools.length) {
+          return record(current.tools.find((t) => record(t).name === name));
+        }
+        await nextTick();
       }
       const ext = record(record(entry).value);
       assert.ok(isUnknownArray(ext.tools));

@@ -268,9 +268,7 @@ export default defineFacet((host, facet) => {
     const harness = self.registry(SessionHarness);
     const initial: readonly Extension[] = [buildCurrentExtension()];
     const wanted = self.writable<readonly Extension[]>(initial);
-    const installed = self.writable<readonly Extension[]>(
-      harness.value !== undefined && !probeSettled.value ? [emptyExtension] : initial,
-    );
+    const installed = self.writable<readonly Extension[]>([emptyExtension]);
     self.contribute(HarnessPlugins, installed);
     const plugins = self.registry(HarnessPlugins);
 
@@ -289,16 +287,13 @@ export default defineFacet((host, facet) => {
         return;
       }
       const generation = ++probeGeneration;
+      probeSettled.set(false);
       const nextCompatible = await isHostCompatibleForLocations(open, locations, ctx);
       if (isAborted(ctx) || generation !== probeGeneration || open.locations.value !== locations) {
         return;
       }
-      const firstSettle = !probeSettled.value;
-      probeSettled.set(true);
-      if (nextCompatible === hostCompatible && !firstSettle) {
-        return;
-      }
       hostCompatible = nextCompatible;
+      probeSettled.set(true);
       if (!hostCompatible) {
         queueStop();
       }

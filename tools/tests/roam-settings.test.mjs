@@ -1056,6 +1056,9 @@ nodeTest(
           ),
       });
       h.serve(SessionHarness, { compose: (table) => table[0]?.value });
+    });
+
+    const openSessionFacet = defineFacet((h) => {
       contribute(h, "test.harness", (self) => {
         /** @type {Record<string, import("@earendil-works/pi-roam/v1/harness").Location>} */
         const initialLocations = { main: remoteLocation };
@@ -1107,8 +1110,20 @@ nodeTest(
     const offeredCount = () =>
       plugins.value.get("fitchmultz.macuse.agent")?.value.tools?.length ?? 0;
 
-    // 1. While the initial remote Linux probe is still pending, Macuse withholds tools (0 offered)
-    //    and thingHarness.ready() stays pending until the active location's probe settles.
+    // 0. Before SessionHarness arrives, initial contribution is empty (0 tools, 0 sections).
+    assert.equal(offeredCount(), 0);
+    assert.deepEqual(plugins.value.get("fitchmultz.macuse.agent")?.value.sections ?? [], []);
+
+    // 1. Once SessionHarness opens on remote Linux, tools remain withheld while probing and
+    //    thingHarness.ready() stays pending until the active location's probe settles.
+    await harness.host.reload(
+      [
+        { name: "pi.harness", facet: stubHarness },
+        { name: "test.session", facet: openSessionFacet },
+        { name: "fitchmultz.macuse", facet: workerFacet },
+      ],
+      context,
+    );
     await awaitWithContext(remoteProbeStarted.promise, within("initial remote probe", context));
     await until(
       plugins,
