@@ -136,37 +136,42 @@ function uniqueLocationsByMachine(locations: Readonly<Record<string, Location>>)
   return [...unique.values()];
 }
 
-async function isHostCompatibleForLocations(
+type HostProbeResult = {
+  readonly compatible: boolean;
+  readonly verifiedMachine: string | undefined;
+};
+
+async function probeHostCompatibility(
   open: OpenHarness,
   locations: Readonly<Record<string, Location>>,
-  verifiedMachines: Map<string, boolean>,
+  currentVerifiedMachine: string | undefined,
   ctx: Context,
-): Promise<boolean> {
+): Promise<HostProbeResult> {
   const targets = uniqueLocationsByMachine(locations);
   if (targets.length === 0) {
-    return true;
+    return { compatible: true, verifiedMachine: undefined };
   }
-  let sawVerifiedLocal = false;
+  let preservedMachine: string | undefined;
   for (const location of targets) {
     const env = await open.env(location, ctx).catch(() => undefined);
     if (ctx.abortSignal?.aborted === true) {
-      return false;
+      return { compatible: false, verifiedMachine: undefined };
     }
     if (env === undefined) {
-      // Only preserve prior compatibility for a machine already positively verified as local Mac;
-      // initial startup or switching to a new/unverified machine defaults to false.
-      if (verifiedMachines.get(location.machine) === true) {
-        sawVerifiedLocal = true;
+      // Only preserve prior compatibility on a transient lookup failure for the same currently
+      // verified local Mac; switching machines or replacing the harness requires fresh verification.
+      if (currentVerifiedMachine !== undefined && location.machine === currentVerifiedMachine) {
+        preservedMachine = currentVerifiedMachine;
       }
       continue;
     }
-    const local = isLocalExecutionEnv(env);
-    verifiedMachines.set(location.machine, local);
-    if (local) {
-      return true;
+    if (isLocalExecutionEnv(env)) {
+      return { compatible: true, verifiedMachine: location.machine };
     }
   }
-  return sawVerifiedLocal;
+  return preservedMachine !== undefined
+    ? { compatible: true, verifiedMachine: preservedMachine }
+    : { compatible: false, verifiedMachine: undefined };
 }
 
 function settingsKey(value: MacuseSettingsState[keyof MacuseSettingsState]): string {
@@ -289,7 +294,7 @@ export default defineFacet((host, facet) => {
     const hasNativeTools = (baseExtension.tools?.length ?? 0) > 0;
     let hostCompatible = false;
     const probeSettled = self.writable<boolean>(!hasNativeTools);
-    const verifiedMachines = new Map<string, boolean>();
+    let currentVerifiedMachine: string | undefined;
     let probeGeneration = 0;
     let activeProbe: Promise<void> | undefined;
     const emptyExtension: Extension = { name: baseExtension.name, tools: [], sections: [] };
@@ -297,7 +302,7 @@ export default defineFacet((host, facet) => {
       if (disposed) {
         throw forbidden("Macuse is no longer active in this session.");
       }
-      if (!hostCompatible) {
+      if (!probeSettled.value || !hostCompatible) {
         throw forbidden(
           "Macuse tools are available only when the session runs on an Apple Silicon Mac.",
         );
@@ -334,16 +339,12 @@ export default defineFacet((host, facet) => {
       }
       const generation = ++probeGeneration;
       probeSettled.set(false);
-      const nextCompatible = await isHostCompatibleForLocations(
-        open,
-        locations,
-        verifiedMachines,
-        ctx,
-      );
+      const result = await probeHostCompatibility(open, locations, currentVerifiedMachine, ctx);
       if (isAborted(ctx) || generation !== probeGeneration || open.locations.value !== locations) {
         return;
       }
-      hostCompatible = nextCompatible;
+      currentVerifiedMachine = result.verifiedMachine;
+      hostCompatible = result.compatible;
       probeSettled.set(true);
       if (!hostCompatible) {
         queueStop();
@@ -387,6 +388,7 @@ export default defineFacet((host, facet) => {
 
     self.on(harness, ({ value: open }) => {
       stopLocationWatch();
+      currentVerifiedMachine = undefined;
       if (!hasNativeTools) {
         return;
       }
