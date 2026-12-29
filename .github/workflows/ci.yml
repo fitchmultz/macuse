@@ -8,7 +8,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # A docs-only push must not cancel a previous push's native tests.
+  group: ci-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -110,10 +111,14 @@ jobs:
         env:
           PI_OFFLINE: "1"
 
-  # pi-compatibility.yml selects official Pi and Fitch Pi via PI_PACKAGE_DIR
-  # for check:compat or check:runtime. Compile the offline Swift tests here.
+  scope:
+    uses: ./.github/workflows/ci-scope.yml
+
+  # A conditional job still reports the required check on docs-only changes.
   native-hosts:
     name: Native and Pi hosts (macOS)
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.docs-only != 'true') }}
     runs-on: macos-latest
     timeout-minutes: 12
     steps:
