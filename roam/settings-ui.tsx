@@ -24,6 +24,7 @@ import {
   startTransition,
   useMemo,
   useOptimistic,
+  useRef,
   useState,
 } from "react";
 import {
@@ -320,37 +321,62 @@ function LiveSettings({
 
   const [shown, guess] = useOptimistic(committed, applySettingsChange);
   const [idleDraft, setIdleDraft] = useState<string | undefined>(undefined);
+  const inFlightRef = useRef(new Set<keyof SettingsActionMap>());
   const committedText = formatIdleTimeoutInput(committed.idleTimeoutMs);
   const visibleIdleDraft = idleDraft ?? committedText;
+
+  const runOptimistic = (
+    key: keyof SettingsActionMap,
+    change: SettingsUpdate,
+    call: Parameters<Action["run"]>[0],
+  ): void => {
+    const action = actions[key];
+    if (inFlightRef.current.has(key) || action.pending) {
+      return;
+    }
+    inFlightRef.current.add(key);
+    const save = action.run(call).finally(() => {
+      inFlightRef.current.delete(key);
+    });
+    startTransition(async () => {
+      guess(change);
+      await save;
+    });
+  };
 
   const handleUpdate =
     edit === undefined
       ? undefined
       : (change: SettingsUpdate): void => {
-          startTransition(async () => {
-            if ("tool" in change) {
-              guess(change);
-              await actions[change.tool].run((ctx) => edit.switchTool(change, ctx));
+          if ("tool" in change) {
+            runOptimistic(change.tool, change, (ctx) => edit.switchTool(change, ctx));
+            return;
+          }
+          const { idleTimeoutMs, permissionPrompts } = change;
+          if (idleTimeoutMs !== undefined) {
+            if (inFlightRef.current.has("idleTimeoutMs") || actions.idleTimeoutMs.pending) {
               return;
             }
-            const { idleTimeoutMs, permissionPrompts } = change;
-            if (idleTimeoutMs !== undefined) {
-              const submitted = visibleIdleDraft;
-              const result = await actions.idleTimeoutMs.run((ctx) =>
-                edit.configure({ idleTimeoutMs }, ctx),
-              );
-              if (result.kind === "done") {
-                setIdleDraft((cur) => settleIdleTimeoutDraft(cur, submitted));
-              }
-              return;
-            }
-            if (permissionPrompts !== undefined) {
-              guess(change);
-              await actions.permissionPrompts.run((ctx) =>
-                edit.configure({ permissionPrompts }, ctx),
-              );
-            }
-          });
+            const submitted = visibleIdleDraft;
+            inFlightRef.current.add("idleTimeoutMs");
+            actions.idleTimeoutMs
+              .run((ctx) => edit.configure({ idleTimeoutMs }, ctx))
+              .then((result) => {
+                if (result.kind === "done") {
+                  setIdleDraft((cur) => settleIdleTimeoutDraft(cur, submitted));
+                }
+              })
+              .finally(() => {
+                inFlightRef.current.delete("idleTimeoutMs");
+              })
+              .catch(() => undefined);
+            return;
+          }
+          if (permissionPrompts !== undefined) {
+            runOptimistic("permissionPrompts", change, (ctx) =>
+              edit.configure({ permissionPrompts }, ctx),
+            );
+          }
         };
 
   return (
@@ -393,16 +419,12 @@ function MakeForm({
   const [idleDraft, setIdleDraft] = useState<string>(() =>
     formatIdleTimeoutInput(values.idleTimeoutMs),
   );
-  const parsedIdle = parseIdleTimeoutInput(idleDraft);
-
-  useMakeState(
-    onState,
-    () =>
-      parsedIdle.ok
-        ? { kind: "ready", input: { ...values, idleTimeoutMs: parsedIdle.value } }
-        : { kind: "missing", line: t("idleTimeoutInvalid") },
-    [values, parsedIdle, t],
-  );
+  useMakeState(onState, () => {
+    const parsedIdle = parseIdleTimeoutInput(idleDraft);
+    return parsedIdle.ok
+      ? { kind: "ready", input: { ...values, idleTimeoutMs: parsedIdle.value } }
+      : { kind: "missing", line: t("idleTimeoutInvalid") };
+  }, [values, idleDraft, t]);
 
   return (
     <SettingsFields
