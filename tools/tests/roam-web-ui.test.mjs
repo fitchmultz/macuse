@@ -851,7 +851,7 @@ function verifySettingsPageRendering(
   );
   assert.match(
     editableSettingsHtml,
-    /Available only for sessions running on an Apple Silicon Mac\. Sessions on other machines offer no Macuse tools\./u,
+    /Macuse tools are available only when the session runs on an Apple Silicon Mac\. Settings in a closer workspace take precedence\./u,
   );
   assert.match(editableSettingsHtml, /Direct tools/u);
   assert.match(editableSettingsHtml, /Workflow recording/u);

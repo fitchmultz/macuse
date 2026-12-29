@@ -2,17 +2,27 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { pluginFile } from "@earendil-works/chord/plugins";
-import { contribute, defineFacet, forbidden, until, withTicks } from "@earendil-works/pi-roam/v1";
+import {
+  type Context,
+  contribute,
+  defineFacet,
+  forbidden,
+  until,
+  withTicks,
+} from "@earendil-works/pi-roam/v1";
+import type { Location } from "@earendil-works/pi-roam/v1/harness";
 import * as roamWorker from "@earendil-works/pi-roam/v1/worker";
 import type { Extension } from "@earendil-works/pi-roam/v1/worker";
 import {
   againWhen,
   HarnessPlugins,
+  type OpenHarness,
   SessionHarness,
   thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import { createMacuseDurableHostWithPrimitives } from "../lib/durable/core.mjs";
 import type { MacuseDurableOptions, MacuseSessionLike } from "../lib/durable/types.d.mts";
+import { isLocalExecutionEnv } from "../lib/host-locality.mjs";
 import type { SessionOptions as MacuseSessionOptions } from "../lib/macuse-session.d.mts";
 import {
   effectiveDisabledTools,
@@ -112,6 +122,43 @@ function buildExtension(
   };
 }
 
+function toError(value: unknown): Error {
+  return value instanceof Error ? value : new Error(String(value));
+}
+
+function uniqueLocationsByMachine(locations: Readonly<Record<string, Location>>): Location[] {
+  const unique = new Map<string, Location>();
+  for (const location of Object.values(locations)) {
+    if (!unique.has(location.machine)) {
+      unique.set(location.machine, location);
+    }
+  }
+  return [...unique.values()];
+}
+
+async function isHostCompatibleForLocations(
+  open: OpenHarness,
+  locations: Readonly<Record<string, Location>>,
+  ctx: Context,
+): Promise<boolean> {
+  const targets = uniqueLocationsByMachine(locations);
+  if (targets.length === 0) {
+    return true;
+  }
+  let sawKnownIncompatible = false;
+  for (const location of targets) {
+    const env = await open.env(location, ctx).catch(() => undefined);
+    if (ctx.abortSignal?.aborted === true) {
+      return true;
+    }
+    if (env === undefined || isLocalExecutionEnv(env)) {
+      return true;
+    }
+    sawKnownIncompatible = true;
+  }
+  return !sawKnownIncompatible;
+}
+
 function settingsKey(value: MacuseSettingsState[keyof MacuseSettingsState]): string {
   if (Array.isArray(value)) {
     return normalizeDisabled(value).join(",");
@@ -126,6 +173,8 @@ export default defineFacet((host, facet) => {
     let runtimeOptions: RuntimeOptions = { idleTimeoutMs: null, permissionPrompts: null };
     let allowedTools: ReadonlySet<string> | undefined;
     let disposed = false;
+    const isDisposed = (): boolean => disposed;
+    const isAborted = (ctx: Context): boolean => ctx.abortSignal?.aborted === true || isDisposed();
 
     function createMacuseSession(options: DurableSessionOptions): MacuseSessionLike {
       if (disposed) {
@@ -156,10 +205,31 @@ export default defineFacet((host, facet) => {
     );
 
     let pendingStop: Promise<void> = Promise.resolve();
+    let activeStops = 0;
     const queueStop = (): void => {
+      const chainedWhileActive = activeStops > 0;
+      activeStops += 1;
+      const runStop = async (hasPriorError: boolean, priorError?: unknown): Promise<void> => {
+        let stopError: unknown;
+        let hasStopError = false;
+        try {
+          await controller.stopAll();
+        } catch (error) {
+          stopError = error;
+          hasStopError = true;
+        } finally {
+          activeStops -= 1;
+        }
+        if (hasStopError) {
+          throw toError(stopError);
+        }
+        if (chainedWhileActive && hasPriorError) {
+          throw toError(priorError);
+        }
+      };
       pendingStop = pendingStop.then(
-        () => controller.stopAll(),
-        () => controller.stopAll(),
+        () => runStop(false),
+        (priorError: unknown) => runStop(true, priorError),
       );
       // Observe rejections so Node does not emit unhandledRejection before ready/dispatch awaits it.
       pendingStop.catch(() => undefined);
@@ -184,20 +254,62 @@ export default defineFacet((host, facet) => {
       },
     );
 
+    let hostCompatible = (baseExtension.tools?.length ?? 0) > 0;
     const isToolAllowed = (name: string): boolean =>
       !disposed && (allowedTools === undefined || allowedTools.has(name));
-    const initial: readonly Extension[] = [
-      buildExtension(baseExtension, undefined, isToolAllowed, awaitPendingStop),
-    ];
+    const buildCurrentExtension = (): Extension =>
+      hostCompatible
+        ? buildExtension(baseExtension, allowedTools, isToolAllowed, awaitPendingStop)
+        : { name: baseExtension.name, tools: [], sections: [] };
+    const initial: readonly Extension[] = [buildCurrentExtension()];
     const wanted = self.writable<readonly Extension[]>(initial);
     const installed = self.writable<readonly Extension[]>(initial);
     self.contribute(HarnessPlugins, installed);
     const plugins = self.registry(HarnessPlugins);
     const harness = self.registry(SessionHarness);
 
+    const publishWanted = (): Extension => {
+      const configured = buildCurrentExtension();
+      wanted.set([configured]);
+      return configured;
+    };
+
+    const syncHostCompatibility = async (
+      open: OpenHarness,
+      locations: Readonly<Record<string, Location>>,
+      ctx: Context,
+    ): Promise<void> => {
+      if (isAborted(ctx) || (baseExtension.tools?.length ?? 0) === 0) {
+        return;
+      }
+      const nextCompatible = await isHostCompatibleForLocations(open, locations, ctx);
+      if (isAborted(ctx) || nextCompatible === hostCompatible) {
+        return;
+      }
+      hostCompatible = nextCompatible;
+      if (!hostCompatible) {
+        queueStop();
+      }
+      publishWanted();
+    };
+
     self.on(wanted, async ({ value }, ctx) => {
       await until(harness, (session) => session !== undefined, ctx);
       installed.set(value);
+    });
+
+    self.on(harness, async ({ value: open }, ctx) => {
+      if (open === undefined || (baseExtension.tools?.length ?? 0) === 0) {
+        return;
+      }
+      while (!isAborted(ctx)) {
+        const current = open.locations.value;
+        await syncHostCompatibility(open, current, ctx);
+        if (isAborted(ctx)) {
+          return;
+        }
+        await until(open.locations, (next) => next !== current, ctx);
+      }
     });
 
     thingHarness(self, MacuseSettingsKind, (held) => {
@@ -227,21 +339,22 @@ export default defineFacet((host, facet) => {
       }
       const recordStopDisabled = hadRecordStop && !allowedTools.has("macuse_record_stop");
 
-      const configured = buildExtension(
-        baseExtension,
-        allowedTools,
-        isToolAllowed,
-        awaitPendingStop,
-      );
+      const configured = publishWanted();
       if (runtimeChanged || recordStopDisabled || (configured.tools?.length ?? 0) === 0) {
         queueStop();
       }
-      wanted.set([configured]);
 
       return {
         ready: async (ctx) => {
           await awaitPendingStop();
-          await until(plugins, (value) => value.get(configured.name)?.value === configured, ctx);
+          await until(
+            plugins,
+            (value) => {
+              const current = value.get(configured.name)?.value;
+              return current === configured || current === wanted.value[0];
+            },
+            ctx,
+          );
         },
         again: againWhen<MacuseSettingsState[keyof MacuseSettingsState], string>(
           read === undefined ? [] : SETTINGS_READ.map((key) => read[key]),

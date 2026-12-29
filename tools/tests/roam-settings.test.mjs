@@ -4,9 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
 import { setImmediate as nextTick } from "node:timers/promises";
+import { MemoryStorage } from "@earendil-works/pi-durable/storage/memory";
 import {
   awaitWithContext,
   BACKGROUND_CONTEXT as context,
+  contribute,
+  defineFacet,
   idOf,
   until,
   withAbortSignal,
@@ -14,6 +17,7 @@ import {
   Workspace,
 } from "@earendil-works/pi-roam/v1";
 import { AgentTools } from "@earendil-works/pi-roam/v1/harness";
+import { Machine } from "@earendil-works/pi-roam/v1/environments";
 import { makeThing, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
 import {
   ids,
@@ -25,7 +29,14 @@ import {
   testServer,
   within,
 } from "@earendil-works/pi-roam/v1/testing";
-import { HarnessPlugins, HeldThings } from "@earendil-works/pi-roam/v1/worker/harness";
+import { createRegistry, Harness, NodeExecutionEnv } from "@earendil-works/pi-roam/v1/worker";
+import {
+  HarnessPlugins,
+  HeldThings,
+  SessionHarness,
+  ThingHarnessParts,
+} from "@earendil-works/pi-roam/v1/worker/harness";
+import workerFacet from "../../roam/worker.ts";
 import { isObject, isUnknownArray } from "../../lib/guards.mjs";
 import { tools as macuseTools } from "../../lib/tools.mjs";
 import {
@@ -851,31 +862,65 @@ nodeTest(
     await assert.rejects(invokeTool(capturedRecordStart, server.home), /disabled in settings/i);
     assert.equal(dispatchCount(), 1);
 
-    // 2. Start a fresh session, then fail stopAll() on a runtime change.
+    // 2. Start a fresh session, hold the first stopAll() open with a failure, and queue a second
+    //    runtime change while the first teardown is still pending. The second empty stopAll() must
+    //    not swallow the first teardown's rejection.
     const secondList = await executeOfferedTool(harness, "macuse_list", server.home);
     assert.equal(secondList.isError, false);
     assert.equal(dispatchCount(), 2);
 
     /** @type {PromiseWithResolvers<void>} */
+    const failStopGate = Promise.withResolvers();
+    /** @type {PromiseWithResolvers<void>} */
     const failStopStarted = Promise.withResolvers();
+    spy.stopGate = failStopGate.promise;
     spy.stopError = new Error("helper stop failed");
     spy.onStopStarted = () => {
       spy.onStopStarted = undefined;
       failStopStarted.resolve();
     };
-    await server.host.root(
-      async (ctx) => {
-        const edit = withTicks(await ctx.get(MacuseSettingsKind.contract, seed), "edit");
-        assert.ok(edit !== undefined);
-        await edit.configure({ idleTimeoutMs: 45_000 }, ctx);
-      },
-      context,
-      { principal: by },
-    );
-    await awaitWithContext(failStopStarted.promise, within("failed stopAll start", context));
+    try {
+      await server.host.root(
+        async (ctx) => {
+          const edit = withTicks(await ctx.get(MacuseSettingsKind.contract, seed), "edit");
+          assert.ok(edit !== undefined);
+          await edit.configure({ idleTimeoutMs: 45_000 }, ctx);
+        },
+        context,
+        { principal: by },
+      );
+      await awaitWithContext(failStopStarted.promise, within("failed stopAll start", context));
+
+      const afterFirstChange = (await harness.host.registry(HarnessPlugins, context)).value.get(
+        "fitchmultz.macuse.agent",
+      )?.value;
+      await server.host.root(
+        async (ctx) => {
+          const edit = withTicks(await ctx.get(MacuseSettingsKind.contract, seed), "edit");
+          assert.ok(edit !== undefined);
+          await edit.configure({ idleTimeoutMs: 60_000 }, ctx);
+        },
+        context,
+        { principal: by },
+      );
+      // Wait for the second runtime change to reach the worker and chain its queueStop() while
+      // the first stopAll() is still pending on failStopGate.
+      await until(
+        await harness.host.registry(HarnessPlugins, context),
+        (map) => {
+          const current = map.get("fitchmultz.macuse.agent")?.value;
+          return current !== undefined && current !== afterFirstChange;
+        },
+        within("second runtime change queued during pending stopAll", context),
+      );
+    } finally {
+      spy.onStopStarted = undefined;
+      spy.stopGate = undefined;
+      failStopGate.resolve();
+    }
     await nextTick();
 
-    // Dispatch guard surfaces the teardown error instead of swallowing it or calling the dirty session.
+    // Dispatch guard still surfaces the first teardown error instead of swallowing it.
     await assert.rejects(
       executeOfferedTool(harness, "macuse_list", server.home),
       /helper stop failed/u,
@@ -908,5 +953,130 @@ nodeTest(
     assert.equal(recovered.isError, false);
     assert.equal(dispatchCount(), 3);
     assert.equal(spy.options.at(-1)?.idleTimeoutMs, 90_000);
+  },
+);
+
+nodeTest(
+  "Roam worker omits advertised Macuse tools on incompatible execution hosts and restores them on local Apple Silicon",
+  { skip: process.platform !== "darwin" || process.arch !== "arm64" },
+  async (t) => {
+    /** @type {import("@earendil-works/pi-roam/v1/harness").Location} */
+    const remoteLocation = {
+      machine: ids.thing("linux-box", Machine),
+      folder: ids.folder("/workspace"),
+    };
+    /** @type {import("@earendil-works/pi-roam/v1/harness").Location} */
+    const localLocation = {
+      machine: ids.thing("local-mac", Machine),
+      folder: ids.folder("/workspace"),
+    };
+    class RemoteLinuxEnv extends NodeExecutionEnv {
+      /** @override */
+      id = "ssh:linux-box";
+      os = "linux";
+      arch = "x64";
+    }
+    const localEnv = new NodeExecutionEnv({ cwd: "/workspace" });
+    const remoteEnv = new RemoteLinuxEnv({ cwd: "/workspace" });
+    const durable = await Harness.open(
+      new MemoryStorage(),
+      {
+        registry: createRegistry(),
+        models: () => {
+          throw new Error("unused in test");
+        },
+      },
+      context,
+    );
+    t.after(() => durable.close(context));
+
+    const server = await testServer({ plugins: [TEST_MODEL_PROVIDER] }, context);
+    t.after(() => server.close(context));
+    const harness = await testHarness(server, { plugins: [TEST_MODEL_PROVIDER] }, context);
+    t.after(() => harness.close(context));
+
+    /** @type {((next: Record<string, import("@earendil-works/pi-roam/v1/harness").Location>) => void) | undefined} */
+    let setLocations;
+
+    const stubHarness = defineFacet((h) => {
+      h.serve(ThingHarnessParts, { compose: () => new Map() });
+      h.serve(HarnessPlugins, {
+        compose: (table) =>
+          new Map(
+            table.flatMap((entry) => entry.value.map((value) => [value.name, { ...entry, value }])),
+          ),
+      });
+      h.serve(SessionHarness, { compose: (table) => table[0]?.value });
+      contribute(h, "test.harness", (self) => {
+        /** @type {Record<string, import("@earendil-works/pi-roam/v1/harness").Location>} */
+        const initialLocations = { main: remoteLocation };
+        const rawLocations = self.writable(initialLocations);
+        const locations = self.derive([rawLocations], ([current]) => current);
+        setLocations = (next) => {
+          rawLocations.set(next);
+        };
+        /** @type {import("@earendil-works/pi-roam/v1/worker/harness").Deadline} */
+        const initialDeadline = { wakeAt: undefined };
+        const deadline = self.writable(initialDeadline);
+        const active = self.writable(false);
+        /** @type {import("@earendil-works/pi-roam/v1/worker/harness").OpenHarness} */
+        const fakeOpen = {
+          durable,
+          closing: false,
+          deadline,
+          active,
+          objects: undefined,
+          location: async () => undefined,
+          locations,
+          env: async (location) =>
+            location.machine === localLocation.machine ? localEnv : remoteEnv,
+          ready: async () => undefined,
+          submit: async () => {
+            throw new Error("unused in test");
+          },
+        };
+        self.contribute(SessionHarness, fakeOpen);
+      });
+    });
+
+    await harness.host.reload(
+      [
+        { name: "pi.harness", facet: stubHarness },
+        { name: "fitchmultz.macuse", facet: workerFacet },
+      ],
+      context,
+    );
+    const plugins = await harness.host.registry(HarnessPlugins, context);
+    const offeredCount = () =>
+      plugins.value.get("fitchmultz.macuse.agent")?.value.tools?.length ?? 0;
+
+    // 1. Remote Linux execution target -> Macuse advertises 0 tools and 0 sections.
+    await until(
+      plugins,
+      (map) => (map.get("fitchmultz.macuse.agent")?.value.tools?.length ?? -1) === 0,
+      within("Macuse hidden on incompatible Linux host", context),
+    );
+    assert.equal(offeredCount(), 0);
+    assert.deepEqual(plugins.value.get("fitchmultz.macuse.agent")?.value.sections ?? [], []);
+
+    // 2. Switching to a local Apple Silicon Mac restores all Macuse tools.
+    assert.ok(setLocations !== undefined);
+    setLocations({ main: localLocation });
+    await until(
+      plugins,
+      (map) =>
+        (map.get("fitchmultz.macuse.agent")?.value.tools?.length ?? 0) === MACUSE_TOOLS.length,
+      within("Macuse restored on local Apple Silicon host", context),
+    );
+    assert.equal(offeredCount(), MACUSE_TOOLS.length);
+
+    // 3. Switching back to remote Linux withdraws all Macuse tools again.
+    setLocations({ main: remoteLocation });
+    await until(
+      plugins,
+      (map) => (map.get("fitchmultz.macuse.agent")?.value.tools?.length ?? -1) === 0,
+      within("Macuse withdrawn again on remote Linux host", context),
+    );
+    assert.equal(offeredCount(), 0);
   },
 );

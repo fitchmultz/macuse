@@ -56,7 +56,7 @@ export const messages = macusePlugin.messages({
     tickRead: "See Macuse settings",
     tickEdit: "Change Macuse settings and switch tools on or off",
     settingsNote:
-      "Available only for sessions running on an Apple Silicon Mac. Sessions on other machines offer no Macuse tools. Settings in a closer workspace take precedence.",
+      "Macuse tools are available only when the session runs on an Apple Silicon Mac. Settings in a closer workspace take precedence.",
     groupDirectTools: "Direct tools",
     groupRecordingTools: "Workflow recording",
     groupRuntime: "Runtime behavior",
