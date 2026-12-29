@@ -139,24 +139,28 @@ function uniqueLocationsByMachine(locations: Readonly<Record<string, Location>>)
 async function isHostCompatibleForLocations(
   open: OpenHarness,
   locations: Readonly<Record<string, Location>>,
+  fallback: boolean,
   ctx: Context,
 ): Promise<boolean> {
   const targets = uniqueLocationsByMachine(locations);
   if (targets.length === 0) {
     return true;
   }
-  let sawKnownIncompatible = false;
+  let sawUnknown = false;
   for (const location of targets) {
     const env = await open.env(location, ctx).catch(() => undefined);
     if (ctx.abortSignal?.aborted === true) {
+      return fallback;
+    }
+    if (env === undefined) {
+      sawUnknown = true;
+      continue;
+    }
+    if (isLocalExecutionEnv(env)) {
       return true;
     }
-    if (env === undefined || isLocalExecutionEnv(env)) {
-      return true;
-    }
-    sawKnownIncompatible = true;
   }
-  return !sawKnownIncompatible;
+  return sawUnknown ? fallback : false;
 }
 
 function settingsKey(value: MacuseSettingsState[keyof MacuseSettingsState]): string {
@@ -288,7 +292,12 @@ export default defineFacet((host, facet) => {
       }
       const generation = ++probeGeneration;
       probeSettled.set(false);
-      const nextCompatible = await isHostCompatibleForLocations(open, locations, ctx);
+      const nextCompatible = await isHostCompatibleForLocations(
+        open,
+        locations,
+        hostCompatible,
+        ctx,
+      );
       if (isAborted(ctx) || generation !== probeGeneration || open.locations.value !== locations) {
         return;
       }
