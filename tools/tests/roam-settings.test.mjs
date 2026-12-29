@@ -1266,6 +1266,8 @@ nodeTest(
               write(data) {
                 const request = /** @type {unknown} */ (JSON.parse(Buffer.from(data).toString()));
                 assert.ok(isObject(request) && isObject(request.params));
+                const expectedCwd = oldFolderRemoved ? movedMac.cwd : legacyMac.cwd;
+                assert.equal(request.params.cwd, expectedCwd);
                 const tool = request.params.tool;
                 emit({
                   jsonrpc: "2.0",
