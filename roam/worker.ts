@@ -124,8 +124,12 @@ export default defineFacet((host, facet) => {
     let Session: SessionConstructor | undefined;
     let runtimeOptions: RuntimeOptions = { idleTimeoutMs: null, permissionPrompts: null };
     let allowedTools: ReadonlySet<string> | undefined;
+    let disposed = false;
 
     function createMacuseSession(options: DurableSessionOptions): MacuseSessionLike {
+      if (disposed) {
+        throw forbidden("Macuse is no longer active in this session.");
+      }
       Session ??= loadSessionConstructor();
       return new Session({
         ...options,
@@ -149,12 +153,11 @@ export default defineFacet((host, facet) => {
         createSession: (options) => createMacuseSession(options),
       },
     );
-    self.open(
-      () => Promise.resolve(controller),
-      (active) => active.stopAll(),
-    );
 
     let pendingStop: Promise<void> = Promise.resolve();
+    const queueStop = (): void => {
+      pendingStop = pendingStop.then(() => controller.stopAll()).catch(() => undefined);
+    };
     const awaitPendingStop = async (): Promise<void> => {
       let settled = pendingStop;
       while (true) {
@@ -165,8 +168,18 @@ export default defineFacet((host, facet) => {
         settled = pendingStop;
       }
     };
+    self.open(
+      () => Promise.resolve(controller),
+      async () => {
+        disposed = true;
+        allowedTools = new Set();
+        queueStop();
+        await awaitPendingStop();
+      },
+    );
+
     const isToolAllowed = (name: string): boolean =>
-      allowedTools === undefined || allowedTools.has(name);
+      !disposed && (allowedTools === undefined || allowedTools.has(name));
     const initial: readonly Extension[] = [
       buildExtension(baseExtension, undefined, isToolAllowed, awaitPendingStop),
     ];
@@ -213,7 +226,7 @@ export default defineFacet((host, facet) => {
         awaitPendingStop,
       );
       if (runtimeChanged || (configured.tools?.length ?? 0) === 0) {
-        pendingStop = pendingStop.then(() => controller.stopAll()).catch(() => undefined);
+        queueStop();
       }
       wanted.set([configured]);
 

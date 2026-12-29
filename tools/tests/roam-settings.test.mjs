@@ -683,3 +683,93 @@ nodeTest(
     );
   },
 );
+
+nodeTest(
+  "Roam worker unloading mid-stop rejects queued tool calls without resurrecting a session",
+  async (t) => {
+    const spyKeyName = `macuse.roam.settings.unload.${process.pid}.${Date.now()}`;
+    const spy = createSessionSpy();
+    const stopCount = () => spy.stopped;
+    const dispatchCount = () => spy.dispatched;
+    Reflect.set(globalThis, Symbol.for(spyKeyName), spy);
+    const pluginRoot = stagePluginWithSpy(spyKeyName);
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, Symbol.for(spyKeyName));
+      rmSync(pluginRoot, { recursive: true, force: true });
+    });
+
+    const server = await testServer({ plugins: [pluginRoot, TEST_MODEL_PROVIDER] }, context);
+    t.after(() => server.close(context));
+    const harness = await testHarness(
+      server,
+      { plugins: [pluginRoot, TEST_MODEL_PROVIDER] },
+      context,
+    );
+    t.after(() => harness.close(context));
+
+    const by = await owner(server, context);
+    const seed = await seededSettings(server);
+    await harness.held(
+      seed.thing,
+      (held) => held.granted.has("read"),
+      within("initial Macuse seed held", context),
+    );
+    await waitForOfferedTools(
+      harness,
+      (names) => names.length === MACUSE_TOOLS.length,
+      "all Macuse tools",
+    );
+
+    const capturedListTool = await getOfferedTool(harness, "macuse_list");
+    const firstResult = await invokeTool(capturedListTool, server.home);
+    assert.equal(firstResult.isError, false);
+    assert.equal(dispatchCount(), 1);
+    assert.equal(spy.options.length, 1);
+
+    /** @type {PromiseWithResolvers<void>} */
+    const stopGate = Promise.withResolvers();
+    /** @type {PromiseWithResolvers<void>} */
+    const stopStarted = Promise.withResolvers();
+    spy.stopGate = stopGate.promise;
+    spy.onStopStarted = () => {
+      spy.onStopStarted = undefined;
+      stopStarted.resolve();
+    };
+
+    /** @type {Promise<Record<string, unknown>>} */
+    let blockedCall;
+    /** @type {Promise<unknown>} */
+    let reloadDone;
+    try {
+      await server.host.root(
+        async (ctx) => {
+          const edit = withTicks(await ctx.get(MacuseSettingsKind.contract, seed), "edit");
+          assert.ok(edit !== undefined);
+          await edit.configure({ idleTimeoutMs: 60_000 }, ctx);
+        },
+        context,
+        { principal: by },
+      );
+      await awaitWithContext(stopStarted.promise, within("stopAll start", context));
+
+      blockedCall = invokeTool(capturedListTool, server.home);
+      await nextTick();
+      assert.equal(dispatchCount(), 1);
+      assert.equal(spy.options.length, 1);
+
+      // Unload the Macuse facet while stopAll() is still blocked.
+      reloadDone = harness.host.reload([], context);
+      await nextTick();
+    } finally {
+      spy.onStopStarted = undefined;
+      spy.stopGate = undefined;
+      stopGate.resolve();
+    }
+
+    await assert.rejects(blockedCall, /disabled|no longer active|forbidden/i);
+    await reloadDone;
+    assert.equal(dispatchCount(), 1);
+    assert.equal(spy.options.length, 1);
+    assert.equal(stopCount(), 1);
+  },
+);
