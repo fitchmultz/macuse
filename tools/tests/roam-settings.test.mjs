@@ -998,6 +998,14 @@ nodeTest(
     /** @type {((next: Record<string, import("@earendil-works/pi-roam/v1/harness").Location>) => void) | undefined} */
     let setLocations;
 
+    /** @type {PromiseWithResolvers<void> | undefined} */
+    let remoteProbeGate = Promise.withResolvers();
+    /** @type {PromiseWithResolvers<void>} */
+    const remoteProbeStarted = Promise.withResolvers();
+    t.after(() => {
+      remoteProbeGate?.resolve();
+    });
+
     const stubHarness = defineFacet((h) => {
       h.serve(ThingHarnessParts, { compose: () => new Map() });
       h.serve(HarnessPlugins, {
@@ -1028,8 +1036,16 @@ nodeTest(
           objects: undefined,
           location: async () => undefined,
           locations,
-          env: async (location) =>
-            location.machine === localLocation.machine ? localEnv : remoteEnv,
+          env: async (location) => {
+            if (location.machine === localLocation.machine) {
+              return localEnv;
+            }
+            remoteProbeStarted.resolve();
+            if (remoteProbeGate !== undefined) {
+              await remoteProbeGate.promise;
+            }
+            return remoteEnv;
+          },
           ready: async () => undefined,
           submit: async () => {
             throw new Error("unused in test");
@@ -1050,16 +1066,18 @@ nodeTest(
     const offeredCount = () =>
       plugins.value.get("fitchmultz.macuse.agent")?.value.tools?.length ?? 0;
 
-    // 1. Remote Linux execution target -> Macuse advertises 0 tools and 0 sections.
+    // 1. While the initial remote Linux probe is still pending, Macuse withholds tools (0 offered).
+    await awaitWithContext(remoteProbeStarted.promise, within("initial remote probe", context));
     await until(
       plugins,
       (map) => (map.get("fitchmultz.macuse.agent")?.value.tools?.length ?? -1) === 0,
-      within("Macuse hidden on incompatible Linux host", context),
+      within("Macuse withheld while probing remote host", context),
     );
     assert.equal(offeredCount(), 0);
     assert.deepEqual(plugins.value.get("fitchmultz.macuse.agent")?.value.sections ?? [], []);
 
-    // 2. Switching to a local Apple Silicon Mac restores all Macuse tools.
+    // 2. Switching to local Apple Silicon WHILE the remote Linux probe is still pending restores
+    //    Macuse tools; when the stale remote probe later settles, it must NOT hide them again.
     assert.ok(setLocations !== undefined);
     setLocations({ main: localLocation });
     await until(
@@ -1068,6 +1086,12 @@ nodeTest(
         (map.get("fitchmultz.macuse.agent")?.value.tools?.length ?? 0) === MACUSE_TOOLS.length,
       within("Macuse restored on local Apple Silicon host", context),
     );
+    assert.equal(offeredCount(), MACUSE_TOOLS.length);
+
+    const staleGate = remoteProbeGate;
+    remoteProbeGate = undefined;
+    staleGate.resolve();
+    await nextTick();
     assert.equal(offeredCount(), MACUSE_TOOLS.length);
 
     // 3. Switching back to remote Linux withdraws all Macuse tools again.

@@ -255,12 +255,15 @@ export default defineFacet((host, facet) => {
     );
 
     let hostCompatible = (baseExtension.tools?.length ?? 0) > 0;
+    let hostProbeSettled = !hostCompatible;
+    let probeGeneration = 0;
+    const emptyExtension: Extension = { name: baseExtension.name, tools: [], sections: [] };
     const isToolAllowed = (name: string): boolean =>
       !disposed && (allowedTools === undefined || allowedTools.has(name));
     const buildCurrentExtension = (): Extension =>
       hostCompatible
         ? buildExtension(baseExtension, allowedTools, isToolAllowed, awaitPendingStop)
-        : { name: baseExtension.name, tools: [], sections: [] };
+        : emptyExtension;
     const initial: readonly Extension[] = [buildCurrentExtension()];
     const wanted = self.writable<readonly Extension[]>(initial);
     const installed = self.writable<readonly Extension[]>(initial);
@@ -282,8 +285,14 @@ export default defineFacet((host, facet) => {
       if (isAborted(ctx) || (baseExtension.tools?.length ?? 0) === 0) {
         return;
       }
+      const generation = ++probeGeneration;
       const nextCompatible = await isHostCompatibleForLocations(open, locations, ctx);
-      if (isAborted(ctx) || nextCompatible === hostCompatible) {
+      if (isAborted(ctx) || generation !== probeGeneration || open.locations.value !== locations) {
+        return;
+      }
+      const firstSettle = !hostProbeSettled;
+      hostProbeSettled = true;
+      if (nextCompatible === hostCompatible && !firstSettle) {
         return;
       }
       hostCompatible = nextCompatible;
@@ -294,21 +303,32 @@ export default defineFacet((host, facet) => {
     };
 
     self.on(wanted, async ({ value }, ctx) => {
-      await until(harness, (session) => session !== undefined, ctx);
-      installed.set(value);
+      const open = await until(harness, (session) => session !== undefined, ctx);
+      if (open === undefined || isAborted(ctx)) {
+        return;
+      }
+      if (!hostProbeSettled && Object.keys(open.locations.value).length > 0) {
+        installed.set([emptyExtension]);
+        return;
+      }
+      installed.set(hostCompatible ? value : [emptyExtension]);
     });
 
     self.on(harness, async ({ value: open }, ctx) => {
       if (open === undefined || (baseExtension.tools?.length ?? 0) === 0) {
         return;
       }
+      if (!hostProbeSettled && Object.keys(open.locations.value).length > 0) {
+        installed.set([emptyExtension]);
+      }
       while (!isAborted(ctx)) {
         const current = open.locations.value;
-        await syncHostCompatibility(open, current, ctx);
-        if (isAborted(ctx)) {
-          return;
+        const probe = syncHostCompatibility(open, current, ctx).catch(() => undefined);
+        const changed = until(open.locations, (next) => next !== current, ctx);
+        await Promise.race([probe, changed]);
+        if (open.locations.value === current && !isAborted(ctx)) {
+          await changed;
         }
-        await until(open.locations, (next) => next !== current, ctx);
       }
     });
 
@@ -346,6 +366,11 @@ export default defineFacet((host, facet) => {
 
       return {
         ready: async (ctx) => {
+          await awaitPendingStop();
+          const open = await until(harness, (session) => session !== undefined, ctx);
+          if (open !== undefined && !hostProbeSettled) {
+            await syncHostCompatibility(open, open.locations.value, ctx);
+          }
           await awaitPendingStop();
           await until(
             plugins,
