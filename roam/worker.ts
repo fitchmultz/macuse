@@ -387,7 +387,7 @@ export default defineFacet((host, facet) => {
             plugins,
             (value) => {
               const current = value.get(configured.name)?.value;
-              return probeSettled.value && (current === configured || current === wanted.value[0]);
+              return probeSettled.value && current === wanted.value[0];
             },
             ctx,
           );
