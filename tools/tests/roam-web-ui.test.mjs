@@ -35,7 +35,7 @@ import { createMacuseDurableExtensionWithPrimitives } from "../../lib/durable/co
 import { isObject, isUnknownArray } from "../../lib/guards.mjs";
 import { tools } from "../../lib/tools.mjs";
 import {
-  cardFallbackDescription,
+  cardDescription,
   cardLabel,
   detailOf,
   failure,
@@ -724,7 +724,7 @@ nodeTest(
       }
     }
 
-    // German cardLabel and cardFallbackDescription translate structured labels and combined collapsed descriptions.
+    // German cardLabel and cardDescription translate structured labels and combined collapsed descriptions.
     const surfaceLabel = cardLabel(call("macuse_observe", { scope: "menubar" }), false);
     assert.equal(renderMessageWithCatalog(enCatalog, surfaceLabel.verb), "Observed Menu bar");
     assert.equal(renderMessageWithCatalog(deCatalog, surfaceLabel.verb), "Menüleiste beobachtet");
@@ -849,7 +849,7 @@ nodeTest(
       "Text in der Menüleiste eingefügt",
     );
 
-    const recordingWithCountsDesc = cardFallbackDescription(
+    const recordingWithCountsDesc = cardDescription(
       call("macuse_record_status", {}, { active: true, windows: [{}], stepCount: 3 }),
     );
     assert.ok(isObject(recordingWithCountsDesc));
@@ -877,7 +877,7 @@ nodeTest(
       ...truncatedPartial,
       args: { kind: /** @type {const} */ ("cut"), text: '{"actions":[' },
     };
-    const cutDesc = cardFallbackDescription(truncatedPartialCut);
+    const cutDesc = cardDescription(truncatedPartialCut);
     assert.ok(
       isObject(cutDesc),
       "Combined collapsed description must be a translatable MessageData",
@@ -898,7 +898,7 @@ nodeTest(
       args: { kind: /** @type {const} */ ("cut"), text: '{"actions":[' },
       details: { macuse: { completedCount: 2, totalCount: 4 } },
     };
-    const targetlessDesc = cardFallbackDescription(targetlessTruncatedPartial);
+    const targetlessDesc = cardDescription(targetlessTruncatedPartial);
     assert.ok(isObject(targetlessDesc));
     assert.equal(
       renderMessageWithCatalog(enCatalog, targetlessDesc),
@@ -909,7 +909,7 @@ nodeTest(
       "2 von 4 abgeschlossen · Aktionsdetails gekürzt",
     );
 
-    const displayObserveDesc = cardFallbackDescription(
+    const displayObserveDesc = cardDescription(
       call(
         "macuse_observe",
         { displayId: 2 },
@@ -929,7 +929,7 @@ nodeTest(
       "Bildschirm 2 · 2 Elemente · 1200 × 800 · PNG",
     );
 
-    const listWithContextDesc = cardFallbackDescription({
+    const listWithContextDesc = cardDescription({
       ...call(
         "macuse_list",
         { app: "Brave" },

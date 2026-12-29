@@ -958,11 +958,6 @@ function contextOf(call: Call): CallContext {
   };
 }
 
-export function cardFallbackDescription(call: Call): MessageData | string | undefined {
-  const ctx = contextOf(call);
-  return factSpecMessage(ctx.factSpec, ctx.targetSpec, ctx.image?.metadata ?? "");
-}
-
 export function cardDescription(call: Call): MessageData | string | undefined {
   const ctx = contextOf(call);
   const recover = recoveryKey(ctx);
