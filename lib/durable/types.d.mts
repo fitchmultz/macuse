@@ -1,6 +1,11 @@
 import type { JsonObject, JsonValue } from "@earendil-works/pi-ai";
 import type { ExecutionTarget } from "../host-locality.mjs";
-import type { Content, MacuseSession, MacuseStructuredContent } from "../macuse-session.mjs";
+import type {
+  Content,
+  MacuseSession,
+  MacuseStructuredContent,
+  SessionCallOptions,
+} from "../macuse-session.mjs";
 import type { ToolSpec } from "../tools.mjs";
 
 export type DurableContext = {
@@ -221,7 +226,17 @@ export type MacuseDurablePrimitives<
   };
 };
 
-export type MacuseSessionLike = Pick<MacuseSession, "callTool" | "stop">;
+export type DurableSessionCallOptions = SessionCallOptions & {
+  readonly env?: DurableExecutionEnv | undefined;
+};
+
+export type MacuseSessionLike = Pick<MacuseSession, "stop"> & {
+  readonly callTool: (
+    tool: string,
+    input?: unknown,
+    options?: DurableSessionCallOptions,
+  ) => ReturnType<MacuseSession["callTool"]>;
+};
 
 export type MacuseDurableOptions = {
   readonly name?: string | undefined;

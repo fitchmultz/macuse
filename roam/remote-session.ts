@@ -11,13 +11,18 @@ import type {
   MachineProcess,
   MachineProcessOptions,
 } from "@earendil-works/pi-roam/v1/worker/environments";
-import type { MacuseSessionLike } from "../lib/durable/types.d.mts";
+import type {
+  DurableExecutionEnv,
+  DurableSessionCallOptions,
+  MacuseSessionLike,
+} from "../lib/durable/types.d.mts";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import type { MacuseResult, SessionCallOptions } from "../lib/macuse-session.mjs";
 
 type StartProcess = (
   handlers: Pick<MachineProcessOptions, "onStdout" | "onStderr">,
   ctx: Context,
+  env: DurableExecutionEnv | undefined,
 ) => Promise<MachineProcess>;
 type PendingCall = {
   readonly tool: string;
@@ -86,43 +91,41 @@ function notDispatched(tool: string, message: string): MacuseResult {
   };
 }
 
-function openBridge(start: StartProcess) {
+function openBridge(start: StartProcess, env: DurableExecutionEnv | undefined) {
   const ended = new AbortController();
   const ready = Promise.withResolvers<undefined>();
   const calls = new Map<number, PendingCall>();
-  const launch = AbortSignal.any([ended.signal, AbortSignal.timeout(10_000)]);
+  const launch = AbortSignal.any([ended.signal, AbortSignal.timeout(30_000)]);
   const launchContext = withAbortSignal(launch, BACKGROUND_CONTEXT);
   let nextId = 0;
   let waiters = 0;
   let running = false;
-  let child: MachineProcess | undefined;
   let closing: Promise<void> | undefined;
   const pipe = new PipeTransport({
     // This is the request/response pipe, not a model output buffer. Preserve image results.
     maxMessageBytes: constants.MAX_STRING_LENGTH,
     open: async (handlers) => {
-      child = await start(handlers, launchContext);
-      // The machine process starter can finish after its caller has cancelled.
-      if (launch.aborted) {
-        child.close();
-        await child.exited.catch(() => undefined);
-        launch.throwIfAborted();
+      launch.throwIfAborted();
+      const opening = start(handlers, launchContext, env);
+      try {
+        return await awaitWithContext(opening, launchContext);
+      } catch (error) {
+        if (launch.aborted) {
+          // SSH startup may ignore cancellation. The transport never owned this process.
+          void opening
+            .then((late) => {
+              void late.exited.catch(() => undefined);
+              late.close();
+            })
+            .catch(() => undefined);
+        }
+        throw error;
       }
-      return child;
     },
   });
   const started = Promise.resolve().then(() => pipe.start());
-  const waitForExit = async () => {
-    await started.catch(() => undefined);
-    await child?.exited.catch(() => undefined);
-  };
   const stop = (cause = new Error("Macuse on the target Mac disconnected.")): Promise<void> => {
-    closing ??= Promise.resolve()
-      .then(() => pipe.close())
-      .then(waitForExit, async (error: unknown) => {
-        await waitForExit();
-        throw error;
-      });
+    closing ??= Promise.resolve().then(() => pipe.close());
     ended.abort(cause);
     ready.reject(cause);
     return closing;
@@ -141,9 +144,14 @@ function openBridge(start: StartProcess) {
   const lost = (cause?: Error) => {
     void stop(cause).catch(() => undefined);
   };
-  pipe.onError(() => lost(new Error("Invalid reply from Macuse on the target Mac.")));
+  pipe.onError((error) => {
+    const diagnostic = pipe.stderr.trim();
+    lost(
+      diagnostic === "" ? error : new Error(`${error.message}: ${diagnostic}`, { cause: error }),
+    );
+  });
   pipe.onClose(() => {
-    const diagnostic = running ? "" : pipe.stderr.trim();
+    const diagnostic = pipe.stderr.trim();
     lost(
       diagnostic === "" ? undefined : new Error(`Macuse on the target Mac stopped: ${diagnostic}`),
     );
@@ -151,9 +159,18 @@ function openBridge(start: StartProcess) {
 
   const answerCode = async (id: number, host: string, call: PendingCall) => {
     // Private answers only cross the process pipe, never the shell command, files, or a tool result.
-    const value = await call.requestCode?.(host, call.signal).catch(() => undefined);
+    let answer;
+    try {
+      answer = { value: await call.requestCode?.(host, call.signal) };
+    } catch (error) {
+      const message =
+        error instanceof Error && "code" in error && error.code === "code_entry_unavailable"
+          ? error.message
+          : "Private code entry unavailable. Nothing was filled.";
+      answer = { error: { code: "code_entry_unavailable", message } };
+    }
     if (calls.get(id) === call && !call.signal.aborted) {
-      await pipe.send({ jsonrpc: "2.0", method: "code/answer", params: { id, value } });
+      await pipe.send({ jsonrpc: "2.0", method: "code/answer", params: { id, ...answer } });
     }
   };
 
@@ -253,7 +270,7 @@ export class RemoteMacuseSession implements MacuseSessionLike {
   async callTool(
     tool: string,
     input: unknown,
-    options: SessionCallOptions = {},
+    options: DurableSessionCallOptions = {},
   ): Promise<MacuseResult> {
     const cancelled = () => options.signal?.aborted === true;
     const prior = this.#bridge;
@@ -266,7 +283,7 @@ export class RemoteMacuseSession implements MacuseSessionLike {
     if (this.#stopped || cancelled()) {
       return notDispatched(tool, "Cancelled before dispatch.");
     }
-    this.#bridge ??= openBridge(this.#start);
+    this.#bridge ??= openBridge(this.#start, options.env);
     const bridge = this.#bridge;
     try {
       const signal = options.signal ?? bridge.ended;

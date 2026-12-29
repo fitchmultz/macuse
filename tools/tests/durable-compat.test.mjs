@@ -152,8 +152,8 @@ function makeSessionResult(tool, extra = {}, content = [{ type: "text", text: `$
  * }} MockDurableStore
  */
 
-/** @returns {MockDurableStore} */
-function createMockDurableStore() {
+/** @param {() => Promise<void>} [beforeLocalitySnapshot] @returns {MockDurableStore} */
+function createMockDurableStore(beforeLocalitySnapshot) {
   /** @type {Map<string, StoredDoc>} */
   const docs = new Map();
   /** @type {Map<string, JsonValue>} */
@@ -178,6 +178,9 @@ function createMockDurableStore() {
   /** @overload @param {DurableDoc<MacuseLocalityState>} token @param {unknown} id @param {DurableContext} context @returns {Promise<MacuseLocalityState | undefined>} */
   /** @param {DurableDoc<StoredDoc>} token @param {unknown} id */
   async function snapshot(token, id) {
+    if (beforeLocalitySnapshot !== undefined && token.definition?.scope === "conversation") {
+      await beforeLocalitySnapshot();
+    }
     const stored = docs.get(docKey(token, id));
     return stored === undefined ? undefined : structuredClone(stored);
   }
@@ -1733,6 +1736,70 @@ nodeTest("stopConversation awaits an in-flight teardown without store context", 
   assert.equal(settled, true);
   assert.equal(stops, 1);
 });
+
+nodeTest(
+  "a same-target call waits for teardown and a detached call leaves recording and memo alone",
+  async (t) => {
+    const fake = createFakeSession((tool) => makeSessionResult(tool, { active: true }));
+    const reading = Promise.withResolvers();
+    const releaseRead = Promise.withResolvers();
+    const stopStarted = Promise.withResolvers();
+    const releaseStop = Promise.withResolvers();
+    let gateRead = false;
+    const store = createMockDurableStore(async () => {
+      if (gateRead) {
+        gateRead = false;
+        reading.resolve(undefined);
+        await releaseRead.promise;
+      }
+    });
+    const { extension, controller } = createMacuseDurableHostWithPrimitives(
+      createMockPrimitives(),
+      {
+        platform: "darwin",
+        arch: "arm64",
+        createSession: () => ({
+          ...fake.session,
+          async stop() {
+            stopStarted.resolve(undefined);
+            await releaseStop.promise;
+          },
+        }),
+      },
+    );
+    t.after(async () => {
+      releaseRead.resolve(undefined);
+      releaseStop.resolve(undefined);
+      await controller.stopAll();
+    });
+    const start = requireTool(extension, "macuse_record_start");
+    const api = (/** @type {string} */ taskId) => store.createApi({ conversationId: 1, taskId });
+    assert.equal((await start.execute({}, api("warm"), {})).isError, false);
+    const recording = store.read(1)?.activeRecordingSessionId;
+    assert.equal(typeof recording, "string");
+
+    gateRead = true;
+    const stale = requireTool(extension, "macuse_record_stop").execute({}, api("stale"), {});
+    await reading.promise;
+    const stopping = controller.stopConversation(1);
+    await stopStarted.promise;
+    const pending = start.execute({}, api("next"), {});
+    await setImmediate();
+    assert.equal(store.hasMemo("next", MACUSE_DISPATCH_MEMO_KEY), false);
+
+    releaseRead.resolve(undefined);
+    assertNotDispatched(await stale, "session_detached");
+    assert.equal(store.hasMemo("stale", MACUSE_DISPATCH_MEMO_KEY), false);
+    assert.equal(store.read(1)?.activeRecordingSessionId, recording);
+    assert.equal(fake.getCallCount(), 1);
+
+    releaseStop.resolve(undefined);
+    await stopping;
+    assert.equal((await pending).isError, false);
+    assert.notEqual(store.read(1)?.activeRecordingSessionId, recording);
+    assert.equal(fake.getCallCount(), 2);
+  },
+);
 
 nodeTest("stopConversation fences a request gated on its first store snapshot", async (t) => {
   const store = createMockDurableStore();

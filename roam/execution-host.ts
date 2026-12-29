@@ -9,8 +9,6 @@ import {
 } from "../lib/host-locality.mjs";
 
 type Locations = Readonly<Record<string, Location>>;
-type Machine = Location["machine"];
-export type VerifiedHosts = ReadonlyMap<Machine, string>;
 export type ConversationTarget =
   | { readonly location: undefined; readonly envId: "node:local" }
   | { readonly location: Location; readonly envId: string };
@@ -38,7 +36,8 @@ async function probePlatform(env: ExecutionEnv, ctx: Context): Promise<PlatformP
     .exec(
       ["/usr/bin/uname", "-sm"],
       {
-        timeout: 5,
+        // A cold SSH command also has to connect and start the pi-env daemon.
+        timeout: 25,
         onOutput: (chunk, _, { stream }) => {
           if (stream === "stdout") {
             stdout += chunk;
@@ -56,40 +55,22 @@ async function probePlatform(env: ExecutionEnv, ctx: Context): Promise<PlatformP
   return /^Darwin\s+arm64$/u.test(name) ? "supported" : "unsupported";
 }
 
-export async function probeHosts(
+export async function probeHost(
   open: Pick<OpenHarness, "env">,
-  locations: Locations,
-  previous: VerifiedHosts,
+  location: Location,
+  previousId: string | undefined,
   ctx: Context,
-  onProbed?: (machine: Machine, id: string | undefined) => void,
-): Promise<VerifiedHosts> {
-  const unique = new Map(Object.values(locations).map((location) => [location.machine, location]));
-  const probes = await Promise.allSettled(
-    [...unique.values()].map(async (location) => {
-      const env = await open.env(location, ctx).catch(() => undefined);
-      ctx.abortSignal?.throwIfAborted();
-      // A transient lookup failure preserves the same machine's last verified identity only.
-      let id: string | undefined;
-      if (env === undefined) {
-        id = previous.get(location.machine);
-      } else {
-        const platform = await probePlatform(env, ctx);
-        if (
-          platform === "supported" ||
-          (platform === "unknown" && previous.get(location.machine) === env.id)
-        ) {
-          id = env.id;
-        }
-      }
-      onProbed?.(location.machine, id);
-      return id === undefined ? undefined : ([location.machine, id] as const);
-    }),
-  );
-  return new Map(
-    probes.flatMap((probe) =>
-      probe.status === "fulfilled" && probe.value !== undefined ? [probe.value] : [],
-    ),
-  );
+): Promise<{ id: string | undefined; retry: boolean }> {
+  const env = await open.env(location, ctx).catch(() => undefined);
+  ctx.abortSignal?.throwIfAborted();
+  if (env === undefined) {
+    return { id: previousId, retry: true };
+  }
+  const platform = await probePlatform(env, ctx);
+  const retry = platform === "unknown";
+  // An inconclusive platform probe only preserves the same environment on this machine.
+  const id = platform === "supported" || (retry && previousId === env.id) ? env.id : undefined;
+  return { id, retry };
 }
 
 export async function includeInheritedLocations(

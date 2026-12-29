@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
 import { setImmediate as nextTick } from "node:timers/promises";
+import { ExecutionError } from "@earendil-works/pi-durable/env";
 import { MemoryStorage } from "@earendil-works/pi-durable/storage/memory";
 import {
   awaitWithContext,
@@ -991,6 +992,11 @@ nodeTest(
       machine: ids.thing("legacy-remote-mac", Machine),
       folder: ids.folder("/workspace"),
     };
+    const otherMacLocation = {
+      ...legacyMacLocation,
+      machine: ids.thing("another-remote-mac", Machine),
+    };
+    const movedMacLocation = { ...legacyMacLocation, folder: ids.folder("/new-folder") };
     /** @type {import("@earendil-works/pi-roam/v1/harness").Location} */
     const intelMacLocation = {
       machine: ids.thing("intel-remote-mac", Machine),
@@ -999,11 +1005,17 @@ nodeTest(
     let failLocalEnvLookup = false;
     let metadataProbes = 0;
     let unameProbes = 0;
+    let otherProbes = 0;
+    let oldFolderRemoved = false;
     /** @typedef {{ started: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> }} ProbeGate */
     /** @type {ProbeGate | undefined} */
     let remoteMacProbe;
     /** @type {ProbeGate | undefined} */
     let legacyMacProbe;
+    /** @type {ProbeGate | undefined} */
+    let otherMacRetry;
+    /** @type {ProbeGate | undefined} */
+    let inheritedLocationLookup;
     /** @param {ProbeGate | undefined} gate @param {import("@earendil-works/pi-roam/v1").Context} ctx */
     const waitOnProbe = async (gate, ctx) => {
       if (gate !== undefined) {
@@ -1043,6 +1055,22 @@ nodeTest(
         options?.onOutput?.("arm64\n", ctx, { stream: "stdout" });
         return { ok: true, value: { exitCode: 0 } };
       },
+    });
+    const otherMac = Object.assign(new NodeExecutionEnv({ cwd: otherMacLocation.folder }), {
+      id: legacyMac.id,
+      /** @type {import("@earendil-works/pi-roam/v1/worker").ExecutionEnv["exec"]} */
+      async exec(command, options, ctx) {
+        otherProbes += 1;
+        if (otherProbes === 1) {
+          return { ok: false, error: new ExecutionError("timeout", "cold pi-env startup") };
+        }
+        await waitOnProbe(otherMacRetry, ctx);
+        return legacyMac.exec(command, options, ctx);
+      },
+    });
+    const movedMac = Object.assign(new NodeExecutionEnv({ cwd: movedMacLocation.folder }), {
+      id: legacyMac.id,
+      exec: legacyMac.exec,
     });
     const durable = await Harness.open(
       new MemoryStorage(),
@@ -1141,7 +1169,7 @@ nodeTest(
       });
     });
 
-    /** @type {{ id: string; argv: readonly string[]; exited: Promise<number> }[]} */
+    /** @type {{ id: string; cwd: string; argv: readonly string[]; exited: Promise<number>; disconnect: () => void }[]} */
     const starts = [];
     /** @type {string[]} */
     const remoteCloses = [];
@@ -1165,7 +1193,15 @@ nodeTest(
           deadline,
           active,
           objects: undefined,
-          location: async (key) => locations.value[key],
+          location: async (key, ctx) => {
+            if (key === "2") {
+              await waitOnProbe(inheritedLocationLookup, ctx);
+            }
+            return (
+              locations.value[key] ??
+              (key === "2" || key === "3" ? locations.value["1"] : undefined)
+            );
+          },
           locations,
           env: async (location, ctx) => {
             if (location.machine === localLocation.machine) {
@@ -1182,7 +1218,10 @@ nodeTest(
               return remoteMac;
             }
             if (location.machine === legacyMacLocation.machine) {
-              return legacyMac;
+              return location.folder === movedMacLocation.folder ? movedMac : legacyMac;
+            }
+            if (location.machine === otherMacLocation.machine) {
+              return otherMac;
             }
             if (location.machine === intelMacLocation.machine) {
               return intelMac;
@@ -1201,9 +1240,18 @@ nodeTest(
         self.contribute(SessionHarness, fakeOpen);
         self.contribute(MachineProcesses, {
           async start(env, options) {
+            if (env === legacyMac && oldFolderRemoved) {
+              throw new Error("The old SSH working folder no longer exists.");
+            }
             /** @type {PromiseWithResolvers<number>} */
             const exited = Promise.withResolvers();
-            starts.push({ id: env.id, argv: options.argv, exited: exited.promise });
+            starts.push({
+              id: env.id,
+              cwd: env.cwd,
+              argv: options.argv,
+              exited: exited.promise,
+              disconnect: () => exited.resolve(1),
+            });
             const close = () => {
               remoteCloses.push(env.id);
               exited.resolve(0);
@@ -1218,7 +1266,6 @@ nodeTest(
               write(data) {
                 const request = /** @type {unknown} */ (JSON.parse(Buffer.from(data).toString()));
                 assert.ok(isObject(request) && isObject(request.params));
-                assert.equal(request.params.cwd, "/workspace");
                 const tool = request.params.tool;
                 emit({
                   jsonrpc: "2.0",
@@ -1338,6 +1385,21 @@ nodeTest(
     const docs = new Map();
     const primary = { conversationId: "1", docs };
     const changeLocations = setLocations;
+    const published = () => plugins.value.get("fitchmultz.macuse.agent")?.value;
+    /**
+     * @param {Record<string, import("@earendil-works/pi-roam/v1/harness").Location>} next
+     * @param {string} label
+     */
+    const move = async (next, label) => {
+      const prior = published();
+      changeLocations(next);
+      await until(
+        plugins,
+        (map) => map.get("fitchmultz.macuse.agent")?.value !== prior,
+        within(label, context),
+      );
+      await readyFn(context);
+    };
     await t.test(
       "assigning a remote Mac stops the default local session before the remote probe settles",
       async () => {
@@ -1371,6 +1433,37 @@ nodeTest(
     );
     await readyFn(context);
 
+    await t.test("successful settings teardown clears a failed scoped stop", async () => {
+      await move({}, "back on the default local Mac");
+      const localList = await getOfferedTool(harness, "macuse_list");
+      assert.equal((await invokeTool(localList, localEnv.cwd, localEnv, primary)).isError, false);
+      const stopStarted = Promise.withResolvers();
+      spy.onStopStarted = () => stopStarted.resolve(undefined);
+      spy.stopError = new Error("scoped helper teardown failed");
+      try {
+        await move({ 1: remoteMacLocation }, "assigned to remote Mac");
+        await awaitWithContext(stopStarted.promise, within("scoped stop attempted", context));
+      } finally {
+        delete spy.onStopStarted;
+        delete spy.stopError;
+      }
+      await macusePart([], sessionObjects).ready?.(context);
+      await macusePart(heldMacuse, sessionObjects).ready?.(context);
+      await move({}, "local Mac after successful settings teardown");
+      assert.equal(
+        (
+          await invokeTool(
+            await getOfferedTool(harness, "macuse_list"),
+            localEnv.cwd,
+            localEnv,
+            primary,
+          )
+        ).isError,
+        false,
+      );
+      await move({ 1: remoteMacLocation }, "remote Mac after settings restore");
+    });
+
     // A remote Mac gets all tools and the settings from the real Macuse thing.
     await waitForOfferedTools(
       harness,
@@ -1398,6 +1491,11 @@ nodeTest(
           await awaitWithContext(
             gate.started.promise,
             within("second remote probe started", context),
+          );
+          assert.equal(
+            await Promise.race([readyFn(context).then(() => true), nextTick(false)]),
+            true,
+            "the first verified Mac must not wait for the second probe",
           );
           const duringProbe = await awaitWithContext(
             invokeTool(remoteList, remoteMac.cwd, remoteMac, primary),
@@ -1488,8 +1586,103 @@ nodeTest(
     const legacyResult = await invokeTool(remoteList, legacyMac.cwd, legacyMac, primary);
     assert.equal(legacyResult.isError, false);
     assert.deepEqual(legacyResult.output, [{ type: "text", text: "on ssh:legacy-mac" }]);
+    const legacyBridge = starts.at(-1);
+    assert.ok(legacyBridge);
+
+    await t.test(
+      "an unknown machine cannot borrow verification even with the same env ID",
+      async () => {
+        const second = { conversationId: "2", docs };
+        const gate = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+        otherMacRetry = gate;
+        const before = starts.length;
+        try {
+          await move(
+            { 1: legacyMacLocation, 2: otherMacLocation },
+            "initial probe was inconclusive",
+          );
+          await assert.rejects(
+            invokeTool(remoteList, otherMac.cwd, otherMac, second),
+            /available only when the session runs on an Apple Silicon Mac/u,
+          );
+          assert.equal(starts.length, before);
+          await awaitWithContext(
+            gate.started.promise,
+            within("automatic retry of the cold SSH probe", context),
+          );
+        } finally {
+          otherMacRetry = undefined;
+          gate.release.resolve(undefined);
+        }
+        await nextTick();
+        assert.equal((await invokeTool(remoteList, otherMac.cwd, otherMac, second)).isError, false);
+        assert.equal(otherProbes, 2);
+        const opened = starts.at(-1);
+        assert.ok(opened);
+        await move({ 1: legacyMacLocation }, "remove the newly verified machine");
+        await awaitWithContext(opened.exited, within("second machine closes on removal", context));
+      },
+    );
+
+    await t.test("an inherited target bound during location lookup keeps its bridge", async () => {
+      const second = { conversationId: "2", docs };
+      const third = { conversationId: "3", docs };
+      assert.equal((await invokeTool(remoteList, legacyMac.cwd, legacyMac, second)).isError, false);
+      const existing = starts.at(-1);
+      assert.ok(existing);
+      const before = remoteCloses.length;
+      const gate = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+      inheritedLocationLookup = gate;
+      const changing = move(
+        { 1: legacyMacLocation, 4: remoteLocation },
+        "inherited locations reconciled",
+      );
+      try {
+        await awaitWithContext(
+          gate.started.promise,
+          within("existing inherited lookup started", context),
+        );
+        assert.equal(
+          (await invokeTool(remoteList, legacyMac.cwd, legacyMac, third)).isError,
+          false,
+        );
+      } finally {
+        inheritedLocationLookup = undefined;
+        gate.release.resolve(undefined);
+        await changing;
+      }
+      const fresh = starts.at(-1);
+      assert.ok(fresh !== undefined && fresh !== existing);
+      assert.equal(remoteCloses.length, before);
+      assert.equal((await invokeTool(remoteList, legacyMac.cwd, legacyMac, third)).isError, false);
+      assert.equal(starts.at(-1), fresh);
+      await move(
+        { 1: legacyMacLocation, 2: remoteLocation, 3: intelMacLocation },
+        "move both inherited conversations away",
+      );
+      await awaitWithContext(
+        Promise.all([existing.exited, fresh.exited]),
+        within("moved bridges closed", context),
+      );
+    });
+
+    await t.test("a disconnected bridge relaunches in the new folder on the same Mac", async () => {
+      const before = starts.length;
+      await move({ 1: movedMacLocation }, "same Mac with a new working folder");
+      oldFolderRemoved = true;
+      assert.equal((await invokeTool(remoteList, movedMac.cwd, movedMac, primary)).isError, false);
+      assert.equal(starts.length, before, "a folder move alone must keep the bridge alive");
+      legacyBridge.disconnect();
+      await nextTick();
+      const result = await invokeTool(remoteList, movedMac.cwd, movedMac, primary);
+      assert.equal(result.isError, false, JSON.stringify(result.structuredOutput));
+      assert.equal(starts.length, before + 1);
+      assert.equal(starts.at(-1)?.cwd, movedMacLocation.folder);
+    });
+
     const replacementTarget = starts.at(-1);
     assert.ok(replacementTarget);
+    const beforeReplacement = remoteCloses.length;
 
     // Replacing SessionHarness with a new OpenHarness is observed cleanly without blocking.
     const replacementSessionFacet = defineFacet((h) => {
@@ -1538,7 +1731,7 @@ nodeTest(
       replacementTarget.exited,
       within("remote bridge closed on harness replacement", context),
     );
-    assert.deepEqual(remoteCloses, [legacyMac.id, remoteMac.id, legacyMac.id]);
+    assert.deepEqual(remoteCloses.slice(beforeReplacement), [legacyMac.id]);
     assert.equal(offeredCount(), MACUSE_TOOLS.length);
   },
 );

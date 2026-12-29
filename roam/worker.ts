@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pluginFile } from "@earendil-works/chord/plugins";
 import {
   BACKGROUND_CONTEXT,
@@ -38,9 +39,8 @@ import type { SessionOptions as MacuseSessionOptions } from "../lib/macuse-sessi
 import {
   type ConversationTarget,
   includeInheritedLocations,
-  probeHosts,
+  probeHost,
   targetMacPlatform,
-  type VerifiedHosts,
 } from "./execution-host.ts";
 import {
   effectiveDisabledTools,
@@ -163,7 +163,7 @@ export default defineFacet((host, facet) => {
     let disposed = false;
     const isDisposed = (): boolean => disposed;
     const isAborted = (ctx: Context): boolean => ctx.abortSignal?.aborted === true || isDisposed();
-    let verifiedHosts: VerifiedHosts = new Map();
+    let verifiedHosts = new Map<Location["machine"], string>();
     let localDefault = false;
     const targets = new Map<ConversationKey, ConversationTarget>();
 
@@ -190,13 +190,14 @@ export default defineFacet((host, facet) => {
           : { promptOnFirstUse: runtimeOptions.permissionPrompts }),
       };
       if (env !== undefined && env.id !== "node:local") {
-        if (!canStartProcess(env)) {
-          throw forbidden("Macuse needs work access to the target Mac.");
-        }
-        return new RemoteMacuseSession((handlers, ctx) => {
+        const targetId = env.id;
+        return new RemoteMacuseSession((handlers, ctx, currentEnv) => {
+          if (currentEnv?.id !== targetId || !canStartProcess(currentEnv)) {
+            throw forbidden("Macuse needs work access to the target Mac.");
+          }
           const source = readFileSync(pluginFile("remote-bridge.mjs"), "utf8");
           return processes.value.start(
-            env,
+            currentEnv,
             {
               argv: [
                 "node",
@@ -235,7 +236,11 @@ export default defineFacet((host, facet) => {
       const stopping = controller.stopConversation(key);
       targetStops.set(key, stopping);
       void stopping.then(
-        () => targetStops.delete(key),
+        () => {
+          if (targetStops.get(key) === stopping) {
+            targetStops.delete(key);
+          }
+        },
         () => undefined, // The next call in this conversation will surface a failed stop.
       );
     };
@@ -264,6 +269,7 @@ export default defineFacet((host, facet) => {
         let hasStopError = false;
         try {
           await controller.stopAll();
+          targetStops.clear();
         } catch (error) {
           stopError = error;
           hasStopError = true;
@@ -326,9 +332,8 @@ export default defineFacet((host, facet) => {
 
     const hasNativeTools = (baseExtension.tools?.length ?? 0) > 0;
     let hostCompatible = false;
-    const probeSettled = self.writable<boolean>(!hasNativeTools);
+    const hostReady = self.writable<boolean>(!hasNativeTools);
     let probeGeneration = 0;
-    let activeProbe: Promise<void> | undefined;
     const emptyExtension: Extension = { name: baseExtension.name, tools: [], sections: [] };
     const assertToolDispatchable = (name: string): void => {
       if (disposed) {
@@ -368,8 +373,8 @@ export default defineFacet((host, facet) => {
       ctx: Context,
     ): Promise<void> => {
       const key = conversationKey(conversationId);
-      await awaitConversationStop(key);
       await awaitPendingStop(true);
+      await awaitConversationStop(key);
       if (isDisposed() || env === undefined) {
         return;
       }
@@ -419,58 +424,73 @@ export default defineFacet((host, facet) => {
         return;
       }
       const generation = ++probeGeneration;
-      probeSettled.set(false);
       const current = () =>
         !isAborted(ctx) &&
         open === harness.value &&
         generation === probeGeneration &&
         open.locations.value === locations;
-      const effective = await includeInheritedLocations(open, locations, targets, ctx);
+      const bindings = new Map(targets);
+      const effective = await includeInheritedLocations(open, locations, bindings, ctx);
       if (!current()) {
         return;
       }
-      for (const [key, target] of targets) {
-        if (effective[key]?.machine !== target.location?.machine) {
+      for (const [key, target] of bindings) {
+        if (targets.get(key) === target && effective[key]?.machine !== target.location?.machine) {
           stopConversation(key);
         }
       }
-      const previous = verifiedHosts;
-      const machines = new Set(Object.values(effective).map(({ machine }) => machine));
-      const verified = new Map([...previous].filter(([machine]) => machines.has(machine)));
+      const machines = new Map(
+        Object.values(effective).map((location) => [location.machine, location]),
+      );
+      // A conversation can bind an inherited location while the snapshot above is resolving.
+      for (const [key, target] of targets) {
+        if (target.location !== undefined && bindings.get(key) !== target) {
+          machines.set(target.location.machine, target.location);
+        }
+      }
+      const verified = new Map([...verifiedHosts].filter(([machine]) => machines.has(machine)));
       verifiedHosts = verified;
       localDefault = machines.size === 0 && isNativeMacosArm64();
-      const result = await probeHosts(open, effective, previous, ctx, (machine, id) => {
-        if (!current()) {
-          return;
+      let firstProbes = machines.size;
+      const publishCompatibility = (initialComplete: boolean) => {
+        const compatible = verified.size > 0 || localDefault || hasLocalTarget();
+        if (hostCompatible !== compatible || initialComplete) {
+          hostCompatible = compatible;
+          publishWanted();
         }
-        if (id === undefined) {
-          verified.delete(machine);
-        } else {
-          verified.set(machine, id);
-        }
-        for (const [key, target] of targets) {
-          if (target.location?.machine === machine && target.envId !== id) {
-            stopConversation(key);
+        hostReady.set(compatible || firstProbes === 0);
+      };
+      publishCompatibility(firstProbes === 0);
+      await Promise.allSettled(
+        [...machines].map(async ([machine, location]) => {
+          let first = true;
+          for (let backoff = 500; current(); backoff = Math.min(backoff * 2, 30_000)) {
+            const { id, retry } = await probeHost(open, location, verified.get(machine), ctx);
+            if (!current()) {
+              return;
+            }
+            if (id === undefined) {
+              verified.delete(machine);
+            } else {
+              verified.set(machine, id);
+            }
+            for (const [key, target] of targets) {
+              if (target.location?.machine === machine && target.envId !== id) {
+                stopConversation(key);
+              }
+            }
+            if (first) {
+              firstProbes -= 1;
+            }
+            publishCompatibility(first && firstProbes === 0);
+            first = false;
+            if (!retry) {
+              return;
+            }
+            await delay(backoff, undefined, { signal: ctx.abortSignal, ref: false });
           }
-        }
-      });
-      if (!current()) {
-        return;
-      }
-      verifiedHosts = result;
-      hostCompatible = result.size > 0 || localDefault || hasLocalTarget();
-      probeSettled.set(true);
-      publishWanted();
-    };
-
-    const runHostProbe = (
-      open: OpenHarness,
-      locations: Readonly<Record<string, Location>>,
-      ctx: Context,
-    ): Promise<void> => {
-      const probe = syncHostCompatibility(open, locations, ctx).catch(() => undefined);
-      activeProbe = probe;
-      return probe;
+        }),
+      );
     };
 
     const watchHarnessLocations = async (open: OpenHarness, signal: AbortSignal): Promise<void> => {
@@ -479,7 +499,7 @@ export default defineFacet((host, facet) => {
         const current = open.locations.value;
         const probeAbort = new AbortController();
         const probeCtx = withAbortSignal(AbortSignal.any([signal, probeAbort.signal]), ctx);
-        const probe = runHostProbe(open, current, probeCtx);
+        const probe = syncHostCompatibility(open, current, probeCtx);
         const changed = until(open.locations, (next) => next !== current, ctx);
         try {
           await Promise.race([probe, changed]);
@@ -514,8 +534,7 @@ export default defineFacet((host, facet) => {
       if (open === undefined) {
         if (!disposed) {
           probeGeneration += 1;
-          activeProbe = undefined;
-          probeSettled.set(false);
+          hostReady.set(false);
           installed.set([emptyExtension]);
           publishWanted();
           queueStop();
@@ -524,7 +543,7 @@ export default defineFacet((host, facet) => {
       }
       const watchController = new AbortController();
       locationWatchAbort = watchController;
-      probeSettled.set(false);
+      hostReady.set(false);
       installed.set([emptyExtension]);
       watchHarnessLocations(open, watchController.signal).catch(() => undefined);
     });
@@ -574,23 +593,19 @@ export default defineFacet((host, facet) => {
             if (open === undefined) {
               continue;
             }
-            if (!probeSettled.value) {
-              if (activeProbe === undefined) {
-                runHostProbe(open, open.locations.value, ctx).catch(() => undefined);
-              }
-              await until(probeSettled, (settled) => settled, ctx);
+            if (!hostReady.value) {
+              await until(hostReady, (ready) => ready, ctx);
             }
             const settledTarget = wanted.value[0];
             await until(
               plugins,
-              (value) =>
-                probeSettled.value && value.get(configured.name)?.value === wanted.value[0],
+              (value) => hostReady.value && value.get(configured.name)?.value === wanted.value[0],
               ctx,
             );
             await awaitPendingStop(true);
             if (
               harness.value === open &&
-              probeSettled.value &&
+              hostReady.value &&
               plugins.value.get(configured.name)?.value === wanted.value[0] &&
               settledTarget === wanted.value[0]
             ) {

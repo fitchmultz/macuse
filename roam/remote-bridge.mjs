@@ -89,6 +89,15 @@ async function requestCode(id, call, host, signal) {
   }
 }
 
+/** @param {Call} call @param {Record<string, unknown>} params */
+function answerCode(call, { error, value }) {
+  if (object(error) && typeof error.code === "string" && typeof error.message === "string") {
+    call.code?.reject(Object.assign(new Error(error.message), { code: error.code }));
+  } else {
+    call.code?.resolve(typeof value === "string" ? value : undefined);
+  }
+}
+
 /**
  * @param {MacuseSessionLike} session
  * @param {number} id
@@ -149,7 +158,7 @@ async function serve(session) {
         if (frame.method === "cancel") {
           cancel(call);
         } else if (frame.method === "code/answer") {
-          call.code?.resolve(typeof params.value === "string" ? params.value : undefined);
+          answerCode(call, params);
         }
       }
     }
