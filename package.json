@@ -104,6 +104,7 @@
     "@types/write-file-atomic": "4.0.3",
     "esbuild": "0.28.2",
     "github-slugger": "2.0.0",
+    "happy-dom": "21.0.4",
     "mdast-util-from-markdown": "2.1.0",
     "mdast-util-to-string": "4.0.0",
     "oxfmt": "0.84.0",

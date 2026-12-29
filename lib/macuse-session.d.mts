@@ -63,6 +63,8 @@ export type SessionNativeClient = {
 export type SessionOptions = {
   cwd?: string | undefined;
   nativeClient?: SessionNativeClient;
+  idleTimeoutMs?: number | undefined;
+  promptOnFirstUse?: boolean | undefined;
 };
 
 export class MacuseSession {
