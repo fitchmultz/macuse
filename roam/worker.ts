@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { pluginFile } from "@earendil-works/chord/plugins";
@@ -14,7 +14,8 @@ import {
 } from "@earendil-works/pi-roam/v1";
 import type { Location } from "@earendil-works/pi-roam/v1/harness";
 import * as roamWorker from "@earendil-works/pi-roam/v1/worker";
-import type { Extension } from "@earendil-works/pi-roam/v1/worker";
+import type { ExecutionEnv, Extension } from "@earendil-works/pi-roam/v1/worker";
+import { MachineProcesses } from "@earendil-works/pi-roam/v1/worker/environments";
 import {
   againWhen,
   HarnessPlugins,
@@ -23,9 +24,19 @@ import {
   thingHarness,
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import { createMacuseDurableHostWithPrimitives } from "../lib/durable/core.mjs";
-import type { MacuseDurableOptions, MacuseSessionLike } from "../lib/durable/types.d.mts";
-import { isLocalExecutionEnv } from "../lib/host-locality.mjs";
+import type {
+  DurableExecutionEnv,
+  MacuseDurableOptions,
+  MacuseSessionLike,
+} from "../lib/durable/types.d.mts";
+import { isNativeMacosArm64 } from "../lib/host-locality.mjs";
 import type { SessionOptions as MacuseSessionOptions } from "../lib/macuse-session.d.mts";
+import {
+  machinesChanged,
+  probeHosts,
+  targetMacPlatform,
+  type VerifiedHosts,
+} from "./execution-host.ts";
 import {
   effectiveDisabledTools,
   MacuseSettingsKind,
@@ -35,6 +46,7 @@ import {
 } from "./settings-contract.ts";
 import { contributeSkills } from "./own.ts";
 import { macusePlugin } from "./plugin.ts";
+import { RemoteMacuseSession } from "./remote-session.ts";
 import { roamCodeRequester } from "./verification-code.ts";
 
 type DurableSessionOptions = Parameters<NonNullable<MacuseDurableOptions["createSession"]>>[0];
@@ -59,10 +71,6 @@ function hasSessionConstructor(loaded: unknown): loaded is { MacuseSession: Sess
     prototype !== null &&
     "callTool" in prototype &&
     typeof prototype.callTool === "function" &&
-    "reset" in prototype &&
-    typeof prototype.reset === "function" &&
-    "status" in prototype &&
-    typeof prototype.status === "function" &&
     "stop" in prototype &&
     typeof prototype.stop === "function"
   );
@@ -127,52 +135,9 @@ function toError(value: unknown): Error {
   return value instanceof Error ? value : new Error(String(value));
 }
 
-function uniqueLocationsByMachine(locations: Readonly<Record<string, Location>>): Location[] {
-  const unique = new Map<string, Location>();
-  for (const location of Object.values(locations)) {
-    if (!unique.has(location.machine)) {
-      unique.set(location.machine, location);
-    }
-  }
-  return [...unique.values()];
-}
-
-type HostProbeResult = {
-  readonly compatible: boolean;
-  readonly verifiedMachine: string | undefined;
-};
-
-async function probeHostCompatibility(
-  open: OpenHarness,
-  locations: Readonly<Record<string, Location>>,
-  currentVerifiedMachine: string | undefined,
-  ctx: Context,
-): Promise<HostProbeResult> {
-  const targets = uniqueLocationsByMachine(locations);
-  if (targets.length === 0) {
-    return { compatible: true, verifiedMachine: undefined };
-  }
-  let preservedMachine: string | undefined;
-  for (const location of targets) {
-    const env = await open.env(location, ctx).catch(() => undefined);
-    if (ctx.abortSignal?.aborted === true) {
-      return { compatible: false, verifiedMachine: undefined };
-    }
-    if (env === undefined) {
-      // Only preserve prior compatibility on a transient lookup failure for the same currently
-      // verified local Mac; switching machines or replacing the harness requires fresh verification.
-      if (currentVerifiedMachine !== undefined && location.machine === currentVerifiedMachine) {
-        preservedMachine = currentVerifiedMachine;
-      }
-      continue;
-    }
-    if (isLocalExecutionEnv(env)) {
-      return { compatible: true, verifiedMachine: location.machine };
-    }
-  }
-  return preservedMachine !== undefined
-    ? { compatible: true, verifiedMachine: preservedMachine }
-    : { compatible: false, verifiedMachine: undefined };
+function canStartProcess(env: DurableExecutionEnv): env is ExecutionEnv & DurableExecutionEnv {
+  // MachineProcesses authorizes the full environment by identity, not by its fields.
+  return "exec" in env && typeof env.exec === "function";
 }
 
 function settingsKey(value: MacuseSettingsState[keyof MacuseSettingsState]): string {
@@ -185,27 +150,60 @@ function settingsKey(value: MacuseSettingsState[keyof MacuseSettingsState]): str
 export default defineFacet((host, facet) => {
   const roamSkillAvailable = contributeSkills(facet);
   contribute(host, macusePlugin.id("agent"), (self) => {
+    const processes = self.registry(MachineProcesses);
     let Session: SessionConstructor | undefined;
     let runtimeOptions: RuntimeOptions = { idleTimeoutMs: null, permissionPrompts: null };
     let allowedTools: ReadonlySet<string> | undefined;
     let disposed = false;
     const isDisposed = (): boolean => disposed;
     const isAborted = (ctx: Context): boolean => ctx.abortSignal?.aborted === true || isDisposed();
+    let verifiedHosts: VerifiedHosts = new Map();
+    let localDefault = false;
 
-    function createMacuseSession(options: DurableSessionOptions): MacuseSessionLike {
+    function supportsEnvironment(env: DurableExecutionEnv): boolean {
+      return (
+        targetMacPlatform(env) !== false &&
+        ((localDefault && env.id === "node:local") || [...verifiedHosts.values()].includes(env.id))
+      );
+    }
+
+    function createMacuseSession({ cwd, env }: DurableSessionOptions): MacuseSessionLike {
       if (disposed) {
         throw forbidden("Macuse is no longer active in this session.");
       }
-      Session ??= loadSessionConstructor();
-      return new Session({
-        ...options,
+      const settings = {
         ...(runtimeOptions.idleTimeoutMs === null
           ? {}
           : { idleTimeoutMs: runtimeOptions.idleTimeoutMs }),
         ...(runtimeOptions.permissionPrompts === null
           ? {}
           : { promptOnFirstUse: runtimeOptions.permissionPrompts }),
-      });
+      };
+      if (env !== undefined && env.id !== "node:local") {
+        if (!canStartProcess(env)) {
+          throw forbidden("Macuse needs work access to the target Mac.");
+        }
+        return new RemoteMacuseSession((handlers, ctx) => {
+          const source = readFileSync(pluginFile("remote-bridge.mjs"), "utf8");
+          return processes.value.start(
+            env,
+            {
+              argv: [
+                "node",
+                "--input-type=module",
+                "--eval",
+                source,
+                "--",
+                JSON.stringify(settings),
+              ],
+              ...handlers,
+            },
+            ctx,
+          );
+        });
+      }
+      Session ??= loadSessionConstructor();
+      return new Session({ cwd, ...settings });
     }
 
     const { extension: baseExtension, controller } = createMacuseDurableHostWithPrimitives(
@@ -215,6 +213,7 @@ export default defineFacet((host, facet) => {
         host: "roam",
         roamSkillAvailable,
         requireLocalEnv: true,
+        supportsEnvironment,
         requestCode: roamCodeRequester(roamWorker),
         createSession: (options) => createMacuseSession(options),
       },
@@ -295,7 +294,6 @@ export default defineFacet((host, facet) => {
     const hasNativeTools = (baseExtension.tools?.length ?? 0) > 0;
     let hostCompatible = false;
     const probeSettled = self.writable<boolean>(!hasNativeTools);
-    let currentVerifiedMachine: string | undefined;
     let probeGeneration = 0;
     let activeProbe: Promise<void> | undefined;
     const emptyExtension: Extension = { name: baseExtension.name, tools: [], sections: [] };
@@ -338,16 +336,9 @@ export default defineFacet((host, facet) => {
       if (isAborted(ctx) || !hasNativeTools || open !== harness.value) {
         return;
       }
-      const targets = uniqueLocationsByMachine(locations);
-      if (
-        currentVerifiedMachine !== undefined &&
-        targets.some((location) => location.machine !== currentVerifiedMachine)
-      ) {
-        currentVerifiedMachine = undefined;
-      }
       const generation = ++probeGeneration;
       probeSettled.set(false);
-      const result = await probeHostCompatibility(open, locations, currentVerifiedMachine, ctx);
+      const result = await probeHosts(open, locations, verifiedHosts, ctx);
       if (
         isAborted(ctx) ||
         open !== harness.value ||
@@ -356,12 +347,14 @@ export default defineFacet((host, facet) => {
       ) {
         return;
       }
-      currentVerifiedMachine = result.verifiedMachine;
-      hostCompatible = result.compatible;
-      probeSettled.set(true);
-      if (!hostCompatible) {
+      // An unchanged location may still have a new environment identity after reconnection.
+      if ([...verifiedHosts].some(([machine, id]) => result.get(machine) !== id)) {
         queueStop();
       }
+      verifiedHosts = result;
+      localDefault = Object.keys(locations).length === 0 && isNativeMacosArm64();
+      hostCompatible = result.size > 0 || localDefault;
+      probeSettled.set(true);
       publishWanted();
     };
 
@@ -375,14 +368,28 @@ export default defineFacet((host, facet) => {
       return probe;
     };
 
-    const watchHarnessLocations = async (open: OpenHarness, ctx: Context): Promise<void> => {
+    const watchHarnessLocations = async (open: OpenHarness, signal: AbortSignal): Promise<void> => {
+      const ctx = withAbortSignal(signal, BACKGROUND_CONTEXT);
+      let previous: Readonly<Record<string, Location>> | undefined;
       while (!isAborted(ctx)) {
         const current = open.locations.value;
-        const probe = runHostProbe(open, current, ctx);
+        if (previous !== undefined && machinesChanged(previous, current)) {
+          queueStop();
+          const targets = new Set(Object.values(current).map(({ machine }) => String(machine)));
+          verifiedHosts = new Map([...verifiedHosts].filter(([machine]) => targets.has(machine)));
+        }
+        previous = current;
+        const probeAbort = new AbortController();
+        const probeCtx = withAbortSignal(AbortSignal.any([signal, probeAbort.signal]), ctx);
+        const probe = runHostProbe(open, current, probeCtx);
         const changed = until(open.locations, (next) => next !== current, ctx);
-        await Promise.race([probe, changed]);
-        if (open.locations.value === current && !isAborted(ctx)) {
-          await changed;
+        try {
+          await Promise.race([probe, changed]);
+          if (open.locations.value === current && !isAborted(ctx)) {
+            await changed;
+          }
+        } finally {
+          probeAbort.abort();
         }
       }
     };
@@ -400,8 +407,12 @@ export default defineFacet((host, facet) => {
     });
 
     self.on(harness, ({ value: open }) => {
+      if (locationWatchAbort !== undefined) {
+        queueStop();
+      }
       stopLocationWatch();
-      currentVerifiedMachine = undefined;
+      verifiedHosts = new Map();
+      localDefault = false;
       if (!hasNativeTools) {
         return;
       }
@@ -419,10 +430,9 @@ export default defineFacet((host, facet) => {
       }
       const watchController = new AbortController();
       locationWatchAbort = watchController;
-      const watchCtx = withAbortSignal(watchController.signal, BACKGROUND_CONTEXT);
       probeSettled.set(false);
       installed.set([emptyExtension]);
-      watchHarnessLocations(open, watchCtx).catch(() => undefined);
+      watchHarnessLocations(open, watchController.signal).catch(() => undefined);
     });
 
     thingHarness(self, MacuseSettingsKind, (held) => {

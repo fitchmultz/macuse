@@ -17,6 +17,7 @@ export const SNAPSHOT_RETENTION_LIMIT: 64;
 export function addBoundedSnapshot(snapshots: Set<string>, id: string): void;
 export function extractMintedSnapshotIds(result: unknown): string[];
 export function extractSnapshotIds(args: unknown): string[];
+export function hasHostHandles(args: unknown): boolean;
 export function compactHostProvenance(
   runtime: { hostId: string; runtimeId: string },
   toolCallId: string,

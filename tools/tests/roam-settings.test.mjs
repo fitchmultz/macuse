@@ -20,9 +20,11 @@ import { AgentTools } from "@earendil-works/pi-roam/v1/harness";
 import { Machine } from "@earendil-works/pi-roam/v1/environments";
 import { makeThing, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
 import {
+  builtInPlugin,
   ids,
   owner,
   person,
+  pluginFacet,
   PolicySnapshots,
   TEST_MODEL_PROVIDER,
   testHarness,
@@ -30,13 +32,13 @@ import {
   within,
 } from "@earendil-works/pi-roam/v1/testing";
 import { createRegistry, Harness, NodeExecutionEnv } from "@earendil-works/pi-roam/v1/worker";
+import { MachineProcesses } from "@earendil-works/pi-roam/v1/worker/environments";
 import {
   HarnessPlugins,
   HeldThings,
   SessionHarness,
   ThingHarnessParts,
 } from "@earendil-works/pi-roam/v1/worker/harness";
-import workerFacet from "../../roam/worker.ts";
 import { isObject, isUnknownArray } from "../../lib/guards.mjs";
 import { tools as macuseTools } from "../../lib/tools.mjs";
 import {
@@ -59,6 +61,7 @@ import {
 } from "../../roam/settings-contract.ts";
 
 const REPO_ROOT = realpathSync(join(import.meta.dirname, "../.."));
+const ENVIRONMENTS = builtInPlugin("environments");
 
 /**
  * @typedef {{
@@ -76,9 +79,10 @@ const REPO_ROOT = realpathSync(join(import.meta.dirname, "../.."));
  * Stage a self-contained copy of the Roam plugin with a spy MacuseSession module so worker tests
  * observe exact runtime options and lifecycle teardown without touching live macOS apps.
  * @param {string} spyKeyName
+ * @param {string} [root]
  */
-function stagePluginWithSpy(spyKeyName) {
-  const dir = mkdtempSync(join(tmpdir(), "macuse-roam-settings-"));
+function stagePluginWithSpy(spyKeyName, root = tmpdir()) {
+  const dir = mkdtempSync(join(root, "macuse-roam-settings-"));
   for (const part of ["package.json", "roam", "lib", "skills"]) {
     cpSync(join(REPO_ROOT, part), join(dir, part), { recursive: true });
   }
@@ -215,8 +219,13 @@ async function getOfferedTool(harness, toolName) {
 /**
  * @param {object} tool
  * @param {string} cwd
+ * @param {import("../../lib/durable/types.d.mts").DurableExecutionEnv} [env]
  */
-async function invokeTool(tool, cwd) {
+async function invokeTool(
+  tool,
+  cwd,
+  env = { id: "node:local", os: process.platform, arch: process.arch, cwd },
+) {
   /** @type {unknown} */
   const execute = Reflect.get(tool, "execute");
   assert.ok(isCallable(execute));
@@ -236,7 +245,7 @@ async function invokeTool(tool, cwd) {
     {},
     {
       conversationId: "conv-settings",
-      env: { id: "node:local", os: process.platform, arch: process.arch, cwd },
+      env,
       /** @param {unknown} _key @param {unknown} value */
       memo: async (_key, value) => value,
       /** @param {unknown} _doc @param {unknown} id */
@@ -509,7 +518,7 @@ nodeTest(
     t.after(() => server.close(context));
     const harness = await testHarness(
       server,
-      { plugins: [pluginRoot, TEST_MODEL_PROVIDER] },
+      { plugins: [pluginRoot, TEST_MODEL_PROVIDER, ENVIRONMENTS] },
       context,
     );
     t.after(() => harness.close(context));
@@ -724,7 +733,7 @@ nodeTest(
     t.after(() => server.close(context));
     const harness = await testHarness(
       server,
-      { plugins: [pluginRoot, TEST_MODEL_PROVIDER] },
+      { plugins: [pluginRoot, TEST_MODEL_PROVIDER, ENVIRONMENTS] },
       context,
     );
     t.after(() => harness.close(context));
@@ -815,7 +824,7 @@ nodeTest(
     t.after(() => server.close(context));
     const harness = await testHarness(
       server,
-      { plugins: [pluginRoot, TEST_MODEL_PROVIDER] },
+      { plugins: [pluginRoot, TEST_MODEL_PROVIDER, ENVIRONMENTS] },
       context,
     );
     t.after(() => harness.close(context));
@@ -954,7 +963,7 @@ nodeTest(
 );
 
 nodeTest(
-  "Roam worker omits advertised Macuse tools on incompatible execution hosts and restores them on local Apple Silicon",
+  "Roam worker routes Macuse to local and remote Apple Silicon and hides it on incompatible hosts",
   { skip: process.platform !== "darwin" || process.arch !== "arm64" },
   async (t) => {
     /** @type {import("@earendil-works/pi-roam/v1/harness").Location} */
@@ -972,12 +981,55 @@ nodeTest(
       machine: ids.thing("local-mac", Machine),
       folder: ids.folder("/workspace"),
     };
+    /** @type {import("@earendil-works/pi-roam/v1/harness").Location} */
+    const remoteMacLocation = {
+      machine: ids.thing("remote-mac", Machine),
+      folder: ids.folder("/workspace"),
+    };
+    /** @type {import("@earendil-works/pi-roam/v1/harness").Location} */
+    const legacyMacLocation = {
+      machine: ids.thing("legacy-remote-mac", Machine),
+      folder: ids.folder("/workspace"),
+    };
+    /** @type {import("@earendil-works/pi-roam/v1/harness").Location} */
+    const intelMacLocation = {
+      machine: ids.thing("intel-remote-mac", Machine),
+      folder: ids.folder("/workspace"),
+    };
     let failLocalEnvLookup = false;
+    let metadataProbes = 0;
+    let unameProbes = 0;
     const localEnv = new NodeExecutionEnv({ cwd: "/workspace" });
     const remoteEnv = Object.assign(new NodeExecutionEnv({ cwd: "/workspace" }), {
       id: "ssh:linux-box",
       os: "linux",
       arch: "x64",
+    });
+    const remoteMac = Object.assign(new NodeExecutionEnv({ cwd: "/workspace" }), {
+      id: "ssh:mac",
+      os: "darwin",
+      arch: "arm64",
+      async exec() {
+        metadataProbes += 1;
+        throw new Error("known architecture must not be probed");
+      },
+    });
+    const intelMac = Object.assign(new NodeExecutionEnv({ cwd: "/workspace" }), {
+      id: "ssh:intel",
+      os: "darwin",
+      arch: "x64",
+      exec: remoteMac.exec,
+    });
+    const legacyMac = Object.assign(new NodeExecutionEnv({ cwd: "/workspace" }), {
+      id: "ssh:legacy-mac",
+      /** @type {import("@earendil-works/pi-roam/v1/worker").ExecutionEnv["exec"]} */
+      async exec(command, options, ctx) {
+        unameProbes += 1;
+        assert.deepEqual(command, ["/usr/bin/uname", "-sm"]);
+        options?.onOutput?.("Darwin ", ctx, { stream: "stdout" });
+        options?.onOutput?.("arm64\n", ctx, { stream: "stdout" });
+        return { ok: true, value: { exitCode: 0 } };
+      },
     });
     const durable = await Harness.open(
       new MemoryStorage(),
@@ -993,18 +1045,30 @@ nodeTest(
 
     const spyKeyName = `macuse.roam.settings.host.${process.pid}.${Date.now()}`;
     Reflect.set(globalThis, Symbol.for(spyKeyName), createSessionSpy());
-    const pluginRoot = stagePluginWithSpy(spyKeyName);
+    const root = mkdtempSync(join(tmpdir(), "macuse-roam-worker-"));
     t.after(() => {
       Reflect.deleteProperty(globalThis, Symbol.for(spyKeyName));
-      rmSync(pluginRoot, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
     });
+    const pluginRoot = stagePluginWithSpy(spyKeyName, root);
 
     const server = await testServer({ plugins: [pluginRoot, TEST_MODEL_PROVIDER] }, context);
     t.after(() => server.close(context));
     const seed = await seededSettings(server);
+    const by = await owner(server, context);
+    await server.host.root(
+      async (ctx) => {
+        const ref = await ctx.get(MacuseSettingsKind.contract, seed);
+        const edit = withTicks(ref, "edit");
+        assert.ok(edit);
+        await edit.configure({ idleTimeoutMs: 42_000, permissionPrompts: false }, ctx);
+      },
+      context,
+      { principal: by },
+    );
     const heldHarness = await testHarness(
       server,
-      { plugins: [pluginRoot, TEST_MODEL_PROVIDER] },
+      { plugins: [pluginRoot, TEST_MODEL_PROVIDER, ENVIRONMENTS] },
       context,
     );
     t.after(() => heldHarness.close(context));
@@ -1024,6 +1088,7 @@ nodeTest(
     );
     const sessionObjects = openBeforeReload?.objects;
     assert.ok(sessionObjects !== undefined);
+    const worker = await pluginFacet(join(pluginRoot, "roam"), "worker", context, { root });
     const harness = await testHarness(server, { plugins: [TEST_MODEL_PROVIDER] }, context);
     t.after(() => harness.close(context));
 
@@ -1057,8 +1122,16 @@ nodeTest(
           ),
       });
       h.serve(SessionHarness, { compose: (table) => table[0]?.value });
+      h.serve(MachineProcesses, {
+        compose: (table) => table[0]?.value ?? { start: async () => assert.fail("no machine") },
+      });
     });
 
+    /** @type {{ id: string; argv: readonly string[] }[]} */
+    const starts = [];
+    const firstClosed = Promise.withResolvers();
+    const secondClosed = Promise.withResolvers();
+    let remoteCloses = 0;
     const openSessionFacet = defineFacet((h) => {
       contribute(h, "test.harness", (self) => {
         /** @type {Record<string, import("@earendil-works/pi-roam/v1/harness").Location>} */
@@ -1091,6 +1164,15 @@ nodeTest(
             if (location.machine === unverifiedLocation.machine) {
               return;
             }
+            if (location.machine === remoteMacLocation.machine) {
+              return remoteMac;
+            }
+            if (location.machine === legacyMacLocation.machine) {
+              return legacyMac;
+            }
+            if (location.machine === intelMacLocation.machine) {
+              return intelMac;
+            }
             remoteProbeStarted.resolve();
             if (remoteProbeGate !== undefined) {
               await remoteProbeGate.promise;
@@ -1103,16 +1185,55 @@ nodeTest(
           },
         };
         self.contribute(SessionHarness, fakeOpen);
+        self.contribute(MachineProcesses, {
+          async start(env, options) {
+            starts.push({ id: env.id, argv: options.argv });
+            const exited = Promise.withResolvers();
+            const close = () => {
+              remoteCloses += 1;
+              (remoteCloses === 1 ? firstClosed : secondClosed).resolve(undefined);
+              exited.resolve(0);
+            };
+            /** @param {unknown} frame */
+            const emit = (frame) => options.onStdout(Buffer.from(`${JSON.stringify(frame)}\n`));
+            emit({ jsonrpc: "2.0", method: "ready" });
+            return {
+              exited: exited.promise,
+              closeStdin: close,
+              close,
+              write(data) {
+                const request = /** @type {unknown} */ (JSON.parse(Buffer.from(data).toString()));
+                assert.ok(isObject(request) && isObject(request.params));
+                assert.equal(request.params.cwd, "/workspace");
+                const tool = request.params.tool;
+                emit({
+                  jsonrpc: "2.0",
+                  id: request.id,
+                  result: {
+                    content: [{ type: "text", text: `on ${env.id}` }],
+                    isError: false,
+                    details: { macuse: { tool } },
+                    structuredContent: {
+                      tool,
+                      isError: false,
+                      dispatched: true,
+                      outcome: null,
+                      error: null,
+                      steps: [],
+                      completedCount: null,
+                      totalCount: null,
+                      savedImage: null,
+                    },
+                  },
+                });
+              },
+            };
+          },
+        });
       });
     });
 
-    await harness.host.reload(
-      [
-        { name: "pi.harness", facet: stubHarness },
-        { name: "fitchmultz.macuse", facet: workerFacet },
-      ],
-      context,
-    );
+    await harness.host.reload([{ name: "pi.harness", facet: stubHarness }, worker], context);
     const plugins = await harness.host.registry(HarnessPlugins, context);
     const offeredCount = () =>
       plugins.value.get("fitchmultz.macuse.agent")?.value.tools?.length ?? 0;
@@ -1127,7 +1248,7 @@ nodeTest(
       [
         { name: "pi.harness", facet: stubHarness },
         { name: "test.session", facet: openSessionFacet },
-        { name: "fitchmultz.macuse", facet: workerFacet },
+        worker,
       ],
       context,
     );
@@ -1199,7 +1320,44 @@ nodeTest(
       /available only when the session runs on an Apple Silicon Mac/u,
     );
 
-    // 5. Replacing SessionHarness with a new OpenHarness is observed cleanly without blocking.
+    // A remote Mac gets all tools and the settings from the real Macuse thing.
+    setLocations({ main: remoteMacLocation });
+    await waitForOfferedTools(
+      harness,
+      (names) => names.length === MACUSE_TOOLS.length,
+      "remote Mac",
+    );
+    const remoteList = await getOfferedTool(harness, "macuse_list");
+    const remoteResult = await invokeTool(remoteList, remoteMac.cwd, remoteMac);
+    assert.equal(remoteResult.isError, false, JSON.stringify(remoteResult.structuredOutput));
+    assert.deepEqual(remoteResult.output, [{ type: "text", text: "on ssh:mac" }]);
+    const started = starts[0];
+    assert.ok(started);
+    assert.equal(started.id, remoteMac.id);
+    assert.equal(started.argv[0], "node");
+    assert.equal(started.argv.at(-1), '{"idleTimeoutMs":42000,"promptOnFirstUse":false}');
+    assert.equal(metadataProbes, 0);
+
+    // Switching away disconnects the old remote bridge; Intel never gets tools or a probe.
+    setLocations({ main: intelMacLocation });
+    await waitForOfferedTools(harness, (names) => names.length === 0, "Intel Mac is incompatible");
+    await awaitWithContext(firstClosed.promise, within("remote bridge closed on switch", context));
+    assert.equal(remoteCloses, 1);
+    assert.equal(metadataProbes, 0);
+
+    // Official Roam 1.12 environments omit os/arch; uname still recognizes a remote Mac.
+    setLocations({ main: legacyMacLocation });
+    await waitForOfferedTools(
+      harness,
+      (names) => names.length === MACUSE_TOOLS.length,
+      "legacy remote Mac",
+    );
+    assert.equal(unameProbes, 1);
+    const legacyResult = await invokeTool(remoteList, legacyMac.cwd, legacyMac);
+    assert.equal(legacyResult.isError, false);
+    assert.deepEqual(legacyResult.output, [{ type: "text", text: "on ssh:legacy-mac" }]);
+
+    // Replacing SessionHarness with a new OpenHarness is observed cleanly without blocking.
     const replacementSessionFacet = defineFacet((h) => {
       contribute(h, "test.harness.replacement", (self) => {
         /** @type {Record<string, import("@earendil-works/pi-roam/v1/harness").Location>} */
@@ -1232,7 +1390,7 @@ nodeTest(
       [
         { name: "pi.harness", facet: stubHarness },
         { name: "test.session", facet: replacementSessionFacet },
-        { name: "fitchmultz.macuse", facet: workerFacet },
+        worker,
       ],
       context,
     );
@@ -1242,6 +1400,11 @@ nodeTest(
         (map.get("fitchmultz.macuse.agent")?.value.tools?.length ?? 0) === MACUSE_TOOLS.length,
       within("Macuse restored on replacement SessionHarness", context),
     );
+    await awaitWithContext(
+      secondClosed.promise,
+      within("remote bridge closed on harness replacement", context),
+    );
+    assert.equal(remoteCloses, 2);
     assert.equal(offeredCount(), MACUSE_TOOLS.length);
   },
 );

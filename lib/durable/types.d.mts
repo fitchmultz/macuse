@@ -221,12 +221,7 @@ export type MacuseDurablePrimitives<
   };
 };
 
-export type MacuseSessionLike = {
-  readonly callTool: MacuseSession["callTool"];
-  readonly reset: MacuseSession["reset"];
-  readonly status: MacuseSession["status"];
-  readonly stop: MacuseSession["stop"];
-};
+export type MacuseSessionLike = Pick<MacuseSession, "callTool" | "stop">;
 
 export type MacuseDurableOptions = {
   readonly name?: string | undefined;
@@ -237,9 +232,12 @@ export type MacuseDurableOptions = {
   readonly hostId?: string | undefined;
   readonly platform?: string | undefined;
   readonly arch?: string | undefined;
+  /** Hosts that can start remote sessions may allow the execution environments they verified. */
+  readonly supportsEnvironment?: ((env: DurableExecutionEnv) => boolean) | undefined;
   readonly createSession?:
     | ((options: {
         readonly cwd?: string | undefined;
+        readonly env?: DurableExecutionEnv | undefined;
       }) => MacuseSessionLike | Promise<MacuseSessionLike>)
     | undefined;
   readonly requestCode?:

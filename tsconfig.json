@@ -29,6 +29,7 @@
     "browser/**/*.js",
     "extensions/**/*.ts",
     "lib/**/*.mjs",
+    "roam/**/*.mjs",
     "roam/**/*.ts",
     "roam/**/*.tsx",
     "tools/**/*.mjs",

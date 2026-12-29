@@ -312,12 +312,6 @@ function createFakeSession(handler) {
       }
       return makeSessionResult(tool);
     },
-    async reset() {
-      return makeSessionResult("macuse_reset", { cleared: 0, restarted: false });
-    },
-    status() {
-      return { native: { running: false, activeRequests: 0 } };
-    },
     async stop() {
       stops += 1;
     },
@@ -1011,6 +1005,69 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "Roam retargets concurrent discovery and refuses stale Mac handles during the move",
+  async (t) => {
+    const store = createMockDurableStore();
+    const first = createFakeSession((tool) =>
+      makeSessionResult(tool, { windows: [{ windowId: 42 }] }),
+    );
+    const second = createFakeSession();
+    const stopStarted = Promise.withResolvers();
+    const releaseStop = Promise.withResolvers();
+    const { extension, controller } = createMacuseDurableHostWithPrimitives(
+      createMockPrimitives(),
+      {
+        host: "roam",
+        platform: "darwin",
+        arch: "arm64",
+        hostId: "hub",
+        supportsEnvironment: (env) => env.id === "node:local" || env.id === "ssh:mac",
+        createSession: ({ env }) =>
+          env?.id === "ssh:mac"
+            ? second.session
+            : {
+                callTool: first.session.callTool,
+                async stop() {
+                  stopStarted.resolve(undefined);
+                  await releaseStop.promise;
+                  await first.session.stop();
+                },
+              },
+      },
+    );
+    t.after(async () => {
+      releaseStop.resolve(undefined);
+      await controller.stopAll();
+    });
+    const list = requireTool(extension, "macuse_list");
+    const act = requireTool(extension, "macuse_act");
+    const local = store.createApi({ conversationId: 1, env: { id: "node:local", cwd: "/tmp" } });
+    const remote = store.createApi({
+      conversationId: 1,
+      env: { id: "ssh:mac", cwd: "/Users/remote/work" },
+    });
+    assert.equal((await list.execute({}, local, {})).isError, false);
+
+    // Register both fresh calls before the handoff starts. They must both outlive the old Mac's stop.
+    const listA = list.execute({}, remote, {});
+    const listB = list.execute({}, remote, {});
+    const stale = act.execute({ windowId: 42, action: { type: "press" } }, remote, {});
+    await stopStarted.promise;
+    assert.equal(second.getCallCount(), 0);
+    releaseStop.resolve(undefined);
+    for (const pending of [listA, listB]) {
+      const result = await pending;
+      assert.equal(result.isError, false);
+      assert.equal(result.details?.macuse.hostId, "ssh:mac");
+    }
+    assertNotDispatched(await stale, "wrong_host");
+    assert.equal(first.getStopCount(), 1);
+    assert.equal(first.getCallCount(), 1);
+    assert.equal(second.getCallCount(), 2);
+  },
+);
+
 for (const hostId of ["mac-a", "mac-b"]) {
   const code = hostId === "mac-a" ? "stale_snapshot" : "wrong_host";
   nodeTest(
@@ -1640,12 +1697,6 @@ nodeTest("stopConversation awaits an in-flight teardown without store context", 
   const session = {
     async callTool(tool) {
       return makeSessionResult(tool);
-    },
-    async reset() {
-      return makeSessionResult("macuse_reset", { cleared: 0, restarted: false });
-    },
-    status() {
-      return { native: { running: false, activeRequests: 0 } };
     },
     async stop() {
       stops += 1;

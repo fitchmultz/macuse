@@ -1654,6 +1654,7 @@ async function verifyWorkerTeardown(modules, root, evaluate, built, plugin) {
   const piV1 = await load(join(root, "src/api/v1/index.js"));
   const piHarnessCommon = await load(join(root, "plugins/harness/contract.js"));
   const piWorker = await load(join(root, "src/api/v1/worker.js"));
+  const piEnvironments = await load(join(root, "plugins/environments/contract.worker.js"));
   const piHarness = await load(join(root, "plugins/harness/contract.worker.js"));
   const { PluginSkills } = await load(join(root, "plugins/prompt/contract.js"));
   const { createHost } = chord;
@@ -1743,6 +1744,7 @@ export class MacuseSession {
       "@earendil-works/pi-roam/v1": piV1,
       "@earendil-works/pi-roam/v1/harness": piHarnessCommon,
       "@earendil-works/pi-roam/v1/worker": piWorker,
+      "@earendil-works/pi-roam/v1/worker/environments": piEnvironments,
       "@earendil-works/pi-roam/v1/worker/harness": piHarness,
     };
     const evaluateWorker = () => record(evaluate(built, { plugin: stagedPlugin, hostPackages }));
@@ -1770,6 +1772,9 @@ export class MacuseSession {
           h.serve(SessionHarness, {
             /** @param {unknown[]} table */
             compose: (table) => (table.length === 0 ? undefined : record(table[0]).value),
+          });
+          h.serve(piEnvironments.MachineProcesses, {
+            compose: () => ({ start: () => assert.fail("local Macuse must not start a bridge") }),
           });
           contribute(
             h,
@@ -2004,6 +2009,8 @@ nodeTest("Roam contributes only the Macuse skill before and during a session", a
     "@earendil-works/pi-roam/v1/prompt": { PluginSkills },
     "@earendil-works/pi-roam/v1/server": await import("@earendil-works/pi-roam/v1/server"),
     "@earendil-works/pi-roam/v1/worker": roamWorker,
+    "@earendil-works/pi-roam/v1/worker/environments":
+      await import("@earendil-works/pi-roam/v1/worker/environments"),
     "@earendil-works/pi-roam/v1/worker/harness":
       await import("@earendil-works/pi-roam/v1/worker/harness"),
   };
