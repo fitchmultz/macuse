@@ -999,6 +999,18 @@ nodeTest(
     let failLocalEnvLookup = false;
     let metadataProbes = 0;
     let unameProbes = 0;
+    /** @typedef {{ started: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> }} ProbeGate */
+    /** @type {ProbeGate | undefined} */
+    let remoteMacProbe;
+    /** @type {ProbeGate | undefined} */
+    let legacyMacProbe;
+    /** @param {ProbeGate | undefined} gate @param {import("@earendil-works/pi-roam/v1").Context} ctx */
+    const waitOnProbe = async (gate, ctx) => {
+      if (gate !== undefined) {
+        gate.started.resolve();
+        await awaitWithContext(gate.release.promise, ctx);
+      }
+    };
     const localEnv = new NodeExecutionEnv({ cwd: "/workspace" });
     const remoteEnv = Object.assign(new NodeExecutionEnv({ cwd: "/workspace" }), {
       id: "ssh:linux-box",
@@ -1026,6 +1038,7 @@ nodeTest(
       async exec(command, options, ctx) {
         unameProbes += 1;
         assert.deepEqual(command, ["/usr/bin/uname", "-sm"]);
+        await waitOnProbe(legacyMacProbe, ctx);
         options?.onOutput?.("Darwin ", ctx, { stream: "stdout" });
         options?.onOutput?.("arm64\n", ctx, { stream: "stdout" });
         return { ok: true, value: { exitCode: 0 } };
@@ -1044,7 +1057,8 @@ nodeTest(
     t.after(() => durable.close(context));
 
     const spyKeyName = `macuse.roam.settings.host.${process.pid}.${Date.now()}`;
-    Reflect.set(globalThis, Symbol.for(spyKeyName), createSessionSpy());
+    const spy = createSessionSpy();
+    Reflect.set(globalThis, Symbol.for(spyKeyName), spy);
     const root = mkdtempSync(join(tmpdir(), "macuse-roam-worker-"));
     t.after(() => {
       Reflect.deleteProperty(globalThis, Symbol.for(spyKeyName));
@@ -1153,7 +1167,7 @@ nodeTest(
           objects: undefined,
           location: async (key) => locations.value[key],
           locations,
-          env: async (location) => {
+          env: async (location, ctx) => {
             if (location.machine === localLocation.machine) {
               if (failLocalEnvLookup) {
                 return;
@@ -1164,6 +1178,7 @@ nodeTest(
               return;
             }
             if (location.machine === remoteMacLocation.machine) {
+              await waitOnProbe(remoteMacProbe, ctx);
               return remoteMac;
             }
             if (location.machine === legacyMacLocation.machine) {
@@ -1319,17 +1334,50 @@ nodeTest(
       /available only when the session runs on an Apple Silicon Mac/u,
     );
 
+    /** @type {Map<string, Record<string, unknown>>} */
+    const docs = new Map();
+    const primary = { conversationId: "1", docs };
+    const changeLocations = setLocations;
+    await t.test(
+      "assigning a remote Mac stops the default local session before the remote probe settles",
+      async () => {
+        changeLocations({});
+        await waitForOfferedTools(
+          harness,
+          (names) => names.length === MACUSE_TOOLS.length,
+          "default local Mac",
+        );
+        const localList = await getOfferedTool(harness, "macuse_list");
+        const localResult = await invokeTool(localList, localEnv.cwd, localEnv, primary);
+        assert.equal(localResult.isError, false);
+        assert.equal(spy.dispatched, 1);
+        assert.equal(spy.stopped, 0);
+
+        const gate = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+        remoteMacProbe = gate;
+        try {
+          changeLocations({ 1: remoteMacLocation });
+          await awaitWithContext(
+            gate.started.promise,
+            within("first remote probe started", context),
+          );
+          await nextTick();
+          assert.equal(spy.stopped, 1, "the default session must stop without another tool call");
+        } finally {
+          remoteMacProbe = undefined;
+          gate.release.resolve(undefined);
+        }
+      },
+    );
+    await readyFn(context);
+
     // A remote Mac gets all tools and the settings from the real Macuse thing.
-    setLocations({ 1: remoteMacLocation });
     await waitForOfferedTools(
       harness,
       (names) => names.length === MACUSE_TOOLS.length,
       "remote Mac",
     );
     const remoteList = await getOfferedTool(harness, "macuse_list");
-    /** @type {Map<string, Record<string, unknown>>} */
-    const docs = new Map();
-    const primary = { conversationId: "1", docs };
     const remoteResult = await invokeTool(remoteList, remoteMac.cwd, remoteMac, primary);
     assert.equal(remoteResult.isError, false, JSON.stringify(remoteResult.structuredOutput));
     assert.deepEqual(remoteResult.output, [{ type: "text", text: "on ssh:mac" }]);
@@ -1340,11 +1388,28 @@ nodeTest(
     assert.equal(started.argv.at(-1), '{"idleTimeoutMs":42000,"promptOnFirstUse":false}');
     assert.equal(metadataProbes, 0);
 
-    const changeLocations = setLocations;
     await t.test(
       "adding and removing another conversation leaves the first bridge running",
       async () => {
-        changeLocations({ 1: remoteMacLocation, 2: legacyMacLocation });
+        const gate = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+        legacyMacProbe = gate;
+        try {
+          changeLocations({ 1: remoteMacLocation, 2: legacyMacLocation });
+          await awaitWithContext(
+            gate.started.promise,
+            within("second remote probe started", context),
+          );
+          const duringProbe = await awaitWithContext(
+            invokeTool(remoteList, remoteMac.cwd, remoteMac, primary),
+            within("first Mac answers while the second Mac is still being verified", context),
+          );
+          assert.deepEqual(duringProbe.output, remoteResult.output);
+          assert.deepEqual(remoteCloses, []);
+          assert.equal(starts.length, 1);
+        } finally {
+          legacyMacProbe = undefined;
+          gate.release.resolve(undefined);
+        }
         await until(
           plugins,
           (map) =>

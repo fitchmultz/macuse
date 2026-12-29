@@ -9,8 +9,11 @@ import {
 } from "../lib/host-locality.mjs";
 
 type Locations = Readonly<Record<string, Location>>;
-export type VerifiedHosts = ReadonlyMap<string, string>;
-export type ConversationTarget = { readonly location: Location; readonly envId: string };
+type Machine = Location["machine"];
+export type VerifiedHosts = ReadonlyMap<Machine, string>;
+export type ConversationTarget =
+  | { readonly location: undefined; readonly envId: "node:local" }
+  | { readonly location: Location; readonly envId: string };
 
 // Official Roam 1.12 does not publish these fields. Reject a known mismatch without running uname.
 export function targetMacPlatform({ os, arch }: ExecutionTarget): boolean | undefined {
@@ -58,6 +61,7 @@ export async function probeHosts(
   locations: Locations,
   previous: VerifiedHosts,
   ctx: Context,
+  onProbed?: (machine: Machine, id: string | undefined) => void,
 ): Promise<VerifiedHosts> {
   const unique = new Map(Object.values(locations).map((location) => [location.machine, location]));
   const probes = await Promise.allSettled(
@@ -77,6 +81,7 @@ export async function probeHosts(
           id = env.id;
         }
       }
+      onProbed?.(location.machine, id);
       return id === undefined ? undefined : ([location.machine, id] as const);
     }),
   );

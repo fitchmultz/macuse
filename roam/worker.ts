@@ -165,12 +165,15 @@ export default defineFacet((host, facet) => {
     const isAborted = (ctx: Context): boolean => ctx.abortSignal?.aborted === true || isDisposed();
     let verifiedHosts: VerifiedHosts = new Map();
     let localDefault = false;
+    const targets = new Map<ConversationKey, ConversationTarget>();
 
-    const usesLocalDefault = (env: DurableExecutionEnv) => localDefault && env.id === "node:local";
+    const hasLocalTarget = () =>
+      [...targets.values()].some(({ location }) => location === undefined);
     function supportsEnvironment(env: DurableExecutionEnv): boolean {
       return (
         targetMacPlatform(env) !== false &&
-        (usesLocalDefault(env) || [...verifiedHosts.values()].includes(env.id))
+        ((env.id === "node:local" && (localDefault || hasLocalTarget())) ||
+          [...verifiedHosts.values()].includes(env.id))
       );
     }
 
@@ -226,7 +229,6 @@ export default defineFacet((host, facet) => {
       },
     );
 
-    const targets = new Map<ConversationKey, ConversationTarget>();
     const targetStops = new Map<ConversationKey, Promise<void>>();
     const stopConversation = (key: ConversationKey): void => {
       targets.delete(key);
@@ -332,16 +334,35 @@ export default defineFacet((host, facet) => {
       if (disposed) {
         throw forbidden("Macuse is no longer active in this session.");
       }
-      if (!probeSettled.value || !hostCompatible) {
-        throw forbidden(
-          "Macuse tools are available only when the session runs on an Apple Silicon Mac.",
-        );
-      }
       if (allowedTools !== undefined && !allowedTools.has(name)) {
         throw forbidden("This Macuse tool is disabled in settings.");
       }
     };
     const harness = self.registry(SessionHarness);
+    const unavailable = () =>
+      forbidden("Macuse tools are available only when the session runs on an Apple Silicon Mac.");
+    const bindTarget = (
+      key: ConversationKey,
+      location: Location | undefined,
+      env: ExecutionEnv,
+    ) => {
+      if (targetMacPlatform(env) === false) {
+        throw unavailable();
+      }
+      if (location === undefined) {
+        const prior = targets.get(key);
+        const wasLocalDefault = prior?.envId === "node:local" && prior.location === undefined;
+        if (env.id !== "node:local" || (!localDefault && !wasLocalDefault)) {
+          throw unavailable();
+        }
+        targets.set(key, { location, envId: env.id });
+        return;
+      }
+      if (verifiedHosts.get(location.machine) !== env.id) {
+        throw unavailable();
+      }
+      targets.set(key, { location, envId: env.id });
+    };
     const prepareDispatch = async (
       { conversationId, env }: ToolApi,
       ctx: Context,
@@ -349,28 +370,29 @@ export default defineFacet((host, facet) => {
       const key = conversationKey(conversationId);
       await awaitConversationStop(key);
       await awaitPendingStop(true);
-      if (isDisposed() || env === undefined || !supportsEnvironment(env) || usesLocalDefault(env)) {
+      if (isDisposed() || env === undefined) {
         return;
       }
       const open = harness.value;
       if (open === undefined) {
-        return;
+        throw unavailable();
       }
-      const locations = open.locations.value;
-      const prior = targets.get(key);
-      const location =
-        locations[key] ??
-        (prior?.envId === env.id ? prior.location : await open.location(key, ctx));
-      if (isDisposed()) {
-        return;
+      while (true) {
+        ctx.abortSignal?.throwIfAborted();
+        const locations = open.locations.value;
+        const location = locations[key] ?? (await open.location(key, ctx));
+        if (isDisposed()) {
+          return;
+        }
+        if (open !== harness.value) {
+          throw forbidden("The conversation's Mac changed before dispatch.");
+        }
+        // Only inherited locations need an asynchronous lookup. Retry it if its inputs changed.
+        if (locations === open.locations.value) {
+          bindTarget(key, location, env);
+          return;
+        }
       }
-      if (open !== harness.value || locations !== open.locations.value || !probeSettled.value) {
-        throw forbidden("The conversation's Mac changed before dispatch.");
-      }
-      if (location === undefined || verifiedHosts.get(location.machine) !== env.id) {
-        throw forbidden("Macuse needs work access to the conversation's Apple Silicon Mac.");
-      }
-      targets.set(key, { location, envId: env.id });
     };
     const buildCurrentExtension = (): Extension =>
       hostCompatible
@@ -408,23 +430,35 @@ export default defineFacet((host, facet) => {
         return;
       }
       for (const [key, target] of targets) {
-        if (effective[key]?.machine !== target.location.machine) {
+        if (effective[key]?.machine !== target.location?.machine) {
           stopConversation(key);
         }
       }
-      const result = await probeHosts(open, effective, verifiedHosts, ctx);
+      const previous = verifiedHosts;
+      const machines = new Set(Object.values(effective).map(({ machine }) => machine));
+      const verified = new Map([...previous].filter(([machine]) => machines.has(machine)));
+      verifiedHosts = verified;
+      localDefault = machines.size === 0 && isNativeMacosArm64();
+      const result = await probeHosts(open, effective, previous, ctx, (machine, id) => {
+        if (!current()) {
+          return;
+        }
+        if (id === undefined) {
+          verified.delete(machine);
+        } else {
+          verified.set(machine, id);
+        }
+        for (const [key, target] of targets) {
+          if (target.location?.machine === machine && target.envId !== id) {
+            stopConversation(key);
+          }
+        }
+      });
       if (!current()) {
         return;
       }
-      // A machine can get a different environment identity without changing folders.
-      for (const [key, target] of targets) {
-        if (result.get(target.location.machine) !== target.envId) {
-          stopConversation(key);
-        }
-      }
       verifiedHosts = result;
-      localDefault = Object.keys(effective).length === 0 && isNativeMacosArm64();
-      hostCompatible = result.size > 0 || localDefault;
+      hostCompatible = result.size > 0 || localDefault || hasLocalTarget();
       probeSettled.set(true);
       publishWanted();
     };
@@ -463,10 +497,6 @@ export default defineFacet((host, facet) => {
       if (open === undefined || isAborted(ctx)) {
         return;
       }
-      if (!probeSettled.value) {
-        installed.set([emptyExtension]);
-        return;
-      }
       installed.set(hostCompatible ? value : [emptyExtension]);
     });
 
@@ -477,6 +507,7 @@ export default defineFacet((host, facet) => {
       stopLocationWatch();
       verifiedHosts = new Map();
       localDefault = false;
+      hostCompatible = false;
       if (!hasNativeTools) {
         return;
       }
@@ -484,7 +515,6 @@ export default defineFacet((host, facet) => {
         if (!disposed) {
           probeGeneration += 1;
           activeProbe = undefined;
-          hostCompatible = false;
           probeSettled.set(false);
           installed.set([emptyExtension]);
           publishWanted();

@@ -1783,7 +1783,11 @@ export class MacuseSession {
             (self) => {
               assert.ok(hostFunction(self.writable) && hostFunction(self.contribute));
               const locations = self.writable({});
-              self.contribute(SessionHarness, { locations, env: async () => undefined });
+              self.contribute(SessionHarness, {
+                locations,
+                location: async () => undefined,
+                env: async () => undefined,
+              });
             },
           );
           h.serve(HarnessPlugins, {
