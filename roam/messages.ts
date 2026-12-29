@@ -475,7 +475,7 @@ function deOnTarget(kind: string, arg: string): string {
     case "displayId":
       return `auf dem Bildschirm ${arg}`;
     case "pid":
-      return `auf dem Prozess (PID ${arg})`;
+      return `im Prozess (PID ${arg})`;
     case "surface":
       return DE_SURFACE_FORMS.get(arg)?.[2] ?? `auf ${deTarget(kind, arg)}`;
     default:
