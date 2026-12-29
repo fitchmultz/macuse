@@ -53,6 +53,7 @@ const REPO_ROOT = realpathSync(join(import.meta.dirname, "../.."));
  *   readonly options: Array<Record<string, unknown>>;
  *   dispatched: number;
  *   stopped: number;
+ *   readonly stopWaiters: Set<() => void>;
  *   stopGate?: Promise<void> | undefined;
  *   onStopStarted?: (() => void) | undefined;
  * }} SessionSpy
@@ -105,6 +106,9 @@ export class MacuseSession {
       await spy.stopGate;
     }
     spy.stopped += 1;
+    for (const notify of spy.stopWaiters) {
+      notify();
+    }
   }
 }
 `,
@@ -146,7 +150,32 @@ async function waitForOfferedTools(harness, predicate, label) {
 
 /** @returns {SessionSpy} */
 function createSessionSpy() {
-  return { options: [], dispatched: 0, stopped: 0 };
+  return { options: [], dispatched: 0, stopped: 0, stopWaiters: new Set() };
+}
+
+/**
+ * Wait directly on spy.stop() completions instead of polling an unrelated watchable.
+ * @param {SessionSpy} spy
+ * @param {number} expected
+ * @param {string} label
+ */
+async function waitForStops(spy, expected, label) {
+  if (spy.stopped >= expected) {
+    return;
+  }
+  /** @type {PromiseWithResolvers<void>} */
+  const done = Promise.withResolvers();
+  const check = () => {
+    if (spy.stopped >= expected) {
+      done.resolve();
+    }
+  };
+  spy.stopWaiters.add(check);
+  try {
+    await awaitWithContext(done.promise, within(label, context));
+  } finally {
+    spy.stopWaiters.delete(check);
+  }
 }
 
 /** @param {unknown} fn @returns {fn is (...args: unknown[]) => unknown} */
@@ -563,11 +592,7 @@ nodeTest(
       context,
       { principal: by },
     );
-    await until(
-      await harness.host.registry(HarnessPlugins, context),
-      () => spy.stopped >= 2,
-      within("stopped session after null reset", context),
-    );
+    await waitForStops(spy, 2, "stopped session after null reset");
     const thirdResult = await executeOfferedTool(harness, "macuse_list", server.home);
     assert.equal(thirdResult.isError, false);
     assert.equal(spy.options.length, 3);
@@ -644,6 +669,7 @@ nodeTest(
       "no Macuse tools when hidden",
     );
     assert.deepEqual(hidden.extension?.sections ?? [], []);
+    await waitForStops(spy, stopsBeforeHide + 1, "stopped session after hide");
     assert.ok(stopCount() > stopsBeforeHide);
 
     // Sanity check: idOf narrows MacuseSettingsKind cleanly.
