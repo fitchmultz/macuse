@@ -233,7 +233,7 @@ function renderObjectSpec(spec: ObjectSpec, t: MacuseTranslator): string {
     case "condition":
       return t("condition", spec.condKind, spec.text);
     case "actionOn":
-      return t("actionOn", spec.advertised, renderTarget(spec.target, t));
+      return t("actionOn", spec.advertised, spec.target.kind, spec.target.arg);
     case "inField":
       return t("actionIn", spec.target.kind, spec.target.arg);
     case "host":

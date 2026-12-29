@@ -165,14 +165,18 @@ const EN_SURFACES = new Map<string, string>([
   ["clipboard", "Clipboard"],
 ]);
 
-const DE_SURFACES = new Map<string, string>([
-  ["menubar", "Menüleiste"],
-  ["extras", "Menüleistenobjekte"],
-  ["menus", "Menüs"],
-  ["dock", "Dock"],
-  ["notifications", "Mitteilungen"],
-  ["clipboard", "Zwischenablage"],
+const DE_SURFACE_FORMS = new Map<string, readonly [nom: string, inForm: string, onForm: string]>([
+  ["menubar", ["Menüleiste", "in der Menüleiste", "auf der Menüleiste"]],
+  ["extras", ["Menüleistenobjekte", "in den Menüleistenobjekten", "auf den Menüleistenobjekten"]],
+  ["menus", ["Menüs", "in den Menüs", "auf den Menüs"]],
+  ["dock", ["Dock", "im Dock", "auf dem Dock"]],
+  ["notifications", ["Mitteilungen", "in den Mitteilungen", "auf den Mitteilungen"]],
+  ["clipboard", ["Zwischenablage", "in der Zwischenablage", "auf der Zwischenablage"]],
 ]);
+
+const DE_SURFACES = new Map<string, string>(
+  [...DE_SURFACE_FORMS].map(([key, [nom]]) => [key, nom]),
+);
 
 const EN_CONDITIONS = new Map<string, string>([
   ["window_present", "a window to appear"],
@@ -433,17 +437,12 @@ function formatTarget(words: LocaleTargetWords, kind: string, arg: string): stri
 const enTarget = (kind: string, arg: string): string => formatTarget(EN_TARGET_WORDS, kind, arg);
 const deTarget = (kind: string, arg: string): string => formatTarget(DE_TARGET_WORDS, kind, arg);
 
-const DE_IN_SURFACES = new Map<string, string>([
-  ["menubar", "in der Menüleiste"],
-  ["extras", "in den Menüleistenobjekten"],
-  ["menus", "in den Menüs"],
-  ["dock", "im Dock"],
-  ["notifications", "in den Mitteilungen"],
-  ["clipboard", "in der Zwischenablage"],
-]);
-
 function enInTarget(kind: string, arg: string): string {
   return `in ${enTarget(kind, arg)}`;
+}
+
+function enOnTarget(kind: string, arg: string): string {
+  return `on ${enTarget(kind, arg)}`;
 }
 
 function deInTarget(kind: string, arg: string): string {
@@ -459,9 +458,28 @@ function deInTarget(kind: string, arg: string): string {
     case "pid":
       return `im Prozess (PID ${arg})`;
     case "surface":
-      return DE_IN_SURFACES.get(arg) ?? `in ${deTarget(kind, arg)}`;
+      return DE_SURFACE_FORMS.get(arg)?.[1] ?? `in ${deTarget(kind, arg)}`;
     default:
       return `in ${arg}`;
+  }
+}
+
+function deOnTarget(kind: string, arg: string): string {
+  switch (kind) {
+    case "browserTab":
+      return "auf dem Browser-Tab";
+    case "windowId":
+      return `auf dem Fenster ${arg}`;
+    case "display":
+      return "auf dem Bildschirm";
+    case "displayId":
+      return `auf dem Bildschirm ${arg}`;
+    case "pid":
+      return `auf dem Prozess (PID ${arg})`;
+    case "surface":
+      return DE_SURFACE_FORMS.get(arg)?.[2] ?? `auf ${deTarget(kind, arg)}`;
+    default:
+      return `auf ${arg}`;
   }
 }
 
@@ -624,6 +642,7 @@ interface LocaleCardPack {
   readonly runSummary: (tool: string, count: number, place: "first" | "later") => string;
   readonly target: (kind: string, arg: string) => string;
   readonly inTarget: (kind: string, arg: string) => string;
+  readonly onTarget: (kind: string, arg: string) => string;
   readonly condition: (kind: string, text: string) => string;
   readonly counts: (
     apps: number,
@@ -641,7 +660,6 @@ interface LocaleCardPack {
     query: string,
   ) => string;
   readonly facts: typeof EN_STATIC_FACTS | typeof DE_STATIC_FACTS;
-  readonly onPrep: string;
   readonly forPrep: string;
   readonly toPrep: string;
   readonly completedOf: (completed: number, total: number) => string;
@@ -654,11 +672,11 @@ function buildCardMessages(pack: LocaleCardPack) {
     runSummary,
     target,
     inTarget,
+    onTarget,
     condition,
     counts,
     listScope,
     facts,
-    onPrep,
     forPrep,
     toPrep,
     completedOf,
@@ -693,17 +711,12 @@ function buildCardMessages(pack: LocaleCardPack) {
       targetArg: string,
       running: boolean,
       plain: boolean,
-    ) =>
-      pickHeadline(
-        `${advertised} ${onPrep} ${target(targetKind, targetArg)}`,
-        "action",
-        running,
-        plain,
-      ),
+    ) => pickHeadline(`${advertised} ${onTarget(targetKind, targetArg)}`, "action", running, plain),
     runSummary,
     target,
     condition,
-    actionOn: (advertised: string, targetText: string) => `${advertised} ${onPrep} ${targetText}`,
+    actionOn: (advertised: string, targetKind: string, targetArg: string) =>
+      `${advertised} ${onTarget(targetKind, targetArg)}`,
     actionIn: inTarget,
     actionFor: (host: string) => `${forPrep} ${host}`,
     actionTo: (host: string) => `${toPrep} ${host}`,
@@ -796,11 +809,11 @@ export const messages = macusePlugin.messages({
       runSummary: enRunSummary,
       target: enTarget,
       inTarget: enInTarget,
+      onTarget: enOnTarget,
       condition: enCondition,
       counts: enCounts,
       listScope: enListScope,
       facts: EN_STATIC_FACTS,
-      onPrep: "on",
       forPrep: "for",
       toPrep: "to",
       completedOf: (completed: number, total: number) =>
@@ -881,7 +894,7 @@ export const messages = macusePlugin.messages({
     toolRecordStopNote: "Stop the active workflow recording and return its summary.",
     idleTimeoutMs: "Idle disconnect timeout",
     idleTimeoutMsNote:
-      "Milliseconds of inactivity before Macuse disconnects. Leave blank to use this Mac’s configured timeout (5 minutes by default), or enter 0 to stay connected.",
+      "Milliseconds of inactivity before Macuse disconnects. Leave blank to use this Mac’s configured timeout (5 minutes by default), or enter 0 to disable idle disconnects.",
     idleTimeoutPlaceholder: "Mac default",
     idleTimeoutDefaultValue: "Mac default",
     idleTimeoutDisabledValue: "Off (no idle disconnect)",
@@ -903,11 +916,11 @@ export const messages = macusePlugin.messages({
       runSummary: deRunSummary,
       target: deTarget,
       inTarget: deInTarget,
+      onTarget: deOnTarget,
       condition: deCondition,
       counts: deCounts,
       listScope: deListScope,
       facts: DE_STATIC_FACTS,
-      onPrep: "auf",
       forPrep: "für",
       toPrep: "zu",
       completedOf: (completed: number, total: number) =>
@@ -1000,7 +1013,7 @@ export const messages = macusePlugin.messages({
       "Die laufende Ablaufaufzeichnung stoppen und ihre Zusammenfassung zurückgeben.",
     idleTimeoutMs: "Zeitlimit bei Inaktivität",
     idleTimeoutMsNote:
-      "Millisekunden ohne Aktivität, bevor Macuse die Verbindung trennt. Leer lassen für das konfigurierte Zeitlimit dieses Macs (standardmäßig 5 Minuten) oder 0 eingeben, um verbunden zu bleiben.",
+      "Millisekunden ohne Aktivität, bevor Macuse die Verbindung trennt. Leer lassen für das konfigurierte Zeitlimit dieses Macs (standardmäßig 5 Minuten) oder 0 eingeben, um die Trennung bei Inaktivität zu deaktivieren.",
     idleTimeoutPlaceholder: "Mac-Standard",
     idleTimeoutDefaultValue: "Mac-Standard",
     idleTimeoutDisabledValue: "Aus (keine Trennung bei Inaktivität)",

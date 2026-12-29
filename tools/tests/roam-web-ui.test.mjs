@@ -786,7 +786,27 @@ nodeTest(
     );
     assert.equal(
       renderMessageWithCatalog(deCatalog, windowActionLabel.verb),
-      "AXIncrement auf Fenster 7 ausgeführt",
+      "AXIncrement auf dem Fenster 7 ausgeführt",
+    );
+
+    const tabActionLabel = cardLabel(
+      call("macuse_act", { tabId: "tab-1", action: { type: "action", name: "AXPress" } }),
+      false,
+    );
+    assert.equal(
+      renderMessageWithCatalog(deCatalog, tabActionLabel.verb),
+      "AXPress auf dem Browser-Tab ausgeführt",
+    );
+
+    const rawActionLabel = cardLabel(
+      call("macuse_act", {
+        action: { type: "action", name: "AXIncrement", ref: { text: "Stepper" } },
+      }),
+      false,
+    );
+    assert.equal(
+      renderMessageWithCatalog(deCatalog, rawActionLabel.verb),
+      "AXIncrement auf Stepper ausgeführt",
     );
 
     const rawFillLabel = cardLabel(
