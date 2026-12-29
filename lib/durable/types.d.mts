@@ -1,6 +1,11 @@
 import type { JsonObject, JsonValue } from "@earendil-works/pi-ai";
 import type { ExecutionTarget } from "../host-locality.mjs";
-import type { Content, MacuseSession, MacuseStructuredContent } from "../macuse-session.mjs";
+import type {
+  Content,
+  MacuseSession,
+  MacuseStructuredContent,
+  SessionCallOptions,
+} from "../macuse-session.mjs";
 import type { ToolSpec } from "../tools.mjs";
 
 export type DurableContext = {
@@ -221,11 +226,16 @@ export type MacuseDurablePrimitives<
   };
 };
 
-export type MacuseSessionLike = {
-  readonly callTool: MacuseSession["callTool"];
-  readonly reset: MacuseSession["reset"];
-  readonly status: MacuseSession["status"];
-  readonly stop: MacuseSession["stop"];
+export type DurableSessionCallOptions = SessionCallOptions & {
+  readonly env?: DurableExecutionEnv | undefined;
+};
+
+export type MacuseSessionLike = Pick<MacuseSession, "stop"> & {
+  readonly callTool: (
+    tool: string,
+    input?: unknown,
+    options?: DurableSessionCallOptions,
+  ) => ReturnType<MacuseSession["callTool"]>;
 };
 
 export type MacuseDurableOptions = {
@@ -237,10 +247,17 @@ export type MacuseDurableOptions = {
   readonly hostId?: string | undefined;
   readonly platform?: string | undefined;
   readonly arch?: string | undefined;
+  /** Hosts that can start remote sessions may allow the execution environments they verified. */
+  readonly supportsEnvironment?: ((env: DurableExecutionEnv) => boolean) | undefined;
+  /** A session can report an unexpected disconnect through its own callback. */
   readonly createSession?:
-    | ((options: {
-        readonly cwd?: string | undefined;
-      }) => MacuseSessionLike | Promise<MacuseSessionLike>)
+    | ((
+        options: {
+          readonly cwd?: string | undefined;
+          readonly env?: DurableExecutionEnv | undefined;
+        },
+        onDisconnect: () => void,
+      ) => MacuseSessionLike | Promise<MacuseSessionLike>)
     | undefined;
   readonly requestCode?:
     | ((host: string, signal: AbortSignal, context?: DurableContext) => Promise<string | undefined>)

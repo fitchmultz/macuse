@@ -152,8 +152,8 @@ function makeSessionResult(tool, extra = {}, content = [{ type: "text", text: `$
  * }} MockDurableStore
  */
 
-/** @returns {MockDurableStore} */
-function createMockDurableStore() {
+/** @param {() => Promise<void>} [beforeLocalitySnapshot] @returns {MockDurableStore} */
+function createMockDurableStore(beforeLocalitySnapshot) {
   /** @type {Map<string, StoredDoc>} */
   const docs = new Map();
   /** @type {Map<string, JsonValue>} */
@@ -178,6 +178,9 @@ function createMockDurableStore() {
   /** @overload @param {DurableDoc<MacuseLocalityState>} token @param {unknown} id @param {DurableContext} context @returns {Promise<MacuseLocalityState | undefined>} */
   /** @param {DurableDoc<StoredDoc>} token @param {unknown} id */
   async function snapshot(token, id) {
+    if (beforeLocalitySnapshot !== undefined && token.definition?.scope === "conversation") {
+      await beforeLocalitySnapshot();
+    }
     const stored = docs.get(docKey(token, id));
     return stored === undefined ? undefined : structuredClone(stored);
   }
@@ -311,12 +314,6 @@ function createFakeSession(handler) {
         return handler(tool, input, options);
       }
       return makeSessionResult(tool);
-    },
-    async reset() {
-      return makeSessionResult("macuse_reset", { cleared: 0, restarted: false });
-    },
-    status() {
-      return { native: { running: false, activeRequests: 0 } };
     },
     async stop() {
       stops += 1;
@@ -620,7 +617,7 @@ nodeTest(
       }
       return makeSessionResult(tool);
     });
-    const { extension } = createMacuseDurableHostWithPrimitives(primitives, {
+    const { extension, controller } = createMacuseDurableHostWithPrimitives(primitives, {
       platform: "darwin",
       arch: "arm64",
       hostId: "mac-replay",
@@ -704,23 +701,52 @@ nodeTest(
     assert.equal(listOne.isError, false);
     assert.equal(listTwo.isError, false);
     assert.equal(fake.getCallCount(), 4);
+
+    const memo = actApi.memo;
+    assert.ok(memo);
+    const readingMemo = Promise.withResolvers();
+    const releaseMemo = Promise.withResolvers();
+    const replayDuringStop = act.execute(
+      { windowId: 7, action: { type: "press", ref: "e1" } },
+      {
+        ...actApi,
+        memo: async (key, value, context) => {
+          readingMemo.resolve(undefined);
+          await releaseMemo.promise;
+          return memo(key, value, context);
+        },
+      },
+      ctx,
+    );
+    await readingMemo.promise;
+    try {
+      await controller.stopConversation(actApi.conversationId);
+      assert.equal(fake.getStopCount(), 1);
+    } finally {
+      releaseMemo.resolve(undefined);
+    }
+    assertUnknownOutcome(await replayDuringStop);
+    assert.equal(fake.getCallCount(), 4);
   },
 );
 
 nodeTest(
-  "per-conversation MacuseSession isolation and stop cleanup operate independently",
+  "per-conversation MacuseSession stops and late disconnects leave replacement sessions alone",
   async () => {
     const primitives = createMockPrimitives();
     const store = createMockDurableStore();
     /** @type {FakeSessionRecord[]} */
     const created = [];
+    /** @type {(() => void)[]} */
+    const disconnects = [];
     const { extension, controller } = createMacuseDurableHostWithPrimitives(primitives, {
       platform: "darwin",
       arch: "arm64",
       hostId: "mac-isolation",
-      createSession: () => {
+      createSession: (_options, onDisconnect) => {
         const record = createFakeSession();
         created.push(record);
+        disconnects.push(onDisconnect);
         return record.session;
       },
     });
@@ -742,8 +768,17 @@ nodeTest(
     assert.equal(secondSession.getStopCount(), 0);
     assert.deepEqual(controller.activeConversationIds(), [secondId]);
 
+    await list.execute({}, store.createApi({ conversationId: "conv-a", env: localEnv }), {});
+    const [disconnectOld] = disconnects;
+    const replacement = created[2];
+    assert.ok(disconnectOld !== undefined && replacement !== undefined);
+    disconnectOld();
+    assert.deepEqual(controller.activeConversationIds().sort(), [firstId, secondId]);
+    assert.equal(replacement.getStopCount(), 0);
+
     await controller.stopAll();
     assert.equal(secondSession.getStopCount(), 1);
+    assert.equal(replacement.getStopCount(), 1);
     assert.deepEqual(controller.activeConversationIds(), []);
   },
 );
@@ -1008,6 +1043,69 @@ nodeTest(
       assertNotDispatched(badResult, "invalid_argument");
     }
     assert.equal(fake.getCallCount(), 1);
+  },
+);
+
+nodeTest(
+  "Roam retargets concurrent discovery and refuses stale Mac handles during the move",
+  async (t) => {
+    const store = createMockDurableStore();
+    const first = createFakeSession((tool) =>
+      makeSessionResult(tool, { windows: [{ windowId: 42 }] }),
+    );
+    const second = createFakeSession();
+    const stopStarted = Promise.withResolvers();
+    const releaseStop = Promise.withResolvers();
+    const { extension, controller } = createMacuseDurableHostWithPrimitives(
+      createMockPrimitives(),
+      {
+        host: "roam",
+        platform: "darwin",
+        arch: "arm64",
+        hostId: "hub",
+        supportsEnvironment: (env) => env.id === "node:local" || env.id === "ssh:mac",
+        createSession: ({ env }) =>
+          env?.id === "ssh:mac"
+            ? second.session
+            : {
+                callTool: first.session.callTool,
+                async stop() {
+                  stopStarted.resolve(undefined);
+                  await releaseStop.promise;
+                  await first.session.stop();
+                },
+              },
+      },
+    );
+    t.after(async () => {
+      releaseStop.resolve(undefined);
+      await controller.stopAll();
+    });
+    const list = requireTool(extension, "macuse_list");
+    const act = requireTool(extension, "macuse_act");
+    const local = store.createApi({ conversationId: 1, env: { id: "node:local", cwd: "/tmp" } });
+    const remote = store.createApi({
+      conversationId: 1,
+      env: { id: "ssh:mac", cwd: "/Users/remote/work" },
+    });
+    assert.equal((await list.execute({}, local, {})).isError, false);
+
+    // Register both fresh calls before the handoff starts. They must both outlive the old Mac's stop.
+    const listA = list.execute({}, remote, {});
+    const listB = list.execute({}, remote, {});
+    const stale = act.execute({ windowId: 42, action: { type: "press" } }, remote, {});
+    await stopStarted.promise;
+    assert.equal(second.getCallCount(), 0);
+    releaseStop.resolve(undefined);
+    for (const pending of [listA, listB]) {
+      const result = await pending;
+      assert.equal(result.isError, false);
+      assert.equal(result.details?.macuse.hostId, "ssh:mac");
+    }
+    assertNotDispatched(await stale, "wrong_host");
+    assert.equal(first.getStopCount(), 1);
+    assert.equal(first.getCallCount(), 1);
+    assert.equal(second.getCallCount(), 2);
   },
 );
 
@@ -1641,12 +1739,6 @@ nodeTest("stopConversation awaits an in-flight teardown without store context", 
     async callTool(tool) {
       return makeSessionResult(tool);
     },
-    async reset() {
-      return makeSessionResult("macuse_reset", { cleared: 0, restarted: false });
-    },
-    status() {
-      return { native: { running: false, activeRequests: 0 } };
-    },
     async stop() {
       stops += 1;
       stopStarted.resolve(undefined);
@@ -1682,6 +1774,70 @@ nodeTest("stopConversation awaits an in-flight teardown without store context", 
   assert.equal(settled, true);
   assert.equal(stops, 1);
 });
+
+nodeTest(
+  "a same-target call waits for teardown and a detached call leaves recording and memo alone",
+  async (t) => {
+    const fake = createFakeSession((tool) => makeSessionResult(tool, { active: true }));
+    const reading = Promise.withResolvers();
+    const releaseRead = Promise.withResolvers();
+    const stopStarted = Promise.withResolvers();
+    const releaseStop = Promise.withResolvers();
+    let gateRead = false;
+    const store = createMockDurableStore(async () => {
+      if (gateRead) {
+        gateRead = false;
+        reading.resolve(undefined);
+        await releaseRead.promise;
+      }
+    });
+    const { extension, controller } = createMacuseDurableHostWithPrimitives(
+      createMockPrimitives(),
+      {
+        platform: "darwin",
+        arch: "arm64",
+        createSession: () => ({
+          ...fake.session,
+          async stop() {
+            stopStarted.resolve(undefined);
+            await releaseStop.promise;
+          },
+        }),
+      },
+    );
+    t.after(async () => {
+      releaseRead.resolve(undefined);
+      releaseStop.resolve(undefined);
+      await controller.stopAll();
+    });
+    const start = requireTool(extension, "macuse_record_start");
+    const api = (/** @type {string} */ taskId) => store.createApi({ conversationId: 1, taskId });
+    assert.equal((await start.execute({}, api("warm"), {})).isError, false);
+    const recording = store.read(1)?.activeRecordingSessionId;
+    assert.equal(typeof recording, "string");
+
+    gateRead = true;
+    const stale = requireTool(extension, "macuse_record_stop").execute({}, api("stale"), {});
+    await reading.promise;
+    const stopping = controller.stopConversation(1);
+    await stopStarted.promise;
+    const pending = start.execute({}, api("next"), {});
+    await setImmediate();
+    assert.equal(store.hasMemo("next", MACUSE_DISPATCH_MEMO_KEY), false);
+
+    releaseRead.resolve(undefined);
+    assertNotDispatched(await stale, "session_detached");
+    assert.equal(store.hasMemo("stale", MACUSE_DISPATCH_MEMO_KEY), false);
+    assert.equal(store.read(1)?.activeRecordingSessionId, recording);
+    assert.equal(fake.getCallCount(), 1);
+
+    releaseStop.resolve(undefined);
+    await stopping;
+    assert.equal((await pending).isError, false);
+    assert.notEqual(store.read(1)?.activeRecordingSessionId, recording);
+    assert.equal(fake.getCallCount(), 2);
+  },
+);
 
 nodeTest("stopConversation fences a request gated on its first store snapshot", async (t) => {
   const store = createMockDurableStore();
