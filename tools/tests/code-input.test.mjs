@@ -30,7 +30,9 @@ initTheme("dark", false);
 function prompt(t, abortBeforeMount = false, keybindings = new KeybindingsManager()) {
   const controller = new AbortController();
   const tui = new TuiMainScreen(new ProcessTerminal());
-  t.mock.method(tui, "requestRender", () => undefined);
+  const requestRender = t.mock.method(tui, "requestRender", () => undefined);
+  /** @type {(() => void) | undefined} */
+  let disposeDialog;
   const result = requestVerificationCode(
     {
       custom(factory, options) {
@@ -43,9 +45,14 @@ function prompt(t, abortBeforeMount = false, keybindings = new KeybindingsManage
             controller.abort();
           }
           const dialog = factory(tui, theme, keybindings, resolve);
+          disposeDialog = () => {
+            if (!("then" in dialog)) {
+              dialog.dispose?.();
+            }
+          };
+          t.after(() => disposeDialog?.());
           assert.ok(!("then" in dialog));
           tui.setFocus(dialog);
-          t.after(() => dialog.dispose?.());
         });
       },
     },
@@ -54,7 +61,14 @@ function prompt(t, abortBeforeMount = false, keybindings = new KeybindingsManage
   );
   const dialog = tui.getFocusedComponent();
   assert.ok(dialog !== null && typeof dialog.handleInput === "function");
-  return { controller, dialog, input: dialog.handleInput.bind(dialog), result };
+  return {
+    controller,
+    dialog,
+    dispose: () => disposeDialog?.(),
+    input: dialog.handleInput.bind(dialog),
+    requestRender,
+    result,
+  };
 }
 
 nodeTest("abort before the host mounts the dialog leaves no listener", async (t) => {
@@ -150,4 +164,76 @@ nodeTest("long codes stay within narrow dialog widths and keep the border rhythm
   }
   input("\r");
   assert.equal(await result, "1".repeat(60));
+});
+
+nodeTest("pre-aborted signal returns undefined without opening ui.custom", async (t) => {
+  const controller = new AbortController();
+  controller.abort();
+  const custom = t.mock.fn(() => {
+    assert.fail("ui.custom must not be called when signal is already aborted");
+  });
+  assert.equal(
+    await requestVerificationCode({ custom }, "login.example", controller.signal),
+    undefined,
+  );
+  assert.equal(custom.mock.callCount(), 0);
+});
+
+nodeTest(
+  "key-release events are ignored without mutating input or closing the dialog",
+  async (t) => {
+    const { dialog, input, result } = prompt(t);
+    input("\x1b[49;1:3u");
+    input("\x1b[13;1:3u");
+    input("\x1b[27;1:3u");
+    assert.equal(await Promise.race([result, Promise.resolve("pending")]), "pending");
+    const plain = stripTerminalSequences(dialog.render(30).join(" ")).replace(/\s+/gu, " ");
+    assert.doesNotMatch(plain, /Enter a code first\.|•/u);
+    input("42");
+    input("\r");
+    assert.equal(await result, "42");
+  },
+);
+
+nodeTest("feedback timer expires cleanly and dispose cancels pending feedback timers", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => t.mock.timers.reset());
+  const { dialog, dispose, input, requestRender } = prompt(t);
+  const plainText = () => stripTerminalSequences(dialog.render(30).join(" ")).replace(/\s+/gu, " ");
+
+  input("\r");
+  assert.match(plainText(), /Enter a code first\./u);
+  t.mock.timers.tick(1999);
+  assert.match(plainText(), /Enter a code first\./u);
+  const rendersBeforeExpiry = requestRender.mock.callCount();
+  t.mock.timers.tick(1);
+  assert.doesNotMatch(plainText(), /Enter a code first\./u);
+  assert.equal(requestRender.mock.callCount(), rendersBeforeExpiry + 1);
+
+  input("\x1b[200~abc\x1b[201~");
+  assert.match(plainText(), /Paste ignored\. Digits only\./u);
+  const clearSpy = t.mock.method(globalThis, "clearTimeout");
+  dispose();
+  assert.ok(clearSpy.mock.callCount() >= 1);
+  const rendersAfterDispose = requestRender.mock.callCount();
+  t.mock.timers.tick(5000);
+  assert.equal(requestRender.mock.callCount(), rendersAfterDispose);
+});
+
+nodeTest("normal confirm and cancel leave no abort listeners on the signal", async (t) => {
+  const confirmed = prompt(t);
+  assert.equal(getEventListeners(confirmed.controller.signal, "abort").length, 1);
+  confirmed.input("987");
+  confirmed.input("\r");
+  assert.equal(await confirmed.result, "987");
+  assert.deepEqual(getEventListeners(confirmed.controller.signal, "abort"), []);
+
+  for (const key of ["\x1b", "\x03"]) {
+    const cancelled = prompt(t);
+    assert.equal(getEventListeners(cancelled.controller.signal, "abort").length, 1);
+    cancelled.input("12");
+    cancelled.input(key);
+    assert.equal(await cancelled.result, undefined);
+    assert.deepEqual(getEventListeners(cancelled.controller.signal, "abort"), []);
+  }
 });

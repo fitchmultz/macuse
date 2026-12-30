@@ -77,13 +77,20 @@ const contextExecutionCwd = (ctx: unknown): string | undefined =>
   isRecord(ctx) ? stringField(ctx, "executionCwd") : undefined;
 
 const resolveExecutionCwd = (pi: ExtensionAPI, ctx: ExtensionContext): ExecutionCwd => {
-  const request: { sessionManager: unknown; result?: unknown } = {
+  const baseCwd = validateLocalCwd(ctx.cwd);
+  const request: { sessionManager: unknown; cwd?: string; result?: unknown } = {
     sessionManager: ctx.sessionManager,
+    ...(baseCwd.ok ? { cwd: baseCwd.cwd } : {}),
   };
   pi.events.emit(RESOLVE_EXECUTION_CWD, request);
   if (request.result === undefined) {
-    const directory = validateLocalCwd(contextExecutionCwd(ctx));
-    return { kind: "ok", cwd: directory.ok ? directory.cwd : ctx.cwd };
+    const executionCwd = validateLocalCwd(contextExecutionCwd(ctx));
+    if (executionCwd.ok) {
+      return { kind: "ok", cwd: executionCwd.cwd };
+    }
+    return baseCwd.ok
+      ? { kind: "ok", cwd: baseCwd.cwd }
+      : { kind: "error", message: baseCwd.message };
   }
   return parseDirectoryReply(request.result);
 };
@@ -132,6 +139,19 @@ const recordTargets = (
   }
 };
 
+const compactStep = (step: Record<string, unknown>): Record<string, unknown> => {
+  const compact = compactTargets(step);
+  const dispatched = booleanField(step, "dispatched");
+  if (dispatched !== undefined) {
+    compact.dispatched = dispatched;
+  }
+  const errorCode = stringField(recordField(step, "error"), "code");
+  if (errorCode !== undefined) {
+    compact.error = { code: errorCode };
+  }
+  return compact;
+};
+
 // Codemode persists only the outer toolResult. Keep handles, never app content,
 // tab titles, URLs, AX trees, or images, for same-runtime tree navigation.
 const compactTargets = (result: Record<string, unknown>): Record<string, unknown> => {
@@ -147,6 +167,7 @@ const compactTargets = (result: Record<string, unknown>): Record<string, unknown
     "snapshotId",
     "tabsOnly",
     "filtered",
+    "browserFiltered",
     "truncated",
     "restarted",
     "type",
@@ -179,7 +200,7 @@ const compactTargets = (result: Record<string, unknown>): Record<string, unknown
         type === "close_tab",
     );
   if (steps.length > 0) {
-    targets.steps = steps.map(compactTargets);
+    targets.steps = steps.map(compactStep);
   }
   return targets;
 };
@@ -586,6 +607,23 @@ const createRuntime = (): MacuseRuntime => {
   let stopping: Promise<void> | undefined;
   let detachCleanup: (() => void) | undefined;
 
+  const clearPending = (owned: Promise<MacuseSession>): void => {
+    if (owned === pending) {
+      pending = undefined;
+      detachCleanup?.();
+      detachCleanup = undefined;
+    }
+  };
+
+  const resolvePending = async (owned: Promise<MacuseSession>): Promise<MacuseSession> => {
+    try {
+      return await owned;
+    } catch (error: unknown) {
+      clearPending(owned);
+      throw error;
+    }
+  };
+
   const stop = (): Promise<void> => {
     if (stopping !== undefined) {
       return stopping;
@@ -615,14 +653,7 @@ const createRuntime = (): MacuseRuntime => {
       );
       detachCleanup ??= attachProcessCleanup(stop);
       const owned = pending;
-      const current = await owned.catch((error: unknown) => {
-        if (owned === pending) {
-          pending = undefined;
-          detachCleanup?.();
-          detachCleanup = undefined;
-        }
-        throw error;
-      });
+      const current = await resolvePending(owned);
       if (owned !== pending) {
         throw new Error("macuse session stopped before dispatch.");
       }
@@ -637,7 +668,7 @@ const createRuntime = (): MacuseRuntime => {
         return;
       }
       const owned = pending;
-      const current = await owned;
+      const current = await resolvePending(owned);
       if (owned !== pending) {
         return;
       }
@@ -682,7 +713,8 @@ const setupSafari = (
   }
   const lines = [`Safari Automation: ${state}`];
   lines.push(...failures);
-  if (status !== "granted") {
+  const grantedCleanly = status === "granted" && failures.length === 0;
+  if (!grantedCleanly) {
     lines.push(
       "Enable Safari in System Settings → Privacy & Security → Automation → Macuse Helper.",
     );
@@ -694,7 +726,7 @@ const setupSafari = (
     "In Safari → Settings → Advanced, turn on Show features for web developers.",
     "Then in Settings → Developer, turn on Allow JavaScript from Apple Events.",
   );
-  ui.notify(lines.join("\n"), status === "granted" ? "info" : "warning");
+  ui.notify(lines.join("\n"), grantedCleanly ? "info" : "warning");
 };
 
 const setupAccess = async (
@@ -830,40 +862,63 @@ const registerCommands = (pi: ExtensionAPI, runtime: MacuseRuntime, locality: Lo
   pi.registerCommand("macuse-stop", {
     description: "Disconnect this Pi session from Macuse Helper",
     handler: async (_args, ctx) => {
-      await runtime.stop();
-      locality.runtimeId = randomUUID();
-      locality.branch.liveSnapshots.clear();
-      locality.branch.observedTargets = createRuntimeTargets("restarted");
-      if (ctx.hasUI) {
-        ctx.ui.notify("Pi is disconnected from Macuse Helper. It reconnects as needed.", "info");
+      try {
+        await runtime.stop();
+        locality.runtimeId = randomUUID();
+        locality.branch.liveSnapshots.clear();
+        locality.branch.observedTargets = createRuntimeTargets("restarted");
+        if (ctx.hasUI) {
+          ctx.ui.notify("Pi is disconnected from Macuse Helper. It reconnects as needed.", "info");
+        }
+      } catch (error) {
+        if (ctx.hasUI) {
+          ctx.ui.notify(
+            sanitizeInlineText(error instanceof Error ? error.message : String(error)),
+            "error",
+          );
+        }
       }
     },
   });
   pi.registerCommand("macuse-reset", {
     description: "Clear this session’s snapshots without undoing app changes",
     handler: async (_args, ctx) => {
-      const current = await runtime.getExistingSession();
-      if (current === undefined) {
-        if (ctx.hasUI) {
-          ctx.ui.notify("No snapshots to clear", "info");
+      try {
+        const current = await runtime.getExistingSession();
+        if (current === undefined) {
+          if (ctx.hasUI) {
+            ctx.ui.notify("No snapshots to clear", "info");
+          }
+          return;
         }
-        return;
-      }
-      const {
-        structuredContent: { error, cleared },
-      } = await current.reset();
-      if (error === null) {
-        locality.branch.liveSnapshots.clear();
-        const { hostId, runtimeId } = locality;
-        pi.appendEntry(localityEntry, { hostId, runtimeId, tool: "macuse_reset", isError: false });
-      }
-      if (ctx.hasUI) {
-        if (error !== null) {
-          ctx.ui.notify(sanitizeInlineText(error.message), "error");
-        } else {
+        const {
+          structuredContent: { error, cleared },
+        } = await current.reset();
+        if (error === null) {
+          locality.branch.liveSnapshots.clear();
+          const { hostId, runtimeId } = locality;
+          pi.appendEntry(localityEntry, {
+            hostId,
+            runtimeId,
+            tool: "macuse_reset",
+            isError: false,
+          });
+        }
+        if (ctx.hasUI) {
+          if (error !== null) {
+            ctx.ui.notify(sanitizeInlineText(error.message), "error");
+          } else {
+            ctx.ui.notify(
+              typeof cleared === "number" ? `Snapshots cleared: ${cleared}` : "Snapshots cleared",
+              "info",
+            );
+          }
+        }
+      } catch (error) {
+        if (ctx.hasUI) {
           ctx.ui.notify(
-            typeof cleared === "number" ? `Snapshots cleared: ${cleared}` : "Snapshots cleared",
-            "info",
+            sanitizeInlineText(error instanceof Error ? error.message : String(error)),
+            "error",
           );
         }
       }

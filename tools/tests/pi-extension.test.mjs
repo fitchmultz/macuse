@@ -11,8 +11,9 @@ import {
   initTheme,
   resizeImage,
 } from "@earendil-works/pi-coding-agent";
-import { Text, TuiMainScreen } from "@earendil-works/pi-tui";
+import { Text, TuiMainScreen, visibleWidth } from "@earendil-works/pi-tui";
 import { renderersForTool } from "../../extensions/macuse-renderers.ts";
+import * as renderUtils from "../../extensions/macuse-render-utils.ts";
 import { createRuntimeTargets } from "../../lib/host-locality.mjs";
 import {
   canRestoreMacuseImages,
@@ -4258,3 +4259,555 @@ nodeTest("card labels strip terminal strings and BiDi controls and clip wide gra
   assert.ok(!card.includes("😀界".repeat(10)));
   assert.match(card, /😀界😀界😀界😀界😀界\.\.\./u);
 });
+
+nodeTest(
+  "collapsed cards suppress safetyNote for sensitive native input actions and reveal it when expanded",
+  () => {
+    const secretNote = "Contains SecretToken123";
+    for (const action of [
+      { type: "type", ref: "e1", text: "x" },
+      { type: "paste", ref: "e1", text: "x" },
+      { type: "set_value", ref: "e1", value: "x" },
+      { type: "replace_text", ref: "e1", oldText: "a", newText: "b" },
+    ]) {
+      for (const args of [
+        { windowId: 7, action, safetyNote: secretNote },
+        { windowId: 7, actions: [{ type: "click", ref: "e1" }, action], safetyNote: secretNote },
+      ]) {
+        const collapsed = renderCard("macuse_act", args, undefined, { expanded: false });
+        assert.doesNotMatch(collapsed, /SecretToken123/u, action.type);
+        const expanded = renderCard("macuse_act", args, undefined, { expanded: true });
+        assert.match(expanded, /SecretToken123/u, action.type);
+      }
+    }
+    const benign = renderCard(
+      "macuse_act",
+      { windowId: 7, action: { type: "press", ref: "e1" }, safetyNote: "Click Save button" },
+      undefined,
+      { expanded: false },
+    );
+    assert.match(benign, /note: Click Save button/u);
+  },
+);
+
+nodeTest("targetLabel sanitizes and clips windowTitleMatchMode", () => {
+  const dirtyMode = "\u001b[31mprefix\n\u202einjected_mode_exceeding_twenty_four_chars\u001b[0m";
+  const card = renderCard(
+    "macuse_observe",
+    { windowId: 7, windowTitle: "Main", windowTitleMatchMode: dirtyMode },
+    undefined,
+    { width: 120 },
+  );
+  assert.doesNotMatch(card, /\u001b\[31m|\u202e|\ninjected/u);
+  assert.match(card, /window prefix injected_mode_\.\.\.:"Main"/u);
+
+  const emptyAfterSanitize = renderCard(
+    "macuse_observe",
+    { windowId: 7, windowTitle: "Main", windowTitleMatchMode: "\u001b[31m   \u001b[0m" },
+    undefined,
+    { width: 120 },
+  );
+  assert.match(emptyAfterSanitize, /window exact:"Main"/u);
+});
+
+nodeTest("macuse_list cards flag truncated window browser tab scans", () => {
+  const card = renderCard(
+    "macuse_list",
+    { includeBrowserTabs: true },
+    {
+      content: [],
+      isError: false,
+      details: {
+        macuse: {
+          windows: [
+            {
+              appName: "Safari",
+              windowId: 9,
+              title: "Inbox",
+              browser: {
+                truncated: true,
+                tabs: [{ index: 1, selected: true, title: "Mail" }],
+              },
+            },
+            {
+              appName: "Safari",
+              windowId: 10,
+              title: "Docs",
+              browser: {
+                truncated: false,
+                tabs: [{ index: 1, selected: true, title: "API" }],
+              },
+            },
+          ],
+        },
+      },
+    },
+    { width: 140 },
+  );
+  assert.match(card, /window #9 — Inbox \[1 tab shown; scan incomplete\]/u);
+  assert.match(card, /window #10 — Docs/u);
+  assert.doesNotMatch(card, /window #10[^\n]*scan incomplete/u);
+});
+
+nodeTest("expanded page step evidence strips select values and upload names", () => {
+  const macuse = {
+    tool: "macuse_act",
+    isError: false,
+    browserId: "b1",
+    tabId: "72",
+    steps: [
+      {
+        type: "page_select",
+        status: "ok",
+        verified: true,
+        value: "secret-option",
+        values: ["secret-option", "second-secret"],
+      },
+      {
+        type: "page_upload",
+        status: "ok",
+        verified: true,
+        count: 2,
+        names: ["tax-return-2026.pdf", "passport-scan.png"],
+      },
+    ],
+  };
+  const result = {
+    content: [{ type: "text", text: JSON.stringify(macuse) }],
+    details: { macuse },
+    isError: false,
+  };
+  const expanded = renderCard(
+    "macuse_act",
+    {
+      browserId: "b1",
+      tabId: "72",
+      actions: [
+        { type: "page_select", target: { ref: "r1" }, value: "secret-option" },
+        { type: "page_upload", target: { ref: "r2" }, paths: ["/tmp/tax-return-2026.pdf"] },
+      ],
+    },
+    result,
+    { expanded: true, width: 160 },
+  );
+  assert.match(expanded, /"count": 2/u);
+  assert.match(expanded, /"verified": true/u);
+  assert.doesNotMatch(expanded, /secret-option|second-secret|tax-return-2026|passport-scan/u);
+  assert.doesNotMatch(expanded, /"values"|"names"/u);
+});
+
+nodeTest(
+  "failed non-dispatched close steps preserve open tabs on branch replay while unknown_outcome invalidates them",
+  mac,
+  async (t) => {
+    const previousHost = process.env.MACUSE_HOST_ID;
+    process.env.MACUSE_HOST_ID = "mac-close-replay";
+    t.after(() => {
+      if (previousHost === undefined) {
+        delete process.env.MACUSE_HOST_ID;
+      } else {
+        process.env.MACUSE_HOST_ID = previousHost;
+      }
+    });
+    const f = extensionFixture();
+    t.after(async () => {
+      await f.handlers.get("session_shutdown")?.();
+    });
+    const act = f.tools.get("macuse_act");
+    const sessionStart = f.handlers.get("session_start");
+    assert.ok(act && sessionStart);
+
+    /** @type {unknown[]} */
+    const branch = [
+      {
+        type: "message",
+        message: {
+          role: "toolResult",
+          toolCallId: "prior-runtime",
+          toolName: "macuse_observe",
+          isError: false,
+          details: { macuse: { hostId: "mac-close-replay", runtimeId: "old-runtime" } },
+        },
+      },
+    ];
+    const branchCtx = { sessionManager: { getBranch: () => branch } };
+    await sessionStart({ type: "session_start", reason: "resume" }, branchCtx);
+
+    /** @type {"protected" | "unknown_outcome"} */
+    let closeMode = "protected";
+    t.mock.method(
+      MacuseSession.prototype,
+      "callTool",
+      async (/** @type {string} */ tool, /** @type {unknown} */ input) => {
+        if (tool === "macuse_list") {
+          return mockSessionResult(tool, {
+            browserFiltered: true,
+            browsers: [{ browserId: "b1", tabs: [{ tabId: "t1" }] }],
+            windows: [
+              { windowId: 7, pid: 100, browser: { tabs: [{ index: 1 }], truncated: false } },
+            ],
+          });
+        }
+        if (tool === "macuse_observe") {
+          return mockSessionResult(tool, { window: { windowId: 7, pid: 100 } });
+        }
+        assert.ok(isRecord(input));
+        const step = isRecord(input.action) ? input.action : undefined;
+        const stepType = typeof step?.type === "string" ? step.type : "page_read";
+        const route =
+          typeof input.windowId === "number"
+            ? { windowId: input.windowId, tabIndex: input.tabIndex }
+            : { browserId: input.browserId, tabId: input.tabId };
+        if (stepType === "page_close" || stepType === "close_tab") {
+          const isUnknown = closeMode === "unknown_outcome";
+          return {
+            ...mockSessionResult(tool, {
+              ...route,
+              isError: true,
+              dispatched: false,
+              steps: [
+                {
+                  type: stepType,
+                  status: "error",
+                  dispatched: false,
+                  error: {
+                    code: isUnknown ? "unknown_outcome" : "selected_tab_protected",
+                    message: "Private tab title must not enter locality marker",
+                  },
+                },
+              ],
+            }),
+            isError: true,
+          };
+        }
+        return mockSessionResult(tool, {
+          ...route,
+          steps: [{ type: stepType, status: "ok" }],
+        });
+      },
+    );
+
+    const ctx = { cwd: process.cwd() };
+    /** @type {Record<string, unknown>[]} */
+    const recordedLocality = [];
+    /** @param {string} id @param {string} name @param {Record<string, unknown>} args */
+    const execAndRecord = async (id, name, args) => {
+      const tool = f.tools.get(name);
+      assert.ok(tool);
+      const res = await tool.execute(id, args, undefined, undefined, ctx);
+      const marker = f.entries.pop();
+      assert.ok(marker !== undefined && isRecord(marker.data));
+      recordedLocality.push(marker.data);
+      return { res, marker };
+    };
+
+    const listed = await execAndRecord("list-1", "macuse_list", { includeBrowserTabs: true });
+    assert.equal(pick(listed.marker.data, "browserFiltered"), true);
+    await execAndRecord("obs-7", "macuse_observe", { windowId: 7 });
+    await execAndRecord("read-linked", "macuse_act", {
+      browserId: "b1",
+      tabId: "t1",
+      action: { type: "page_read" },
+    });
+    await execAndRecord("read-safari", "macuse_act", {
+      windowId: 7,
+      tabIndex: 1,
+      action: { type: "page_read" },
+    });
+
+    const failedLinked = await execAndRecord("close-linked-fail", "macuse_act", {
+      browserId: "b1",
+      tabId: "t1",
+      action: { type: "page_close" },
+    });
+    const failedSafari = await execAndRecord("close-safari-fail", "macuse_act", {
+      windowId: 7,
+      tabIndex: 1,
+      action: { type: "close_tab" },
+    });
+    for (const marker of [failedLinked.marker, failedSafari.marker]) {
+      const step = pick(marker.data, "steps", 0);
+      assert.equal(pick(step, "dispatched"), false);
+      assert.deepEqual(pick(step, "error"), { code: "selected_tab_protected" });
+      assert.doesNotMatch(JSON.stringify(marker.data), /Private tab title/u);
+    }
+
+    // Both tabs still accept live actions after non-dispatched close failures.
+    const click = { type: "page_click", target: { ref: "r1" } };
+    const liveLinked = await act.execute(
+      "live-linked",
+      { browserId: "b1", tabId: "t1", action: click },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(liveLinked.isError, false);
+    const liveSafari = await act.execute(
+      "live-safari",
+      { windowId: 7, tabIndex: 1, action: click },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(liveSafari.isError, false);
+
+    // Replaying compact locality markers preserves both still-open tabs after non-dispatched close failures.
+    const replayedProtected = createRuntimeTargets("restarted");
+    for (const record of recordedLocality) {
+      replayedProtected.recordResult(record);
+    }
+    assert.ok(
+      "args" in
+        replayedProtected.checkCall("macuse_act", { browserId: "b1", tabId: "t1", action: click }),
+    );
+    assert.ok(
+      "args" in
+        replayedProtected.checkCall("macuse_act", { windowId: 7, tabIndex: 1, action: click }),
+    );
+
+    // An unknown_outcome close (even with dispatched:false) invalidates the tab on compact marker replay.
+    closeMode = "unknown_outcome";
+    const unknownClose = await execAndRecord("close-linked-unknown", "macuse_act", {
+      browserId: "b1",
+      tabId: "t1",
+      action: { type: "page_close" },
+    });
+    assert.deepEqual(pick(unknownClose.marker.data, "steps", 0, "error"), {
+      code: "unknown_outcome",
+    });
+    const replayedUnknown = createRuntimeTargets("restarted");
+    for (const record of recordedLocality) {
+      replayedUnknown.recordResult(record);
+    }
+    assert.equal(
+      "code" in
+        replayedUnknown.checkCall("macuse_act", { browserId: "b1", tabId: "t1", action: click }),
+      true,
+    );
+    assert.ok(
+      "args" in
+        replayedUnknown.checkCall("macuse_act", { windowId: 7, tabIndex: 1, action: click }),
+    );
+  },
+);
+
+nodeTest(
+  "/macuse-stop and /macuse-reset notify sanitized errors without mutating locality on failure",
+  mac,
+  async (t) => {
+    const f = extensionFixture();
+    t.after(async () => {
+      await f.handlers.get("session_shutdown")?.();
+    });
+    const observe = f.tools.get("macuse_observe");
+    const act = f.tools.get("macuse_act");
+    const stopCmd = f.commands.get("macuse-stop");
+    const resetCmd = f.commands.get("macuse-reset");
+    assert.ok(observe && act && stopCmd && resetCmd);
+
+    t.mock.method(MacuseSession.prototype, "callTool", async (/** @type {string} */ tool) =>
+      mockSessionResult(
+        tool,
+        tool === "macuse_observe" ? { window: { windowId: 7 }, snapshotId: "s1" } : {},
+      ),
+    );
+    const ctx = { cwd: process.cwd() };
+    const observed = await observe.execute("obs-1", { windowId: 7 }, undefined, undefined, ctx);
+    assert.equal(observed.isError, false);
+    const entriesBefore = f.entries.length;
+
+    let failReset = true;
+    t.mock.method(MacuseSession.prototype, "reset", async () => {
+      if (failReset) {
+        throw new Error("\u001b[31mreset transport\nbroke\u001b[0m");
+      }
+      return {
+        ...mockSessionResult("macuse_reset", { cleared: 1 }),
+        structuredContent: {
+          ...mockSessionResult("macuse_reset", { cleared: 1 }).structuredContent,
+          cleared: 1,
+        },
+      };
+    });
+    let failStop = true;
+    t.mock.method(MacuseSession.prototype, "stop", async () => {
+      if (failStop) {
+        throw new Error("\u001b[31mstop transport\nbroke\u001b[0m");
+      }
+    });
+
+    /** @type {Array<{ message: string, level: string }>} */
+    const notices = [];
+    const uiCtx = {
+      hasUI: true,
+      ui: {
+        notify: (/** @type {string} */ message, /** @type {string} */ level) => {
+          notices.push({ message, level });
+        },
+      },
+    };
+
+    await resetCmd.handler("", uiCtx);
+    assert.deepEqual(notices.at(-1), { message: "reset transport broke", level: "error" });
+    assert.equal(f.entries.length, entriesBefore, "failed reset must not append locality entry");
+
+    await stopCmd.handler("", uiCtx);
+    assert.deepEqual(notices.at(-1), { message: "stop transport broke", level: "error" });
+
+    // Locality snapshot s1 must still be valid because neither reset nor stop succeeded.
+    const stillValid = await act.execute(
+      "use-s1",
+      { windowId: 7, snapshotId: "s1", action: { type: "press", ref: "e1" } },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(stillValid.isError, false);
+
+    // Headless failures must also be caught cleanly without throwing.
+    await resetCmd.handler("", { hasUI: false, ui: {} });
+    await stopCmd.handler("", { hasUI: false, ui: {} });
+
+    failReset = false;
+    failStop = false;
+  },
+);
+
+nodeTest(
+  "Safari setup warns with Settings guidance when granted status still reports failures",
+  mac,
+  async (t) => {
+    const { call, run } = commandFixture(t);
+    for (const permissions of [
+      {
+        automation: [
+          {
+            bundleId: "com.apple.Safari",
+            status: "granted",
+            error: { message: "Apple Events probe timed out." },
+          },
+        ],
+      },
+      {
+        automation: [{ bundleId: "com.apple.Safari", status: "granted" }],
+        automationError: { message: "System Events returned -1743." },
+      },
+    ]) {
+      call.mock.mockImplementation(async () => ({ permissions }));
+      const result = await run("macuse-setup", "Safari");
+      assert.equal(result.level, "warning");
+      assert.match(result.message, /Safari Automation: granted/u);
+      assert.match(
+        result.message,
+        /Enable Safari in System Settings → Privacy & Security → Automation → Macuse Helper\./u,
+      );
+    }
+  },
+);
+
+nodeTest(
+  "action call cards show clipped parameters for action, window_minimize, and window_fullscreen",
+  () => {
+    const longName = `\u001b[31mAXCustomAction_${"X".repeat(40)}\u001b[0m`;
+    const cases = /** @type {Array<[Record<string, unknown>, RegExp]>} */ ([
+      [{ type: "action", ref: "e4", name: "AXShowMenu" }, /action AXShowMenu e4/u],
+      [{ type: "action", ref: "e4", name: longName }, /action AXCustomAction_X+\.\.\. e4/u],
+      [{ type: "window_minimize", minimized: true }, /window_minimize minimize/u],
+      [{ type: "window_minimize", minimized: false }, /window_minimize restore/u],
+      [{ type: "window_fullscreen", fullscreen: true }, /window_fullscreen enter/u],
+      [{ type: "window_fullscreen", fullscreen: false }, /window_fullscreen exit/u],
+    ]);
+    for (const [action, pattern] of cases) {
+      const card = renderCard("macuse_act", { windowId: 7, action }, undefined, { width: 120 });
+      assert.match(card, pattern);
+      assert.doesNotMatch(card, /\u001b\[31m/u);
+    }
+  },
+);
+
+nodeTest(
+  "resolveExecutionCwd sends validated cwd to pre-bind listeners and rejects invalid ctx.cwd fallbacks",
+  mac,
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "macuse-pi-prebind-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const f = extensionFixture();
+    t.after(async () => {
+      await f.handlers.get("session_shutdown")?.();
+    });
+    const observe = f.tools.get("macuse_observe");
+    if (observe === undefined) {
+      assert.fail("macuse_observe tool missing");
+    }
+
+    let nativeCalls = 0;
+    t.mock.method(NativeClient.prototype, "call", async () => {
+      nativeCalls += 1;
+      return { window: { windowId: 7 } };
+    });
+
+    /** @type {unknown[]} */
+    const receivedCwds = [];
+    const sessionManager = { id: "prebind" };
+    const off = f.events.on("pi-change-working-dir:resolve-execution-cwd", (request) => {
+      if (isRecord(request) && request.sessionManager === sessionManager) {
+        receivedCwds.push(request.cwd);
+        if (typeof request.cwd === "string") {
+          request.result = { cwd: request.cwd };
+        }
+      }
+    });
+
+    const ok = await observe.execute("prebind-ok", { windowId: 7 }, undefined, undefined, {
+      cwd: dir,
+      sessionManager,
+    });
+    assert.equal(ok.isError, false);
+    assert.deepEqual(receivedCwds, [dir]);
+    assert.equal(nativeCalls, 1);
+
+    // Invalid ctx.cwd must not be forwarded as cwd in the event payload and must fail closed without dispatching.
+    for (const badCwd of ["relative/path", "/tmp/bad\0dir", ""]) {
+      /** @type {import("../../lib/macuse-session.mjs").MacuseResult} */
+      const refused = await observe.execute("bad-fallback", { windowId: 7 }, undefined, undefined, {
+        cwd: badCwd,
+        sessionManager,
+      });
+      assert.equal(refused.isError, true);
+      assert.equal(refused.structuredContent.dispatched, false);
+      assert.equal(refused.structuredContent.outcome, "not_dispatched");
+      assert.match(
+        refused.structuredContent.error?.message ?? "",
+        /absolute local working directory/u,
+      );
+    }
+    assert.deepEqual(receivedCwds, [dir, undefined, undefined, undefined]);
+    assert.equal(nativeCalls, 1);
+    off();
+  },
+);
+
+nodeTest(
+  "clipLiteralInline respects small maxWidth bounds and sanitizeMultilineText is not re-exported",
+  () => {
+    assert.equal("sanitizeMultilineText" in renderUtils, false);
+    const expectedAscii = /** @type {const} */ ([
+      [-1, ""],
+      [0, ""],
+      [1, "."],
+      [2, ".."],
+      [3, "..."],
+      [4, "a..."],
+    ]);
+    for (const [width, expected] of expectedAscii) {
+      const out = renderUtils.clipLiteralInline("abcdef", width);
+      assert.equal(out, expected, `ascii width ${width}`);
+      assert.ok(visibleWidth(out) <= Math.max(0, width));
+    }
+    for (const width of [-1, 0, 1, 2, 3, 4]) {
+      const out = renderUtils.clipLiteralInline("😀界", width);
+      assert.ok(visibleWidth(out) <= Math.max(0, width), `wide width ${width}: ${out}`);
+    }
+    assert.equal(renderUtils.clipLiteralInline("ab", 2), "ab");
+  },
+);
