@@ -11,6 +11,20 @@ import { pathToFileURL } from "node:url";
 const MAX_QUEUED_OUTPUT_BYTES = 64 * 1024 * 1024;
 const SHUTDOWN_SIGNALS = /** @type {const} */ (["SIGINT", "SIGTERM", "SIGHUP"]);
 
+/** @typedef {(typeof SHUTDOWN_SIGNALS)[number]} ShutdownSignal */
+
+/** @param {ShutdownSignal} signal */
+function shutdownExitCode(signal) {
+  switch (signal) {
+    case "SIGINT":
+      return 130;
+    case "SIGTERM":
+      return 143;
+    case "SIGHUP":
+      return 129;
+  }
+}
+
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 function object(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -226,15 +240,31 @@ function bridgeOutput(stopInput) {
   };
 }
 
+/** @param {{ exitIfOverflowed: () => void }} output @param {ShutdownSignal | undefined} signal */
+function exitAfterShutdown(output, signal) {
+  output.exitIfOverflowed();
+  if (signal !== undefined) {
+    // Node leaves stdio descriptors open on destroy; exit after cleanup even if stdout is blocked.
+    process.exit(shutdownExitCode(signal));
+  }
+}
+
 /** @param {MacuseSessionLike} session */
 async function serve(session) {
   /** @type {Map<number, Call>} */
   const calls = new Map();
   let inputFailed = false;
+  /** @type {ShutdownSignal | undefined} */
+  let shutdownSignal;
   const isInputFailed = () => inputFailed;
   const stopInput = () => {
     inputFailed = true;
     process.stdin.destroy();
+  };
+  /** @param {ShutdownSignal} signal */
+  const onShutdownSignal = (signal) => {
+    shutdownSignal ??= signal;
+    stopInput();
   };
   process.stdin.on("error", stopInput);
   const output = bridgeOutput(stopInput);
@@ -242,7 +272,7 @@ async function serve(session) {
   /** @param {number} id @param {number} code @param {string} message */
   const fail = (id, code, message) => send({ id, error: { code, message } });
   SHUTDOWN_SIGNALS.forEach((signal) => {
-    process.on(signal, stopInput);
+    process.on(signal, onShutdownSignal);
   });
   try {
     send({ method: "ready" });
@@ -305,10 +335,11 @@ async function serve(session) {
     try {
       await session.stop();
     } finally {
+      process.stdin.off("error", stopInput);
       SHUTDOWN_SIGNALS.forEach((signal) => {
-        process.off(signal, stopInput);
+        process.off(signal, onShutdownSignal);
       });
-      output.exitIfOverflowed();
+      exitAfterShutdown(output, shutdownSignal);
     }
   }
 }

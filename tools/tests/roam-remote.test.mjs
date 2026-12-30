@@ -338,6 +338,7 @@ nodeTest(
     }
     if (tool === "prompt") return await requestCode("reuse.test", signal);
     if (tool === "large") return "x".repeat(input ?? 256 * 1024);
+    if (tool === "mark") { process.stderr.write("marked\\n"); return "ok"; }
     if (tool === "breakInput") process.stdin.destroy(new Error("input failed"));
     return input;
   }
@@ -528,6 +529,26 @@ nodeTest(
         assert.equal((await bridge.stderr.next()).value, "cancelled");
         assert.equal((await bridge.stderr.next()).value, "stopped");
         assert.deepEqual(await exit, [1, null]);
+      },
+    );
+
+    await t.test(
+      "SIGTERM cancels active work and exits even with an under-budget frame queued on paused stdout",
+      { timeout: 6_000 },
+      async (subtest) => {
+        const bridge = await launch(subtest);
+        const exit = once(bridge.child, "exit");
+        bridge.child.stdout.pause();
+        bridge.call(1, "hold");
+        assert.equal((await bridge.stderr.next()).value, "held");
+        // Single 2 MiB frame stays well under the 64 MiB overflow cap but blocks on the paused pipe.
+        bridge.call(2, "large", 2 * 1024 * 1024);
+        bridge.call(3, "mark");
+        assert.equal((await bridge.stderr.next()).value, "marked");
+        bridge.child.kill("SIGTERM");
+        assert.equal((await bridge.stderr.next()).value, "cancelled");
+        assert.equal((await bridge.stderr.next()).value, "stopped");
+        assert.deepEqual(await exit, [143, null]);
       },
     );
   },
