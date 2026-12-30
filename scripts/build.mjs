@@ -1,7 +1,14 @@
-import { mkdirSync, mkdtempDisposableSync, readdirSync, renameSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempDisposableSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { resolve } from "node:path";
 
-/** @param {typeof import("esbuild")} esbuild @param {string} [root] */
+/** @param {{ build: (options: import("esbuild").BuildOptions) => Promise<unknown> }} esbuild @param {string} [root] */
 export async function buildPackage(esbuild, root = resolve(import.meta.dirname, "..")) {
   const dist = resolve(root, "dist");
   mkdirSync(dist, { recursive: true });
@@ -43,10 +50,19 @@ export async function buildPackage(esbuild, root = resolve(import.meta.dirname, 
     // Keep helper hashing and native asset paths relative to the installed session module.
     external: [resolve(root, "lib", "macuse-session.mjs")],
   });
+  const durableEntry = resolve(durableStaging, "index.js");
+  for (const path of [
+    resolve(output, "macuse.js"),
+    resolve(output, "macuse-darwin.js"),
+    durableEntry,
+  ]) {
+    if (statSync(path, { throwIfNoEntry: false })?.isFile() !== true) {
+      throw new Error(`Missing build output: ${path}`);
+    }
+  }
   const durableTarget = resolve(dist, "durable");
-  mkdirSync(durableTarget, { recursive: true });
-  renameSync(resolve(durableStaging, "index.js"), resolve(durableTarget, "index.js"));
   mkdirSync(target, { recursive: true });
+  mkdirSync(durableTarget, { recursive: true });
   const files = readdirSync(output);
   // Publish chunks before the stable entries that import them, and keep old chunks until both entries exist.
   const priority = (/** @type {string} */ name) => {
@@ -63,6 +79,7 @@ export async function buildPackage(esbuild, root = resolve(import.meta.dirname, 
       rmSync(resolve(target, name), { recursive: true, force: true });
     }
   }
+  renameSync(durableEntry, resolve(durableTarget, "index.js"));
 }
 
 if (import.meta.main) {

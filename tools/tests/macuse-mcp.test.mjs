@@ -1,40 +1,31 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { createInterface } from "node:readline";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
-import { Client } from "@modelcontextprotocol/client";
+import {
+  CLIENT_CAPABILITIES_META_KEY,
+  CLIENT_INFO_META_KEY,
+  Client,
+  PROTOCOL_VERSION_META_KEY,
+  SERVER_INFO_META_KEY,
+} from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { isObject } from "../../lib/guards.mjs";
 import { focusGuidance } from "../../lib/tools.mjs";
 
 const mcpScript = fileURLToPath(new URL("../macuse-mcp.mjs", import.meta.url));
+const session = new URL("../../lib/macuse-session.mjs", import.meta.url).href;
 
-nodeTest(
-  "MCP retries failed session initialization and bounds oversized dispatch evidence",
-  async () => {
-    const session = new URL("../../lib/macuse-session.mjs", import.meta.url).href;
-    const replacement = `
+/** @param {string} implementation */
+function withSessionStub(implementation) {
+  const replacement = `
     import { failureResult } from ${JSON.stringify(session)};
     export { failureResult };
-    let calls = 0;
-    export class MacuseSession {
-      constructor() {
-        if (++calls === 1) throw new Error("startup unavailable");
-      }
-      async callTool(name) {
-        const result = failureResult(name, "x".repeat(11_000_000), "unknown");
-        result.structuredContent.error.code = "unknown_outcome";
-        Object.assign(result.structuredContent, {
-          browserTabChanged: false, browserFocusChanged: true, dispatched: true,
-          steps: [{ type: "page_click", status: "unknown", dispatched: true, error: { code: "unknown_outcome" }, focusBefore: "x".repeat(11_000_000) }],
-        });
-        return result;
-      }
-      async stop() {}
-    }
+    ${implementation}
   `;
-    const preload = `
+  const preload = `
     import { registerHooks } from "node:module";
     registerHooks({ resolve(specifier, context, next) {
       return context.parentURL?.endsWith("/macuse-mcp.mjs") && specifier.endsWith("/macuse-session.mjs")
@@ -42,10 +33,51 @@ nodeTest(
         : next(specifier, context);
     } });
   `;
-    const transport = new StdioClientTransport({
-      command: process.execPath,
-      args: ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, mcpScript],
-    });
+  return ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, mcpScript];
+}
+
+/** @param {import("node:test").TestContext} t @param {string[]} [args] */
+function spawnMcp(t, args = [mcpScript]) {
+  const child = spawn(process.execPath, args, { stdio: ["pipe", "pipe", "pipe"] });
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+    }
+  });
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (/** @type {string} */ chunk) => {
+    stderr += chunk;
+  });
+  return { child, getStderr: () => stderr };
+}
+
+nodeTest(
+  "MCP retries failed session initialization and bounds oversized dispatch evidence",
+  async () => {
+    const args = withSessionStub(`
+    let calls = 0;
+    export class MacuseSession {
+      constructor() {
+        if (++calls === 1) throw new Error("startup unavailable");
+      }
+      async callTool(name, args) {
+        const message = args.short ? "permission denied" : "x".repeat(11_000_000);
+        const result = failureResult(name, message, "unknown");
+        result.structuredContent.error.code = "unknown_outcome";
+        Object.assign(result.structuredContent, {
+          browserTabChanged: false, browserFocusChanged: true, dispatched: true,
+          steps: [{
+            type: "page_click", status: "unknown", dispatched: true,
+            error: { code: "unknown_outcome", message },
+            focusBefore: "x".repeat(11_000_000),
+          }],
+        });
+        return result;
+      }
+      async stop() {}
+    }
+  `);
+    const transport = new StdioClientTransport({ command: process.execPath, args });
     const client = new Client({ name: "macuse-recovery", version: "1" });
     try {
       await client.connect(transport);
@@ -53,22 +85,31 @@ nodeTest(
       const first = await client.callTool(request);
       assert.ok(isObject(first.structuredContent));
       assert.equal(first.structuredContent.outcome, "not_dispatched");
-      const retry = await client.callTool(request);
-      assert.ok(isObject(retry.structuredContent));
-      assert.equal(retry.structuredContent.outcome, "unknown");
-      assert.ok(isObject(retry.structuredContent.error));
-      assert.equal(retry.structuredContent.error.code, "unknown_outcome");
-      assert.equal(retry.structuredContent.dispatched, true);
-      assert.equal(retry.structuredContent.browserTabChanged, false);
-      assert.equal(retry.structuredContent.browserFocusChanged, true);
-      assert.deepEqual(retry.structuredContent.steps, [
-        {
-          type: "page_click",
-          status: "unknown",
-          dispatched: true,
-          error: { code: "unknown_outcome" },
-        },
-      ]);
+      assert.deepEqual(first.structuredContent.error, {
+        message: "Macuse failed to start: startup unavailable",
+      });
+      for (const short of [false, true]) {
+        const retry = await client.callTool({ ...request, arguments: { short } });
+        assert.ok(isObject(retry.structuredContent));
+        assert.equal(retry.structuredContent.outcome, "unknown");
+        assert.deepEqual(retry.structuredContent.error, {
+          message: short
+            ? "permission denied"
+            : "The original error exceeded the MCP stdio reply budget.",
+          code: "unknown_outcome",
+        });
+        assert.equal(retry.structuredContent.dispatched, true);
+        assert.equal(retry.structuredContent.browserTabChanged, false);
+        assert.equal(retry.structuredContent.browserFocusChanged, true);
+        assert.deepEqual(retry.structuredContent.steps, [
+          {
+            type: "page_click",
+            status: "unknown",
+            dispatched: true,
+            error: { code: "unknown_outcome", ...(short ? { message: "permission denied" } : {}) },
+          },
+        ]);
+      }
     } finally {
       await client.close();
     }
@@ -136,18 +177,72 @@ nodeTest("macuse-mcp publishes concise client-neutral instructions on initialize
   }
 });
 
-nodeTest("macuse-mcp reports protocol errors without failing shutdown", async () => {
-  const child = spawn(process.execPath, [mcpScript], {
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  let stderr = "";
-  child.stderr.setEncoding("utf8").on("data", (/** @type {string} */ chunk) => {
-    stderr += chunk;
-  });
-  child.stdin.end('{"foo":1}\n');
-  /** @type {unknown[]} */
-  const closeEvent = await once(child, "close");
-  assert.equal(closeEvent[0], 0, stderr);
-  assert.match(stderr, /^macuse: /mu);
-  assert.doesNotMatch(stderr, /shutdown failed/u);
-});
+nodeTest(
+  "macuse-mcp reports protocol errors without failing shutdown",
+  { timeout: 5000 },
+  async (t) => {
+    const { child, getStderr } = spawnMcp(t);
+    const closed = once(child, "close", { signal: t.signal });
+    child.stdin.end('{"foo":1}\n');
+    const [status] = /** @type {unknown[]} */ (await closed);
+    const stderr = getStderr();
+    assert.equal(status, 0, stderr);
+    assert.match(stderr, /^macuse: /mu);
+    assert.doesNotMatch(stderr, /^(?:macuse: Error:|macuse shutdown failed)/mu);
+  },
+);
+
+nodeTest(
+  "MCP 2026-07-28 reports a thrown tool call and exits 1 on shutdown failure",
+  { timeout: 5000 },
+  async (t) => {
+    const args = withSessionStub(`
+    export class MacuseSession {
+      callTool() { throw new Error("tool call threw"); }
+      async stop() { throw new Error("session stop rejected"); }
+    }
+  `);
+    const { child, getStderr } = spawnMcp(t, args);
+    const lines = createInterface({ input: child.stdout });
+    t.after(() => lines.close());
+    const response = once(lines, "line", { signal: t.signal });
+    child.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "macuse_act",
+          arguments: {},
+          _meta: {
+            [PROTOCOL_VERSION_META_KEY]: "2026-07-28",
+            [CLIENT_INFO_META_KEY]: { name: "macuse-modern-test", version: "1" },
+            [CLIENT_CAPABILITIES_META_KEY]: {},
+          },
+        },
+      })}\n`,
+    );
+    const [line] = /** @type {unknown[]} */ (await response);
+    const reply = /** @type {unknown} */ (JSON.parse(String(line)));
+    assert.ok(isObject(reply) && isObject(reply.result), String(line));
+    assert.equal(reply.id, 1);
+    const { result } = reply;
+    assert.equal(result.resultType, "complete");
+    assert.ok(isObject(result._meta));
+    const server = result._meta[SERVER_INFO_META_KEY];
+    assert.ok(isObject(server));
+    assert.equal(server.name, "macuse");
+    assert.equal(result.isError, true);
+    assert.ok(isObject(result.structuredContent));
+    assert.equal(result.structuredContent.outcome, "unknown");
+    assert.deepEqual(result.structuredContent.error, {
+      message:
+        "macuse failed: tool call threw. Inspect application state; do not automatically replay an action.",
+    });
+    const closed = once(child, "close", { signal: t.signal });
+    child.stdin.end();
+    const [status] = /** @type {unknown[]} */ (await closed);
+    assert.equal(status, 1, getStderr());
+    assert.equal(getStderr(), "macuse shutdown failed: session stop rejected\n");
+  },
+);

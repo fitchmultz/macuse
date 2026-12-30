@@ -7,20 +7,20 @@ import { pathToFileURL } from "node:url";
 import manifest from "../package.json" with { type: "json" };
 import { buildPackage } from "./build.mjs";
 
-function localEsbuild() {
+async function localEsbuild() {
   try {
-    import.meta.resolve("esbuild");
-    return true;
+    return await import("esbuild");
   } catch {
-    return false;
+    return null;
   }
 }
 
 /** @param {string} url @returns {Promise<typeof import("esbuild")>} */
 const loadEsbuild = (url) => import(url);
 
-if (localEsbuild()) {
-  await buildPackage(await import("esbuild"));
+const esbuild = await localEsbuild();
+if (esbuild !== null) {
+  await buildPackage(esbuild);
 } else {
   // Git installs omit dev dependencies. Never install or prune the checkout's dependency tree.
   using temp = mkdtempDisposableSync(join(tmpdir(), "pi-esbuild-"));

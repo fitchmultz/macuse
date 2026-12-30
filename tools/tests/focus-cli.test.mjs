@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtempDisposableSync, readFileSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
 import { isObject } from "../../lib/guards.mjs";
@@ -176,6 +178,7 @@ nodeTest("focus options reject invalid input without echoing it", () => {
     ["focus", "--last"],
     ["focus", "--last", "fixture-private"],
     ["focus", "--fixture-private"],
+    ["-h", "focus", "--fixture-private"],
     ["focus", "--last", "1w"],
     ["focus", "--last", "0"],
     ["focus", "--last", "0s"],
@@ -254,28 +257,32 @@ nodeTest("session reports malformed lines in the tool-result shape and defaults 
 /**
  * @param {string} mode
  * @param {string[]} args
+ * @param {{ method: string, value: unknown }} [reply]
  */
-function runDoctor(mode, args) {
+function runDoctor(mode, args, reply) {
   const source = `
-    if (process.env.DOCTOR_CASE === "wrong-arch") Object.defineProperty(process, "arch", { value: "x64" });
+    const mode = process.env.DOCTOR_CASE;
+    const reply = ${JSON.stringify(reply ?? null)};
     export class NativeClient {
       async call(method) {
-        if (method === "ping") return process.env.DOCTOR_CASE === "launch-failed"
+        if (reply?.method === method) return reply.value;
+        if (method === "ping") return mode.startsWith("launch-failed")
           ? Promise.reject(new Error("helper launch failed"))
           : { pong: true, pid: 42, version: "1.0.0" };
-        if (method === "permissions") return process.env.DOCTOR_CASE === "denied"
+        if (method === "permissions") return mode === "denied"
           ? { accessibility: false, screenCapture: false, automation: [] }
           : { accessibility: true, screenCapture: false, automation: [
             { bundleId: "granted", pid: 1, status: "granted" },
             { bundleId: "prompt", pid: 2, status: "not_determined", hint: "Enable" },
             { bundleId: "denied", pid: 3, status: "denied", hint: "Enable" },
             { bundleId: "unavailable", pid: 4, status: "unavailable" },
+            { bundleId: null, pid: 5, status: "granted" },
           ] };
         if (method === "list") return { displays: [], windows: [], unavailable: [{ app: "Hidden" }] };
         throw new Error(method);
       }
       status() {
-        return process.env.DOCTOR_CASE === "launch-failed"
+        return mode === "launch-failed"
           ? {}
           : { bundlePath: "/tmp/x.app", signingMode: "release", transport: "stdio" };
       }
@@ -283,7 +290,17 @@ function runDoctor(mode, args) {
     }
   `;
   const preload = `data:text/javascript,${encodeURIComponent(`
-    import { registerHooks } from "node:module";
+    import assert from "node:assert/strict";
+    import cp from "node:child_process";
+    import { registerHooks, syncBuiltinESMExports } from "node:module";
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    Object.defineProperty(process, "arch", { value: process.env.DOCTOR_CASE === "wrong-arch" ? "x64" : "arm64" });
+    cp.spawnSync = (exe, args) => {
+      assert.equal(exe, "/usr/bin/codesign");
+      assert.deepEqual(args, ["--verify", "--strict", "/tmp/x.app"]);
+      return { status: 0, signal: null, stdout: "", stderr: "" };
+    };
+    syncBuiltinESMExports();
     const source = ${JSON.stringify(source)};
     registerHooks({
       resolve(specifier, context, next) {
@@ -329,58 +346,135 @@ function doctorStatus(checks, name) {
   return doctorCheck(checks, name).status;
 }
 
-nodeTest(
-  "macuse-doctor reports automation, permission, discovery and launch checks",
-  { skip: process.platform !== "darwin" || process.arch !== "arm64" },
-  () => {
-    const normal = doctorChecks(runDoctor("normal", ["--json"]).stdout);
-    assert.ok(!normal.some(({ name }) => String(name).includes("Swift compiler")));
-    assert.equal(doctorStatus(normal, "Accessibility permission"), "pass");
-    const screen = doctorCheck(normal, "Screen Recording permission");
-    assert.equal(screen.status, "fail");
+nodeTest("macuse-doctor reports automation, permission, discovery and launch checks", () => {
+  const normal = doctorChecks(runDoctor("normal", ["--json"]).stdout);
+  assert.ok(!normal.some(({ name }) => String(name).includes("Swift compiler")));
+  assert.equal(doctorStatus(normal, "Accessibility permission"), "pass");
+  const screen = doctorCheck(normal, "Screen Recording permission");
+  assert.equal(screen.status, "fail");
+  assert.match(
+    String(screen.summary),
+    /System Settings > Privacy & Security > Screen & System Audio Recording.*macuse-doctor --prompt/u,
+  );
+  assert.equal(doctorStatus(normal, "Browser Automation (granted, PID 1)"), "pass");
+  assert.equal(doctorStatus(normal, "Browser Automation (prompt, PID 2)"), "skip");
+  assert.equal(doctorStatus(normal, "Browser Automation (denied, PID 3)"), "fail");
+  assert.equal(doctorStatus(normal, "Browser Automation (unavailable, PID 4)"), "fail");
+  assert.equal(doctorStatus(normal, "Browser Automation (null, PID 5)"), "pass");
+  assert.equal(doctorStatus(normal, "Display discovery"), "fail");
+  const windows = doctorCheck(normal, "Window discovery");
+  assert.equal(windows.status, "fail");
+  assert.equal(windows.summary, "No accessible windows found; 1 app could not be inspected.");
+
+  const prompted = doctorChecks(runDoctor("normal", ["--json", "--prompt"]).stdout);
+  assert.equal(doctorStatus(prompted, "Browser Automation (prompt, PID 2)"), "fail");
+
+  const denied = doctorChecks(runDoctor("denied", ["--json"]).stdout);
+  const deniedAccessibility = doctorCheck(denied, "Accessibility permission");
+  assert.equal(deniedAccessibility.status, "fail");
+  assert.equal(
+    deniedAccessibility.summary,
+    "Not granted. Enable Macuse Helper in System Settings > Privacy & Security > Accessibility, or run macuse-doctor --prompt.",
+  );
+  assert.equal(doctorStatus(denied, "Browser Automation"), "skip");
+  assert.equal(doctorStatus(denied, "Window discovery"), "skip");
+
+  const failed = runDoctor("launch-failed", ["--json"]);
+  assert.equal(failed.status, 1);
+  const failedChecks = doctorChecks(failed.stdout);
+  assert.equal(doctorStatus(failedChecks, "MacuseHelper.app installation"), "skip");
+  assert.equal(doctorStatus(failedChecks, "Helper code signing"), "skip");
+  assert.match(
+    String(doctorCheck(failedChecks, "Helper code signing").summary),
+    /because the helper ping failed/u,
+  );
+  assert.equal(doctorCheck(failedChecks, "Helper launch and ping").summary, "helper launch failed");
+
+  const stopped = runDoctor("launch-failed-with-bundle", ["--json"]);
+  assert.equal(stopped.status, 1);
+  const stoppedChecks = doctorChecks(stopped.stdout);
+  assert.equal(doctorStatus(stoppedChecks, "MacuseHelper.app installation"), "pass");
+  assert.equal(doctorStatus(stoppedChecks, "Helper code signing"), "pass");
+  assert.equal(doctorStatus(stoppedChecks, "Helper launch and ping"), "fail");
+  assert.ok(!stoppedChecks.some(({ name }) => name === "Accessibility permission"));
+
+  const wrongArch = doctorChecks(runDoctor("wrong-arch", ["--json"]).stdout);
+  assert.deepEqual(
+    wrongArch.map(({ name, status }) => [name, status]),
+    [
+      ["macOS platform", "pass"],
+      ["Apple silicon", "fail"],
+    ],
+  );
+});
+
+nodeTest("macuse-doctor reports malformed helper replies as failures", () => {
+  const ping = { pong: true, pid: 42, version: "1.0.0" };
+  for (const value of [
+    { ...ping, pid: 0 },
+    { ...ping, pid: -1 },
+    { ...ping, pid: 1.5 },
+    { ...ping, pid: Number.MAX_SAFE_INTEGER + 1 },
+    { ...ping, version: "" },
+  ]) {
+    const result = runDoctor("normal", ["--json"], { method: "ping", value });
+    assert.equal(result.status, 1);
+    const checks = doctorChecks(result.stdout);
+    assert.equal(doctorStatus(checks, "Helper launch and ping"), "fail");
     assert.match(
-      String(screen.summary),
-      /System Settings > Privacy & Security > Screen & System Audio Recording.*macuse-doctor --prompt/u,
+      String(doctorCheck(checks, "Helper launch and ping").summary),
+      /invalid ping reply/u,
     );
-    assert.equal(doctorStatus(normal, "Browser Automation (granted, PID 1)"), "pass");
-    assert.equal(doctorStatus(normal, "Browser Automation (prompt, PID 2)"), "skip");
-    assert.equal(doctorStatus(normal, "Browser Automation (denied, PID 3)"), "fail");
-    assert.equal(doctorStatus(normal, "Browser Automation (unavailable, PID 4)"), "fail");
-    assert.equal(doctorStatus(normal, "Display discovery"), "fail");
-    const windows = doctorCheck(normal, "Window discovery");
-    assert.equal(windows.status, "fail");
-    assert.equal(windows.summary, "No accessible windows found; 1 app could not be inspected.");
+  }
 
-    const prompted = doctorChecks(runDoctor("normal", ["--json", "--prompt"]).stdout);
-    assert.equal(doctorStatus(prompted, "Browser Automation (prompt, PID 2)"), "fail");
+  for (const entry of [
+    null,
+    { pid: 42, status: "granted" },
+    { bundleId: "browser", status: "granted" },
+    { bundleId: "browser", pid: 42, status: true },
+  ]) {
+    const result = runDoctor("normal", ["--json"], {
+      method: "permissions",
+      value: { accessibility: true, screenCapture: true, automation: [entry] },
+    });
+    assert.equal(result.status, 1);
+    const checks = doctorChecks(result.stdout);
+    assert.equal(doctorStatus(checks, "Accessibility permission"), "pass");
+    assert.equal(doctorStatus(checks, "Browser Automation"), "fail");
+    assert.match(String(doctorCheck(checks, "Browser Automation").summary), /invalid Automation/u);
+  }
 
-    const denied = doctorChecks(runDoctor("denied", ["--json"]).stdout);
-    const deniedAccessibility = doctorCheck(denied, "Accessibility permission");
-    assert.equal(deniedAccessibility.status, "fail");
-    assert.equal(
-      deniedAccessibility.summary,
-      "Not granted. Enable Macuse Helper in System Settings > Privacy & Security > Accessibility, or run macuse-doctor --prompt.",
-    );
-    assert.equal(doctorStatus(denied, "Browser Automation"), "skip");
-    assert.equal(doctorStatus(denied, "Window discovery"), "skip");
+  const list = { displays: [{}], windows: [], unavailable: [] };
+  for (const [field, invalid] of /** @type {const} */ ([
+    ["displays", null],
+    ["windows", undefined],
+    ["windows", {}],
+    ["unavailable", null],
+  ])) {
+    const result = runDoctor("normal", ["--json"], {
+      method: "list",
+      value: { ...list, [field]: invalid },
+    });
+    assert.equal(result.status, 1);
+    const discovery = doctorCheck(doctorChecks(result.stdout), "Display and window discovery");
+    assert.equal(discovery.status, "fail");
+    assert.match(String(discovery.summary), new RegExp(`"${field}"`, "u"));
+  }
+});
 
-    const failed = runDoctor("launch-failed", ["--json"]);
-    assert.equal(failed.status, 1);
-    const failedChecks = doctorChecks(failed.stdout);
-    assert.equal(doctorStatus(failedChecks, "MacuseHelper.app installation"), "skip");
-    assert.equal(doctorStatus(failedChecks, "Helper code signing"), "skip");
-    assert.equal(
-      doctorCheck(failedChecks, "Helper launch and ping").summary,
-      "helper launch failed",
-    );
-
-    const wrongArch = doctorChecks(runDoctor("wrong-arch", ["--json"]).stdout);
-    assert.deepEqual(
-      wrongArch.map(({ name, status }) => [name, status]),
-      [
-        ["macOS platform", "pass"],
-        ["Apple silicon", "fail"],
-      ],
-    );
-  },
-);
+nodeTest("macuse-doctor --out writes both reports even when some checks fail", () => {
+  using temp = mkdtempDisposableSync(join(tmpdir(), "macuse-doctor-report-"));
+  const out = join(temp.path, "report");
+  const result = runDoctor("normal", ["--json", "--out", out]);
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr, "");
+  assert.deepEqual(readdirSync(out).sort(), ["doctor.json", "doctor.md"]);
+  assert.equal(readFileSync(join(out, "doctor.json"), "utf8"), result.stdout);
+  const markdown = readFileSync(join(out, "doctor.md"), "utf8");
+  assert.match(markdown, /^# macuse doctor\n\nAttention required\./u);
+  assert.match(markdown, /\| fail \| Screen Recording permission \|/u);
+  assert.match(
+    markdown,
+    /\| pass \| Helper code signing \| Valid Developer ID release signature\. \|/u,
+  );
+});

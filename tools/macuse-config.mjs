@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   linkSync,
   lstatSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
@@ -13,7 +14,14 @@ import {
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { applyEdits, getNodeValue, modify, parseTree } from "jsonc-parser";
+import {
+  applyEdits,
+  createScanner,
+  findNodeAtLocation,
+  format,
+  modify,
+  parseTree,
+} from "jsonc-parser";
 import {
   ensureDir,
   REPO_ROOT,
@@ -41,11 +49,6 @@ const remoteTypes = new Set([
 ]);
 
 /** @typedef {{ type?: "stdio", command: string, args: string[], env: Record<string, string> }} ServerEntry */
-
-/** @param {unknown} value @returns {value is Record<string, unknown>} */
-function isRecord(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /** @param {unknown} error @param {string} code */
 function hasCode(error, code) {
@@ -109,42 +112,129 @@ function formatCodexToml(name, entry) {
   return `${lines.join("\n")}\n`;
 }
 
-/** @param {unknown} current @param {string} entryPath @param {ServerEntry} entry */
-function mergeEntry(current, entryPath, entry) {
-  if (current === undefined) {
-    return entry;
-  }
-  if (!isRecord(current)) {
-    throw new Error(`${entryPath} must be a JSON object.`);
-  }
-  const { env, ...custom } = current;
-  if (env !== undefined) {
-    if (!isRecord(env)) {
-      throw new Error(`${entryPath}.env must be a JSON object.`);
-    }
-    for (const [key, value] of Object.entries(env)) {
-      if (typeof value !== "string") {
-        throw new Error(`${entryPath}.env[${JSON.stringify(key)}] must be a string.`);
-      }
-    }
-  }
-  for (const key of ["serverUrl", "url", "httpUrl", "transport", "headers"]) {
-    delete custom[key];
-  }
-  if (typeof custom.type === "string" && remoteTypes.has(custom.type.toLowerCase())) {
-    delete custom.type;
-  }
-  return { ...custom, ...entry, env: { ...env, ...entry.env } };
-}
-
 /** @param {import("jsonc-parser").Node | undefined} parent @param {string} key @param {string} path */
 function configMember(parent, key, path) {
-  const members = parent?.children?.filter((node) => node.children?.[0]?.value === key) ?? [];
+  const members = properties(parent, key);
   // JSON.parse validates the last occurrence, while jsonc-parser edits the first.
   if (members.length > 1) {
     throw new Error(`${path}: duplicate keys for ${JSON.stringify(key)}.`);
   }
   return members[0]?.children?.[1];
+}
+
+/** @param {import("jsonc-parser").Node | undefined} parent @param {string} key */
+function properties(parent, key) {
+  return parent?.children?.filter((node) => node.children?.[0]?.value === key) ?? [];
+}
+
+/** @param {string} text @param {import("jsonc-parser").Node} property */
+function removeProperty(text, property) {
+  // jsonc-parser's deletion can swallow a neighboring member's comments.
+  // Remove only the property and one comma, leaving trivia between members intact.
+  const scanner = createScanner(text, true);
+  /** @param {number} offset */
+  const commaAfter = (offset) => {
+    scanner.setPosition(offset);
+    scanner.scan();
+    const next = scanner.getTokenOffset();
+    return text[next] === "," ? next : undefined;
+  };
+  let comma = commaAfter(property.offset + property.length);
+  if (comma === undefined) {
+    const siblings = property.parent?.children ?? [];
+    const previous = siblings[siblings.indexOf(property) - 1];
+    if (previous !== undefined) {
+      comma = commaAfter(previous.offset + previous.length);
+    }
+  }
+  return applyEdits(text, [
+    { offset: property.offset, length: property.length, content: "" },
+    ...(comma === undefined ? [] : [{ offset: comma, length: 1, content: "" }]),
+  ]);
+}
+
+/** @param {string} raw @param {string[]} path @param {boolean} keepLast */
+function removeMembers(raw, path, keepLast) {
+  const tree = parseTree(raw);
+  const parent = tree && findNodeAtLocation(tree, path.slice(0, -1));
+  const name = path.at(-1) ?? "";
+  const members = properties(parent, name);
+  if (keepLast) {
+    members.pop();
+  }
+  return members.reverse().reduce(removeProperty, raw);
+}
+
+/** @param {string} raw @param {string[]} path @param {unknown} value */
+function setMember(raw, path, value) {
+  const text = removeMembers(raw, path, true);
+  // Insert before existing members to keep trailing comments on their original values.
+  return applyEdits(text, modify(text, path, value, { getInsertionIndex: () => 0 }));
+}
+
+/** @param {import("jsonc-parser").Node | undefined} env @param {string} label */
+function validateEnv(env, label) {
+  if (env === undefined) {
+    return;
+  }
+  if (env.type !== "object") {
+    throw new Error(`${label}.env must be a JSON object.`);
+  }
+  const members = new Map(
+    env.children?.map(({ children }) => [String(children?.[0]?.value), children?.[1]?.type]),
+  );
+  for (const [key, type] of members) {
+    if (type !== "string") {
+      throw new Error(`${label}.env[${JSON.stringify(key)}] must be a string.`);
+    }
+  }
+}
+
+/** @param {string} raw @param {string[]} path @param {string} label @param {import("jsonc-parser").Node} node @param {ServerEntry} entry */
+function updateEntry(raw, path, label, node, { env, ...entry }) {
+  if (node.type !== "object") {
+    throw new Error(`${label} must be a JSON object.`);
+  }
+  const currentEnv = properties(node, "env").at(-1)?.children?.[1];
+  validateEnv(currentEnv, label);
+  let text = raw;
+  const remoteFields = ["serverUrl", "url", "httpUrl", "transport", "headers"];
+  const type = /** @type {unknown} */ (properties(node, "type").at(-1)?.children?.[1]?.value);
+  if (typeof type === "string" && remoteTypes.has(type.toLowerCase())) {
+    remoteFields.push("type");
+  }
+  for (const key of remoteFields) {
+    text = removeMembers(text, [...path, key], false);
+  }
+  for (const [key, value] of Object.entries(entry)) {
+    text = setMember(text, [...path, key], value);
+  }
+  const envPath = [...path, "env"];
+  if (currentEnv === undefined) {
+    return setMember(text, envPath, env);
+  }
+  text = removeMembers(text, envPath, true);
+  for (const [key, value] of Object.entries(env)) {
+    text = setMember(text, [...envPath, key], value);
+  }
+  return text;
+}
+
+/** @param {string} raw @param {string[]} path */
+function prettyEntry(raw, path) {
+  const tree = parseTree(raw);
+  const node = tree && findNodeAtLocation(tree, path);
+  if (node === undefined) {
+    return raw;
+  }
+  const { offset, length } = node;
+  const value = raw.slice(offset, offset + length);
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  const lineStart = raw.lastIndexOf("\n", offset - 1) + 1;
+  const indent = /^[ \t]*/u.exec(raw.slice(lineStart, offset))?.[0] ?? "";
+  const edits = format(value, undefined, { eol, tabSize: 2, insertSpaces: true });
+  const pretty = applyEdits(value, edits).replaceAll(eol, `${eol}${indent}`);
+  return raw.slice(0, offset) + pretty + raw.slice(offset + length);
 }
 
 /** @param {string} raw @param {string} path @param {{ name: string, entry: ServerEntry, pretty: boolean }} server */
@@ -169,27 +259,12 @@ function mergeConfig(raw, path, { name, entry, pretty }) {
     throw new Error(`${path}: expected "mcpServers" to be a JSON object.`);
   }
   const entryNode = configMember(serversNode, name, path);
-  /** @type {unknown} */
-  const current = entryNode === undefined ? undefined : getNodeValue(entryNode);
-  const merged = mergeEntry(current, `${path}: mcpServers.${name}`, entry);
-  const edits = modify(raw, ["mcpServers", name], merged, {});
-  if (pretty) {
-    const compactValue = JSON.stringify(merged);
-    const eol = raw.includes("\r\n") ? "\r\n" : "\n";
-    return applyEdits(
-      raw,
-      edits.map((edit) => {
-        const lineStart = raw.lastIndexOf("\n", edit.offset - 1) + 1;
-        const indent = /^[ \t]*/u.exec(raw.slice(lineStart, edit.offset))?.[0] ?? "";
-        const prettyValue = JSON.stringify(merged, null, 2).replaceAll("\n", `${eol}${indent}`);
-        return {
-          ...edit,
-          content: edit.content.replace(compactValue, () => prettyValue),
-        };
-      }),
-    );
-  }
-  return applyEdits(raw, edits);
+  const entryPath = ["mcpServers", name];
+  const updated =
+    entryNode === undefined
+      ? applyEdits(raw, modify(raw, entryPath, entry, {}))
+      : updateEntry(raw, entryPath, `${path}: mcpServers.${name}`, entryNode, entry);
+  return pretty ? prettyEntry(updated, entryPath) : updated;
 }
 
 /** @param {string} text @param {number} offset @returns {{ line: number, column: number }} */
@@ -207,24 +282,50 @@ function errorPosition(text, offset) {
   return { line, column };
 }
 
-/** @param {string} path */
-function lockOwnerIsDead(path) {
+/** @param {string} path @param {boolean} [unpublished] */
+function lockOwnerIsDead(path, unpublished = false) {
   try {
-    const pid = Number(readFileSync(path, "utf8"));
-    if (!Number.isInteger(pid) || pid <= 0 || pid > 2_147_483_647) {
-      // linkSync publishes only complete owner records, so malformed locks cannot be in progress.
-      return true;
+    const record = readFileSync(path, "utf8");
+    if (unpublished && !record.endsWith("\n")) {
+      // A contender may have opened its owner file but not finished writing it.
+      return false;
+    }
+    const pid = Number(record);
+    if (!/^[1-9]\d*\n?$/u.test(record) || pid > 2_147_483_647) {
+      return !unpublished;
     }
     process.kill(pid, 0);
     return false;
   } catch (error) {
-    if (hasCode(error, "ENOENT") || hasCode(error, "EPERM")) {
+    if (
+      hasCode(error, "ENOENT") ||
+      hasCode(error, "EPERM") ||
+      (unpublished && hasCode(error, "EACCES"))
+    ) {
       return false;
     }
     if (hasCode(error, "ESRCH")) {
       return true;
     }
     throw error;
+  }
+}
+
+/** @param {string} path */
+function reapDeadOwners(path) {
+  const dir = dirname(path);
+  const prefix = `${basename(path)}.`;
+  for (const file of readdirSync(dir, { withFileTypes: true })) {
+    if (
+      file.isFile() &&
+      file.name.startsWith(prefix) &&
+      /^(?:reap\.)*[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/u.test(file.name.slice(prefix.length))
+    ) {
+      const owner = resolve(dir, file.name);
+      if (lockOwnerIsDead(owner, true)) {
+        rmSync(owner, { force: true });
+      }
+    }
   }
 }
 
@@ -258,7 +359,14 @@ async function withLock(path, options, run) {
       do {
         signal.throwIfAborted();
         if (publishLock(owner, path)) {
-          await withCleanup(run, () => rmSync(path, { force: true }));
+          await withCleanup(
+            async () => {
+              rmSync(owner);
+              reapDeadOwners(path);
+              await run();
+            },
+            () => rmSync(path, { force: true }),
+          );
           return;
         }
         if (lockOwnerIsDead(path)) {

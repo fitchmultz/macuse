@@ -12,6 +12,7 @@ import { tools } from "../lib/tools.mjs";
 /** @type {AbortController | undefined} */
 let activeController;
 const outputState = { closed: false };
+const commands = new Set(["browser", "tools", "session", "focus", "call"]);
 
 function abortActive() {
   activeController?.abort();
@@ -263,18 +264,17 @@ function checkArguments(command, args, values) {
 }
 
 function parseCommand() {
+  const options = /** @type {const} */ ({
+    help: { type: "boolean", short: "h" },
+    pretty: { type: "boolean" },
+    file: { type: "string" },
+    last: { type: "string" },
+  });
   try {
-    return parseArgs({
-      allowPositionals: true,
-      options: {
-        help: { type: "boolean", short: "h" },
-        pretty: { type: "boolean" },
-        file: { type: "string" },
-        last: { type: "string" },
-      },
-    });
+    return parseArgs({ allowPositionals: true, options });
   } catch (error) {
-    if (process.argv[2] === "focus") {
+    const { positionals } = parseArgs({ options, strict: false });
+    if (positionals[0] === "focus") {
       throw new Error("Usage: node tools/macuse.mjs focus [--last 10m]", { cause: error });
     }
     throw error;
@@ -284,6 +284,9 @@ function parseCommand() {
 async function main() {
   const { values, positionals } = parseCommand();
   const [command, ...args] = positionals;
+  if (command !== undefined && !commands.has(command) && values.help !== true) {
+    throw new Error(`Unknown command: ${command}. See node tools/macuse.mjs --help.`);
+  }
   if (values.last !== undefined && command !== "focus") {
     throw new Error("--last is only valid with focus.");
   }
@@ -294,6 +297,9 @@ async function main() {
   checkArguments(command, args, values);
   switch (command) {
     case "browser": {
+      if (process.platform !== "darwin") {
+        throw new Error("browser install requires macOS.");
+      }
       await withCliSignals(async ({ signal }) => {
         const { installBrowserHost } = await import("../lib/browser-install.mjs");
         signal.throwIfAborted();
@@ -331,8 +337,6 @@ ${directory}
     case "call":
       await runCall(args, values.file);
       break;
-    default:
-      throw new Error(`Unknown command: ${command}. See node tools/macuse.mjs --help.`);
   }
 }
 
