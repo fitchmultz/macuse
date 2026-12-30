@@ -1,7 +1,13 @@
 import { formatNumber, type MessagesOf, type Translator } from "@earendil-works/pi-roam/v1";
 import { macusePlugin } from "./plugin.ts";
 
-type EnVerb = readonly [running: string, past: string, fallback: string, plain: string];
+type EnVerb = readonly [
+  running: string,
+  past: string,
+  fallback: string,
+  plain: string,
+  inFallback?: true,
+];
 
 type DeVerbMode =
   | "plural"
@@ -58,10 +64,10 @@ const EN_VERBS = new Map<string, EnVerb>([
   ["page_wait", ["Waiting for", "Waited for", "a page change", "Wait for"]],
   ["page_show", ["Showing", "Showed", "a browser tab", "Show"]],
   ["page_return", ["Returning", "Returned", "a browser tab", "Return"]],
-  ["page_select", ["Selecting", "Selected", "an option", "Select"]],
-  ["page_upload", ["Uploading", "Uploaded", "a file", "Upload"]],
+  ["page_select", ["Selecting", "Selected", "an option", "Select", true]],
+  ["page_upload", ["Uploading", "Uploaded", "a file", "Upload", true]],
   ["page_eval", ["Running", "Ran", "a page script", "Run"]],
-  ["page_enter_code", ["Entering", "Entered", "a private code", "Enter"]],
+  ["page_enter_code", ["Entering", "Entered", "a private code", "Enter", true]],
   ["set_checked", ["Updating", "Updated", "a checkbox", "Update"]],
   ["scroll", ["Scrolling", "Scrolled", "", "Scroll"]],
   ["hover", ["Hovering over", "Hovered over", "a control", "Hover over"]],
@@ -84,10 +90,10 @@ const EN_VERBS = new Map<string, EnVerb>([
   ["open_url", ["Opening", "Opened", "a link", "Open"]],
   ["switch_tab", ["Switching", "Switched", "tabs", "Switch"]],
   ["reload_tab", ["Reloading", "Reloaded", "a tab", "Reload"]],
-  ["find_text", ["Looking for", "Looked for", "text", "Look for"]],
-  ["select_text", ["Selecting", "Selected", "text", "Select"]],
+  ["find_text", ["Looking for", "Looked for", "text", "Look for", true]],
+  ["select_text", ["Selecting", "Selected", "text", "Select", true]],
   ["select_rows", ["Selecting", "Selected", "rows", "Select"]],
-  ["replace_text", ["Replacing", "Replaced", "text", "Replace"]],
+  ["replace_text", ["Replacing", "Replaced", "text", "Replace", true]],
   ["set_value", ["Updating", "Updated", "a field", "Update"]],
   ["focus_element", ["Focusing", "Focused", "a control", "Focus"]],
   ["set_disclosing", ["Toggling", "Toggled", "a section", "Toggle"]],
@@ -115,10 +121,10 @@ const DE_VERBS = new Map<string, DeVerb>([
   ["page_wait", ["gewartet", "warten", "eine Seitenänderung", "prepAuf"]],
   ["page_show", ["angezeigt", "anzeigen", "Browser-Tab"]],
   ["page_return", ["zurückgewechselt", "zurückwechseln", "Browser-Tab", "return"]],
-  ["page_select", ["ausgewählt", "auswählen", "Option"]],
-  ["page_upload", ["hochgeladen", "hochladen", "Datei"]],
+  ["page_select", ["ausgewählt", "auswählen", "Option", "text"]],
+  ["page_upload", ["hochgeladen", "hochladen", "Datei", "text"]],
   ["page_eval", ["ausgeführt", "ausführen", "Seitenskript"]],
-  ["page_enter_code", ["eingegeben", "eingeben", "Anmeldecode"]],
+  ["page_enter_code", ["eingegeben", "eingeben", "Anmeldecode", "text"]],
   ["set_checked", ["aktualisiert", "aktualisieren", "Kontrollkästchen"]],
   ["scroll", ["gescrollt", "scrollen", "", "bare"]],
   ["hover", ["bewegt", "bewegen", "Steuerelement", "hover"]],
@@ -142,9 +148,9 @@ const DE_VERBS = new Map<string, DeVerb>([
   ["switch_tab", ["gewechselt", "wechseln", "Tab"]],
   ["reload_tab", ["neu geladen", "neu laden", "Tab"]],
   ["find_text", ["gesucht", "suchen", "Text", "prepNach"]],
-  ["select_text", ["ausgewählt", "auswählen", "Text"]],
+  ["select_text", ["ausgewählt", "auswählen", "Text", "text"]],
   ["select_rows", ["ausgewählt", "auswählen", "Zeilen", "plural"]],
-  ["replace_text", ["ersetzt", "ersetzen", "Text"]],
+  ["replace_text", ["ersetzt", "ersetzen", "Text", "text"]],
   ["set_value", ["aktualisiert", "aktualisieren", "Feld"]],
   ["focus_element", ["fokussiert", "fokussieren", "Steuerelement"]],
   ["set_disclosing", ["umgeschaltet", "umschalten", "Abschnitt"]],
@@ -165,17 +171,21 @@ const EN_SURFACES = new Map<string, string>([
   ["clipboard", "Clipboard"],
 ]);
 
-const DE_SURFACE_FORMS = new Map<string, readonly [nom: string, inForm: string, onForm: string]>([
-  ["menubar", ["Menüleiste", "in der Menüleiste", "auf der Menüleiste"]],
-  ["extras", ["Menüleistenobjekte", "in den Menüleistenobjekten", "auf den Menüleistenobjekten"]],
-  ["menus", ["Menüs", "in den Menüs", "auf den Menüs"]],
-  ["dock", ["Dock", "im Dock", "auf dem Dock"]],
-  ["notifications", ["Mitteilungen", "in den Mitteilungen", "auf den Mitteilungen"]],
-  ["clipboard", ["Zwischenablage", "in der Zwischenablage", "auf der Zwischenablage"]],
+const DE_SURFACE_FORMS = new Map<string, readonly [nom: string, locative: string, plural?: true]>([
+  ["menubar", ["Menüleiste", "in der Menüleiste"]],
+  ["extras", ["Menüleistenobjekte", "in den Menüleistenobjekten", true]],
+  ["menus", ["Menüs", "in den Menüs", true]],
+  ["dock", ["Dock", "im Dock"]],
+  ["notifications", ["Mitteilungen", "in den Mitteilungen", true]],
+  ["clipboard", ["Zwischenablage", "in der Zwischenablage"]],
 ]);
 
 const DE_SURFACES = new Map<string, string>(
   [...DE_SURFACE_FORMS].map(([key, [nom]]) => [key, nom]),
+);
+
+const DE_PLURAL_SURFACES = new Set<string>(
+  [...DE_SURFACE_FORMS].filter(([, form]) => form[2] === true).map(([, [nom]]) => nom),
 );
 
 const EN_CONDITIONS = new Map<string, string>([
@@ -243,6 +253,13 @@ function enMacActionNoun(count: number): string {
   return "Mac actions";
 }
 
+function enObjectPhrase(pair: EnVerb, object: string): string {
+  if (object === "") {
+    return pair[2];
+  }
+  return pair[4] === true ? `${pair[2]} ${object}` : object;
+}
+
 function enHeadline(object: string, kind: string, running: boolean, count: number): string {
   const special = EN_SPECIAL_HEADLINES.get(kind);
   if (special !== undefined) {
@@ -250,7 +267,7 @@ function enHeadline(object: string, kind: string, running: boolean, count: numbe
   }
   const pair = EN_VERBS.get(kind);
   if (pair !== undefined) {
-    return `${running ? pair[0] : pair[1]} ${object === "" ? pair[2] : object}`.trimEnd();
+    return `${running ? pair[0] : pair[1]} ${enObjectPhrase(pair, object)}`.trimEnd();
   }
   const what = enMacActionNoun(count);
   return `${running ? "Running" : "Ran"} ${what}`;
@@ -259,7 +276,7 @@ function enHeadline(object: string, kind: string, running: boolean, count: numbe
 function enPlainHeadline(object: string, kind: string, count: number): string {
   const pair = EN_VERBS.get(kind);
   if (pair !== undefined) {
-    return `${pair[3]} ${object === "" ? pair[2] : object}`.trimEnd();
+    return `${pair[3]} ${enObjectPhrase(pair, object)}`.trimEnd();
   }
   const what = enMacActionNoun(count);
   return `Run ${what}`;
@@ -303,27 +320,39 @@ function formatDeBare(object: string, past: string, infinitive: string, tense: T
   return tense === "past" ? capitalizeFirst(past) : capitalizeFirst(infinitive);
 }
 
+function formatDePositioned(
+  lead: string,
+  middle: string,
+  past: string,
+  infinitive: string,
+  tense: Tense,
+): string {
+  if (tense === "running") {
+    return `${lead} wird ${middle} ${past}`;
+  }
+  return tense === "past" ? `${lead} ${middle} ${past}` : `${lead} ${middle} ${infinitive}`;
+}
+
 function formatDeVerb(verb: DeVerb, object: string, tense: Tense): string {
   const [past, infinitive, fallback, mode] = verb;
   const subject = object === "" ? fallback : object;
+  const pluralSurface = object !== "" && DE_PLURAL_SURFACES.has(object);
   if (mode === undefined) {
-    return formatDeSimple(subject, past, infinitive, tense, false);
+    return formatDeSimple(subject, past, infinitive, tense, pluralSurface);
   }
   switch (mode) {
     case "prepAuf":
       return formatDePreposition("Auf", subject, past, infinitive, tense);
     case "prepNach":
-      return formatDePreposition("Nach", subject, past, infinitive, tense);
+      return object === ""
+        ? formatDePreposition("Nach", fallback, past, infinitive, tense)
+        : formatDePositioned(`Nach ${fallback}`, object, past, infinitive, tense);
     case "hover":
-      return formatDePreposition("Mauszeiger über", subject, past, infinitive, tense);
+      return formatDePositioned("Mauszeiger", `über ${subject}`, past, infinitive, tense);
     case "text":
-      if (object === "") {
-        return formatDeSimple(fallback, past, infinitive, tense, false);
-      }
-      if (tense === "running") {
-        return `Text wird ${object} ${past}`;
-      }
-      return tense === "past" ? `Text ${object} ${past}` : `Text ${object} ${infinitive}`;
+      return object === ""
+        ? formatDeSimple(fallback, past, infinitive, tense, false)
+        : formatDePositioned(fallback, object, past, infinitive, tense);
     case "tab": {
       const label = object === "" ? fallback : `${fallback} ${object}`;
       return formatDeSimple(label, past, infinitive, tense, false);
@@ -345,7 +374,7 @@ function formatDeVerb(verb: DeVerb, object: string, tense: Tense): string {
     case "bare":
       return formatDeBare(object, past, infinitive, tense);
     case "plural":
-      return formatDeSimple(subject, past, infinitive, tense, object === "");
+      return formatDeSimple(subject, past, infinitive, tense, object === "" || pluralSurface);
   }
 }
 
@@ -467,9 +496,9 @@ function deInTarget(kind: string, arg: string): string {
 function deOnTarget(kind: string, arg: string): string {
   switch (kind) {
     case "browserTab":
-      return "auf dem Browser-Tab";
+      return "im Browser-Tab";
     case "windowId":
-      return `auf dem Fenster ${arg}`;
+      return `im Fenster ${arg}`;
     case "display":
       return "auf dem Bildschirm";
     case "displayId":
@@ -477,7 +506,7 @@ function deOnTarget(kind: string, arg: string): string {
     case "pid":
       return `im Prozess (PID ${arg})`;
     case "surface":
-      return DE_SURFACE_FORMS.get(arg)?.[2] ?? `auf ${deTarget(kind, arg)}`;
+      return DE_SURFACE_FORMS.get(arg)?.[1] ?? `auf ${deTarget(kind, arg)}`;
     default:
       return `auf ${arg}`;
   }
@@ -745,13 +774,14 @@ function buildCardMessages(pack: LocaleCardPack) {
         metadata,
       ),
     contextListScope: (
+      targetKind: string,
       targetArg: string,
       apps: boolean,
       windows: boolean,
       displays: boolean,
       tabs: boolean,
       query: string,
-    ) => joinParts(targetArg, listScope(apps, windows, displays, tabs, query)),
+    ) => joinParts(target(targetKind, targetArg), listScope(apps, windows, displays, tabs, query)),
     contextWait: (
       targetKind: string,
       targetArg: string,

@@ -798,7 +798,7 @@ nodeTest(
     );
     assert.equal(
       renderMessageWithCatalog(deCatalog, windowActionLabel.verb),
-      "AXIncrement auf dem Fenster 7 ausgeführt",
+      "AXIncrement im Fenster 7 ausgeführt",
     );
 
     const tabActionLabel = cardLabel(
@@ -807,7 +807,7 @@ nodeTest(
     );
     assert.equal(
       renderMessageWithCatalog(deCatalog, tabActionLabel.verb),
-      "AXPress auf dem Browser-Tab ausgeführt",
+      "AXPress im Browser-Tab ausgeführt",
     );
 
     const rawActionLabel = cardLabel(
@@ -977,6 +977,437 @@ nodeTest(
     assert.equal(deRunSummary("macuse_wait", 2, "later"), "auf eine Änderung 2-mal gewartet");
     assert.equal(enCatalog.idleTimeoutDefaultValue, "Mac default");
     assert.equal(deCatalog.idleTimeoutDefaultValue, "Mac-Standard");
+
+    // Plural German surface nouns use "werden" while running; hover uses V2 word order; surfaces use locatives.
+    for (const [scope, expectedDe] of /** @type {const} */ ([
+      ["extras", "Menüleistenobjekte werden beobachtet"],
+      ["menus", "Menüs werden beobachtet"],
+      ["notifications", "Mitteilungen werden beobachtet"],
+      ["menubar", "Menüleiste wird beobachtet"],
+      ["dock", "Dock wird beobachtet"],
+      ["clipboard", "Zwischenablage wird beobachtet"],
+    ])) {
+      const runningLabel = cardLabel(call("macuse_observe", { scope }), true);
+      assert.equal(renderMessageWithCatalog(deCatalog, runningLabel.verb), expectedDe, scope);
+    }
+    const hoverRun = cardLabel(
+      call("macuse_act", { action: { type: "hover", ref: { text: "Save" } } }),
+      true,
+    );
+    assert.equal(
+      renderMessageWithCatalog(deCatalog, hoverRun.verb),
+      "Mauszeiger wird über Save bewegt",
+    );
+    assert.equal(deHeadlineFn("", "hover", true, 1), "Mauszeiger wird über Steuerelement bewegt");
+    const dockAction = cardLabel(
+      call("macuse_act", { scope: "dock", action: { type: "action", name: "AXPress" } }),
+      false,
+    );
+    assert.equal(
+      renderMessageWithCatalog(deCatalog, dockAction.verb),
+      "AXPress im Dock ausgeführt",
+    );
+    const clipboardAction = cardLabel(
+      call("macuse_act", { scope: "clipboard", action: { type: "action", name: "AXPress" } }),
+      false,
+    );
+    assert.equal(
+      renderMessageWithCatalog(deCatalog, clipboardAction.verb),
+      "AXPress in der Zwischenablage ausgeführt",
+    );
+
+    // Running macuse_list localizes pid, windowId, displayId, surface scopes, and tabId in EN & DE.
+    for (const [args, enExpected, deExpected] of /** @type {const} */ ([
+      [{ pid: 42 }, "PID 42 · Apps, windows", "PID 42 · Apps, Fenster"],
+      [{ windowId: 5 }, "Window 5 · Apps, windows", "Fenster 5 · Apps, Fenster"],
+      [{ displayId: 2 }, "Display 2 · Apps, windows", "Bildschirm 2 · Apps, Fenster"],
+      [{ scope: "menubar" }, "Menu bar · Apps, windows", "Menüleiste · Apps, Fenster"],
+      [{ tabId: "tab-1" }, "Browser tab · Apps, windows", "Browser-Tab · Apps, Fenster"],
+    ])) {
+      const desc = cardDescription({ ...call("macuse_list", args), status: "running" });
+      assert.ok(isObject(desc));
+      assert.equal(renderMessageWithCatalog(enCatalog, desc), enExpected);
+      assert.equal(renderMessageWithCatalog(deCatalog, desc), deExpected);
+    }
+  },
+);
+
+nodeTest(
+  "Roam card formatting handles wait objects, partial/running steps, failure precedence, counts, titles, and action labels",
+  () => {
+    // Z11-01: Only attach object to cardLabel for condition kinds that interpolate text.
+    for (const kind of ["window_title", "window_url", "title_contains", "document_contains"]) {
+      const label = cardLabel(
+        call("macuse_wait", { condition: { kind, text: "Private Title" } }),
+        false,
+      );
+      assert.equal(label.object, undefined, kind);
+      assert.doesNotMatch(messages.render(label.verb), /Private Title/u, kind);
+    }
+    for (const kind of ["element_present", "element_absent", "ocr_present", "ocr_absent"]) {
+      const label = cardLabel(call("macuse_wait", { condition: { kind, text: "Ready" } }), false);
+      assert.equal(label.object, "Ready", kind);
+      assert.match(messages.render(label.verb), /Ready/u, kind);
+    }
+
+    // Z11-03: status: "done" partial batches do not mark missing trailing steps done.
+    const partialDone = detailOf(
+      call(
+        "macuse_act",
+        { actions: [{ type: "click" }, { type: "type" }, { type: "press" }] },
+        { completedCount: 1, totalCount: 3, steps: [{ status: "ok" }] },
+      ),
+    );
+    assert.deepEqual(
+      partialDone.items.map(({ done, failed, unconfirmed }) => [done, failed, unconfirmed]),
+      [
+        [true, false, false],
+        [false, false, false],
+        [false, false, false],
+      ],
+    );
+
+    // Z11-04: dispatched: true prevents not_dispatched from suppressing unconfirmed step status.
+    const contradictedError = detailOf({
+      ...call(
+        "macuse_act",
+        { actions: [{ type: "click" }, { type: "type" }] },
+        { outcome: "not_dispatched", dispatched: true, steps: [] },
+      ),
+      status: "error",
+    });
+    assert.equal(contradictedError.notSent, false);
+    assert.deepEqual(
+      contradictedError.items.map((item) => item.unconfirmed),
+      [true, true],
+    );
+
+    // Z11-05: pending is guarded by reason === undefined, !done, and !unconfirmed.
+    const runningFailed = detailOf({
+      ...call(
+        "macuse_act",
+        { actions: [{ type: "click" }, { type: "type" }] },
+        { steps: [{ status: "failed", error: { code: "focus_required" } }] },
+      ),
+      status: "running",
+    });
+    assert.deepEqual(
+      runningFailed.items.map((item) => item.pending),
+      [false, false],
+    );
+    const runningAheadCompleted = detailOf({
+      ...call(
+        "macuse_act",
+        { actions: [{ type: "click" }, { type: "type" }, { type: "press" }] },
+        { completedCount: 2, steps: [{ status: "ok" }] },
+      ),
+      status: "running",
+    });
+    assert.equal(runningAheadCompleted.items[1]?.done, true);
+    assert.equal(runningAheadCompleted.items[1].pending, false);
+
+    // Z11-06: notDispatched / showNotSent require zero succeeded steps and completedCount === 0.
+    const partialRefused = detailOf(
+      call(
+        "macuse_act",
+        { actions: [{ type: "click" }, { type: "type" }] },
+        {
+          outcome: "not_dispatched",
+          steps: [{ status: "ok" }, { status: "refused", error: { code: "not_dispatched" } }],
+        },
+      ),
+    );
+    assert.equal(partialRefused.notSent, false);
+    assert.equal(partialRefused.reason, "failed");
+    const completedContradictionCall = call(
+      "macuse_act",
+      { actions: [{ type: "click" }, { type: "type" }] },
+      { outcome: "not_dispatched", completedCount: 1, steps: [] },
+    );
+    const completedContradiction = detailOf(completedContradictionCall);
+    assert.equal(completedContradiction.notSent, false);
+    assert.equal(usePlainHeadline(completedContradictionCall), true);
+    assert.equal(
+      messages.render(cardLabel(completedContradictionCall, false).verb),
+      "Run 2 Mac actions",
+    );
+    assert.deepEqual(
+      completedContradiction.items.map(({ done, failed, unconfirmed }) => [
+        done,
+        failed,
+        unconfirmed,
+      ]),
+      [
+        [true, false, false],
+        [false, false, true],
+      ],
+    );
+
+    const partialWithoutTotalCall = call(
+      "macuse_act",
+      { actions: [{ type: "click" }, { type: "type" }] },
+      { completedCount: 1, steps: [] },
+    );
+    assert.equal(usePlainHeadline(partialWithoutTotalCall), true);
+    assert.deepEqual(
+      detailOf(partialWithoutTotalCall).items.map(({ done, failed, unconfirmed }) => [
+        done,
+        failed,
+        unconfirmed,
+      ]),
+      [
+        [true, false, false],
+        [false, false, false],
+      ],
+    );
+
+    const dispatchedContradictionCall = call(
+      "macuse_act",
+      { actions: [{ type: "click" }, { type: "type" }] },
+      { outcome: "not_dispatched", dispatched: true, steps: [] },
+    );
+    assert.equal(usePlainHeadline(dispatchedContradictionCall), true);
+    assert.deepEqual(
+      detailOf(dispatchedContradictionCall).items.map(({ done, unconfirmed }) => [
+        done,
+        unconfirmed,
+      ]),
+      [
+        [false, true],
+        [false, true],
+      ],
+    );
+
+    // Z11-07: unknown_outcome precedes timedOut, and unmapped error codes do not shadow mapped ones.
+    assert.equal(
+      failure(call("macuse_act", {}, { timedOut: true, error: { code: "unknown_outcome" } })),
+      "unknown",
+    );
+    assert.equal(
+      failure({
+        ...call("macuse_act", {}, { timedOut: true }),
+        diagnostics: [{ severity: "error", message: "unknown", code: "unknown_outcome" }],
+      }),
+      "unknown",
+    );
+    assert.equal(
+      failure(
+        call(
+          "macuse_act",
+          {},
+          {
+            error: { code: "action_failed" },
+            steps: [{ status: "failed", error: { code: "focus_required" } }],
+          },
+        ),
+      ),
+      "focus",
+    );
+
+    // Z11-08: stepUnknown and stepFailed handle step.outcome, step.error.code, and step.isError.
+    const stepErrUnknown = detailOf(
+      call(
+        "macuse_act",
+        { action: { type: "click" } },
+        { steps: [{ status: "failed", error: { code: "unknown_outcome" } }] },
+      ),
+    );
+    assert.equal(stepErrUnknown.reason, "unknown");
+    assert.equal(stepErrUnknown.items[0]?.unconfirmed, true);
+    assert.equal(stepErrUnknown.items[0].failed, false);
+
+    const stepOutcomeUnknown = detailOf(
+      call(
+        "macuse_act",
+        { action: { type: "click" } },
+        { steps: [{ outcome: "unknown_outcome" }] },
+      ),
+    );
+    assert.equal(stepOutcomeUnknown.reason, "unknown");
+    assert.equal(stepOutcomeUnknown.items[0]?.unconfirmed, true);
+
+    const stepIsError = detailOf(
+      call(
+        "macuse_act",
+        { action: { type: "click" } },
+        { steps: [{ isError: true, error: { code: "focus_required" } }] },
+      ),
+    );
+    assert.equal(stepIsError.reason, "focus");
+    assert.equal(stepIsError.items[0]?.failed, true);
+    assert.equal(stepIsError.items[0].done, false);
+
+    // Z11-09: elementCount fallback on footer-only macuse_observe.
+    const footerObserve = {
+      name: "macuse_observe",
+      session,
+      status: /** @type {const} */ ("done"),
+      args: { kind: /** @type {const} */ ("object"), value: { app: "Notes" } },
+      output: `Preview\n${JSON.stringify({ tool: "macuse_observe", elementCount: 7 })}`,
+    };
+    assert.equal(detailOf(footerObserve).facts, "7 elements");
+    assert.equal(detailOf(footerObserve, deMessages).facts, "7 Elemente");
+    assert.equal(
+      detailOf(call("macuse_observe", { app: "Notes" }, { elementCount: -1 })).facts,
+      "",
+    );
+    assert.equal(
+      detailOf(call("macuse_observe", { app: "Notes" }, { elementCount: 1.5 })).facts,
+      "",
+    );
+
+    // Z11-10: Flattened step.title and later-step tab titles.
+    assert.equal(
+      detailOf(call("macuse_act", {}, { steps: [{ status: "ok", title: "Docs" }] })).target,
+      "Docs",
+    );
+    assert.equal(
+      detailOf(
+        call(
+          "macuse_act",
+          {},
+          { steps: [{ status: "ok" }, { status: "ok", tab: { title: "Cart" } }] },
+        ),
+      ).target,
+      "Cart",
+    );
+
+    // Z11-16: Safe integer & positive finite guards, plus macuse_reset error suppression.
+    assert.equal(detailOf(call("macuse_observe", { displayId: Number.NaN })).target, "");
+    assert.equal(
+      detailOf(call("macuse_observe", { windowId: Number.POSITIVE_INFINITY })).target,
+      "",
+    );
+    assert.equal(detailOf(call("macuse_observe", { pid: 1.5 })).target, "");
+    assert.equal(
+      detailOf(call("macuse_record_status", {}, { active: true, stepCount: 2.5 })).facts,
+      "Recording",
+    );
+    assert.equal(
+      detailOf(
+        call(
+          "macuse_observe",
+          {},
+          { savedImage: { path: "/tmp/a.png", width: 0, height: 600, mimeType: "image/png" } },
+        ),
+      ).image?.metadata,
+      "PNG",
+    );
+    assert.equal(
+      detailOf(
+        call(
+          "macuse_observe",
+          {},
+          {
+            savedImage: {
+              path: "/tmp/a.png",
+              width: Number.NaN,
+              height: 600,
+              mimeType: "image/png",
+            },
+          },
+        ),
+      ).image?.metadata,
+      "PNG",
+    );
+    assert.equal(detailOf(call("macuse_reset", {}, {})).facts, "Cleared saved references");
+    assert.notEqual(
+      detailOf(call("macuse_reset", {}, { isError: true, error: { code: "unavailable" } })).facts,
+      "Cleared saved references",
+    );
+
+    // Z11-17: key preference, unknown app_* suppression, and safe control/host labels.
+    assert.equal(
+      labels(
+        call("macuse_act", { action: { type: "key", key: "Return", ref: { name: "Editor" } } }),
+      )[1],
+      "Pressed Return",
+    );
+    assert.equal(
+      labels(
+        call("macuse_act", {
+          action: { type: "page_press", key: "Enter", target: { name: "Search" } },
+        }),
+      )[1],
+      "Pressed Enter",
+    );
+    const unknownAppLabel = cardLabel(
+      call("macuse_act", { action: { type: "app_unknown", app: "Safari" } }),
+      false,
+    );
+    assert.equal(unknownAppLabel.object, undefined);
+    assert.equal(messages.render(unknownAppLabel.verb), "Ran a Mac action");
+    assert.equal(
+      labels(call("macuse_act", { action: { type: "app_activate", app: "Safari" } }))[1],
+      "Activated Safari",
+    );
+    /** @type {[Args, string, string][]} */
+    const safeActionCases = [
+      [
+        { type: "set_value", ref: { name: "Email" }, value: "secret@example.com" },
+        "Updated Email",
+        "Email aktualisiert",
+      ],
+      [
+        { type: "replace_text", ref: { name: "Editor" }, oldText: "a", newText: "secret" },
+        "Replaced text in Editor",
+        "Text in Editor ersetzt",
+      ],
+      [
+        { type: "select_text", ref: { name: "Editor" }, text: "secret" },
+        "Selected text in Editor",
+        "Text in Editor ausgewählt",
+      ],
+      [
+        { type: "find_text", ref: { name: "Document" }, text: "secret" },
+        "Looked for text in Document",
+        "Nach Text in Document gesucht",
+      ],
+      [{ type: "focus_element", ref: { name: "Search" } }, "Focused Search", "Search fokussiert"],
+      [
+        { type: "set_disclosing", ref: { name: "Advanced" } },
+        "Toggled Advanced",
+        "Advanced umgeschaltet",
+      ],
+      [
+        { type: "page_select", target: { name: "Country" }, value: "secret-opt" },
+        "Selected an option in Country",
+        "Option in Country ausgewählt",
+      ],
+      [
+        { type: "page_upload", target: { name: "Resume" }, path: "/Users/me/secret.pdf" },
+        "Uploaded a file in Resume",
+        "Datei in Resume hochgeladen",
+      ],
+      [
+        { type: "page_enter_code", target: { name: "2FA code" } },
+        "Entered a private code in 2FA code",
+        "Anmeldecode in 2FA code eingegeben",
+      ],
+      [
+        { type: "open_url", url: "https://example.com/private?token=secret" },
+        "Opened example.com",
+        "example.com geöffnet",
+      ],
+    ];
+    for (const [action, expectedEn, expectedDe] of safeActionCases) {
+      const actionCall = call("macuse_act", { action });
+      const label = cardLabel(actionCall, false);
+      const renderedEn = messages.render(label.verb);
+      const renderedDe = deMessages.render(label.verb);
+      const actionName = textProp(action.type);
+      assert.equal(renderedEn, expectedEn, actionName);
+      assert.equal(renderedDe, expectedDe, actionName);
+      assert.doesNotMatch(renderedEn, /secret/u, actionName);
+      assert.doesNotMatch(renderedDe, /secret/u, actionName);
+    }
+
+    // Z11-20: Bounded code-point truncation in sanitizeInline.
+    const exact96 = `${"a".repeat(95)}😀`;
+    assert.equal(sanitizeInline(exact96), exact96);
+    assert.equal(sanitizeInline(`${exact96}b`), `${"a".repeat(95)}…`);
+    const huge = "x".repeat(100_000);
+    assert.equal(sanitizeInline(huge), `${"x".repeat(95)}…`);
   },
 );
 
@@ -1290,7 +1721,11 @@ function textProp(value) {
 
 /**
  * @param {(type: unknown, props: Record<string, unknown>, ...children: unknown[]) => unknown} createElement
- * @param {{ onIdleChange?: ((next: string) => void) | undefined }} [capture]
+ * @param {{
+ *   onIdleChange?: ((next: string) => void) | undefined;
+ *   onIdleSubmit?: (() => void) | undefined;
+ *   onPick?: ((mode: string) => void) | undefined;
+ * }} [capture]
  */
 function settingsRowStubs(createElement, capture) {
   /** @param {string} tag */
@@ -1341,8 +1776,11 @@ function settingsRowStubs(createElement, capture) {
     InputRow:
       /** @param {Record<string, unknown>} props */
       (props) => {
-        if (capture !== undefined && hostFunction(props.onChange)) {
-          capture.onIdleChange = props.onChange;
+        if (capture !== undefined) {
+          if (hostFunction(props.onChange)) {
+            capture.onIdleChange = props.onChange;
+          }
+          capture.onIdleSubmit = hostFunction(props.onSubmit) ? props.onSubmit : undefined;
         }
         return createElement(
           "li",
@@ -1371,8 +1809,11 @@ function settingsRowStubs(createElement, capture) {
         ),
     PickRow:
       /** @param {Record<string, unknown>} props */
-      (props) =>
-        createElement(
+      (props) => {
+        if (capture !== undefined) {
+          capture.onPick = hostFunction(props.onPick) ? props.onPick : undefined;
+        }
+        return createElement(
           "li",
           {
             ...(isObject(props.data) ? props.data : {}),
@@ -1389,7 +1830,8 @@ function settingsRowStubs(createElement, capture) {
           props.label,
           " — ",
           props.description,
-        ),
+        );
+      },
     ErrorLine:
       /** @param {Record<string, unknown>} props */
       (props) =>
@@ -1468,6 +1910,8 @@ async function verifyMakeFormStability(react, reactDomClient, MakeComponent, cap
     });
     assert.ok(parentRenders - beforeInvalid <= 4);
     assert.equal(record(reportedState).kind, "missing");
+    // Z11-19: IdleTimeoutRow renders validation error via RowError.
+    assert.match(container.innerHTML, /role="alert"/u);
 
     const beforeValid = parentRenders;
     await act(async () => {
@@ -1478,6 +1922,146 @@ async function verifyMakeFormStability(react, reactDomClient, MakeComponent, cap
       kind: "ready",
       input: { disabled: [], idleTimeoutMs: 5000, permissionPrompts: null },
     });
+  } finally {
+    await act(async () => {
+      unmount.call(root);
+    });
+    await happyWindow.happyDOM.close();
+    for (const [key, value] of prevGlobals) {
+      if (value === undefined) {
+        Reflect.deleteProperty(globalThis, key);
+      } else {
+        Reflect.set(globalThis, key, value);
+      }
+    }
+  }
+}
+
+/**
+ * Exercise Happy DOM interactive behaviors for Z11-13 (override switching) and Z11-14 (same-tick draft guard).
+ * @param {Record<string, unknown>} react
+ * @param {Record<string, unknown>} reactDomClient
+ * @param {unknown} SettingsComponent
+ * @param {unknown} MakeComponent
+ * @param {{
+ *   onIdleChange?: ((next: string) => void) | undefined;
+ *   onIdleSubmit?: (() => void) | undefined;
+ * }} capture
+ */
+async function verifySettingsInteractiveFixes(
+  react,
+  reactDomClient,
+  SettingsComponent,
+  MakeComponent,
+  capture,
+) {
+  const { act, createElement, useState } = react;
+  const { createRoot } = reactDomClient;
+  assert.ok(
+    hostFunction(act) &&
+      hostFunction(createElement) &&
+      hostFunction(useState) &&
+      hostFunction(createRoot) &&
+      hostFunction(SettingsComponent) &&
+      hostFunction(MakeComponent),
+  );
+
+  const happyWindow = new Window();
+  /** @type {Array<[string, unknown]>} */
+  const prevGlobals = [
+    ["window", Reflect.get(globalThis, "window")],
+    ["document", Reflect.get(globalThis, "document")],
+    ["Node", Reflect.get(globalThis, "Node")],
+    ["HTMLElement", Reflect.get(globalThis, "HTMLElement")],
+    ["IS_REACT_ACT_ENVIRONMENT", Reflect.get(globalThis, "IS_REACT_ACT_ENVIRONMENT")],
+  ];
+  Reflect.set(globalThis, "window", happyWindow);
+  Reflect.set(globalThis, "document", happyWindow.document);
+  Reflect.set(globalThis, "Node", happyWindow.Node);
+  Reflect.set(globalThis, "HTMLElement", happyWindow.HTMLElement);
+  Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
+
+  const container = happyWindow.document.createElement("div");
+  happyWindow.document.body.append(container);
+  const root = record(createRoot(container));
+  const { render, unmount } = root;
+  assert.ok(hostFunction(render) && hostFunction(unmount));
+  try {
+    // Z11-13: Switching overrides resets useOverriddenStart and MakeForm state via key={overrides}.
+    /** @type {unknown} */
+    let makeState;
+    const MakeHost = (/** @type {{ overrides: string }} */ props) => {
+      const statePair = useState(null);
+      assert.ok(isUnknownArray(statePair) && hostFunction(statePair[1]));
+      makeState = statePair[0];
+      return createElement(MakeComponent, {
+        workspace: "ws-1",
+        overrides: props.overrides,
+        blocked: false,
+        onState: statePair[1],
+      });
+    };
+    await act(async () => {
+      render.call(root, createElement(MakeHost, { overrides: "th-a" }));
+    });
+    assert.deepEqual(makeState, {
+      kind: "ready",
+      input: { disabled: ["macuse_act"], idleTimeoutMs: 1000, permissionPrompts: true },
+    });
+    await act(async () => {
+      render.call(root, createElement(MakeHost, { overrides: "th-b" }));
+    });
+    assert.deepEqual(makeState, {
+      kind: "ready",
+      input: { disabled: [], idleTimeoutMs: 9000, permissionPrompts: false },
+    });
+
+    // Z11-14: Typing committedText back while an idleTimeoutMs save is in flight (before pending flips) preserves the draft.
+    /** @type {PromiseWithResolvers<void>} */
+    const saveGate = Promise.withResolvers();
+    /** @type {Array<Record<string, unknown>>} */
+    const configured = [];
+    const edit = {
+      switchTool: async () => [],
+      configure: async (/** @type {Record<string, unknown>} */ change) => {
+        configured.push(change);
+        await saveGate.promise;
+        return null;
+      },
+    };
+    const renderLive = (/** @type {number | null} */ idleTimeoutMs) =>
+      createElement(SettingsComponent, {
+        workspace: "ws-1",
+        thing: "th-live",
+        readOnly: false,
+        kept: null,
+        route: { value: undefined, set: () => undefined },
+        held: {
+          data: { disabled: [], idleTimeoutMs, permissionPrompts: null },
+          can: { edit },
+        },
+      });
+    await act(async () => {
+      render.call(root, renderLive(60_000));
+    });
+    await act(async () => {
+      capture.onIdleChange?.("90000");
+    });
+    await act(async () => {
+      // Submit and type the prior committed value back in the same tick while pending is still false.
+      capture.onIdleSubmit?.();
+      capture.onIdleChange?.("60000");
+    });
+    assert.deepEqual(configured, [{ idleTimeoutMs: 90_000 }]);
+    await act(async () => {
+      saveGate.resolve();
+      await saveGate.promise;
+    });
+    await act(async () => {
+      render.call(root, renderLive(90_000));
+    });
+    const idleInput = container.querySelector('[data-macuse-setting="idleTimeoutMs"]');
+    assert.equal(idleInput?.getAttribute("data-value"), "60000");
   } finally {
     await act(async () => {
       unmount.call(root);
@@ -1587,6 +2171,13 @@ async function verifyWeb(root, evaluate, built, plugin) {
   assert.equal(standalone({ kind: "cut", text: '{"query":"saveImagePath' }), false);
   assert.equal(standalone({ kind: "cut", text: '{"saveImagePath":"   ",' }), false);
   assert.equal(standalone({ kind: "cut", text: '{"saveImagePath":"",' }), false);
+  // Z11-18: Exclude whitespace-only JSON escapes in cut-JSON saveImagePath detection.
+  assert.equal(standalone({ kind: "cut", text: '{"saveImagePath":"\\n\\t\\r"}' }), false);
+  assert.equal(standalone({ kind: "cut", text: '{"saveImagePath":"\\n\\t' }), false);
+  assert.equal(standalone({ kind: "cut", text: '{"saveImagePath":"\\u0020\\u000a"}' }), false);
+  assert.equal(standalone({ kind: "cut", text: '{"saveImagePath":"\\' }), false);
+  assert.equal(standalone({ kind: "cut", text: '{"saveImagePath":"\\n\\t/tmp/scr' }), true);
+  assert.equal(standalone({ kind: "cut", text: '{"saveImagePath":"\\\\tmp\\\\a.png"' }), true);
   assert.equal(standalone({ kind: "object", value: { saveImagePath: "  " } }), false);
   assert.equal(standalone({ kind: "object", value: { saveImagePath: "Screen.png" } }), true);
   assert.ok(hostFunction(describe) && hostFunction(en.headline) && hostFunction(en.plainHeadline));
@@ -1687,8 +2278,12 @@ async function verifyWeb(root, evaluate, built, plugin) {
     );
   /** @type {Record<string, unknown> | undefined} */
   let renderedSettingsParts;
-  /** @type {{ onIdleChange?: ((next: string) => void) | undefined }} */
+  /** @type {{ onIdleChange?: ((next: string) => void) | undefined; onIdleSubmit?: (() => void) | undefined; onPick?: ((mode: string) => void) | undefined }} */
   const rowCapture = {};
+  const overriddenStarts = new Map([
+    ["th-a", { disabled: ["macuse_act"], idleTimeoutMs: 1000, permissionPrompts: true }],
+    ["th-b", { disabled: [], idleTimeoutMs: 9000, permissionPrompts: false }],
+  ]);
   let activeMessages = { t: messages.in(undefined), locale: "en" };
   const renderPackages = {
     ...realHostPackages,
@@ -1710,8 +2305,21 @@ async function verifyWeb(root, evaluate, built, plugin) {
         renderedSettingsParts = record(parts);
       },
       useMessages: () => activeMessages,
-      useAction: () => ({ pending: false, error: undefined, run: async () => ({ kind: "done" }) }),
-      useOverriddenStart: () => ({ start: undefined }),
+      useAction: () => ({
+        pending: false,
+        error: undefined,
+        run: async (/** @type {unknown} */ fn) => {
+          if (hostFunction(fn)) {
+            await fn({});
+          }
+          return { kind: "done" };
+        },
+      }),
+      useOverriddenStart: (
+        /** @type {unknown} */ _kind,
+        /** @type {unknown} */ _workspace,
+        /** @type {unknown} */ thing,
+      ) => ({ start: overriddenStarts.get(String(thing)) }),
       ...settingsRowStubs(createElement, rowCapture),
       CheckIcon: iconStub("check"),
       ComputerIcon: iconStub("computer"),
@@ -1762,9 +2370,17 @@ async function verifyWeb(root, evaluate, built, plugin) {
     createElement,
     (element) => String(renderToStaticMarkup(element)),
   );
+  const reactDomClient = await load(req.resolve("react-dom/client"));
   await verifyMakeFormStability(
     react,
-    await load(req.resolve("react-dom/client")),
+    reactDomClient,
+    record(renderedSettingsParts.make).component,
+    rowCapture,
+  );
+  await verifySettingsInteractiveFixes(
+    react,
+    reactDomClient,
+    record(renderedSettingsParts.settings).component,
     record(renderedSettingsParts.make).component,
     rowCapture,
   );
@@ -1906,6 +2522,24 @@ async function verifyWeb(root, evaluate, built, plugin) {
   assert.match(refusedHtml, /This action needs the app in the foreground\./u);
   assert.match(refusedHtml, /Macuse didn’t send the action\./u);
 
+  // Z11-18: recordingNotice renders beside both savedImage and reason, and is not duplicated otherwise.
+  const shotWithRecording = screenshotHtml({ stopReason: "disconnect" }, "done");
+  assert.match(shotWithRecording, /Recording ended\./u);
+  const errorWithRecording = artifactHtml({
+    ...call(
+      "macuse_record_status",
+      {},
+      { stopReason: "disconnect", error: { code: "session_detached" } },
+    ),
+    status: "error",
+  });
+  assert.match(errorWithRecording, /Session disconnected/u);
+  assert.match(errorWithRecording, /Recording ended\./u);
+  const plainRecording = artifactHtml(
+    call("macuse_record_status", {}, { active: false, stopReason: "disconnect" }),
+  );
+  assert.equal(plainRecording.match(/Recording ended\./gu)?.length, 1);
+
   const strippedHtml = String(
     renderToStaticMarkup(
       createElement(ArtifactCard, {
@@ -1999,6 +2633,29 @@ async function verifyWeb(root, evaluate, built, plugin) {
   const runningHtml = String(renderToStaticMarkup(createElement(ActDetail, { call: running })));
   assert.match(runningHtml, /2\. Pressing a control/u);
   assert.doesNotMatch(runningHtml, /2\. Pressed a control/u);
+  assert.match(runningHtml, /3\. Type text · Queued/u);
+
+  // A running call that already hit a terminal step failure must label later muted steps "Not run", not "Queued".
+  const runningFailedHtml = String(
+    renderToStaticMarkup(
+      createElement(ActDetail, {
+        call: {
+          ...call(
+            "macuse_act",
+            { actions: [{ type: "click" }, { type: "type" }] },
+            { steps: [{ status: "failed", error: { code: "focus_required" } }] },
+          ),
+          status: "running",
+          toolCall: "tc-3b",
+          output: "",
+          diagnostics: [],
+        },
+      }),
+    ),
+  );
+  assert.match(runningFailedHtml, /1\. Failed: Click a control/u);
+  assert.match(runningFailedHtml, /2\. Not run: Type text/u);
+  assert.doesNotMatch(runningFailedHtml, /Queued/u);
 
   // Switch active locale to German and verify settings + tool cards render localized German copy.
   activeMessages = { t: deMessages, locale: "de" };

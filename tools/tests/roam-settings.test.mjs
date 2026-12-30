@@ -41,6 +41,7 @@ import {
   ThingHarnessParts,
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import { isObject, isUnknownArray } from "../../lib/guards.mjs";
+import { MAX_TIMEOUT_MS } from "../../lib/request-budget.mjs";
 import { tools as macuseTools } from "../../lib/tools.mjs";
 import {
   applySettingsChange,
@@ -308,6 +309,7 @@ nodeTest(
     assert.deepEqual(parseIdleTimeoutInput("   "), { ok: true, value: null });
     assert.deepEqual(parseIdleTimeoutInput("0"), { ok: true, value: 0 });
     assert.deepEqual(parseIdleTimeoutInput("300000"), { ok: true, value: 300_000 });
+    assert.equal(MAX_IDLE_TIMEOUT_MS, MAX_TIMEOUT_MS);
     assert.deepEqual(parseIdleTimeoutInput(String(MAX_IDLE_TIMEOUT_MS)), {
       ok: true,
       value: MAX_IDLE_TIMEOUT_MS,
@@ -339,6 +341,15 @@ nodeTest(
       disabled: ["macuse_record_start"],
       idleTimeoutMs: 60_000,
       permissionPrompts: false,
+    });
+    /** @type {import("../../roam/settings-contract.ts").MacuseSettingsChange} */
+    const explicitUndefined = { permissionPrompts: true };
+    Reflect.set(explicitUndefined, "idleTimeoutMs", undefined);
+    const preserved = applySettingsChange(updated, explicitUndefined);
+    assert.deepEqual(preserved, {
+      disabled: ["macuse_record_start"],
+      idleTimeoutMs: 60_000,
+      permissionPrompts: true,
     });
     const restored = applySettingsChange(updated, {
       idleTimeoutMs: null,

@@ -66,7 +66,7 @@ function MacuseArtifactCard({ call }: { readonly call: ItemCall }) {
     return (
       <Stack align="stretch" gap="small" className={styles.panel}>
         <Screenshot detail={detail} />
-        <Notices detail={detail} artifact />
+        <Notices detail={detail} />
       </Stack>
     );
   }
@@ -94,7 +94,7 @@ function MacuseArtifactCard({ call }: { readonly call: ItemCall }) {
           {caption === "" ? t("noScreenshot") : caption}
         </FileCard.Description>
       </FileCard.Root>
-      <Notices detail={detail} artifact />
+      <Notices detail={detail} artifact={detail.reason === undefined} />
     </Stack>
   );
 }
@@ -184,7 +184,9 @@ function MacuseDetail({ call }: { readonly call: ToolCall | NestedCall }) {
   const detail = detailOf(call, t);
   const { target, facts, image, items } = detail;
   const context = [target, facts, image?.metadata].filter(Boolean).join(" · ");
-  const live = call.status === "running" || call.status === "pending" || call.status === "parked";
+  const live =
+    detail.reason === undefined &&
+    (call.status === "running" || call.status === "pending" || call.status === "parked");
   return (
     <Stack align="stretch" gap="small" className={styles.panel}>
       {context !== "" && (
@@ -227,7 +229,9 @@ export function macuseCard(tool: string): ToolCard {
     file,
     standalone: (args) =>
       args.kind === "cut"
-        ? /"saveImagePath"\s*:\s*"\s*[^"\s]/u.test(args.text)
+        ? /"saveImagePath"\s*:\s*"(?:\s|\\(?:[fnrt]|u00(?:0[9aAcCdD]|20)))*(?:\\(?![fnrt]|u00(?:0[9aAcCdD]|20)|$)|[^"\\\s])/u.test(
+            args.text,
+          )
         : typeof args.value.saveImagePath === "string" && args.value.saveImagePath.trim() !== "",
     item: MacuseArtifactCard,
     ...(nativeImages ? {} : { detail: MacuseDetail }),
