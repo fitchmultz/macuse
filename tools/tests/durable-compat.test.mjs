@@ -3498,3 +3498,132 @@ nodeTest(
     assert.equal(createCalls, 0);
   },
 );
+
+nodeTest(
+  "concurrent non-restarting macuse_reset during api.memo invalidates snapshot before callTool",
+  async (t) => {
+    const store = createMockDurableStore();
+    /** @type {string[]} */
+    const dispatched = [];
+    const fake = createFakeSession((tool) => {
+      dispatched.push(tool);
+      if (tool === "macuse_observe") {
+        return makeSessionResult(tool, { snapshotId: "snap-live", window: { windowId: 7 } });
+      }
+      if (tool === "macuse_reset") {
+        return makeSessionResult(tool, { cleared: 1, restarted: false });
+      }
+      return makeSessionResult(tool);
+    });
+    const { extension, controller } = createMacuseDurableHostWithPrimitives(
+      createMockPrimitives(),
+      {
+        platform: "darwin",
+        arch: "arm64",
+        hostId: "mac-post-memo-check",
+        createSession: () => fake.session,
+      },
+    );
+    t.after(() => controller.stopAll());
+
+    const observe = requireTool(extension, "macuse_observe");
+    const reset = requireTool(extension, "macuse_reset");
+    const act = requireTool(extension, "macuse_act");
+    assert.equal(
+      (
+        await observe.execute(
+          { windowId: 7 },
+          store.createApi({ conversationId: 1, taskId: "obs" }),
+          {},
+        )
+      ).isError,
+      false,
+    );
+
+    const inMemo = Promise.withResolvers();
+    const releaseMemo = Promise.withResolvers();
+    const baseActApi = store.createApi({ conversationId: 1, taskId: "act-race" });
+    const baseMemo = baseActApi.memo;
+    assert.ok(baseMemo !== undefined);
+
+    const pendingAct = act.execute(
+      { snapshotId: "snap-live", action: { type: "click", ref: "e1" } },
+      {
+        ...baseActApi,
+        memo: async (key, value, context) => {
+          inMemo.resolve(undefined);
+          await releaseMemo.promise;
+          return baseMemo(key, value, context);
+        },
+      },
+      {},
+    );
+    await inMemo.promise;
+    // Complete a non-restarting reset while api.memo is pending.
+    assert.equal(
+      (await reset.execute({}, store.createApi({ conversationId: 1, taskId: "reset-non" }), {}))
+        .isError,
+      false,
+    );
+    releaseMemo.resolve(undefined);
+
+    assertNotDispatched(await pendingAct, "stale_snapshot");
+    assert.deepEqual(dispatched, ["macuse_observe", "macuse_reset"]);
+  },
+);
+
+nodeTest(
+  "synchronously-throwing stop() on retry does not permanently cache the rejection",
+  async (t) => {
+    const store = createMockDurableStore();
+    const fake = createFakeSession();
+    let stopCalls = 0;
+    const { extension, controller } = createMacuseDurableHostWithPrimitives(
+      createMockPrimitives(),
+      {
+        platform: "darwin",
+        arch: "arm64",
+        hostId: "mac-sync-throw-stop",
+        createSession: () => ({
+          callTool: fake.session.callTool,
+          stop() {
+            stopCalls += 1;
+            if (stopCalls <= 2) {
+              throw new Error(`sync stop failure #${stopCalls}`);
+            }
+            return fake.session.stop();
+          },
+        }),
+      },
+    );
+    t.after(async () => {
+      stopCalls = 99;
+      await controller.stopAll();
+    });
+
+    const list = requireTool(extension, "macuse_list");
+    assert.equal(
+      (await list.execute({}, store.createApi({ conversationId: 1 }), {})).isError,
+      false,
+    );
+    const [key] = controller.activeSessionKeys();
+    assert.ok(key !== undefined);
+
+    // Attempt 1 (initial stop): synchronous throw adds to failedStops.
+    await assert.rejects(controller.stopSession(key), /sync stop failure #1/u);
+    assert.equal(stopCalls, 1);
+
+    // Attempt 2 (first retry): synchronous throw must still clear entry.retrying.
+    await assert.rejects(controller.stopSession(key), /sync stop failure #2/u);
+    assert.equal(stopCalls, 2);
+
+    // Attempt 3 (next retry): succeeds and removes the entry from failedStops.
+    await controller.stopAll();
+    assert.equal(stopCalls, 3);
+    assert.equal(fake.getStopCount(), 1);
+
+    // Subsequent stopAll does not invoke stop() again.
+    await controller.stopAll();
+    assert.equal(stopCalls, 3);
+  },
+);
