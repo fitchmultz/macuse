@@ -233,7 +233,8 @@ nodeTest("image dimension checks validate headers and the shared RGBA pixel budg
 });
 
 const saveFailure = new Error("disk full");
-/** @type {"writeFile" | "datasync" | "close" | "rename" | "sync" | undefined} */
+const directoryCloseFailure = new Error("directory close failed");
+/** @type {"openDirectory" | "writeFile" | "datasync" | "close" | "rename" | "sync" | "closeDirectory" | undefined} */
 let failAt;
 /** @type {import("node:fs/promises").FileHandle | undefined} */
 let partial;
@@ -243,18 +244,29 @@ let directory;
 const descriptorsAtRemoval = [];
 /** @param {string} path @param {number} flags @param {number} [mode] */
 export async function open(path, flags, mode) {
-  const file = await fs.open(path, flags, mode);
   if (mode === undefined) {
     assert.equal(flags, constants.O_RDONLY);
+    if (failAt === "openDirectory") {
+      throw saveFailure;
+    }
+    const file = await fs.open(path, flags);
     directory = file;
+    const close = file.close.bind(file);
     return Object.assign(file, {
       async sync() {
         if (failAt === "sync") {
           throw saveFailure;
         }
       },
+      async close() {
+        await close();
+        if (failAt === "sync" || failAt === "closeDirectory") {
+          throw directoryCloseFailure;
+        }
+      },
     });
   }
+  const file = await fs.open(path, flags, mode);
   partial = file;
   const close = file.close.bind(file);
   const datasync = file.datasync.bind(file);
@@ -332,11 +344,12 @@ nodeTest(
             mocked.saveImage(dir.path, "out", image, overwrite),
             (error) => error === saveFailure,
           );
-          assert.deepEqual(descriptorsAtRemoval, [-1]);
           assert.deepEqual(await readdir(dir.path), overwrite ? ["out"] : []);
           if (overwrite) {
             assert.equal(await readFile(target, "utf8"), "existing");
           }
+          assert.equal(directory?.fd, -1);
+          assert.deepEqual(descriptorsAtRemoval, [-1]);
         });
       }
     }
@@ -348,19 +361,58 @@ nodeTest(
       assert.deepEqual(await readdir(dir.path), ["out"]);
       assert.deepEqual(descriptorsAtRemoval, []);
     });
-    await t.test(
-      "directory fsync failure closes the directory and keeps the published file",
-      async () => {
-        failAt = "sync";
-        await assert.rejects(
-          mocked.saveImage(dir.path, "out", image),
-          (error) => error === saveFailure,
+    for (const overwrite of [false, true]) {
+      const mode = overwrite ? "overwrite" : "exclusive";
+      await t.test(
+        `directory open failure leaves the destination untouched (${mode})`,
+        async () => {
+          const filename = `${mode}-open`;
+          const path = join(dir.path, filename);
+          if (overwrite) {
+            await writeFile(path, "existing");
+          }
+          const entries = await readdir(dir.path);
+          failAt = "openDirectory";
+          partial = undefined;
+          await assert.rejects(
+            mocked.saveImage(dir.path, filename, image, overwrite),
+            (error) => error === saveFailure,
+          );
+          assert.deepEqual(await readdir(dir.path), entries);
+          if (overwrite) {
+            assert.equal(await readFile(path, "utf8"), "existing");
+          }
+          assert.equal(partial, undefined);
+        },
+      );
+      for (const stage of /** @type {const} */ (["sync", "closeDirectory"])) {
+        await t.test(
+          `directory ${stage} failure reports the published file (${mode})`,
+          async () => {
+            const filename = `${mode}-${stage}`;
+            const path = join(dir.path, filename);
+            failAt = stage;
+            const cause = stage === "sync" ? saveFailure : directoryCloseFailure;
+            if (overwrite) {
+              await writeFile(path, "existing");
+            }
+            await assert.rejects(
+              mocked.saveImage(dir.path, filename, image, overwrite),
+              (error) => {
+                assert.ok(error instanceof Error);
+                assert.ok(error.message.includes("file published; durability not confirmed"));
+                assert.ok(error.message.includes(path));
+                assert.equal(error.cause, cause);
+                return true;
+              },
+            );
+            assert.deepEqual(await readFile(path), bytes);
+            assert.equal(directory?.fd, -1);
+            assert.ok((await readdir(dir.path)).every((name) => !name.startsWith(".macuse-")));
+          },
         );
-        assert.deepEqual(await readFile(target), bytes);
-        assert.equal(directory?.fd, -1);
-        assert.deepEqual(await readdir(dir.path), ["out"]);
-      },
-    );
+      }
+    }
   },
 );
 
