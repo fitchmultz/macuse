@@ -235,33 +235,37 @@ process.stdin.on("error", (error) => {
     stop(1);
   }
 });
-process.stdin.once("end", () => drainAndStop());
 process.stdout.on("error", () => stop());
 server.on("error", () => stop(1));
-readFrames(process.stdin, fromBrowser, (id, message, header, body) => {
-  const request = pending.get(id);
-  if (request !== undefined) {
-    pending.delete(id);
-    const { socket, inventory } = request;
-    if (
-      inventory &&
-      installation !== undefined &&
-      installation !== message.installation &&
-      Array.isArray(message.tabs)
-    ) {
-      const rewritten = Buffer.from(JSON.stringify({ ...message, installation }));
-      if (rewritten.length > fromBrowser) {
-        sendError(id, socket, "action_failed", "Browser tab inventory exceeds maximum length.");
+readFrames(
+  process.stdin,
+  fromBrowser,
+  (id, message, header, body) => {
+    const request = pending.get(id);
+    if (request !== undefined) {
+      pending.delete(id);
+      const { socket, inventory } = request;
+      if (
+        inventory &&
+        installation !== undefined &&
+        installation !== message.installation &&
+        Array.isArray(message.tabs)
+      ) {
+        const rewritten = Buffer.from(JSON.stringify({ ...message, installation }));
+        if (rewritten.length > fromBrowser) {
+          sendError(id, socket, "action_failed", "Browser tab inventory exceeds maximum length.");
+          return;
+        }
+        writeFrame(rewritten, socket);
+        socket.end();
         return;
       }
-      writeFrame(rewritten, socket);
-      socket.end();
-      return;
+      socket.write(header);
+      socket.end(body);
     }
-    socket.write(header);
-    socket.end(body);
-  }
-});
+  },
+  drainAndStop,
+);
 server.listen(socketPath, () => {
   try {
     chmodSync(socketPath, 0o600);

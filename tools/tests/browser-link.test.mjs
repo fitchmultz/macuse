@@ -1424,44 +1424,48 @@ nodeTest(
   },
 );
 
-nodeTest("readFrames rejects empty id, truncated body, and preserves parse cause", async () => {
-  assert.equal(chunkMaxTotal, 256);
-  const cases = [
-    { data: Buffer.alloc(4), match: /Invalid browser message length/u },
-    { data: frame({ id: "" }), match: /Invalid browser message/u },
-    {
-      data: (() => {
-        const header = Buffer.alloc(4);
-        header.writeUInt32LE(20);
-        return Buffer.concat([header, Buffer.from("{bad")]);
-      })(),
-      match: /Invalid browser message/u,
-    },
-    {
-      data: (() => {
-        const body = Buffer.from("{not json");
-        const header = Buffer.alloc(4);
-        header.writeUInt32LE(body.length);
-        return Buffer.concat([header, body]);
-      })(),
-      checkCause: true,
-    },
-  ];
-  for (const item of cases) {
-    const stream = Readable.from([item.data], { objectMode: false });
-    const errPromise = once(stream, "error");
-    readFrames(stream, fromBrowser, () => {
-      assert.fail("should not emit invalid frame");
-    });
-    const [err] = /** @type {unknown[]} */ (await errPromise);
-    assert.ok(err instanceof Error);
-    if (item.checkCause === true) {
-      assert.ok(err.cause instanceof SyntaxError);
-    } else if (item.match !== undefined) {
-      assert.match(err.cause instanceof Error ? err.cause.message : "", item.match);
+nodeTest(
+  "readFrames rejects empty ids and truncated frames, and preserves parse causes",
+  async () => {
+    assert.equal(chunkMaxTotal, 256);
+    const cases = [
+      { data: Buffer.alloc(4), match: /Invalid browser message length/u },
+      { data: Buffer.from([8, 0]), match: /Invalid browser message length/u },
+      { data: frame({ id: "" }), match: /Invalid browser message/u },
+      {
+        data: (() => {
+          const header = Buffer.alloc(4);
+          header.writeUInt32LE(20);
+          return Buffer.concat([header, Buffer.from("{bad")]);
+        })(),
+        match: /Invalid browser message/u,
+      },
+      {
+        data: (() => {
+          const body = Buffer.from("{not json");
+          const header = Buffer.alloc(4);
+          header.writeUInt32LE(body.length);
+          return Buffer.concat([header, body]);
+        })(),
+        checkCause: true,
+      },
+    ];
+    for (const item of cases) {
+      const stream = Readable.from([item.data], { objectMode: false });
+      const errPromise = once(stream, "error");
+      readFrames(stream, fromBrowser, () => {
+        assert.fail("should not emit invalid frame");
+      });
+      const [err] = /** @type {unknown[]} */ (await errPromise);
+      assert.ok(err instanceof Error);
+      if (item.checkCause === true) {
+        assert.ok(err.cause instanceof SyntaxError);
+      } else if (item.match !== undefined) {
+        assert.match(err.cause instanceof Error ? err.cause.message : "", item.match);
+      }
     }
-  }
-});
+  },
+);
 
 nodeTest(
   "browser host shuts down half-open clients on SIGTERM/SIGINT, sets 0600 socket, and bounds clients",
@@ -1860,12 +1864,17 @@ nodeTest(
   { timeout: 5_000 },
   async (t) => {
     const { launch } = await fixture(t);
-    const { child, exited, socket } = await launch();
-    const stderr = streamText(child.stderr);
-    child.stdin.end(Buffer.alloc(4));
-    assert.deepEqual(await exited, [1, null]);
-    assert.equal(await stderr, "Macuse browser host stdin: Invalid browser message.\n");
-    await assert.rejects(lstat(socket), { code: "ENOENT" });
+    for (const [bytes, diagnostic] of /** @type {const} */ ([
+      [Buffer.alloc(4), "Invalid browser message."],
+      [Buffer.from([8, 0, 0, 0]), "Truncated browser message."],
+    ])) {
+      const { child, exited, socket } = await launch();
+      const stderr = streamText(child.stderr);
+      child.stdin.end(bytes);
+      assert.deepEqual(await exited, [1, null], diagnostic);
+      assert.equal(await stderr, `Macuse browser host stdin: ${diagnostic}\n`);
+      await assert.rejects(lstat(socket), { code: "ENOENT" });
+    }
     const clean = await launch();
     const cleanStderr = streamText(clean.child.stderr);
     clean.child.stdin.end();
