@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # Coalesce main pushes per lane below so a docs-only push cannot replace a native run.
+  # Pushes share a group only at the same SHA. An older push may start later.
   group: ci-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
@@ -18,9 +18,6 @@ permissions:
 jobs:
   contracts:
     name: Offline contracts (Linux)
-    concurrency:
-      group: ci-contracts-${{ github.event_name == 'push' && github.ref || github.run_id }}
-      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
@@ -116,14 +113,19 @@ jobs:
   scope:
     uses: ./.github/workflows/ci-scope.yml
 
+  prune:
+    needs: scope
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.docs-only == 'false' }}
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/ci-prune.yml
+
   # A conditional job still reports the required check on docs-only changes.
   native-hosts:
     name: Native and Pi hosts (macOS)
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.docs-only != 'true') }}
-    concurrency:
-      group: ci-native-hosts-${{ github.event_name == 'push' && github.ref || github.run_id }}
-      cancel-in-progress: true
     runs-on: macos-latest
     timeout-minutes: 12
     steps:

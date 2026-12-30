@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { basename } from "node:path";
 import { inspect, isDeepStrictEqual } from "node:util";
 import { parse as parseYaml } from "yaml";
 import { helperSwiftArgs } from "../lib/helper-build.mjs";
@@ -65,6 +66,9 @@ const firstPartyWorkflowPrefix = "fitchmultz/.github/.github/workflows/";
 const firstPartyWorkflowPattern = /^fitchmultz\/\.github\/\.github\/workflows\/[^/@]+\.yml@main$/u;
 const pinnedActionPattern = /^[^@]+@[a-f0-9]{40}$/u;
 const scopeWorkflow = ".github/workflows/ci-scope.yml";
+const pruneWorkflow = ".github/workflows/ci-prune.yml";
+const mainPush = "github.event_name == 'push' && github.ref == 'refs/heads/main'";
+const prunePermissions = { contents: "read", actions: "write" };
 const macOnlyRuntimeTestFiles = new Set(["tools/tests/pi-lifecycle.test.mjs"]);
 
 const testNoUnnecessaryCondition = [
@@ -767,10 +771,21 @@ function checkAllWorkflowJobs(jobs, file) {
     if (job["continue-on-error"] !== undefined) {
       throw new Error(`${file} job ${jobName} may not ignore failure`);
     }
+    if (job.concurrency !== undefined) {
+      throw new Error(`${file} job ${jobName} may not cancel newer pushes with job concurrency`);
+    }
     rejectCompatHostEnv(job.env, `${file} job ${jobName}`);
     rejectRunDefaults(job.defaults, `${file} job ${jobName}`);
-    checkJobPermissions(job, `${file} job ${jobName}`);
-    if (job.uses !== undefined && job.uses !== `./${scopeWorkflow}`) {
+    if (jobName === "prune" && file !== scopeWorkflow) {
+      same(`${file} job ${jobName} permissions`, job.permissions, prunePermissions);
+    } else {
+      checkJobPermissions(job, `${file} job ${jobName}`);
+    }
+    if (
+      job.uses !== undefined &&
+      job.uses !== `./${scopeWorkflow}` &&
+      job.uses !== `./${pruneWorkflow}`
+    ) {
       checkPinnedUses(job.uses, `${file} job ${jobName}`);
     }
     if (Array.isArray(job.steps)) {
@@ -794,8 +809,18 @@ function checkWorkflow(file, label = file) {
   rejectCompatHostEnv(workflow.env, label);
   rejectRunDefaults(workflow.defaults, label);
   checkAllWorkflowJobs(workflow.jobs, file);
-  if (file !== scopeWorkflow) {
+  if (file !== scopeWorkflow && file !== pruneWorkflow) {
     same(`${file} scope`, workflow.jobs.scope, { uses: `./${scopeWorkflow}` });
+    same(`${file} main push pruning`, workflow.jobs.prune, {
+      needs: "scope",
+      if: `\${{ ${mainPush} && needs.scope.outputs.docs-only == 'false' }}`,
+      permissions: prunePermissions,
+      uses: `./${pruneWorkflow}`,
+    });
+    same(`${file} workflow concurrency`, workflow.concurrency, {
+      group: `${basename(file, ".yml")}-\${{ github.event_name }}-\${{ github.event_name == 'push' && github.sha || github.ref }}`,
+      "cancel-in-progress": true,
+    });
   }
   return { triggers: workflow.on, jobs: workflow.jobs };
 }
@@ -832,8 +857,28 @@ function checkScopeWorkflow() {
   });
 }
 
+function checkPruneWorkflow() {
+  const workflow = checkWorkflow(pruneWorkflow);
+  same("Prune triggers", workflow.triggers, { workflow_call: null });
+  const job = workflow.jobs.prune;
+  if (!isRecord(job) || !Array.isArray(job.steps)) {
+    throw new Error(`${pruneWorkflow} prune job is missing`);
+  }
+  same("Prune main push condition", job.if, `\${{ ${mainPush} }}`);
+  const mutation = job.steps.filter((step) => isRecord(step) && step.env !== undefined);
+  same("Prune mutation step", mutation, [
+    {
+      name: "Cancel runs of earlier commits in this workflow",
+      "continue-on-error": true,
+      env: { GH_TOKEN: "${{ github.token }}", WORKFLOW_REF: "${{ github.workflow_ref }}" },
+      run: "bash .github/scripts/ci-prune.sh",
+    },
+  ]);
+}
+
 function checkCi() {
   checkScopeWorkflow();
+  checkPruneWorkflow();
   const workflow = checkWorkflow(".github/workflows/ci.yml", "CI workflow");
   same("CI triggers", workflow.triggers, {
     pull_request: { branches: ["main"] },
@@ -851,11 +896,6 @@ function checkCi() {
   same("Pi compatibility gate", pi.jobs.compatibility, {
     needs: "scope",
     if: "${{ !cancelled() }}",
-    concurrency: {
-      group:
-        "pi-compatibility-checks-${{ github.event_name == 'push' && github.ref || github.run_id }}-${{ needs.scope.result == 'success' && needs.scope.outputs.docs-only == 'true' && 'docs' || 'runtime' }}",
-      "cancel-in-progress": true,
-    },
     uses: `${firstPartyWorkflowPrefix}pi-compatibility.yml@main`,
     with: {
       "docs-only":

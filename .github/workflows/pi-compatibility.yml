@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  # Coalesce main pushes only after classification, without replacing runtime with static checks.
+  # Pushes share a group only at the same SHA. An older push may start later.
   group: pi-compatibility-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
@@ -18,13 +18,18 @@ jobs:
   scope:
     uses: ./.github/workflows/ci-scope.yml
 
+  prune:
+    needs: scope
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.docs-only == 'false' }}
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/ci-prune.yml
+
   # Always invoke the shared workflow so its required compatibility check exists.
   compatibility:
     needs: scope
     if: ${{ !cancelled() }}
-    concurrency:
-      group: pi-compatibility-checks-${{ github.event_name == 'push' && github.ref || github.run_id }}-${{ needs.scope.result == 'success' && needs.scope.outputs.docs-only == 'true' && 'docs' || 'runtime' }}
-      cancel-in-progress: true
     uses: fitchmultz/.github/.github/workflows/pi-compatibility.yml@main
     with:
       docs-only: ${{ needs.scope.result == 'success' && needs.scope.outputs.docs-only == 'true' }}

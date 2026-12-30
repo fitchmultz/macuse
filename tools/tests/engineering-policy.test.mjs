@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import { checkPolicyConfig, isSwift6 } from "../engineering-policy-config.mjs";
@@ -680,6 +680,66 @@ nodeTest("only a complete docs-only diff can skip macOS", (t) => {
   assert.equal(scope(empty, code, "push"), "docs-only=false");
 });
 
+nodeTest("a main push can cancel only older commits in its own verification workflow", (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "macuse-prune-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  /** @param {string[]} args */
+  const git = (...args) =>
+    execFileSync("git", ["-c", "user.name=CI Test", "-c", "user.email=test@example.com", ...args], {
+      cwd,
+      encoding: "utf8",
+    }).trim();
+  git("init", "-q");
+  const tree = git("write-tree");
+  const first = git("commit-tree", tree, "-m", "first");
+  const older = git("commit-tree", tree, "-p", first, "-m", "older");
+  const current = git("commit-tree", tree, "-p", older, "-m", "current");
+  const newer = git("commit-tree", tree, "-p", current, "-m", "newer");
+  const other = git("commit-tree", tree, "-p", first, "-m", "other");
+  const runs = `50\t${newer}\n40\t${current}\n30\t${older}\n20\t${first}\n10\t${other}`;
+  const cancelled = join(cwd, "cancelled");
+  writeFileSync(
+    join(cwd, "gh"),
+    `#!/usr/bin/env bash
+set -euo pipefail
+case "$2:$3" in
+  --paginate:repos/example/macuse/actions/workflows/"$WORKFLOW"/runs\\?branch=main\\&event=push\\&status=*)
+    if [[ "$3" == *'&status=queued&'* ]]; then printf '%s\\n' "$RUNS"; fi ;;
+  --method:POST) printf '%s\\n' "$4" >> "$CANCELLED" ;;
+  *) exit 2 ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  /** @param {string} workflow @param {string} sha */
+  const prune = (workflow, sha) => {
+    writeFileSync(cancelled, "");
+    execFileSync("bash", [join(repoRoot, ".github/scripts/ci-prune.sh")], {
+      cwd,
+      env: {
+        ...process.env,
+        PATH: [cwd, process.env.PATH ?? ""].join(delimiter),
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_REPOSITORY: "example/macuse",
+        GITHUB_SHA: sha,
+        WORKFLOW: workflow,
+        WORKFLOW_REF: `example/macuse/.github/workflows/${workflow}@refs/heads/main`,
+        RUNS: runs,
+        CANCELLED: cancelled,
+      },
+    });
+    return readFileSync(cancelled, "utf8").trim();
+  };
+  const cancelFirst = "repos/example/macuse/actions/runs/20/cancel";
+  const cancelOlder = "repos/example/macuse/actions/runs/30/cancel";
+  for (const workflow of ["ci.yml", "pi-compatibility.yml"]) {
+    assert.equal(prune(workflow, current), `${cancelFirst}\n${cancelOlder}`);
+    assert.equal(prune(workflow, older), cancelFirst);
+  }
+  assert.equal(prune("npm-release.yml", current), "");
+});
+
 nodeTest(
   "check-engineering-policy validates clean workspaces and rejects policy regressions",
   async (t) => {
@@ -1269,9 +1329,23 @@ nodeTest(
       withTextEdit(
         workspace,
         ".github/workflows/pi-compatibility.yml",
-        " && 'docs' || 'runtime'",
+        "  compatibility:\n",
+        "  compatibility:\n    concurrency:\n      group: pi-compatibility-${{ github.ref }}\n      cancel-in-progress: true\n",
+        () => assertPolicyFails(workspace, /compatibility may not cancel newer pushes/),
+      );
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci.yml",
+        "  native-hosts:\n",
+        "  native-hosts:\n    concurrency:\n      group: ci-native-hosts-${{ github.ref }}\n      cancel-in-progress: true\n",
+        () => assertPolicyFails(workspace, /native-hosts may not cancel newer pushes/),
+      );
+      withTextEdit(
+        workspace,
+        ".github/workflows/ci.yml",
+        " && needs.scope.outputs.docs-only == 'false'",
         "",
-        () => assertPolicyFails(workspace, /Pi compatibility gate: policy mismatch/),
+        () => assertPolicyFails(workspace, /main push pruning: policy mismatch/),
       );
       withTextEdit(
         workspace,
