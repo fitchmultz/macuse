@@ -108,28 +108,24 @@ const loadEnabled = (allowRetry) => {
 retry.addEventListener("click", () => {
   loadEnabled(false);
 });
-toggle.addEventListener("change", () => {
+const saveEnabled = async () => {
   const version = ++enabledVersion;
   const enabled = toggle.checked;
   toggle.disabled = true;
-  let writing;
   try {
-    writing = chrome.storage.local.set({ enabled });
-  } catch (error) {
-    writing = Promise.reject(error);
+    await chrome.storage.local.set({ enabled });
+    if (version === enabledVersion) {
+      render(enabled);
+    }
+  } catch {
+    if (version === enabledVersion) {
+      render(!enabled);
+      sharing.textContent = "Couldn’t save change";
+    }
   }
-  void writing
-    .then(() => {
-      if (version === enabledVersion) {
-        render(enabled);
-      }
-    })
-    .catch(() => {
-      if (version === enabledVersion) {
-        render(!enabled);
-        sharing.textContent = "Couldn’t save change";
-      }
-    });
+};
+toggle.addEventListener("change", () => {
+  void saveEnabled().catch(console.error);
 });
 chrome.storage.local.onChanged.addListener((changes) => {
   if (changes.enabled) {
@@ -139,25 +135,21 @@ chrome.storage.local.onChanged.addListener((changes) => {
 loadEnabled(true);
 
 let tabCountRequest = 0;
-const countTabs = () => {
+const refreshTabs = async () => {
   const requestId = ++tabCountRequest;
-  let querying;
   try {
-    querying = chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
-  } catch (error) {
-    querying = Promise.reject(error);
+    const webTabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
+    if (requestId === tabCountRequest) {
+      tabs.textContent = `${webTabs.length} open web ${webTabs.length === 1 ? "tab" : "tabs"}`;
+    }
+  } catch {
+    if (requestId === tabCountRequest) {
+      tabs.textContent = "Tab count unavailable";
+    }
   }
-  void querying
-    .then((webTabs) => {
-      if (requestId === tabCountRequest) {
-        tabs.textContent = `${webTabs.length} open web ${webTabs.length === 1 ? "tab" : "tabs"}`;
-      }
-    })
-    .catch(() => {
-      if (requestId === tabCountRequest) {
-        tabs.textContent = "Tab count unavailable";
-      }
-    });
+};
+const countTabs = () => {
+  void refreshTabs().catch(console.error);
 };
 chrome.tabs.onCreated.addListener(countTabs);
 chrome.tabs.onRemoved.addListener(countTabs);
