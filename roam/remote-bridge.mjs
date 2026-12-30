@@ -8,6 +8,8 @@ import { pathToFileURL } from "node:url";
 /** @import { SessionCallOptions } from "../lib/macuse-session.mjs" */
 /** @import { MacuseSessionLike } from "../lib/durable/types.d.mts" */
 
+const MAX_QUEUED_OUTPUT_BYTES = 64 * 1024 * 1024;
+
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 function object(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -180,50 +182,62 @@ function parseFrame(line) {
   return null;
 }
 
+/** @param {string} message */
+function writeDiagnostic(message) {
+  if (!process.stderr.writableNeedDrain) {
+    process.stderr.write(`${message}\n`);
+  }
+}
+
+/** @param {() => void} stopInput */
+function bridgeOutput(stopInput) {
+  let failed = false;
+  let overflowed = false;
+  const stop = () => {
+    failed = true;
+    stopInput();
+  };
+  process.stdout.on("error", stop);
+  /** @type {Send} */
+  const send = (frame) => {
+    if (failed) {
+      return;
+    }
+    const line = `${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`;
+    // Keep the only queue in the Writable, including the write currently blocked on the pipe.
+    const queuedBytes = process.stdout.writableLength;
+    if (queuedBytes + Buffer.byteLength(line) > MAX_QUEUED_OUTPUT_BYTES) {
+      overflowed = true;
+      writeDiagnostic("Macuse bridge output queue exceeds the byte limit.");
+      stop();
+      return;
+    }
+    process.stdout.write(Buffer.from(line));
+  };
+  return {
+    send,
+    exitIfOverflowed() {
+      if (overflowed) {
+        // Node leaves stdio descriptors open on destroy; a stalled reader can otherwise keep us alive.
+        process.exit(1);
+      }
+    },
+  };
+}
+
 /** @param {MacuseSessionLike} session */
 async function serve(session) {
   /** @type {Map<number, Call>} */
   const calls = new Map();
   let inputFailed = false;
-  let outputFailed = false;
   const isInputFailed = () => inputFailed;
   const stopInput = () => {
     inputFailed = true;
     process.stdin.destroy();
   };
-  const stopOutput = () => {
-    outputFailed = true;
-    stopInput();
-  };
   process.stdin.on("error", stopInput);
-  process.stdout.on("error", stopOutput);
-
-  let writes = Promise.resolve();
-  /** @type {Send} */
-  const send = (frame) => {
-    if (outputFailed) {
-      return;
-    }
-    const line = `${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`;
-    // At most one frame is in stdout at a time, even when the pipe backs up.
-    writes = writes
-      .then(() => {
-        if (outputFailed) {
-          return;
-        }
-        /** @type {Promise<void>} */
-        const flushed = new Promise((resolve) => {
-          process.stdout.write(line, (error) => {
-            if (error) {
-              stopOutput();
-            }
-            resolve(undefined);
-          });
-        });
-        return flushed;
-      })
-      .catch(stopOutput);
-  };
+  const output = bridgeOutput(stopInput);
+  const { send } = output;
   /** @param {number} id @param {number} code @param {string} message */
   const fail = (id, code, message) => send({ id, error: { code, message } });
   try {
@@ -244,7 +258,8 @@ async function serve(session) {
       ) {
         const { id } = frame;
         if (calls.has(id)) {
-          fail(id, -32600, "Duplicate active Macuse call ID.");
+          // The response ID belongs to the original call.
+          writeDiagnostic(`Ignoring duplicate active Macuse call ID ${id}.`);
           continue;
         }
         const call = { controller: new AbortController() };
@@ -283,7 +298,11 @@ async function serve(session) {
       cancel(call);
     }
     calls.clear();
-    await session.stop();
+    try {
+      await session.stop();
+    } finally {
+      output.exitIfOverflowed();
+    }
   }
 }
 

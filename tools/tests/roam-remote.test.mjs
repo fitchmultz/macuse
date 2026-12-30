@@ -337,7 +337,7 @@ nodeTest(
       return [await first, await duplicate];
     }
     if (tool === "prompt") return await requestCode("reuse.test", signal);
-    if (tool === "large") return "x".repeat(256 * 1024);
+    if (tool === "large") return "x".repeat(input ?? 256 * 1024);
     if (tool === "breakInput") process.stdin.destroy(new Error("input failed"));
     return input;
   }
@@ -370,7 +370,7 @@ nodeTest(
       const call = (id, tool, input) =>
         send({ id, method: "call", params: { tool, input, privateCode: true } });
       assert.deepEqual(await read(), { jsonrpc: "2.0", method: "ready" });
-      return { child, stderr, read, send, call, exited };
+      return { child, stdout, stderr, read, send, call, exited };
     }
 
     await t.test(
@@ -390,21 +390,19 @@ nodeTest(
     );
 
     await t.test(
-      "rejects a duplicate active ID without interrupting the first call",
+      "logs a duplicate active ID and sends only the original reply for that ID",
       { timeout: 3_000 },
       async (subtest) => {
         const bridge = await launch(subtest);
         bridge.call(1, "hold");
         assert.equal((await bridge.stderr.next()).value, "held");
         bridge.call(1, "echo", "duplicate");
-        const duplicate = await bridge.read();
-        assert.ok(isObject(duplicate) && isObject(duplicate.error));
-        assert.equal(duplicate.id, 1);
-        assert.match(String(duplicate.error.message), /duplicate/iu);
         bridge.call(2, "release", "released");
         assert.deepEqual(await bridge.read(), { jsonrpc: "2.0", id: 2, result: "released" });
         assert.deepEqual(await bridge.read(), { jsonrpc: "2.0", id: 1, result: "old" });
+        assert.match(String((await bridge.stderr.next()).value), /duplicate/iu);
         bridge.child.stdin.end();
+        assert.equal((await bridge.stdout.next()).done, true);
         assert.equal((await bridge.exited)[0], 0);
       },
     );
@@ -511,6 +509,25 @@ nodeTest(
         assert.equal((await bridge.stderr.next()).value, "cancelled");
         assert.equal((await bridge.stderr.next()).value, "stopped");
         assert.equal((await bridge.exited)[0], 0);
+      },
+    );
+
+    await t.test(
+      "a blocked stdout queue cancels active work and exits without waiting for the reader",
+      { timeout: 6_000 },
+      async (subtest) => {
+        const bridge = await launch(subtest, source.replace("64 * 1024 * 1024", "3 * 1024 * 1024"));
+        const exit = once(bridge.child, "exit");
+        bridge.child.stdout.pause();
+        bridge.call(1, "hold");
+        assert.equal((await bridge.stderr.next()).value, "held");
+        // Each frame fits the budget alone, but both cannot queue behind the stalled reader.
+        bridge.call(2, "large", 2 * 1024 * 1024);
+        bridge.call(3, "large", 2 * 1024 * 1024);
+        assert.match(String((await bridge.stderr.next()).value), /output queue exceeds/iu);
+        assert.equal((await bridge.stderr.next()).value, "cancelled");
+        assert.equal((await bridge.stderr.next()).value, "stopped");
+        assert.deepEqual(await exit, [1, null]);
       },
     );
   },
