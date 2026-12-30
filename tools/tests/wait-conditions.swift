@@ -1,64 +1,13 @@
 import AppKit
 import os
 
-struct TestCounter: Sendable {
-  private let count = OSAllocatedUnfairLock(initialState: 0)
-
-  var value: Int { count.withLock { $0 } }
-
-  @discardableResult func increment() -> Int {
-    count.withLock {
-      $0 += 1
-      return $0
-    }
-  }
-}
-
-struct TestFailure: Error, CustomStringConvertible {
-  let description: String
-
-  init(_ message: String = "Assertion failed", file: StaticString = #fileID, line: UInt = #line) {
-    description = "\(file):\(line): \(message)"
-  }
-
-  // Nonthrowing system callbacks cannot propagate a test failure directly.
-  private static let pending = OSAllocatedUnfairLock(initialState: TestFailure?.none)
-
-  static func record(_ failure: TestFailure) {
-    pending.withLock { if $0 == nil { $0 = failure } }
-  }
-
-  static func checkCallbacks() throws {
-    if let failure = pending.withLock({ $0 }) { throw failure }
-  }
-}
-
-func expect(
-  _ condition: Bool, _ message: String = "Assertion failed",
-  file: StaticString = #fileID, line: UInt = #line
-) {
-  if !condition { TestFailure.record(TestFailure(message, file: file, line: line)) }
-}
-
-func require(
-  _ condition: Bool, _ message: String = "Assertion failed",
-  file: StaticString = #fileID, line: UInt = #line
-) throws {
-  try TestFailure.checkCallbacks()
-  guard condition else { throw TestFailure(message, file: file, line: line) }
-}
-
-func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #line) throws -> T {
-  guard let value else { throw TestFailure("Expected \(T.self)", file: file, line: line) }
-  return value
-}
-
 @MainActor func observe(
   _ p: Object, _ store: SnapshotStore, pinned: NativeWindow? = nil
 ) async throws -> PendingObservation {
   PendingObservation(fields: [:], snapshot: nil)
 }
 
+#if MACUSE_OFFLINE_TESTS
 @MainActor enum WaitConditionsTest {
   private static func waitElement(_ el: AXUIElement, _ role: String) -> WaitElement {
     var births = [pid_t: String?]()
@@ -710,19 +659,6 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
       } catch is CancellationError {}
     }
     signal.finish()
-  }
-
-  private static func expectInvalidArg(_ block: () throws -> Void, _ label: String) throws {
-    do {
-      try block()
-      throw TestFailure("Expected invalid_argument for \(label)")
-    } catch let error as RPCError {
-      try require(
-        error.code == .invalidArgument,
-        "Expected invalid_argument for \(label), got \(error.code.rawValue)")
-    } catch {
-      throw TestFailure("Expected RPCError for \(label), got \(error)")
-    }
   }
 
   @MainActor static func checkWaitWinnerRefs() async throws {
@@ -2390,6 +2326,7 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
       }
       if !queued { started.resume(throwing: TestFailure("Writer rejected the batch")) }
     }
+    var nextWriterTask: Task<Void, Never>?
     do {
       defer { gate.signal() }
       for (index, cancel) in [false, true].enumerated() {
@@ -2397,7 +2334,7 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
         try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, any Error>) in
           let queued = reader.enqueue(id: id, request: RPCRequest("wait")) {
             // Run after the probe suspends. The next writer captures its pending read lease.
-            Task { @MainActor in
+            let task = Task { @MainActor in
               if cancel {
                 reader.cancel(id)
               } else {
@@ -2407,6 +2344,7 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
                 }
               }
             }
+            if !cancel { nextWriterTask = task }
             let args: Object = [
               "pid": Int32.max, "timeoutMs": cancel ? 10_000 : 100,
               "condition": ["kind": "anyOf", "conditions": [
@@ -2433,6 +2371,8 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
         }
       }
     }
+    try require(nextWriterTask != nil, "Expected queued next writer task")
+    await nextWriterTask?.value
     let admitted = await barrier.withSharedRead(until: .now + .seconds(2)) { nextWriterRan }
     try require(admitted == true, "A live probe must resume after both writers complete")
   }
@@ -3369,3 +3309,4 @@ func requireValue<T>(_ value: T?, file: StaticString = #fileID, line: UInt = #li
       "Probe 4 must match once Spinner leaves populated AXWebArea")
   }
 }
+#endif

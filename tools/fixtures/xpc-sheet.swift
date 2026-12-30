@@ -15,17 +15,27 @@ private final class BackgroundWindow: NSWindow {
   @MainActor static func main() throws {
     let args = CommandLine.arguments.dropFirst()
     if args.first == "--inspect" {
+      let hostArgs = Array(args.dropFirst())
+      let target: (pid: pid_t, sheetId: CGWindowID)?
+      if hostArgs.isEmpty {
+        target = nil
+      } else {
+        guard hostArgs.count == 2, let hostPid = pid_t(hostArgs[0]),
+          let sheetId = CGWindowID(hostArgs[1])
+        else {
+          fputs("Usage: --inspect [<hostPid> <sheetWindowId>]\n", stderr)
+          exit(2)
+        }
+        target = (hostPid, sheetId)
+      }
       try requireAX()
       let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
       let focus = front.flatMap { axElement(appAX($0), kAXFocusedWindowAttribute) }
         .flatMap { axWindowId(for: $0) }
       let discovery = Discovery()
       var report: Object = ["frontmostPid": nullable(front), "keyWindowId": nullable(focus)]
-      let hostArgs = Array(args.dropFirst())
-      if hostArgs.count >= 2, let hostPid = pid_t(hostArgs[0]),
-        let sheetId = CGWindowID(hostArgs[1])
-      {
-        let sheet = try discovery.resolveWindow(["windowId": sheetId, "pid": hostPid])
+      if let target {
+        let sheet = try discovery.resolveWindow(["windowId": target.sheetId, "pid": target.pid])
         var seen = Set<AXUIElement>()
         var controls = [Object]()
         func visit(_ el: AXUIElement) {
@@ -79,27 +89,25 @@ private final class BackgroundWindow: NSWindow {
     ) { _ in
       MainActor.assumeIsolated { audit.becameKey += 1 }
     }
-    defer {
-      workspace.removeObserver(activationWatch)
-      NotificationCenter.default.removeObserver(keyWatch)
-    }
-    window.orderBack(nil)
-    let panel = NSOpenPanel()
-    panel.directoryURL = FileManager.default.temporaryDirectory
-    panel.beginSheetModal(for: window) { response in
-      do {
-        try emit([
-          "cancelled": response == .cancel,
-          "activations": audit.activations,
-          "becameKey": audit.becameKey,
-          "fixtureActive": app.isActive,
-        ])
-      } catch {
-        fputs("Failed to emit XPC sheet fixture receipt: \(error)\n", stderr)
+    try withExtendedLifetime((activationWatch, keyWatch)) {
+      window.orderBack(nil)
+      let panel = NSOpenPanel()
+      panel.directoryURL = FileManager.default.temporaryDirectory
+      panel.beginSheetModal(for: window) { response in
+        do {
+          try emit([
+            "cancelled": response == .cancel,
+            "activations": audit.activations,
+            "becameKey": audit.becameKey,
+            "fixtureActive": app.isActive,
+          ])
+        } catch {
+          fputs("Failed to emit XPC sheet fixture receipt: \(error)\n", stderr)
+        }
       }
+      try emit(["pid": getpid(), "parentWindowId": window.windowNumber])
+      app.run()
     }
-    try emit(["pid": getpid(), "parentWindowId": window.windowNumber])
-    app.run()
   }
 
   private static func emit(_ report: Object) throws {
