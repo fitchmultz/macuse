@@ -78,8 +78,28 @@ function cleanInline(value: unknown): string {
 
 export function sanitizeInline(value: unknown): string {
   const line = cleanInline(value);
-  const chars = Array.from(line);
-  return chars.length > 96 ? `${chars.slice(0, 95).join("").trimEnd()}…` : line;
+  if (line.length <= 96) {
+    return line;
+  }
+  let count = 0;
+  let end95 = 0;
+  for (const char of line) {
+    count += 1;
+    if (count <= 95) {
+      end95 += char.length;
+    } else if (count > 96) {
+      return `${line.slice(0, end95).trimEnd()}…`;
+    }
+  }
+  return line;
+}
+
+function isSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value);
+}
+
+function nonNegativeInt(value: unknown): number | null {
+  return isSafeInt(value) && value >= 0 ? value : null;
 }
 
 function first(...fields: unknown[]): string {
@@ -97,7 +117,7 @@ function targetSpecOf(args: Fields, result: Fields): TargetSpec {
   if (SURFACE_SCOPES.has(scope)) {
     return { kind: "surface", arg: scope };
   }
-  if (typeof args.displayId === "number") {
+  if (isSafeInt(args.displayId)) {
     return { kind: "displayId", arg: String(args.displayId) };
   }
   if (args.scope === "display") {
@@ -112,18 +132,19 @@ function targetSpecOf(args: Fields, result: Fields): TargetSpec {
   if (context !== "") {
     return { kind: "raw", arg: context };
   }
-  const tab = record(rows(result.steps)[0]?.tab);
-  const tabTitle = sanitizeInline(tab.title);
-  if (tabTitle !== "") {
-    return { kind: "raw", arg: tabTitle };
+  for (const step of rows(result.steps)) {
+    const tabTitle = first(record(step.tab).title, step.title);
+    if (tabTitle !== "") {
+      return { kind: "raw", arg: tabTitle };
+    }
   }
   if (args.tabId !== undefined || args.tabIndex !== undefined) {
     return { kind: "browserTab", arg: "" };
   }
-  if (typeof args.windowId === "number") {
+  if (isSafeInt(args.windowId)) {
     return { kind: "windowId", arg: String(args.windowId) };
   }
-  if (typeof args.pid === "number") {
+  if (isSafeInt(args.pid)) {
     return { kind: "pid", arg: String(args.pid) };
   }
   return NO_TARGET;
@@ -176,12 +197,53 @@ function hasTargetSpec(target: TargetSpec): boolean {
   return target.kind !== "raw" || target.arg !== "";
 }
 
+type LabelSpec = { readonly kind: string; readonly object: ObjectSpec; readonly count: number };
+
+const RAW_CONTROL_KINDS = new Set([
+  "click",
+  "hover",
+  "set_checked",
+  "set_value",
+  "focus_element",
+  "set_disclosing",
+]);
+const IN_FIELD_CONTROL_KINDS = new Set([
+  "replace_text",
+  "select_text",
+  "find_text",
+  "page_select",
+  "page_upload",
+  "page_enter_code",
+]);
+const APP_ACTION_KINDS = new Set([
+  "launch_app",
+  "app_activate",
+  "app_hide",
+  "app_unhide",
+  "app_quit",
+]);
+
+function targetObject(spec: TargetSpec): ObjectSpec {
+  return spec.kind === "raw" ? { kind: "raw", text: spec.arg } : { kind: "target", target: spec };
+}
+
 function actionObjectSpec(
   kind: string,
   action: Fields,
   control: string,
   target: TargetSpec,
 ): ObjectSpec {
+  if (RAW_CONTROL_KINDS.has(kind)) {
+    return { kind: "raw", text: control };
+  }
+  if (IN_FIELD_CONTROL_KINDS.has(kind)) {
+    return control !== ""
+      ? { kind: "inField", target: { kind: "raw", arg: control } }
+      : { kind: "raw", text: "" };
+  }
+  if (APP_ACTION_KINDS.has(kind)) {
+    return { kind: "raw", text: sanitizeInline(action.app) };
+  }
   switch (kind) {
     case "wait": {
       const { condKind, text } = conditionSpecOf(action.condition);
@@ -191,20 +253,20 @@ function actionObjectSpec(
       const advertised = sanitizeInline(action.name);
       const resolved = resolveControlTarget(control, target);
       if (advertised === "") {
-        return resolved.kind === "raw"
-          ? { kind: "raw", text: resolved.arg }
-          : { kind: "target", target: resolved };
+        return targetObject(resolved);
       }
       return hasTargetSpec(resolved)
         ? { kind: "actionOn", advertised, target: resolved }
         : { kind: "raw", text: advertised };
     }
-    case "click":
-    case "hover":
-    case "set_checked":
-      return { kind: "raw", text: control };
     case "press":
-      return { kind: "raw", text: first(control, action.key) };
+      return {
+        kind: "raw",
+        text:
+          action.type === "key" || action.type === "page_press"
+            ? first(action.key, control)
+            : first(control, action.key),
+      };
     case "type":
     case "paste": {
       const resolved = resolveControlTarget(control, target);
@@ -213,22 +275,17 @@ function actionObjectSpec(
         : { kind: "raw", text: "" };
     }
     case "read":
-    case "page_read": {
-      const resolved = resolveControlTarget(control, target);
-      return resolved.kind === "raw"
-        ? { kind: "raw", text: resolved.arg }
-        : { kind: "target", target: resolved };
-    }
+    case "page_read":
+      return targetObject(resolveControlTarget(control, target));
     case "page_open":
     case "page_navigate": {
       const host = hostOf(action.url);
       return host === "" ? { kind: "raw", text: "" } : { kind: "host", host, verb: kind };
     }
+    case "open_url":
+      return { kind: "raw", text: hostOf(action.url) };
     default:
-      return {
-        kind: "raw",
-        text: kind.startsWith("app_") || kind === "launch_app" ? sanitizeInline(action.app) : "",
-      };
+      return { kind: "raw", text: "" };
   }
 }
 
@@ -254,25 +311,14 @@ function actionKindOf(action: Fields): string {
   return actionKinds.get(type) ?? type;
 }
 
-function actionSpec(
-  action: Fields,
-  target: TargetSpec,
-): {
-  readonly kind: string;
-  readonly object: ObjectSpec;
-  readonly count: number;
-} {
+function actionSpec(action: Fields, target: TargetSpec): LabelSpec {
   const kind = actionKindOf(action);
   const selector = record(action.target ?? action.ref);
   const control = first(selector.name, selector.text, selector.ocr);
   return { kind, object: actionObjectSpec(kind, action, control, target), count: 1 };
 }
 
-function labelSpecOf(call: CardCall): {
-  readonly kind: string;
-  readonly object: ObjectSpec;
-  readonly count: number;
-} {
+function labelSpecOf(call: CardCall): LabelSpec {
   const args = argsOf(call);
   const target = targetSpecOf(args, {});
   let kind = call.name;
@@ -292,7 +338,7 @@ function labelSpecOf(call: CardCall): {
   }
   if (kind === "macuse_observe") {
     kind = "observe";
-    object = target.kind === "raw" ? { kind: "raw", text: target.arg } : { kind: "target", target };
+    object = targetObject(target);
   }
   if (kind === "macuse_wait") {
     kind = "wait";
@@ -309,6 +355,13 @@ export function labelParts(
   const spec = labelSpecOf(call);
   return { kind: spec.kind, object: renderObjectSpec(spec.object, t), count: spec.count };
 }
+
+const TEXT_CONDITION_KINDS = new Set([
+  "element_present",
+  "element_absent",
+  "ocr_present",
+  "ocr_absent",
+]);
 
 export function cardLabel(call: CardCall, running: boolean): Label {
   const { kind, object, count } = labelSpecOf(call);
@@ -335,10 +388,9 @@ export function cardLabel(call: CardCall, running: boolean): Label {
         ),
       };
     case "condition": {
-      const verb = messages.message("headlineWait", object.text, object.condKind, running, plain);
-      return object.text === ""
-        ? { kind: "tool", verb }
-        : { kind: "tool", verb, object: object.text };
+      const text = TEXT_CONDITION_KINDS.has(object.condKind) ? object.text : "";
+      const verb = messages.message("headlineWait", text, object.condKind, running, plain);
+      return text === "" ? { kind: "tool", verb } : { kind: "tool", verb, object: text };
     }
     case "host":
       return {
@@ -382,6 +434,14 @@ export function plainHeadline(object: string, kind: string, count: number): stri
   return messages("plainHeadline", object, kind, count);
 }
 
+function isPartialBatch(result: Fields): boolean {
+  return (
+    typeof result.completedCount === "number" &&
+    typeof result.totalCount === "number" &&
+    result.completedCount < result.totalCount
+  );
+}
+
 export function usePlainHeadline(call: Call): boolean {
   if (call.name !== "macuse_act" && call.name !== "macuse_observe" && call.name !== "macuse_wait") {
     return false;
@@ -398,35 +458,14 @@ export function usePlainHeadline(call: Call): boolean {
   if (call.name !== "macuse_act") {
     return false;
   }
-  const result = evidence(call);
-  return (
-    typeof result.completedCount === "number" &&
-    typeof result.totalCount === "number" &&
-    result.completedCount < result.totalCount
-  );
+  return isPartialBatch(evidence(call));
 }
 
 export function runSummary(tool: string, count: number, place: "first" | "later"): string {
   return messages("runSummary", tool, count, place);
 }
 
-type Failure =
-  | "wrongMac"
-  | "focus"
-  | "staleSnapshot"
-  | "targetNotFound"
-  | "ambiguousTarget"
-  | "targetChanged"
-  | "verificationFailed"
-  | "alreadyRecording"
-  | "invalidArgument"
-  | "sessionDetached"
-  | "timeout"
-  | "unavailable"
-  | "notSent"
-  | "unknown"
-  | "interrupted"
-  | "failed";
+type Failure = keyof typeof recovery;
 
 const reasons = new Map<string, Failure>([
   ["wrong_host", "wrongMac"],
@@ -455,43 +494,78 @@ function unknownOutcome(value: unknown): boolean {
   return value === "unknown" || value === "unknown_outcome";
 }
 
-function codeOf(call: Call, result: Fields, failed: Fields | undefined) {
-  const diagnostic = call.diagnostics?.find((entry) => entry.severity === "error");
-  const code = record(result.error).code ?? record(failed?.error).code ?? diagnostic?.code;
-  if (result.timedOut === true || failed?.timedOut === true) {
-    return "timeout";
-  }
-  const mapped = reasons.get(sanitizeInline(code));
-  if (mapped !== undefined) {
-    return mapped;
-  }
-  if (call.name === "macuse_wait" && result.matched === false) {
-    return "timeout";
-  }
-  return;
-}
-
-function notDispatched(result: Fields, failed: Fields | undefined): boolean {
+function stepUnknown(step: Fields | undefined): boolean {
   return (
-    result.dispatched !== true &&
-    (result.outcome === "not_dispatched" ||
-      (failed?.status === "refused" && (result.completedCount ?? 0) === 0))
+    step !== undefined &&
+    (unknownOutcome(step.status) ||
+      unknownOutcome(step.outcome) ||
+      sanitizeInline(record(step.error).code) === "unknown_outcome")
   );
 }
 
-function showNotSent(call: Call, reason: Failure | undefined, result: Fields): boolean {
+function stepFailed(step: Fields | undefined): boolean {
+  return (
+    step !== undefined &&
+    !stepUnknown(step) &&
+    (step.status === "failed" || step.status === "refused" || step.isError === true)
+  );
+}
+
+function codeOf(call: Call, result: Fields, failed: Fields | undefined): Failure | undefined {
+  const diagnosticCodes = (call.diagnostics ?? [])
+    .filter((entry) => entry.severity === "error")
+    .map((entry) => entry.code);
+  let firstMapped: Failure | undefined;
+  for (const candidate of [
+    record(result.error).code,
+    record(failed?.error).code,
+    ...diagnosticCodes,
+  ]) {
+    const mapped = reasons.get(sanitizeInline(candidate));
+    if (mapped === "unknown") {
+      return "unknown";
+    }
+    firstMapped ??= mapped;
+  }
+  if (result.timedOut === true || failed?.timedOut === true) {
+    return "timeout";
+  }
+  return (
+    firstMapped ?? (call.name === "macuse_wait" && result.matched === false ? "timeout" : undefined)
+  );
+}
+
+function notDispatched(
+  result: Fields,
+  steps: readonly Fields[],
+  failed: Fields | undefined,
+): boolean {
+  return (
+    result.dispatched !== true &&
+    (result.completedCount ?? 0) === 0 &&
+    !steps.some((step) => step.status === "ok") &&
+    (result.outcome === "not_dispatched" || failed?.status === "refused")
+  );
+}
+
+function showNotSent(
+  call: Call,
+  reason: Failure | undefined,
+  result: Fields,
+  steps: readonly Fields[],
+): boolean {
   return (
     call.name === "macuse_act" &&
     (reason === "notSent" ||
-      (reason !== "unknown" && reason !== "interrupted" && notDispatched(result, undefined)))
+      (reason !== "unknown" && reason !== "interrupted" && notDispatched(result, steps, undefined)))
   );
 }
 
 function reasonOf(call: Call, result: Fields, steps: Fields[]) {
-  if (unknownOutcome(result.outcome) || steps.some((step) => unknownOutcome(step.status))) {
+  if (unknownOutcome(result.outcome) || steps.some(stepUnknown)) {
     return "unknown";
   }
-  const failed = steps.find((step) => step.status === "failed" || step.status === "refused");
+  const failed = steps.find(stepFailed);
   const reason = codeOf(call, result, failed);
   if (reason !== undefined) {
     return reason;
@@ -499,7 +573,7 @@ function reasonOf(call: Call, result: Fields, steps: Fields[]) {
   if (call.status === "interrupted" || call.status === "cancelled") {
     return "interrupted";
   }
-  if (notDispatched(result, failed)) {
+  if (notDispatched(result, steps, failed)) {
     return call.name === "macuse_act" ? "notSent" : "failed";
   }
   return call.status === "error" || result.isError === true || failed !== undefined
@@ -520,8 +594,9 @@ function savedImage(result: Fields, subject: unknown) {
   const { path, width, height, mimeType } = record(result.savedImage);
   const direct = validPath(path);
   if (direct !== undefined) {
-    const size =
-      typeof width === "number" && typeof height === "number" ? `${width} × ${height}` : "";
+    const positive = (v: unknown): v is number =>
+      typeof v === "number" && Number.isFinite(v) && v > 0;
+    const size = positive(width) && positive(height) ? `${width} × ${height}` : "";
     const format =
       typeof mimeType === "string" && /^image\/(?:png|webp|jpeg|gif)$/u.test(mimeType)
         ? mimeType.slice(6).toUpperCase()
@@ -549,25 +624,20 @@ function countTuple(result: Fields): CountTuple {
     isUnknownArray(result.windows) ? windows.length : null,
     isUnknownArray(result.browsers) || tabs > 0 ? tabs : null,
     isUnknownArray(result.displays) ? result.displays.length : null,
-    isUnknownArray(result.elements) ? result.elements.length : null,
-    typeof result.stepCount === "number" && result.stepCount >= 0 ? result.stepCount : null,
+    isUnknownArray(result.elements) ? result.elements.length : nonNegativeInt(result.elementCount),
+    nonNegativeInt(result.stepCount),
   ];
 }
 
-function focusOf(result: Fields) {
-  if (result.userFocusChanged === true) {
-    return "focusMoved";
-  }
-  if (result.browserTabChanged === true) {
-    return "tabChanged";
-  }
-  if (result.browserFocusChanged === true) {
-    return "browserFocus";
-  }
-  if (result.focusChanged === true) {
-    return "windowFocus";
-  }
-  return;
+const FOCUS_FLAGS = [
+  ["userFocusChanged", "focusMoved"],
+  ["browserTabChanged", "tabChanged"],
+  ["browserFocusChanged", "browserFocus"],
+  ["focusChanged", "windowFocus"],
+] as const;
+
+function focusOf(result: Fields): (typeof FOCUS_FLAGS)[number][1] | undefined {
+  return FOCUS_FLAGS.find(([key]) => result[key] === true)?.[1];
 }
 
 type FactSpec =
@@ -644,6 +714,7 @@ function selectFactSpec(
   call: Call,
   args: Fields,
   result: Fields,
+  reason: Failure | undefined,
   hasTarget: boolean,
   itemCount: number,
   truncated: boolean,
@@ -662,7 +733,12 @@ function selectFactSpec(
           : "factConditionMet",
     };
   }
-  if (call.name === "macuse_reset" && call.status === "done") {
+  if (
+    call.name === "macuse_reset" &&
+    call.status === "done" &&
+    result.isError !== true &&
+    reason === undefined
+  ) {
     return { kind: "static", key: "factClearedSnapshots" };
   }
   if (typeof result.completedCount === "number" && typeof result.totalCount === "number") {
@@ -722,6 +798,7 @@ function factSpecMessage(
     case "listScope":
       return messages.message(
         "contextListScope",
+        kind,
         arg,
         spec.apps,
         spec.windows,
@@ -777,7 +854,7 @@ const recovery = {
   interrupted: "recoverInterrupted",
 } as const;
 
-export type RecoveryMessageKey = (typeof recovery)[Failure] | "recoverWaitTimeout";
+type RecoveryMessageKey = (typeof recovery)[Failure] | "recoverWaitTimeout";
 
 export function recoveryKey(detail: {
   readonly reason: Failure | undefined;
@@ -787,22 +864,6 @@ export function recoveryKey(detail: {
     return;
   }
   return detail.waitTimeout ? "recoverWaitTimeout" : recovery[detail.reason];
-}
-
-interface CallContext {
-  readonly result: Fields;
-  readonly actions: readonly Fields[];
-  readonly steps: readonly Fields[];
-  readonly targetSpec: TargetSpec;
-  readonly factSpec: FactSpec;
-  readonly image: ReturnType<typeof savedImage>;
-  readonly focus: ReturnType<typeof focusOf>;
-  readonly reason: Failure | undefined;
-  readonly waitTimeout: boolean;
-  readonly recordingNotice: MessageData | undefined;
-  readonly notSent: boolean;
-  readonly truncatedActions: boolean;
-  readonly completed: number;
 }
 
 export interface Detail {
@@ -848,9 +909,9 @@ function isWaitTimeout(
     const step = steps[index];
     if (
       step !== undefined &&
-      step.status !== "ok" &&
+      !stepUnknown(step) &&
       index >= completed &&
-      !unknownOutcome(step.status)
+      (stepFailed(step) || step.status !== "ok")
     ) {
       return isWaitKind(actionKindOf(actions[index] ?? step));
     }
@@ -866,7 +927,7 @@ function isWaitTimeout(
   return true;
 }
 
-function contextOf(call: Call): CallContext {
+function contextOf(call: Call) {
   const args = argsOf(call);
   const result = evidence(call);
   const targetSpec = targetSpecOf(args, result);
@@ -882,6 +943,7 @@ function contextOf(call: Call): CallContext {
     call,
     args,
     result,
+    reason,
     hasTargetSpec(targetSpec),
     itemCount,
     truncatedActions,
@@ -897,7 +959,7 @@ function contextOf(call: Call): CallContext {
     reason,
     waitTimeout: isWaitTimeout(call, reason, actions, steps, completed),
     recordingNotice: recordingNoticeOf(result),
-    notSent: showNotSent(call, reason, result),
+    notSent: showNotSent(call, reason, result, steps),
     truncatedActions,
     completed,
   };
@@ -918,39 +980,68 @@ export function cardDescription(call: Call): MessageData | undefined {
   return factSpecMessage(ctx.factSpec, ctx.targetSpec, ctx.image?.metadata ?? "");
 }
 
+type CallContext = ReturnType<typeof contextOf>;
+
+function stepDone(
+  step: Fields | undefined,
+  index: number,
+  completed: number,
+  succeeded: boolean,
+): boolean {
+  if (stepUnknown(step) || stepFailed(step)) {
+    return false;
+  }
+  return step?.status === "ok" || index < completed || (step === undefined && succeeded);
+}
+
+function detailItemOf(
+  ctx: CallContext,
+  index: number,
+  t: MacuseTranslator,
+  flags: {
+    readonly canBePending: boolean;
+    readonly missingOutcomes: boolean;
+    readonly succeeded: boolean;
+  },
+): Detail["items"][number] {
+  const step = ctx.steps[index];
+  const spec = actionSpec(ctx.actions[index] ?? step ?? {}, NO_TARGET);
+  const done = stepDone(step, index, ctx.completed, flags.succeeded);
+  const unconfirmed = !done && ((step === undefined && flags.missingOutcomes) || stepUnknown(step));
+  const failed = !done && !unconfirmed && step !== undefined;
+  const pending = flags.canBePending && !done && !unconfirmed && index === ctx.steps.length;
+  return {
+    index,
+    kind: spec.kind,
+    object: renderObjectSpec(spec.object, t),
+    done,
+    failed,
+    unconfirmed,
+    pending,
+  };
+}
+
 export function detailOf(call: Call, t: MacuseTranslator = messages): Detail {
   const ctx = contextOf(call);
   const target = renderTarget(ctx.targetSpec, t);
   const fact = factSpecMessage(ctx.factSpec);
   const running = call.status === "running" && call.parked !== true;
   // Contact can be lost after any prefix. Missing results do not prove a step never ran.
+  const notSentBeforeStart = notDispatched(ctx.result, ctx.steps, undefined);
   const missingOutcomes =
     call.status === "interrupted" ||
     ctx.reason === "interrupted" ||
     ctx.reason === "unknown" ||
-    (ctx.steps.length === 0 && ctx.reason !== undefined && ctx.result.outcome !== "not_dispatched");
-  const succeeded = call.status === "done" && ctx.reason === undefined;
-  const items = Array.from(
-    { length: Math.max(ctx.actions.length, ctx.steps.length) },
-    (_, index) => {
-      const step = ctx.steps[index];
-      const action = ctx.actions[index] ?? step ?? {};
-      const spec = actionSpec(action, NO_TARGET);
-      const done =
-        step?.status === "ok" || index < ctx.completed || (step === undefined && succeeded);
-      const unconfirmed =
-        !done && ((step === undefined && missingOutcomes) || unknownOutcome(step?.status));
-      const failed = !done && !unconfirmed && step !== undefined;
-      return {
-        index,
-        kind: spec.kind,
-        object: renderObjectSpec(spec.object, t),
-        done,
-        failed,
-        unconfirmed,
-        pending: running && index === ctx.steps.length,
-      };
-    },
+    (ctx.steps.length === 0 && ctx.reason !== undefined && !notSentBeforeStart);
+  const succeeded =
+    call.status === "done" && ctx.reason === undefined && !isPartialBatch(ctx.result);
+  const flags = {
+    canBePending: running && ctx.reason === undefined,
+    missingOutcomes,
+    succeeded,
+  };
+  const items = Array.from({ length: Math.max(ctx.actions.length, ctx.steps.length) }, (_, index) =>
+    detailItemOf(ctx, index, t, flags),
   );
   return {
     target,

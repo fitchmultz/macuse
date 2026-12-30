@@ -67,13 +67,13 @@ const TOOL_LABELS = {
   macuse_record_stop: ["toolRecordStop", "toolRecordStopNote"],
 } as const;
 
-function RowError({ action }: { readonly action: Action | undefined }): ReactElement | null {
-  if (action?.error === undefined) {
+function RowError({ text }: { readonly text: string | undefined }): ReactElement | null {
+  if (text === undefined) {
     return null;
   }
   return (
     <li>
-      <ErrorLine text={action.error} />
+      <ErrorLine text={text} />
     </li>
   );
 }
@@ -118,7 +118,7 @@ function ToolGroup({
                   ? {}
                   : { onChange: (on: boolean) => onToggle(tool, on) })}
               />
-              <RowError action={action} />
+              <RowError text={action?.error} />
             </Fragment>
           );
         })}
@@ -198,11 +198,7 @@ function IdleTimeoutRow({
           ) : null
         }
       />
-      {errorText === undefined ? null : (
-        <li>
-          <ErrorLine text={errorText} />
-        </li>
-      )}
+      <RowError text={errorText} />
     </>
   );
 }
@@ -292,7 +288,7 @@ function SettingsFields({
                 },
               })}
         />
-        <RowError action={promptAction} />
+        <RowError text={promptAction?.error} />
       </RowList>
     </Stack>
   );
@@ -357,10 +353,11 @@ function LiveSettings({
             return;
           }
           const { idleTimeoutMs, permissionPrompts } = change;
-          if (idleTimeoutMs !== undefined) {
-            if (inFlightRef.current.has("idleTimeoutMs") || actions.idleTimeoutMs.pending) {
-              return;
-            }
+          if (
+            idleTimeoutMs !== undefined &&
+            !inFlightRef.current.has("idleTimeoutMs") &&
+            !actions.idleTimeoutMs.pending
+          ) {
             const submitted = visibleIdleDraft;
             inFlightRef.current.add("idleTimeoutMs");
             actions.idleTimeoutMs
@@ -374,10 +371,9 @@ function LiveSettings({
                 inFlightRef.current.delete("idleTimeoutMs");
               })
               .catch(() => undefined);
-            return;
           }
           if (permissionPrompts !== undefined) {
-            runOptimistic("permissionPrompts", change, (ctx) =>
+            runOptimistic("permissionPrompts", { permissionPrompts }, (ctx) =>
               edit.configure({ permissionPrompts }, ctx),
             );
           }
@@ -391,7 +387,13 @@ function LiveSettings({
       idleDraft={visibleIdleDraft}
       live
       onIdleDraftChange={(next) => {
-        setIdleDraft(editIdleTimeoutDraft(next, committedText, actions.idleTimeoutMs.pending));
+        setIdleDraft(
+          editIdleTimeoutDraft(
+            next,
+            committedText,
+            inFlightRef.current.has("idleTimeoutMs") || actions.idleTimeoutMs.pending,
+          ),
+        );
       }}
       onUpdate={handleUpdate}
       values={shown}
@@ -485,5 +487,5 @@ export function MacuseSettingsMake({
   if (overrides === undefined) {
     return <MakeForm {...props} start={DEFAULT_MACUSE_SETTINGS} />;
   }
-  return <FromOverridden {...props} thing={overrides} />;
+  return <FromOverridden {...props} key={overrides} thing={overrides} />;
 }

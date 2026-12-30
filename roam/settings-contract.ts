@@ -15,6 +15,7 @@ import {
   viewer,
 } from "@earendil-works/pi-roam/v1";
 import { AgentTools } from "@earendil-works/pi-roam/v1/harness";
+import { MAX_TIMEOUT_MS } from "../lib/request-budget.mjs";
 import { messages } from "./messages.ts";
 import { macusePlugin } from "./plugin.ts";
 
@@ -34,11 +35,10 @@ export const MACUSE_RECORDING_TOOLS = [
 
 export const MACUSE_TOOLS = [...MACUSE_DIRECT_TOOLS, ...MACUSE_RECORDING_TOOLS] as const;
 export type MacuseToolName = (typeof MACUSE_TOOLS)[number];
-export const MacuseTool = oneOf(...MACUSE_TOOLS);
+const MacuseTool = oneOf(...MACUSE_TOOLS);
 export const Disabled = arr(MacuseTool);
 
-// Matches lib/request-budget.mjs MAX_TIMEOUT_MS (Node timer 32-bit signed int ceiling).
-export const MAX_IDLE_TIMEOUT_MS = 2_147_483_647;
+export const MAX_IDLE_TIMEOUT_MS = MAX_TIMEOUT_MS;
 export const IdleTimeoutMs = union([int({ min: 0, max: MAX_IDLE_TIMEOUT_MS }), nul()]);
 export const PermissionPrompts = union([bool(), nul()]);
 
@@ -119,7 +119,7 @@ export function switched(
   return MACUSE_TOOLS.filter((name) => (name === tool ? !on : off.includes(name)));
 }
 
-export type IdleTimeoutParseResult =
+type IdleTimeoutParseResult =
   | { readonly ok: true; readonly value: number | null }
   | { readonly ok: false };
 
@@ -142,7 +142,7 @@ export function formatIdleTimeoutInput(value: number | null): string {
   return value === null ? "" : String(value);
 }
 
-export const PERMISSION_PROMPT_MODES = ["default", "on", "off"] as const;
+const PERMISSION_PROMPT_MODES = ["default", "on", "off"] as const;
 export type PermissionPromptMode = (typeof PERMISSION_PROMPT_MODES)[number];
 
 export function permissionPromptsToMode(value: boolean | null): PermissionPromptMode {
@@ -175,9 +175,10 @@ export function applySettingsChange(
     return { ...state, disabled: switched(state.disabled, change.tool, change.on) };
   }
   return {
-    ...state,
-    ...change,
     disabled: normalizeDisabled(change.disabled ?? state.disabled),
+    idleTimeoutMs: change.idleTimeoutMs === undefined ? state.idleTimeoutMs : change.idleTimeoutMs,
+    permissionPrompts:
+      change.permissionPrompts === undefined ? state.permissionPrompts : change.permissionPrompts,
   };
 }
 
