@@ -74,8 +74,19 @@ function isMacuseResult(value: unknown, tool: string): value is MacuseResult {
   );
 }
 
-function notDispatched(tool: string, message: string): MacuseResult {
+function batchActionCount(input: unknown): number | null {
+  if (!isObject(input)) {
+    return null;
+  }
+  if (isUnknownArray(input.actions)) {
+    return input.actions.length;
+  }
+  return isObject(input.action) ? 1 : null;
+}
+
+function notDispatched(tool: string, input: unknown, message: string): MacuseResult {
   const evidence = { tool, isError: true, dispatched: false, outcome: "not_dispatched" } as const;
+  const batch = tool === "macuse_act";
   return {
     content: [{ type: "text", text: message }],
     isError: true,
@@ -84,8 +95,8 @@ function notDispatched(tool: string, message: string): MacuseResult {
       ...evidence,
       error: { message },
       steps: [],
-      completedCount: null,
-      totalCount: null,
+      completedCount: batch ? 0 : null,
+      totalCount: batch ? batchActionCount(input) : null,
       savedImage: null,
     },
   };
@@ -129,7 +140,11 @@ function openBridge(start: StartProcess, env: DurableExecutionEnv | undefined, o
       closing = Promise.resolve().then(() => pipe.close());
       ended.abort(cause);
       ready.reject(cause);
-      onEnd();
+      try {
+        onEnd();
+      } catch {
+        // Disconnect notification must not interrupt teardown.
+      }
     }
     return closing;
   };
@@ -160,10 +175,13 @@ function openBridge(start: StartProcess, env: DurableExecutionEnv | undefined, o
     );
   });
 
-  const answerCode = async (id: number, host: string, call: PendingCall) => {
+  const answerCode = async (id: number, host: unknown, call: PendingCall) => {
     // Private answers only cross the process pipe, never the shell command, files, or a tool result.
     let answer;
     try {
+      if (typeof host !== "string" || host.trim() === "") {
+        throw new Error("Invalid verification host.");
+      }
       answer = { value: await call.requestCode?.(host, call.signal) };
     } catch (error) {
       const message =
@@ -184,7 +202,7 @@ function openBridge(start: StartProcess, env: DurableExecutionEnv | undefined, o
       } else if (frame.method === "code/request" && isObject(frame.params)) {
         const { id, host } = frame.params;
         const call = typeof id === "number" ? calls.get(id) : undefined;
-        if (call !== undefined && typeof id === "number" && typeof host === "string") {
+        if (call !== undefined && typeof id === "number") {
           void answerCode(id, host, call).catch(() => lost());
         }
       }
@@ -278,14 +296,24 @@ export class RemoteMacuseSession implements MacuseSessionLike {
     options: DurableSessionCallOptions = {},
   ): Promise<MacuseResult> {
     const cancelled = () => options.signal?.aborted === true;
-    if (this.#stopped || cancelled()) {
-      return notDispatched(tool, "Cancelled before dispatch.");
+    const stopped = () => this.#stopped;
+    if (stopped()) {
+      return notDispatched(tool, input, "Macuse session is stopped.");
     }
-    this.#bridge ??= openBridge(this.#start, options.env, () => {
-      if (!this.#stopped) {
-        this.#onDisconnect?.();
-      }
-    });
+    if (cancelled()) {
+      return notDispatched(tool, input, "Cancelled before dispatch.");
+    }
+    if (this.#bridge === undefined) {
+      const opened = openBridge(this.#start, options.env, () => {
+        if (this.#bridge === opened) {
+          this.#bridge = undefined;
+          if (!this.#stopped) {
+            this.#onDisconnect?.();
+          }
+        }
+      });
+      this.#bridge = opened;
+    }
     const bridge = this.#bridge;
     try {
       const signal = options.signal ?? bridge.ended;
@@ -293,11 +321,14 @@ export class RemoteMacuseSession implements MacuseSessionLike {
       signal.throwIfAborted();
       bridge.ended.throwIfAborted();
     } catch (error) {
+      if (stopped()) {
+        return notDispatched(tool, input, "Macuse session is stopped.");
+      }
       if (cancelled()) {
-        return notDispatched(tool, "Cancelled before dispatch.");
+        return notDispatched(tool, input, "Cancelled before dispatch.");
       }
       const cause: unknown = bridge.ended.aborted ? bridge.ended.reason : error;
-      return notDispatched(tool, cause instanceof Error ? cause.message : String(cause));
+      return notDispatched(tool, input, cause instanceof Error ? cause.message : String(cause));
     }
     return bridge.call(tool, input, options);
   }

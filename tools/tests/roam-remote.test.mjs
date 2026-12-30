@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import nodeTest from "node:test";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { ExecutionError } from "@earendil-works/pi-durable/env";
@@ -118,7 +119,11 @@ nodeTest("aborting one of two cold calls does not stop the remote bridge", async
 nodeTest(
   "cold launch cancellation and timeout finish before SSH returns and reap late processes",
   async (t) => {
-    for (const reason of ["caller aborts", "startup times out", "session stops"]) {
+    for (const [reason, message] of Object.entries({
+      "caller aborts": "Cancelled before dispatch.",
+      "startup times out": "SSH startup timed out",
+      "session stops": "Macuse session is stopped.",
+    })) {
       await t.test(reason, async (subtest) => {
         /** @type {PromiseWithResolvers<AbortSignal | undefined>} */
         const starting = Promise.withResolvers();
@@ -165,9 +170,7 @@ nodeTest(
           assert.equal(returned, true, "the caller must finish before uncooperative SSH startup");
           const result = await call;
           assert.equal(result.structuredContent.outcome, "not_dispatched");
-          if (reason === "startup times out") {
-            assert.equal(result.structuredContent.error?.message, "SSH startup timed out");
-          }
+          assert.equal(result.structuredContent.error?.message, message);
           await (stopping ?? remote.stop());
           assert.equal(stops, 0, "there is no process to stop yet");
         } finally {
@@ -184,34 +187,358 @@ nodeTest(
 nodeTest("a live bridge reports the SSH disconnect and its stderr", async (t) => {
   /** @type {PromiseWithResolvers<number>} */
   const exited = Promise.withResolvers();
-  const remote = new RemoteMacuseSession(async (handlers) => {
-    handlers.onStdout(Buffer.from('{"jsonrpc":"2.0","method":"ready"}\n'));
-    return {
-      exited: exited.promise,
-      closeStdin: () => undefined,
-      close: () => undefined,
-      write() {
-        handlers.onStderr?.(Buffer.from("Connection closed by remote host\n"));
-        exited.reject(new Error("pi-env transport disconnected"));
-      },
-    };
-  });
+  const remote = new RemoteMacuseSession(
+    async (handlers) => {
+      handlers.onStdout(Buffer.from('{"jsonrpc":"2.0","method":"ready"}\n'));
+      return {
+        exited: exited.promise,
+        closeStdin: () => undefined,
+        close: () => undefined,
+        write() {
+          handlers.onStderr?.(Buffer.from("Connection closed by remote host\n"));
+          exited.reject(new Error("pi-env transport disconnected"));
+        },
+      };
+    },
+    () => {
+      throw new Error("disconnect notification failed");
+    },
+  );
   t.after(() => remote.stop());
   await assert.rejects(remote.callTool("macuse_list", {}), {
     message: "pi-env transport disconnected: Connection closed by remote host",
   });
 });
 
+nodeTest("a failed cold launch is not dispatched and the next call reconnects", async (t) => {
+  let launches = 0;
+  let disconnects = 0;
+  /** @type {PromiseWithResolvers<number>} */
+  const exited = Promise.withResolvers();
+  const remote = new RemoteMacuseSession(
+    async (handlers) => {
+      if (++launches === 1) {
+        throw new Error("SSH unavailable");
+      }
+      handlers.onStdout(Buffer.from('{"jsonrpc":"2.0","method":"ready"}\n'));
+      return {
+        exited: exited.promise,
+        closeStdin: () => exited.resolve(0),
+        close: () => exited.resolve(0),
+        write(data) {
+          const frame = /** @type {unknown} */ (JSON.parse(Buffer.from(data).toString()));
+          assert.ok(isObject(frame));
+          handlers.onStdout(
+            Buffer.from(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: frame.id,
+                result: {
+                  content: [{ type: "text", text: "reconnected" }],
+                  isError: false,
+                  details: { macuse: {} },
+                  structuredContent: {
+                    tool: "macuse_list",
+                    isError: false,
+                    error: null,
+                    dispatched: true,
+                    outcome: null,
+                    steps: [],
+                    completedCount: null,
+                    totalCount: null,
+                    savedImage: null,
+                  },
+                },
+              })}\n`,
+            ),
+          );
+        },
+      };
+    },
+    () => {
+      disconnects += 1;
+      throw new Error("disconnect hook failed");
+    },
+  );
+  t.after(() => remote.stop());
+  const input = {
+    windowId: 42,
+    actions: [
+      { type: "read_value", ref: "a1" },
+      { type: "read_text", ref: "a2" },
+    ],
+  };
+  const failed = await remote.callTool("macuse_act", input);
+  assert.deepEqual(failed.structuredContent.error, { message: "SSH unavailable" });
+  assert.equal(failed.structuredContent.outcome, "not_dispatched");
+  assert.equal(failed.structuredContent.completedCount, 0);
+  assert.equal(failed.structuredContent.totalCount, 2);
+  assert.equal(disconnects, 1);
+
+  const abort = AbortSignal.abort();
+  const cancelled = await remote.callTool("macuse_act", input, { signal: abort });
+  assert.deepEqual(cancelled.structuredContent.error, { message: "Cancelled before dispatch." });
+  assert.equal(cancelled.structuredContent.completedCount, 0);
+  assert.equal(cancelled.structuredContent.totalCount, 2);
+  const single = await remote.callTool(
+    "macuse_act",
+    { windowId: 42, action: { type: "read_value", ref: "a1" } },
+    { signal: abort },
+  );
+  assert.equal(single.structuredContent.completedCount, 0);
+  assert.equal(single.structuredContent.totalCount, 1);
+  assert.equal(launches, 1);
+  const listed = await remote.callTool("macuse_list", {});
+  assert.deepEqual(listed.content, [{ type: "text", text: "reconnected" }]);
+  assert.equal(launches, 2);
+
+  await remote.stop();
+  const stopped = await remote.callTool("macuse_act", input, { signal: abort });
+  assert.deepEqual(stopped.structuredContent.error, { message: "Macuse session is stopped." });
+  assert.equal(stopped.structuredContent.completedCount, 0);
+  assert.equal(stopped.structuredContent.totalCount, 2);
+  assert.equal(launches, 2);
+  assert.equal(disconnects, 1);
+});
+
+/** @param {import("node:test").TestContext} t @param {string} module */
+async function bridgeFixture(t, module) {
+  const agentDir = await mkdtemp(join(tmpdir(), "macuse-roam-bridge-"));
+  t.after(() => rm(agentDir, { recursive: true, force: true }));
+  const installed = join(agentDir, "git", "github.com", "fitchmultz", "macuse", "lib");
+  await mkdir(installed, { recursive: true });
+  await writeFile(join(installed, "macuse-session.mjs"), module);
+  const source = await readFile(new URL("../../roam/remote-bridge.mjs", import.meta.url), "utf8");
+  return { agentDir, source };
+}
+
+nodeTest(
+  "the bridge isolates framing, reused IDs, overlapping prompts, and pipe errors",
+  { skip: process.platform !== "darwin" || process.arch !== "arm64" },
+  async (t) => {
+    const { agentDir, source } = await bridgeFixture(
+      t,
+      `export class MacuseSession {
+  async callTool(tool, input, { requestCode, signal }) {
+    if (tool === "hold") {
+      await new Promise(resolve => {
+        this.release = resolve;
+        process.stderr.write("held\\n");
+        signal.addEventListener("abort", () => process.stderr.write("cancelled\\n"), { once: true });
+      });
+      return "old";
+    }
+    if (tool === "release") this.release();
+    if (tool === "duplicateCode") {
+      const first = requestCode("first.test", signal);
+      const duplicate = requestCode("duplicate.test", signal).then(
+        () => "accepted duplicate", error => error.code,
+      );
+      return [await first, await duplicate];
+    }
+    if (tool === "prompt") return await requestCode("reuse.test", signal);
+    if (tool === "large") return "x".repeat(input ?? 256 * 1024);
+    if (tool === "breakInput") process.stdin.destroy(new Error("input failed"));
+    return input;
+  }
+  async stop() { process.stderr.write("stopped\\n"); }
+}`,
+    );
+
+    /** @param {import("node:test").TestContext} subtest @param {string} [script] */
+    async function launch(subtest, script = source) {
+      const child = spawn(process.execPath, ["--input-type=module", "--eval", script], {
+        env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      subtest.after(() => {
+        child.kill();
+      });
+      const stdout = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+      const stderr = createInterface({ input: child.stderr })[Symbol.asyncIterator]();
+      const exited = once(child, "close");
+      /** @returns {Promise<unknown>} */
+      const read = async () => {
+        const line = await stdout.next();
+        assert.equal(line.done, false, "bridge stdout closed before a reply");
+        return JSON.parse(line.value);
+      };
+      /** @param {Record<string, unknown>} frame */
+      const send = (frame) =>
+        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...frame })}\n`);
+      /** @param {number} id @param {string} tool @param {unknown} [input] */
+      const call = (id, tool, input) =>
+        send({ id, method: "call", params: { tool, input, privateCode: true } });
+      assert.deepEqual(await read(), { jsonrpc: "2.0", method: "ready" });
+      return { child, stdout, stderr, read, send, call, exited };
+    }
+
+    await t.test(
+      "malformed or blank lines do not interrupt an active call",
+      { timeout: 3_000 },
+      async (subtest) => {
+        const bridge = await launch(subtest);
+        bridge.call(1, "hold");
+        assert.equal((await bridge.stderr.next()).value, "held");
+        bridge.child.stdin.write("\n \t\r\n{broken\n");
+        bridge.call(2, "release", "next");
+        assert.deepEqual(await bridge.read(), { jsonrpc: "2.0", id: 2, result: "next" });
+        assert.deepEqual(await bridge.read(), { jsonrpc: "2.0", id: 1, result: "old" });
+        bridge.child.stdin.end();
+        assert.equal((await bridge.exited)[0], 0);
+      },
+    );
+
+    await t.test(
+      "logs a duplicate active ID and sends only the original reply for that ID",
+      { timeout: 3_000 },
+      async (subtest) => {
+        const bridge = await launch(subtest);
+        bridge.call(1, "hold");
+        assert.equal((await bridge.stderr.next()).value, "held");
+        bridge.call(1, "echo", "duplicate");
+        bridge.call(2, "release", "released");
+        assert.deepEqual(await bridge.read(), { jsonrpc: "2.0", id: 2, result: "released" });
+        assert.deepEqual(await bridge.read(), { jsonrpc: "2.0", id: 1, result: "old" });
+        assert.match(String((await bridge.stderr.next()).value), /duplicate/iu);
+        bridge.child.stdin.end();
+        assert.equal((await bridge.stdout.next()).done, true);
+        assert.equal((await bridge.exited)[0], 0);
+      },
+    );
+
+    await t.test(
+      "reuses a cancelled ID while the original promise is still pending",
+      { timeout: 3_000 },
+      async (subtest) => {
+        const bridge = await launch(subtest);
+        bridge.call(1, "hold");
+        assert.equal((await bridge.stderr.next()).value, "held");
+        bridge.send({ method: "cancel", params: { id: 1 } });
+        assert.equal((await bridge.stderr.next()).value, "cancelled");
+        bridge.call(1, "prompt");
+        assert.deepEqual(await bridge.read(), {
+          jsonrpc: "2.0",
+          method: "code/request",
+          params: { id: 1, host: "reuse.test" },
+        });
+        bridge.call(2, "release", "released");
+        assert.deepEqual(await bridge.read(), { jsonrpc: "2.0", id: 2, result: "released" });
+        bridge.send({ method: "code/answer", params: { id: 1, value: "42" } });
+        assert.deepEqual(await bridge.read(), { jsonrpc: "2.0", id: 1, result: "42" });
+        bridge.child.stdin.end();
+        assert.equal((await bridge.exited)[0], 0);
+      },
+    );
+
+    await t.test(
+      "a second private-code request does not strand the first",
+      { timeout: 3_000 },
+      async (subtest) => {
+        const bridge = await launch(subtest);
+        bridge.call(1, "duplicateCode");
+        assert.deepEqual(await bridge.read(), {
+          jsonrpc: "2.0",
+          method: "code/request",
+          params: { id: 1, host: "first.test" },
+        });
+        bridge.send({ method: "code/answer", params: { id: 1, value: "42" } });
+        assert.deepEqual(await bridge.read(), {
+          jsonrpc: "2.0",
+          id: 1,
+          result: ["42", "code_entry_unavailable"],
+        });
+        bridge.child.stdin.end();
+        assert.equal((await bridge.exited)[0], 0);
+      },
+    );
+
+    await t.test(
+      "an unterminated frame is capped by bytes",
+      { timeout: 3_000 },
+      async (subtest) => {
+        const bridge = await launch(subtest, source.replace("constants.MAX_STRING_LENGTH", "1024"));
+        bridge.call(1, "hold");
+        assert.equal((await bridge.stderr.next()).value, "held");
+        // More than 1,024 UTF-8 bytes, but fewer than 1,024 JavaScript characters.
+        bridge.child.stdin.write("🖥".repeat(200));
+        bridge.child.stdin.write("🖥".repeat(100));
+        assert.equal((await bridge.stderr.next()).value, "cancelled");
+        assert.equal((await bridge.stderr.next()).value, "stopped");
+        assert.equal((await bridge.exited)[0], 1);
+      },
+    );
+
+    await t.test(
+      "stdin errors cancel active work and stop the session",
+      { timeout: 3_000 },
+      async (subtest) => {
+        const bridge = await launch(subtest);
+        bridge.call(1, "hold");
+        assert.equal((await bridge.stderr.next()).value, "held");
+        bridge.call(2, "breakInput");
+        assert.equal((await bridge.stderr.next()).value, "cancelled");
+        assert.equal((await bridge.stderr.next()).value, "stopped");
+        assert.equal((await bridge.exited)[0], 0);
+      },
+    );
+
+    await t.test(
+      "stdout backpressure preserves order and EPIPE shuts down active work",
+      { timeout: 3_000 },
+      async (subtest) => {
+        const bridge = await launch(subtest);
+        bridge.child.stdout.pause();
+        bridge.call(1, "large");
+        bridge.call(2, "large");
+        bridge.child.stdout.resume();
+        assert.deepEqual(await bridge.read(), {
+          jsonrpc: "2.0",
+          id: 1,
+          result: "x".repeat(256 * 1024),
+        });
+        assert.deepEqual(await bridge.read(), {
+          jsonrpc: "2.0",
+          id: 2,
+          result: "x".repeat(256 * 1024),
+        });
+        bridge.call(3, "hold");
+        assert.equal((await bridge.stderr.next()).value, "held");
+        bridge.child.stdout.destroy();
+        bridge.call(4, "large");
+        assert.equal((await bridge.stderr.next()).value, "cancelled");
+        assert.equal((await bridge.stderr.next()).value, "stopped");
+        assert.equal((await bridge.exited)[0], 0);
+      },
+    );
+
+    await t.test(
+      "a blocked stdout queue cancels active work and exits without waiting for the reader",
+      { timeout: 6_000 },
+      async (subtest) => {
+        const bridge = await launch(subtest, source.replace("64 * 1024 * 1024", "3 * 1024 * 1024"));
+        const exit = once(bridge.child, "exit");
+        bridge.child.stdout.pause();
+        bridge.call(1, "hold");
+        assert.equal((await bridge.stderr.next()).value, "held");
+        // Each frame fits the budget alone, but both cannot queue behind the stalled reader.
+        bridge.call(2, "large", 2 * 1024 * 1024);
+        bridge.call(3, "large", 2 * 1024 * 1024);
+        assert.match(String((await bridge.stderr.next()).value), /output queue exceeds/iu);
+        assert.equal((await bridge.stderr.next()).value, "cancelled");
+        assert.equal((await bridge.stderr.next()).value, "stopped");
+        assert.deepEqual(await exit, [1, null]);
+      },
+    );
+  },
+);
+
 nodeTest(
   "the remote bridge keeps one Macuse session, transfers private codes, and cancels work over pipes",
   { skip: process.platform !== "darwin" || process.arch !== "arm64", timeout: 8_000 },
   async (t) => {
-    const agentDir = await mkdtemp(join(tmpdir(), "macuse-roam-bridge-"));
-    t.after(() => rm(agentDir, { recursive: true, force: true }));
-    const installed = join(agentDir, "git", "github.com", "fitchmultz", "macuse", "lib");
-    await mkdir(installed, { recursive: true });
-    await writeFile(
-      join(installed, "macuse-session.mjs"),
+    const { agentDir, source } = await bridgeFixture(
+      t,
       `export class MacuseSession {
   constructor(settings) { this.settings = settings; this.recording = false; }
   async callTool(tool, input, { cwd, requestCode, signal }) {
@@ -225,7 +552,7 @@ nodeTest(
     let codeAccepted, codeError;
     if (requestCode !== undefined) {
       try {
-        codeAccepted = await requestCode("login.example.test", signal) === "012345";
+        codeAccepted = await requestCode(input.invalidHost ? 42 : "login.example.test", signal) === "012345";
       } catch (error) {
         codeError = { code: error.code, message: error.message };
       }
@@ -244,7 +571,6 @@ nodeTest(
 }
 `,
     );
-    const source = await readFile(new URL("../../roam/remote-bridge.mjs", import.meta.url), "utf8");
     const settings = { idleTimeoutMs: 1200, promptOnFirstUse: false };
     const waiting = Promise.withResolvers();
     const cancelled = Promise.withResolvers();
@@ -344,6 +670,17 @@ nodeTest(
       code: "code_entry_unavailable",
       message,
     });
+    const invalidHost = await remote.callTool(
+      "macuse_act",
+      { invalidHost: true },
+      {
+        signal: AbortSignal.timeout(1_000),
+        requestCode: () => assert.fail("an invalid host must not open a prompt"),
+      },
+    );
+    const invalidHostError = invalidHost.structuredContent.codeError;
+    assert.ok(isObject(invalidHostError));
+    assert.equal(invalidHostError.code, "code_entry_unavailable");
     assert.equal((await remote.callTool("macuse_record_stop", {})).structuredContent.active, false);
     await remote.stop();
     assert.match(stderr, /stopped\n/u);

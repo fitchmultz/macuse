@@ -20,13 +20,19 @@ export function contributeSkills(self: FacetSelf): boolean {
   const id = "macuse";
   const root = dirname(dirname(pluginFile("plugin.json")));
   const path = join(root, "skills", id, "SKILL.md");
-  if (statSync(path, { throwIfNoEntry: false })?.isFile() !== true) {
+  let text;
+  try {
+    if (!statSync(path).isFile()) {
+      return false;
+    }
+    const file = realpathSync(path);
+    if (!file.startsWith(root + sep)) {
+      return false;
+    }
+    text = readFileSync(file, "utf8");
+  } catch {
     return false;
   }
-  const file = realpathSync(path);
-  if (!file.startsWith(root + sep)) {
-    return false;
-  }
-  self.contribute(registry, [{ id, text: readFileSync(file, "utf8") }]);
+  self.contribute(registry, [{ id, text }]);
   return true;
 }
