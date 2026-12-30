@@ -74,11 +74,15 @@ export function writeAtomic(path, content, mode = 0o666) {
 /**
  * @param {string} path
  * @param {unknown} value
- * @returns {void}
+ * @throws {TypeError} If the value cannot be serialized as JSON.
  */
 export function writeJsonFile(path, value) {
+  const json = /** @type {string | undefined} */ (JSON.stringify(value, null, 2));
+  if (json === undefined) {
+    throw new TypeError("Expected a JSON-serializable value.");
+  }
   ensureDir(dirname(path));
-  writeAtomic(path, `${JSON.stringify(value, null, 2)}\n`);
+  writeAtomic(path, `${json}\n`);
 }
 
 /**
@@ -199,28 +203,31 @@ export async function withCleanup(run, cleanup) {
 
 /** @param {import("node:child_process").ChildProcess} child @param {AbortSignal} [abort] */
 export function monitorChild(child, abort) {
+  const exited = child.exitCode !== null || child.signalCode !== null;
   /** @type {Error | undefined} */
   let error;
   /** @type {NodeJS.Timeout | undefined} */
   let escalation;
-  child.once("error", (cause) => {
-    error = cause;
-  });
   /** @type {Promise<{code: number | null, signal: NodeJS.Signals | null, error: Error | undefined}>} */
-  const closed = new Promise((resolveClose) => {
-    child.once("close", (code, signal) => {
-      listener?.[Symbol.dispose]();
-      clearTimeout(escalation);
-      resolveClose({ code, signal, error });
-    });
-  });
+  const closed = exited
+    ? Promise.resolve({ code: child.exitCode, signal: child.signalCode, error: undefined })
+    : new Promise((resolveClose) => {
+        child.once("error", (cause) => {
+          error = cause;
+        });
+        child.once("close", (code, signal) => {
+          listener?.[Symbol.dispose]();
+          clearTimeout(escalation);
+          resolveClose({ code, signal, error });
+        });
+      });
   const terminate = () => {
     if (child.exitCode === null && child.signalCode === null && escalation === undefined) {
       child.kill("SIGTERM");
       escalation = setTimeout(() => child.kill("SIGKILL"), 1000);
     }
   };
-  const listener = abort === undefined ? undefined : addAbortListener(abort, terminate);
+  const listener = exited || abort === undefined ? undefined : addAbortListener(abort, terminate);
   const stop = async () => {
     terminate();
     const result = await closed;
@@ -260,7 +267,10 @@ function cellText(value) {
  * @returns {string}
  */
 function markdownEscape(value) {
-  return cellText(value).replace(/\|/g, "\\|").replace(/\n/g, "<br>");
+  return cellText(value)
+    .replaceAll("\\", "\\\\")
+    .replaceAll("|", "\\|")
+    .replace(/\r\n|\r|\n/gu, "<br>");
 }
 
 /**

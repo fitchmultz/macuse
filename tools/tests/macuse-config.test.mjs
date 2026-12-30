@@ -33,7 +33,8 @@ async function fixture(t) {
     dir,
     path,
     /** @param {...string} args */
-    run: (...args) => exec(process.execPath, [configBin, "antigravity", "--out", path, ...args]),
+    run: (...args) =>
+      exec(process.execPath, [configBin, "antigravity", "--out", path, ...args], { timeout: 5000 }),
   };
 }
 
@@ -103,6 +104,31 @@ nodeTest(
       assert.equal((await stat(path)).mode & 0o777, 0o640);
       assert.deepEqual(await readdir(dir), ["mcp_config.json"]);
     }
+  },
+);
+
+nodeTest(
+  "a known config can be updated without permission to list its directory",
+  { skip: process.platform === "win32" || process.geteuid?.() === 0 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "macuse-config-unlistable-"));
+    t.after(async () => {
+      await chmod(dir, 0o700);
+      await rm(dir, { recursive: true, force: true });
+    });
+    const path = join(dir, "mcp_config.json");
+    await writeFile(path, '{"mcpServers":{"other":{"command":"node"}}}\n');
+    await chmod(dir, 0o300);
+    await assert.rejects(readdir(dir), { code: "EACCES" });
+
+    const { stdout } = await exec(process.execPath, [configBin, "--out", path], { timeout: 5000 });
+    assert.equal(stdout.trim(), path);
+    const updated = /** @type {unknown} */ (JSON.parse(await readFile(path, "utf8")));
+    assert.ok(isObject(updated) && isObject(updated.mcpServers));
+    assert.deepEqual(updated.mcpServers.other, { command: "node" });
+    assert.ok(isObject(updated.mcpServers.macuse));
+    assert.equal(updated.mcpServers.macuse.command, process.execPath);
+    await assert.rejects(stat(`${path}.lock`), { code: "ENOENT" });
   },
 );
 
@@ -187,10 +213,65 @@ nodeTest("an interrupted lock waiter removes its owner and prints no success pat
 
 nodeTest("empty and corrupt owner files are recovered under the reaper lock", async (t) => {
   const { path, dir, run } = await fixture(t);
-  for (const contents of ["", "invalid pid"]) {
+  for (const contents of ["", "invalid pid", "0x1", "1e0", "+1", "1\n\n"]) {
     await writeFile(`${path}.lock`, contents);
     await run();
     assert.deepEqual(await readdir(dir), ["mcp_config.json"]);
+  }
+});
+
+nodeTest("a SIGKILL leaves only the published lock except during publication itself", async (t) => {
+  const { dir, path, run } = await fixture(t);
+  const inject = `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    import { basename } from "node:path";
+    const kill = () => process.kill(process.pid, "SIGKILL");
+    const link = fs.linkSync;
+    fs.linkSync = (owner, target) => {
+      link(owner, target);
+      if (process.env.KILL_DURING_LINK === "1") kill();
+    };
+    const open = fs.openSync;
+    fs.openSync = (path, ...args) => {
+      if (typeof path === "string" && basename(path).startsWith(".macuse-")) kill();
+      return open(path, ...args);
+    };
+    syncBuiltinESMExports();
+  `;
+  for (const duringLink of [true, false]) {
+    await assert.rejects(
+      exec(
+        process.execPath,
+        [
+          "--import",
+          `data:text/javascript,${encodeURIComponent(inject)}`,
+          configBin,
+          "--out",
+          path,
+        ],
+        { env: { ...process.env, KILL_DURING_LINK: duringLink ? "1" : "0" }, timeout: 5000 },
+      ),
+      (error) => isObject(error) && error.signal === "SIGKILL",
+    );
+    const files = await readdir(dir);
+    assert.ok(files.includes("mcp_config.json.lock"));
+    assert.equal(
+      files.filter((name) => name.startsWith("mcp_config.json.lock.")).length,
+      duringLink ? 1 : 0,
+    );
+    const unrelated = `${path}.lock.notes`;
+    const liveOwner = `${path}.lock.ede70229-f943-4c30-90c5-2ef2c630ac38`;
+    await writeFile(unrelated, await readFile(`${path}.lock`));
+    await writeFile(liveOwner, `${process.pid}\n`);
+    await run();
+    assert.deepEqual((await readdir(dir)).sort(), [
+      "mcp_config.json",
+      "mcp_config.json.lock.ede70229-f943-4c30-90c5-2ef2c630ac38",
+      "mcp_config.json.lock.notes",
+    ]);
+    await rm(liveOwner);
+    await rm(unrelated);
   }
 });
 
@@ -434,6 +515,46 @@ nodeTest("JSONC comments and trailing commas are preserved during merges", async
   });
   assert.deepEqual(parsed.outside, [1, 2]);
 });
+
+nodeTest(
+  "updates inside an existing server preserve custom 64-bit IDs and their comments",
+  async (t) => {
+    const { path, run } = await fixture(t);
+    const original = `{
+  "mcpServers": {
+    "macuse": {
+      "url": "https://old.example/mcp",
+      // Preserve this custom setting
+      "largeId": 9007199254740993, // The original ID
+      "headers": { "Authorization": "old" },
+      "env": {
+        // Keep the custom variable
+        "CUSTOM": "keep" // Custom variable comment
+      },
+      "type": "sse",
+      "nested": { "id": 9223372036854775807 } // Another original ID
+    }
+  }
+}
+`;
+    for (const options of [[], ["--pretty"]]) {
+      await writeFile(path, original);
+      await run("--cwd", "/", ...options);
+      const updated = await readFile(path, "utf8");
+      assert.match(
+        updated,
+        /\/\/ Preserve this custom setting\r?\n\s*"largeId": 9007199254740993, \/\/ The original ID/u,
+      );
+      assert.match(updated, /"id": 9223372036854775807\s*\} \/\/ Another original ID/u);
+      assert.match(
+        updated,
+        /\/\/ Keep the custom variable\r?\n\s*"CUSTOM": "keep" \/\/ Custom variable comment/u,
+      );
+      assert.match(updated, /"MACUSE_CWD": "\/"/u);
+      assert.doesNotMatch(updated, /"url"|"headers"|"type"/u);
+    }
+  },
+);
 
 nodeTest("invalid JSON reports its line and column without changing bytes", async (t) => {
   const { dir, path, run } = await fixture(t);

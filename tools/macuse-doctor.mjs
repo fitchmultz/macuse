@@ -21,6 +21,11 @@ const sourceIdentity = process.env.MACUSE_HELPER_SIGN_IDENTITY?.trim() ?? "";
 /** @param {unknown} error */
 const errorMessage = (error) => (error instanceof Error ? error.message : String(error));
 
+/** @param {unknown} pid @returns {pid is number} */
+function validPid(pid) {
+  return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0;
+}
+
 /** @param {string} name @param {boolean} ok @param {string} summary @returns {Check} */
 function check(name, ok, summary) {
   return { name, status: ok ? "pass" : "fail", summary };
@@ -40,8 +45,9 @@ async function pingHelper(native, signal) {
     if (
       !isObject(reply) ||
       reply.pong !== true ||
-      typeof reply.pid !== "number" ||
-      typeof reply.version !== "string"
+      !validPid(reply.pid) ||
+      typeof reply.version !== "string" ||
+      reply.version.length === 0
     ) {
       throw new Error("Macuse Helper returned an invalid ping reply.");
     }
@@ -83,7 +89,7 @@ function bundleChecks({ bundlePath, signingMode }) {
 
 /** @returns {Check[]} */
 function unverifiedBundleChecks() {
-  const summary = "Unverified because Macuse Helper did not launch. See the ping error.";
+  const summary = "Unverified because the helper ping failed. See the ping error.";
   return [
     { name: "MacuseHelper.app installation", status: "skip", summary },
     { name: "Helper code signing", status: "skip", summary },
@@ -121,12 +127,25 @@ function automationChecks({ automation, automationError }, prompt) {
       },
     ];
   }
-  return automation.filter(isObject).map(({ bundleId, pid, status, hint }) => {
-    const value = typeof status === "string" ? status : String(status);
+  return automation.map((entry) => {
+    // A browser detected through its scripting dictionary can lack a bundle ID.
+    if (
+      !isObject(entry) ||
+      (entry.bundleId !== null && typeof entry.bundleId !== "string") ||
+      !validPid(entry.pid) ||
+      typeof entry.status !== "string"
+    ) {
+      return check(
+        "Browser Automation",
+        false,
+        "Macuse Helper returned an invalid Automation entry.",
+      );
+    }
+    const { bundleId, pid, status, hint } = entry;
     return {
-      name: `Browser Automation (${String(bundleId)}, PID ${String(pid)})`,
-      status: automationStatus(value, prompt),
-      summary: typeof hint === "string" ? `${value}. ${hint}` : value,
+      name: `Browser Automation (${String(bundleId)}, PID ${pid})`,
+      status: automationStatus(status, prompt),
+      summary: typeof hint === "string" ? `${status}. ${hint}` : status,
     };
   });
 }
@@ -189,22 +208,18 @@ async function checkDiscovery(native, includeWindows, signal) {
       },
       { signal },
     );
-    if (!isObject(reply) || !Array.isArray(reply.displays)) {
+    if (!isObject(reply)) {
       throw new Error("Macuse Helper returned an invalid discovery reply.");
     }
-    const count = Array.isArray(reply.windows) ? reply.windows.length : undefined;
-    const unavailable = Array.isArray(reply.unavailable) ? reply.unavailable.length : 0;
-    const windows = includeWindows
-      ? windowDiscoveryCheck(count, unavailable)
-      : {
-          name: "Window discovery",
-          status: /** @type {const} */ ("skip"),
-          summary: "Accessibility permission not confirmed.",
-        };
+    if (!Array.isArray(reply.displays)) {
+      throw new Error(
+        'Invalid "displays" in the Macuse Helper discovery reply: expected an array.',
+      );
+    }
     const displays = reply.displays.length;
     return [
       check("Display discovery", displays > 0, `${countLabel(displays, "display")}.`),
-      windows,
+      windowDiscoveryCheck(reply, includeWindows),
     ];
   } catch (error) {
     return [check("Display and window discovery", false, errorMessage(error))];
@@ -216,11 +231,31 @@ function countLabel(count, noun) {
   return `${count} ${noun}${count === 1 ? "" : "s"}`;
 }
 
-/** @param {number | undefined} count @param {number} unavailable @returns {Check} */
-function windowDiscoveryCheck(count, unavailable) {
-  if (count === undefined) {
-    return check("Window discovery", false, "Window count is missing.");
+/** @param {Record<string, unknown>} reply @param {boolean} includeWindows @returns {Check} */
+function windowDiscoveryCheck(reply, includeWindows) {
+  if (Object.hasOwn(reply, "unavailable") && !Array.isArray(reply.unavailable)) {
+    return check(
+      "Window discovery",
+      false,
+      'Invalid "unavailable" in the Macuse Helper discovery reply: expected an array.',
+    );
   }
+  if (!includeWindows) {
+    return {
+      name: "Window discovery",
+      status: "skip",
+      summary: "Accessibility permission not confirmed.",
+    };
+  }
+  if (!Array.isArray(reply.windows)) {
+    return check(
+      "Window discovery",
+      false,
+      'Invalid "windows" in the Macuse Helper discovery reply: expected an array.',
+    );
+  }
+  const count = reply.windows.length;
+  const unavailable = Array.isArray(reply.unavailable) ? reply.unavailable.length : 0;
   const windows = countLabel(count, "window");
   const apps = countLabel(unavailable, "app");
   if (count === 0 && unavailable > 0) {
@@ -267,8 +302,11 @@ async function nativeChecks(prompt) {
     await withCleanup(
       async () => {
         const ping = await pingHelper(native, signal);
+        const status = native.status();
         checks.push(
-          ...(ping.status === "pass" ? bundleChecks(native.status()) : unverifiedBundleChecks()),
+          ...(ping.status === "pass" || status.bundlePath !== undefined
+            ? bundleChecks(status)
+            : unverifiedBundleChecks()),
           ping,
         );
         if (ping.status === "pass") {

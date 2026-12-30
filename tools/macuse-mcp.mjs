@@ -15,6 +15,10 @@ import { VERSION } from "./macuse-utils.mjs";
 const serverInfo = { name: "macuse", version: VERSION };
 // ReadBuffer checks the entire incoming chunk before it splits frames. Leave room for adjacent replies.
 const MCP_REPLY_BYTES = STDIO_DEFAULT_MAX_BUFFER_SIZE - 256 * 1024;
+const MAX_RECEIPT_MESSAGE_LENGTH = 512;
+
+/** @param {unknown} error */
+const errorMessage = (error) => (error instanceof Error ? error.message : String(error));
 
 /** @typedef {import("@modelcontextprotocol/server").CallToolResult} CallToolResult */
 /** @typedef {import("@modelcontextprotocol/server").McpRequestContext} McpRequestContext */
@@ -130,8 +134,16 @@ function compactReceipt(step) {
           (typeof value === "string" && value.length <= 128)),
     ),
   );
-  if (isObject(step.error) && typeof step.error.code === "string") {
-    receipt.error = { code: step.error.code.slice(0, 128) };
+  if (isObject(step.error)) {
+    const { code, message } = step.error;
+    const shortMessage =
+      typeof message === "string" && message.length <= MAX_RECEIPT_MESSAGE_LENGTH;
+    if (typeof code === "string" || shortMessage) {
+      receipt.error = {
+        ...(typeof code === "string" ? { code: code.slice(0, 128) } : {}),
+        ...(shortMessage ? { message } : {}),
+      };
+    }
   }
   return receipt;
 }
@@ -166,7 +178,10 @@ function evidenceOnly(result, context, notice) {
       minimal.error === null
         ? null
         : {
-            message: "The original error exceeded the MCP stdio reply budget.",
+            message:
+              minimal.error.message.length <= MAX_RECEIPT_MESSAGE_LENGTH
+                ? minimal.error.message
+                : "The original error exceeded the MCP stdio reply budget.",
             ...(typeof minimal.error.code === "string" && minimal.error.code !== ""
               ? { code: minimal.error.code.slice(0, 128) }
               : {}),
@@ -306,7 +321,7 @@ class MacuseServer extends McpServer {
         if (this.#session === owned) {
           this.#session = undefined;
         }
-        const message = `Macuse failed to start: ${String(error)}`;
+        const message = `Macuse failed to start: ${errorMessage(error)}`;
         return this.server.projectCallToolResult(
           evidenceOnly(
             {
@@ -327,17 +342,16 @@ class MacuseServer extends McpServer {
         );
       }
       const { session, failureResult } = loaded;
-      const result = await session
-        .callTool(name, args, { signal })
-        .catch((/** @type {unknown} */ error) =>
-          failureResult(
-            name,
-            `macuse failed: ${
-              error instanceof Error ? error.message : String(error)
-            }. Inspect application state; do not automatically replay an action.`,
-            "unknown",
-          ),
+      let result;
+      try {
+        result = await session.callTool(name, args, { signal });
+      } catch (error) {
+        result = failureResult(
+          name,
+          `macuse failed: ${errorMessage(error)}. Inspect application state; do not automatically replay an action.`,
+          "unknown",
         );
+      }
       return this.server.projectCallToolResult(
         boundedReply(result, { id, era }),
         toolByName.get(name)?.outputSchema,
@@ -358,13 +372,13 @@ class MacuseServer extends McpServer {
 
 /** @param {unknown} error */
 function shutdownFailed(error) {
-  process.stderr.write(`macuse shutdown failed: ${String(error)}\n`);
+  process.stderr.write(`macuse shutdown failed: ${errorMessage(error)}\n`);
   process.exitCode ??= 1;
 }
 
 /** @param {unknown} error */
 function reportError(error) {
-  process.stderr.write(`macuse: ${String(error)}\n`);
+  process.stderr.write(`macuse: ${errorMessage(error)}\n`);
 }
 
 // serveStdio can discard a discovery probe before initialize. Only a tool call opens a session.

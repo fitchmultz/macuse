@@ -6,6 +6,7 @@ export const VERSION: string;
 
 export function ensureDir(path: string): void;
 export function writeAtomic(path: string, content: string, mode?: number): void;
+/** @throws {TypeError} If the value cannot be serialized as JSON. */
 export function writeJsonFile(path: string, value: unknown): void;
 
 export function validationSession(
