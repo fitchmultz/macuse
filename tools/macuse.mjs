@@ -297,9 +297,6 @@ async function main() {
   checkArguments(command, args, values);
   switch (command) {
     case "browser": {
-      if (process.platform !== "darwin") {
-        throw new Error("browser install requires macOS.");
-      }
       await withCliSignals(async ({ signal }) => {
         const { installBrowserHost } = await import("../lib/browser-install.mjs");
         signal.throwIfAborted();

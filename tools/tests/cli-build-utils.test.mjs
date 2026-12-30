@@ -180,24 +180,6 @@ nodeTest("prepare falls back to a temporary install when local esbuild's entry i
   assert.throws(() => readdirSync(readFileSync(log, "utf8")), { code: "ENOENT" });
 });
 
-nodeTest("browser install rejects Linux and Android before writing to HOME", () => {
-  using temp = mkdtempDisposableSync(join(tmpdir(), "macuse-browser-platform-"));
-  for (const platform of ["linux", "android"]) {
-    const preload = `data:text/javascript,${encodeURIComponent(
-      `Object.defineProperty(process, "platform", { value: ${JSON.stringify(platform)} });`,
-    )}`;
-    const result = spawnSync(process.execPath, ["--import", preload, cli, "browser", "install"], {
-      env: { ...process.env, HOME: temp.path },
-      encoding: "utf8",
-      timeout: 5000,
-    });
-    assert.ifError(result.error);
-    assert.equal(result.status, 1, result.stdout);
-    assert.match(result.stderr, /browser install requires macOS/u);
-    assert.deepEqual(readdirSync(temp.path), []);
-  }
-});
-
 nodeTest(
   "CLI prioritizes command and arity errors and never echoes malformed focus arguments",
   () => {
