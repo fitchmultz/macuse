@@ -315,7 +315,17 @@ function lockOwnerIsDead(path, unpublished = false) {
 function reapDeadOwners(path) {
   const dir = dirname(path);
   const prefix = `${basename(path)}.`;
-  for (const file of readdirSync(dir, { withFileTypes: true })) {
+  let files;
+  try {
+    files = readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    // Updating a known config does not require permission to list its directory.
+    if (hasCode(error, "EACCES") || hasCode(error, "EPERM")) {
+      return;
+    }
+    throw error;
+  }
+  for (const file of files) {
     if (
       file.isFile() &&
       file.name.startsWith(prefix) &&

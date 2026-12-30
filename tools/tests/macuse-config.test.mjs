@@ -107,6 +107,31 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "a known config can be updated without permission to list its directory",
+  { skip: process.platform === "win32" || process.geteuid?.() === 0 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "macuse-config-unlistable-"));
+    t.after(async () => {
+      await chmod(dir, 0o700);
+      await rm(dir, { recursive: true, force: true });
+    });
+    const path = join(dir, "mcp_config.json");
+    await writeFile(path, '{"mcpServers":{"other":{"command":"node"}}}\n');
+    await chmod(dir, 0o300);
+    await assert.rejects(readdir(dir), { code: "EACCES" });
+
+    const { stdout } = await exec(process.execPath, [configBin, "--out", path], { timeout: 5000 });
+    assert.equal(stdout.trim(), path);
+    const updated = /** @type {unknown} */ (JSON.parse(await readFile(path, "utf8")));
+    assert.ok(isObject(updated) && isObject(updated.mcpServers));
+    assert.deepEqual(updated.mcpServers.other, { command: "node" });
+    assert.ok(isObject(updated.mcpServers.macuse));
+    assert.equal(updated.mcpServers.macuse.command, process.execPath);
+    await assert.rejects(stat(`${path}.lock`), { code: "ENOENT" });
+  },
+);
+
 nodeTest("atomic writes reject dangling links and preserve existing targets' modes", async (t) => {
   const { dir, path } = await fixture(t);
   const target = join(dir, "target.json");
