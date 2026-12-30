@@ -17,7 +17,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import nodeTest from "node:test";
 import { promisify } from "node:util";
 import manifest from "../../browser/manifest.json" with { type: "json" };
@@ -262,7 +262,7 @@ nodeTest(
 );
 
 nodeTest(
-  "browser install repairs file permissions, replaces symlinks, rejects query-string workers, and re-refreshes",
+  "browser install repairs permissions, replaces symlinks, rejects invalid workers, and re-refreshes",
   { skip: process.platform !== "darwin" },
   async (t) => {
     const home = await realpath(await mkdtemp("/tmp/macuse-inst-"));
@@ -287,16 +287,21 @@ nodeTest(
     assert.equal(cssInfo.isFile(), true);
     assert.equal(cssInfo.mode & 0o777, 0o600);
 
-    // Query string in service_worker and invalid version are rejected.
-    const badWorkerManifest = {
-      ...manifest,
-      version: "1.0.2",
-      background: { service_worker: "worker.js?existing=1", type: "module" },
-    };
-    await writeFile(join(root, "browser/manifest.json"), JSON.stringify(badWorkerManifest));
-    await assert.rejects(
-      exec(process.execPath, [join(root, "tools/macuse.mjs"), "browser", "install"], { env }),
-    );
+    const installedPath = join(support, "browser/manifest.json");
+    const installedBefore = await readFile(installedPath);
+    for (const service_worker of ["worker.js?existing=1", "worker.js#old", "   "]) {
+      const badWorkerManifest = {
+        ...manifest,
+        version: "1.0.2",
+        background: { ...manifest.background, service_worker },
+      };
+      await writeFile(join(root, "browser/manifest.json"), JSON.stringify(badWorkerManifest));
+      await assert.rejects(
+        exec(process.execPath, [join(root, "tools/macuse.mjs"), "browser", "install"], { env }),
+        /Invalid Macuse browser manifest/u,
+      );
+      assert.deepEqual(await readFile(installedPath), installedBefore);
+    }
     await writeFile(
       join(root, "browser/manifest.json"),
       JSON.stringify({ ...manifest, version: "0.0.0" }),
@@ -332,5 +337,38 @@ nodeTest(
     );
     assert.ok(isObject(installedManifest));
     assert.equal(installedManifest.version, "1.0.4");
+  },
+);
+
+nodeTest(
+  "automatic refresh ignores a symlink at every installation marker",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    const home = await mkdtemp("/tmp/macuse-markers-");
+    t.after(() => rm(home, { recursive: true, force: true }));
+    const support = join(home, "Library/Application Support");
+    const sentinel = join(home, "sentinel");
+    await writeFile(sentinel, "not installed");
+    const markers = [
+      "macuse/macuse-browser-host",
+      "macuse/browser/manifest.json",
+      "Google/Chrome/NativeMessagingHosts/com.fitchmultz.macuse.json",
+      "BraveSoftware/Brave-Browser/NativeMessagingHosts/com.fitchmultz.macuse.json",
+    ];
+    for (const marker of markers) {
+      const path = join(support, marker);
+      await mkdir(dirname(path), { recursive: true });
+      await symlink(sentinel, path);
+    }
+    const { stderr } = await exec(
+      process.execPath,
+      ["--input-type=module", "--eval", linkedRequest, "list"],
+      { cwd: repo, env: { ...process.env, HOME: home } },
+    );
+    assert.equal(stderr, "");
+    for (const marker of markers) {
+      assert.ok((await lstat(join(support, marker))).isSymbolicLink());
+    }
+    assert.equal(await readFile(sentinel, "utf8"), "not installed");
   },
 );

@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { constants } from "node:buffer";
 import { spawn } from "node:child_process";
 import { getEventListeners, once } from "node:events";
-import {
+import fs, {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
+  readFile,
   rm,
   rmdir,
   stat,
@@ -14,15 +16,17 @@ import {
   truncate,
   writeFile,
 } from "node:fs/promises";
-import { connect } from "node:net";
+import { syncBuiltinESMExports } from "node:module";
+import { connect, createServer, Socket } from "node:net";
 import { constants as osConstants } from "node:os";
 import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
+import { text as streamText } from "node:stream/consumers";
 import nodeTest from "node:test";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { pageActionNames } from "../../lib/browser-actions.mjs";
-import { storeVersion } from "../../lib/browser-install.mjs";
+import { installBrowserHost, storeVersion } from "../../lib/browser-install.mjs";
 import { listBrowsers, preflightBrowser, sendBrowserStep } from "../../lib/browser-link.mjs";
 import { runBrowserPages } from "../../lib/browser-pages.mjs";
 import {
@@ -129,6 +133,9 @@ async function fixture(t, longHome = false) {
         child.kill();
       }
       await exited;
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
     }
     if (dirs.home !== undefined) {
       await rm(dirs.home, { recursive: true, force: true });
@@ -149,10 +156,13 @@ async function fixture(t, longHome = false) {
     ? await linkDirectory(true)
     : join(home, "Library", "Application Support", "macuse", "links");
   dirs.dir = dir;
-  /** @param {string} [origin] @param {{browser:string,renderer:string}} [paths] */
-  const launch = async (origin, paths) => {
+  /** @param {string} [origin] @param {{browser:string,renderer:string}} [paths] @param {string} [preload] */
+  const launch = async (origin, paths, preload) => {
     const names = new Set(await readdir(dir).catch(() => []));
     const args = origin === undefined ? [host] : [host, origin];
+    if (preload !== undefined) {
+      args.unshift("--import", preload);
+    }
     const child = spawn(
       process.execPath,
       paths === undefined
@@ -166,11 +176,6 @@ async function fixture(t, longHome = false) {
     );
     const exited = once(child, "exit");
     children.push({ child, exited });
-    const socket = await t.waitFor(async () => {
-      const entry = (await readdir(dir)).find((name) => !names.has(name));
-      assert.ok(entry !== undefined && entry.endsWith(".sock"));
-      return entry;
-    });
     const messages = requests(child.stdout);
     const next = async () => {
       const result = await messages.next();
@@ -178,6 +183,8 @@ async function fixture(t, longHome = false) {
       return result.value;
     };
     assert.deepEqual(await next(), { id: "" });
+    const socket = (await readdir(dir)).find((name) => name.endsWith(".sock") && !names.has(name));
+    assert.ok(socket !== undefined, "the ready host must have bound a new socket");
     return { child, exited, browserId: socket.slice(0, -5), next, socket: join(dir, socket) };
   };
   return { launch, dir, home };
@@ -356,6 +363,38 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "page_eval refusal distinguishes Store, unpacked, and unknown editions",
+  { timeout: 5_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const { child, browserId, next } = await launch();
+    for (const installation of ["store", "unpacked", undefined]) {
+      const pending = preflightBrowser(browserId, [{ type: "page_eval" }], signal());
+      child.stdin.write(
+        frame({ id: (await next()).id, browser: "Chrome", tabs: [], installation }),
+      );
+      const { error } = await pending;
+      assert.equal(error?.code, "unsupported_action");
+      assert.match(error.message, /For the unpacked extension.*Allow User Scripts/u);
+      assert.equal(
+        error.message.includes("The Chrome Web Store edition cannot run custom JavaScript."),
+        installation === "store",
+      );
+      assert.equal(
+        error.message.includes("The extension edition is unknown."),
+        installation === undefined,
+      );
+      if (installation === undefined) {
+        assert.match(
+          error.message,
+          /If it came from the Chrome Web Store, switch to the unpacked extension/u,
+        );
+      }
+    }
+  },
+);
+
 /** @type {import("../../lib/macuse-session.mjs").SessionNativeClient} */
 const nativeClient = {
   async call(method) {
@@ -390,6 +429,128 @@ nodeTest(
       child.stdin.write(frame({ id: request.id, tabId: tab.tabId, dispatched: false, ...body }));
     }
     assert.equal((await pending).isError, false);
+  },
+);
+
+nodeTest(
+  "page_wait returns discarded or frozen tab guidance without polling again",
+  { timeout: 5_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const { child, browserId, next } = await launch();
+    const session = new MacuseSession({ nativeClient });
+    const pending = session.callTool("macuse_act", {
+      browserId,
+      tabId: tab.tabId,
+      action: { type: "page_wait", text: "Ready", timeoutMs: 1_000 },
+    });
+    child.stdin.write(frame({ id: (await next()).id, browser: "Chrome", tabs: [tab] }));
+    const request = await next();
+    assert.partialDeepStrictEqual(request.step, { type: "page_wait" });
+    const error = {
+      code: "target_changed",
+      message:
+        "This tab is discarded or frozen and cannot run page actions. Select or reload the tab in the browser, then re-run macuse_list.",
+    };
+    child.stdin.write(frame({ id: request.id, tabId: tab.tabId, error, dispatched: false }));
+    const result = await Promise.race([pending, next()]);
+    assert.ok("structuredContent" in result && isObject(result.structuredContent));
+    assert.partialDeepStrictEqual(result.structuredContent, {
+      error,
+      steps: [{ timedOut: false, dispatched: false }],
+    });
+  },
+);
+
+nodeTest(
+  "linked page wait polls reuse the batch refresh and a later batch refreshes again",
+  { skip: process.platform !== "darwin", timeout: 5_000 },
+  async (t) => {
+    const { home, launch } = await fixture(t);
+    const { child, browserId, next } = await launch();
+    await installBrowserHost();
+    const launcher = join(home, "Library/Application Support/macuse/macuse-browser-host");
+    const original = await readFile(launcher, "utf8");
+    const sentinel = "# changed after preflight";
+    const session = new MacuseSession({ nativeClient });
+    const wait = () =>
+      session.callTool("macuse_act", {
+        browserId,
+        tabId: tab.tabId,
+        action: { type: "page_wait", text: "Ready", timeoutMs: 2_000 },
+      });
+    const preflight = async () => {
+      const probe = await next();
+      assert.partialDeepStrictEqual(probe.step, { type: "page_tabs" });
+      assert.equal(await readFile(launcher, "utf8"), original);
+      child.stdin.write(frame({ id: probe.id, browser: "Chrome", tabs: [tab] }));
+    };
+    const first = wait();
+    await preflight();
+    const poll = await next();
+    await writeFile(launcher, sentinel);
+    child.stdin.write(frame({ id: poll.id, tabId: tab.tabId, matched: false }));
+    const secondPoll = await next();
+    assert.partialDeepStrictEqual(secondPoll.step, { type: "page_wait" });
+    assert.equal(await readFile(launcher, "utf8"), sentinel);
+    child.stdin.write(frame({ id: secondPoll.id, tabId: tab.tabId, matched: true }));
+    assert.equal((await first).isError, false);
+    const second = wait();
+    await preflight();
+    child.stdin.write(frame({ id: (await next()).id, tabId: tab.tabId, matched: true }));
+    assert.equal((await second).isError, false);
+  },
+);
+
+nodeTest(
+  "linked upload rejects a boundary size before opening a read stream",
+  { timeout: 5_000 },
+  async (t) => {
+    const { home, launch } = await fixture(t);
+    const { child, browserId, next } = await launch();
+    const path = join(home, "boundary.bin");
+    const step = { type: "page_upload", target: { css: "#file" } };
+    const envelope =
+      frame({
+        id: "00000000-0000-0000-0000-000000000000",
+        tabId: tab.tabId,
+        step: {
+          ...step,
+          files: [{ name: "boundary.bin", mimeType: "application/octet-stream", base64: "" }],
+          timeoutMs: 0,
+        },
+      }).length - 4;
+    await writeFile(path, "");
+    await truncate(path, Math.floor((fromBrowser - envelope) / 4) * 3);
+    await using file = await open(path);
+    const prototype = /** @type {unknown} */ (Object.getPrototypeOf(file));
+    assert.ok(isObject(prototype) && typeof prototype.createReadStream === "function");
+    const stream = t.mock.method(
+      prototype,
+      "createReadStream",
+      () => {
+        throw new Error("Boundary upload should not open a read stream.");
+      },
+      {},
+    );
+    const result = runBrowserPages(
+      { browserId, tabId: tab.tabId, actions: [{ ...step, path }] },
+      nativeClient,
+      { signal: signal() },
+    );
+    child.stdin.write(
+      frame({
+        id: (await next()).id,
+        browser: "Chrome",
+        tabs: [tab],
+        supportedActions: ["page_upload"],
+      }),
+    );
+    const reply = await result;
+    assert.partialDeepStrictEqual(reply, { isError: true, dispatched: false });
+    assert.ok("error" in reply);
+    assert.match(reply.error.message, /64 MiB socket limit/u);
+    assert.equal(stream.mock.callCount(), 0);
   },
 );
 
@@ -511,6 +672,29 @@ nodeTest(
       browserFocusChanged: false,
       steps: [{ type: "page_open" }, shown, read, returned],
     });
+
+    const unsafe = session.callTool("macuse_act", {
+      browserId,
+      tabId: tab.tabId,
+      action: actions[1],
+    });
+    child.stdin.write(
+      frame({
+        id: (await next()).id,
+        browser: "Chrome",
+        tabs: [tab],
+        supportedActions: pageActionNames,
+      }),
+    );
+    child.stdin.write(
+      frame({
+        id: (await next()).id,
+        tabId: tab.tabId,
+        ...shown,
+        browserWindowId: Number.MAX_SAFE_INTEGER + 1,
+      }),
+    );
+    assert.equal((await unsafe).structuredContent.error?.code, "unknown_outcome");
   },
 );
 
@@ -1240,43 +1424,48 @@ nodeTest(
   },
 );
 
-nodeTest("readFrames rejects empty id, truncated body, and preserves parse cause", async () => {
-  assert.equal(chunkMaxTotal, 256);
-  const cases = [
-    { data: frame({ id: "" }), match: /Invalid browser message/u },
-    {
-      data: (() => {
-        const header = Buffer.alloc(4);
-        header.writeUInt32LE(20);
-        return Buffer.concat([header, Buffer.from("{bad")]);
-      })(),
-      match: /Invalid browser message/u,
-    },
-    {
-      data: (() => {
-        const body = Buffer.from("{not json");
-        const header = Buffer.alloc(4);
-        header.writeUInt32LE(body.length);
-        return Buffer.concat([header, body]);
-      })(),
-      checkCause: true,
-    },
-  ];
-  for (const item of cases) {
-    const stream = Readable.from([item.data], { objectMode: false });
-    const errPromise = once(stream, "error");
-    readFrames(stream, fromBrowser, () => {
-      assert.fail("should not emit invalid frame");
-    });
-    const [err] = /** @type {unknown[]} */ (await errPromise);
-    assert.ok(err instanceof Error);
-    if (item.checkCause === true) {
-      assert.ok(err.cause instanceof SyntaxError);
-    } else if (item.match !== undefined) {
-      assert.match(err.cause instanceof Error ? err.cause.message : "", item.match);
+nodeTest(
+  "readFrames rejects empty ids and truncated frames, and preserves parse causes",
+  async () => {
+    assert.equal(chunkMaxTotal, 256);
+    const cases = [
+      { data: Buffer.alloc(4), match: /Invalid browser message length/u },
+      { data: Buffer.from([8, 0]), match: /Invalid browser message length/u },
+      { data: frame({ id: "" }), match: /Invalid browser message/u },
+      {
+        data: (() => {
+          const header = Buffer.alloc(4);
+          header.writeUInt32LE(20);
+          return Buffer.concat([header, Buffer.from("{bad")]);
+        })(),
+        match: /Invalid browser message/u,
+      },
+      {
+        data: (() => {
+          const body = Buffer.from("{not json");
+          const header = Buffer.alloc(4);
+          header.writeUInt32LE(body.length);
+          return Buffer.concat([header, body]);
+        })(),
+        checkCause: true,
+      },
+    ];
+    for (const item of cases) {
+      const stream = Readable.from([item.data], { objectMode: false });
+      const errPromise = once(stream, "error");
+      readFrames(stream, fromBrowser, () => {
+        assert.fail("should not emit invalid frame");
+      });
+      const [err] = /** @type {unknown[]} */ (await errPromise);
+      assert.ok(err instanceof Error);
+      if (item.checkCause === true) {
+        assert.ok(err.cause instanceof SyntaxError);
+      } else if (item.match !== undefined) {
+        assert.match(err.cause instanceof Error ? err.cause.message : "", item.match);
+      }
     }
-  }
-});
+  },
+);
 
 nodeTest(
   "browser host shuts down half-open clients on SIGTERM/SIGINT, sets 0600 socket, and bounds clients",
@@ -1288,17 +1477,23 @@ nodeTest(
       assert.equal((await stat(hostProc.socket)).mode & 0o777, 0o600);
       const client = connect(hostProc.socket);
       client.on("error", () => undefined);
+      t.after(() => {
+        client.destroy();
+      });
       await once(client, "connect");
       // Pause reading and back up the server's write side with a large reply before signaling.
       client.pause();
       client.write(frame({ id: `drain-${sig}`, tabId: tab.tabId, step: { type: "page_read" } }));
       const req = await hostProc.next();
+      const replyStarted = once(client, "readable");
       hostProc.child.stdin.write(
         frame({ id: req.id, tabId: tab.tabId, text: "x".repeat(8 * 1024 * 1024) }),
       );
-      await delay(50);
+      // Seeing the header proves the host has consumed stdin and started the large reply.
+      await replyStarted;
+      const halfClosed = once(client, "finish");
       client.end();
-      await delay(20);
+      await halfClosed;
       hostProc.child.kill(sig);
       const [code, signalCode] = /** @type {unknown[]} */ (await hostProc.exited);
       assert.equal(code, 128 + osConstants.signals[sig]);
@@ -1314,7 +1509,17 @@ nodeTest(
       s.on("error", () => undefined);
       return s;
     });
+    t.after(() => {
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+    });
     await Promise.all(sockets.map((s) => once(s, "connect")));
+    for (const [index, socket] of sockets.entries()) {
+      const id = `pending-${index}`;
+      socket.write(frame({ id, tabId: tab.tabId, step: click }));
+      assert.equal((await hostProc.next()).id, id);
+    }
     const extra = connect(hostProc.socket);
     extra.on("error", () => undefined);
     await once(extra, "close");
@@ -1508,5 +1713,302 @@ nodeTest(
       value,
     });
     client.destroy();
+  },
+);
+
+nodeTest(
+  "invalid inventory timeouts reject even when there are no endpoints",
+  { timeout: 5_000 },
+  async (t) => {
+    await fixture(t);
+    for (const input of [1.5, -1, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      await assert.rejects(listBrowsers({ timeoutMs: input }, signal()), {
+        name: "RangeError",
+        message: "timeoutMs must be a nonnegative safe integer.",
+      });
+    }
+    const dir = await linkDirectory(true);
+    await using server = createServer((socket) => socket.destroy());
+    server.listen(join(dir, "0123456789abcdef.sock"));
+    await once(server, "listening");
+    await assert.rejects(listBrowsers({ timeoutMs: 1.5 }, signal()), RangeError);
+  },
+);
+
+nodeTest(
+  "cancelled sockets never connect, and connection errors preserve the OS code",
+  { timeout: 5_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const { browserId, socket } = await launch();
+    const target = { browserId, tabId: tab.tabId };
+    const connectMock = t.mock.method(
+      Socket.prototype,
+      "connect",
+      /** @this {Socket} */ function () {
+        this.destroy(Object.assign(new Error("permission denied"), { code: "EACCES" }));
+        return this;
+      },
+    );
+    const controller = new AbortController();
+    const nativeLstat = fs.lstat;
+    const lstatMock = t.mock.method(
+      fs,
+      "lstat",
+      async (/** @type {import("node:fs").PathLike} */ path) => {
+        const info = await nativeLstat(path);
+        if (path === socket) {
+          controller.abort();
+        }
+        return info;
+      },
+    );
+    syncBuiltinESMExports();
+    const cancelled = {
+      dispatched: false,
+      error: { code: "action_failed", message: "Browser request cancelled or timed out." },
+    };
+    try {
+      assert.deepEqual(await sendBrowserStep(target, click, controller.signal), cancelled);
+      assert.equal(controller.signal.aborted, true, "the endpoint lookup must have finished");
+    } finally {
+      lstatMock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(await sendBrowserStep(target, click, controller.signal), cancelled);
+    assert.equal(connectMock.mock.callCount(), 0);
+    const refused = await sendBrowserStep(target, click, signal());
+    assert.partialDeepStrictEqual(refused, {
+      dispatched: false,
+      error: { code: "action_failed" },
+    });
+    assert.ok(isObject(refused.error) && typeof refused.error.message === "string");
+    assert.match(refused.error.message, /\bEACCES\b/u);
+  },
+);
+
+nodeTest(
+  "callback exceptions retain their identity without leaving the previous frame header",
+  () => {
+    const input = new Readable({ read() {} });
+    input.push(Buffer.concat([frame({ id: "first" }), frame({ id: "second-longer" })]));
+    const callbackError = new Error("Browser receive callback failed");
+    /** @type {string[]} */
+    const ids = [];
+    readFrames(input, fromBrowser, (id) => {
+      ids.push(id);
+      if (id === "first") {
+        throw callbackError;
+      }
+    });
+    try {
+      assert.throws(
+        () => input.emit("readable"),
+        (error) => error === callbackError,
+      );
+      assert.equal(input.destroyed, false);
+      input.emit("readable");
+      assert.deepEqual(ids, ["first", "second-longer"]);
+    } finally {
+      input.destroy();
+    }
+  },
+);
+
+nodeTest(
+  "a mismatched reply destroys the socket before a matching reply in the same write",
+  { timeout: 5_000 },
+  async (t) => {
+    await fixture(t);
+    const dir = await linkDirectory(true);
+    const browserId = "1234567890abcdef";
+    await using server = createServer((socket) => {
+      readFrames(socket, fromBrowser, (id) => {
+        const reply = { tabId: tab.tabId, dispatched: true, verified: true };
+        socket.end(
+          Buffer.concat([frame({ ...reply, id: `wrong-${id}` }), frame({ ...reply, id })]),
+        );
+      });
+    });
+    server.listen(join(dir, `${browserId}.sock`));
+    await once(server, "listening");
+    assert.partialDeepStrictEqual(
+      await sendBrowserStep({ browserId, tabId: tab.tabId }, click, signal()),
+      { dispatched: true, error: { code: "unknown_outcome" } },
+    );
+  },
+);
+
+nodeTest("the host drops frames after rejecting a local request", { timeout: 5_000 }, async (t) => {
+  const { launch } = await fixture(t);
+  const { browserId, child, next, socket } = await launch();
+  const client = connect(socket);
+  await once(client, "connect");
+  const closed = once(client, "close");
+  client.write(
+    Buffer.concat([
+      frame({ id: "invalid" }),
+      frame({ id: "must-not-forward", tabId: tab.tabId, step: click }),
+    ]),
+  );
+  await closed;
+  const pending = listBrowsers({}, signal());
+  const forwarded = await next();
+  assert.partialDeepStrictEqual(forwarded.step, { type: "page_tabs" });
+  child.stdin.write(frame({ id: forwarded.id, browser: "Chrome", tabs: [tab] }));
+  assert.equal((await pending).browsers[0]?.browserId, browserId);
+});
+
+nodeTest(
+  "malformed native stdin exits with a diagnostic while normal EOF exits cleanly",
+  { timeout: 5_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    for (const [bytes, diagnostic] of /** @type {const} */ ([
+      [Buffer.alloc(4), "Invalid browser message."],
+      [Buffer.from([8, 0, 0, 0]), "Truncated browser message."],
+    ])) {
+      const { child, exited, socket } = await launch();
+      const stderr = streamText(child.stderr);
+      child.stdin.end(bytes);
+      assert.deepEqual(await exited, [1, null], diagnostic);
+      assert.equal(await stderr, `Macuse browser host stdin: ${diagnostic}\n`);
+      await assert.rejects(lstat(socket), { code: "ENOENT" });
+    }
+    const clean = await launch();
+    const cleanStderr = streamText(clean.child.stderr);
+    clean.child.stdin.end();
+    assert.deepEqual(await clean.exited, [0, null]);
+    assert.equal(await cleanStderr, "");
+  },
+);
+
+nodeTest(
+  "host cleanup covers the synchronous bind window without removing a live collision",
+  { timeout: 5_000 },
+  async (t) => {
+    const { home } = await fixture(t);
+    const dir = await linkDirectory(true);
+    const browserId = "0a1b2c3d4e5f6071";
+    const socket = join(dir, `${browserId}.sock`);
+    const early = (/** @type {string} */ action) => `
+    import { lstatSync } from "node:fs";
+    import { Server } from "node:net";
+    const listen = Server.prototype.listen;
+    Server.prototype.listen = function (path, callback) {
+      process.nextTick(() => {
+        if (!lstatSync(path).isSocket()) process.exit(2);
+        ${action};
+      });
+      return listen.call(this, path, callback);
+    };
+  `;
+    /** @param {string} extra */
+    async function run(extra) {
+      const preload =
+        "data:text/javascript," +
+        encodeURIComponent(`
+      import crypto from "node:crypto";
+      import { syncBuiltinESMExports } from "node:module";
+      crypto.randomBytes = () => Buffer.from(${JSON.stringify(browserId)}, "hex");
+      syncBuiltinESMExports();
+      ${extra}
+    `);
+      using child = spawn(process.execPath, ["--import", preload, host], {
+        env: { ...process.env, HOME: home },
+      });
+      const stdout = streamText(child.stdout);
+      const result = /** @type {unknown[]} */ (await once(child, "exit"));
+      assert.equal(await stdout, "", "the listening callback must not have run");
+      return result;
+    }
+    assert.deepEqual(await run(early("process.exit(0)")), [0, null]);
+    await assert.rejects(lstat(socket), { code: "ENOENT" });
+    assert.deepEqual(await run(early('process.emit("SIGTERM")')), [
+      128 + osConstants.signals.SIGTERM,
+      null,
+    ]);
+    await assert.rejects(lstat(socket), { code: "ENOENT" });
+
+    await using incumbent = createServer((client) => client.end("incumbent"));
+    incumbent.listen(socket);
+    await once(incumbent, "listening");
+    const before = await lstat(socket, { bigint: true });
+    assert.deepEqual(await run(""), [1, null]);
+    assert.equal((await lstat(socket, { bigint: true })).ino, before.ino);
+    assert.equal(await streamText(connect(socket)), "incumbent");
+  },
+);
+
+nodeTest(
+  "native origin corrects inventory and the host refuses oversized rewrites and chunk counts",
+  { timeout: 5_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const limit = 2 * 1024 * 1024;
+    // Exercise the real host and framing paths with smaller limits.
+    const wire = new URL("../../lib/browser-wire.mjs", import.meta.url).href;
+    const stub =
+      "data:text/javascript," +
+      encodeURIComponent(`
+    export * from ${JSON.stringify(wire)};
+    export const fromBrowser = ${limit};
+    export const chunkMaxTotal = 1;
+  `);
+    const preload =
+      "data:text/javascript," +
+      encodeURIComponent(`
+    import { registerHooks } from "node:module";
+    registerHooks({
+      resolve(specifier, context, next) {
+        return specifier === "../lib/browser-wire.mjs" && context.parentURL === ${JSON.stringify(pathToFileURL(host).href)}
+          ? { url: ${JSON.stringify(stub)}, shortCircuit: true }
+          : next(specifier, context);
+      },
+    });
+  `);
+    const { browserId, child, next } = await launch(
+      `chrome-extension://${extensionIdsByInstallation.unpacked}/`,
+      undefined,
+      preload,
+    );
+    for (const oversized of [false, true]) {
+      const pending = listBrowsers({}, signal());
+      const reply = {
+        id: (await next()).id,
+        browser: "Chrome",
+        installation: "store",
+        tabs: [tab],
+        padding: "",
+      };
+      if (oversized) {
+        reply.padding = "x".repeat(limit - (frame(reply).length - 4));
+      }
+      child.stdin.write(frame(reply));
+      const listed = await pending;
+      if (oversized) {
+        assert.deepEqual(listed.unavailable, [
+          {
+            browserId,
+            error: {
+              code: "action_failed",
+              message: "Browser tab inventory exceeds maximum length.",
+            },
+          },
+        ]);
+      } else {
+        assert.equal(listed.browsers[0]?.installation, "unpacked");
+      }
+    }
+    const oversized = await sendBrowserStep(
+      { browserId, tabId: tab.tabId, supportsChunks: true },
+      { type: "page_fill", value: "x".repeat(1024 * 1024) },
+      signal(),
+    );
+    assert.deepEqual(oversized.error, {
+      code: "invalid_argument",
+      message: "Encoded browser request exceeds maximum chunk count.",
+    });
+    assert.equal(oversized.dispatched, false);
   },
 );

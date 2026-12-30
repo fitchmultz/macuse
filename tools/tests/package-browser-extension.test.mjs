@@ -12,6 +12,7 @@ import { pageActions } from "../../lib/browser-actions.mjs";
 import { browserFiles, storeVersion } from "../../lib/browser-install.mjs";
 
 const exec = promisify(execFile);
+const packager = join(import.meta.dirname, "../package-browser-extension.mjs");
 
 nodeTest("store ZIP is reproducible and ships only packaged page actions", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "macuse-store-"));
@@ -168,3 +169,65 @@ nodeTest("failed atomic publish preserves an existing ZIP and leaves no .tmp fil
     [],
   );
 });
+
+nodeTest("packager help exits cleanly and invalid output arguments create no files", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "macuse-store-args-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  for (const flag of ["-h", "--help"]) {
+    const { stdout, stderr } = await exec(process.execPath, [packager, flag], { cwd });
+    assert.match(stdout, /^Usage: .* <output\.zip>\n$/u);
+    assert.equal(stderr, "");
+  }
+  for (const args of [[], ["   "], ["directory/"], ["a.zip", "b.zip"], ["--help", "a.zip"]]) {
+    await assert.rejects(exec(process.execPath, [packager, ...args], { cwd }), /Usage:/u);
+  }
+  assert.deepEqual(await readdir(cwd), []);
+});
+
+nodeTest(
+  "packager rejects URL suffixes and manifest assets outside the ZIP allowlist",
+  async (t) => {
+    const cwd = await mkdtemp(join(tmpdir(), "macuse-store-assets-"));
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    for (const [change, reason] of /** @type {const} */ ([
+      [
+        { background: { service_worker: "worker.js?v=1" } },
+        /must not contain a query or fragment/u,
+      ],
+      [
+        { background: { service_worker: "worker.js#v=1" } },
+        /must not contain a query or fragment/u,
+      ],
+      [{ background: { service_worker: "" } }, /Manifest asset is not packaged: ""/u],
+      [
+        { background: { service_worker: "other.js" } },
+        /Manifest asset is not packaged: "other.js"/u,
+      ],
+      [
+        { action: { default_popup: "other.html" } },
+        /Manifest asset is not packaged: "other.html"/u,
+      ],
+      [{ icons: { 16: "icons/other.png" } }, /Manifest asset is not packaged: "icons\/other.png"/u],
+    ])) {
+      const source = `data:application/json,${encodeURIComponent(JSON.stringify({ ...manifest, ...change }))}`;
+      const hook =
+        "data:text/javascript," +
+        encodeURIComponent(`
+        import { registerHooks } from "node:module";
+        registerHooks({
+          resolve(specifier, context, next) {
+            return context.parentURL === ${JSON.stringify(pathToFileURL(packager).href)}
+              && specifier === "../browser/manifest.json"
+              ? { url: ${JSON.stringify(source)}, shortCircuit: true }
+              : next(specifier, context);
+          },
+        });
+      `);
+      await assert.rejects(
+        exec(process.execPath, ["--import", hook, packager, "store.zip"], { cwd }),
+        reason,
+      );
+    }
+    assert.deepEqual(await readdir(cwd), []);
+  },
+);
