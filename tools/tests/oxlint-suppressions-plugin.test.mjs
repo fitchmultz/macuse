@@ -6,6 +6,7 @@ import { join } from "node:path";
 import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import { RuleTester } from "oxlint/plugins-dev";
+import { isObject } from "../../lib/guards.mjs";
 import plugin from "../oxlint-suppressions-plugin.mjs";
 
 const oxlint = fileURLToPath(new URL("../../node_modules/.bin/oxlint", import.meta.url));
@@ -13,6 +14,17 @@ const nodeModules = fileURLToPath(new URL("../../node_modules", import.meta.url)
 const pluginPath = fileURLToPath(new URL("../oxlint-suppressions-plugin.mjs", import.meta.url));
 const compilerMessage = /TypeScript suppression comments are forbidden here/;
 const lintMessage = /Only \/\/ oxlint-disable-next-line <rule> -- <reason> is allowed/;
+
+/** @returns {NodeJS.ProcessEnv} */
+function plainOxlintEnv() {
+  /** @type {NodeJS.ProcessEnv} */
+  const env = { ...process.env, NO_COLOR: "1" };
+  delete env["CI"];
+  delete env["GITHUB_ACTIONS"];
+  delete env["FORCE_COLOR"];
+  delete env["CLICOLOR_FORCE"];
+  return env;
+}
 
 nodeTest(
   "suppression rule distinguishes TS directives from literals and allows TS type tests",
@@ -73,9 +85,10 @@ nodeTest(
     /** @param {string} code */
     function lint(code) {
       writeFileSync(join(cwd, "fixture.mjs"), `${code}\n`);
-      const { status, stdout, stderr } = spawnSync(oxlint, ["fixture.mjs"], {
+      const { status, stdout, stderr } = spawnSync(oxlint, ["--format=default", "fixture.mjs"], {
         cwd,
         encoding: "utf8",
+        env: plainOxlintEnv(),
       });
       return { status, output: `${stdout}${stderr}` };
     }
@@ -213,13 +226,28 @@ nodeTest("type-aware lint exempts only registered nodeTest promises, not subtest
       "});",
     ].join("\n"),
   );
-  const { status, stdout, stderr } = spawnSync(oxlint, ["-c", config, "--format=default", source], {
+  const { status, stdout, stderr } = spawnSync(oxlint, ["-c", config, "--format=json", source], {
     cwd: dir,
     encoding: "utf8",
+    env: plainOxlintEnv(),
   });
   const output = `${stdout}${stderr}`;
   assert.equal(status, 1, output);
-  assert.equal(output.match(/no-floating-promises/gu)?.length, 2, output);
-  assert.match(output, /fixture\.test\.mjs:3:/u);
-  assert.match(output, /fixture\.test\.mjs:4:/u);
+  /** @type {unknown} */
+  const parsed = JSON.parse(stdout);
+  assert.ok(isObject(parsed) && Array.isArray(parsed["diagnostics"]), output);
+  const lines = parsed["diagnostics"]
+    .filter((entry) => isObject(entry) && entry["code"] === "typescript(no-floating-promises)")
+    .map((entry) => {
+      if (!isObject(entry) || !Array.isArray(entry["labels"])) {
+        return -1;
+      }
+      /** @type {unknown} */
+      const first = entry["labels"][0];
+      if (!isObject(first) || !isObject(first["span"])) {
+        return -1;
+      }
+      return first["span"]["line"];
+    });
+  assert.deepEqual(lines, [3, 4], output);
 });
