@@ -9,6 +9,7 @@ import {
   contribute,
   defineFacet,
   forbidden,
+  reportError,
   until,
   withAbortSignal,
   withTicks,
@@ -460,30 +461,38 @@ export default defineFacet((host, facet) => {
       publishCompatibility(firstProbes === 0);
       await Promise.allSettled(
         [...machines].map(async ([machine, location]) => {
-          let first = true;
-          for (let backoff = 500; current(); backoff = Math.min(backoff * 2, 30_000)) {
-            const { id, retry } = await probeHost(open, location, verified.get(machine), ctx);
-            if (!current()) {
-              return;
-            }
-            if (id === undefined) {
-              verified.delete(machine);
-            } else {
-              verified.set(machine, id);
-            }
-            for (const [key, target] of targets) {
-              if (target.location?.machine === machine && target.envId !== id) {
-                stopConversation(key);
+          const probe = async (first: boolean): Promise<boolean> => {
+            try {
+              const { id, retry } = await probeHost(open, location, verified.get(machine), ctx);
+              if (!current()) {
+                return false;
+              }
+              if (id === undefined) {
+                verified.delete(machine);
+              } else {
+                verified.set(machine, id);
+              }
+              for (const [key, target] of targets) {
+                if (target.location?.machine === machine && target.envId !== id) {
+                  stopConversation(key);
+                }
+              }
+              return retry;
+            } finally {
+              if (first) {
+                firstProbes -= 1;
+              }
+              if (current()) {
+                publishCompatibility(first && firstProbes === 0);
               }
             }
-            if (first) {
-              firstProbes -= 1;
-            }
-            publishCompatibility(first && firstProbes === 0);
-            first = false;
-            if (!retry) {
+          };
+          let first = true;
+          for (let backoff = 500; current(); backoff = Math.min(backoff * 2, 30_000)) {
+            if (!(await probe(first))) {
               return;
             }
+            first = false;
             await delay(backoff, undefined, { signal: ctx.abortSignal, ref: false });
           }
         }),
@@ -492,20 +501,36 @@ export default defineFacet((host, facet) => {
 
     const watchHarnessLocations = async (open: OpenHarness, signal: AbortSignal): Promise<void> => {
       const ctx = withAbortSignal(signal, BACKGROUND_CONTEXT);
-      while (!isAborted(ctx)) {
-        const current = open.locations.value;
-        const probeAbort = new AbortController();
-        const probeCtx = withAbortSignal(AbortSignal.any([signal, probeAbort.signal]), ctx);
-        const probe = syncHostCompatibility(open, current, probeCtx);
-        const changed = until(open.locations, (next) => next !== current, ctx);
+      const watchLocationChange = async (): Promise<void> => {
+        const attempt = new AbortController();
+        const attemptCtx = withAbortSignal(attempt.signal, ctx);
         try {
+          const current = open.locations.value;
+          const changed = until(open.locations, (next) => next !== current, attemptCtx);
+          const probe = syncHostCompatibility(open, current, attemptCtx);
           await Promise.race([probe, changed]);
           if (open.locations.value === current && !isAborted(ctx)) {
             await changed;
           }
         } finally {
-          probeAbort.abort();
+          attempt.abort();
         }
+      };
+      let backoff = 500;
+      while (!isAborted(ctx)) {
+        const failure = await watchLocationChange().catch((error: unknown) => ({ error }));
+        if (failure === undefined) {
+          backoff = 500;
+          continue;
+        }
+        if (isAborted(ctx)) {
+          return;
+        }
+        reportError("Macuse could not watch Roam conversation locations", failure.error, ctx);
+        hostReady.set(true);
+        // Keep the same supervisor so a harness change or disposal can cancel the retry.
+        await delay(backoff, undefined, { signal, ref: false });
+        backoff = Math.min(backoff * 2, 30_000);
       }
     };
 
@@ -526,7 +551,13 @@ export default defineFacet((host, facet) => {
       if (enabled && open !== undefined) {
         const watchController = new AbortController();
         locationWatch = { open, controller: watchController };
-        watchHarnessLocations(open, watchController.signal).catch(() => undefined);
+        void watchHarnessLocations(open, watchController.signal).catch((error: unknown) => {
+          if (locationWatch?.controller === watchController) {
+            stopLocationWatch();
+            hostReady.set(true);
+            reportError("Macuse location tracking stopped", error);
+          }
+        });
       }
     };
 

@@ -24,7 +24,8 @@ function isContext(context?: DurableContext): context is Context {
 }
 
 function safeHost(host: string): string {
-  const name = host.replaceAll(/[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/gu, "").trim();
+  const sanitized = host.replaceAll(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").trim();
+  const name = sanitized === "" ? "verified site" : sanitized;
   // Keep the domain and port visible even with a long subdomain.
   const chars = Array.from(name);
   return chars.length > 96 ? `…${chars.slice(-95).join("")}` : name;
@@ -60,7 +61,10 @@ function recipients(context: Context): Promise<PersonId[]> {
     const rows = await readOnce(share.list, ctx);
     const people = new Set<PersonId>();
     for (const { party, role } of rows) {
-      if (party.kind === "person" && role !== "viewer") {
+      if (
+        party.kind === "person" &&
+        (role === "participant" || role === "editor" || role === "admin")
+      ) {
         people.add(party.person);
       }
     }
@@ -78,23 +82,40 @@ export function roamCodeRequester(worker: object): MacuseDurableOptions["request
     }
     const combined =
       context.abortSignal === undefined ? signal : AbortSignal.any([context.abortSignal, signal]);
+    const aborted = () => combined.aborted;
+    if (aborted()) {
+      return;
+    }
     const callContext = withAbortSignal(combined, context);
-    const to = await recipients(callContext);
+    let to: PersonId[];
+    try {
+      to = await recipients(callContext);
+    } catch {
+      throw codeEntryUnavailable("Roam could not read who can answer the private code prompt.");
+    }
+    if (aborted()) {
+      return;
+    }
     if (to.length === 0) {
       throw codeEntryUnavailable(
         "No directly shared participants can answer a private code prompt.",
       );
     }
-    const outcome = await worker.promptSecretAsAgents(
-      {
-        to,
-        title: `Sign-in code: ${safeHost(host)}`,
-        description:
-          "Enter the numeric verification code here. It goes directly to the sign-in field and is never saved to the transcript.",
-        inputMode: "numeric",
-      },
-      callContext,
-    );
+    let outcome: Awaited<ReturnType<SecretPrompt>>;
+    try {
+      outcome = await worker.promptSecretAsAgents(
+        {
+          to,
+          title: `Sign-in code: ${safeHost(host)}`,
+          description:
+            "Enter the numeric verification code here. It goes directly to the sign-in field and is never saved to the transcript.",
+          inputMode: "numeric",
+        },
+        callContext,
+      );
+    } catch {
+      throw codeEntryUnavailable("Roam could not open the private code prompt.");
+    }
     switch (outcome.kind) {
       case "answered":
         return outcome.value;
@@ -104,6 +125,8 @@ export function roamCodeRequester(worker: object): MacuseDurableOptions["request
         throw codeEntryUnavailable("The private code prompt expired.");
       case "closed":
         throw codeEntryUnavailable("The private code prompt was closed.");
+      default:
+        throw codeEntryUnavailable("Roam returned an unrecognized private code prompt response.");
     }
   };
 }

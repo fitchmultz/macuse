@@ -31,25 +31,34 @@ async function probePlatform(env: ExecutionEnv, ctx: Context): Promise<PlatformP
   if (platform !== undefined) {
     return platform ? "supported" : "unsupported";
   }
-  let stdout = "";
-  const result = await env
-    .exec(
+  const output: { stdout: string | undefined } = { stdout: "" };
+  let result;
+  try {
+    result = await env.exec(
       ["/usr/bin/uname", "-sm"],
       {
         // A cold SSH command also has to connect and start the pi-env daemon.
         timeout: 25,
         onOutput: (chunk, _, { stream }) => {
-          if (stream === "stdout") {
-            stdout += chunk;
+          const { stdout } = output;
+          if (stream === "stdout" && stdout !== undefined) {
+            output.stdout = chunk.length <= 256 - stdout.length ? stdout + chunk : undefined;
           }
         },
       },
       ctx,
-    )
-    .catch(() => undefined);
+    );
+  } catch {
+    result = undefined;
+  }
   ctx.abortSignal?.throwIfAborted();
-  const name = stdout.trim();
-  if (result?.ok !== true || result.value.exitCode !== 0 || !/^\S+\s+\S+$/u.test(name)) {
+  const name = output.stdout?.trim();
+  if (
+    name === undefined ||
+    result?.ok !== true ||
+    result.value.exitCode !== 0 ||
+    !/^\S+\s+\S+$/u.test(name)
+  ) {
     return "unknown";
   }
   return /^Darwin\s+arm64$/u.test(name) ? "supported" : "unsupported";
@@ -61,7 +70,12 @@ export async function probeHost(
   previousId: string | undefined,
   ctx: Context,
 ): Promise<{ id: string | undefined; retry: boolean }> {
-  const env = await open.env(location, ctx).catch(() => undefined);
+  let env;
+  try {
+    env = await open.env(location, ctx);
+  } catch {
+    env = undefined;
+  }
   ctx.abortSignal?.throwIfAborted();
   if (env === undefined) {
     return { id: previousId, retry: true };

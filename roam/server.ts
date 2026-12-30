@@ -31,13 +31,17 @@ import {
 import { contributeSkills } from "./own.ts";
 import { macusePlugin } from "./plugin.ts";
 
+function defaultSettings(): MacuseSettingsState {
+  return { ...DEFAULT_MACUSE_SETTINGS, disabled: [...DEFAULT_MACUSE_SETTINGS.disabled] };
+}
+
 const Stored = obj({ value: MacuseSettingsState });
 const Configurations = macusePlugin.document("configuration", {
   version: 1,
   schema: Stored,
   keyed: true,
   persist: true,
-  initial: () => ({ value: DEFAULT_MACUSE_SETTINGS }),
+  initial: () => ({ value: defaultSettings() }),
   checkpointWhen: () => true,
 });
 const SettingsStore = macusePlugin.local("configuration", {
@@ -173,7 +177,7 @@ export default defineFacet((host, facet) => {
         }),
         read: async (thing, ctx) => {
           const store = await ctx.get(SettingsStore, {});
-          return (await store.configurations.get(thing, ctx))?.value ?? DEFAULT_MACUSE_SETTINGS;
+          return (await store.configurations.get(thing, ctx))?.value ?? defaultSettings();
         },
         apply: async (thing, patch, ctx) => {
           await (await ctx.get(SettingsStore, {})).set({ thing, patch }, ctx);
