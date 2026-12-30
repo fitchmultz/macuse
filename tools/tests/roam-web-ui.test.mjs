@@ -1119,10 +1119,64 @@ nodeTest(
     );
     assert.equal(partialRefused.notSent, false);
     assert.equal(partialRefused.reason, "failed");
-    const completedContradiction = detailOf(
-      call("macuse_act", {}, { outcome: "not_dispatched", completedCount: 1, steps: [] }),
+    const completedContradictionCall = call(
+      "macuse_act",
+      { actions: [{ type: "click" }, { type: "type" }] },
+      { outcome: "not_dispatched", completedCount: 1, steps: [] },
     );
+    const completedContradiction = detailOf(completedContradictionCall);
     assert.equal(completedContradiction.notSent, false);
+    assert.equal(usePlainHeadline(completedContradictionCall), true);
+    assert.equal(
+      messages.render(cardLabel(completedContradictionCall, false).verb),
+      "Run 2 Mac actions",
+    );
+    assert.deepEqual(
+      completedContradiction.items.map(({ done, failed, unconfirmed }) => [
+        done,
+        failed,
+        unconfirmed,
+      ]),
+      [
+        [true, false, false],
+        [false, false, true],
+      ],
+    );
+
+    const partialWithoutTotalCall = call(
+      "macuse_act",
+      { actions: [{ type: "click" }, { type: "type" }] },
+      { completedCount: 1, steps: [] },
+    );
+    assert.equal(usePlainHeadline(partialWithoutTotalCall), true);
+    assert.deepEqual(
+      detailOf(partialWithoutTotalCall).items.map(({ done, failed, unconfirmed }) => [
+        done,
+        failed,
+        unconfirmed,
+      ]),
+      [
+        [true, false, false],
+        [false, false, false],
+      ],
+    );
+
+    const dispatchedContradictionCall = call(
+      "macuse_act",
+      { actions: [{ type: "click" }, { type: "type" }] },
+      { outcome: "not_dispatched", dispatched: true, steps: [] },
+    );
+    assert.equal(usePlainHeadline(dispatchedContradictionCall), true);
+    assert.deepEqual(
+      detailOf(dispatchedContradictionCall).items.map(({ done, unconfirmed }) => [
+        done,
+        unconfirmed,
+      ]),
+      [
+        [false, true],
+        [false, true],
+      ],
+    );
 
     // Z11-07: unknown_outcome precedes timedOut, and unmapped error codes do not shadow mapped ones.
     assert.equal(
@@ -2579,6 +2633,29 @@ async function verifyWeb(root, evaluate, built, plugin) {
   const runningHtml = String(renderToStaticMarkup(createElement(ActDetail, { call: running })));
   assert.match(runningHtml, /2\. Pressing a control/u);
   assert.doesNotMatch(runningHtml, /2\. Pressed a control/u);
+  assert.match(runningHtml, /3\. Type text · Queued/u);
+
+  // A running call that already hit a terminal step failure must label later muted steps "Not run", not "Queued".
+  const runningFailedHtml = String(
+    renderToStaticMarkup(
+      createElement(ActDetail, {
+        call: {
+          ...call(
+            "macuse_act",
+            { actions: [{ type: "click" }, { type: "type" }] },
+            { steps: [{ status: "failed", error: { code: "focus_required" } }] },
+          ),
+          status: "running",
+          toolCall: "tc-3b",
+          output: "",
+          diagnostics: [],
+        },
+      }),
+    ),
+  );
+  assert.match(runningFailedHtml, /1\. Failed: Click a control/u);
+  assert.match(runningFailedHtml, /2\. Not run: Type text/u);
+  assert.doesNotMatch(runningFailedHtml, /Queued/u);
 
   // Switch active locale to German and verify settings + tool cards render localized German copy.
   activeMessages = { t: deMessages, locale: "de" };

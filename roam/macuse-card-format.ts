@@ -434,12 +434,9 @@ export function plainHeadline(object: string, kind: string, count: number): stri
   return messages("plainHeadline", object, kind, count);
 }
 
-function isPartialBatch(result: Fields): boolean {
-  return (
-    typeof result.completedCount === "number" &&
-    typeof result.totalCount === "number" &&
-    result.completedCount < result.totalCount
-  );
+function isPartialBatch(result: Fields, actionCount: number): boolean {
+  const total = typeof result.totalCount === "number" ? result.totalCount : actionCount;
+  return typeof result.completedCount === "number" && result.completedCount < total;
 }
 
 export function usePlainHeadline(call: Call): boolean {
@@ -458,7 +455,11 @@ export function usePlainHeadline(call: Call): boolean {
   if (call.name !== "macuse_act") {
     return false;
   }
-  return isPartialBatch(evidence(call));
+  const result = evidence(call);
+  return (
+    isPartialBatch(result, actionsOf(argsOf(call)).length) ||
+    contradictedNotDispatched(result, rows(result.steps))
+  );
 }
 
 export function runSummary(tool: string, count: number, place: "first" | "later"): string {
@@ -535,15 +536,25 @@ function codeOf(call: Call, result: Fields, failed: Fields | undefined): Failure
   );
 }
 
+function hasDispatchEvidence(result: Fields, steps: readonly Fields[]): boolean {
+  return (
+    result.dispatched === true ||
+    (result.completedCount ?? 0) !== 0 ||
+    steps.some((step) => step.status === "ok")
+  );
+}
+
+function contradictedNotDispatched(result: Fields, steps: readonly Fields[]): boolean {
+  return result.outcome === "not_dispatched" && hasDispatchEvidence(result, steps);
+}
+
 function notDispatched(
   result: Fields,
   steps: readonly Fields[],
   failed: Fields | undefined,
 ): boolean {
   return (
-    result.dispatched !== true &&
-    (result.completedCount ?? 0) === 0 &&
-    !steps.some((step) => step.status === "ok") &&
+    !hasDispatchEvidence(result, steps) &&
     (result.outcome === "not_dispatched" || failed?.status === "refused")
   );
 }
@@ -1028,13 +1039,18 @@ export function detailOf(call: Call, t: MacuseTranslator = messages): Detail {
   const running = call.status === "running" && call.parked !== true;
   // Contact can be lost after any prefix. Missing results do not prove a step never ran.
   const notSentBeforeStart = notDispatched(ctx.result, ctx.steps, undefined);
+  const contradicted = contradictedNotDispatched(ctx.result, ctx.steps);
   const missingOutcomes =
     call.status === "interrupted" ||
     ctx.reason === "interrupted" ||
     ctx.reason === "unknown" ||
+    contradicted ||
     (ctx.steps.length === 0 && ctx.reason !== undefined && !notSentBeforeStart);
   const succeeded =
-    call.status === "done" && ctx.reason === undefined && !isPartialBatch(ctx.result);
+    call.status === "done" &&
+    ctx.reason === undefined &&
+    !contradicted &&
+    !isPartialBatch(ctx.result, ctx.actions.length);
   const flags = {
     canBePending: running && ctx.reason === undefined,
     missingOutcomes,

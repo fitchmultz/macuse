@@ -184,7 +184,9 @@ function MacuseDetail({ call }: { readonly call: ToolCall | NestedCall }) {
   const detail = detailOf(call, t);
   const { target, facts, image, items } = detail;
   const context = [target, facts, image?.metadata].filter(Boolean).join(" · ");
-  const live = call.status === "running" || call.status === "pending" || call.status === "parked";
+  const live =
+    detail.reason === undefined &&
+    (call.status === "running" || call.status === "pending" || call.status === "parked");
   return (
     <Stack align="stretch" gap="small" className={styles.panel}>
       {context !== "" && (
