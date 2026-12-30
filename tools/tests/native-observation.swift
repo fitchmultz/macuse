@@ -36,13 +36,25 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
     }
   }
 
+  static func spawnSleeper() throws -> ManagedTestProcess {
+    let helper = ManagedTestProcess()
+    try helper.run(executablePath: "/bin/sleep", arguments: ["30"])
+    return helper
+  }
+
   func terminateAndWait() {
     guard started else { return }
     started = false
     if process.isRunning {
       process.terminate()
     }
-    exited.wait()
+    if exited.wait(timeout: .now() + .seconds(2)) != .success {
+      let pid = process.processIdentifier
+      if pid > 1 {
+        kill(pid, SIGKILL)
+      }
+      _ = exited.wait(timeout: .now() + .seconds(2))
+    }
   }
 }
 
@@ -1442,9 +1454,12 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
   }
 
   private static func checkBackgroundDrags() async throws {
+    let remote = try ManagedTestProcess.spawnSleeper()
+    defer { remote.terminateAndWait() }
+    let remotePid = remote.process.processIdentifier
     let source = NativeWindow(
-      app: NativeApp(pid: getppid()), birth: try processBirthToken(pid: getppid()),
-      el: AXUIElementCreateApplication(getppid()),
+      app: NativeApp(pid: remotePid), birth: try processBirthToken(pid: remotePid),
+      el: AXUIElementCreateApplication(remotePid),
       id: 7, cg: nil, role: kAXWindowRole, title: nil, document: nil,
       frame: CGRect(x: 300, y: 500, width: 100, height: 200),
       minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
@@ -2177,7 +2192,8 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
       defer {
         if let pid = descendantPid
           ?? (try? String(contentsOf: pidFile, encoding: .utf8))
-          .flatMap({ pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) })
+          .flatMap({ pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }),
+          pid > 1
         {
           kill(pid, SIGKILL)
         }
@@ -2192,7 +2208,7 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
       let elapsed = clock.now - started
       let pidText = try String(contentsOf: pidFile, encoding: .utf8)
         .trimmingCharacters(in: .whitespacesAndNewlines)
-      guard let pid = pid_t(pidText) else {
+      guard let pid = pid_t(pidText), pid > 1 else {
         throw RPCError(.verificationFailed, "Missing background descendant PID")
       }
       descendantPid = pid
@@ -2235,21 +2251,6 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
     print("OBSERVE_OPTION_KEYS=" + String(decoding: payload, as: UTF8.self))
   }
 
-  nonisolated private static func expectRPCError(
-    _ expected: ErrorCode, _ label: String, _ body: () throws -> Void
-  ) throws {
-    do {
-      try body()
-      throw TestFailure("\(label): expected \(expected.rawValue), succeeded instead")
-    } catch let error as RPCError {
-      try require(
-        error.code == expected,
-        "\(label): expected \(expected.rawValue), got \(error.code.rawValue) (\(error.message))")
-    } catch {
-      throw TestFailure("\(label): unexpected error \(error)")
-    }
-  }
-
   private static func checkReadActionSnapshots(_ window: WindowSnapshot) throws {
     let store = SnapshotStore()
     let source = store.retain(.window(window))
@@ -2276,7 +2277,9 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
 
   private static func checkPreDispatchActValidation() throws {
     let hostPid = getpid()
-    let remotePid = getppid()
+    let remote = try ManagedTestProcess.spawnSleeper()
+    defer { remote.terminateAndWait() }
+    let remotePid = remote.process.processIdentifier
     let hostBirth = try processBirthToken(pid: hostPid)
     let remoteBirth = try processBirthToken(pid: remotePid)
     let axA = AXUIElementCreateApplication(hostPid)
@@ -2765,7 +2768,9 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
 
   private static func checkSurfaceSettleWatchArming() throws {
     let hostPid = getpid()
-    let remotePid = getppid()
+    let remote = try ManagedTestProcess.spawnSleeper()
+    defer { remote.terminateAndWait() }
+    let remotePid = remote.process.processIdentifier
     let hostBirth = try processBirthToken(pid: hostPid)
     let remoteBirth = try processBirthToken(pid: remotePid)
     let rootA = AXUIElementCreateSystemWide()
@@ -3114,7 +3119,9 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
 
   private static func checkElementProcessPins() throws {
     let hostPid = getpid()
-    let remotePid = getppid()
+    let remoteProcess = try ManagedTestProcess.spawnSleeper()
+    defer { remoteProcess.terminateAndWait() }
+    let remotePid = remoteProcess.process.processIdentifier
     var remoteBirths = [pid_t: String?]()
     func store(_ pid: pid_t) -> StoredElement {
       StoredElement(
@@ -3354,19 +3361,6 @@ private func requireRows(_ page: Object, file: StaticString = #fileID, line: UIn
       extrasMultiline
         == #"[e3] MenuBarAgent pid=44 "Bluetooth" id="com.apple.menuextra.bluetooth" (AXPress, Name:Remove from Menu Bar\nTarget:0x0\nSelector:(null))"#,
       "Extras multiline action escape: \(extrasMultiline)")
-  }
-
-  nonisolated private static func expectInvalidArg(_ block: () throws -> Void, _ label: String) throws {
-    do {
-      try block()
-      throw TestFailure("Expected invalid_argument for \(label)")
-    } catch let error as RPCError {
-      try require(
-        error.code == .invalidArgument,
-        "Expected invalid_argument for \(label), got \(error.code.rawValue)")
-    } catch {
-      throw TestFailure("Expected RPCError for \(label), got \(error)")
-    }
   }
 
   private static func checkTextMatchingAndFilters() throws {

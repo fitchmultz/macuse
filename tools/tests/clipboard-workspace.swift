@@ -1,51 +1,16 @@
 import AppKit
 import CryptoKit
 
-private struct TestFailure: Error { let message: String }
-
 private final class EmptyPasteboardProvider: NSObject, NSPasteboardItemDataProvider {
   func pasteboard(
     _ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType
   ) {}
 }
 
-private func check(_ truth: @autoclosure () throws -> Bool, _ message: String) throws {
-  if try !truth() { throw TestFailure(message: message) }
-}
-
-private func requireString(_ object: Object, _ key: String, _ context: String = "") throws -> String {
-  guard let value = object[key] as? String else {
-    throw TestFailure(message: "Expected String for \(key)\(context.isEmpty ? "" : " in \(context)")")
-  }
-  return value
-}
-
-private func requireInt(_ object: Object, _ key: String, _ context: String = "") throws -> Int {
-  guard let value = object[key] as? Int else {
-    throw TestFailure(message: "Expected Int for \(key)\(context.isEmpty ? "" : " in \(context)")")
-  }
-  return value
-}
-
-private func requireObject(_ object: Object, _ key: String, _ context: String = "") throws -> Object {
-  guard let value = object[key] as? Object else {
-    throw TestFailure(message: "Expected Object for \(key)\(context.isEmpty ? "" : " in \(context)")")
-  }
-  return value
-}
-
-private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throws {
-  do { try action() } catch let error as RPCError {
-    try check(error.code == code, "Expected \(code), got \(error.json)")
-    return
-  }
-  throw TestFailure(message: "Expected failure: \(code)")
-}
-
 @main enum ClipboardWorkspaceTest {
   @MainActor static func main() async throws {
     guard CommandLine.arguments.count >= 2 else {
-      throw TestFailure(message: "Expected temporary directory path argument")
+      throw TestFailure("Expected temporary directory path argument")
     }
     let board = NSPasteboard(name: .init("macuse-test-\(UUID().uuidString)"))
     defer { board.releaseGlobally() }
@@ -57,9 +22,9 @@ private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throw
         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
         colorSpaceName: .deviceRGB,
         bytesPerRow: 0, bitsPerPixel: 0)
-    else { throw TestFailure(message: "Failed to allocate test bitmap") }
+    else { throw TestFailure("Failed to allocate test bitmap") }
     guard let png = bitmap.representation(using: .png, properties: [:]) else {
-      throw TestFailure(message: "Failed to encode test PNG")
+      throw TestFailure("Failed to encode test PNG")
     }
     let rtfFile = dir.appendingPathComponent("source.rtf")
     let pngFile = dir.appendingPathComponent("source.png")
@@ -79,73 +44,73 @@ private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throw
     try check(board.pasteboardItems?.count == 1, "Alternate representations split into items")
     for (format, expected) in [("text", text), ("html", html)] {
       let result = try readClipboard(["format": format], from: board)
-      try check(try requireString(result, "clipboardData", format) == expected, "Incorrect \(format)")
+      try check(try requireField(result, "clipboardData", as: String.self, format) == expected, "Incorrect \(format)")
       try check(result["accessBehavior"] is String, "Missing access behavior")
     }
     let types = try readClipboard(["format": "types"], from: board)["clipboardData"] as? [[String]]
     guard let item = board.pasteboardItems?.first else {
-      throw TestFailure(message: "Expected written pasteboard item")
+      throw TestFailure("Expected written pasteboard item")
     }
     try check(types == [item.types.map(\.rawValue)], "Unexpected representation list")
     guard let first = item.types.first else {
-      throw TestFailure(message: "Expected at least one pasteboard representation type")
+      throw TestFailure("Expected at least one pasteboard representation type")
     }
     let automatic = try readClipboard(["format": "base64"], from: board)
-    try check(try requireString(automatic, "uti", "automatic") == first.rawValue, "Wrong default UTI")
+    try check(try requireField(automatic, "uti", as: String.self, "automatic") == first.rawValue, "Wrong default UTI")
     try check(
-      try requireString(automatic, "clipboardData", "automatic")
+      try requireField(automatic, "clipboardData", as: String.self, "automatic")
         == item.data(forType: first)?.base64EncodedString(),
       "Default representation changed bytes")
     let explicit = try readClipboard(
       ["format": "base64", "uti": NSPasteboard.PasteboardType.html.rawValue], from: board)
     try check(
-      try requireString(explicit, "encoding", "explicit") == "base64",
+      try requireField(explicit, "encoding", as: String.self, "explicit") == "base64",
       "Explicit UTI ignored format")
     try check(
-      try requireString(explicit, "clipboardData", "explicit")
+      try requireField(explicit, "clipboardData", as: String.self, "explicit")
         == item.data(forType: .html)?.base64EncodedString(),
       "Explicit representation changed bytes")
-    let inline = try requireObject(
-      try readClipboard(["format": "png"], from: board), "screenshot", "inline png")
+    let inline = try requireField(
+      try readClipboard(["format": "png"], from: board), "screenshot", as: Object.self, "inline png")
     try check(
-      try requireString(inline, "base64", "inline png") == png.base64EncodedString(),
+      try requireField(inline, "base64", as: String.self, "inline png") == png.base64EncodedString(),
       "Inline PNG changed bytes")
     try check(
-      try requireString(inline, "mimeType", "inline png") == "image/png",
+      try requireField(inline, "mimeType", as: String.self, "inline png") == "image/png",
       "Missing inline PNG MIME type")
     try check(
-      try requireInt(inline, "width", "inline png") == 2
-        && requireInt(inline, "height", "inline png") == 1,
+      try requireField(inline, "width", as: Int.self, "inline png") == 2
+        && requireField(inline, "height", as: Int.self, "inline png") == 1,
       "Wrong inline dimensions")
     for (format, expected) in [("rtf", rtf), ("png", png)] {
       let output = dir.appendingPathComponent("export.\(format)")
       var request: Object = ["format": format, "cwd": dir.path, "outputPath": output.lastPathComponent]
       let result = try readClipboard(request, from: board)
-      let receipt = try requireObject(result, "artifact", format)
+      let receipt = try requireField(result, "artifact", as: Object.self, format)
       try check(result["clipboardData"] == nil, "Export returned inline bytes")
       try check(try Data(contentsOf: output) == expected, "Export changed bytes")
-      try check(try requireInt(receipt, "bytes", format) == expected.count, "Wrong byte count")
+      try check(try requireField(receipt, "bytes", as: Int.self, format) == expected.count, "Wrong byte count")
       let digest = SHA256.hash(data: expected).map { String(format: "%02x", $0) }.joined()
-      try check(try requireString(receipt, "sha256", format) == digest, "Wrong digest")
+      try check(try requireField(receipt, "sha256", as: String.self, format) == digest, "Wrong digest")
       let attributes = try FileManager.default.attributesOfItem(atPath: output.path)
       try check(attributes[.posixPermissions] as? Int == 0o600, "Export is not private")
       if format == "png" {
         try check(
-          try requireInt(receipt, "width", format) == 2
-            && requireInt(receipt, "height", format) == 1,
+          try requireField(receipt, "width", as: Int.self, format) == 2
+            && requireField(receipt, "height", as: Int.self, format) == 1,
           "Wrong dimensions")
       }
       let sentinel = Data("already here".utf8)
       try sentinel.write(to: output)
       request["overwrite"] = false
-      try expectFailure(.invalidArgument) { _ = try readClipboard(request, from: board) }
+      try expectRPCError(.invalidArgument) { _ = try readClipboard(request, from: board) }
       try check(try Data(contentsOf: output) == sentinel, "Export overwrote existing file")
       request["overwrite"] = nil
       _ = try readClipboard(request, from: board)
       try check(try Data(contentsOf: output) == expected, "Default export didn't replace the file")
     }
     let before = board.changeCount
-    try expectFailure(.invalidArgument) {
+    try expectRPCError(.invalidArgument) {
       _ = try writeClipboard(["items": [["text": "new"], ["pngPath": rtfFile.path]]], to: board)
     }
     try check(board.changeCount == before, "Failed preparation cleared clipboard")
@@ -165,7 +130,7 @@ private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throw
     try check(
       (last["clipboardData"] as? [[String: String]])?.first?["url"] == rtfFile.absoluteString,
       "Wrong itemIndex")
-    try expectFailure(.targetNotFound) { _ = try readClipboard(["format": "html"], from: board) }
+    try expectRPCError(.targetNotFound) { _ = try readClipboard(["format": "html"], from: board) }
     print("Passed named pasteboard formats, item ordering, atomic preparation and private exports")
     try await checkInterruptedPaste(on: board, changed: false)
     try await checkInterruptedPaste(on: board, changed: true)
@@ -173,6 +138,140 @@ private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throw
     try checkFailedRestoreWhileStillOwned(on: board)
     try checkUnpreservablePasteboardBackup(on: board)
     print("Passed interrupted paste restoration on a background queue and preservation of a newer copy")
+    try checkFailureModes(on: board, in: dir, rtfFile: rtfFile, pngFile: pngFile)
+    print("Passed clipboard workspace failure-mode and StagedArtifact symlink checks")
+  }
+
+  @MainActor private static func checkFailureModes(
+    on board: NSPasteboard, in dir: URL, rtfFile: URL, pngFile: URL
+  ) throws {
+    // 1. Stale originalChangeCount refuses writeTemporaryItem without mutating clipboard.
+    board.clearContents()
+    try check(board.setString("original", forType: .string), "Couldn't write original text")
+    let backup = try pasteboardBackup(board)
+    let staleCount = board.changeCount
+    board.clearContents()
+    try check(board.setString("newer", forType: .string), "Couldn't write newer text")
+    let restoreStale = PendingPasteRestore()
+    let incomingStale = try makeItem("temporary-stale")
+    try expectRPCError(.targetChanged, "stale originalChangeCount") {
+      try restoreStale.writeTemporaryItem(
+        incomingStale, to: board, replacing: staleCount, savedItems: backup)
+    }
+    try check(board.string(forType: .string) == "newer", "Stale changeCount overwrote newer copy")
+    try check(try !restoreStale.restoreIfOwned(), "Stale write left a pending paste restore")
+
+    // 2. Failed writeObjects rolls back to saved items and reports actionFailed.
+    board.clearContents()
+    try check(board.setString("rollback-orig", forType: .string), "Couldn't write rollback text")
+    let rollbackBackup = try pasteboardBackup(board)
+    let rollbackOriginal = board.changeCount
+    let failingIncoming = try makeItem("temporary-fail")
+    let restoreRollback = PendingPasteRestore { target, items in
+      if items.first?.string(forType: .string) == "temporary-fail" { return false }
+      return target.writeObjects(items)
+    }
+    do {
+      try restoreRollback.writeTemporaryItem(
+        failingIncoming, to: board, replacing: rollbackOriginal, savedItems: rollbackBackup)
+      throw TestFailure("Expected writeObjects failure to throw")
+    } catch let error as RPCError {
+      try check(error.code == .actionFailed, "Expected actionFailed on writeObjects failure, got \(error.code)")
+      try check((error.details as? Object)?["dispatched"] as? Bool == true, "Expected dispatched detail")
+    }
+    try check(
+      board.string(forType: .string) == "rollback-orig",
+      "Failed writeObjects did not roll back saved pasteboard contents")
+    try check(try !restoreRollback.restoreIfOwned(), "Rolled-back write left pending restore active")
+
+    // 3. Concurrent second uniquely named pasteboard refusal while first restore is owned.
+    let otherBoard = NSPasteboard(name: .init("macuse-test-other-\(UUID().uuidString)"))
+    defer { otherBoard.releaseGlobally() }
+    board.clearContents()
+    try check(board.setString("first-orig", forType: .string), "Couldn't write first board text")
+    let firstBackup = try pasteboardBackup(board)
+    let firstCount = board.changeCount
+    let restoreConcurrent = PendingPasteRestore()
+    try restoreConcurrent.writeTemporaryItem(
+      try makeItem("first-temp"), to: board, replacing: firstCount, savedItems: firstBackup)
+    otherBoard.clearContents()
+    try check(otherBoard.setString("second-orig", forType: .string), "Couldn't write second board text")
+    let secondBackup = try pasteboardBackup(otherBoard)
+    let secondCount = otherBoard.changeCount
+    try expectRPCError(.actionFailed, "concurrent second pasteboard") {
+      try restoreConcurrent.writeTemporaryItem(
+        try makeItem("second-temp"), to: otherBoard, replacing: secondCount, savedItems: secondBackup)
+    }
+    try check(
+      otherBoard.string(forType: .string) == "second-orig",
+      "Refused second pasteboard was mutated")
+    try check(try restoreConcurrent.restoreIfOwned(), "First board did not restore after refusal")
+    try check(board.string(forType: .string) == "first-orig", "First board lost original text")
+
+    // 4. Invalid readClipboard arguments.
+    _ = try writeClipboard(
+      ["items": [["text": "hello", "html": "<p>hello</p>", "fileURL": rtfFile.path]]], to: board)
+    for format in ["text", "html", "fileURLs"] {
+      try expectInvalidArg(
+        { _ = try readClipboard(["format": format, "outputPath": dir.appendingPathComponent("bad.out").path], from: board) },
+        "outputPath on \(format)")
+    }
+    for badIndex: Any in [-1, 1.5, "0", true] {
+      try expectInvalidArg(
+        { _ = try readClipboard(["format": "text", "itemIndex": badIndex], from: board) },
+        "bad itemIndex \(badIndex)")
+    }
+    try expectRPCError(.targetNotFound, "out-of-bounds itemIndex") {
+      _ = try readClipboard(["format": "text", "itemIndex": 99], from: board)
+    }
+    try expectInvalidArg(
+      { _ = try readClipboard(["uti": ""], from: board) },
+      "empty uti")
+    try expectInvalidArg(
+      { _ = try readClipboard(["format": "unknown_format"], from: board) },
+      "unknown format")
+
+    // 5. Invalid writeClipboard arguments must not mutate the pasteboard.
+    let changeBeforeInvalidWrites = board.changeCount
+    let invalidWrites: [Object] = [
+      [:],
+      ["items": [] as [Object]],
+      ["items": [[:] as Object]],
+      ["items": [["unknownKey": "value"]]],
+      ["items": [["text": 42]]],
+      ["items": [["fileURL": "https://example.com/file.txt"]]],
+      ["items": [["rtfPath": pngFile.path]]],
+    ]
+    for invalid in invalidWrites {
+      try expectInvalidArg({ _ = try writeClipboard(invalid, to: board) }, "invalid writeClipboard \(invalid)")
+    }
+    try expectRPCError(.targetNotFound, "missing pngPath") {
+      _ = try writeClipboard(
+        ["items": [["pngPath": dir.appendingPathComponent("does-not-exist.png").path]]], to: board)
+    }
+    try check(
+      board.changeCount == changeBeforeInvalidWrites,
+      "Invalid writeClipboard call mutated pasteboard")
+
+    // 6. StagedArtifact dangling symlink rejection (both destination overwrite:false and staged file).
+    let danglingDest = dir.appendingPathComponent("dangling-dest-\(UUID().uuidString)")
+    let missingTarget = dir.appendingPathComponent("missing-target-\(UUID().uuidString)")
+    try FileManager.default.createSymbolicLink(
+      atPath: danglingDest.path, withDestinationPath: missingTarget.path)
+    try expectInvalidArg(
+      { _ = try StagedArtifact(danglingDest.path, overwrite: false) },
+      "dangling symlink destination with overwrite:false")
+
+    let stagedDest = dir.appendingPathComponent("staged-symlink-out-\(UUID().uuidString)")
+    try expectRPCError(.actionFailed, "publish dangling symlink in staging dir") {
+      let stage = try StagedArtifact(stagedDest.path, overwrite: true)
+      try FileManager.default.createSymbolicLink(
+        atPath: stage.file.path, withDestinationPath: missingTarget.path)
+      _ = try stage.publish()
+    }
+    try check(
+      !FileManager.default.fileExists(atPath: stagedDest.path),
+      "Rejected symlink publish created destination")
   }
 
   @MainActor private static func makeItem(_ value: String) throws -> NSPasteboardItem {
@@ -194,7 +293,7 @@ private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throw
     try restore.writeTemporaryItem(
       incoming1, to: board, replacing: original, savedItems: backup)
     let tempCount = board.changeCount
-    try expectFailure(.unknownOutcome) { _ = try restore.restoreIfOwned() }
+    try expectRPCError(.unknownOutcome) { _ = try restore.restoreIfOwned() }
     try check(board.changeCount != tempCount, "Failed restore should have taken ownership via clearContents")
 
     // A new user copy advances changeCount past Macuse's failed restore generation.
@@ -227,7 +326,7 @@ private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throw
     }
     try restore.writeTemporaryItem(
       incoming1, to: board, replacing: original, savedItems: backup)
-    try expectFailure(.unknownOutcome) { _ = try restore.restoreIfOwned() }
+    try expectRPCError(.unknownOutcome) { _ = try restore.restoreIfOwned() }
     let ownedAfterFailure = board.changeCount
 
     // Another paste arrives while Macuse still owns the clipboard; its backup reflects
@@ -255,7 +354,7 @@ private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throw
     try check(
       board.pasteboardItems?.first?.data(forType: .string) == nil,
       "Promised item unexpectedly materialized")
-    try expectFailure(.actionFailed) { _ = try pasteboardBackup(board) }
+    try expectRPCError(.actionFailed) { _ = try pasteboardBackup(board) }
     try check(
       board.changeCount == promisedCount && board.pasteboardItems?.count == 1,
       "Failed backup changed promised pasteboard content")
@@ -270,7 +369,7 @@ private func expectFailure(_ code: ErrorCode, _ action: () throws -> Void) throw
       "Couldn't prepare mixed promised item")
     try check(board.writeObjects([ordinary, mixedPromised]), "Couldn't write mixed pasteboard items")
     let mixedCount = board.changeCount
-    try expectFailure(.actionFailed) { _ = try pasteboardBackup(board) }
+    try expectRPCError(.actionFailed) { _ = try pasteboardBackup(board) }
     try check(board.changeCount == mixedCount, "Failed mixed backup changed the pasteboard")
   }
 

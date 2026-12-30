@@ -26,18 +26,11 @@ import Foundation
   }
 
   private static func expectError(
-    _ code: ErrorCode, _ label: String, _ block: () async throws -> Void
+    _ code: ErrorCode, _ label: String,
+    file: StaticString = #fileID, line: UInt = #line,
+    _ block: () async throws -> Void
   ) async throws {
-    do {
-      try await block()
-      throw TestFailure("\(label): expected \(code.rawValue) error")
-    } catch let error as RPCError {
-      try require(
-        error.code == code,
-        "\(label): expected \(code.rawValue), got \(error.code.rawValue) (\(error.message))")
-    } catch {
-      throw TestFailure("\(label): unexpected error \(error)")
-    }
+    try await expectRPCError(code, label, file: file, line: line, block)
   }
 
   private static func checkVerifyModeParsing() throws {
@@ -1208,12 +1201,14 @@ import Foundation
     // Simulate a native field whose formatter updates AXValue asynchronously after dispatch.
     var value = "old"
     var checks = 0
+    var updater: Task<Void, Never>?
+    defer { updater?.cancel() }
     let verified = try await writeAndVerifyAX(
       pid: pid, element: appEl, waitForReadback: true,
       notifications: [kAXValueChangedNotification],
       write: {
-        Task { @MainActor in
-          try? await Task.sleep(for: .milliseconds(30))
+        updater = Task { @MainActor in
+          try? await Task.sleep(for: .milliseconds(10))
           value = "$100.00"
         }
       },

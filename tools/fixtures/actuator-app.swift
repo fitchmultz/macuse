@@ -19,38 +19,41 @@ struct LaunchConfig {
         var paintedBoard = false
         var statusItemTitle: String?
 
+        func requireValue(for flag: String) -> String {
+            guard index + 1 < arguments.count else {
+                fputs("Missing value for \(flag)\n", stderr)
+                exit(2)
+            }
+            let next = arguments[index + 1]
+            guard !next.hasPrefix("--") else {
+                fputs("Missing value for \(flag) before \(next)\n", stderr)
+                exit(2)
+            }
+            index += 1
+            return next
+        }
+
         var index = 1
         while index < arguments.count {
             let arg = arguments[index]
             switch arg {
             case "--state-file":
-                if index + 1 < arguments.count {
-                    stateFile = arguments[index + 1]
-                    index += 1
-                }
+                stateFile = requireValue(for: arg)
             case "--bundle-id":
-                if index + 1 < arguments.count {
-                    bundleId = arguments[index + 1]
-                    index += 1
-                }
+                bundleId = requireValue(for: arg)
             case "--title-prefix":
-                if index + 1 < arguments.count {
-                    titlePrefix = arguments[index + 1]
-                    index += 1
-                }
+                titlePrefix = requireValue(for: arg)
             case "--two-windows":
                 twoWindows = true
             case "--painted-board":
                 paintedBoard = true
             case "--status-item":
-                if index + 1 < arguments.count {
-                    statusItemTitle = arguments[index + 1]
-                    index += 1
-                }
+                statusItemTitle = requireValue(for: arg)
             case "--single-window":
                 twoWindows = false
             default:
-                break
+                fputs("Unknown argument: \(arg)\n", stderr)
+                exit(2)
             }
             index += 1
         }
@@ -147,7 +150,12 @@ final class TrackedTextField: NSTextField {
         } else if let replacement = accessibilitySelectedText {
             let current = stringValue as NSString
             let range = accessibilitySelectedTextRange()
-            if range.location != NSNotFound && range.location + range.length <= current.length {
+            if range.location != NSNotFound,
+                range.location >= 0,
+                range.length >= 0,
+                range.location <= current.length,
+                range.length <= current.length - range.location
+            {
                 stringValue = current.replacingCharacters(in: range, with: replacement)
             } else {
                 stringValue = replacement
@@ -264,9 +272,11 @@ final class PaintedBoard: NSView {
 }
 
 final class TrackedScrollView: NSScrollView {
+    var onScrollWheelWillBegin: (() -> Void)?
     var onScrollWheelEvent: (() -> Void)?
 
     override func scrollWheel(with event: NSEvent) {
+        onScrollWheelWillBegin?()
         super.scrollWheel(with: event)
         onScrollWheelEvent?()
     }
@@ -324,6 +334,7 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
     private var rightClickCount = 0
     private var scrollCount = 0
     private var scrollOffset: Double = 0
+    private var handlingScrollWheel = false
     private var sawBoundsChangeDuringScrollWheel = false
     private var sheetOpen = false
     private var sheetConfirmCount = 0
@@ -707,15 +718,23 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
             name: NSView.boundsDidChangeNotification,
             object: scrollView.contentView
         )
+        scrollView.onScrollWheelWillBegin = { [weak self] in
+            guard let self else { return }
+            self.handlingScrollWheel = true
+            self.sawBoundsChangeDuringScrollWheel = false
+        }
         scrollView.onScrollWheelEvent = { [weak self] in
             guard let self else { return }
+            defer {
+                self.handlingScrollWheel = false
+                self.sawBoundsChangeDuringScrollWheel = false
+            }
             let newOffset = Double(scrollView.contentView.bounds.origin.y)
             if !self.sawBoundsChangeDuringScrollWheel {
                 self.scrollCount += 1
                 self.scrollOffset = newOffset
                 self.writeState()
             }
-            self.sawBoundsChangeDuringScrollWheel = false
         }
         return scrollView
     }
@@ -863,10 +882,11 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         sheetConfirmCount += 1
         if let parent = windowB, let sheet = activeSheet {
             parent.endSheet(sheet)
+        } else {
+            activeSheet = nil
+            sheetInput = nil
+            sheetOpen = false
         }
-        activeSheet = nil
-        sheetInput = nil
-        sheetOpen = false
         writeState()
     }
 
@@ -952,7 +972,9 @@ final class FixtureDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         if abs(newOffset - scrollOffset) > 0.01 {
             scrollOffset = newOffset
             scrollCount += 1
-            sawBoundsChangeDuringScrollWheel = true
+            if handlingScrollWheel {
+                sawBoundsChangeDuringScrollWheel = true
+            }
             writeState()
         }
     }

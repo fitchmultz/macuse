@@ -8,13 +8,20 @@ typealias Notice = (OfflineObserver, AXUIElement, CFString, UnsafeMutableRawPoin
 
 final class OfflineObserver {
   static let latest = OSAllocatedUnfairLock(uncheckedState: Optional<OfflineObserver>.none)
+  static let byPid = OSAllocatedUnfairLock(uncheckedState: [pid_t: OfflineObserver]())
+  static let createFailurePids = OSAllocatedUnfairLock(initialState: Set<pid_t>())
+  static let cannotCompletePids = OSAllocatedUnfairLock(initialState: Set<pid_t>())
+  static let createCalls = OSAllocatedUnfairLock(initialState: [pid_t: Int]())
+  static let failFirstAdd = OSAllocatedUnfairLock(initialState: false)
+  let pid: pid_t
   let callback: Notice
   let source: CFRunLoopSource
   var calls = 0
   var removed: [String] = []
   var contexts: [String: UnsafeMutableRawPointer?] = [:]
 
-  init?(_ callback: @escaping Notice) {
+  init?(pid: pid_t, _ callback: @escaping Notice) {
+    self.pid = pid
     self.callback = callback
     var context = CFRunLoopSourceContext()
     context.perform = { _ in }
@@ -26,9 +33,14 @@ final class OfflineObserver {
 func AXObserverCreate(
   _ pid: pid_t, _ callback: @escaping Notice, _ out: inout OfflineObserver?
 ) -> AXError {
-  guard let stub = OfflineObserver(callback) else { return .failure }
+  OfflineObserver.createCalls.withLock { $0[pid, default: 0] += 1 }
+  if OfflineObserver.createFailurePids.withLock({ $0.contains(pid) }) {
+    return .failure
+  }
+  guard let stub = OfflineObserver(pid: pid, callback) else { return .failure }
   out = stub
   OfflineObserver.latest.withLockUnchecked { $0 = stub }
+  OfflineObserver.byPid.withLockUnchecked { $0[pid] = stub }
   return .success
 }
 
@@ -41,7 +53,13 @@ func AXObserverAddNotification(
   _ context: UnsafeMutableRawPointer?
 ) -> AXError {
   observer.calls += 1
-  if observer.calls == 1 { return .notificationUnsupported }
+  let pid = observer.pid
+  if OfflineObserver.cannotCompletePids.withLock({ $0.contains(pid) }) {
+    return .cannotComplete
+  }
+  if observer.calls == 1 && OfflineObserver.failFirstAdd.withLock({ $0 }) {
+    return .notificationUnsupported
+  }
   observer.contexts[notification as String] = context
   if notification as String == "other" { return .notificationAlreadyRegistered }
   return .success
@@ -54,33 +72,6 @@ func AXObserverAddNotification(
   return .success
 }
 
-private struct TestFailure: Error { let message: String }
-
-private func check(_ truth: @autoclosure () throws -> Bool, _ message: String) throws {
-  if try !truth() { throw TestFailure(message: message) }
-}
-
-private func requireString(_ object: Object, _ key: String, _ context: String = "") throws -> String {
-  guard let value = object[key] as? String else {
-    throw TestFailure(message: "Expected String for \(key)\(context.isEmpty ? "" : " in \(context)")")
-  }
-  return value
-}
-
-private func requireInt(_ object: Object, _ key: String, _ context: String = "") throws -> Int {
-  guard let value = object[key] as? Int else {
-    throw TestFailure(message: "Expected Int for \(key)\(context.isEmpty ? "" : " in \(context)")")
-  }
-  return value
-}
-
-private func requireInt64(_ object: Object, _ key: String, _ context: String = "") throws -> Int64 {
-  guard let value = object[key] as? Int64 else {
-    throw TestFailure(message: "Expected Int64 for \(key)\(context.isEmpty ? "" : " in \(context)")")
-  }
-  return value
-}
-
 @main struct ObserverWakeTests {
   @TaskLocal private static var request: String?
 
@@ -88,7 +79,7 @@ private func requireInt64(_ object: Object, _ key: String, _ context: String = "
     let reads = ["read_rows", "read_text", "read_value", "find_text"].map { ["type": $0] }
     for step in reads {
       guard let stepType = step["type"] else {
-        throw TestFailure(message: "Missing read action type in fixture")
+        throw TestFailure("Missing read action type in fixture")
       }
       try check(RPCRequest("act", ["action": step]).isRead, "Expected read step \(stepType)")
       let flat = RPCRequest("act", ["action": stepType, "type": "click", "ref": "e1"])
@@ -98,8 +89,8 @@ private func requireInt64(_ object: Object, _ key: String, _ context: String = "
         flat.isRead && parsed[0].0 == stepType,
         "Flat read action parsed unexpectedly for \(stepType)")
       try check(
-        try requireString(parsed[0].1, "type", "flat") == parsed[0].0
-          && requireString(parsed[0].1, "ref", "flat") == "e1",
+        try requireField(parsed[0].1, "type", as: String.self, "flat") == parsed[0].0
+          && requireField(parsed[0].1, "ref", as: String.self, "flat") == "e1",
         "Flat read action lost fields for \(stepType)")
     }
     try check(RPCRequest("act", ["actions": reads]).isRead, "Read batch was not marked read-only")
@@ -108,9 +99,9 @@ private func requireInt64(_ object: Object, _ key: String, _ context: String = "
     let delayed = RPCRequest("act", ["actions": (many as [Object]) + [["type": "sleep", "ms": 60_001]]])
     let parsedDelay = try delayed.actions.get()
     guard let lastDelay = parsedDelay.last else {
-      throw TestFailure(message: "Expected delayed action in batch")
+      throw TestFailure("Expected delayed action in batch")
     }
-    let lastDelayMs = try requireInt(lastDelay.1, "ms", "delay")
+    let lastDelayMs = try requireField(lastDelay.1, "ms", as: Int.self, "delay")
     try check(
       !delayed.isRead && lastDelayMs == 60_001,
       "Delayed batch did not preserve sleep step or exclusivity")
@@ -125,24 +116,29 @@ private func requireInt64(_ object: Object, _ key: String, _ context: String = "
       ["actions": [NSNull()], "action": ["type": "press"]],
       ["actions": NSNull(), "action": "read_text"],
       ["actions": reads, "action": NSNull()], ["actions": reads, "action": reads[0]],
+      ["action": 123],
+      ["actions": "click"],
+      ["action": ["type": 42]],
       ["action": ["type": "sleep", "ms": -1]],
       ["action": ["type": "sleep"]],
+      ["action": ["type": "sleep", "ms": 1.5]],
+      ["action": ["type": "sleep", "ms": true]],
+      ["action": ["type": "sleep", "ms": "10"]],
+      ["action": ["type": "sleep", "ms": Double.infinity]],
+      ["action": ["type": "sleep", "ms": Double.nan]],
+      ["action": ["type": "sleep", "ms": 1 << 53]],
+      ["action": "sleep", "ms": -1],
     ]
     for invalid in invalidBatches {
       let rpc = RPCRequest("act", invalid)
       try check(!rpc.isRead, "Invalid batch was marked read-only")
-      do {
-        _ = try rpc.actions.get()
-        throw TestFailure(message: "Invalid action batch accepted")
-      } catch let error as RPCError {
-        try check(error.code == .invalidArgument, "Expected invalidArgument, got \(error.code)")
-      }
+      try expectInvalidArg({ _ = try rpc.actions.get() }, "invalid act batch \(invalid)")
     }
     let flat = RPCRequest("act", ["action": "open_url", "windowId": 7])
     let parsed = try flat.actions.get()
     try check(parsed.count == 1, "Expected exactly one action for flat open_url")
     try check(
-      try requireInt(flat.params, "windowId", "open_url") == 7 && parsed[0].1["windowId"] == nil,
+      try requireField(flat.params, "windowId", as: Int.self, "open_url") == 7 && parsed[0].1["windowId"] == nil,
       "Flat open_url leaked windowId into action payload")
     try check(
       !RPCRequest("reset_snapshots", ["action": reads[0]]).isRead,
@@ -177,7 +173,10 @@ private func requireInt64(_ object: Object, _ key: String, _ context: String = "
       await withCheckedContinuation { started in
         queue.enqueue(id: id, request: i == 0 ? batch : RPCRequest("observe")) {
           let resumedStart = OSAllocatedUnfairLock(initialState: false)
-          defer { if !resumedStart.withLock({ $0 }) { started.resume() } }
+          defer {
+            if !resumedStart.withLock({ $0 }) { started.resume() }
+            if i == 0 { gates[1].signal() }
+          }
           do {
             try await $request.withValue(id) {
               try await AXWorker.run {
@@ -219,10 +218,8 @@ private func requireInt64(_ object: Object, _ key: String, _ context: String = "
             }
             if skipped != nil { recordFailure("Expected cancelled AXWorker job to return nil") }
             finishedLock.withLock { $0.append("cancelled") }
-            gates[1].signal()
           } catch {
             recordFailure("Unexpected AX worker error: \(error)")
-            gates[1].signal()
           }
         }
       }
@@ -239,7 +236,7 @@ private func requireInt64(_ object: Object, _ key: String, _ context: String = "
       }
     }
     if let message = failure.withLock({ $0 }) {
-      throw TestFailure(message: message)
+      throw TestFailure(message)
     }
   }
 
@@ -285,20 +282,22 @@ private func requireInt64(_ object: Object, _ key: String, _ context: String = "
       }
     }
     for task in queue.cancelAll() { await task.value }
-    if let focusError { throw TestFailure(message: focusError) }
-    if let writeError { throw TestFailure(message: writeError) }
+    if let focusError { throw TestFailure(focusError) }
+    if let writeError { throw TestFailure(writeError) }
     try check(cancelled, "Disconnected focus read was left running")
   }
 
   @MainActor private static func latestObserver() throws -> OfflineObserver {
     guard let observer = OfflineObserver.latest.withLockUnchecked({ $0 }) else {
-      throw TestFailure(message: "Expected OfflineObserver to be created")
+      throw TestFailure("Expected OfflineObserver to be created")
     }
     return observer
   }
 
   @MainActor private static func checkAXObserverTeardown() async throws {
     OfflineObserver.latest.withLockUnchecked { $0 = nil }
+    OfflineObserver.failFirstAdd.withLock { $0 = true }
+    defer { OfflineObserver.failFirstAdd.withLock { $0 = false } }
     let subject = AXUIElementCreateApplication(getpid())
     let first = AXWatch.on(getpid(), subject, ["one"])
     let both = AXWatch.on(getpid(), subject, ["one", "other"])
@@ -373,7 +372,7 @@ private func requireInt64(_ object: Object, _ key: String, _ context: String = "
     }
     do {
       try await wake.wait(after: 0, until: .now)
-      throw TestFailure(message: "Second concurrent wait was accepted")
+      throw TestFailure("Second concurrent wait was accepted")
     } catch let error as RPCError {
       try check(error.code == .invalidArgument, "Expected invalidArgument for duplicate wait")
     }
@@ -456,8 +455,8 @@ private func requireInt64(_ object: Object, _ key: String, _ context: String = "
       }
     }
     await other.drain()
-    if let waitError { throw TestFailure(message: waitError) }
-    if let actError { throw TestFailure(message: actError) }
+    if let waitError { throw TestFailure(waitError) }
+    if let actError { throw TestFailure(actError) }
     try check(
       order == ["wait", "read", "other", "cancelled", "act", "read_text"],
       "Unexpected final queue order: \(order)")
@@ -486,9 +485,9 @@ private func requireInt64(_ object: Object, _ key: String, _ context: String = "
     let isolated = AXWake()
     defer { isolated.invalidate() }
     let unsupported = try await isolated.settle(milliseconds: 25)
-    try check(try requireString(unsupported, "reason", "isolated") == "timer_only", "Expected timer_only")
+    try check(try requireField(unsupported, "reason", as: String.self, "isolated") == "timer_only", "Expected timer_only")
     try check(
-      try requireInt64(unsupported, "elapsedMs", "isolated") >= 25,
+      try requireField(unsupported, "elapsedMs", as: Int64.self, "isolated") >= 25,
       "timer_only settle finished too early")
 
     let longSettle = Task { @MainActor in
@@ -498,7 +497,7 @@ private func requireInt64(_ object: Object, _ key: String, _ context: String = "
     longSettle.cancel()
     do {
       try await longSettle.value
-      throw TestFailure(message: "A long settle must stay pending until cancelled")
+      throw TestFailure("A long settle must stay pending until cancelled")
     } catch is CancellationError {}
 
     // Leave room for the main actor to deliver the signal on a busy CI runner.
@@ -509,13 +508,13 @@ private func requireInt64(_ object: Object, _ key: String, _ context: String = "
     }
     let extended = try await wake.settle(milliseconds: quietMs)
     try await change.value
-    try check(try requireString(extended, "reason", "extended") == "quiet", "Expected quiet settle")
+    try check(try requireField(extended, "reason", as: String.self, "extended") == "quiet", "Expected quiet settle")
     guard let delivered = wake.lastAXChange else {
-      throw TestFailure(message: "Missing AX change timestamp")
+      throw TestFailure("Missing AX change timestamp")
     }
     try check(clock.now >= delivered + .milliseconds(quietMs), "Quiet window returned too early")
     try check(
-      try requireInt64(extended, "elapsedMs", "extended") > quietMs,
+      try requireField(extended, "elapsedMs", as: Int64.self, "extended") > quietMs,
       "Elapsed quiet time did not exceed quiet window")
 
     let noise = Task { @MainActor in
@@ -525,11 +524,11 @@ private func requireInt64(_ object: Object, _ key: String, _ context: String = "
       }
     }
     defer { noise.cancel() }
-    let capped = try await wake.settle(milliseconds: 80)
+    let capped = try await wake.settle(milliseconds: 200)
     noise.cancel()
-    try check(try requireString(capped, "reason", "capped") == "deadline", "Expected deadline settle")
-    let elapsed = try requireInt64(capped, "elapsedMs", "capped")
-    try check(elapsed >= 160 && elapsed < 1000, "Unexpected capped elapsedMs: \(elapsed)")
+    try check(try requireField(capped, "reason", as: String.self, "capped") == "deadline", "Expected deadline settle")
+    let elapsed = try requireField(capped, "elapsedMs", as: Int64.self, "capped")
+    try check(elapsed >= 400 && elapsed < 2500, "Unexpected capped elapsedMs: \(elapsed)")
 
     for cancel in [true, false] {
       let pending = AXWake()
@@ -540,7 +539,7 @@ private func requireInt64(_ object: Object, _ key: String, _ context: String = "
       if cancel { waiting.cancel() } else { pending.invalidate() }
       do {
         try await waiting.value
-        throw TestFailure(message: "Wait was not cancelled")
+        throw TestFailure("Wait was not cancelled")
       } catch is CancellationError {}
       pending.invalidate()
       pending.invalidate()
@@ -548,7 +547,127 @@ private func requireInt64(_ object: Object, _ key: String, _ context: String = "
       try check(pending.revision == 0, "Invalidated AXWake bumped revision")
     }
     try await checkAXObserverTeardown()
+    try await checkObserverFailureModes()
     try await checkDuplicateWait()
+    try await checkDuplicateQueueId()
     print("Passed AX wake, coalescing, fallback, quiet window, deadline, cancellation and teardown")
+  }
+
+  @MainActor private static func checkDuplicateQueueId() async throws {
+    let queue = RPCQueue()
+    let gate = AXWake()
+    defer { gate.invalidate() }
+    var firstStarted = false
+    var duplicateRan = false
+    var reuseRan = false
+
+    await withCheckedContinuation { (started: CheckedContinuation<Void, Never>) in
+      let accepted = queue.enqueue(id: "dup-1", request: RPCRequest("observe")) {
+        firstStarted = true
+        started.resume()
+        try? await gate.wait(after: gate.revision, until: .now + .seconds(5))
+      }
+      if !accepted { started.resume() }
+    }
+    try check(firstStarted, "Initial enqueue did not start")
+    let duplicateAccepted = queue.enqueue(id: "dup-1", request: RPCRequest("observe")) {
+      duplicateRan = true
+    }
+    try check(!duplicateAccepted, "RPCQueue.enqueue accepted a duplicate pending id")
+    gate.signal()
+    await queue.drain()
+    try check(!duplicateRan, "Rejected duplicate enqueue closure ran")
+
+    let reused = queue.enqueue(id: "dup-1", request: RPCRequest("observe")) {
+      reuseRan = true
+    }
+    try check(reused, "RPCQueue.enqueue rejected id after previous task finished")
+    await queue.drain()
+    try check(reuseRan, "Reused id closure did not run")
+  }
+
+  @MainActor private static func checkObserverFailureModes() async throws {
+    let goodPid = getpid()
+    let goodEl = AXUIElementCreateApplication(goodPid)
+
+    // 1. AXObserverAddNotification .cannotComplete marks only that PID unavailable for the pass.
+    let badPid: pid_t = 999_991
+    let badEl = AXUIElementCreateApplication(badPid)
+    OfflineObserver.byPid.withLockUnchecked { $0.removeAll() }
+    OfflineObserver.cannotCompletePids.withLock { $0 = [badPid] }
+    defer {
+      OfflineObserver.cannotCompletePids.withLock { $0.removeAll() }
+      OfflineObserver.byPid.withLockUnchecked { $0.removeAll() }
+    }
+    do {
+      let wake = AXWake()
+      defer { wake.invalidate() }
+      let watches =
+        AXWatch.on(badPid, badEl, ["cc-1", "cc-2"]) + AXWatch.on(goodPid, goodEl, ["ok-1"])
+      let added = wake.setWatches(watches)
+      try check(added, "Expected good PID watch to succeed despite another PID returning .cannotComplete")
+      try check(wake.hasInstalledWatches, "Expected good PID watch to remain installed")
+      let badObserver = OfflineObserver.byPid.withLockUnchecked { $0[badPid] }
+      let goodObserver = OfflineObserver.byPid.withLockUnchecked { $0[goodPid] }
+      try check(
+        badObserver?.calls == 1,
+        "Expected .cannotComplete to stop further registrations for badPid, got \(badObserver?.calls ?? 0)")
+      try check(
+        goodObserver?.calls == 1,
+        "Expected goodPid to register once, got \(goodObserver?.calls ?? 0)")
+    }
+
+    // 2. AXObserverCreate failure marks only that PID unavailable and does not retry it in the same pass.
+    let failPid: pid_t = 999_992
+    let failEl = AXUIElementCreateApplication(failPid)
+    OfflineObserver.createFailurePids.withLock { $0 = [failPid] }
+    OfflineObserver.createCalls.withLock { $0.removeAll() }
+    defer {
+      OfflineObserver.createFailurePids.withLock { $0.removeAll() }
+      OfflineObserver.createCalls.withLock { $0.removeAll() }
+    }
+    do {
+      let wake = AXWake()
+      defer { wake.invalidate() }
+      let onlyBad = wake.setWatches(AXWatch.on(failPid, failEl, ["f1", "f2"]))
+      try check(!onlyBad && !wake.hasInstalledWatches, "Failed AXObserverCreate must not install watches")
+      let attempts = OfflineObserver.createCalls.withLock { $0[failPid] ?? 0 }
+      try check(
+        attempts == 1,
+        "Expected single AXObserverCreate attempt per unavailable PID in pass, got \(attempts)")
+      let mixed = wake.setWatches(
+        AXWatch.on(failPid, failEl, ["f1", "f2"]) + AXWatch.on(goodPid, goodEl, ["ok-2"]))
+      try check(mixed && wake.hasInstalledWatches, "AXObserverCreate failure blocked unrelated PID")
+    }
+
+    // 3. Dead-PID teardown must skip AXObserverRemoveNotification while still invalidating the run loop source.
+    let shortLived = Process()
+    shortLived.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+    let exited = DispatchGroup()
+    shortLived.terminationHandler = { _ in exited.leave() }
+    exited.enter()
+    try shortLived.run()
+    try check(exited.wait(timeout: .now() + .seconds(5)) == .success, "Short-lived /usr/bin/true did not exit")
+    let deadPid = shortLived.processIdentifier
+    try check(
+      kill(deadPid, 0) == -1 && errno == ESRCH,
+      "Expected dead PID \(deadPid) to report ESRCH")
+    OfflineObserver.byPid.withLockUnchecked { $0.removeAll() }
+    let deadEl = AXUIElementCreateApplication(deadPid)
+    let deadWake = AXWake()
+    try check(
+      deadWake.setWatches(AXWatch.on(deadPid, deadEl, ["dead-note"])),
+      "Expected stub observer to accept dead PID watch")
+    guard let deadObserver = OfflineObserver.byPid.withLockUnchecked({ $0[deadPid] }) else {
+      throw TestFailure("Missing observer for dead PID")
+    }
+    deadWake.invalidate()
+    try check(
+      deadObserver.removed.isEmpty,
+      "Dead-PID teardown called AXObserverRemoveNotification: \(deadObserver.removed)")
+    try check(
+      !CFRunLoopSourceIsValid(deadObserver.source),
+      "Dead-PID teardown left run loop source valid")
+    try check(!deadWake.hasInstalledWatches, "Dead-PID teardown left watches installed")
   }
 }
