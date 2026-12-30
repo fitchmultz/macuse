@@ -21,11 +21,14 @@ function readExpectedNpmVersion(pkgPath) {
 function verifyNpmVersion(pkgPath) {
   const expected = readExpectedNpmVersion(pkgPath);
   const actual = spawnSync("npm", ["--version"], { encoding: "utf8", timeout: 15_000 });
-  if (actual.error !== undefined || actual.status !== 0) {
+  if (actual.error !== undefined) {
+    throw new Error(`Failed to query npm version: ${actual.error.message}`, {
+      cause: actual.error,
+    });
+  }
+  if (actual.status !== 0) {
     const stderr = actual.stderr.trim();
-    const detail =
-      actual.error?.message ??
-      (stderr !== "" ? stderr : String(actual.signal ?? actual.status ?? "unknown"));
+    const detail = stderr !== "" ? stderr : String(actual.signal ?? actual.status ?? "unknown");
     throw new Error(`Failed to query npm version: ${detail}`);
   }
   const version = actual.stdout.trim();

@@ -1412,6 +1412,15 @@ nodeTest(
       assert.match(interrupted.stderr, new RegExp(`first: interrupted \\(${signal}\\)`));
       assert.doesNotMatch(interrupted.stdout, /=== later ===/);
     }
+
+    const missingTool = spawnSync(process.execPath, ["tools/check-compat.mjs", "workflows"], {
+      cwd: workspace,
+      env: { PATH: "" },
+      encoding: "utf8",
+    });
+    assert.notEqual(missingTool.status, 0);
+    assert.match(missingTool.stderr, /Missing or failing required tool shellcheck:.*ENOENT/);
+    assert.doesNotMatch(missingTool.stderr, /TypeError/);
   },
 );
 
@@ -1451,5 +1460,14 @@ nodeTest(
         assert.match(stale.stderr, /package-lock\.json is stale/);
       },
     );
+
+    const missingNpm = spawnSync(process.execPath, [scriptPath], {
+      cwd: workspace,
+      env: { PATH: "" },
+      encoding: "utf8",
+    });
+    assert.notEqual(missingNpm.status, 0);
+    assert.match(missingNpm.stderr, /Failed to query npm version:.*ENOENT/);
+    assert.doesNotMatch(missingNpm.stderr, /TypeError/);
   },
 );

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
-import { isDeepStrictEqual } from "node:util";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -453,46 +452,6 @@ async function startActuatorFixture(options = {}) {
       process.stderr.write(`Fixture cleanup failed: ${String(cleanupError)}\n`);
     });
     throw error;
-  }
-}
-
-/**
- * Runtime strict equality check without narrowing type predicates.
- * @template T
- * @param {T} actual
- * @param {T} expected
- * @param {string} [message]
- * @returns {void}
- */
-export function expectSame(actual, expected, message) {
-  if (!Object.is(actual, expected)) {
-    throw new assert.AssertionError({
-      actual,
-      expected,
-      operator: "strictEqual",
-      stackStartFn: expectSame,
-      ...(message === undefined ? {} : { message }),
-    });
-  }
-}
-
-/**
- * Runtime deep strict equality check without narrowing type predicates.
- * @template T
- * @param {T} actual
- * @param {T} expected
- * @param {string} [message]
- * @returns {void}
- */
-export function expectDeepSame(actual, expected, message) {
-  if (!isDeepStrictEqual(actual, expected)) {
-    throw new assert.AssertionError({
-      actual,
-      expected,
-      operator: "deepStrictEqual",
-      stackStartFn: expectDeepSame,
-      ...(message === undefined ? {} : { message }),
-    });
   }
 }
 

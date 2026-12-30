@@ -7,14 +7,13 @@ import { validationSession, withCleanup, withSignals } from "./macuse-utils.mjs"
 import { NativeClient } from "../lib/native-client.mjs";
 import {
   checked,
-  expectDeepSame,
-  expectSame,
   records,
   startStatusItemFixture,
   startTwoWindowFixture,
   stopFixture,
   waitState,
 } from "./actuator-fixture.mjs";
+import { expectDeepEqual, expectSame } from "./validate-assert.mjs";
 import {
   validateOpenMenuSurface,
   validatePopoverSurface,
@@ -167,7 +166,7 @@ async function orderedActions(session, { target }, fixture) {
     }
     const after = await fixture.readState();
     expectSame(after.windowB.agentInputValue, value);
-    expectDeepSame(after.windowA, before.windowA);
+    expectDeepEqual(after.windowA, before.windowA);
     assert.equal(after.windowB.isKey, false);
     return steps;
   };
@@ -226,7 +225,7 @@ async function inactiveTab(session, pinned, fixture) {
   assert.equal(waited.observation.window.windowId, pinned.target.windowId);
   // Repeat the write/wait/read and stop-on-miss checks with B's original window ID.
   await orderedActions(session, pinned, fixture);
-  expectDeepSame((await fixture.readState()).windowA, grouped.windowA);
+  expectDeepEqual((await fixture.readState()).windowA, grouped.windowA);
 }
 /** @param {Awaited<ReturnType<typeof checked>>} observation */
 function diffOf({ diff }) {
@@ -424,7 +423,7 @@ async function refusals(pinned, fixture) {
     assert.equal(meta.outcome, "not_dispatched");
     assert.equal(meta.completedCount, 0);
     assert.equal(records(meta.steps)[0]?.focusChanged, false);
-    expectDeepSame(await fixture.readState(), before);
+    expectDeepEqual(await fixture.readState(), before);
   }
 }
 /** @param {Awaited<ReturnType<MacuseSession["callTool"]>>} result @param {string} code */
@@ -468,7 +467,7 @@ async function namedRows(session, { target, observe }, fixture) {
       [3, ["Group B", "Pin"]],
     ],
   );
-  expectDeepSame((await fixture.readState()).windowB.outlinePinnedTitles, ["Item A2"]);
+  expectDeepEqual((await fixture.readState()).windowB.outlinePinnedTitles, ["Item A2"]);
   // A window-wide wait would still see three other Pin buttons.
   const absent = await checked(session, "macuse_wait", {
     ...target,
@@ -500,7 +499,7 @@ async function namedRows(session, { target, observe }, fixture) {
   const [selection, page] = records(selected.steps);
   assert.equal(selection?.selectedCount, 1);
   assert.equal(page?.rowCount, 12);
-  expectDeepSame((await fixture.readState()).windowB.outlineSelectedTitles, ["Item B7"]);
+  expectDeepEqual((await fixture.readState()).windowB.outlineSelectedTitles, ["Item B7"]);
   const rows = records(page.rows);
   assert.equal(rows.length, 1);
   const [row] = rows;
@@ -512,10 +511,10 @@ async function namedRows(session, { target, observe }, fixture) {
   });
   assert.equal(indexed.focusChanged, false);
   const after = await fixture.readState();
-  expectDeepSame(after.windowB.outlineSelectedTitles, [last]);
-  expectDeepSame(after.windowB.outlineVisibleTitles, viewport);
+  expectDeepEqual(after.windowB.outlineSelectedTitles, [last]);
+  expectDeepEqual(after.windowB.outlineVisibleTitles, viewport);
   assert.equal(after.windowB.isKey, false);
-  expectDeepSame(after.windowA, before.windowA);
+  expectDeepEqual(after.windowA, before.windowA);
 
   // Neither partial selection nor falling back to the right label at the wrong index is safe.
   for (const [code, rowRefs] of /** @type {const} */ ([
@@ -528,7 +527,7 @@ async function namedRows(session, { target, observe }, fixture) {
     });
     assertRefused(result, code);
     assert.equal(result.details.macuse.dispatched, false);
-    expectDeepSame(await fixture.readState(), after);
+    expectDeepEqual(await fixture.readState(), after);
   }
 }
 /** @param {MacuseSession} session @param {Pinned} pinned @param {Fixture} fixture */
@@ -687,7 +686,7 @@ async function checkOcrDrag(session, fixture, windowA) {
   });
   assertRefused(ambiguous, "ambiguous_target");
   assert.equal(ambiguous.details.macuse.dispatched, false);
-  expectDeepSame((await fixture.readState()).windowA, before);
+  expectDeepEqual((await fixture.readState()).windowA, before);
   const result = await checked(session, "macuse_act", {
     ...input,
     actions: [
@@ -746,7 +745,7 @@ async function checkOcrActions(session, fixture, pinned) {
       );
       assert.equal(after.windowB.isKey, false);
       await checkOcrDrag(session, fixture, pinned.windowA);
-      expectDeepSame((await foreground.readState()).windowA, before.windowA);
+      expectDeepEqual((await foreground.readState()).windowA, before.windowA);
     },
     () => stopFixture(foreground),
   );

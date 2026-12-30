@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { isObject } from "../lib/guards.mjs";
-import { checked, expectDeepSame, expectSame, records, waitState } from "./actuator-fixture.mjs";
+import { checked, records, waitState } from "./actuator-fixture.mjs";
+import { expectDeepEqual, expectSame } from "./validate-assert.mjs";
 
 /** @typedef {ReturnType<typeof import("./macuse-utils.mjs").validationSession>} MacuseSession */
 /** @typedef {Awaited<ReturnType<typeof import("./actuator-fixture.mjs").startTwoWindowFixture>>} Fixture */
@@ -33,14 +34,14 @@ function checkSheetFocus(live, steps) {
       }
     }
     if (result.focusChanged === false) {
-      expectDeepSame(result.focusAfter, result.focusBefore);
+      expectDeepEqual(result.focusAfter, result.focusBefore);
     }
     if (live.focusChanged === false) {
       assert.equal(result.focusChanged, false);
       assert.deepEqual(result.focusBefore, live.focusBefore);
     }
   }
-  expectDeepSame(live.focusBefore, steps[0]?.focusBefore);
+  expectDeepEqual(live.focusBefore, steps[0]?.focusBefore);
   // The sheet may finish closing between the last step and the post-action observation.
   return [...steps.flatMap((step) => [step.focusBefore, step.focusAfter]), live.focusAfter].filter(
     isObject,

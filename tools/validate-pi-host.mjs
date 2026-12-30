@@ -6,9 +6,9 @@ import { cp, mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { isDeepStrictEqual } from "node:util";
 import { crc32, deflateSync, zstdDecompressSync } from "node:zlib";
 import { withCleanup } from "./macuse-utils.mjs";
+import { expectDeepEqual, expectSame } from "./validate-assert.mjs";
 import { primaryTools, recordingTools } from "../lib/tools.mjs";
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
@@ -34,38 +34,6 @@ const isRecord = (value) => typeof value === "object" && value !== null && !Arra
 const isUnknownArray = (value) => Array.isArray(value);
 /** @param {ContentBlock} block @returns {block is Extract<ContentBlock, {type: "image"}>} */
 const isImageBlock = (block) => block.type === "image";
-
-/**
- * @template T
- * @param {T} actual
- * @param {T} expected
- */
-function expectSame(actual, expected) {
-  if (!Object.is(actual, expected)) {
-    throw new assert.AssertionError({
-      actual,
-      expected,
-      operator: "strictEqual",
-      stackStartFn: expectSame,
-    });
-  }
-}
-
-/**
- * @template T
- * @param {T} actual
- * @param {T} expected
- */
-function expectDeepSame(actual, expected) {
-  if (!isDeepStrictEqual(actual, expected)) {
-    throw new assert.AssertionError({
-      actual,
-      expected,
-      operator: "deepStrictEqual",
-      stackStartFn: expectDeepSame,
-    });
-  }
-}
 
 /**
  * A minimal base64 PNG fixture.
@@ -639,7 +607,7 @@ try {
     );
     const signed = { ...signature, ...identity };
     const grouped = await send(adapter, current, auth, [...history, signed]);
-    expectDeepSame(itemBlocks(callOutputItem(grouped)), [
+    expectDeepEqual(itemBlocks(callOutputItem(grouped)), [
       { type: "input_text", text: "Controlled synthetic image\nObservation footer" },
       outputImage,
     ]);
@@ -652,7 +620,7 @@ try {
       },
     };
     const replay = await send(adapter, current, auth, [...history, ordered]);
-    expectDeepSame(itemBlocks(callOutputItem(replay)), itemBlocks(output));
+    expectDeepEqual(itemBlocks(callOutputItem(replay)), itemBlocks(output));
     const redactedItem = callOutputItem(payload, "call_redacted");
     const redactedImage = itemBlocks(redactedItem).find((part) => part.type === "input_image");
     if (redactedImage === undefined) {

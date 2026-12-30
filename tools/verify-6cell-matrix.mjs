@@ -8,6 +8,7 @@ import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { isObject } from "../lib/guards.mjs";
+import { expectSame } from "./validate-assert.mjs";
 
 if (process.platform !== "darwin" || process.arch !== "arm64") {
   throw new Error("verify-6cell-matrix requires Apple Silicon macOS (darwin/arm64).");
@@ -182,14 +183,7 @@ function identity(root, official, env) {
     // This switch is Fitch-only. Upstream 1.12 rejects it before loading extensions.
     assert.notEqual(info.status, 0);
     assert.match(info.stderr, /Unknown option: --build-info/u);
-    const actualVersion = node([cli, "--version"], env);
-    if (!Object.is(actualVersion, expectedVersion)) {
-      throw new assert.AssertionError({
-        actual: actualVersion,
-        expected: expectedVersion,
-        operator: "strictEqual",
-      });
-    }
+    expectSame(node([cli, "--version"], env), expectedVersion);
     return info.stderr.trim();
   }
   assert.equal(info.status, 0, info.stderr);

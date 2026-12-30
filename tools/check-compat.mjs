@@ -10,11 +10,14 @@ const workflowPattern = /^\.github\/workflows\/.*\.ya?ml$/u;
 /** @param {string} command @param {string[]} args @param {string} label */
 function requireTool(command, args, label) {
   const result = spawnSync(command, args, { encoding: "utf8", timeout: 15_000 });
-  if (result.error !== undefined || result.status !== 0) {
+  if (result.error !== undefined) {
+    throw new Error(`Missing or failing required tool ${label}: ${result.error.message}`, {
+      cause: result.error,
+    });
+  }
+  if (result.status !== 0) {
     const stderr = result.stderr.trim();
-    const detail =
-      result.error?.message ??
-      (stderr !== "" ? stderr : String(result.signal ?? result.status ?? "unknown"));
+    const detail = stderr !== "" ? stderr : String(result.signal ?? result.status ?? "unknown");
     throw new Error(`Missing or failing required tool ${label}: ${detail}`);
   }
 }

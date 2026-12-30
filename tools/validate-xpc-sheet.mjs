@@ -6,9 +6,10 @@ import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { isDeepStrictEqual, promisify } from "node:util";
+import { promisify } from "node:util";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { MacuseSession } from "../lib/macuse-session.mjs";
+import { expectDeepEqual, expectSame } from "./validate-assert.mjs";
 
 const exec = promisify(execFile);
 const root = resolve(import.meta.dirname, "..");
@@ -18,42 +19,6 @@ const execTimeoutMs = 60_000;
 /** @typedef {{ pid: number, windowId: number, parentWindowId: number }} Sheet */
 /** @typedef {ReturnType<typeof validationSession>} ValidationSession */
 /** @typedef {(action: Record<string, unknown>) => ReturnType<MacuseSession["callTool"]>} Act */
-
-/**
- * @template T
- * @param {T} actual
- * @param {T} expected
- * @param {string} [message]
- */
-function expectSame(actual, expected, message) {
-  if (!Object.is(actual, expected)) {
-    throw new assert.AssertionError({
-      actual,
-      expected,
-      operator: "strictEqual",
-      stackStartFn: expectSame,
-      ...(message === undefined ? {} : { message }),
-    });
-  }
-}
-
-/**
- * @template T
- * @param {T} actual
- * @param {T} expected
- * @param {string} [message]
- */
-function expectDeepSame(actual, expected, message) {
-  if (!isDeepStrictEqual(actual, expected)) {
-    throw new assert.AssertionError({
-      actual,
-      expected,
-      operator: "deepStrictEqual",
-      stackStartFn: expectDeepSame,
-      ...(message === undefined ? {} : { message }),
-    });
-  }
-}
 
 /** @param {string} raw */
 function record(raw) {
@@ -334,7 +299,7 @@ async function validateSheet(session, sheet, probe, focus, signal) {
   const after = records((await inspect(probe, signal, pid, windowId)).windows).filter(
     ({ id }) => id === parentWindowId || id === windowId,
   );
-  expectDeepSame(after, stack, "Fixture windows changed level or order before Cancel.");
+  expectDeepEqual(after, stack, "Fixture windows changed level or order before Cancel.");
   await cancelSheet(act, controls.cancel.ref, windowId);
 }
 
@@ -405,7 +370,7 @@ await withSignals(async ({ signal }) => {
               await child.stop();
             },
           );
-          expectDeepSame(await inspect(probe, signal), focus);
+          expectDeepEqual(await inspect(probe, signal), focus);
           console.log("PASS focus: frontmost app and key window unchanged; fixture stayed behind");
         },
         () => owner.stop(),

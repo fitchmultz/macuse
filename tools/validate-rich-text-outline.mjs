@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { isObject } from "../lib/guards.mjs";
-import { checked, expectDeepSame, expectSame, records, waitState } from "./actuator-fixture.mjs";
+import { checked, records, waitState } from "./actuator-fixture.mjs";
+import { expectDeepEqual, expectSame } from "./validate-assert.mjs";
 
 /** @typedef {ReturnType<typeof import("./macuse-utils.mjs").validationSession>} MacuseSession */
 /** @typedef {Awaited<ReturnType<typeof import("./actuator-fixture.mjs").startTwoWindowFixture>>} Fixture */
@@ -109,7 +110,7 @@ async function validateCheckbox(session, { target }, fixture) {
     assert.equal(step.verified, true);
   }
   const after = await waitState(fixture, (s) => s.windowB.checkboxState);
-  expectDeepSame(after.windowA, before.windowA);
+  expectDeepEqual(after.windowA, before.windowA);
 }
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
@@ -143,7 +144,7 @@ async function validateTextOccurrences(session, { target }, fixture) {
   assert.equal(edit?.verified, true);
   assert.equal(slice?.text, newText);
   const after = await waitState(fixture, (s) => s.windowB.richTextValue === prefix + newText);
-  expectDeepSame(after.windowA, before.windowA);
+  expectDeepEqual(after.windowA, before.windowA);
 }
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
@@ -175,7 +176,7 @@ async function validatePlainField(session, pinned, fixture) {
     assert.equal(edit.verified, true);
     assert.equal(edit.focusChanged, false);
     const current = await waitState(fixture, (s) => s.windowB.agentInputValue === text);
-    expectDeepSame(current.windowA, before.windowA);
+    expectDeepEqual(current.windowA, before.windowA);
     length = text.length;
   }
 }
@@ -264,7 +265,7 @@ export async function validateRowQueries(session, target, fixture) {
       [[1, [cell]]],
     );
   }
-  expectDeepSame((await fixture.readState()).windowB.outlineSelectedTitles, ["Item A1"]);
+  expectDeepEqual((await fixture.readState()).windowB.outlineSelectedTitles, ["Item A1"]);
 }
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
