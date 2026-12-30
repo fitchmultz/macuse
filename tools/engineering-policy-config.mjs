@@ -714,6 +714,11 @@ function checkCiJob(job, jobName, phase) {
   if (job.strategy !== undefined || job["continue-on-error"] !== undefined) {
     throw new Error(`CI ${jobName} job may not skip or ignore failure`);
   }
+  same(
+    `CI ${jobName} required check name`,
+    job.name,
+    phase === "native" ? "Native and Pi hosts (macOS)" : "Offline contracts (Linux)",
+  );
   same(`CI ${jobName} dependencies`, job.needs, phase === "native" ? "scope" : undefined);
   same(
     `CI ${jobName} condition`,
@@ -846,6 +851,11 @@ function checkCi() {
   same("Pi compatibility gate", pi.jobs.compatibility, {
     needs: "scope",
     if: "${{ !cancelled() }}",
+    concurrency: {
+      group:
+        "pi-compatibility-checks-${{ github.event_name == 'push' && github.ref || github.run_id }}-${{ needs.scope.result == 'success' && needs.scope.outputs.docs-only == 'true' && 'docs' || 'runtime' }}",
+      "cancel-in-progress": true,
+    },
     uses: `${firstPartyWorkflowPrefix}pi-compatibility.yml@main`,
     with: {
       "docs-only":

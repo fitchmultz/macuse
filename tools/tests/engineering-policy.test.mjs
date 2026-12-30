@@ -1262,8 +1262,15 @@ nodeTest(
       withTextEdit(
         workspace,
         ".github/workflows/pi-compatibility.yml",
-        "needs.scope.outputs.docs-only == 'true'",
-        "true",
+        "docs-only: ${{ needs.scope.result == 'success' && needs.scope.outputs.docs-only == 'true' }}",
+        "docs-only: true",
+        () => assertPolicyFails(workspace, /Pi compatibility gate: policy mismatch/),
+      );
+      withTextEdit(
+        workspace,
+        ".github/workflows/pi-compatibility.yml",
+        " && 'docs' || 'runtime'",
+        "",
         () => assertPolicyFails(workspace, /Pi compatibility gate: policy mismatch/),
       );
       withTextEdit(

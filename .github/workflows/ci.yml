@@ -8,8 +8,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # A docs-only push must not cancel a previous push's native tests.
-  group: ci-${{ github.event_name == 'push' && github.sha || github.ref }}
+  # Coalesce main pushes per lane below so a docs-only push cannot replace a native run.
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -18,6 +18,9 @@ permissions:
 jobs:
   contracts:
     name: Offline contracts (Linux)
+    concurrency:
+      group: ci-contracts-${{ github.event_name == 'push' && github.ref || github.run_id }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
@@ -27,7 +30,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26"
-          check-latest: true
           cache: npm
       - name: Use the reviewed npm resolver
         working-directory: ${{ runner.temp }}
@@ -119,6 +121,9 @@ jobs:
     name: Native and Pi hosts (macOS)
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.docs-only != 'true') }}
+    concurrency:
+      group: ci-native-hosts-${{ github.event_name == 'push' && github.ref || github.run_id }}
+      cancel-in-progress: true
     runs-on: macos-latest
     timeout-minutes: 12
     steps:
@@ -128,7 +133,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26"
-          check-latest: true
           cache: npm
       - name: Report Xcode and Swift toolchain versions
         run: |
