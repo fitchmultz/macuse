@@ -167,7 +167,6 @@ const compactTargets = (result: Record<string, unknown>): Record<string, unknown
     "snapshotId",
     "tabsOnly",
     "filtered",
-    "browserFiltered",
     "truncated",
     "restarted",
     "type",
@@ -864,9 +863,6 @@ const registerCommands = (pi: ExtensionAPI, runtime: MacuseRuntime, locality: Lo
     handler: async (_args, ctx) => {
       try {
         await runtime.stop();
-        locality.runtimeId = randomUUID();
-        locality.branch.liveSnapshots.clear();
-        locality.branch.observedTargets = createRuntimeTargets("restarted");
         if (ctx.hasUI) {
           ctx.ui.notify("Pi is disconnected from Macuse Helper. It reconnects as needed.", "info");
         }
@@ -877,6 +873,10 @@ const registerCommands = (pi: ExtensionAPI, runtime: MacuseRuntime, locality: Lo
             "error",
           );
         }
+      } finally {
+        locality.runtimeId = randomUUID();
+        locality.branch.liveSnapshots.clear();
+        locality.branch.observedTargets = createRuntimeTargets("restarted");
       }
     },
   });

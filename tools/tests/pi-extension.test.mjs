@@ -4441,7 +4441,6 @@ nodeTest(
       async (/** @type {string} */ tool, /** @type {unknown} */ input) => {
         if (tool === "macuse_list") {
           return mockSessionResult(tool, {
-            browserFiltered: true,
             browsers: [{ browserId: "b1", tabs: [{ tabId: "t1" }] }],
             windows: [
               { windowId: 7, pid: 100, browser: { tabs: [{ index: 1 }], truncated: false } },
@@ -4501,8 +4500,7 @@ nodeTest(
       return { res, marker };
     };
 
-    const listed = await execAndRecord("list-1", "macuse_list", { includeBrowserTabs: true });
-    assert.equal(pick(listed.marker.data, "browserFiltered"), true);
+    await execAndRecord("list-1", "macuse_list", { includeBrowserTabs: true });
     await execAndRecord("obs-7", "macuse_observe", { windowId: 7 });
     await execAndRecord("read-linked", "macuse_act", {
       browserId: "b1",
@@ -4592,24 +4590,28 @@ nodeTest(
 );
 
 nodeTest(
-  "/macuse-stop and /macuse-reset notify sanitized errors without mutating locality on failure",
+  "/macuse-stop invalidates locality on teardown rejection while /macuse-reset preserves locality on failure",
   mac,
   async (t) => {
     const f = extensionFixture();
     t.after(async () => {
       await f.handlers.get("session_shutdown")?.();
     });
+    const list = f.tools.get("macuse_list");
     const observe = f.tools.get("macuse_observe");
     const act = f.tools.get("macuse_act");
     const stopCmd = f.commands.get("macuse-stop");
     const resetCmd = f.commands.get("macuse-reset");
-    assert.ok(observe && act && stopCmd && resetCmd);
+    assert.ok(list && observe && act && stopCmd && resetCmd);
 
-    t.mock.method(MacuseSession.prototype, "callTool", async (/** @type {string} */ tool) =>
-      mockSessionResult(
-        tool,
-        tool === "macuse_observe" ? { window: { windowId: 7 }, snapshotId: "s1" } : {},
-      ),
+    const callTool = t.mock.method(
+      MacuseSession.prototype,
+      "callTool",
+      async (/** @type {string} */ tool) =>
+        mockSessionResult(
+          tool,
+          tool === "macuse_observe" ? { window: { windowId: 7 }, snapshotId: "s1" } : {},
+        ),
     );
     const ctx = { cwd: process.cwd() };
     const observed = await observe.execute("obs-1", { windowId: 7 }, undefined, undefined, ctx);
@@ -4647,24 +4649,47 @@ nodeTest(
       },
     };
 
+    // Failed /macuse-reset notifies without mutating locality or appending a reset entry.
     await resetCmd.handler("", uiCtx);
     assert.deepEqual(notices.at(-1), { message: "reset transport broke", level: "error" });
     assert.equal(f.entries.length, entriesBefore, "failed reset must not append locality entry");
-
-    await stopCmd.handler("", uiCtx);
-    assert.deepEqual(notices.at(-1), { message: "stop transport broke", level: "error" });
-
-    // Locality snapshot s1 must still be valid because neither reset nor stop succeeded.
-    const stillValid = await act.execute(
-      "use-s1",
+    const stillValidAfterReset = await act.execute(
+      "use-s1-after-failed-reset",
       { windowId: 7, snapshotId: "s1", action: { type: "press", ref: "e1" } },
       undefined,
       undefined,
       ctx,
     );
-    assert.equal(stillValid.isError, false);
+    assert.equal(stillValidAfterReset.isError, false);
+
+    // Failed /macuse-stop notifies sanitized error AND invalidates locality because the old session is gone.
+    await stopCmd.handler("", uiCtx);
+    assert.deepEqual(notices.at(-1), { message: "stop transport broke", level: "error" });
+    const callsBeforeStale = callTool.mock.callCount();
+    const staleSnapshot = await act.execute(
+      "use-s1-after-failed-stop",
+      { windowId: 7, snapshotId: "s1", action: { type: "press", ref: "e1" } },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assertNotDispatchedRefusal(staleSnapshot, "stale_snapshot");
+    const staleWindow = await act.execute(
+      "use-win7-after-failed-stop",
+      { windowId: 7, action: { type: "click", x: 1, y: 1 } },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assertNotDispatchedRefusal(staleWindow, "stale_snapshot");
+    assert.equal(
+      callTool.mock.callCount(),
+      callsBeforeStale,
+      "stale handles after failed /macuse-stop must be refused before callTool",
+    );
 
     // Headless failures must also be caught cleanly without throwing.
+    await list.execute("reopen-headless", { includeWindows: false }, undefined, undefined, ctx);
     await resetCmd.handler("", { hasUI: false, ui: {} });
     await stopCmd.handler("", { hasUI: false, ui: {} });
 
