@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -155,13 +155,13 @@ nodeTest("invalid options and throwing getters preserve their pre-dispatch cause
   for (const method of ["list", "ping"]) {
     await assert.rejects(client.call(method, params), {
       name: "NativeRpcError",
-      details: { outcome: "not_dispatched" },
+      details: { outcome: "not_dispatched", dispatched: false },
       cause: failure,
     });
   }
   await assert.rejects(client.call("ping", {}, { timeoutMs: -1 }), (error) => {
     assert.ok(error instanceof NativeRpcError && error.cause instanceof RangeError);
-    assert.deepEqual(error.details, { outcome: "not_dispatched" });
+    assert.deepEqual(error.details, { outcome: "not_dispatched", dispatched: false });
     return true;
   });
 });
@@ -179,7 +179,9 @@ for (const restart of [false, true]) {
         gate.resolve();
         return client.stop();
       });
-      const call = assert.rejects(client.call("list"), { details: { outcome: "not_dispatched" } });
+      const call = assert.rejects(client.call("list"), {
+        details: { outcome: "not_dispatched", dispatched: false },
+      });
       await nextTurn();
       delete sessions.bundleGate;
       const opened = sessions.opened;
@@ -423,7 +425,7 @@ nodeTest("parallel cold reads share startup even when the first caller aborts", 
   });
   const controller = new AbortController();
   const cancelled = assert.rejects(client.call("list", {}, { signal: controller.signal }), {
-    details: { outcome: "not_dispatched" },
+    details: { outcome: "not_dispatched", dispatched: false },
   });
   const list = client.call("list", { includeWindows: false });
   const observe = client.call("observe", { windowId: 7 });
@@ -494,7 +496,7 @@ nodeTest("aborting before the write leaves concurrent reads on the same helper",
   const opened = sessions.opened;
   const controller = new AbortController();
   const cancelled = assert.rejects(client.call("list", {}, { signal: controller.signal }), {
-    details: { outcome: "not_dispatched" },
+    details: { outcome: "not_dispatched", dispatched: false },
   });
   const other = client.call("observe", { windowId: 7 });
   controller.abort();
@@ -578,9 +580,10 @@ nodeTest(
     await listeningDaemon(t);
     await using client = await sharedClient();
     const launches = launchHelperSession.mock.callCount();
-    t.mock.timers.enable({ apis: ["Date"] });
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
     const kill = t.mock.method(process, "kill", () => {
-      t.mock.timers.tick(3_000);
+      now += 3_000;
       return true;
     });
     terminateHelperPid.mock.mockImplementationOnce(terminatePid);
@@ -813,7 +816,7 @@ nodeTest("a non-read or malformed batch on the wire fences later reads", async (
     const controller = new AbortController();
     const act = client.call("act", params, { signal: controller.signal });
     const cancelled = assert.rejects(act, {
-      details: { outcome: "not_dispatched" },
+      details: { outcome: "not_dispatched", dispatched: false },
     });
     const list = client.call("list");
     const active = client.status().activeRequests;
@@ -1033,7 +1036,7 @@ nodeTest(
     assert.equal(c.status().activeRequests, 1);
     const controller = new AbortController();
     const cancelled = assert.rejects(c.call("list", {}, { signal: controller.signal }), {
-      details: { outcome: "not_dispatched" },
+      details: { outcome: "not_dispatched", dispatched: false },
     });
     controller.abort();
     await cancelled;
@@ -1077,11 +1080,11 @@ nodeTest(
     });
     const before = { ...sessions };
     const first = assert.rejects(c.call("echo", { text: "building" }), {
-      details: { outcome: "not_dispatched" },
+      details: { outcome: "not_dispatched", dispatched: false },
     });
     await nextTurn();
     const queuedReset = assert.rejects(c.reset({ restart: false }), {
-      details: { outcome: "not_dispatched" },
+      details: { outcome: "not_dispatched", dispatched: false },
     });
     const stopped = c.stop();
     // Must settle before the helper bundle build finishes.
@@ -1211,3 +1214,157 @@ nodeTest(
     assert.equal(sessions.opened - before.opened, 2);
   },
 );
+
+nodeTest("duplicate hello frames are rejected without overwriting the recorded PID", async (t) => {
+  const client = await sharedClient();
+  t.after(() => client.stop());
+  await client.call("list");
+  assert.equal(client.status().pid, 123);
+  const session = await launchHelperSession.mock.calls.at(-1)?.result;
+  assert.ok(session);
+  const closed = sessions.closed;
+  session.input.push(`${JSON.stringify({ hello: true, pid: 9999, buildTag: "fixture" })}\n`);
+  await nextTurn();
+  assert.equal(sessions.closed, closed + 1);
+  assert.equal(client.status().running, false);
+  assert.equal(client.status().pid, undefined);
+  assert.notEqual(sessions.recordedPid, 9999);
+});
+
+nodeTest("closing a connection detaches data, end, and close listeners from input", async (t) => {
+  const client = await sharedClient();
+  t.after(() => client.stop());
+  await client.call("list");
+  const session = await launchHelperSession.mock.calls.at(-1)?.result;
+  assert.ok(session);
+  assert.ok(session.input.listenerCount("data") >= 1);
+  assert.ok(session.input.listenerCount("end") >= 1);
+  assert.ok(session.input.listenerCount("close") >= 1);
+  const origClose = session.close;
+  t.mock.method(session, "close", async () => {
+    // Verify listeners are detached even before the underlying stream emits close.
+    assert.equal(session.input.listenerCount("data"), 0);
+    assert.equal(session.input.listenerCount("end"), 0);
+    assert.equal(session.input.listenerCount("close"), 0);
+    await origClose();
+  });
+  await client.stop();
+});
+
+nodeTest(
+  "canonicalPath normalizes ENOENT paths and wraps non-ENOENT resolution errors with path context",
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "mu-canon-"));
+    t.after(async () => {
+      ensureHelperBundle.mock.restore();
+      launchHelperSession.mock.restore();
+      await rm(dir, { recursive: true, force: true });
+    });
+    const missingCanonical = join(dir, "missing", "MacuseHelper.app");
+    const missingUnnormalized = join(dir, "missing", "sub", "..", "MacuseHelper.app");
+    const bundle = { ...(await fixtureBundle()), appPath: missingUnnormalized };
+    ensureHelperBundle.mock.mockImplementation(async () => bundle);
+    launchHelperSession.mock.mockImplementationOnce(async () => {
+      const session = await launchFixture(missingUnnormalized, { promptOnFirstUse: false });
+      session.input.push(
+        `${JSON.stringify({ hello: true, pid: 4242, appPath: missingCanonical, buildTag: bundle.buildTag })}\n`,
+      );
+      return { ...session, transport: "socket", sharedDaemon: true };
+    });
+    await using okClient = await sharedClient();
+    const before = methods.length;
+    await okClient.call("list");
+    assert.deepEqual(methods.slice(before), ["list"]);
+
+    // Non-ENOENT error (ENOTDIR when traversing through a regular file) includes the offending path.
+    const regularFile = join(dir, "not-a-dir");
+    await writeFile(regularFile, "x");
+    const invalidAppPath = join(regularFile, "MacuseHelper.app");
+    const invalidBundle = { ...(await fixtureBundle()), appPath: invalidAppPath };
+    ensureHelperBundle.mock.mockImplementation(async () => invalidBundle);
+    launchHelperSession.mock.mockImplementationOnce(async () => {
+      const session = await launchFixture(invalidAppPath, { promptOnFirstUse: false });
+      session.input.push(
+        `${JSON.stringify({ hello: true, pid: 4242, appPath: invalidAppPath, buildTag: invalidBundle.buildTag })}\n`,
+      );
+      return { ...session, transport: "socket", sharedDaemon: true };
+    });
+    await using failClient = await sharedClient();
+    await assert.rejects(failClient.call("list"), (error) => {
+      assert.ok(error instanceof Error && error.name === "NativeRpcError");
+      assert.ok(error.message.includes(invalidAppPath));
+      assert.match(error.message, /Could not resolve helper path/u);
+      return true;
+    });
+  },
+);
+
+nodeTest(
+  "reset({ restart: false }) returns cleared: 0 if the connection disconnects before dispatch",
+  async (t) => {
+    const release = hold(t, "list");
+    const client = await sharedClient();
+    t.after(() => client.stop());
+    const pendingList = assert.rejects(client.call("list"), { code: "unknown_outcome" });
+    await nextTurn();
+    const session = await launchHelperSession.mock.calls.at(-1)?.result;
+    assert.ok(session);
+    const resetPromise = client.reset({ restart: false });
+    session.input.push(null);
+    release();
+    await pendingList;
+    assert.deepEqual(await resetPromise, { restarted: false, cleared: 0 });
+  },
+);
+
+nodeTest(
+  "record_status without maxDurationSec preserves an armed recording expiry timer",
+  async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let checks = 0;
+    sessions.recordStatusReply = () => {
+      checks += 1;
+      if (checks === 1) {
+        return { active: true };
+      }
+      return { active: false };
+    };
+    const client = new NativeClient({ idleTimeoutMs: 60 });
+    t.after(async () => {
+      delete sessions.recordStatusReply;
+      await client.stop();
+    });
+    await client.call("record_start", { active: true, elapsedMs: 0, maxDurationSec: 0.1 });
+    // First manual status omits maxDurationSec; armed timer must stay intact.
+    await client.call("record_status");
+    assert.equal(checks, 1);
+    t.mock.timers.tick(125);
+    await nextTurn();
+    assert.equal(
+      checks,
+      2,
+      "armed expiry timer must still fire after status omitted maxDurationSec",
+    );
+    t.mock.timers.tick(60);
+    await nextTurn();
+    assert.equal(client.status().running, false);
+  },
+);
+
+nodeTest("non-aborted reconnect failure clears stale bundle metadata from status", async (t) => {
+  const client = new NativeClient();
+  t.after(() => {
+    delete sessions.bundleGate;
+    return client.stop();
+  });
+  await client.call("list");
+  assert.equal(client.status().bundlePath, "/fixture.app");
+  assert.equal(client.status().signingMode, "configured");
+  await client.stop();
+  const failure = new Error("Bundle missing on reconnect");
+  sessions.bundleGate = Promise.reject(failure);
+  await assert.rejects(client.call("list"), /Bundle missing on reconnect/u);
+  assert.equal(client.status().launchError, "Bundle missing on reconnect");
+  assert.equal(client.status().bundlePath, undefined);
+  assert.equal(client.status().signingMode, undefined);
+});

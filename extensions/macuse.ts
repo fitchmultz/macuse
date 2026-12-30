@@ -147,6 +147,7 @@ const compactTargets = (result: Record<string, unknown>): Record<string, unknown
     "snapshotId",
     "tabsOnly",
     "filtered",
+    "browserFiltered",
     "truncated",
     "restarted",
     "type",

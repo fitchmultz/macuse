@@ -2,13 +2,16 @@ import assert from "node:assert/strict";
 import { hash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
+  chmod,
   copyFile,
   cp,
   mkdir,
   mkdtemp,
   readFile,
   readdir,
+  realpath,
   rm,
+  symlink,
   utimes,
   writeFile,
 } from "node:fs/promises";
@@ -519,4 +522,216 @@ nodeTest("parallel codesign checks are cached until a sealed file changes", asyn
   }
   await install();
   assert.deepEqual(events, ["installed app", "installed installer"]);
+});
+
+nodeTest(
+  "verificationKey invalidates on permission mode change and rejects a root directory swap",
+  async (t) => {
+    const { app, events, install } = await fixture(t);
+    const plist = join(app, "Contents", "Info.plist");
+    await writeApp(app, release.cdhash);
+    await writeFile(plist, "<plist>v1</plist>", { mode: 0o644 });
+    await install();
+    assert.deepEqual(events, ["installed app", "installed installer"]);
+    events.length = 0;
+
+    // Changing only mode bits must invalidate the cached verification key.
+    await chmod(plist, 0o600);
+    await install();
+    assert.deepEqual(events, ["installed app", "installed installer"]);
+  },
+);
+
+nodeTest(
+  "verifying a staged app never evicts the cached installed-app verification key",
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "mu-stage-cache-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const installedApp = join(dir, "installed", appName);
+    const stageDir = join(dir, ".release-ephemeral");
+    const stagedApp = join(stageDir, appName);
+    await writeApp(installedApp, release.cdhash);
+    await writeApp(stagedApp, release.cdhash);
+    const offline = await loadRelease(dir);
+    /** @type {string[]} */
+    const verified = [];
+    t.mock.method(
+      platform,
+      "run",
+      async (/** @type {string} */ file, /** @type {string[]} */ args) => {
+        assert.equal(file, "/usr/bin/codesign");
+        verified.push(args.at(-1) ?? "");
+      },
+    );
+    await offline.verify(installedApp, release.cdhash);
+    assert.equal(verified.length, 2);
+    verified.length = 0;
+
+    // Verify staged app (stageDir !== undefined); installed cache entry must survive.
+    await offline.verify(stagedApp, release.cdhash, undefined, stageDir);
+    assert.equal(verified.length, 2);
+    verified.length = 0;
+
+    // Re-verifying the installed app must still hit cache (0 codesign invocations).
+    await offline.verify(installedApp, release.cdhash);
+    assert.deepEqual(verified, []);
+
+    // Re-verifying the staged app is not cached either (runs codesign again).
+    await offline.verify(stagedApp, release.cdhash, undefined, stageDir);
+    assert.equal(verified.length, 2);
+  },
+);
+
+nodeTest(
+  "operationError scrubs both symlinked stageDir and its canonical realpath without partial prefixes",
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "mu-scrub-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const realParent = join(dir, "real-root");
+    const linkParent = join(dir, "link-root");
+    await mkdir(realParent, { recursive: true });
+    await symlink(realParent, linkParent, "dir");
+    const stageDir = join(linkParent, ".release-456");
+    const app = join(stageDir, appName);
+    await writeApp(app, release.cdhash);
+    const canonicalStage = await realpath(stageDir);
+    assert.notEqual(canonicalStage, stageDir);
+    const offline = await loadRelease(dir);
+    t.mock.method(platform, "run", async () => {
+      throw Object.assign(new Error("Command failed: codesign"), {
+        stderr: `failed at ${canonicalStage}/MacuseHelper.app and ${stageDir}/MacuseHelper.app\n`,
+      });
+    });
+    await assert.rejects(offline.verify(app, release.cdhash, undefined, stageDir), (error) => {
+      assert.ok(error instanceof Error);
+      assert.equal(
+        error.message,
+        "Macuse Helper signature verification failed: failed at <stage>/MacuseHelper.app and <stage>/MacuseHelper.app",
+      );
+      assert.equal(error.message.includes(".release-456"), false);
+      return true;
+    });
+  },
+);
+
+nodeTest(
+  "concurrent installReleasedHelper calls coalesce per resolved baseDir with per-waiter abort",
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "mu-coalesce-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const home = join(dir, "helper home");
+    const app = join(home, appName);
+    await writeFile(join(dir, "helper-release.json"), JSON.stringify(release));
+    const offline = await loadRelease(dir);
+
+    /** @type {PromiseWithResolvers<void>} */
+    const downloadStarted = Promise.withResolvers();
+    /** @type {PromiseWithResolvers<void>} */
+    const releaseDownload = Promise.withResolvers();
+    let downloads = 0;
+    t.mock.method(
+      platform,
+      "run",
+      async (
+        /** @type {string} */ file,
+        /** @type {string[]} */ args,
+        /** @type {{signal?:AbortSignal} | undefined} */ config,
+      ) => {
+        const target = args.at(-1);
+        assert.ok(target !== undefined);
+        if (file === "/usr/bin/curl") {
+          downloads += 1;
+          const zip = args[args.indexOf("--output") + 1];
+          assert.ok(zip !== undefined);
+          await writeFile(zip, archive);
+          downloadStarted.resolve();
+          await releaseDownload.promise;
+          config?.signal?.throwIfAborted();
+        } else if (file === "/usr/bin/ditto") {
+          await writeApp(join(target, appName), release.cdhash);
+        } else if (file !== "/usr/bin/codesign") {
+          const [staged] = args;
+          assert.ok(staged !== undefined);
+          await cp(staged, app, { recursive: true });
+        }
+      },
+    );
+
+    const firstController = new AbortController();
+    const secondController = new AbortController();
+    const first = offline.installReleasedHelper(home, firstController.signal);
+    const second = offline.installReleasedHelper(join(home, "."), secondController.signal);
+    await downloadStarted.promise;
+    assert.equal(downloads, 1);
+
+    // Aborting the first waiter rejects only it; the shared install continues for the second waiter.
+    firstController.abort();
+    await assert.rejects(first, { name: "AbortError" });
+    releaseDownload.resolve();
+    const result = await second;
+    assert.equal(downloads, 1);
+    assert.equal(result.appPath, app);
+    assert.equal(await readFile(join(app, executable), "utf8"), release.cdhash);
+  },
+);
+
+nodeTest("verificationKey rejects a root directory swap detected after scanning", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "mu-swap-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const app = join(dir, appName);
+  const replacement = join(dir, "replacement.app");
+  const backup = join(dir, "backup.app");
+  await writeApp(app, release.cdhash);
+  await writeApp(replacement, release.cdhash);
+  for (const file of ["helper-release.mjs", "guards.mjs"]) {
+    await copyFile(new URL(`../../lib/${file}`, import.meta.url), join(dir, file));
+  }
+  const moduleUrl = pathToFileURL(join(dir, "helper-release.mjs")).href;
+  const swapHookUrl = `data:text/javascript,${encodeURIComponent(
+    `import * as fsPromises from "node:fs/promises";
+     export * from "node:fs/promises";
+     export async function readdir(path, options) {
+       const entries = await fsPromises.readdir(path, options);
+       if (path === globalThis.__macuseSwapTarget) {
+         globalThis.__macuseSwapTarget = undefined;
+         await fsPromises.rename(path, globalThis.__macuseSwapBackup);
+         await fsPromises.rename(globalThis.__macuseSwapReplacement, path);
+       }
+       return entries;
+     }`,
+  )}`;
+  Object.assign(globalThis, {
+    __macuseSwapTarget: app,
+    __macuseSwapBackup: backup,
+    __macuseSwapReplacement: replacement,
+  });
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "__macuseSwapTarget");
+    Reflect.deleteProperty(globalThis, "__macuseSwapBackup");
+    Reflect.deleteProperty(globalThis, "__macuseSwapReplacement");
+  });
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (
+        context.parentURL?.endsWith("/helper-release.mjs") === true &&
+        specifier === "node:fs/promises"
+      ) {
+        return { url: swapHookUrl, shortCircuit: true };
+      }
+      if (
+        context.parentURL?.endsWith("/helper-release.mjs") === true &&
+        specifier === "node:child_process"
+      ) {
+        return { url: import.meta.url, shortCircuit: true };
+      }
+      return next(specifier, context);
+    },
+  });
+  /** @returns {Promise<typeof import("../../lib/helper-release.mjs")>} */
+  const load = () => import(moduleUrl);
+  const mod = await load().finally(() => hooks.deregister());
+  await assert.rejects(
+    mod.verify(app, release.cdhash),
+    /App directory changed during verification/u,
+  );
 });
