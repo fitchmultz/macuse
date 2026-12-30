@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import { mkdtempDisposable, readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,7 +17,7 @@ import {
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { terminateHelperPid } from "../../lib/helper-bundle.mjs";
-import { saveImage } from "../../lib/image-save.mjs";
+import { checkImageDimensions, saveImage } from "../../lib/image-save.mjs";
 import { MACUSE_IMAGE_TOOLS, macuseImageIndex, restoreMacuseImages } from "../../lib/pi-images.mjs";
 
 const model = { id: "gpt-5", api: "openai-responses", input: ["text", "image"] };
@@ -133,22 +134,162 @@ nodeTest("screenshot overwrite never follows a symlink or replaces a directory",
   assert.deepEqual(await readdir(dir.path), ["link", "target"]);
 });
 
-export { lstat, mkdir, rename } from "node:fs/promises";
-const writeFailure = new Error("disk full");
+export { lstat, mkdir } from "node:fs/promises";
+
+/** @param {number} width @param {number} height */
+function pngHeader(width, height) {
+  const bytes = Buffer.from(
+    "89504e470d0a1a0a0000000d494844520000000000000000080600000000000000",
+    "hex",
+  );
+  bytes.writeUInt32BE(width, 16);
+  bytes.writeUInt32BE(height, 20);
+  return bytes;
+}
+
+/** @param {string} chunk @param {string} hex @param {{riff?: number, chunk?: number, pad?: boolean}} [sizes] */
+function webpHeader(chunk, hex, sizes = {}) {
+  const payload = Buffer.from(hex, "hex");
+  const bytes = Buffer.alloc(20 + payload.length + (sizes.pad === false ? 0 : payload.length % 2));
+  bytes.write("RIFF");
+  bytes.writeUInt32LE(sizes.riff ?? bytes.length - 8, 4);
+  bytes.write(`WEBP${chunk}`, 8);
+  bytes.writeUInt32LE(sizes.chunk ?? payload.length, 16);
+  payload.copy(bytes, 20);
+  return bytes;
+}
+
+nodeTest("image dimension checks validate headers and the shared RGBA pixel budget", async (t) => {
+  const png = pngHeader(3, 2);
+  const jpeg = Buffer.from(
+    "ffd8ffe000104a46494600010100000100010000ffe10008457869660000ffc0000b080002000301011100",
+    "hex",
+  );
+  const gif = Buffer.from("47494638396103000200000000", "hex");
+  const vp8 = "1000009d012a03000200";
+  const vp8l = "2f02400000";
+  const vp8x = "00000000020000010000";
+  /** @type {Array<[string, string, Buffer, boolean]>} */
+  const cases = [
+    ["PNG", "image/png", png, true],
+    ["PNG truncated IHDR", "image/png", png.subarray(0, 32), false],
+    ["PNG zero height", "image/png", pngHeader(3, 0), false],
+    ["PNG exceeds signed width limit", "image/png", pngHeader(2 ** 31, 1), false],
+    ["PNG exceeds signed height limit", "image/png", pngHeader(1, 2 ** 31), false],
+    ["PNG exactly 128 MiB RGBA", "image/png", pngHeader(8192, 4096), true],
+    ["PNG exceeds 128 MiB RGBA", "image/png", pngHeader(8193, 4096), false],
+    ["JPEG with APP0 and EXIF APP1", "image/jpeg", jpeg, true],
+    ["JPEG truncated SOF", "image/jpeg", jpeg.subarray(0, -1), false],
+    ["JPEG truncated APP1", "image/jpeg", jpeg.subarray(0, 26), false],
+    [
+      "JPEG declares an invalid segment length",
+      "image/jpeg",
+      Buffer.from("ffd8ffe10001", "hex"),
+      false,
+    ],
+    ["GIF89a", "image/gif", gif, true],
+    ["GIF87a", "image/gif", Buffer.from("47494638376103000200000000", "hex"), true],
+    ["GIF truncated", "image/gif", gif.subarray(0, 9), false],
+    ["GIF zero width", "image/gif", Buffer.from("47494638396100000200000000", "hex"), false],
+    ["WebP VP8", "image/webp", webpHeader("VP8 ", vp8), true],
+    ["WebP VP8X", "image/webp", webpHeader("VP8X", vp8x), true],
+    ["WebP VP8L minimum header", "image/webp", webpHeader("VP8L", vp8l, { pad: false }), true],
+    ["WebP VP8L 26 bytes including pad", "image/webp", webpHeader("VP8L", vp8l), true],
+    ["WebP VP8 bad start code", "image/webp", webpHeader("VP8 ", "1000009d012b03000200"), false],
+    ["WebP VP8 zero width", "image/webp", webpHeader("VP8 ", "1000009d012a00000200"), false],
+    ["WebP VP8 zero height", "image/webp", webpHeader("VP8 ", "1000009d012a03000000"), false],
+    ["WebP VP8L bad signature", "image/webp", webpHeader("VP8L", "2e02400000"), false],
+    ["WebP VP8L alpha bit", "image/webp", webpHeader("VP8L", "2f02400010"), true],
+    ["WebP VP8L nonzero version", "image/webp", webpHeader("VP8L", "2f02400020"), false],
+    ["WebP VP8L truncated", "image/webp", webpHeader("VP8L", vp8l).subarray(0, 24), false],
+    ["WebP VP8 short declared chunk", "image/webp", webpHeader("VP8 ", vp8, { chunk: 9 }), false],
+    ["WebP VP8X short declared chunk", "image/webp", webpHeader("VP8X", vp8x, { chunk: 9 }), false],
+    ["WebP VP8L short declared chunk", "image/webp", webpHeader("VP8L", vp8l, { chunk: 4 }), false],
+    ["WebP chunk exceeds RIFF", "image/webp", webpHeader("VP8L", vp8l, { riff: 16 }), false],
+    [
+      "WebP declared RIFF exceeds buffer",
+      "image/webp",
+      webpHeader("VP8L", vp8l, { riff: 20 }),
+      false,
+    ],
+    [
+      "WebP declared chunk exceeds buffer",
+      "image/webp",
+      webpHeader("VP8X", vp8x, { chunk: 11 }),
+      false,
+    ],
+    [
+      "WebP VP8X exceeds RGBA budget",
+      "image/webp",
+      webpHeader("VP8X", "00000000002000ff0f00"),
+      false,
+    ],
+    ["PNG is not JPEG", "image/jpeg", png, false],
+    ["unsupported MIME", "image/unknown", png, false],
+  ];
+  for (const [label, mime, bytes, valid] of cases) {
+    await t.test(label, () => assert.equal(checkImageDimensions(bytes, mime), valid));
+  }
+});
+
+const saveFailure = new Error("disk full");
+/** @type {"writeFile" | "datasync" | "close" | "rename" | "sync" | undefined} */
+let failAt;
 /** @type {import("node:fs/promises").FileHandle | undefined} */
 let partial;
+/** @type {import("node:fs/promises").FileHandle | undefined} */
+let directory;
 /** @type {number[]} */
 const descriptorsAtRemoval = [];
-/** @param {string} path @param {number} flags @param {number} mode */
+/** @param {string} path @param {number} flags @param {number} [mode] */
 export async function open(path, flags, mode) {
   const file = await fs.open(path, flags, mode);
+  if (mode === undefined) {
+    assert.equal(flags, constants.O_RDONLY);
+    directory = file;
+    return Object.assign(file, {
+      async sync() {
+        if (failAt === "sync") {
+          throw saveFailure;
+        }
+      },
+    });
+  }
   partial = file;
+  const close = file.close.bind(file);
+  const datasync = file.datasync.bind(file);
+  const write = file.writeFile.bind(file);
   return Object.assign(file, {
     async writeFile(/** @type {Buffer} */ bytes) {
-      await file.write(bytes.subarray(0, 1));
-      throw writeFailure;
+      if (failAt === "writeFile") {
+        await file.write(bytes.subarray(0, 1));
+        throw saveFailure;
+      }
+      await write(bytes);
+    },
+    async datasync() {
+      if (failAt === "datasync") {
+        throw saveFailure;
+      }
+      await datasync();
+    },
+    async close() {
+      await close();
+      if (failAt === "close") {
+        throw saveFailure;
+      }
+      if (failAt === "datasync") {
+        throw new Error("secondary close error");
+      }
     },
   });
+}
+/** @param {string} from @param {string} to */
+export async function rename(from, to) {
+  if (failAt === "rename") {
+    throw saveFailure;
+  }
+  await fs.rename(from, to);
 }
 /** @param {string} path */
 export async function rm(path) {
@@ -159,8 +300,8 @@ export async function rm(path) {
 }
 
 nodeTest(
-  "both save modes close partial files before cleanup and preserve the write error",
-  async () => {
+  "screenshot publish failures preserve the original error, remove partials, and keep existing files",
+  async (t) => {
     await using dir = await mkdtempDisposable(join(tmpdir(), "mu-image-"));
     const url = new URL("../../lib/image-save.mjs?partial", import.meta.url).href;
     const hooks = registerHooks({
@@ -172,14 +313,72 @@ nodeTest(
     });
     /** @returns {Promise<typeof import("../../lib/image-save.mjs")>} */
     const load = () => import(url);
-    const failing = await load().finally(() => hooks.deregister());
-    const { original } = await resizedScreenshot();
-    const image = { data: original.data, mimeType: /** @type {const} */ ("image/png") };
+    const mocked = await load().finally(() => hooks.deregister());
+    const bytes = pngHeader(3, 2);
+    const image = { data: bytes.toString("base64"), mimeType: /** @type {const} */ ("image/png") };
+    const target = join(dir.path, "out");
     for (const overwrite of [false, true]) {
-      await assert.rejects(failing.saveImage(dir.path, "out", image, overwrite), writeFailure);
-      assert.deepEqual(await readdir(dir.path), []);
+      if (overwrite) {
+        await writeFile(target, "existing");
+      }
+      for (const stage of /** @type {const} */ (["writeFile", "datasync", "close", "rename"])) {
+        if (stage === "rename" && !overwrite) {
+          continue;
+        }
+        await t.test(`${stage} (${overwrite ? "overwrite" : "exclusive"})`, async () => {
+          failAt = stage;
+          descriptorsAtRemoval.length = 0;
+          await assert.rejects(
+            mocked.saveImage(dir.path, "out", image, overwrite),
+            (error) => error === saveFailure,
+          );
+          assert.deepEqual(descriptorsAtRemoval, [-1]);
+          assert.deepEqual(await readdir(dir.path), overwrite ? ["out"] : []);
+          if (overwrite) {
+            assert.equal(await readFile(target, "utf8"), "existing");
+          }
+        });
+      }
     }
-    assert.deepEqual(descriptorsAtRemoval, [-1, -1]);
+    await t.test("exclusive EEXIST does not remove the destination", async () => {
+      failAt = undefined;
+      descriptorsAtRemoval.length = 0;
+      await assert.rejects(mocked.saveImage(dir.path, "out", image, false), { code: "EEXIST" });
+      assert.equal(await readFile(target, "utf8"), "existing");
+      assert.deepEqual(await readdir(dir.path), ["out"]);
+      assert.deepEqual(descriptorsAtRemoval, []);
+    });
+    await t.test(
+      "directory fsync failure closes the directory and keeps the published file",
+      async () => {
+        failAt = "sync";
+        await assert.rejects(
+          mocked.saveImage(dir.path, "out", image),
+          (error) => error === saveFailure,
+        );
+        assert.deepEqual(await readFile(target), bytes);
+        assert.equal(directory?.fd, -1);
+        assert.deepEqual(await readdir(dir.path), ["out"]);
+      },
+    );
+  },
+);
+
+nodeTest(
+  "screenshot metadata differentiates the wrong MIME from corrupt or oversized data",
+  async () => {
+    await using dir = await mkdtempDisposable(join(tmpdir(), "mu-image-"));
+    const data = pngHeader(3, 2).toString("base64");
+    await assert.rejects(saveImage(dir.path, "out", { data, mimeType: "image/jpeg" }), {
+      message: "Screenshot data is image/png, expected image/jpeg.",
+    });
+    for (const bytes of [Buffer.from("corrupt"), pngHeader(8193, 4096)]) {
+      await assert.rejects(
+        saveImage(dir.path, "out", { data: bytes.toString("base64"), mimeType: "image/png" }),
+        { message: "Screenshot data has no valid image/png header and dimensions." },
+      );
+    }
+    assert.deepEqual(await readdir(dir.path), []);
   },
 );
 
