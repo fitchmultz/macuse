@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { isObject } from "../lib/guards.mjs";
-import { checked, records, waitState } from "./actuator-fixture.mjs";
+import { checked, expectDeepSame, expectSame, records, waitState } from "./actuator-fixture.mjs";
 
 /** @typedef {ReturnType<typeof import("./macuse-utils.mjs").validationSession>} MacuseSession */
 /** @typedef {Awaited<ReturnType<typeof import("./actuator-fixture.mjs").startTwoWindowFixture>>} Fixture */
@@ -33,14 +33,14 @@ function checkSheetFocus(live, steps) {
       }
     }
     if (result.focusChanged === false) {
-      assert.deepEqual(result.focusAfter, result.focusBefore);
+      expectDeepSame(result.focusAfter, result.focusBefore);
     }
     if (live.focusChanged === false) {
       assert.equal(result.focusChanged, false);
       assert.deepEqual(result.focusBefore, live.focusBefore);
     }
   }
-  assert.deepEqual(live.focusBefore, steps[0]?.focusBefore);
+  expectDeepSame(live.focusBefore, steps[0]?.focusBefore);
   // The sheet may finish closing between the last step and the post-action observation.
   return [...steps.flatMap((step) => [step.focusBefore, step.focusAfter]), live.focusAfter].filter(
     isObject,
@@ -76,7 +76,7 @@ async function validateLiveSheet(session, pinned, fixture) {
   assert.ok(isObject(live.focusBefore));
   assert.ok(isObject(live.focusAfter));
   assert.equal(live.focusBefore.frontmostPid, fixture.pid);
-  assert.equal(live.focusBefore.targetFocusedWindowId, pinned.windowA.windowId);
+  expectSame(live.focusBefore.targetFocusedWindowId, pinned.windowA.windowId);
   await waitForObservation(session, {
     ...pinned.target,
     condition: { kind: "window_absent", role: "AXSheet" },
@@ -92,7 +92,7 @@ async function validateLiveSheet(session, pinned, fixture) {
     becameKeyCount: after.windowA.becameKeyCount,
   });
   if (live.focusChanged === false) {
-    assert.equal(after.windowA.becameKeyCount, before.windowA.becameKeyCount);
+    expectSame(after.windowA.becameKeyCount, before.windowA.becameKeyCount);
   }
   const leftUserWindow = samples.some(
     ({ targetFocusedWindowId: id }) => typeof id === "number" && id !== pinned.windowA.windowId,
@@ -100,10 +100,10 @@ async function validateLiveSheet(session, pinned, fixture) {
   if (leftUserWindow && after.windowA.isKey) {
     assert.ok(after.windowA.becameKeyCount > before.windowA.becameKeyCount);
   }
-  assert.equal(after.windowB.agentInputValue, before.windowB.agentInputValue);
+  expectSame(after.windowB.agentInputValue, before.windowB.agentInputValue);
   if (after.windowA.isKey || after.windowB.isKey) {
     assert.equal(live.focusAfter.frontmostPid, fixture.pid);
-    assert.equal(
+    expectSame(
       live.focusAfter.targetFocusedWindowId,
       after.windowA.isKey ? pinned.windowA.windowId : pinned.target.windowId,
     );

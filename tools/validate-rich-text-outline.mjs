@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { isObject } from "../lib/guards.mjs";
-import { checked, records, waitState } from "./actuator-fixture.mjs";
+import { checked, expectDeepSame, expectSame, records, waitState } from "./actuator-fixture.mjs";
 
 /** @typedef {ReturnType<typeof import("./macuse-utils.mjs").validationSession>} MacuseSession */
 /** @typedef {Awaited<ReturnType<typeof import("./actuator-fixture.mjs").startTwoWindowFixture>>} Fixture */
@@ -78,8 +78,8 @@ async function validateRichText(session, pinned, fixture) {
     assert.equal(edit.focusChanged, false);
     const current = await waitState(fixture, (s) => s.windowB.richTextValue === expected);
     assert.equal(current.windowA.isKey, true);
-    assert.equal(current.windowA.becameKeyCount, state.windowA.becameKeyCount);
-    assert.equal(current.windowA.userInputValue, state.windowA.userInputValue);
+    expectSame(current.windowA.becameKeyCount, state.windowA.becameKeyCount);
+    expectSame(current.windowA.userInputValue, state.windowA.userInputValue);
   }
 }
 
@@ -109,7 +109,7 @@ async function validateCheckbox(session, { target }, fixture) {
     assert.equal(step.verified, true);
   }
   const after = await waitState(fixture, (s) => s.windowB.checkboxState);
-  assert.deepEqual(after.windowA, before.windowA);
+  expectDeepSame(after.windowA, before.windowA);
 }
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
@@ -143,7 +143,7 @@ async function validateTextOccurrences(session, { target }, fixture) {
   assert.equal(edit?.verified, true);
   assert.equal(slice?.text, newText);
   const after = await waitState(fixture, (s) => s.windowB.richTextValue === prefix + newText);
-  assert.deepEqual(after.windowA, before.windowA);
+  expectDeepSame(after.windowA, before.windowA);
 }
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
@@ -175,7 +175,7 @@ async function validatePlainField(session, pinned, fixture) {
     assert.equal(edit.verified, true);
     assert.equal(edit.focusChanged, false);
     const current = await waitState(fixture, (s) => s.windowB.agentInputValue === text);
-    assert.deepEqual(current.windowA, before.windowA);
+    expectDeepSame(current.windowA, before.windowA);
     length = text.length;
   }
 }
@@ -264,7 +264,7 @@ export async function validateRowQueries(session, target, fixture) {
       [[1, [cell]]],
     );
   }
-  assert.deepEqual((await fixture.readState()).windowB.outlineSelectedTitles, ["Item A1"]);
+  expectDeepSame((await fixture.readState()).windowB.outlineSelectedTitles, ["Item A1"]);
 }
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */

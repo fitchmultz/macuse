@@ -40,9 +40,25 @@ const FENCE_CLOSE_PATTERN = /^ {0,3}(`{3,}|~{3,})[ \t]*$/u;
 const ANY_QX_HEADING = /^ {0,3}###\s+QX-/iu;
 const VALID_QX_HEADING = /^ {0,3}###\s+(QX-\d{3}):\s+\S/u;
 const NATIVE_SOURCE_PATTERN = /\.(?:h|m|mm|c)$/u;
-const DIAGNOSTIC_OR_LITERAL =
-  /^\s*#\s*pragma\s+(?:clang|GCC)\s+diagnostic\s+ignored\b(?:\s+"([^"]+)")?|\b_Pragma\s*\(\s*"[^"]*\bdiagnostic\s+ignored\b|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/gmu;
+const GLOB_META_PATTERN = /[*?[{]/u;
+const C_COMMENTS_AND_LITERALS =
+  /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/gu;
+const OBJCPP_COMMENTS_AND_LITERALS =
+  /(?:u8|[uUL])?R"(?<rawDelim>[^()\\\s]{0,16})\([\s\S]*?\)\k<rawDelim>"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/gu;
+const C_DIAGNOSTIC_OR_LITERAL =
+  /^\s*#\s*pragma\s+(?:clang|GCC)\s+diagnostic\s+ignored\b(?:\s+"(?<pragma>[^"]+)")?|(?<pragmaOp>\b_Pragma\s*\()|(?<literal>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/gmu;
+const OBJCPP_DIAGNOSTIC_OR_LITERAL =
+  /^\s*#\s*pragma\s+(?:clang|GCC)\s+diagnostic\s+ignored\b(?:\s+"(?<pragma>[^"]+)")?|(?<pragmaOp>\b_Pragma\s*\()|(?<literal>(?:u8|[uUL])?R"(?<rawDelim>[^()\\\s]{0,16})\([\s\S]*?\)\k<rawDelim>"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/gmu;
+const PRAGMA_STRING_ARG = /^\s*(?:u8|[uUL])?"(?<body>(?:\\.|[^"\\])*)"\s*\)/u;
+const PRAGMA_RAW_STRING_ARG =
+  /^\s*(?:u8|[uUL])?R"(?<rawDelim>[^()\\\s]{0,16})\((?<body>[\s\S]*?)\)\k<rawDelim>"\s*\)/u;
+const DIAGNOSTIC_IGNORED_BODY = /\bdiagnostic\s+ignored\b/u;
 const SWIFT_VERSION_PATTERN = /Apple Swift version (\d+\.\d+(?:\.\d+)?)/u;
+
+/** @param {unknown} value @returns {value is string} */
+function isNonEmptyString(value) {
+  return typeof value === "string" && value.trim() !== "";
+}
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 function isRecord(value) {
@@ -125,12 +141,12 @@ export function parseActiveQxHeadings(records) {
 export function parseManifestSite(item) {
   if (
     !isRecord(item) ||
-    typeof item.path !== "string" ||
-    typeof item.rule !== "string" ||
-    typeof item.id !== "string" ||
-    typeof item.owner !== "string" ||
+    !isNonEmptyString(item.path) ||
+    !isNonEmptyString(item.rule) ||
+    !isNonEmptyString(item.id) ||
+    !isNonEmptyString(item.owner) ||
     !isStringArray(item.conditions) ||
-    typeof item.operation !== "string"
+    !isNonEmptyString(item.operation)
   ) {
     throw new Error("Invalid directive inventory entry");
   }
@@ -160,10 +176,10 @@ function isValidIsoDate(value) {
 /** @param {Record<string, unknown>} raw @param {string} id @returns {ReleaseTagExpiry} */
 function parseReleaseTagExpiry(raw, id) {
   if (
-    typeof raw.manifest !== "string" ||
+    !isNonEmptyString(raw.manifest) ||
     typeof raw.pinnedTag !== "string" ||
     !RELEASE_TAG_PATTERN.test(raw.pinnedTag) ||
-    typeof raw.reason !== "string"
+    !isNonEmptyString(raw.reason)
   ) {
     throw new Error(`Waiver ${id}: invalid release-tag-unchanged expiry`);
   }
@@ -182,7 +198,7 @@ function parseSwiftVersionExpiry(raw, id) {
     semver.valid(raw.minVersion) === null ||
     typeof raw.observedCiVersion !== "string" ||
     semver.valid(raw.observedCiVersion) === null ||
-    typeof raw.reason !== "string"
+    !isNonEmptyString(raw.reason)
   ) {
     throw new Error(`Waiver ${id}: invalid swift-min-version expiry`);
   }
@@ -196,7 +212,7 @@ function parseSwiftVersionExpiry(raw, id) {
 
 /** @param {unknown} raw @param {string} id @returns {WaiverExpiry} */
 function parseExpiry(raw, id) {
-  if (!isRecord(raw) || typeof raw.type !== "string" || typeof raw.reason !== "string") {
+  if (!isRecord(raw) || !isNonEmptyString(raw.type) || !isNonEmptyString(raw.reason)) {
     throw new Error(`Waiver ${id}: invalid expiry definition`);
   }
   if (raw.type === "oxlint-override-active") {
@@ -227,9 +243,10 @@ function parseOxlintWaiver(item, id, expiry) {
     throw new Error(`Waiver ${id}: incompatible expiry ${expiry.type} for oxlint-override`);
   }
   if (
-    typeof item.rule !== "string" ||
+    !isNonEmptyString(item.rule) ||
     !isStringArray(item.files) ||
     item.files.length === 0 ||
+    !item.files.every(isNonEmptyString) ||
     !isRecord(item.rules)
   ) {
     throw new Error(`Waiver ${id}: invalid oxlint-override payload`);
@@ -253,7 +270,7 @@ function parseNativePragmaWaiver(item, id, expiry) {
   if (expiry.type !== "swift-min-version" && expiry.type !== "date") {
     throw new Error(`Waiver ${id}: incompatible expiry ${expiry.type} for native-pragma`);
   }
-  if (typeof item.path !== "string" || typeof item.pragma !== "string") {
+  if (!isNonEmptyString(item.path) || !isNonEmptyString(item.pragma)) {
     throw new Error(`Waiver ${id}: invalid native-pragma payload`);
   }
   return { id, kind: "native-pragma", path: item.path, pragma: item.pragma, expiry };
@@ -265,10 +282,11 @@ function parseCompilerFlagWaiver(item, id, expiry) {
     throw new Error(`Waiver ${id}: incompatible expiry ${expiry.type} for compiler-flag`);
   }
   if (
-    typeof item.path !== "string" ||
-    typeof item.exportName !== "string" ||
+    !isNonEmptyString(item.path) ||
+    !isNonEmptyString(item.exportName) ||
     !isStringArray(item.expectedArgs) ||
-    item.expectedArgs.length === 0
+    item.expectedArgs.length === 0 ||
+    !item.expectedArgs.every(isNonEmptyString)
   ) {
     throw new Error(`Waiver ${id}: invalid compiler-flag payload`);
   }
@@ -344,16 +362,17 @@ function expandWaiverFiles(waiver) {
   /** @type {Set<string>} */
   const targets = new Set();
   for (const pattern of waiver.files) {
-    if (pattern.includes("*")) {
+    if (GLOB_META_PATTERN.test(pattern)) {
       for (const match of globSync(pattern)) {
-        targets.add(match);
+        targets.add(match.replace(/^\.\//u, ""));
       }
       continue;
     }
-    if (!existsSync(pattern)) {
-      throw new Error(`Waiver ${waiver.id}: missing waived file ${pattern}`);
+    const normalized = pattern.replace(/^\.\//u, "");
+    if (!existsSync(normalized)) {
+      throw new Error(`Waiver ${waiver.id}: missing waived file ${normalized}`);
     }
-    targets.add(pattern);
+    targets.add(normalized);
   }
   return [...targets].sort();
 }
@@ -387,11 +406,26 @@ function buildProbeConfig(waiver, cwd) {
   };
 }
 
-/** @param {OxlintOverrideWaiver} waiver @param {string} stdout @returns {Map<string, number>} */
-function countWaiverDiagnostics(waiver, stdout) {
-  const parsed = /** @type {unknown} */ (JSON.parse(stdout));
+/** @param {OxlintOverrideWaiver} waiver @param {{ stdout: string, stderr: string, status: number | null }} result @returns {Map<string, number>} */
+function countWaiverDiagnostics(waiver, result) {
+  /** @type {unknown} */
+  let parsed;
+  try {
+    parsed = JSON.parse(result.stdout);
+  } catch (error) {
+    const stderr = result.stderr.trim();
+    const detail = stderr !== "" ? stderr : result.stdout.trim();
+    const parseMessage = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Waiver ${waiver.id}: oxlint probe exited ${String(result.status)} with invalid JSON output (${parseMessage})${detail === "" ? "" : `: ${detail}`}`,
+      { cause: error },
+    );
+  }
   if (!isRecord(parsed) || !Array.isArray(parsed.diagnostics)) {
-    throw new Error(`Waiver ${waiver.id}: unexpected oxlint JSON output`);
+    const detail = result.stderr.trim();
+    throw new Error(
+      `Waiver ${waiver.id}: unexpected oxlint JSON output (exit ${String(result.status)})${detail === "" ? "" : `: ${detail}`}`,
+    );
   }
   /** @type {Map<string, number>} */
   const countsByFile = new Map();
@@ -430,10 +464,10 @@ function verifyOxlintOverrideActive(waiver) {
   }
   if (result.status !== 0 && result.status !== 1) {
     throw new Error(
-      `Waiver ${waiver.id}: oxlint probe exited ${String(result.status)}: ${result.stderr.trim()}`,
+      `Waiver ${waiver.id}: oxlint probe exited ${String(result.signal ?? result.status)}: ${result.stderr.trim()}`,
     );
   }
-  const countsByFile = countWaiverDiagnostics(waiver, result.stdout);
+  const countsByFile = countWaiverDiagnostics(waiver, result);
   let total = 0;
   for (const count of countsByFile.values()) {
     total += count;
@@ -443,7 +477,7 @@ function verifyOxlintOverrideActive(waiver) {
       `Waiver ${waiver.id} is stale: removing override produced 0 ${waiver.rule} diagnostics`,
     );
   }
-  if (waiver.files.every((entry) => !entry.includes("*"))) {
+  if (waiver.files.every((entry) => !GLOB_META_PATTERN.test(entry))) {
     const staleFiles = targets.filter((file) => (countsByFile.get(file) ?? 0) === 0);
     if (staleFiles.length > 0) {
       throw new Error(
@@ -516,23 +550,55 @@ export function checkWaiverExpiry(waiver, options = {}) {
   checkSwiftVersionExpiry(waiver.id, expiry, options.ciSwiftVersion);
 }
 
-/** @param {string} source @returns {string} */
-function stripComments(source) {
+/** @param {string} source @param {boolean} isObjCpp @returns {string} */
+function stripComments(source, isObjCpp) {
+  const pattern = isObjCpp ? OBJCPP_COMMENTS_AND_LITERALS : C_COMMENTS_AND_LITERALS;
   return source
     .replace(/\\\r?\n/gu, "")
-    .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/gu, (match) =>
-      match.startsWith('"') || match.startsWith("'") ? match : " ",
-    );
+    .replace(pattern, (match) => (match.startsWith("/") ? " " : match));
+}
+
+/** @param {string} text @param {number} afterParenIndex @param {string} path @param {boolean} isObjCpp */
+function validatePragmaOperator(text, afterParenIndex, path, isObjCpp) {
+  const rest = text.slice(afterParenIndex);
+  const stringMatch = PRAGMA_STRING_ARG.exec(rest);
+  if (stringMatch?.groups?.body !== undefined) {
+    if (DIAGNOSTIC_IGNORED_BODY.test(stringMatch.groups.body)) {
+      throw new Error(
+        `Unregistered Clang diagnostic suppression in ${path}: _Pragma(${stringMatch[0].trim()}`,
+      );
+    }
+    return;
+  }
+  if (isObjCpp) {
+    const rawMatch = PRAGMA_RAW_STRING_ARG.exec(rest);
+    if (rawMatch?.groups?.body !== undefined) {
+      if (DIAGNOSTIC_IGNORED_BODY.test(rawMatch.groups.body)) {
+        throw new Error(
+          `Unregistered Clang diagnostic suppression in ${path}: _Pragma(${rawMatch[0].trim()}`,
+        );
+      }
+      return;
+    }
+  }
+  throw new Error(`Unregistered Clang diagnostic suppression in ${path}: non-literal _Pragma(...)`);
 }
 
 /** @param {string} path @param {Map<string, NativePragmaWaiver[]>} expected @param {Map<string, number>} counts */
 function scanNativeFilePragmas(path, expected, counts) {
-  const text = stripComments(readFileSync(path, "utf8"));
-  for (const match of text.matchAll(DIAGNOSTIC_OR_LITERAL)) {
-    const [, pragma, literal] = match;
-    if (literal !== undefined) {
+  const isObjCpp = path.endsWith(".mm");
+  const text = stripComments(readFileSync(path, "utf8"), isObjCpp);
+  const pattern = isObjCpp ? OBJCPP_DIAGNOSTIC_OR_LITERAL : C_DIAGNOSTIC_OR_LITERAL;
+  for (const match of text.matchAll(pattern)) {
+    const groups = match.groups;
+    if (groups?.literal !== undefined) {
       continue;
     }
+    if (groups?.pragmaOp !== undefined) {
+      validatePragmaOperator(text, match.index + match[0].length, path, isObjCpp);
+      continue;
+    }
+    const pragma = groups?.pragma;
     if (pragma === undefined) {
       throw new Error(`Unregistered Clang diagnostic suppression in ${path}: ${match[0].trim()}`);
     }

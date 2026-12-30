@@ -63,15 +63,7 @@
     "id": "QX-013",
     "kind": "oxlint-override",
     "rule": "typescript/no-unnecessary-condition",
-    "files": [
-      ".github/scripts/validate-pi-cli.mjs",
-      "tools/validate-desktop-surfaces.mjs",
-      "tools/validate-live-fixture.mjs",
-      "tools/validate-macuse.mjs",
-      "tools/validate-pi-host.mjs",
-      "tools/validate-rich-text-outline.mjs",
-      "tools/validate-xpc-sheet.mjs"
-    ],
+    "files": [".github/scripts/validate-pi-cli.mjs"],
     "rules": {
       "typescript/no-unnecessary-condition": [
         "error",

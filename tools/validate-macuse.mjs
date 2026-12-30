@@ -447,7 +447,14 @@ async function main() {
   switch (mode) {
     case "extension": {
       const instructions = await offlineMcp("legacy");
-      assert.equal(await offlineMcp("modern"), instructions);
+      const modernInstructions = await offlineMcp("modern");
+      if (!Object.is(modernInstructions, instructions)) {
+        throw new assert.AssertionError({
+          actual: modernInstructions,
+          expected: instructions,
+          operator: "strictEqual",
+        });
+      }
       if (values["mcp-only"] !== true) {
         const cli = execFileSync(process.execPath, [script("./macuse.mjs"), "tools"], {
           encoding: "utf8",

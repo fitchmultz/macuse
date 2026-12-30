@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { constants } from "node:os";
 import { compatGates, staticGates, nativeGates, runtimeGates } from "./compat-gates.mjs";
 
 const shellScriptPattern = /\.(?:sh|bash|zsh)$/u;
@@ -10,9 +11,11 @@ const workflowPattern = /^\.github\/workflows\/.*\.ya?ml$/u;
 function requireTool(command, args, label) {
   const result = spawnSync(command, args, { encoding: "utf8", timeout: 15_000 });
   if (result.error !== undefined || result.status !== 0) {
-    throw new Error(
-      `Missing or failing required tool ${label}: ${result.error?.message ?? result.stderr.trim()}`,
-    );
+    const stderr = result.stderr.trim();
+    const detail =
+      result.error?.message ??
+      (stderr !== "" ? stderr : String(result.signal ?? result.status ?? "unknown"));
+    throw new Error(`Missing or failing required tool ${label}: ${detail}`);
   }
 }
 
@@ -90,20 +93,81 @@ function selectPhaseGates(phase) {
   return selected;
 }
 
+/**
+ * @param {import("./compat-gates.mjs").Gate} gate
+ * @param {{ child: import("node:child_process").ChildProcess | null }} state
+ * @returns {Promise<{ error?: Error | undefined, status: number | null, signal: NodeJS.Signals | null }>}
+ */
+function runGate(gate, state) {
+  return new Promise((resolve) => {
+    let settled = false;
+    /** @param {{ error?: Error | undefined, status: number | null, signal: NodeJS.Signals | null }} result */
+    const finish = (result) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      state.child = null;
+      resolve(result);
+    };
+    const child = spawn(gate.command, gate.args, { stdio: "inherit" });
+    state.child = child;
+    child.once("error", (error) => finish({ error, status: null, signal: null }));
+    child.once("close", (status, signal) => finish({ status, signal }));
+  });
+}
+
+/** @param {NodeJS.Signals | null} signal @returns {signal is "SIGINT" | "SIGTERM"} */
+function isInterruptSignal(signal) {
+  return signal === "SIGINT" || signal === "SIGTERM";
+}
+
 /** @param {string} phase */
-function runAcceptancePhase(phase) {
+async function runAcceptancePhase(phase) {
   const selected = selectPhaseGates(phase);
   /** @type {string[]} */
   const failures = [];
-  for (const gate of selected) {
-    console.log(`\n=== ${gate.name} ===`);
-    assertTestGateValid(gate);
-    const result = spawnSync(gate.command, gate.args, { stdio: "inherit" });
-    if (result.error !== undefined || result.status !== 0) {
-      failures.push(gate.name);
-      const reason = result.error?.message ?? result.signal ?? result.status ?? "unknown";
-      console.error(`${gate.name}: failed (${String(reason)})`);
+  /** @type {{ interrupted: "SIGINT" | "SIGTERM" | null, child: import("node:child_process").ChildProcess | null }} */
+  const state = { interrupted: null, child: null };
+  const getInterrupted = () => state.interrupted;
+  /** @param {"SIGINT" | "SIGTERM"} signal */
+  const onSignal = (signal) => {
+    state.interrupted ??= signal;
+    if (state.child !== null && state.child.exitCode === null && state.child.signalCode === null) {
+      state.child.kill(signal);
     }
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  try {
+    for (const gate of selected) {
+      if (getInterrupted() !== null) {
+        break;
+      }
+      console.log(`\n=== ${gate.name} ===`);
+      assertTestGateValid(gate);
+      const result = await runGate(gate, state);
+      const interrupt =
+        getInterrupted() ?? (isInterruptSignal(result.signal) ? result.signal : null);
+      if (interrupt !== null) {
+        state.interrupted = interrupt;
+        console.error(`${gate.name}: interrupted (${interrupt})`);
+        break;
+      }
+      if (result.error !== undefined || result.status !== 0) {
+        failures.push(gate.name);
+        const reason = result.error?.message ?? result.signal ?? result.status ?? "unknown";
+        console.error(`${gate.name}: failed (${String(reason)})`);
+      }
+    }
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+  }
+  const interrupted = getInterrupted();
+  if (interrupted !== null) {
+    process.exitCode = 128 + constants.signals[interrupted];
+    return;
   }
   if (failures.length > 0) {
     console.error(`Acceptance failed: ${failures.join(", ")}`);
@@ -117,5 +181,5 @@ const phase = process.argv[2] ?? "compat";
 if (phase === "workflows") {
   runWorkflowChecks();
 } else {
-  runAcceptancePhase(phase);
+  await runAcceptancePhase(phase);
 }
