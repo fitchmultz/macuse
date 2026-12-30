@@ -8,6 +8,7 @@ import {
   createRuntimeTargets,
   isLocalExecutionEnv,
   resolveHostId,
+  targetMetadata,
 } from "../../lib/host-locality.mjs";
 
 nodeTest("isLocalExecutionEnv rejects null and non-object inputs safely", () => {
@@ -236,3 +237,93 @@ nodeTest("filtered macuse_list never overwrites or clears singleBrowser pinning"
   assert.ok("args" in checkSingle);
   assert.equal(/** @type {Record<string, unknown>} */ (checkSingle.args).browserId, "chrome");
 });
+
+nodeTest(
+  "app- and pid-scoped lists do not infer singleBrowser (live or replay) and partial results invalidate stale pins",
+  () => {
+    const open = { type: "page_open", url: "https://example.org/" };
+    const pageRead = { type: "page_read", status: "ok" };
+    const pageClick = { type: "page_click", target: { ref: "p1" } };
+
+    // Live app-scoped list without query must not infer singleBrowser = "chrome".
+    const liveTracker = createRuntimeTargets("restarted");
+    liveTracker.recordResult(
+      {
+        tool: "macuse_list",
+        browsers: [{ browserId: "chrome", tabs: [{ tabId: "c1" }] }],
+      },
+      { app: "Chrome", includeBrowserTabs: true },
+    );
+    const liveCheck = liveTracker.checkCall("macuse_act", { action: open });
+    assert.ok("args" in liveCheck);
+    assert.equal("browserId" in liveCheck.args, false);
+
+    // Per-window Safari tab reconciliation still runs for app-scoped lists (filtered remains false).
+    liveTracker.recordResult({
+      tool: "macuse_list",
+      windows: [
+        {
+          windowId: 7,
+          pid: 100,
+          browser: { tabs: [{ index: 1 }, { index: 2 }], truncated: false },
+        },
+      ],
+    });
+    liveTracker.recordResult({ tool: "macuse_observe", window: { windowId: 7, pid: 100 } });
+    liveTracker.recordResult({ tool: "macuse_act", windowId: 7, tabIndex: 2, steps: [pageRead] });
+    assert.ok(
+      "args" in
+        liveTracker.checkCall("macuse_act", { windowId: 7, tabIndex: 2, action: pageClick }),
+    );
+    liveTracker.recordResult(
+      {
+        tool: "macuse_list",
+        windows: [{ windowId: 7, pid: 100, browser: { tabs: [{ index: 1 }], truncated: false } }],
+      },
+      { app: "Safari", includeBrowserTabs: true },
+    );
+    assert.ok(
+      "code" in liveTracker.checkCall("macuse_act", { windowId: 7, tabIndex: 2, action: pageRead }),
+    );
+
+    // Replay using targetMetadata preserves browserFiltered without setting filtered.
+    for (const request of [
+      { app: "Chrome", includeBrowserTabs: true },
+      { pid: 4242, includeBrowserTabs: true },
+    ]) {
+      const baseResult = {
+        tool: "macuse_list",
+        browsers: [{ browserId: "chrome", tabs: [{ tabId: "c1" }] }],
+      };
+      const meta = targetMetadata(baseResult, request);
+      assert.equal(meta.browserFiltered, true);
+      assert.equal(meta.filtered, undefined);
+      const replayTracker = createRuntimeTargets("restarted");
+      replayTracker.recordResult({ ...baseResult, ...meta });
+      const replayCheck = replayTracker.checkCall("macuse_act", { action: open });
+      assert.ok("args" in replayCheck);
+      assert.equal("browserId" in replayCheck.args, false);
+    }
+
+    // Partial result revealing a different browser invalidates an existing singleBrowser pin.
+    const pinTracker = createRuntimeTargets("restarted");
+    pinTracker.recordResult({
+      tool: "macuse_list",
+      browsers: [{ browserId: "chrome", tabs: [{ tabId: "c1" }] }],
+    });
+    const beforePin = pinTracker.checkCall("macuse_act", { action: open });
+    assert.ok("args" in beforePin);
+    assert.equal(/** @type {Record<string, unknown>} */ (beforePin.args).browserId, "chrome");
+
+    pinTracker.recordResult(
+      {
+        tool: "macuse_list",
+        browsers: [{ browserId: "brave", tabs: [{ tabId: "b1" }] }],
+      },
+      { app: "Brave", includeBrowserTabs: true },
+    );
+    const afterPin = pinTracker.checkCall("macuse_act", { action: open });
+    assert.ok("args" in afterPin);
+    assert.equal("browserId" in afterPin.args, false);
+  },
+);
