@@ -4,7 +4,7 @@ import { hash } from "node:crypto";
 import { once } from "node:events";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { readFileSync } from "node:fs";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,8 +14,8 @@ import { pageActionNames } from "../../lib/browser-actions.mjs";
 import { linkDirectory, readFrames, toBrowser } from "../../lib/browser-wire.mjs";
 import { isObject, isPlainObject } from "../../lib/guards.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
-import { NativeRpcError } from "../../lib/native-client.mjs";
-import { requestBudget } from "../../lib/request-budget.mjs";
+import { NativeClient, NativeRpcError } from "../../lib/native-client.mjs";
+import { MAX_TIMEOUT_MS, requestBudget } from "../../lib/request-budget.mjs";
 import {
   isReadAction,
   isReadNativeAction,
@@ -23,9 +23,10 @@ import {
   READ_METHODS,
   READ_NATIVE_ACTIONS,
   requestAccess,
+  RequestQueue,
   sessionRequestAccess,
 } from "../../lib/request-queue.mjs";
-import { validatedInput, ValidatorRegistry } from "../../lib/session-validation.mjs";
+import { isJsonObject, validatedInput, ValidatorRegistry } from "../../lib/session-validation.mjs";
 import {
   observeOptionProperties as sharedObserveOptions,
   primaryTools as allPrimaryTools,
@@ -2168,6 +2169,37 @@ nodeTest("list scopes linked profiles by browser family independently of tab sea
       },
     ]);
   }
+  const nativeFailure = {
+    isError: true,
+    error: { code: "permission_denied", message: "Native inventory requires accessibility." },
+    unavailable: [{ pid: 42, error: { code: "timeout", message: "Window listing timed out." } }],
+  };
+  const failedNative = fixture(nativeFailure).session;
+  const recovered = assertStructured(
+    await failedNative.callTool("macuse_list", { includeBrowserTabs: true, app: "Chrome" }),
+  );
+  assert.equal(recovered.isError, false);
+  assert.deepEqual(recovered.browsers, [chrome]);
+  assert.deepEqual(recovered.unavailable, [
+    { source: "native", error: nativeFailure.error },
+    ...nativeFailure.unavailable,
+  ]);
+  const noMatchingLinks = assertStructured(
+    await failedNative.callTool("macuse_list", {
+      includeBrowserTabs: true,
+      app: "Brave",
+      query: "no matching tabs",
+    }),
+  );
+  assert.equal(noMatchingLinks.isError, true);
+  assert.deepEqual(noMatchingLinks.error, nativeFailure.error);
+  assert.deepEqual(noMatchingLinks.unavailable, [
+    ...nativeFailure.unavailable,
+    {
+      browserId: otherBrave.browserId,
+      error: { code: "permission_denied", message: "Macuse is paused in this profile." },
+    },
+  ]);
   pausedBrave = false;
   const before = requests;
   for (const app of ["Safari", "Brave Browser Helper"]) {
@@ -2196,6 +2228,11 @@ nodeTest(
     assert.deepEqual(listed.windows, []);
     assert.deepEqual(listed.browsers, []);
     assert.equal(calls.length, 0);
+    const nativeStatus = t.mock.method(NativeClient.prototype, "status");
+    const noNativeClient = new MacuseSession();
+    assert.equal((await noNativeClient.callTool("macuse_list", params)).isError, false);
+    assert.deepEqual(noNativeClient.status().native, { running: false, activeRequests: 0 });
+    assert.equal(nativeStatus.mock.callCount(), 0);
     for (const key of [
       "promptAccessibility",
       "promptScreenCapture",
@@ -2688,7 +2725,10 @@ nodeTest(
   "an invalid helper screenshot returns a structured error without image bytes",
   async () => {
     const { session } = fixture({ screenshot: { base64: "invalid", mimeType: "image/webp" } });
-    const result = await session.callTool("macuse_observe", { windowId: 7, screenshot: true });
+    const result = await session.callTool("macuse_observe", {
+      windowId: 7,
+      saveImagePath: "unused.png",
+    });
     const structured = assertStructured(result);
     assert.equal(structured.isError, true);
     assert.deepEqual(structured.error, {
@@ -2697,6 +2737,10 @@ nodeTest(
     assert.deepEqual(structured.screenshot, { mimeType: "image/webp" });
     assert.equal(structured.savedImage, null);
     assert.equal(structured.image, undefined);
+    assert.equal(
+      result.content.some((part) => part.type === "text" && part.text.includes("export failed")),
+      false,
+    );
     assert.equal(
       result.content.some((part) => part.type === "image"),
       false,
@@ -4827,7 +4871,9 @@ nodeTest(
   "requestBudget validates before clock start, skips aborted parents, and cleans up listeners",
   (t) => {
     const perfSpy = t.mock.method(performance, "now");
-    assert.throws(() => requestBudget(new AbortController().signal, -1), RangeError);
+    for (const timeout of [-1, NaN, Infinity, 1.5]) {
+      assert.throws(() => requestBudget(new AbortController().signal, timeout), RangeError);
+    }
     assert.equal(perfSpy.mock.callCount(), 0);
     perfSpy.mock.restore();
 
@@ -4966,3 +5012,512 @@ nodeTest(
     assert.equal(reentrantResult.error?.message, "Cancelled before dispatch.");
   },
 );
+nodeTest("invalid programmatic timeouts do not dispatch or cancel sibling calls", async () => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { nativeClient, calls } = fixture({});
+  /** @type {AbortSignal | undefined} */
+  let activeSignal;
+  const session = new MacuseSession({
+    nativeClient: {
+      ...nativeClient,
+      async call(method, params, options) {
+        if (method === "act") {
+          activeSignal = options?.signal;
+          entered.resolve(undefined);
+          await release.promise;
+        }
+        return nativeClient.call(method, params, options);
+      },
+    },
+  });
+  const active = session.callTool("macuse_act", pressRequest);
+  await entered.promise;
+  const queued = session.callTool("macuse_list");
+  const resets = [-1, NaN, Infinity, 1.5, Number.MAX_SAFE_INTEGER + 1].map((timeoutMs) =>
+    session.callTool("macuse_reset", {}, { timeoutMs }),
+  );
+  const wasAborted = activeSignal?.aborted;
+  release.resolve(undefined);
+  for (const reset of resets) {
+    const result = assertStructured(await reset);
+    assert.equal(result.outcome, "not_dispatched");
+    assert.equal(result.error?.code, "invalid_argument");
+  }
+  assert.equal(wasAborted, false);
+  assert.equal((await active).isError, false);
+  assert.equal((await queued).isError, false);
+  assert.deepEqual(
+    calls.map(({ method }) => method),
+    ["act", "list"],
+  );
+});
+
+nodeTest("recording status gives a summary with missing session or count metadata", async () => {
+  for (const [reply, summary] of [
+    [{ active: false }, "No workflow recording in this helper session."],
+    [{ active: true, sessionId: "r1", stepCount: 1 }, "Workflow recording active."],
+    [{ active: false, sessionId: "r1", redactedCount: 1 }, "Workflow recording stopped."],
+  ]) {
+    const { session } = fixture(reply);
+    assert.deepEqual((await session.callTool("macuse_record_status")).content[0], {
+      type: "text",
+      text: summary,
+    });
+  }
+});
+
+nodeTest(
+  "a rejected profile probe reports an action failure with or without native inventory",
+  async (t) => {
+    await isolatedListHome(t);
+    await chmod(await linkDirectory(true), 0o755);
+    for (const includeNative of [true, false]) {
+      const { session, calls } = fixture({ apps: [] });
+      const result = assertStructured(
+        await session.callTool("macuse_list", {
+          includeBrowserTabs: true,
+          ...(includeNative ? {} : { includeApps: false, includeWindows: false }),
+        }),
+      );
+      assert.equal(calls.length, includeNative ? 1 : 0);
+      assert.equal(result.isError, true);
+      assert.deepEqual(result.error, {
+        code: "action_failed",
+        message: "Macuse browser links require a private directory owned by this user.",
+      });
+    }
+  },
+);
+
+nodeTest("combined list forwards the programmatic timeout to native inventory", async (t) => {
+  await isolatedListHome(t);
+  const { session, calls } = fixture({});
+  const params = { includeBrowserTabs: true };
+  for (const input of [params, { ...params, timeoutMs: 9_000 }, { ...params, pid: 42 }]) {
+    assert.equal(
+      (await session.callTool("macuse_list", input, { timeoutMs: 8_000 })).isError,
+      false,
+    );
+    assert.deepEqual(calls.at(-1)?.params, { ...input, timeoutMs: 8_000 });
+  }
+  const expired = assertStructured(await session.callTool("macuse_list", params, { timeoutMs: 0 }));
+  assert.equal(expired.error?.code, "timeout");
+  assert.equal(calls.length, 3);
+});
+
+nodeTest(
+  "RPC errors preserve dispatch evidence and valid details despite contradictory or non-JSON details",
+  async () => {
+    const { session } = fixture(
+      new NativeRpcError("action_failed", "The reply was lost.", {
+        outcome: "not_dispatched",
+        dispatched: true,
+        completedCount: 1,
+        invalid: 1n,
+        date: new Date(),
+      }),
+    );
+    const result = assertStructured(await session.callTool("macuse_act", pressRequest));
+    assert.deepEqual(result.error, { code: "action_failed", message: "The reply was lost." });
+    assert.equal(result.outcome, "unknown");
+    assert.equal(result.dispatched, true);
+    assert.equal(result.completedCount, 1);
+    assert.equal(result.invalid, undefined);
+    assert.equal(result.date, undefined);
+
+    const contradiction = fixture(
+      new NativeRpcError("action_failed", "Unknown completion.", {
+        dispatched: true,
+        outcome: "not_dispatched",
+      }),
+    );
+    const staleOutcome = assertStructured(
+      await contradiction.session.callTool("macuse_act", pressRequest),
+    );
+    assert.equal(staleOutcome.outcome, "unknown");
+    assert.equal(staleOutcome.dispatched, true);
+
+    const unknown = fixture(
+      new NativeRpcError("action_failed", "No completion evidence.", { outcome: "unknown" }),
+    );
+    const uncertain = assertStructured(await unknown.session.callTool("macuse_act", pressRequest));
+    assert.equal(uncertain.outcome, "unknown");
+    assert.equal(uncertain.dispatched, null);
+  },
+);
+
+nodeTest(
+  "RPC errors keep JSON scalar and array details but omit invalid details and empty codes",
+  async () => {
+    const examples = [
+      { error: new NativeRpcError("", "Empty code.") },
+      {
+        error: new NativeRpcError("timeout", "Timed out.", false),
+        code: "timeout",
+        details: false,
+      },
+      {
+        error: new NativeRpcError("timeout", "Timed out.", [1, null]),
+        code: "timeout",
+        details: [1, null],
+      },
+      { error: new NativeRpcError("timeout", "Timed out.", 1n), code: "timeout" },
+      { error: new Error("The transport broke.") },
+    ];
+    for (const { error, code, details } of examples) {
+      const { session } = fixture(error);
+      const result = assertStructured(await session.callTool("macuse_act", pressRequest));
+      assert.equal(result.error?.message, error.message);
+      assert.equal(result.error.code, code);
+      assert.deepEqual(result.errorDetails, details);
+      assert.equal(result.outcome, code === undefined ? "unknown" : "not_dispatched");
+    }
+  },
+);
+
+nodeTest("helper replies must be acyclic JSON objects", async () => {
+  /** @type {unknown[]} */
+  const payload = [];
+  const cycle = { payload };
+  payload.push(cycle);
+  for (const reply of [cycle, { payload: new Map() }, { payload: new Date() }]) {
+    const { session } = fixture(reply);
+    const result = assertStructured(await session.callTool("macuse_list"));
+    assert.equal(result.error?.message, "Macuse Helper returned an invalid result.");
+    assert.equal(result.outcome, "unknown");
+  }
+  const shared = { value: true };
+  const plainFromAnotherRealm = /** @type {unknown} */ (runInNewContext("({ ready: true })"));
+  const { session } = fixture({ payload: [shared, shared, plainFromAnotherRealm] });
+  assert.equal((await session.callTool("macuse_list")).isError, false);
+});
+
+nodeTest("JSON validation handles deeply nested objects without recursion", () => {
+  /** @type {Record<string, unknown>} */
+  let tree = { leaf: true };
+  for (let i = 0; i < 20_000; i++) {
+    tree = { children: [tree] };
+  }
+  assert.equal(isJsonObject(tree), true);
+});
+
+nodeTest("an action reply validates nested steps once and keeps only object steps", async (t) => {
+  const step = { status: "ok", evidence: { rowCount: 1 } };
+  const values = t.mock.method(Object, "values");
+  const { session } = fixture({ steps: [step, "ignored", null, []] });
+  const result = assertStructured(await session.callTool("macuse_act", pressRequest));
+  assert.deepEqual(result.steps, [step]);
+  assert.equal(values.mock.calls.filter(({ arguments: [value] }) => value === step).length, 1);
+});
+
+nodeTest("action reply counts accept only nonnegative safe integers", async () => {
+  for (const count of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const { session } = fixture({ totalCount: count, completedCount: count });
+    const result = assertStructured(await session.callTool("macuse_act", pressRequest));
+    assert.equal(result.totalCount, 1);
+    assert.equal(result.completedCount, null);
+  }
+});
+
+nodeTest(
+  "empty helper error messages fall back to a failed step, summary, or default",
+  async () => {
+    for (const [reply, message] of [
+      [
+        {
+          error: { message: "" },
+          steps: [{ status: "failed", error: { message: "Step failed." } }],
+        },
+        "Step failed.",
+      ],
+      [{ error: { message: "" }, summary: "Action failed." }, "Action failed."],
+      [{ error: { message: "" }, summary: "" }, "Macuse Helper reported a failure."],
+      [{ summary: "" }, "Macuse Helper reported a failure."],
+    ]) {
+      assert.ok(isObject(reply));
+      const { session } = fixture({ ...reply, isError: true });
+      assert.equal(
+        assertStructured(await session.callTool("macuse_act", pressRequest)).error?.message,
+        message,
+      );
+    }
+  },
+);
+
+nodeTest(
+  "action scope remains a window or snapshot when displayId accompanies another target",
+  async () => {
+    const { session, calls } = fixture({});
+    for (const target of [
+      { windowId: 7 },
+      { pid: 42 },
+      { app: "Finder" },
+      { snapshotId: "s" },
+      {},
+    ]) {
+      const result = await session.callTool("macuse_act", {
+        ...target,
+        displayId: 1,
+        action: { type: "key", key: "return" },
+      });
+      assert.equal(result.isError, false);
+      assert.equal(
+        calls.at(-1)?.params.scope,
+        Object.keys(target).length === 0 ? "display" : undefined,
+      );
+    }
+  },
+);
+
+nodeTest(
+  "observeOptions.snapshotId supplies refs, not a window target for a display action",
+  async () => {
+    const { session, calls } = fixture({});
+    const action = { type: "key", key: "return" };
+    const observeOptions = {
+      snapshotId: "ref-owner",
+      rootRef: "e2",
+      textRange: { location: 0, length: 1 },
+    };
+    const display = await session.callTool("macuse_act", { displayId: 1, action, observeOptions });
+    assert.equal(assertStructured(display).outcome, "not_dispatched");
+    assert.match(
+      display.structuredContent.error?.message ?? "",
+      /textRange requires window scope/u,
+    );
+    assert.equal(calls.length, 0);
+    const window = await session.callTool("macuse_act", {
+      displayId: 1,
+      snapshotId: "target",
+      action,
+      observeOptions,
+    });
+    assert.equal(window.isError, false);
+    assert.deepEqual(calls[0]?.params.observeOptions, observeOptions);
+  },
+);
+
+nodeTest(
+  "observe refuses conflicting display targets and empty app or AX snapshot references",
+  async () => {
+    const { session, calls } = fixture({});
+    for (const input of [
+      { scope: "display", windowId: 7 },
+      { scope: "display", pid: 42 },
+      { scope: "display", app: "Finder" },
+      { app: "" },
+      { scope: "menubar", app: "" },
+      { scope: "menus", app: "" },
+      { windowId: 7, app: "" },
+      { windowId: 7, diffFromSnapshotId: "" },
+      { windowId: 7, snapshotId: "" },
+      { windowId: 7, rootRef: "e2" },
+      { windowId: 7, rootRef: "e2", snapshotId: "" },
+      { windowId: 7, rootRef: "", snapshotId: "s" },
+    ]) {
+      const response = await session.callTool("macuse_observe", input);
+      assert.equal(assertStructured(response).outcome, "not_dispatched", JSON.stringify(input));
+    }
+    for (const observeOptions of [
+      { snapshotId: "" },
+      { diffFromSnapshotId: "" },
+      { rootRef: "e2" },
+      { rootRef: "e2", snapshotId: "" },
+      { rootRef: "", snapshotId: "s" },
+    ]) {
+      const response = await session.callTool("macuse_act", {
+        windowId: 7,
+        action: { type: "key", key: "return" },
+        observeOptions,
+      });
+      assert.equal(
+        assertStructured(response).outcome,
+        "not_dispatched",
+        JSON.stringify(observeOptions),
+      );
+    }
+    assert.deepEqual(calls, []);
+  },
+);
+
+nodeTest("element_value waits reject non-JSON values before dispatch", async () => {
+  const { session, calls } = fixture({});
+  /** @type {unknown[]} */
+  const cyclic = [];
+  cyclic.push(cyclic);
+  for (const value of [cyclic, new Date(), new Map(), NaN, Infinity, 1n]) {
+    const condition = { kind: "element_value", value };
+    for (const response of [
+      await session.callTool("macuse_wait", { windowId: 7, condition }),
+      await session.callTool("macuse_act", { windowId: 7, action: { type: "wait", condition } }),
+    ]) {
+      assert.equal(assertStructured(response).outcome, "not_dispatched");
+      assert.match(response.structuredContent.error?.message ?? "", /requires a JSON value/u);
+    }
+  }
+  assert.deepEqual(calls, []);
+  const valid = await session.callTool("macuse_wait", {
+    windowId: 7,
+    condition: { kind: "element_value", value: { checked: [true, null, 7] } },
+  });
+  assert.equal(valid.isError, false);
+});
+
+nodeTest(
+  "pointer actions report one ref and coordinates conflict for AX and OCR refs",
+  async () => {
+    const { session, calls } = fixture({});
+    for (const ref of [
+      "e2",
+      { text: "OK", within: { role: "AXGroup", text: "Window" } },
+      { ocr: "OK" },
+    ]) {
+      const result = await session.callTool("macuse_act", {
+        snapshotId: "s",
+        action: { type: "click", x: 1, y: 2, ref },
+      });
+      assert.equal(
+        assertStructured(result).error?.message,
+        "action: pass either ref or x and y, not both.",
+      );
+    }
+    assert.deepEqual(calls, []);
+  },
+);
+
+nodeTest("requestBudget re-arms past the timer limit and detaches on timeout", (t) => {
+  const clock = t.mock.method(performance, "now", () => 0);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const set = t.mock.method(globalThis, "setTimeout");
+  const clear = t.mock.method(globalThis, "clearTimeout");
+  const parent = new AbortController();
+  const add = t.mock.method(parent.signal, "addEventListener");
+  const remove = t.mock.method(parent.signal, "removeEventListener");
+  {
+    using budget = requestBudget(parent.signal, MAX_TIMEOUT_MS + 10);
+    assert.equal(set.mock.calls[0]?.arguments[1], MAX_TIMEOUT_MS);
+    clock.mock.mockImplementation(() => MAX_TIMEOUT_MS);
+    t.mock.timers.tick(MAX_TIMEOUT_MS);
+    assert.equal(budget.signal.aborted, false);
+    assert.equal(budget.remainingMs(), 10);
+    assert.equal(set.mock.calls[1]?.arguments[1], 10);
+    clock.mock.mockImplementation(() => MAX_TIMEOUT_MS + 10);
+    t.mock.timers.tick(10);
+    assert.equal(budget.signal.aborted, true);
+    assert.ok(budget.signal.reason instanceof DOMException);
+    assert.equal(budget.signal.reason.name, "TimeoutError");
+    assert.equal(remove.mock.calls[0]?.arguments[1], add.mock.calls[0]?.arguments[1]);
+  }
+  assert.equal(remove.mock.callCount(), 1);
+  assert.equal(clear.mock.callCount(), 0);
+});
+
+nodeTest(
+  "requestBudget does not allocate a timer or listener for zero or omitted timeouts",
+  (t) => {
+    const parent = new AbortController();
+    const set = t.mock.method(globalThis, "setTimeout");
+    const add = t.mock.method(parent.signal, "addEventListener");
+    using unlimited = requestBudget(parent.signal);
+    assert.equal(unlimited.signal, parent.signal);
+    assert.equal(unlimited.remainingMs(), Infinity);
+    using expired = requestBudget(parent.signal, 0);
+    assert.equal(expired.signal.aborted, true);
+    assert.ok(expired.signal.reason instanceof DOMException);
+    assert.equal(expired.signal.reason.name, "TimeoutError");
+    assert.ok(expired.remainingMs() <= 0);
+    parent.abort(new Error("Already aborted."));
+    using aborted = requestBudget(parent.signal, 0);
+    assert.equal(aborted.signal, parent.signal);
+    assert.equal(set.mock.callCount(), 0);
+    assert.equal(add.mock.callCount(), 0);
+  },
+);
+
+nodeTest(
+  "RequestQueue rejects pre-aborted signals and admits idle work without listeners",
+  async (t) => {
+    const queue = new RequestQueue();
+    const aborted = AbortSignal.abort(new Error("Before enqueue."));
+    const task = t.mock.fn(async () => 42);
+    await assert.rejects(queue.enqueue("exclusive", task, aborted), /Before enqueue/u);
+    assert.equal(task.mock.callCount(), 0);
+    const { signal } = new AbortController();
+    const add = t.mock.method(signal, "addEventListener");
+    const remove = t.mock.method(signal, "removeEventListener");
+    for (const access of /** @type {const} */ (["shared", "exclusive"])) {
+      assert.equal(await queue.enqueue(access, task, signal), 42);
+    }
+    assert.equal(task.mock.callCount(), 2);
+    assert.equal(add.mock.callCount(), 0);
+    assert.equal(remove.mock.callCount(), 0);
+  },
+);
+
+nodeTest(
+  "RequestQueue releases slots after synchronous throws and asynchronous rejections",
+  async () => {
+    for (const access of /** @type {const} */ (["shared", "exclusive"])) {
+      for (const fails of [
+        () => {
+          throw new Error("Task failed.");
+        },
+        async () => {
+          throw new Error("Task failed.");
+        },
+      ]) {
+        const queue = new RequestQueue();
+        const release = Promise.withResolvers();
+        const active = queue.enqueue("exclusive", () => release.promise);
+        const failure = assert.rejects(queue.enqueue(access, fails), /Task failed/u);
+        const after = queue.enqueue("exclusive", async () => "next");
+        release.resolve(undefined);
+        await active;
+        await failure;
+        assert.equal(await after, "next");
+      }
+    }
+  },
+);
+
+nodeTest("RequestQueue drains reentrant work after a queued writer aborts", async () => {
+  const queue = new RequestQueue();
+  const writer = new AbortController();
+  /** @type {string[]} */
+  const starts = [];
+  const release = Promise.withResolvers();
+  /** @type {Promise<void> | undefined} */
+  let rejected;
+  /** @type {Promise<void> | undefined} */
+  let read;
+  const first = queue.enqueue("shared", async () => {
+    starts.push("first");
+    rejected = assert.rejects(
+      queue.enqueue(
+        "exclusive",
+        async () => {
+          assert.fail("An aborted writer must not run.");
+        },
+        writer.signal,
+      ),
+      /Drop writer/u,
+    );
+    read = queue.enqueue("shared", async () => {
+      starts.push("read");
+    });
+    assert.deepEqual(starts, ["first"]);
+    writer.abort(new Error("Drop writer."));
+    await release.promise;
+  });
+  const final = queue.enqueue("exclusive", async () => {
+    starts.push("final");
+  });
+  assert.deepEqual(starts, ["first", "read"]);
+  release.resolve(undefined);
+  await first;
+  await rejected;
+  await read;
+  await final;
+  assert.deepEqual(starts, ["first", "read", "final"]);
+});
