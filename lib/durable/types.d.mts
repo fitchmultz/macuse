@@ -165,10 +165,13 @@ export type MacuseDurableToolDefinition<
 
 export type MacuseDurableTool = MacuseDurableToolDefinition;
 
-export type MacuseDurableSection<TContext extends DurableContext = DurableContext> = {
+export type MacuseDurableSection<
+  TContext extends DurableContext = DurableContext,
+  TDoc = DurableDoc,
+> = {
   readonly key: string;
   readonly render: (
-    input: DurablePromptInput<TContext>,
+    input: DurablePromptInput<TContext, TDoc>,
     context: TContext,
   ) => string | undefined | Promise<string | undefined>;
 };
