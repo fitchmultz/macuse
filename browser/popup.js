@@ -108,12 +108,24 @@ const loadEnabled = (allowRetry) => {
 retry.addEventListener("click", () => {
   loadEnabled(false);
 });
-toggle.addEventListener("change", () => {
+const saveEnabled = async () => {
+  const version = ++enabledVersion;
+  const enabled = toggle.checked;
   toggle.disabled = true;
-  void chrome.storage.local.set({ enabled: toggle.checked }).catch(() => {
-    render(!toggle.checked);
-    sharing.textContent = "Couldn’t save change";
-  });
+  try {
+    await chrome.storage.local.set({ enabled });
+    if (version === enabledVersion) {
+      render(enabled);
+    }
+  } catch {
+    if (version === enabledVersion) {
+      render(!enabled);
+      sharing.textContent = "Couldn’t save change";
+    }
+  }
+};
+toggle.addEventListener("change", () => {
+  void saveEnabled().catch(console.error);
 });
 chrome.storage.local.onChanged.addListener((changes) => {
   if (changes.enabled) {
@@ -123,23 +135,25 @@ chrome.storage.local.onChanged.addListener((changes) => {
 loadEnabled(true);
 
 let tabCountRequest = 0;
-const countTabs = () => {
+const refreshTabs = async () => {
   const requestId = ++tabCountRequest;
-  void chrome.tabs
-    .query({ url: ["http://*/*", "https://*/*"] })
-    .then((webTabs) => {
-      if (requestId === tabCountRequest) {
-        tabs.textContent = `${webTabs.length} open web ${webTabs.length === 1 ? "tab" : "tabs"}`;
-      }
-    })
-    .catch(() => {
-      if (requestId === tabCountRequest) {
-        tabs.textContent = "Tab count unavailable";
-      }
-    });
+  try {
+    const webTabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
+    if (requestId === tabCountRequest) {
+      tabs.textContent = `${webTabs.length} open web ${webTabs.length === 1 ? "tab" : "tabs"}`;
+    }
+  } catch {
+    if (requestId === tabCountRequest) {
+      tabs.textContent = "Tab count unavailable";
+    }
+  }
+};
+const countTabs = () => {
+  void refreshTabs().catch(console.error);
 };
 chrome.tabs.onCreated.addListener(countTabs);
 chrome.tabs.onRemoved.addListener(countTabs);
+chrome.tabs.onReplaced.addListener(countTabs);
 chrome.tabs.onUpdated.addListener((_id, change) => {
   if (change.url !== undefined) {
     countTabs();

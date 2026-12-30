@@ -61,12 +61,32 @@ function only(step, ...fields) {
   );
 }
 
+/** @param {unknown} value */
+function trustedCodeOrigin(value) {
+  if (typeof value !== "string") {
+    return false;
+  }
+  const origin = URL.parse(value);
+  if (origin === null || origin.origin !== value) {
+    return false;
+  }
+  // URL parsing normalizes IPv4 addresses to four decimal octets.
+  const host = origin.hostname.replace(/\.$/u, "");
+  return (
+    origin.protocol === "https:" ||
+    (origin.protocol === "http:" &&
+      (host === "localhost" ||
+        host.endsWith(".localhost") ||
+        host === "[::1]" ||
+        /^127(?:\.\d{1,3}){3}$/u.test(host)))
+  );
+}
+
 /** @param {Record<string,unknown>} step */
 function validCode(step) {
   return (
     only(step, "origin", "target", "value") &&
-    webURL(step.origin) &&
-    new URL(step.origin).origin === step.origin &&
+    trustedCodeOrigin(step.origin) &&
     record(step.target) &&
     Object.keys(step.target).length === 1 &&
     typeof step.target.ref === "string" &&
@@ -93,6 +113,7 @@ function isAction(step) {
       return webURL(step.url) && validTimeout(step.timeoutMs);
     case "page_show":
       return only(step, "bounds") && (step.bounds === undefined || validBounds(step.bounds));
+    case "page_close":
     case "page_return":
       return only(step);
     case "page_enter_code":
@@ -119,11 +140,16 @@ function currentBrowser() {
 
 /** @param {unknown} url */
 function restrictedGalleryURL(url) {
+  const parsed = typeof url === "string" ? URL.parse(url) : null;
+  if (parsed?.protocol !== "https:") {
+    return false;
+  }
+  // URL parsing separates query and fragment from the path and normalizes the host.
+  const { hostname, pathname } = parsed;
   return (
-    typeof url === "string" &&
-    /^https:\/\/(?:chromewebstore\.google\.com|chrome\.google\.com\/webstore|microsoftedge\.microsoft\.com\/addons)(?:\/|$)/iu.test(
-      url,
-    )
+    hostname === "chromewebstore.google.com" ||
+    (hostname === "chrome.google.com" && /^\/webstore(?:\/|$)/iu.test(pathname)) ||
+    (hostname === "microsoftedge.microsoft.com" && /^\/addons(?:\/|$)/iu.test(pathname))
   );
 }
 
@@ -261,7 +287,7 @@ function navigationError(message, tab, step, previousURL) {
   // A scripting denial can mask an error page. Report the completed tab change
   // without claiming that the requested document was verified.
   const denied =
-    classifyScriptError(new Error(message), step, undefined).error.code === "permission_denied";
+    classifyActionError(message, step, undefined, true).error.code === "permission_denied";
   return denied && tab.status === "complete" && tab.url !== previousURL
     ? { ...transportTab(tab), verified: false }
     : undefined;
@@ -287,6 +313,9 @@ function navigationVerdict(probe, tab, { step, previousURL, previous }) {
     return;
   }
   const { frozenAt, id } = previous ?? {};
+  if (id !== undefined && probe.documentId === undefined) {
+    return;
+  }
   if (frozenAt !== undefined || (id !== undefined && probe.documentId === id)) {
     // A resumed document may change its own URL without a new navigation.
     return fragmentChange(tab, previousURL, step.url) ? ready : undefined;
@@ -452,19 +481,13 @@ async function open(step) {
   if (tab.id === undefined) {
     return failure("unknown_outcome", "Browser did not return the new tab ID.");
   }
-  const [reply] = await Promise.all([
-    navigationResult(tab.id, step),
-    rememberTab(tab.id, windowId),
-  ]);
+  const tabId = tab.id;
+  const [reply] = await Promise.all([navigationResult(tabId, step), rememberTab(tabId, windowId)]);
   return reply;
 }
 
-/** @param {number} tabId @param {Exclude<Action,{type:"page_open"}>} step */
-async function run(tabId, step) {
-  const tab = await chrome.tabs.get(tabId).catch(() => undefined);
-  if (!tab) {
-    return failure("target_not_found", "Tab not found. List browser tabs again.");
-  }
+/** @param {number} tabId @param {Exclude<Action,{type:"page_open"}>} step @param {chrome.tabs.Tab} tab */
+async function run(tabId, step, tab) {
   if (step.type === "page_show" || step.type === "page_return") {
     return moveTab(tabId, step);
   }
@@ -594,7 +617,7 @@ async function inject(tab, tabId, step) {
   });
   const errorMessage = frameError(frame);
   if (errorMessage !== undefined) {
-    return classifyScriptError(new Error(errorMessage), step, tab.url);
+    return classifyActionError(errorMessage, step, tab.url, true);
   }
   if (!record(frame?.result)) {
     return missingReply(step);
@@ -605,28 +628,39 @@ async function inject(tab, tabId, step) {
   return isReadStep(step) ? { ...frame.result, tab: meta } : frame.result;
 }
 
-/** @param {unknown} step */
-function missingReply(step) {
+/** @param {unknown} step @param {unknown} [error] */
+function missingReply(step, error) {
+  let reason = "";
+  if (!record(step) || step.type !== "page_enter_code") {
+    const message = error instanceof Error ? error.message : error;
+    if (typeof message === "string") {
+      const detail = message.trim().split(/\r?\n/u, 1)[0]?.slice(0, 200) ?? "";
+      if (detail !== "") {
+        reason = ` ${detail}`;
+      }
+    }
+  }
   return isReadStep(step)
-    ? failure("action_failed", "Browser did not return a page result.")
+    ? failure("action_failed", `Browser did not return a page result.${reason}`)
     : failure(
         "unknown_outcome",
-        "Browser did not confirm the action. Inspect the tab before continuing.",
+        `Browser did not confirm the action. Inspect the tab before continuing.${reason}`,
       );
 }
 
-/** @param {unknown} error @param {Action} step @param {string | undefined} tabURL */
-function classifyScriptError(error, step, tabURL) {
+/** @param {unknown} error @param {Action} step @param {string | undefined} tabURL @param {boolean} scripting */
+function classifyActionError(error, step, tabURL, scripting) {
   if (step.type === "page_enter_code") {
     // A rejected injection or frame error can include script arguments.
     return missingReply(step);
   }
   const message = error instanceof Error ? error.message : String(error);
   if (
-    restrictedGalleryURL(tabURL) ||
-    /extensions gallery cannot be scripted|Cannot access a chrome|chrome-extension:\/\/|edge:\/\/|brave:\/\/|about:/iu.test(
-      message,
-    )
+    scripting &&
+    (restrictedGalleryURL(tabURL) ||
+      /extensions gallery cannot be scripted|Cannot access a chrome|chrome-extension:\/\/|edge:\/\/|brave:\/\/|about:/iu.test(
+        message,
+      ))
   ) {
     return failure(
       "permission_denied",
@@ -634,19 +668,23 @@ function classifyScriptError(error, step, tabURL) {
     );
   }
   if (
-    /frame (?:with id \d+ )?was removed|No tab with id|No frame with id|Cannot find context|tab was closed|navigat|BFCache|back\/forward cache|context invalidated|document.*destroyed/iu.test(
-      message,
-    )
+    /No tab with id|tab was closed/iu.test(message) ||
+    (scripting &&
+      /frame (?:with id \d+ )?was removed|No frame with id|Cannot find context|navigat|BFCache|back\/forward cache|context invalidated|document.*destroyed/iu.test(
+        message,
+      ))
   ) {
     return failure(
       "target_changed",
-      "The tab navigated before the page script finished. Wait or retry.",
+      scripting
+        ? "The tab navigated before the page script finished. Wait or retry."
+        : "The tab closed or changed before the action finished.",
     );
   }
   if (/Cannot access|permission|not allowed|Host permission/iu.test(message)) {
     return failure(
       "permission_denied",
-      "Check Macuse site access. Browser-protected pages cannot run scripts.",
+      scripting ? "Check Macuse site access. Browser-protected pages cannot run scripts." : message,
     );
   }
   if (message !== "") {
@@ -655,27 +693,24 @@ function classifyScriptError(error, step, tabURL) {
   return missingReply(step);
 }
 
-/** @param {Action} step @param {unknown} tabId */
-async function dispatch(step, tabId) {
-  const id = typeof tabId === "string" ? Number(tabId) : NaN;
-  if (
-    step.type === "page_open"
-      ? tabId !== undefined
-      : !Number.isSafeInteger(id) || id < 0 || String(id) !== tabId
-  ) {
-    return failure("invalid_argument", "Supply a valid tab ID except when opening a new tab.");
-  }
-  /** @type {string | undefined} */
-  let tabURL;
+/** @param {Exclude<Action,{type:"page_open"}>} step @param {number} id */
+async function dispatch(step, id) {
+  const tabId = String(id);
+  /** @type {chrome.tabs.Tab | undefined} */
+  let tab;
   try {
-    if (step.type === "page_open") {
-      return await open(step);
+    tab = await chrome.tabs.get(id).catch(() => undefined);
+    if (!tab) {
+      return { ...failure("target_not_found", "Tab not found. List browser tabs again."), tabId };
     }
-    const existing = await chrome.tabs.get(id).catch(() => undefined);
-    tabURL = existing?.url;
-    return { ...(await run(id, step)), tabId };
+    return { ...(await run(id, step, tab)), tabId };
   } catch (error) {
-    return { ...classifyScriptError(error, step, tabURL), tabId };
+    const scripting =
+      step.type !== "page_close" &&
+      step.type !== "page_navigate" &&
+      step.type !== "page_show" &&
+      step.type !== "page_return";
+    return { ...classifyActionError(error, step, tab?.url, scripting), tabId };
   }
 }
 
@@ -713,8 +748,16 @@ async function respond({ step, tabId }) {
   if (!isAction(step)) {
     return failure("invalid_argument", "Invalid browser step.");
   }
-  const knownTabId = step.type === "page_open" ? undefined : parseTabId(tabId);
-  return observeFocus(() => dispatch(step, tabId), knownTabId);
+  const validTabId = "Supply a valid tab ID except when opening a new tab.";
+  if (step.type === "page_open") {
+    return tabId === undefined
+      ? observeFocus(() => open(step), undefined)
+      : failure("invalid_argument", validTabId);
+  }
+  const id = parseTabId(tabId);
+  return id === undefined
+    ? failure("invalid_argument", validTabId)
+    : observeFocus(() => dispatch(step, id), id);
 }
 
 const chunkMaxAgeMs = 60_000;
@@ -912,16 +955,15 @@ function connect(reconnecting = false) {
     if (message.id === "") {
       return;
     }
-    retryAttempt = 0;
     void respond(message)
       .then((reply) => {
         if (connection === port) {
           port.postMessage({ ...reply, id: message.id });
         }
       })
-      .catch(() => {
+      .catch((/** @type {unknown} */ error) => {
         if (connection === port) {
-          safePostNative(port, { ...missingReply(message.step), id: message.id });
+          safePostNative(port, { ...missingReply(message.step, error), id: message.id });
         }
       });
   }

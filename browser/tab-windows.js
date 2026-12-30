@@ -10,6 +10,7 @@ const key = (tabId) => `tab:${tabId}`;
 // Native host connections can have independent callers moving the same tab.
 /** @type {Set<number>} */
 const moving = new Set();
+const closedWhileMoving = "The tab closed or changed while moving.";
 
 /** @param {number} tabId */
 export function forgetTab(tabId) {
@@ -24,26 +25,38 @@ export function rememberTab(tabId, windowId) {
   return chrome.storage.session.set({ [key(tabId)]: { windowId } }).catch(() => undefined);
 }
 
+/** @param {unknown} value */
+function nonnegativeInteger(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 /** @param {unknown} home @returns {home is Home} */
 function isHome(home) {
+  if (typeof home !== "object" || home === null) {
+    return false;
+  }
   return (
-    typeof home === "object" &&
-    home !== null &&
     "windowId" in home &&
-    Number.isSafeInteger(home.windowId) &&
-    (!("shown" in home) || isShown(home.shown))
+    Object.hasOwn(home, "windowId") &&
+    nonnegativeInteger(home.windowId) &&
+    (!("shown" in home) ||
+      (Object.hasOwn(home, "shown") &&
+        isShown(home.shown) &&
+        home.shown.windowId !== home.windowId))
   );
 }
 
-/** @param {unknown} shown */
+/** @param {unknown} shown @returns {shown is NonNullable<Home["shown"]>} */
 function isShown(shown) {
   return (
     typeof shown === "object" &&
     shown !== null &&
     "windowId" in shown &&
     "index" in shown &&
-    Number.isSafeInteger(shown.windowId) &&
-    Number.isSafeInteger(shown.index)
+    Object.hasOwn(shown, "windowId") &&
+    Object.hasOwn(shown, "index") &&
+    nonnegativeInteger(shown.windowId) &&
+    nonnegativeInteger(shown.index)
   );
 }
 
@@ -143,6 +156,9 @@ async function show(tabId, home, bounds) {
 async function rollbackDetach(tabId, tab, selected) {
   const unconfirmed =
     "Moved the tab, but could not save its return window or confirm rollback. List browser tabs before continuing.";
+  if (!moving.has(tabId)) {
+    return uncertain(unconfirmed);
+  }
   try {
     await chrome.tabs.move(tabId, { windowId: tab.windowId, index: tab.index });
     const restored = await tabsIn(tab.windowId);
@@ -182,8 +198,11 @@ export async function inDedicatedWindow(tabId, windowId) {
 
 /** @param {number} tabId @param {chrome.tabs.Tab} tab @param {number} selected @param {Bounds | undefined} bounds */
 async function detach(tabId, tab, selected, bounds) {
+  if (!moving.has(tabId)) {
+    return blocked(closedWhileMoving);
+  }
   try {
-    const created = await chrome.windows.create({ tabId, focused: false, ...bounds });
+    const created = await chrome.windows.create({ ...bounds, tabId, focused: false });
     const windowId = created?.id;
     if (windowId === undefined || windowId === tab.windowId || !moving.has(tabId)) {
       return uncertain();
@@ -212,12 +231,15 @@ async function putBack(tabId, home) {
     return blocked("Use page_show before returning this tab.");
   }
   const current = await chrome.tabs.get(tabId);
+  if (!moving.has(tabId)) {
+    return blocked(closedWhileMoving);
+  }
   if (current.windowId === windowId) {
     await saveHome(tabId, { windowId });
     return { browserWindowId: windowId, verified: true, dispatched: false };
   }
   if (current.windowId !== shown.windowId) {
-    return blocked("The tab left its original window.");
+    return blocked("The tab left its dedicated window.");
   }
   const [destination, source] = await Promise.all([
     tabsIn(windowId).catch((/** @type {unknown} */ error) => {
@@ -228,6 +250,9 @@ async function putBack(tabId, home) {
     }),
     tabsIn(shown.windowId),
   ]);
+  if (!moving.has(tabId)) {
+    return blocked(closedWhileMoving);
+  }
   if (destination.length === 0) {
     await saveHome(tabId, { windowId: shown.windowId });
     return blocked(
@@ -277,6 +302,9 @@ export async function moveTab(tabId, step) {
     }
     if (home.shown) {
       const current = await chrome.tabs.get(tabId);
+      if (!moving.has(tabId)) {
+        return blocked(closedWhileMoving);
+      }
       if (current.windowId === home.shown.windowId) {
         return blocked("The tab already has a dedicated window.");
       }
@@ -284,11 +312,15 @@ export async function moveTab(tabId, step) {
         return blocked("The tab left its original window.");
       }
       await saveHome(tabId, { windowId: home.windowId });
+      if (!moving.has(tabId)) {
+        return blocked(closedWhileMoving);
+      }
       return await show(tabId, { windowId: home.windowId }, step.bounds);
     }
     return await show(tabId, home, step.bounds);
-  } catch {
-    return blocked("Could not verify the original tab and window.");
+  } catch (error) {
+    const detail = error instanceof Error && error.message !== "" ? ` ${error.message}` : "";
+    return blocked(`Could not verify the original tab and window.${detail}`);
   } finally {
     moving.delete(tabId);
   }
@@ -316,7 +348,7 @@ async function sample(tabId) {
 }
 
 /** @typedef {Awaited<ReturnType<typeof sample>>} FocusSample */
-/** @typedef {{activatedTabs:Map<number, number | undefined>, childTabs:Set<number>, focusedWindows:Set<number>}} FocusEvents */
+/** @typedef {{activatedTabs:Map<number, number | undefined>, childTabs:Set<number> | undefined, focusedWindows:Set<number>}} FocusEvents */
 
 /** @param {FocusSample} before @param {FocusSample} after @param {Set<number>} focusedWindows */
 function focusedAway(before, after, focusedWindows) {
@@ -343,7 +375,7 @@ function tabFocusChanged(before, after, targetTabId, events) {
   const activated = (/** @type {number} */ id) =>
     events.activatedTabs.has(id) ||
     (before.activeTabIds !== undefined && after.activeTabIds?.has(id) === true);
-  if ([...events.childTabs].some(activated)) {
+  if (events.childTabs && [...events.childTabs].some(activated)) {
     return true;
   }
   if (before.activeTabIds?.has(targetTabId) === true) {
@@ -398,8 +430,9 @@ function windowFocusChanged(before, after, targetWindowId, focusedWindows) {
 export async function observeFocus(act, knownTabId) {
   /** @type {Map<number, number | undefined>} */
   const activatedTabs = new Map();
-  /** @type {Set<number>} */
-  const childTabs = new Set();
+  // During page_open we won't know which opener to check until the action returns.
+  /** @type {Map<number, Set<number>>} */
+  const childrenByOpener = new Map();
   /** @type {Set<number>} */
   const focusedWindows = new Set();
   /** @param {chrome.tabs.OnActivatedInfo} info */
@@ -408,10 +441,20 @@ export async function observeFocus(act, knownTabId) {
   };
   /** @param {chrome.tabs.Tab} tab */
   const onCreated = (tab) => {
-    if (tab.id !== undefined && knownTabId !== undefined && tab.openerTabId === knownTabId) {
-      childTabs.add(tab.id);
+    const { id, openerTabId } = tab;
+    if (
+      id !== undefined &&
+      openerTabId !== undefined &&
+      (knownTabId === undefined || openerTabId === knownTabId)
+    ) {
+      let children = childrenByOpener.get(openerTabId);
+      if (children === undefined) {
+        children = new Set();
+        childrenByOpener.set(openerTabId, children);
+      }
+      children.add(id);
       if (tab.active) {
-        activatedTabs.set(tab.id, tab.windowId);
+        activatedTabs.set(id, tab.windowId);
       }
     }
   };
@@ -431,12 +474,16 @@ export async function observeFocus(act, knownTabId) {
     const targetTabId =
       knownTabId ?? (Number.isSafeInteger(replyTabId) && replyTabId >= 0 ? replyTabId : undefined);
     const after = await sample(targetTabId);
+    // A newly opened tab can close before page_open saves ownership.
+    if (knownTabId === undefined && targetTabId !== undefined && after.windowId === undefined) {
+      forgetTab(targetTabId);
+    }
     const targetWindowId = before.windowId ?? after.windowId;
     return {
       ...reply,
       browserTabChanged: tabFocusChanged(before, after, targetTabId, {
         activatedTabs,
-        childTabs,
+        childTabs: targetTabId === undefined ? undefined : childrenByOpener.get(targetTabId),
         focusedWindows,
       }),
       browserFocusChanged: windowFocusChanged(before, after, targetWindowId, focusedWindows),

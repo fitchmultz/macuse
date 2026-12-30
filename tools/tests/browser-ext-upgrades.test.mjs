@@ -323,6 +323,7 @@ async function loadWorkerFixture(caseName, options = {}) {
     posted,
     tabs: chromeMock.tabs,
     windows: chromeMock.windows,
+    sessionStorage: chromeMock.storage.session,
     session,
     tabMap,
     windowsState,
@@ -446,7 +447,10 @@ nodeTest(
     });
     Object.assign(resumed.tabs, { move });
     resumed.tabMap.set(9, { ...dedicated, windowId: 7 });
-    assert.partialDeepStrictEqual(await workerReply(resumed, "9", back), unchanged);
+    assert.partialDeepStrictEqual(await workerReply(resumed, "9", back), {
+      ...unchanged,
+      error: { ...unchanged.error, message: "The tab left its dedicated window." },
+    });
     resumed.tabMap.set(9, dedicated);
     resumed.tabMap.set(11, { ...dedicated, id: 11, active: false });
     assert.partialDeepStrictEqual(await workerReply(resumed, "9", back), unchanged);
@@ -562,6 +566,185 @@ nodeTest(
 );
 
 nodeTest(
+  "moving a closed or replaced tab never restores ownership or dispatches again",
+  async (t) => {
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+    const { moveTab } = await import("../../browser/tab-windows.js");
+    const home = { windowId: 1 };
+    const shown = { ...home, shown: { windowId: 4, index: 2 } };
+    for (const seam of [
+      "show-query",
+      "show-get",
+      "return-get",
+      "return-missing-window",
+      "return-query",
+      "rollback",
+    ]) {
+      await t.test(seam, async (sub) => {
+        const fx = await loadWorkerFixture(seam, {
+          session: new Map([
+            ["tab:9", seam === "show-query" || seam === "rollback" ? home : shown],
+          ]),
+        });
+        const dedicated = seam === "return-query" || seam === "return-missing-window";
+        fx.tabMap.set(9, {
+          id: 9,
+          windowId: dedicated ? 4 : 1,
+          index: dedicated ? 0 : 2,
+          active: dedicated,
+        });
+        if (seam === "return-missing-window") {
+          fx.tabMap.delete(5);
+          fx.tabMap.delete(8);
+        }
+        const close = () => {
+          fx.tabMap.delete(9);
+          fx.tabs.onReplaced.fire(10, 9);
+        };
+        const create = sub.mock.fn(async () => ({ id: 4 }));
+        const move = sub.mock.fn(async () => undefined);
+        Object.assign(fx.windows, { create });
+        Object.assign(fx.tabs, { move });
+        const set = sub.mock.method(fx.sessionStorage, "set");
+        if (seam.endsWith("-get")) {
+          const get = fx.tabs.get;
+          sub.mock.method(fx.tabs, "get", async (/** @type {number} */ id) => {
+            const tab = await get(id);
+            close();
+            return tab;
+          });
+        } else if (seam === "rollback") {
+          set.mock.mockImplementationOnce(async () => {
+            await Promise.resolve();
+            close();
+            throw new Error("Could not store the dedicated window");
+          });
+        } else {
+          const query = fx.tabs.query;
+          sub.mock.method(
+            fx.tabs,
+            "query",
+            async (/** @type {Parameters<typeof query>[0]} */ filter) => {
+              const tabs = await query(filter);
+              if (filter?.windowId === (dedicated ? 4 : 1)) {
+                close();
+              }
+              return tabs;
+            },
+          );
+        }
+        const result = await moveTab(9, {
+          type: seam.startsWith("return") ? "page_return" : "page_show",
+        });
+        assert.partialDeepStrictEqual(
+          result,
+          seam === "rollback"
+            ? { dispatched: true, error: { code: "unknown_outcome" } }
+            : { dispatched: false, error: { code: "target_changed" } },
+        );
+        assert.equal(create.mock.callCount(), seam === "rollback" ? 1 : 0);
+        assert.equal(move.mock.callCount(), 0);
+        assert.equal(set.mock.callCount(), seam === "rollback" ? 1 : 0);
+        assert.equal(fx.session.size, 0);
+      });
+    }
+  },
+);
+
+nodeTest(
+  "tab move state must describe real, distinct windows and a valid return index",
+  async (t) => {
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+    const fx = await loadWorkerFixture("corrupt-tab-home");
+    const { moveTab } = await import("../../browser/tab-windows.js");
+    const query = t.mock.method(fx.tabs, "query");
+    const get = t.mock.method(fx.tabs, "get");
+    for (const home of [
+      { windowId: -1 },
+      { windowId: 1, shown: { windowId: -1, index: 0 } },
+      { windowId: 1, shown: { windowId: 4, index: -1 } },
+      { windowId: 1, shown: { windowId: 1, index: 0 } },
+      /** @type {unknown} */ (Object.setPrototypeOf({}, { windowId: 1 })),
+      /** @type {unknown} */ (
+        Object.setPrototypeOf({ windowId: 1 }, { shown: { windowId: 4, index: 0 } })
+      ),
+      {
+        windowId: 1,
+        shown: /** @type {unknown} */ (Object.setPrototypeOf({ windowId: 4 }, { index: 0 })),
+      },
+    ]) {
+      fx.session.set("tab:8", home);
+      assert.partialDeepStrictEqual(await moveTab(8, { type: "page_show" }), {
+        dispatched: false,
+        error: {
+          code: "target_changed",
+          message: "Use a tab opened by page_open in this browser session.",
+        },
+      });
+    }
+    assert.equal(query.mock.callCount(), 0);
+    assert.equal(get.mock.callCount(), 0);
+    t.mock.method(fx.sessionStorage, "get", async () => {
+      throw new Error("Session storage offline");
+    });
+    const failed = await moveTab(8, { type: "page_return" });
+    assert.partialDeepStrictEqual(failed, {
+      dispatched: false,
+      error: { code: "target_changed" },
+    });
+    assert.match(JSON.stringify(failed), /Session storage offline/u);
+  },
+);
+
+nodeTest("dedicated windows always use the pinned tab ID and stay unfocused", async (t) => {
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "chrome");
+  });
+  const fx = await loadWorkerFixture("pinned-window-bounds", {
+    session: new Map([["tab:8", { windowId: 1 }]]),
+  });
+  const { moveTab } = await import("../../browser/tab-windows.js");
+  const create = t.mock.fn(async () => ({ id: 4 }));
+  Object.assign(fx.windows, { create });
+  const bounds = { left: 1, top: 2, width: 700, height: 500, tabId: 5, focused: true };
+  await moveTab(8, { type: "page_show", bounds });
+  assert.deepEqual(create.mock.calls[0]?.arguments, [{ ...bounds, tabId: 8, focused: false }]);
+});
+
+nodeTest("a tab closed before page_open records ownership is not retained", async (t) => {
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "chrome");
+  });
+  const fx = await loadWorkerFixture("closed-open");
+  fx.tabs.create = async (props) => {
+    fx.onRemoved.fire(9);
+    return { id: 9, ...props };
+  };
+  // A vanished tab rejects tabs.get just like Chrome does, even though create returned its ID.
+  const get = t.mock.method(fx.tabs, "get", async () => {
+    throw new Error("No tab with id: 9.");
+  });
+  assert.partialDeepStrictEqual(
+    await workerReply(fx, undefined, {
+      type: "page_open",
+      url: "https://example.org/",
+      timeoutMs: 500,
+    }),
+    { tabId: "9", dispatched: true, error: { code: "unknown_outcome" } },
+  );
+  // Navigation and the final focus sample each look up the tab once; cleanup reuses the latter.
+  assert.deepEqual(
+    get.mock.calls.map((call) => call.arguments),
+    [[9], [9]],
+  );
+  assert.equal(fx.session.size, 0);
+});
+
+nodeTest(
   "private code injection validates its wire fields, pins the tab and omits inputs",
   async (t) => {
     t.after(() => {
@@ -577,6 +760,13 @@ nodeTest(
     };
     const inject = t.mock.fn(() => [{ result: { dispatched: true, verified: true, ...step } }]);
     fx.setScriptImpl(inject);
+    const tab = fx.tabMap.get(5);
+    fx.tabMap.set(5, { ...tab, url: "http://example.org/sign-in" });
+    assert.partialDeepStrictEqual(
+      await workerReply(fx, "5", { ...step, origin: "http://example.org" }),
+      { error: { code: "invalid_argument" }, dispatched: false },
+    );
+    fx.tabMap.set(5, { ...tab, url: "https://example.org/" });
     for (const extra of [
       { origin: "https://example.org/path" },
       { origin: undefined },
@@ -613,6 +803,19 @@ nodeTest(
     assert.partialDeepStrictEqual(inject.mock.calls[0]?.arguments, [
       { target: { tabId: 5 }, args: [step] },
     ]);
+    for (const origin of [
+      "http://127.42.3.1:8080",
+      "http://[::1]",
+      "http://localhost",
+      "http://auth.localhost.",
+    ]) {
+      fx.tabMap.set(5, { ...tab, url: `${origin}/sign-in` });
+      assert.partialDeepStrictEqual(await workerReply(fx, "5", { ...step, origin }), {
+        dispatched: true,
+        verified: true,
+      });
+    }
+    fx.tabMap.set(5, { ...tab, url: "https://example.org/" });
     for (const fail of [
       () => [{ error: step.value }],
       () => [
@@ -633,6 +836,108 @@ nodeTest(
     assert.equal(fx.session.size, 0);
   },
 );
+
+nodeTest(
+  "worker validates tab routing before sampling focus and fetches one dispatch snapshot",
+  async (t) => {
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+    const fx = await loadWorkerFixture("tab-routing");
+    const get = t.mock.method(fx.tabs, "get");
+    const query = t.mock.method(fx.tabs, "query");
+    const windows = t.mock.method(fx.windows, "getAll");
+    for (const id of [undefined, "", "01", "-1", "1.5"]) {
+      assert.deepEqual(await workerReply(fx, id, { type: "page_close" }), {
+        id: "request",
+        dispatched: false,
+        error: {
+          code: "invalid_argument",
+          message: "Supply a valid tab ID except when opening a new tab.",
+        },
+      });
+    }
+    assert.partialDeepStrictEqual(
+      await workerReply(fx, "8", {
+        type: "page_open",
+        url: "https://example.org/",
+        timeoutMs: 500,
+      }),
+      { dispatched: false, error: { code: "invalid_argument" } },
+    );
+    assert.equal(windows.mock.callCount(), 0);
+    assert.equal(query.mock.callCount(), 0);
+    assert.equal(get.mock.callCount(), 0);
+
+    const inject = t.mock.fn(() => {
+      assert.equal(get.mock.callCount(), 2, "one focus sample and one dispatch snapshot");
+      return [{ result: { items: [] } }];
+    });
+    fx.setScriptImpl(inject);
+    assert.partialDeepStrictEqual(await workerReply(fx, "8", { type: "page_read" }), { items: [] });
+    assert.equal(inject.mock.callCount(), 1);
+    assert.equal(get.mock.callCount(), 3, "one final focus sample");
+  },
+);
+
+nodeTest("gallery preflight blocks only gallery scripting, never closing its tabs", async (t) => {
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "chrome");
+  });
+  const fx = await loadWorkerFixture("gallery-preflight");
+  const tab = fx.tabMap.get(8);
+  const inject = t.mock.fn(() => [{ result: { items: [] } }]);
+  fx.setScriptImpl(inject);
+  for (const url of [
+    "https://chrome.google.com/webstore?hl=en",
+    "https://microsoftedge.microsoft.com/addons#extensions",
+    "https://chromewebstore.google.com:443/",
+  ]) {
+    fx.tabMap.set(8, { ...tab, url });
+    assert.partialDeepStrictEqual(await workerReply(fx, "8", { type: "page_read" }), {
+      dispatched: false,
+      error: { code: "permission_denied" },
+    });
+  }
+  assert.equal(inject.mock.callCount(), 0);
+  for (const url of [
+    "https://chrome.google.com/webstorex",
+    "https://chromewebstore.google.com.example.org/",
+  ]) {
+    fx.tabMap.set(8, { ...tab, url });
+    assert.partialDeepStrictEqual(await workerReply(fx, "8", { type: "page_read" }), { items: [] });
+  }
+  assert.equal(inject.mock.callCount(), 2);
+
+  fx.tabMap.set(8, { ...tab, url: "https://chromewebstore.google.com/" });
+  const remove = t.mock.method(fx.tabs, "remove");
+  assert.partialDeepStrictEqual(await workerReply(fx, "8", { type: "page_close", windowId: 1 }), {
+    dispatched: false,
+    error: { code: "invalid_argument" },
+  });
+  assert.equal(remove.mock.callCount(), 0);
+  remove.mock.mockImplementationOnce(async () => {
+    throw new Error("Tabs cannot be edited right now");
+  });
+  assert.partialDeepStrictEqual(
+    await workerReply(fx, "8", { type: "page_close", timeoutMs: 500 }),
+    {
+      dispatched: true,
+      error: { code: "unknown_outcome", message: "Tabs cannot be edited right now" },
+    },
+  );
+  remove.mock.mockImplementationOnce(async () => {
+    throw new Error("No tab with id: 8");
+  });
+  assert.partialDeepStrictEqual(await workerReply(fx, "8", { type: "page_close" }), {
+    dispatched: false,
+    error: {
+      code: "target_changed",
+      message: "The tab closed or changed before the action finished.",
+    },
+  });
+  assert.equal(remove.mock.callCount(), 2);
+});
 
 nodeTest("worker handles listTabs URL fallback and safe pageEvalAvailable detection", async (t) => {
   t.after(() => {
@@ -1004,12 +1309,19 @@ nodeTest("navigation rejects an unchanged document, but preserves fragment chang
   mockNavigationTimers(t);
   const fx = await loadWorkerFixture("nav-old-document");
   const old = { id: 8, windowId: 1, url: "https://app.example/", status: "complete" };
-  fx.setScriptImpl(() => [{ documentId: "original", result: { state: "complete" } }]);
+  fx.setScriptImpl(() => [
+    {
+      documentId:
+        fx.tabMap.get(8)?.url === "https://app.example/no-document-id" ? undefined : "original",
+      result: { state: "complete" },
+    },
+  ]);
   for (const [id, url] of [
     ["unchanged", old.url],
     ["reload", old.url],
     ["download", "https://download.example/"],
     ["pending", "https://pending.example/"],
+    ["no-document-id", "https://app.example/no-document-id"],
     ["fragment", `${old.url}#target`],
   ]) {
     fx.tabMap.set(8, old);
@@ -1023,7 +1335,7 @@ nodeTest("navigation rejects an unchanged document, but preserves fragment chang
       const pending = { ...old, url, pendingUrl: "https://next.example/" };
       fx.tabMap.set(8, pending);
       fx.onUpdated.fire(8, { status: "complete" }, pending);
-    } else if (id === "fragment") {
+    } else if (id === "fragment" || id === "no-document-id") {
       const tab = { ...old, url };
       fx.tabMap.set(8, tab);
       fx.onUpdated.fire(8, { url }, tab);
@@ -1492,13 +1804,43 @@ nodeTest(
 );
 
 nodeTest(
+  "page_open reports active child tabs even before the new tab ID is returned",
+  async (t) => {
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+    const fx = await loadWorkerFixture("open-popup-focus");
+    fx.setScriptImpl(() => [{ documentId: "opened", result: { state: "complete" } }]);
+    const step = { type: "page_open", url: "https://example.org/", timeoutMs: 500 };
+    for (const [openerTabId, active, changed] of /** @type {const} */ ([
+      [5, true, false],
+      [9, false, false],
+      [9, true, true],
+    ])) {
+      fx.tabs.create = async (props) => {
+        const tab = { id: 9, ...props };
+        fx.tabMap.set(9, tab);
+        fx.onCreated.fire({ id: 12, windowId: 3, openerTabId, active });
+        if (active) {
+          fx.onActivated.fire({ tabId: 12, windowId: 3 });
+        }
+        return tab;
+      };
+      assert.partialDeepStrictEqual(await workerReply(fx, undefined, step), {
+        tabId: "9",
+        verified: true,
+        browserTabChanged: changed,
+      });
+      assert.equal(fx.onCreated.listeners.size, 0);
+    }
+  },
+);
+
+nodeTest(
   "worker registers onInstalled and backs off rapid crash loops while keeping idle exits alive",
   async (t) => {
-    const origDateNow = Date.now;
-    let fakeNow = 100_000;
-    Date.now = () => fakeNow;
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100_000 });
     t.after(() => {
-      Date.now = origDateNow;
       Reflect.deleteProperty(globalThis, "chrome");
     });
     const fx = await loadWorkerFixture("reconnect-backoff", {
@@ -1509,29 +1851,45 @@ nodeTest(
 
     // Two idle handshake-only host exits spaced >= 5s apart keep reconnecting immediately.
     fx.ports[0]?.onMessage.fire({ id: "" });
-    fakeNow += 6_000;
+    t.mock.timers.tick(6_000);
     fx.ports[0]?.onDisconnect.fire();
     assert.equal(fx.ports.length, 2);
     fx.ports[1]?.onMessage.fire({ id: "" });
-    fakeNow += 6_000;
+    t.mock.timers.tick(6_000);
     fx.ports[1]?.onDisconnect.fire();
     assert.equal(fx.ports.length, 3);
 
-    // Rapid crash loop: backs off at 250ms then 1000ms instead of looping synchronously.
-    fx.ports[2]?.onMessage.fire({ id: "" });
-    fakeNow += 5;
+    // A request replied to just before each crash must not reset the backoff.
+    const request = { id: "list", step: { type: "page_tabs" } };
+    fx.ports[2]?.onMessage.fire(request);
+    await fx.flush();
+    assert.partialDeepStrictEqual(fx.posted.pop(), {
+      id: request.id,
+      tabs: [{ tabId: "5" }, { tabId: "8" }],
+    });
+    t.mock.timers.tick(5);
     fx.ports[2]?.onDisconnect.fire();
     assert.equal(fx.ports.length, 3);
-    await delay(290);
+    t.mock.timers.tick(249);
+    assert.equal(fx.ports.length, 3);
+    t.mock.timers.tick(1);
     assert.equal(fx.ports.length, 4);
-    fx.ports[3]?.onMessage.fire({ id: "" });
-    fakeNow += 5;
+    fx.ports[3]?.onMessage.fire(request);
+    await fx.flush();
+    assert.partialDeepStrictEqual(fx.posted.pop(), { id: request.id });
+    t.mock.timers.tick(5);
     fx.ports[3]?.onDisconnect.fire();
     assert.equal(fx.ports.length, 4);
-    await delay(290);
+    t.mock.timers.tick(999);
     assert.equal(fx.ports.length, 4);
-    fx.onInstalled.fire();
+    t.mock.timers.tick(1);
     assert.equal(fx.ports.length, 5);
+    fx.ports[4]?.onMessage.fire({ id: "" });
+    t.mock.timers.tick(5_000);
+    fx.ports[4]?.onDisconnect.fire();
+    assert.equal(fx.ports.length, 6);
+    fx.onInstalled.fire();
+    assert.equal(fx.ports.length, 6);
   },
 );
 
