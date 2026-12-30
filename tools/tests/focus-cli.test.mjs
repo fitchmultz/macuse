@@ -444,21 +444,36 @@ nodeTest("macuse-doctor reports malformed helper replies as failures", () => {
     assert.match(String(doctorCheck(checks, "Browser Automation").summary), /invalid Automation/u);
   }
 
-  const list = { displays: [{}], windows: [], unavailable: [] };
-  for (const [field, invalid] of /** @type {const} */ ([
-    ["displays", null],
-    ["windows", undefined],
-    ["windows", {}],
-    ["unavailable", null],
+  const result = runDoctor("normal", ["--json"], {
+    method: "list",
+    value: { displays: null, windows: [] },
+  });
+  assert.equal(result.status, 1);
+  const discovery = doctorCheck(doctorChecks(result.stdout), "Display and window discovery");
+  assert.equal(discovery.status, "fail");
+  assert.match(String(discovery.summary), /"displays"/u);
+});
+
+nodeTest("macuse-doctor preserves display results when window discovery is malformed", () => {
+  for (const [field, invalid, displays, summary] of /** @type {const} */ ([
+    ["windows", undefined, [{}], "1 display."],
+    ["windows", {}, [], "0 displays."],
+    ["unavailable", null, [{}], "1 display."],
   ])) {
     const result = runDoctor("normal", ["--json"], {
       method: "list",
-      value: { ...list, [field]: invalid },
+      value: { displays, windows: [], [field]: invalid },
     });
     assert.equal(result.status, 1);
-    const discovery = doctorCheck(doctorChecks(result.stdout), "Display and window discovery");
-    assert.equal(discovery.status, "fail");
-    assert.match(String(discovery.summary), new RegExp(`"${field}"`, "u"));
+    const checks = doctorChecks(result.stdout);
+    assert.deepEqual(doctorCheck(checks, "Display discovery"), {
+      name: "Display discovery",
+      status: displays.length === 0 ? "fail" : "pass",
+      summary,
+    });
+    const windows = doctorCheck(checks, "Window discovery");
+    assert.equal(windows.status, "fail");
+    assert.match(String(windows.summary), new RegExp(`"${field}"`, "u"));
   }
 });
 

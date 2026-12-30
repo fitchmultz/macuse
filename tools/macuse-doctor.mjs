@@ -216,24 +216,10 @@ async function checkDiscovery(native, includeWindows, signal) {
         'Invalid "displays" in the Macuse Helper discovery reply: expected an array.',
       );
     }
-    if (Object.hasOwn(reply, "unavailable") && !Array.isArray(reply.unavailable)) {
-      throw new Error(
-        'Invalid "unavailable" in the Macuse Helper discovery reply: expected an array.',
-      );
-    }
-    const count = Array.isArray(reply.windows) ? reply.windows.length : undefined;
-    const unavailable = Array.isArray(reply.unavailable) ? reply.unavailable.length : 0;
-    const windows = includeWindows
-      ? windowDiscoveryCheck(count, unavailable)
-      : {
-          name: "Window discovery",
-          status: /** @type {const} */ ("skip"),
-          summary: "Accessibility permission not confirmed.",
-        };
     const displays = reply.displays.length;
     return [
       check("Display discovery", displays > 0, `${countLabel(displays, "display")}.`),
-      windows,
+      windowDiscoveryCheck(reply, includeWindows),
     ];
   } catch (error) {
     return [check("Display and window discovery", false, errorMessage(error))];
@@ -245,11 +231,31 @@ function countLabel(count, noun) {
   return `${count} ${noun}${count === 1 ? "" : "s"}`;
 }
 
-/** @param {number | undefined} count @param {number} unavailable @returns {Check} */
-function windowDiscoveryCheck(count, unavailable) {
-  if (count === undefined) {
-    throw new Error('Invalid "windows" in the Macuse Helper discovery reply: expected an array.');
+/** @param {Record<string, unknown>} reply @param {boolean} includeWindows @returns {Check} */
+function windowDiscoveryCheck(reply, includeWindows) {
+  if (Object.hasOwn(reply, "unavailable") && !Array.isArray(reply.unavailable)) {
+    return check(
+      "Window discovery",
+      false,
+      'Invalid "unavailable" in the Macuse Helper discovery reply: expected an array.',
+    );
   }
+  if (!includeWindows) {
+    return {
+      name: "Window discovery",
+      status: "skip",
+      summary: "Accessibility permission not confirmed.",
+    };
+  }
+  if (!Array.isArray(reply.windows)) {
+    return check(
+      "Window discovery",
+      false,
+      'Invalid "windows" in the Macuse Helper discovery reply: expected an array.',
+    );
+  }
+  const count = reply.windows.length;
+  const unavailable = Array.isArray(reply.unavailable) ? reply.unavailable.length : 0;
   const windows = countLabel(count, "window");
   const apps = countLabel(unavailable, "app");
   if (count === 0 && unavailable > 0) {
