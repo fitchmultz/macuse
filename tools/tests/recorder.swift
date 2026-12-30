@@ -98,7 +98,7 @@ func open(_ path: UnsafePointer<CChar>, _ oflag: Int32, _ mode: mode_t) -> Int32
       }
       if let redactedError { throw TestFailure(redactedError) }
       try check(
-        try requireString(field, "reason", "redaction") == reason,
+        try requireField(field, "reason", as: String.self, "redaction") == reason,
         "Unexpected redaction reason")
       try artifacts.append(field, app: app, at: time + offset)
     }
@@ -106,8 +106,8 @@ func open(_ path: UnsafePointer<CChar>, _ oflag: Int32, _ mode: mode_t) -> Int32
       ["kind": "type", "text": "fixture"]
     }
     try check(
-      try requireString(uncertain, "kind", "uncertain") == "type"
-        && requireString(uncertain, "text", "uncertain") == "fixture",
+      try requireField(uncertain, "kind", as: String.self, "uncertain") == "type"
+        && requireField(uncertain, "text", as: String.self, "uncertain") == "fixture",
       "Unchecked focus key was not preserved")
     let first = ["x": 100.0, "y": 110.0], last = ["x": 108.0, "y": 110.0]
     let gestures: [(button: CGMouseButton, types: [CGEventType])] = [
@@ -118,8 +118,8 @@ func open(_ path: UnsafePointer<CChar>, _ oflag: Int32, _ mode: mode_t) -> Int32
     for (i, gesture) in gestures.enumerated() {
       for (j, type) in gesture.types.enumerated() {
         let point = j == 0 ? first : last
-        let x = try requireDouble(point, "x", "gesture")
-        let y = try requireDouble(point, "y", "gesture")
+        let x = try requireField(point, "x", as: Double.self, "gesture")
+        let y = try requireField(point, "y", as: Double.self, "gesture")
         guard
           let cg = CGEvent(
             mouseEventSource: nil, mouseType: type,
@@ -151,10 +151,10 @@ func open(_ path: UnsafePointer<CChar>, _ oflag: Int32, _ mode: mode_t) -> Int32
     let result = try artifacts.finish(at: Date(), uptime: time + 4, reason: "requested")
     let workflow = try object(result, path: "stepsPath")
     let metadata = try object(result, path: "sessionPath")
-    let eventsPath = try requireString(result, "eventsPath", "result")
+    let eventsPath = try requireField(result, "eventsPath", as: String.self, "result")
     let events = try String(contentsOfFile: eventsPath, encoding: .utf8)
-    let steps = try requireObjectArray(workflow, "steps", "workflow")
-    try check(try requireInt(workflow, "version", "workflow") == 1, "Unexpected workflow version")
+    let steps = try requireField(workflow, "steps", as: [Object].self, "workflow")
+    try check(try requireField(workflow, "version", as: Int.self, "workflow") == 1, "Unexpected workflow version")
     let expectedKinds = [
       "type", "type", "type", "key", "redacted_input", "redacted_input", "redacted_input",
       "drag", "drag", "drag", "scroll", "select_menu", "type",
@@ -163,7 +163,7 @@ func open(_ path: UnsafePointer<CChar>, _ oflag: Int32, _ mode: mode_t) -> Int32
       steps.count == expectedKinds.count && steps.compactMap { $0["kind"] as? String } == expectedKinds,
       "Unexpected step kinds")
     try check(
-      try requireString(steps[0], "text", "steps[0]") == "Hi!" && steps[0]["characters"] == nil,
+      try requireField(steps[0], "text", as: String.self, "steps[0]") == "Hi!" && steps[0]["characters"] == nil,
       "Typed text did not coalesce or strip characters")
     let buttons = ["left", "right", "middle"]
     let rawDrags = try events.split(separator: "\n").compactMap { line -> String? in
@@ -178,31 +178,31 @@ func open(_ path: UnsafePointer<CChar>, _ oflag: Int32, _ mode: mode_t) -> Int32
     try check(
       drags.allSatisfy { $0["toLocation"] as? [String: Double] == last },
       "Drag steps did not record end location")
-    try check(try requireDouble(steps[10], "amount", "scroll") == 10, "Scroll did not coalesce")
+    try check(try requireField(steps[10], "amount", as: Double.self, "scroll") == 10, "Scroll did not coalesce")
     try check(
       steps[11]["path"] as? [String] == ["File", "Export…"],
       "Menu selection path mismatch")
     try check(
-      try requireString(metadata, "state", "metadata") == "stopped"
-        && requireInt(metadata, "redactedCount", "metadata") == 3,
+      try requireField(metadata, "state", as: String.self, "metadata") == "stopped"
+        && requireField(metadata, "redactedCount", as: Int.self, "metadata") == 3,
       "Metadata state or redactedCount mismatch")
     try check(
-      try requireInt(metadata, "stepCount", "metadata") == steps.count,
+      try requireField(metadata, "stepCount", as: Int.self, "metadata") == steps.count,
       "Metadata stepCount mismatch")
     try check(
-      try requireInt(metadata, "eventCount", "metadata") == events.split(separator: "\n").count,
+      try requireField(metadata, "eventCount", as: Int.self, "metadata") == events.split(separator: "\n").count,
       "Metadata eventCount mismatch")
     try check(
-      try requireBool(result, "previewTruncated", "result") == true,
+      try requireField(result, "previewTruncated", as: Bool.self, "result") == true,
       "Expected truncated steps preview")
     try check(
-      try requireObjectArray(result, "stepsPreview", "result").count == steps.count - 1,
+      try requireField(result, "stepsPreview", as: [Object].self, "result").count == steps.count - 1,
       "Unexpected stepsPreview length")
     try check(
       !events.contains("safetyNote") && !events.contains("AXValue"),
       "Sensitive metadata leaked into events.jsonl")
     for key in ["directory", "eventsPath", "stepsPath", "sessionPath"] {
-      let path = try requireString(result, key, "permissions")
+      let path = try requireField(result, key, as: String.self, "permissions")
       let info = try FileManager.default.attributesOfItem(atPath: path)
       try check(
         info[.posixPermissions] as? Int == (key == "directory" ? 0o700 : 0o600),
@@ -439,7 +439,7 @@ func open(_ path: UnsafePointer<CChar>, _ oflag: Int32, _ mode: mode_t) -> Int32
       throw TestFailure("Missing concurrent finish result")
     }
     try concurrent.append(["kind": "key", "key": "late"], app: app, at: concurrent.startedUptime + 2)
-    let eventsPath = try requireString(result, "eventsPath", "concurrent result")
+    let eventsPath = try requireField(result, "eventsPath", as: String.self, "concurrent result")
     let rawEvents = try String(contentsOfFile: eventsPath, encoding: .utf8)
     try check(!rawEvents.contains("\"late\""), "Append after finish leaked into events.jsonl")
     let lines = rawEvents.split(separator: "\n")
@@ -452,7 +452,7 @@ func open(_ path: UnsafePointer<CChar>, _ oflag: Int32, _ mode: mode_t) -> Int32
     }
     let metadata = try object(result, path: "sessionPath")
     try check(
-      try requireInt(metadata, "eventCount", "concurrent metadata") == lines.count,
+      try requireField(metadata, "eventCount", as: Int.self, "concurrent metadata") == lines.count,
       "Concurrent eventCount mismatch: metadata vs lines")
     print("Passed RecorderArtifacts partial-init cleanup, discard, and concurrent append/finish checks")
   }
@@ -487,7 +487,7 @@ func open(_ path: UnsafePointer<CChar>, _ oflag: Int32, _ mode: mode_t) -> Int32
     let metadata = try object(done, path: "sessionPath")
     let finalRaw = try String(contentsOfFile: eventsPath, encoding: .utf8)
     try check(
-      try requireInt(metadata, "eventCount", "auto_flush") == finalRaw.split(separator: "\n").count,
+      try requireField(metadata, "eventCount", as: Int.self, "auto_flush") == finalRaw.split(separator: "\n").count,
       "Auto-flush eventCount mismatch")
   }
 
@@ -552,7 +552,7 @@ func open(_ path: UnsafePointer<CChar>, _ oflag: Int32, _ mode: mode_t) -> Int32
   }
 
   private static func object(_ result: Object, path: String) throws -> Object {
-    let filePath = try requireString(result, path, "result")
+    let filePath = try requireField(result, path, as: String.self, "result")
     let data = try Data(contentsOf: URL(fileURLWithPath: filePath))
     guard let decoded = try JSONSerialization.jsonObject(with: data) as? Object else {
       throw TestFailure("Expected JSON object at \(filePath)")

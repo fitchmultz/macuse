@@ -54,13 +54,13 @@ private func requireMatch(
   }
 
   static func decode(_ result: Object) throws -> CGImage {
-    let encoded = try requireString(result, "base64", "decode")
+    let encoded = try requireField(result, "base64", as: String.self, "decode")
     guard let data = Data(base64Encoded: encoded) else {
       throw TestFailure("Invalid base64 image payload")
     }
-    try check(try requireInt(result, "bytes", "decode") == data.count, "Byte count mismatch")
+    try check(try requireField(result, "bytes", as: Int.self, "decode") == data.count, "Byte count mismatch")
     try check(
-      try requireString(result, "sha256", "decode")
+      try requireField(result, "sha256", as: String.self, "decode")
         == SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
       "SHA-256 mismatch")
     guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
@@ -70,8 +70,8 @@ private func requireMatch(
       throw TestFailure("Failed to decode CGImage at index 0")
     }
     try check(
-      try image.width == requireInt(result, "width", "decode")
-        && image.height == requireInt(result, "height", "decode"),
+      try image.width == requireField(result, "width", as: Int.self, "decode")
+        && image.height == requireField(result, "height", as: Int.self, "decode"),
       "Decoded image dimensions mismatch")
     return image
   }
@@ -138,7 +138,7 @@ private func requireMatch(
     try check(try pixel(image, x: 0, y: 10) == [255, 255, 255, 255], "Expected white interior pixel")
     let small = try await raster.result([:], crop: crop, maxDimension: 20, marks: nil)
     let thumbnail = try decode(small)
-    let smallMimeType = try requireString(small, "mimeType", "small")
+    let smallMimeType = try requireField(small, "mimeType", as: String.self, "small")
     try check(
       thumbnail.width == 12 && thumbnail.height == 20 && smallMimeType == "image/jpeg",
       "Unexpected thumbnail size or MIME type")
@@ -165,7 +165,7 @@ private func requireMatch(
       try requireRectMap(fast["cropRect"], "fast.cropRect") == rect,
       "Pre-cropped cropRect diverged")
     try check(
-      try requireString(fast, "sha256", "fast") == requireString(result, "sha256", "result"),
+      try requireField(fast, "sha256", as: String.self, "fast") == requireField(result, "sha256", as: String.self, "result"),
       "Pre-cropped output bytes differed from software crop")
     for x in [200, 201] {
       do {
@@ -317,7 +317,7 @@ private func requireMatch(
     // A thumbnail cannot be recognized at this size. Reuse the probe's original lines and bounds.
     let thumbnail = try await page.result(["maxImageDimension": 32, "ocr": true])
     try check(try decode(thumbnail).width == 32, "Thumbnail width was not 32")
-    let lines = try requireObjectArray(thumbnail, "ocr", "thumbnail")
+    let lines = try requireField(thumbnail, "ocr", as: [Object].self, "thumbnail")
     guard let exported = lines.first(where: { $0["text"] as? String == line.text }) else {
       throw TestFailure("Thumbnail OCR missing expected line \(line.text)")
     }
@@ -326,8 +326,8 @@ private func requireMatch(
         == requireRectMap(line.frame.json, "line.frame.json"),
       "Thumbnail OCR frame diverged")
     let imageOnly = try await page.result(["maxImageDimension": 32])
-    let imageOnlyHash = try requireString(imageOnly, "sha256", "imageOnly")
-    let thumbnailHash = try requireString(thumbnail, "sha256", "thumbnail")
+    let imageOnlyHash = try requireField(imageOnly, "sha256", as: String.self, "imageOnly")
+    let thumbnailHash = try requireField(thumbnail, "sha256", as: String.self, "thumbnail")
     try check(
       imageOnly["ocr"] == nil && imageOnlyHash == thumbnailHash,
       "Image-only result differed from thumbnail with OCR")
@@ -336,7 +336,7 @@ private func requireMatch(
       ["maxImageDimension": 32, "ocr": true, "format": "png"], crop: nil, maxDimension: 32,
       marks: nil)
     try check(try decode(direct).width == 32, "Direct OCR export width was not 32")
-    let directLines = try requireObjectArray(direct, "ocr", "direct")
+    let directLines = try requireField(direct, "ocr", as: [Object].self, "direct")
     guard let directLine = directLines.first(where: { $0["text"] as? String == line.text }) else {
       throw TestFailure("Direct OCR missed \(line.text) when exporting at 32px")
     }
@@ -350,10 +350,10 @@ private func requireMatch(
       request["maxImageDimension"] = 32
       let requested = try await page.result(request)
       try check(
-        try requireString(requested, "sha256", "requested")
-          == requireString(thumbnail, "sha256", "thumbnail"),
+        try requireField(requested, "sha256", as: String.self, "requested")
+          == requireField(thumbnail, "sha256", as: String.self, "thumbnail"),
         "Requested OCR thumbnail bytes differed")
-      let requestedLines = try requireObjectArray(requested, "ocr", "requested")
+      let requestedLines = try requireField(requested, "ocr", as: [Object].self, "requested")
       try check(
         CFEqual(requestedLines as CFArray, lines as CFArray),
         "Requested OCR lines differed from thumbnail OCR")
@@ -386,8 +386,8 @@ private func requireMatch(
       ["screenshotFormat": "png", "ocr": "text", "annotate": true],
       crop: crop, maxDimension: 315, marks: marks)
     try check(
-      try requireInt(marked, "marksDrawn", "marked") == 1
-        && requireInt(marked, "marksOmitted", "marked") == 3,
+      try requireField(marked, "marksDrawn", as: Int.self, "marked") == 1
+        && requireField(marked, "marksOmitted", as: Int.self, "marked") == 3,
       "Unexpected marked badge counts")
     try check(clean["marksDrawn"] == nil && clean["marksOmitted"] == nil, "Clean image reported mark counts")
     let cleanImage = try decode(clean)
@@ -398,11 +398,11 @@ private func requireMatch(
     let fused = try await raster.result(
       ["format": "png"], crop: crop, maxDimension: 315, marks: marks)
     try check(
-      try requireString(fused, "sha256", "fused") == requireString(marked, "sha256", "marked"),
+      try requireField(fused, "sha256", as: String.self, "fused") == requireField(marked, "sha256", as: String.self, "marked"),
       "Fused annotated bytes differed")
     try check(
-      try requireInt(fused, "marksDrawn", "fused") == 1
-        && requireInt(fused, "marksOmitted", "fused") == 3,
+      try requireField(fused, "marksDrawn", as: Int.self, "fused") == 1
+        && requireField(fused, "marksOmitted", as: Int.self, "fused") == 3,
       "Fused mark counts mismatch")
     try check(
       fused["ocr"] == nil && marked["mimeType"] as? String == "image/png",
@@ -410,21 +410,21 @@ private func requireMatch(
     let firstOnly = try await raster.result(
       ["format": "png"], crop: crop, maxDimension: 315, marks: [marks[0]])
     try check(
-      try requireString(firstOnly, "sha256", "firstOnly")
-        == requireString(fused, "sha256", "fused"),
+      try requireField(firstOnly, "sha256", as: String.self, "firstOnly")
+        == requireField(fused, "sha256", as: String.self, "fused"),
       "Colliding marks affected output bytes")
     for result in [clean, marked, textOnly] {
-      let ocr = try requireObjectArray(result, "ocr", "marks")
+      let ocr = try requireField(result, "ocr", as: [Object].self, "marks")
       try check(
         ocr.count == 1 && ocr[0]["text"] as? String == "Window Sample",
         "Unexpected OCR output in marked comparison")
       try check(ocr[0]["confidence"] is Float, "Missing OCR confidence float")
       let frame = try requireRectMap(ocr[0]["frame"], "ocr.frame")
       let center = try requireRectMap(ocr[0]["center"], "ocr.center")
-      let fx = try requireCGFloat(ocr[0]["frame"] as? Object ?? [:], "x", "ocr.frame")
-      let fy = try requireCGFloat(ocr[0]["frame"] as? Object ?? [:], "y", "ocr.frame")
-      let fw = try requireCGFloat(ocr[0]["frame"] as? Object ?? [:], "width", "ocr.frame")
-      let fh = try requireCGFloat(ocr[0]["frame"] as? Object ?? [:], "height", "ocr.frame")
+      let fx = try requireField(ocr[0]["frame"] as? Object ?? [:], "x", as: CGFloat.self, "ocr.frame")
+      let fy = try requireField(ocr[0]["frame"] as? Object ?? [:], "y", as: CGFloat.self, "ocr.frame")
+      let fw = try requireField(ocr[0]["frame"] as? Object ?? [:], "width", as: CGFloat.self, "ocr.frame")
+      let fh = try requireField(ocr[0]["frame"] as? Object ?? [:], "height", as: CGFloat.self, "ocr.frame")
       try check(frame.count == 4, "Unexpected frame dictionary keys")
       try check((110...120).contains(fx) && (116...126).contains(fy), "OCR frame origin out of range")
       try check(
@@ -437,31 +437,31 @@ private func requireMatch(
     let tight = try await raster.result(png, crop: control, maxDimension: 315, marks: label)
     let unmarked = try await raster.result(png, crop: control, maxDimension: 315, marks: nil)
     try check(
-      try requireInt(tight, "marksDrawn", "tight") == 0
-        && requireInt(tight, "marksOmitted", "tight") == 1,
+      try requireField(tight, "marksDrawn", as: Int.self, "tight") == 0
+        && requireField(tight, "marksOmitted", as: Int.self, "tight") == 1,
       "A control filling the crop must not be covered by its badge.")
     try check(
-      try requireString(tight, "base64", "tight") == requireString(unmarked, "base64", "unmarked"),
+      try requireField(tight, "base64", as: String.self, "tight") == requireField(unmarked, "base64", as: String.self, "unmarked"),
       "Tight crop unexpectedly modified image bytes")
     let roomBelow = CGRect(x: 110, y: 116, width: 145, height: 50)
     let below = try await raster.result(png, crop: roomBelow, maxDimension: 315, marks: label)
     try check(
-      try requireInt(below, "marksDrawn", "below") == 1
-        && requireInt(below, "marksOmitted", "below") == 0,
+      try requireField(below, "marksDrawn", as: Int.self, "below") == 1
+        && requireField(below, "marksOmitted", as: Int.self, "below") == 0,
       "Expected badge drawn below control")
     try check(
       try pixel(try decode(below), x: 1, y: 57) == [0, 0, 0, 255],
       "Expected black badge pixel below control")
     let plain = try await raster.result(["format": "png"], crop: nil, maxDimension: 1920, marks: nil)
     let empty = try await raster.result(["format": "png"], crop: nil, maxDimension: 1920, marks: [])
-    let plainHash = try requireString(plain, "sha256", "plain")
-    let emptyHash = try requireString(empty, "sha256", "empty")
+    let plainHash = try requireField(plain, "sha256", as: String.self, "plain")
+    let emptyHash = try requireField(empty, "sha256", as: String.self, "empty")
     try check(
       empty["cropRect"] == nil && plainHash == emptyHash,
       "Empty marks array changed output")
     try check(
-      try requireInt(empty, "marksDrawn", "empty") == 0
-        && requireInt(empty, "marksOmitted", "empty") == 0,
+      try requireField(empty, "marksDrawn", as: Int.self, "empty") == 0
+        && requireField(empty, "marksOmitted", as: Int.self, "empty") == 0,
       "Empty marks array reported non-zero counts")
   }
 
@@ -538,20 +538,20 @@ private func requireMatch(
     let skipped = try await raster.result(
       ["format": "png"], crop: nil, maxDimension: 200, marks: invalidMarks)
     try check(
-      try requireInt(skipped, "marksDrawn", "invalid marks") == 0
-        && requireInt(skipped, "marksOmitted", "invalid marks") == invalidMarks.count,
+      try requireField(skipped, "marksDrawn", as: Int.self, "invalid marks") == 0
+        && requireField(skipped, "marksOmitted", as: Int.self, "invalid marks") == invalidMarks.count,
       "Invalid mark frames were not omitted cleanly")
     try check(
-      try requireString(skipped, "sha256", "invalid marks")
-        == requireString(plain, "sha256", "plain"),
+      try requireField(skipped, "sha256", as: String.self, "invalid marks")
+        == requireField(plain, "sha256", as: String.self, "plain"),
       "Invalid mark frames altered output bytes")
 
     let validMark = ScreenshotMark(ref: "e9", frame: CGRect(x: 20, y: 40, width: 40, height: 20))
     let mixed = try await raster.result(
       ["format": "png"], crop: nil, maxDimension: 200, marks: invalidMarks + [validMark])
     try check(
-      try requireInt(mixed, "marksDrawn", "mixed marks") == 1
-        && requireInt(mixed, "marksOmitted", "mixed marks") == invalidMarks.count,
+      try requireField(mixed, "marksDrawn", as: Int.self, "mixed marks") == 1
+        && requireField(mixed, "marksOmitted", as: Int.self, "mixed marks") == invalidMarks.count,
       "Valid mark alongside invalid mark frames did not render cleanly")
   }
 

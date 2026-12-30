@@ -44,7 +44,7 @@ private final class EmptyPasteboardProvider: NSObject, NSPasteboardItemDataProvi
     try check(board.pasteboardItems?.count == 1, "Alternate representations split into items")
     for (format, expected) in [("text", text), ("html", html)] {
       let result = try readClipboard(["format": format], from: board)
-      try check(try requireString(result, "clipboardData", format) == expected, "Incorrect \(format)")
+      try check(try requireField(result, "clipboardData", as: String.self, format) == expected, "Incorrect \(format)")
       try check(result["accessBehavior"] is String, "Missing access behavior")
     }
     let types = try readClipboard(["format": "types"], from: board)["clipboardData"] as? [[String]]
@@ -56,48 +56,48 @@ private final class EmptyPasteboardProvider: NSObject, NSPasteboardItemDataProvi
       throw TestFailure("Expected at least one pasteboard representation type")
     }
     let automatic = try readClipboard(["format": "base64"], from: board)
-    try check(try requireString(automatic, "uti", "automatic") == first.rawValue, "Wrong default UTI")
+    try check(try requireField(automatic, "uti", as: String.self, "automatic") == first.rawValue, "Wrong default UTI")
     try check(
-      try requireString(automatic, "clipboardData", "automatic")
+      try requireField(automatic, "clipboardData", as: String.self, "automatic")
         == item.data(forType: first)?.base64EncodedString(),
       "Default representation changed bytes")
     let explicit = try readClipboard(
       ["format": "base64", "uti": NSPasteboard.PasteboardType.html.rawValue], from: board)
     try check(
-      try requireString(explicit, "encoding", "explicit") == "base64",
+      try requireField(explicit, "encoding", as: String.self, "explicit") == "base64",
       "Explicit UTI ignored format")
     try check(
-      try requireString(explicit, "clipboardData", "explicit")
+      try requireField(explicit, "clipboardData", as: String.self, "explicit")
         == item.data(forType: .html)?.base64EncodedString(),
       "Explicit representation changed bytes")
-    let inline = try requireObject(
-      try readClipboard(["format": "png"], from: board), "screenshot", "inline png")
+    let inline = try requireField(
+      try readClipboard(["format": "png"], from: board), "screenshot", as: Object.self, "inline png")
     try check(
-      try requireString(inline, "base64", "inline png") == png.base64EncodedString(),
+      try requireField(inline, "base64", as: String.self, "inline png") == png.base64EncodedString(),
       "Inline PNG changed bytes")
     try check(
-      try requireString(inline, "mimeType", "inline png") == "image/png",
+      try requireField(inline, "mimeType", as: String.self, "inline png") == "image/png",
       "Missing inline PNG MIME type")
     try check(
-      try requireInt(inline, "width", "inline png") == 2
-        && requireInt(inline, "height", "inline png") == 1,
+      try requireField(inline, "width", as: Int.self, "inline png") == 2
+        && requireField(inline, "height", as: Int.self, "inline png") == 1,
       "Wrong inline dimensions")
     for (format, expected) in [("rtf", rtf), ("png", png)] {
       let output = dir.appendingPathComponent("export.\(format)")
       var request: Object = ["format": format, "cwd": dir.path, "outputPath": output.lastPathComponent]
       let result = try readClipboard(request, from: board)
-      let receipt = try requireObject(result, "artifact", format)
+      let receipt = try requireField(result, "artifact", as: Object.self, format)
       try check(result["clipboardData"] == nil, "Export returned inline bytes")
       try check(try Data(contentsOf: output) == expected, "Export changed bytes")
-      try check(try requireInt(receipt, "bytes", format) == expected.count, "Wrong byte count")
+      try check(try requireField(receipt, "bytes", as: Int.self, format) == expected.count, "Wrong byte count")
       let digest = SHA256.hash(data: expected).map { String(format: "%02x", $0) }.joined()
-      try check(try requireString(receipt, "sha256", format) == digest, "Wrong digest")
+      try check(try requireField(receipt, "sha256", as: String.self, format) == digest, "Wrong digest")
       let attributes = try FileManager.default.attributesOfItem(atPath: output.path)
       try check(attributes[.posixPermissions] as? Int == 0o600, "Export is not private")
       if format == "png" {
         try check(
-          try requireInt(receipt, "width", format) == 2
-            && requireInt(receipt, "height", format) == 1,
+          try requireField(receipt, "width", as: Int.self, format) == 2
+            && requireField(receipt, "height", as: Int.self, format) == 1,
           "Wrong dimensions")
       }
       let sentinel = Data("already here".utf8)

@@ -1,4 +1,3 @@
-import CoreGraphics
 import Foundation
 import os
 
@@ -61,97 +60,17 @@ func check(
   if try !truth() { throw TestFailure(message, file: file, line: line) }
 }
 
-func requireString(
-  _ object: Object, _ key: String, _ context: String = "",
-  file: StaticString = #fileID, line: UInt = #line
-) throws -> String {
-  guard let value = object[key] as? String else {
+func requireField<T>(
+  _ object: Object,
+  _ key: String,
+  as type: T.Type,
+  _ context: String = "",
+  file: StaticString = #fileID,
+  line: UInt = #line
+) throws -> T {
+  guard let value = object[key] as? T else {
     throw TestFailure(
-      "Expected String for \(key)\(context.isEmpty ? "" : " in \(context)")",
-      file: file, line: line)
-  }
-  return value
-}
-
-func requireInt(
-  _ object: Object, _ key: String, _ context: String = "",
-  file: StaticString = #fileID, line: UInt = #line
-) throws -> Int {
-  guard let value = object[key] as? Int else {
-    throw TestFailure(
-      "Expected Int for \(key)\(context.isEmpty ? "" : " in \(context)")",
-      file: file, line: line)
-  }
-  return value
-}
-
-func requireInt64(
-  _ object: Object, _ key: String, _ context: String = "",
-  file: StaticString = #fileID, line: UInt = #line
-) throws -> Int64 {
-  guard let value = object[key] as? Int64 else {
-    throw TestFailure(
-      "Expected Int64 for \(key)\(context.isEmpty ? "" : " in \(context)")",
-      file: file, line: line)
-  }
-  return value
-}
-
-func requireDouble(
-  _ object: Object, _ key: String, _ context: String = "",
-  file: StaticString = #fileID, line: UInt = #line
-) throws -> Double {
-  guard let value = object[key] as? Double else {
-    throw TestFailure(
-      "Expected Double for \(key)\(context.isEmpty ? "" : " in \(context)")",
-      file: file, line: line)
-  }
-  return value
-}
-
-func requireBool(
-  _ object: Object, _ key: String, _ context: String = "",
-  file: StaticString = #fileID, line: UInt = #line
-) throws -> Bool {
-  guard let value = object[key] as? Bool else {
-    throw TestFailure(
-      "Expected Bool for \(key)\(context.isEmpty ? "" : " in \(context)")",
-      file: file, line: line)
-  }
-  return value
-}
-
-func requireCGFloat(
-  _ object: Object, _ key: String, _ context: String = "",
-  file: StaticString = #fileID, line: UInt = #line
-) throws -> CGFloat {
-  guard let value = object[key] as? CGFloat else {
-    throw TestFailure(
-      "Expected CGFloat for \(key)\(context.isEmpty ? "" : " in \(context)")",
-      file: file, line: line)
-  }
-  return value
-}
-
-func requireObject(
-  _ object: Object, _ key: String, _ context: String = "",
-  file: StaticString = #fileID, line: UInt = #line
-) throws -> Object {
-  guard let value = object[key] as? Object else {
-    throw TestFailure(
-      "Expected Object for \(key)\(context.isEmpty ? "" : " in \(context)")",
-      file: file, line: line)
-  }
-  return value
-}
-
-func requireObjectArray(
-  _ object: Object, _ key: String, _ context: String = "",
-  file: StaticString = #fileID, line: UInt = #line
-) throws -> [Object] {
-  guard let value = object[key] as? [Object] else {
-    throw TestFailure(
-      "Expected [Object] for \(key)\(context.isEmpty ? "" : " in \(context)")",
+      "Expected \(type) for \(key)\(context.isEmpty ? "" : " in \(context)")",
       file: file, line: line)
   }
   return value

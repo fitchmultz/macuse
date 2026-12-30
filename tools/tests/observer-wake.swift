@@ -89,8 +89,8 @@ func AXObserverAddNotification(
         flat.isRead && parsed[0].0 == stepType,
         "Flat read action parsed unexpectedly for \(stepType)")
       try check(
-        try requireString(parsed[0].1, "type", "flat") == parsed[0].0
-          && requireString(parsed[0].1, "ref", "flat") == "e1",
+        try requireField(parsed[0].1, "type", as: String.self, "flat") == parsed[0].0
+          && requireField(parsed[0].1, "ref", as: String.self, "flat") == "e1",
         "Flat read action lost fields for \(stepType)")
     }
     try check(RPCRequest("act", ["actions": reads]).isRead, "Read batch was not marked read-only")
@@ -101,7 +101,7 @@ func AXObserverAddNotification(
     guard let lastDelay = parsedDelay.last else {
       throw TestFailure("Expected delayed action in batch")
     }
-    let lastDelayMs = try requireInt(lastDelay.1, "ms", "delay")
+    let lastDelayMs = try requireField(lastDelay.1, "ms", as: Int.self, "delay")
     try check(
       !delayed.isRead && lastDelayMs == 60_001,
       "Delayed batch did not preserve sleep step or exclusivity")
@@ -138,7 +138,7 @@ func AXObserverAddNotification(
     let parsed = try flat.actions.get()
     try check(parsed.count == 1, "Expected exactly one action for flat open_url")
     try check(
-      try requireInt(flat.params, "windowId", "open_url") == 7 && parsed[0].1["windowId"] == nil,
+      try requireField(flat.params, "windowId", as: Int.self, "open_url") == 7 && parsed[0].1["windowId"] == nil,
       "Flat open_url leaked windowId into action payload")
     try check(
       !RPCRequest("reset_snapshots", ["action": reads[0]]).isRead,
@@ -485,9 +485,9 @@ func AXObserverAddNotification(
     let isolated = AXWake()
     defer { isolated.invalidate() }
     let unsupported = try await isolated.settle(milliseconds: 25)
-    try check(try requireString(unsupported, "reason", "isolated") == "timer_only", "Expected timer_only")
+    try check(try requireField(unsupported, "reason", as: String.self, "isolated") == "timer_only", "Expected timer_only")
     try check(
-      try requireInt64(unsupported, "elapsedMs", "isolated") >= 25,
+      try requireField(unsupported, "elapsedMs", as: Int64.self, "isolated") >= 25,
       "timer_only settle finished too early")
 
     let longSettle = Task { @MainActor in
@@ -508,13 +508,13 @@ func AXObserverAddNotification(
     }
     let extended = try await wake.settle(milliseconds: quietMs)
     try await change.value
-    try check(try requireString(extended, "reason", "extended") == "quiet", "Expected quiet settle")
+    try check(try requireField(extended, "reason", as: String.self, "extended") == "quiet", "Expected quiet settle")
     guard let delivered = wake.lastAXChange else {
       throw TestFailure("Missing AX change timestamp")
     }
     try check(clock.now >= delivered + .milliseconds(quietMs), "Quiet window returned too early")
     try check(
-      try requireInt64(extended, "elapsedMs", "extended") > quietMs,
+      try requireField(extended, "elapsedMs", as: Int64.self, "extended") > quietMs,
       "Elapsed quiet time did not exceed quiet window")
 
     let noise = Task { @MainActor in
@@ -526,8 +526,8 @@ func AXObserverAddNotification(
     defer { noise.cancel() }
     let capped = try await wake.settle(milliseconds: 200)
     noise.cancel()
-    try check(try requireString(capped, "reason", "capped") == "deadline", "Expected deadline settle")
-    let elapsed = try requireInt64(capped, "elapsedMs", "capped")
+    try check(try requireField(capped, "reason", as: String.self, "capped") == "deadline", "Expected deadline settle")
+    let elapsed = try requireField(capped, "elapsedMs", as: Int64.self, "capped")
     try check(elapsed >= 400 && elapsed < 2500, "Unexpected capped elapsedMs: \(elapsed)")
 
     for cancel in [true, false] {

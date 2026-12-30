@@ -24,8 +24,13 @@ struct LaunchConfig {
                 fputs("Missing value for \(flag)\n", stderr)
                 exit(2)
             }
+            let next = arguments[index + 1]
+            guard !next.hasPrefix("--") else {
+                fputs("Missing value for \(flag) before \(next)\n", stderr)
+                exit(2)
+            }
             index += 1
-            return arguments[index]
+            return next
         }
 
         var index = 1
