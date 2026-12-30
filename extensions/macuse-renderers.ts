@@ -12,6 +12,7 @@ import {
   arrayField,
   batchLabel,
   booleanField,
+  browserTabCountTag,
   browserTabLines,
   browserTarget,
   callNote,
@@ -56,7 +57,8 @@ const targetLabel = (target: Evidence | undefined): string => {
   const pid = numberField(target, "pid");
   const windowId = numberField(target, "windowId");
   const title = stringField(target, "windowTitle");
-  const mode = stringField(target, "windowTitleMatchMode") ?? "exact";
+  const rawMode = clipInline(stringField(target, "windowTitleMatchMode") ?? "exact", 24);
+  const mode = rawMode === "" ? "exact" : rawMode;
   const displayId = numberField(target, "displayId");
   return [
     clipInline(app ?? "", 42),
@@ -515,11 +517,7 @@ const browserSummary = (window: Evidence | undefined): string => {
     return "";
   }
   const url = clipInline(stringField(browser, "url") ?? "", 72);
-  const tabs = arrayField(browser, "tabs").length;
-  const incomplete = browser.truncated === true ? "; scan incomplete" : "";
-  return [url, `[${tabs} tab${tabs === 1 ? "" : "s"} shown${incomplete}]`]
-    .filter(Boolean)
-    .join(" ");
+  return [url, browserTabCountTag(browser)].filter(Boolean).join(" ");
 };
 
 const textSliceSummary = (meta: Evidence): string => {
@@ -761,13 +759,13 @@ const listLines = (meta: Evidence): string[] => {
           ...browserTabLines(entry),
         ];
       }
+      const browser = recordField(entry, "browser");
       const name = clipInline(stringField(entry, "name") ?? stringField(entry, "title") ?? "", 56);
       const tags = key === "windows" ? visibilityTags(entry) : [];
       const prefix = [targetLabel(entry), surfaceRoleTag(entry), ...tags].filter(Boolean).join(" ");
-      return [
-        [prefix, name].filter(Boolean).join(" — "),
-        ...browserTabLines(recordField(entry, "browser")),
-      ];
+      const header = [prefix, name].filter(Boolean).join(" — ");
+      const incomplete = browser?.truncated === true ? browserTabCountTag(browser) : "";
+      return [[header, incomplete].filter(Boolean).join(" "), ...browserTabLines(browser)];
     }),
   );
   return counts === "" ? lines : [counts, ...lines];

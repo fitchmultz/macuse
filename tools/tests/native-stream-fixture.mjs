@@ -45,6 +45,17 @@ export const sessions = { opened: 0, closed: 0 };
 export const gates = new Map();
 /** @type {string[]} */
 export const methods = [];
+export function resetFixture() {
+  sessions.opened = 0;
+  sessions.closed = 0;
+  delete sessions.bundleGate;
+  delete sessions.promptOnFirstUse;
+  delete sessions.helloPid;
+  delete sessions.recordedPid;
+  delete sessions.recordStatusReply;
+  gates.clear();
+  methods.length = 0;
+}
 export const ensureHelperBundle = async () => {
   await sessions.bundleGate;
   return {

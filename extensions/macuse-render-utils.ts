@@ -17,7 +17,7 @@ import {
   sanitizeMultilineText,
 } from "../lib/inline-text.mjs";
 
-export { sanitizeInlineText, sanitizeMultilineText };
+export { sanitizeInlineText };
 
 export type RenderContext = Parameters<NonNullable<ToolRenderers["renderCall"]>>[2];
 
@@ -72,9 +72,15 @@ export const clipInline = (value: string, maxWidth = 72): string => {
 
 /** Sanitize and clip a quoted literal while preserving leading and trailing spaces. */
 export const clipLiteralInline = (value: string, maxWidth = 24): string => {
+  if (maxWidth <= 0) {
+    return "";
+  }
   const plain = sanitizeLiteralText(value);
   if (visibleWidth(plain) <= maxWidth) {
     return plain;
+  }
+  if (maxWidth <= 3) {
+    return ".".repeat(maxWidth);
   }
   // Strict column slicing keeps a double-width grapheme at the boundary from overflowing maxWidth.
   return `${sliceByColumn(plain, 0, maxWidth - 3, true)}...`;
@@ -93,6 +99,12 @@ export const browserTarget = (target: Evidence | undefined): string => {
   ]
     .filter(Boolean)
     .join(" · ");
+};
+
+export const browserTabCountTag = (browser: Evidence | undefined): string => {
+  const tabs = arrayField(browser, "tabs").length;
+  const incomplete = browser?.truncated === true ? "; scan incomplete" : "";
+  return `[${tabs} tab${tabs === 1 ? "" : "s"} shown${incomplete}]`;
 };
 
 export const browserTabLines = (browser: Evidence | undefined): string[] =>
@@ -139,6 +151,8 @@ export const pageStepMetadata = (step: Evidence): Evidence => {
     expression: _expression,
     result: _result,
     value: _value,
+    values: _values,
+    names: _names,
     ...metadata
   } = step;
   return metadata;
@@ -149,6 +163,14 @@ export const batchLabel = (actions: unknown[]): string => {
   const types = actions.filter(isRecord).map((step) => stringField(step, "type"));
   return types[0]?.startsWith("page_") === true ? `${count} · ${types.join(" → ")}` : count;
 };
+
+const sensitiveNativeActions = new Set([
+  "clipboard_write",
+  "type",
+  "paste",
+  "set_value",
+  "replace_text",
+]);
 
 export const callNote = (
   args: Evidence | undefined,
@@ -167,7 +189,10 @@ export const callNote = (
   const privateCall =
     args?.scope === "clipboard" ||
     name === "macuse_record_start" ||
-    actions.some((step) => step.type === "clipboard_write");
+    actions.some((step) => {
+      const type = stringField(step, "type");
+      return type !== undefined && sensitiveNativeActions.has(type);
+    });
   return !expanded && privateCall ? undefined : note;
 };
 
@@ -432,6 +457,19 @@ const clipboardWriteLabel = (action: Evidence | undefined): string => {
   return `(${count} ${count === 1 ? "item" : "items"})`;
 };
 
+const toggleLabel = (
+  action: Evidence | undefined,
+  key: string,
+  whenTrue: string,
+  whenFalse: string,
+): string | undefined => {
+  const value = booleanField(action, key);
+  if (value === undefined) {
+    return undefined;
+  }
+  return value ? whenTrue : whenFalse;
+};
+
 export const dataActionLabel = (type: string, action: Evidence | undefined): string => {
   let detail: string | undefined;
   switch (type) {
@@ -444,18 +482,25 @@ export const dataActionLabel = (type: string, action: Evidence | undefined): str
     case "read_value":
       detail = valueLabel(action?.value);
       break;
+    case "action": {
+      const name = stringField(action, "name");
+      detail = name === undefined ? "" : clipInline(name, 32);
+      break;
+    }
     case "page_fill":
     case "page_click":
     case "page_select":
       break;
     case "page_check":
-    case "set_checked": {
-      const checked = booleanField(action, "checked");
-      if (checked !== undefined) {
-        detail = checked ? "checked" : "unchecked";
-      }
+    case "set_checked":
+      detail = toggleLabel(action, "checked", "checked", "unchecked");
       break;
-    }
+    case "window_minimize":
+      detail = toggleLabel(action, "minimized", "minimize", "restore");
+      break;
+    case "window_fullscreen":
+      detail = toggleLabel(action, "fullscreen", "enter", "exit");
+      break;
     case "window_tile":
       detail = tileLabel(action);
       break;

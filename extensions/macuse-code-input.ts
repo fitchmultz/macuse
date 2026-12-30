@@ -62,7 +62,16 @@ export async function requestVerificationCode(
           tui.requestRender();
         }, FEEDBACK_TIMEOUT_MS);
       };
-      const cancel = (): void => done(undefined);
+      const cleanup = (): void => {
+        digits = "";
+        clearFeedback();
+        signal.removeEventListener("abort", cancel);
+      };
+      const finish = (code: string | undefined): void => {
+        cleanup();
+        done(code);
+      };
+      const cancel = (): void => finish(undefined);
       if (signal.aborted) {
         cancel();
       } else {
@@ -107,8 +116,7 @@ export async function requestVerificationCode(
             cancel();
           } else if (keybindings.matches(data, "tui.select.confirm")) {
             if (digits !== "") {
-              clearFeedback();
-              done(digits);
+              finish(digits);
             } else {
               showFeedback("Enter a code first.");
               tui.requestRender();
@@ -130,9 +138,7 @@ export async function requestVerificationCode(
           }
         },
         dispose(): void {
-          digits = "";
-          clearFeedback();
-          signal.removeEventListener("abort", cancel);
+          cleanup();
         },
       };
       return dialog;

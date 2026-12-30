@@ -3,13 +3,20 @@ import nodeTest from "node:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { findPackageJSON } from "node:module";
+import { findPackageJSON, registerHooks } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as esbuild from "esbuild";
 import { buildPackage } from "../../scripts/build.mjs";
 import { Type } from "typebox";
+import sourceMacuse from "../../extensions/macuse.ts";
 import { primaryTools, recordingTools } from "../../lib/tools.mjs";
-import { methods, mockHelperBundle, screenshotData, sessions } from "./native-stream-fixture.mjs";
+import {
+  methods,
+  mockHelperBundle,
+  resetFixture,
+  screenshotData,
+  sessions,
+} from "./native-stream-fixture.mjs";
 
 nodeTest(
   "the extension build disposes sync and async resources on throw and survives a failed rebuild",
@@ -663,6 +670,8 @@ nodeTest("Pi rejects fractional row and text match positions and page sizes", ()
 });
 
 nodeTest("Pi codemode displays macuse images and receives structured errors", mac, async (t) => {
+  const openedBefore = sessions.opened;
+  const closedBefore = sessions.closed;
   const start = methods.length;
   const f = await scriptedFixture(
     t,
@@ -680,7 +689,18 @@ nodeTest("Pi codemode displays macuse images and receives structured errors", ma
     ],
     [createCodemodeExtension({ mode: "only", models: false })],
   );
-  t.after(() => assert.equal(sessions.closed, sessions.opened, "helper transport left open"));
+  t.after(() => {
+    try {
+      assert.ok(sessions.opened > openedBefore, "expected codemode to open helper transport");
+      assert.equal(
+        sessions.closed - closedBefore,
+        sessions.opened - openedBefore,
+        "helper transport left open",
+      );
+    } finally {
+      resetFixture();
+    }
+  });
   const oldTmp = process.env.TMPDIR;
   process.env.TMPDIR = f.dir;
   try {
@@ -1181,6 +1201,345 @@ nodeTest(
       "Macuse is idle. Pi connects to Macuse Helper on first use.",
       "reset without restart must not launch MacuseHelper.app when idle",
     );
+    assert.deepEqual(f.errors, []);
+  },
+);
+
+/** @typedef {"SIGINT" | "SIGTERM" | "SIGHUP" | "beforeExit"} CleanupEvent */
+
+/** @returns {Record<CleanupEvent, number>} */
+const cleanupListenerCounts = () => ({
+  SIGINT: process.listenerCount("SIGINT"),
+  SIGTERM: process.listenerCount("SIGTERM"),
+  SIGHUP: process.listenerCount("SIGHUP"),
+  beforeExit: process.listenerCount("beforeExit"),
+});
+
+/**
+ * @param {Record<CleanupEvent, number>} base
+ * @param {number} delta
+ * @returns {Record<CleanupEvent, number>}
+ */
+const shiftListenerCounts = (base, delta) => ({
+  SIGINT: base.SIGINT + delta,
+  SIGTERM: base.SIGTERM + delta,
+  SIGHUP: base.SIGHUP + delta,
+  beforeExit: base.beforeExit + delta,
+});
+
+/** @type {{ next?: (() => Promise<unknown>) | undefined }} */
+export const sessionLoaderControl = {};
+
+let sessionMockAttempt = 0;
+
+/**
+ * @param {import("node:test").TestContext} t
+ * @param {() => Promise<unknown>} loader
+ */
+function mockSourceSessionImport(t, loader) {
+  sessionLoaderControl.next = loader;
+  const realSessionUrl = new URL("../../lib/macuse-session.mjs", import.meta.url).href;
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (
+        specifier === "../lib/macuse-session.mjs" &&
+        context.parentURL !== undefined &&
+        new URL(context.parentURL).pathname.endsWith("/extensions/macuse.ts")
+      ) {
+        return {
+          url: `macuse-lifecycle-session://attempt/${++sessionMockAttempt}`,
+          shortCircuit: true,
+        };
+      }
+      return next(specifier, context);
+    },
+    load(url, context, next) {
+      if (url.startsWith("macuse-lifecycle-session://")) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: `
+            import { sessionLoaderControl } from ${JSON.stringify(import.meta.url)};
+            export { failureResult } from ${JSON.stringify(realSessionUrl)};
+            if (typeof sessionLoaderControl.next !== "function") {
+              throw new Error("missing session loader mock");
+            }
+            export const MacuseSession = await sessionLoaderControl.next();
+          `,
+        };
+      }
+      return next(url, context);
+    },
+  });
+  t.after(() => {
+    sessionLoaderControl.next = undefined;
+    hooks.deregister();
+  });
+}
+
+/**
+ * @param {{ constructed: number, stopped: number, calls: number, resets: number }} stats
+ */
+function createFakeSessionClass(stats) {
+  return class FakeMacuseSession {
+    constructor() {
+      stats.constructed += 1;
+    }
+
+    /** @param {string} tool */
+    async callTool(tool) {
+      stats.calls += 1;
+      return {
+        content: [{ type: "text", text: `${tool} ok` }],
+        isError: false,
+        details: { macuse: { tool, isError: false } },
+        structuredContent: {
+          tool,
+          isError: false,
+          error: null,
+          dispatched: false,
+          outcome: null,
+          steps: [],
+          completedCount: null,
+          totalCount: null,
+          savedImage: null,
+        },
+      };
+    }
+
+    async reset() {
+      stats.resets += 1;
+      return {
+        content: [{ type: "text", text: "cleared" }],
+        isError: false,
+        details: { macuse: { tool: "macuse_reset", isError: false, cleared: 1 } },
+        structuredContent: {
+          tool: "macuse_reset",
+          isError: false,
+          error: null,
+          cleared: 1,
+          dispatched: false,
+          outcome: null,
+          steps: [],
+          completedCount: null,
+          totalCount: null,
+          savedImage: null,
+        },
+      };
+    }
+
+    async stop() {
+      stats.stopped += 1;
+    }
+
+    status() {
+      return {
+        native: {
+          running: true,
+          activeRequests: 0,
+          transport: "stdio",
+          sharedDaemon: false,
+          pid: 42,
+        },
+      };
+    }
+  };
+}
+
+nodeTest(
+  "attachProcessCleanup listener counts rise once and return to baseline on stop, shutdown, and failed startup",
+  mac,
+  async (t) => {
+    const f = await fixture(t);
+    t.after(() => resetFixture());
+    const list = f.session.getToolDefinition("macuse_list");
+    const stopCommand = f.session.extensionRunner.getCommand("macuse-stop");
+    if (list === undefined || stopCommand === undefined) {
+      assert.fail("macuse tool or stop command missing");
+    }
+    const baseline = cleanupListenerCounts();
+    const callList = (/** @type {string} */ id) =>
+      list.execute(
+        id,
+        { includeWindows: false, includeApps: false },
+        undefined,
+        undefined,
+        f.session.extensionRunner.createToolContext(id, noSignal),
+      );
+
+    await callList("first-cleanup");
+    assert.deepEqual(cleanupListenerCounts(), shiftListenerCounts(baseline, 1));
+    await callList("second-cleanup");
+    assert.deepEqual(
+      cleanupListenerCounts(),
+      shiftListenerCounts(baseline, 1),
+      "process cleanup listeners must attach only once",
+    );
+
+    await runCommand(f, stopCommand);
+    assert.deepEqual(
+      cleanupListenerCounts(),
+      baseline,
+      "/macuse-stop must detach process cleanup listeners",
+    );
+
+    await callList("after-stop");
+    assert.deepEqual(cleanupListenerCounts(), shiftListenerCounts(baseline, 1));
+    await f.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    assert.deepEqual(
+      cleanupListenerCounts(),
+      baseline,
+      "session_shutdown must detach process cleanup listeners",
+    );
+
+    // Failed startup must also detach process cleanup listeners and allow a clean retry.
+    const beforeFailure = cleanupListenerCounts();
+    mockSourceSessionImport(t, async () => {
+      throw new Error("session startup failed");
+    });
+    const failing = await fixture(t, { installed: false, extensionFactories: [sourceMacuse] });
+    const failingList = failing.session.getToolDefinition("macuse_list");
+    if (failingList === undefined) {
+      assert.fail("source macuse_list tool missing");
+    }
+    await assert.rejects(
+      failingList.execute(
+        "fail-start",
+        { includeWindows: false, includeApps: false },
+        undefined,
+        undefined,
+        failing.session.extensionRunner.createToolContext("fail-start", noSignal),
+      ),
+      /session startup failed/u,
+    );
+    assert.deepEqual(
+      cleanupListenerCounts(),
+      beforeFailure,
+      "failed session startup must detach process cleanup listeners",
+    );
+    assert.deepEqual(f.errors, []);
+    assert.deepEqual(failing.errors, []);
+  },
+);
+
+nodeTest(
+  "runtime handles concurrent getSession, /macuse-status while pending, stop while pending, and getExistingSession rejection retry",
+  mac,
+  async (t) => {
+    const stats = { constructed: 0, stopped: 0, calls: 0, resets: 0 };
+    const FakeSession = createFakeSessionClass(stats);
+    /** @type {Array<{ resolve: (value: unknown) => void, reject: (error: Error) => void }>} */
+    const gatesQueue = [];
+    /** @type {Array<() => void>} */
+    const gateWaiters = [];
+    const waitForGate = async () => {
+      if (gatesQueue.length === 0) {
+        await new Promise((resolve) => {
+          gateWaiters.push(() => resolve(undefined));
+        });
+      }
+      const gate = gatesQueue.shift();
+      if (gate === undefined) {
+        assert.fail("expected pending session gate");
+      }
+      return gate;
+    };
+    // Release any pending gate before fixture's session_shutdown runs on early assertion failure.
+    t.after(() => {
+      while (gatesQueue.length > 0) {
+        gatesQueue.shift()?.resolve(FakeSession);
+      }
+    });
+    mockSourceSessionImport(
+      t,
+      () =>
+        new Promise((resolve, reject) => {
+          gatesQueue.push({ resolve, reject });
+          while (gateWaiters.length > 0) {
+            gateWaiters.shift()?.();
+          }
+        }),
+    );
+    const f = await fixture(t, { installed: false, extensionFactories: [sourceMacuse] });
+    const list = f.session.getToolDefinition("macuse_list");
+    const statusCommand = f.session.extensionRunner.getCommand("macuse-status");
+    const stopCommand = f.session.extensionRunner.getCommand("macuse-stop");
+    const resetCommand = f.session.extensionRunner.getCommand("macuse-reset");
+    if (
+      list === undefined ||
+      statusCommand === undefined ||
+      stopCommand === undefined ||
+      resetCommand === undefined
+    ) {
+      assert.fail("source macuse tools or commands missing");
+    }
+    const callList = (/** @type {string} */ id) =>
+      list.execute(
+        id,
+        { includeWindows: false, includeApps: false },
+        undefined,
+        undefined,
+        f.session.extensionRunner.createToolContext(id, noSignal),
+      );
+    const baseline = cleanupListenerCounts();
+
+    // 1. Concurrent getSession shares one pending load; /macuse-status while pending stays idle.
+    const first = callList("concurrent-1");
+    const second = callList("concurrent-2");
+    const firstGate = await waitForGate();
+    assert.equal(gatesQueue.length, 0, "concurrent callers must share one pending import");
+    assert.deepEqual(cleanupListenerCounts(), shiftListenerCounts(baseline, 1));
+    const pendingStatus = await runCommand(f, statusCommand);
+    assert.match(pendingStatus[0]?.text ?? "", /Macuse is idle/u);
+    assert.equal(stats.constructed, 0, "/macuse-status while pending must not start helper");
+    assert.equal(gatesQueue.length, 0);
+    firstGate.resolve(FakeSession);
+    const [res1, res2] = await Promise.all([first, second]);
+    assert.equal(res1.isError, false);
+    assert.equal(res2.isError, false);
+    assert.equal(stats.constructed, 1);
+    assert.equal(stats.calls, 2);
+    await runCommand(f, stopCommand);
+    assert.equal(stats.stopped, 1);
+    assert.deepEqual(cleanupListenerCounts(), baseline);
+
+    // 2. stop() while pending stops the resolving session, detaches cleanup, and rejects in-flight dispatch.
+    const inFlight = callList("stop-while-pending");
+    const stopGate = await waitForGate();
+    assert.deepEqual(cleanupListenerCounts(), shiftListenerCounts(baseline, 1));
+    const stopping = runCommand(f, stopCommand);
+    stopGate.resolve(FakeSession);
+    const [stopNotices] = await Promise.all([
+      stopping,
+      assert.rejects(inFlight, /macuse session stopped before dispatch/u),
+    ]);
+    assert.match(stopNotices[0]?.text ?? "", /disconnected/u);
+    assert.equal(stats.constructed, 2);
+    assert.equal(stats.stopped, 2);
+    assert.equal(stats.calls, 2);
+    assert.deepEqual(cleanupListenerCounts(), baseline);
+
+    // 3. Rejection observed by getExistingSession (/macuse-reset) clears pending, detaches cleanup, and allows retry.
+    const failingCall = callList("reject-pending");
+    const rejectGate = await waitForGate();
+    const resettingDuringFailure = runCommand(f, resetCommand);
+    rejectGate.reject(new Error("\u001b[31mimport failed\u001b[0m"));
+    const [resetNotices] = await Promise.all([
+      resettingDuringFailure,
+      assert.rejects(failingCall, /import failed/u),
+    ]);
+    assert.deepEqual(resetNotices, [{ text: "import failed", level: "error" }]);
+    assert.deepEqual(cleanupListenerCounts(), baseline);
+
+    // Retry after failed pending load succeeds cleanly.
+    const retry = callList("retry-after-reject");
+    const retryGate = await waitForGate();
+    retryGate.resolve(FakeSession);
+    const retryResult = await retry;
+    assert.equal(retryResult.isError, false);
+    const resetAfterRetry = await runCommand(f, resetCommand);
+    assert.deepEqual(resetAfterRetry, [{ text: "Snapshots cleared: 1", level: "info" }]);
+    assert.equal(stats.resets, 1);
     assert.deepEqual(f.errors, []);
   },
 );
