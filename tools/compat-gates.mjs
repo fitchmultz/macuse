@@ -4,6 +4,7 @@ import { existsSync, readdirSync } from "node:fs";
 
 const nativeTests = [
   "clipboard-workspace",
+  "daemon-installer",
   "helper-bundle",
   "native-observation",
   "objc-bridge",
@@ -15,6 +16,10 @@ const macOnlyRuntimeTests = ["pi-lifecycle"];
 const runtimeTests = [
   "native-client",
   "pi-extension",
+  "pi-extension-images",
+  "pi-extension-locality",
+  "pi-action-cards",
+  "pi-observation-cards",
   ...(process.platform === "darwin" ? macOnlyRuntimeTests : []),
 ];
 const portableTests = readdirSync(new URL("./tests/", import.meta.url))
@@ -61,8 +66,10 @@ export const staticGates = [
   typecheck,
   testGate("portable", portableTests),
   { name: "format", command: "npm", args: ["run", "format:check"] },
+  { name: "size", command: "sh", args: ["tools/check-size.sh"] },
+  { name: "waivers", command: "node", args: ["tools/check-waivers.mjs", "--probe"] },
   // A selected host replaces the development dependencies and lockfile.
-  ...(process.env.PI_COMPAT_HOST === undefined
+  ...(process.env["PI_COMPAT_HOST"] === undefined
     ? [{ name: "lock-freshness", command: "node", args: ["tools/check-lock-freshness.mjs"] }]
     : []),
   { name: "policy", command: "node", args: ["tools/check-engineering-policy.mjs"] },
@@ -74,7 +81,30 @@ export const workflowGates = [
   { name: "workflows", command: "npm", args: ["run", "check:workflows"] },
 ];
 
-export const nativeGates = [testGate("native", nativeTests, nativeTestTimeoutMs)];
+/** @type {Gate[]} */
+export const nativeGates = [
+  ...(process.platform === "darwin"
+    ? [
+        {
+          name: "swift-format",
+          command: "xcrun",
+          args: [
+            "swift-format",
+            "lint",
+            "--configuration",
+            ".swift-format",
+            "--strict",
+            "--recursive",
+            "native",
+            "lib/helper-install.swift",
+            "tools/fixtures",
+            "tools/tests",
+          ],
+        },
+      ]
+    : []),
+  testGate("native", nativeTests, nativeTestTimeoutMs),
+];
 
 // pi-compatibility.yml passes PI_PACKAGE_DIR for official Pi and Fitch Pi.
 // Both check:compat and check:runtime qualify that selected host.

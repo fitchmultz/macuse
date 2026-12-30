@@ -65,7 +65,8 @@ import os
     let owned = board.clearContents()
     pending = Pending(board: board, ownedChangeCount: owned, savedItems: restore.savedItems)
     guard restore.savedItems.isEmpty || writeObjects(board, restore.savedItems) else {
-      throw RPCError(.unknownOutcome, "Could not restore the saved pasteboard.", ["dispatched": true])
+      throw RPCError(
+        .unknownOutcome, "Could not restore the saved pasteboard.", ["dispatched": true])
     }
     pending = nil
     return true
@@ -107,7 +108,8 @@ func pasteboardBackup(_ pb: NSPasteboard) throws -> [NSPasteboardItem] {
     guard !copy.types.isEmpty else {
       throw RPCError(
         .actionFailed,
-        "Cannot preserve the clipboard because an item only offers promised data (for example from Finder or Photos). Copy the content again or set preserveClipboard: false.")
+        "Cannot preserve the clipboard because an item only offers promised data (for example from Finder or Photos). Copy the content again or set preserveClipboard: false."
+      )
     }
     return copy
   }
@@ -183,7 +185,9 @@ struct StagedArtifact: ~Copyable, Sendable {
       throw RPCError(.verificationFailed, "Exported bytes differ from the clipboard data.")
     }
     let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-    let rc = overwrite ? rename(file.path, destination.path)
+    let rc =
+      overwrite
+      ? rename(file.path, destination.path)
       : renamex_np(file.path, destination.path, UInt32(RENAME_EXCL))
     guard rc == 0 else {
       throw RPCError(.actionFailed, "Cannot publish output: \(String(cString: strerror(errno))).")
@@ -231,7 +235,8 @@ private func clipboardItem(_ fields: Object, cwd: String?) throws -> NSPasteboar
     case "text", "html":
       prepared = item.setString(value, forType: key == "text" ? .string : .html)
     case "fileURL":
-      prepared = try item.setString(fileReference(value, cwd: cwd).absoluteString, forType: .fileURL)
+      prepared = try item.setString(
+        fileReference(value, cwd: cwd).absoluteString, forType: .fileURL)
     case "rtfPath", "pngPath":
       let data = try Data(contentsOf: existingPath(value, cwd: cwd))
       if key == "pngPath" {
@@ -299,7 +304,8 @@ func readClipboard(_ request: Object, from board: NSPasteboard) throws -> Object
     }
     result["itemCount"] = items.count
     if format == "types" {
-      let selected = request["itemIndex"] == nil ? items : (items.indices.contains(index) ? [items[index]] : [])
+      let selected =
+        request["itemIndex"] == nil ? items : (items.indices.contains(index) ? [items[index]] : [])
       guard request["itemIndex"] == nil || !selected.isEmpty else {
         throw RPCError(.targetNotFound, "Requested clipboard item is absent.", metadata)
       }

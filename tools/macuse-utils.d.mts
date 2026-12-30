@@ -27,7 +27,11 @@ export function monitorChild(
   child: ChildProcess,
   abort?: AbortSignal,
 ): {
-  closed: Promise<{ code: number | null; signal: NodeJS.Signals | null; error: Error | undefined }>;
+  closed: Promise<{
+    code: number | null;
+    signal: ChildProcess["signalCode"];
+    error: Error | undefined;
+  }>;
   terminate: () => void;
   stop: () => Promise<void>;
 };
@@ -39,7 +43,7 @@ export interface RunCommandResult {
   cwd: string;
   durationMs: number;
   status: number | null;
-  signal: NodeJS.Signals | null;
+  signal: ChildProcess["signalCode"];
   error: string | null;
   stdout: string;
   stderr: string;

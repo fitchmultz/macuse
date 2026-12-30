@@ -37,39 +37,39 @@ function isNullableNumber(value: unknown): boolean {
 
 function isToolEvidence(content: Record<string, unknown>, tool: string, failed: boolean): boolean {
   return (
-    content.tool === tool &&
-    content.isError === failed &&
-    (content.error === null ||
-      (isObject(content.error) && typeof content.error.message === "string")) &&
-    (content.dispatched === null || typeof content.dispatched === "boolean") &&
-    (content.outcome === null ||
-      content.outcome === "not_dispatched" ||
-      content.outcome === "unknown") &&
-    isUnknownArray(content.steps) &&
-    content.steps.every(isObject) &&
-    [content.completedCount, content.totalCount].every(isNullableNumber) &&
-    (content.savedImage === null || isObject(content.savedImage))
+    content["tool"] === tool &&
+    content["isError"] === failed &&
+    (content["error"] === null ||
+      (isObject(content["error"]) && typeof content["error"]["message"] === "string")) &&
+    (content["dispatched"] === null || typeof content["dispatched"] === "boolean") &&
+    (content["outcome"] === null ||
+      content["outcome"] === "not_dispatched" ||
+      content["outcome"] === "unknown") &&
+    isUnknownArray(content["steps"]) &&
+    content["steps"].every(isObject) &&
+    [content["completedCount"], content["totalCount"]].every(isNullableNumber) &&
+    (content["savedImage"] === null || isObject(content["savedImage"]))
   );
 }
 
 function isMacuseResult(value: unknown, tool: string): value is MacuseResult {
   return (
     isObject(value) &&
-    typeof value.isError === "boolean" &&
-    isObject(value.structuredContent) &&
-    isObject(value.details) &&
-    isObject(value.details.macuse) &&
-    isUnknownArray(value.content) &&
-    isToolEvidence(value.structuredContent, tool, value.isError) &&
-    value.content.every((part) => {
+    typeof value["isError"] === "boolean" &&
+    isObject(value["structuredContent"]) &&
+    isObject(value["details"]) &&
+    isObject(value["details"]["macuse"]) &&
+    isUnknownArray(value["content"]) &&
+    isToolEvidence(value["structuredContent"], tool, value["isError"]) &&
+    value["content"].every((part) => {
       if (!isObject(part)) {
         return false;
       }
-      return part.type === "text"
-        ? typeof part.text === "string"
-        : part.type === "image" &&
-            typeof part.data === "string" &&
-            typeof part.mimeType === "string";
+      return part["type"] === "text"
+        ? typeof part["text"] === "string"
+        : part["type"] === "image" &&
+            typeof part["data"] === "string" &&
+            typeof part["mimeType"] === "string";
     })
   );
 }
@@ -78,10 +78,10 @@ function batchActionCount(input: unknown): number | null {
   if (!isObject(input)) {
     return null;
   }
-  if (isUnknownArray(input.actions)) {
-    return input.actions.length;
+  if (isUnknownArray(input["actions"])) {
+    return input["actions"].length;
   }
-  return isObject(input.action) ? 1 : null;
+  return isObject(input["action"]) ? 1 : null;
 }
 
 function notDispatched(tool: string, input: unknown, message: string): MacuseResult {

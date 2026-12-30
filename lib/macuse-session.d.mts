@@ -1,4 +1,4 @@
-import type { JsonObject } from "@earendil-works/pi-ai";
+import type { JsonObject } from "./json-types.d.mts";
 import type { NativeCallOptions, NativeStatus } from "./native-client.mjs";
 
 export type Content =

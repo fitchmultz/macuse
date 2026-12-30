@@ -48,9 +48,9 @@ function validBounds(value) {
   return (
     record(value) &&
     Object.keys(value).length === 4 &&
-    [value.left, value.top, value.width, value.height].every(Number.isSafeInteger) &&
-    Number(value.width) > 0 &&
-    Number(value.height) > 0
+    [value["left"], value["top"], value["width"], value["height"]].every(Number.isSafeInteger) &&
+    Number(value["width"]) > 0 &&
+    Number(value["height"]) > 0
   );
 }
 
@@ -86,13 +86,13 @@ function trustedCodeOrigin(value) {
 function validCode(step) {
   return (
     only(step, "origin", "target", "value") &&
-    trustedCodeOrigin(step.origin) &&
-    record(step.target) &&
-    Object.keys(step.target).length === 1 &&
-    typeof step.target.ref === "string" &&
-    step.target.ref.trim() !== "" &&
-    typeof step.value === "string" &&
-    /^\d+$/u.test(step.value)
+    trustedCodeOrigin(step["origin"]) &&
+    record(step["target"]) &&
+    Object.keys(step["target"]).length === 1 &&
+    typeof step["target"]["ref"] === "string" &&
+    step["target"]["ref"].trim() !== "" &&
+    typeof step["value"] === "string" &&
+    /^\d+$/u.test(step["value"])
   );
 }
 
@@ -104,15 +104,15 @@ function validTimeout(value) {
 // The host validates the action schema. Check the routing envelope and script sources here.
 /** @param {unknown} step @returns {step is Action} */
 function isAction(step) {
-  if (!record(step) || !actionTypes.some((type) => type === step.type)) {
+  if (!record(step) || !actionTypes.some((type) => type === step["type"])) {
     return false;
   }
-  switch (step.type) {
+  switch (step["type"]) {
     case "page_open":
     case "page_navigate":
-      return webURL(step.url) && validTimeout(step.timeoutMs);
+      return webURL(step["url"]) && validTimeout(step["timeoutMs"]);
     case "page_show":
-      return only(step, "bounds") && (step.bounds === undefined || validBounds(step.bounds));
+      return only(step, "bounds") && (step["bounds"] === undefined || validBounds(step["bounds"]));
     case "page_close":
     case "page_return":
       return only(step);
@@ -120,9 +120,9 @@ function isAction(step) {
       return validCode(step);
     case "page_eval":
       return (
-        typeof step.expression === "string" &&
-        step.expression.trim() !== "" &&
-        (step.timeoutMs === undefined || validTimeout(step.timeoutMs))
+        typeof step["expression"] === "string" &&
+        step["expression"].trim() !== "" &&
+        (step["timeoutMs"] === undefined || validTimeout(step["timeoutMs"]))
       );
     default:
       return true;
@@ -157,16 +157,14 @@ function restrictedGalleryURL(url) {
 function isReadStep(step) {
   return (
     record(step) &&
-    (step.type === "page_tabs" || step.type === "page_read" || step.type === "page_wait")
+    (step["type"] === "page_tabs" || step["type"] === "page_read" || step["type"] === "page_wait")
   );
 }
 
 /** @param {chrome.tabs.Tab} tab */
 function displayURL(tab) {
-  if (tab.url !== undefined && tab.url !== "") {
-    return tab.url;
-  }
-  return tab.pendingUrl ?? "";
+  const { url } = tab;
+  return url === undefined || url === "" ? (tab.pendingUrl ?? "") : url;
 }
 
 /** @param {boolean} capabilitiesOnly */
@@ -183,22 +181,21 @@ async function listTabs(capabilitiesOnly) {
     installation: available === undefined ? "store" : "unpacked",
     supportedActions: actionTypes.filter((type) => type !== "page_eval" || pageEvalAvailable),
     pageEvalAvailable,
-    tabs: tabs.flatMap((tab) =>
-      tab.id === undefined || tab.id === chrome.tabs.TAB_ID_NONE
-        ? []
-        : [
-            {
-              tabId: String(tab.id),
-              title: tab.title ?? "",
-              url: displayURL(tab),
-              selected: tab.active,
-              index: tab.index + 1,
-              browserWindowId: tab.windowId,
-              discarded: tab.discarded,
-              frozen: tab.frozen,
-            },
-          ],
-    ),
+    tabs: tabs.flatMap((tab) => {
+      if (tab.id === undefined || tab.id === chrome.tabs.TAB_ID_NONE) {
+        return [];
+      }
+      return {
+        tabId: String(tab.id),
+        title: tab.title ?? "",
+        url: displayURL(tab),
+        selected: tab.active,
+        index: tab.index + 1,
+        browserWindowId: tab.windowId,
+        discarded: tab.discarded,
+        frozen: tab.frozen,
+      };
+    }),
   };
 }
 
@@ -254,10 +251,9 @@ async function previousDocument(tabId, tab) {
     return {};
   }
   const probe = await navigationDocument(tabId, false);
-  if (probe.error !== undefined) {
-    return { absent: errorDocument(probe.error) };
-  }
-  return { id: probe.documentId };
+  return probe.error === undefined
+    ? { id: probe.documentId }
+    : { absent: errorDocument(probe.error) };
 }
 
 /** @typedef {Awaited<ReturnType<typeof previousDocument>>} PreviousDocument */
@@ -512,21 +508,20 @@ async function run(tabId, step, tab) {
 
 /** @param {Awaited<ReturnType<typeof evaluate>>} reply */
 function formatEvalReply(reply) {
-  if (reply.error !== undefined) {
-    return failure(reply.error.code, reply.error.message);
+  const { error, value } = reply;
+  if (error !== undefined) {
+    return failure(error.code, error.message);
   }
-  if (
-    record(reply.value) &&
-    reply.value.ok === false &&
-    typeof reply.value.code === "string" &&
-    typeof reply.value.message === "string"
-  ) {
-    return failure(reply.value.code, reply.value.message, true);
+  if (record(value)) {
+    const { ok, code, message } = value;
+    if (ok === false && typeof code === "string" && typeof message === "string") {
+      return failure(code, message, true);
+    }
+    if (Object.hasOwn(value, "result")) {
+      return { dispatched: true, result: value["result"] };
+    }
   }
-  if (!record(reply.value) || !Object.hasOwn(reply.value, "result")) {
-    return failure("unknown_outcome", "The expression failed or did not return a JSON value.");
-  }
-  return { dispatched: true, result: reply.value.result };
+  return failure("unknown_outcome", "The expression failed or did not return a JSON value.");
 }
 
 /** @param {chrome.tabs.Tab} tab */
@@ -564,33 +559,32 @@ function preflightReply(tab, step) {
 
 /** @param {unknown} step */
 function stepTimeout(step) {
-  return record(step) && typeof step.timeoutMs === "number" ? step.timeoutMs : undefined;
+  return record(step) && typeof step["timeoutMs"] === "number" ? step["timeoutMs"] : undefined;
 }
 
 /** @param {unknown} frame @returns {string | undefined} */
 function frameError(frame) {
-  if (record(frame) && typeof frame.error === "string" && frame.error !== "") {
-    return frame.error;
-  }
-  return;
+  const error = record(frame) ? frame["error"] : undefined;
+  return typeof error === "string" && error !== "" ? error : undefined;
 }
 
 /** @param {Record<string, unknown>} result @param {string} value */
 function codeReply(result, value) {
   const { dispatched, verified, unmounted, error } = result;
-  if (typeof dispatched === "boolean") {
-    if (error === undefined && typeof verified === "boolean") {
-      return { dispatched, verified, ...(unmounted === true ? { unmounted } : {}) };
-    }
-    if (
-      record(error) &&
-      typeof error.code === "string" &&
-      typeof error.message === "string" &&
-      !error.code.includes(value) &&
-      !error.message.includes(value)
-    ) {
-      return { ...failure(error.code, error.message, dispatched), verified: false };
-    }
+  if (typeof dispatched !== "boolean") {
+    return missingReply({ type: "page_enter_code" });
+  }
+  if (error === undefined && typeof verified === "boolean") {
+    return { dispatched, verified, ...(unmounted === true ? { unmounted } : {}) };
+  }
+  const { code, message } = record(error) ? error : {};
+  if (
+    typeof code === "string" &&
+    typeof message === "string" &&
+    !code.includes(value) &&
+    !message.includes(value)
+  ) {
+    return { ...failure(code, message, dispatched), verified: false };
   }
   return missingReply({ type: "page_enter_code" });
 }
@@ -631,13 +625,11 @@ async function inject(tab, tabId, step) {
 /** @param {unknown} step @param {unknown} [error] */
 function missingReply(step, error) {
   let reason = "";
-  if (!record(step) || step.type !== "page_enter_code") {
+  if (!record(step) || step["type"] !== "page_enter_code") {
     const message = error instanceof Error ? error.message : error;
     if (typeof message === "string") {
       const detail = message.trim().split(/\r?\n/u, 1)[0]?.slice(0, 200) ?? "";
-      if (detail !== "") {
-        reason = ` ${detail}`;
-      }
+      reason = detail === "" ? "" : ` ${detail}`;
     }
   }
   return isReadStep(step)
@@ -725,13 +717,13 @@ function parseTabId(tabId) {
 /** @param {Record<string,unknown>} message */
 async function respond({ step, tabId }) {
   const browser = currentBrowser();
-  const isTabList = record(step) && step.type === "page_tabs";
-  if (isTabList && typeof step.browser === "string" && step.browser !== browser) {
+  const isTabList = record(step) && step["type"] === "page_tabs";
+  if (isTabList && typeof step["browser"] === "string" && step["browser"] !== browser) {
     return { browser, skipped: true };
   }
   let enabled;
   try {
-    enabled = (await chrome.storage.local.get("enabled")).enabled;
+    enabled = (await chrome.storage.local.get("enabled"))["enabled"];
   } catch {
     return failure("action_failed", "Could not read Macuse profile access setting.", false);
   }
@@ -743,7 +735,7 @@ async function respond({ step, tabId }) {
     );
   }
   if (isTabList) {
-    return listTabs(step.capabilitiesOnly === true);
+    return listTabs(step["capabilitiesOnly"] === true);
   }
   if (!isAction(step)) {
     return failure("invalid_argument", "Invalid browser step.");
@@ -766,7 +758,6 @@ const chunkMaxEntries = 8;
 const chunkMaxChars = 64 * 1024 * 1024;
 const reconnectDelaysMs = [0, 250, 1_000, 3_000];
 const stableConnectionMs = 5_000;
-
 /** @type {chrome.runtime.Port | undefined} */
 let connection;
 /** @type {Set<chrome.runtime.Port>} */
@@ -778,9 +769,7 @@ let retryAttempt = 0;
 /** @type {ReturnType<typeof setTimeout> | undefined} */
 let reconnectTimer;
 
-/** @typedef {{status: ConnectionStatus}} PopupMessage */
-
-/** @param {chrome.runtime.Port} port @param {PopupMessage} message */
+/** @param {chrome.runtime.Port} port @param {{status: ConnectionStatus}} message */
 function postPopup(port, message) {
   try {
     port.postMessage(message);
@@ -817,8 +806,12 @@ function bufferedChars(chunks) {
   return total;
 }
 
-/** @param {unknown} index @param {unknown} total @returns {{index:number, total:number} | undefined} */
-function parseChunkBounds(index, total) {
+/** @param {Record<string, unknown>} frame */
+function parseChunkFrame(frame) {
+  const { __macuseChunk: id, index, total, slice } = frame;
+  if (typeof id !== "string" || id === "" || typeof slice !== "string") {
+    return;
+  }
   if (typeof index !== "number" || typeof total !== "number") {
     return;
   }
@@ -828,20 +821,7 @@ function parseChunkBounds(index, total) {
   if (total <= 0 || total > chunkMaxTotal || index < 0 || index >= total) {
     return;
   }
-  return { index, total };
-}
-
-/** @param {Record<string, unknown>} frame @returns {{id:string, index:number, total:number, slice:string} | undefined} */
-function parseChunkFrame(frame) {
-  const { __macuseChunk: id, index, total, slice } = frame;
-  if (typeof id !== "string" || id === "" || typeof slice !== "string") {
-    return;
-  }
-  const bounds = parseChunkBounds(index, total);
-  if (bounds === undefined) {
-    return;
-  }
-  return { id, index: bounds.index, total: bounds.total, slice };
+  return { id, index, total, slice };
 }
 
 /** @param {Map<string, ChunkEntry>} chunks @param {Record<string, unknown>} frame */
@@ -937,33 +917,29 @@ function connect(reconnecting = false) {
   connection = port;
   /** @type {Map<string, ChunkEntry>} */
   const chunks = new Map();
-  let received = false;
-  let connectedAt = 0;
-
+  /** @type {number | undefined} */
+  let connectedAt;
   /** @param {Record<string, unknown>} message */
   function handleMessage(message) {
-    if (typeof message.id !== "string") {
+    if (typeof message["id"] !== "string") {
       return;
     }
     if (connectionStatus !== "connected") {
       updateConnection("connected");
     }
-    if (!received) {
-      received = true;
-      connectedAt = Date.now();
-    }
-    if (message.id === "") {
+    connectedAt ??= Date.now();
+    if (message["id"] === "") {
       return;
     }
     void respond(message)
       .then((reply) => {
         if (connection === port) {
-          port.postMessage({ ...reply, id: message.id });
+          port.postMessage({ ...reply, id: message["id"] });
         }
       })
       .catch((/** @type {unknown} */ error) => {
         if (connection === port) {
-          safePostNative(port, { ...missingReply(message.step, error), id: message.id });
+          safePostNative(port, { ...missingReply(message["step"], error), id: message["id"] });
         }
       });
   }
@@ -988,7 +964,9 @@ function connect(reconnecting = false) {
     const error = chrome.runtime.lastError;
     chunks.clear();
     connection = undefined;
-    if (received && Date.now() - connectedAt >= stableConnectionMs) {
+    const firstMessageAt = connectedAt;
+    const received = firstMessageAt !== undefined;
+    if (received && Date.now() - firstMessageAt >= stableConnectionMs) {
       retryAttempt = 0;
     }
     // Reconnect after a working link drops (including handshake-only idle host exits),

@@ -25,12 +25,12 @@ async function quick({ signal }) {
   return withCleanup(
     async () => {
       const ping = await client.call("ping", {}, { signal });
-      assert.ok(isObject(ping) && ping.pong === true && typeof ping.pid === "number");
+      assert.ok(isObject(ping) && ping["pong"] === true && typeof ping["pid"] === "number");
       const access = await client.call("permissions", {}, { signal });
       assert.ok(
         isObject(access) &&
-          typeof access.accessibility === "boolean" &&
-          typeof access.screenCapture === "boolean",
+          typeof access["accessibility"] === "boolean" &&
+          typeof access["screenCapture"] === "boolean",
       );
       const listing = await client.call(
         "list",
@@ -43,9 +43,9 @@ async function quick({ signal }) {
       );
       assert.ok(
         isObject(listing) &&
-          isUnknownArray(listing.apps) &&
-          isUnknownArray(listing.windows) &&
-          isUnknownArray(listing.displays),
+          isUnknownArray(listing["apps"]) &&
+          isUnknownArray(listing["windows"]) &&
+          isUnknownArray(listing["displays"]),
       );
       await assert.rejects(
         client.call(
@@ -62,9 +62,9 @@ async function quick({ signal }) {
       assert.equal(client.status().running, false);
       return {
         permissions: access,
-        apps: listing.apps.length,
-        windows: listing.windows.length,
-        displays: listing.displays.length,
+        apps: listing["apps"].length,
+        windows: listing["windows"].length,
+        displays: listing["displays"].length,
         helperDisconnected: true,
       };
     },
@@ -172,7 +172,7 @@ async function checkMcpClipboard(client) {
     assert.equal(result.isError, false);
     assert.ok(isObject(result.structuredContent));
     assert.ok(
-      result.structuredContent.clipboardData === clipboardData,
+      result.structuredContent["clipboardData"] === clipboardData,
       "Incomplete clipboard data",
     );
     assert.ok(isUnknownArray(result.content));
@@ -200,13 +200,13 @@ async function checkMcpTextSlice(client) {
     });
     assert.equal(result.isError, false);
     const evidence = result.structuredContent;
-    assert.ok(isObject(evidence) && isObject(evidence.textSlice), "Missing text slice");
-    assert.ok(evidence.textSlice.text === "é".repeat(textRange.length), "Incomplete slice");
-    assert.deepEqual(evidence.textSlice.range, textRange);
-    assert.equal(evidence.axText, "Document tree\n[e4] AXTextArea");
-    assert.equal(evidence.snapshotId, "text-slice");
+    assert.ok(isObject(evidence) && isObject(evidence["textSlice"]), "Missing text slice");
+    assert.ok(evidence["textSlice"]["text"] === "é".repeat(textRange.length), "Incomplete slice");
+    assert.deepEqual(evidence["textSlice"]["range"], textRange);
+    assert.equal(evidence["axText"], "Document tree\n[e4] AXTextArea");
+    assert.equal(evidence["snapshotId"], "text-slice");
     if (screenshot) {
-      assert.match(String(evidence.mcpNotice), /screenshot.*omitted/iu);
+      assert.match(String(evidence["mcpNotice"]), /screenshot.*omitted/iu);
     }
   }
 }
@@ -227,11 +227,14 @@ async function checkNearLimitCapture(client) {
   assert.equal(result.isError, false);
   assert.deepEqual(result._meta, protocolMetadata(client));
   assert.ok(isObject(result.structuredContent));
-  assert.equal(result.structuredContent.snapshotId, "near-stdio-limit");
-  assert.ok(result.structuredContent.axText === "x".repeat(nearLimitAxLength), "AX text changed");
-  const elements = result.structuredContent.elements;
+  assert.equal(result.structuredContent["snapshotId"], "near-stdio-limit");
+  assert.ok(
+    result.structuredContent["axText"] === "x".repeat(nearLimitAxLength),
+    "AX text changed",
+  );
+  const elements = result.structuredContent["elements"];
   assert.ok(isUnknownArray(elements) && elements.length === 1 && isObject(elements[0]));
-  assert.ok(elements[0].value === "y".repeat(nearLimitElementLength), "AX elements changed");
+  assert.ok(elements[0]["value"] === "y".repeat(nearLimitElementLength), "AX elements changed");
   assert.ok(isUnknownArray(result.content));
   const image = result.content.find((part) => isObject(part) && part.type === "image");
   assert.ok(isObject(image) && image.data === "A".repeat(nearLimitImageLength), "Image changed");
@@ -269,12 +272,12 @@ async function checkOversizeAction(client) {
       savedImage: null,
     },
   );
-  assert.equal(result.structuredContent.focusChanged, true);
-  assert.equal(result.structuredContent.userFocusChanged, false);
-  assert.match(String(result.structuredContent.mcpNotice), /screenshot.*omitted/iu);
-  assert.equal(result.structuredContent.axText, undefined);
+  assert.equal(result.structuredContent["focusChanged"], true);
+  assert.equal(result.structuredContent["userFocusChanged"], false);
+  assert.match(String(result.structuredContent["mcpNotice"]), /screenshot.*omitted/iu);
+  assert.equal(result.structuredContent["axText"], undefined);
   assert.ok(isUnknownArray(result.content));
-  assert.deepEqual(result.content, [{ type: "text", text: result.structuredContent.mcpNotice }]);
+  assert.deepEqual(result.content, [{ type: "text", text: result.structuredContent["mcpNotice"] }]);
 }
 
 /** @param {import("@modelcontextprotocol/client").ProtocolEra} era */
@@ -298,9 +301,9 @@ async function offlineMcp(era) {
         assert.equal(r.isError, true);
         assert.deepEqual(r._meta, protocolMetadata(client));
         assert.ok(isObject(r.structuredContent));
-        assert.equal(r.structuredContent.isError, true);
-        assert.equal(r.structuredContent.dispatched, false);
-        assert.equal(r.structuredContent.outcome, "not_dispatched");
+        assert.equal(r.structuredContent["isError"], true);
+        assert.equal(r.structuredContent["dispatched"], false);
+        assert.equal(r.structuredContent["outcome"], "not_dispatched");
       }
       const browserOnDisplay = await client.callTool({
         name: "macuse_observe",
@@ -309,16 +312,16 @@ async function offlineMcp(era) {
       assert.equal(browserOnDisplay.isError, true);
       assert.deepEqual(browserOnDisplay._meta, protocolMetadata(client));
       assert.ok(isObject(browserOnDisplay.structuredContent));
-      assert.equal(browserOnDisplay.structuredContent.dispatched, false);
+      assert.equal(browserOnDisplay.structuredContent["dispatched"], false);
       const capture = await client.callTool(
         { name: "macuse_observe", arguments: { windowId: 7, screenshot: true } },
         { timeout: 5_000 },
       );
       assert.equal(capture.isError, false);
       assert.ok(isObject(capture.structuredContent));
-      assert.equal(capture.structuredContent.snapshotId, "mcp-fixture");
-      assert.equal(capture.structuredContent.image, undefined);
-      assert.equal(capture.structuredContent.savedImage, null);
+      assert.equal(capture.structuredContent["snapshotId"], "mcp-fixture");
+      assert.equal(capture.structuredContent["image"], undefined);
+      assert.equal(capture.structuredContent["savedImage"], null);
       assert.ok(isUnknownArray(capture.content));
       const images = capture.content.filter((part) => isObject(part) && part.type === "image");
       assert.equal(images.length, 1);
@@ -326,7 +329,7 @@ async function offlineMcp(era) {
       assert.ok(isObject(image) && typeof image.data === "string");
       assert.equal(image.mimeType, "image/png");
       assert.ok(image.data.length > STDIO_DEFAULT_MAX_BUFFER_SIZE / 2);
-      assert.deepEqual(capture.structuredContent.screenshot, {
+      assert.deepEqual(capture.structuredContent["screenshot"], {
         mimeType: "image/png",
         width: 2048,
         height: 2048,
@@ -375,8 +378,8 @@ async function liveMcp({ signal }) {
         const line = await lines.next();
         assert.ok(line.done !== true);
         const reply = /** @type {unknown} */ (JSON.parse(line.value));
-        assert.ok(isObject(reply) && reply.id === id && isObject(reply.result));
-        return reply.result;
+        assert.ok(isObject(reply) && reply["id"] === id && isObject(reply["result"]));
+        return reply["result"];
       };
       await rpc(1, "initialize", {
         protocolVersion: "2025-11-25",
@@ -388,10 +391,11 @@ async function liveMcp({ signal }) {
         name: "macuse_list",
         arguments: { includeWindows: false, includeDisplays: true },
       });
-      assert.equal(result.isError, false);
-      assert.equal(result._meta, undefined);
+      assert.equal(result["isError"], false);
+      assert.equal(result["_meta"], undefined);
       assert.ok(
-        isObject(result.structuredContent) && isUnknownArray(result.structuredContent.displays),
+        isObject(result["structuredContent"]) &&
+          isUnknownArray(result["structuredContent"]["displays"]),
       );
       child.stdin.end();
       assert.deepEqual(await monitor.closed, { code: 0, signal: null, error: undefined });
@@ -459,6 +463,10 @@ async function main() {
           [
             "--test",
             script("./tests/pi-extension.test.mjs"),
+            script("./tests/pi-extension-images.test.mjs"),
+            script("./tests/pi-extension-locality.test.mjs"),
+            script("./tests/pi-action-cards.test.mjs"),
+            script("./tests/pi-observation-cards.test.mjs"),
             script("./tests/pi-lifecycle.test.mjs"),
           ],
           { stdio: "inherit" },

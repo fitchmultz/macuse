@@ -17,17 +17,14 @@ import {
   type ToolCall,
   type ToolCard,
 } from "@earendil-works/pi-roam/v1/web/transcript";
+import { cardDescription, type Detail, detailOf, file } from "./macuse-card-details.ts";
 import {
-  cardDescription,
   cardLabel,
-  type Detail,
-  detailOf,
   failure,
-  file,
   labelParts,
   recoveryKey,
   sanitizeInline,
-  usePlainHeadline,
+  shouldUsePlainHeadline,
 } from "./macuse-card-format.ts";
 import styles from "./macuse-cards.module.css";
 import { messages } from "./messages.ts";
@@ -47,14 +44,14 @@ function Screenshot({ detail }: { readonly detail: Detail }) {
     .filter(Boolean)
     .join(" · ");
   return (
-    <FileCard.Root className={styles.card}>
+    <FileCard.Root className={styles["card"]}>
       <FileCard.Icon>
         <ImageIcon />
       </FileCard.Icon>
       <FileCard.Title>
         <PathChip label={name === "" ? t("screenshot") : name} path={image.path} />
       </FileCard.Title>
-      <FileCard.Description className={styles.caption}>{caption}</FileCard.Description>
+      <FileCard.Description className={styles["caption"]}>{caption}</FileCard.Description>
     </FileCard.Root>
   );
 }
@@ -64,14 +61,14 @@ function MacuseArtifactCard({ call }: { readonly call: ItemCall }) {
   const detail = detailOf(call, t);
   if (detail.image !== undefined) {
     return (
-      <Stack align="stretch" gap="small" className={styles.panel}>
+      <Stack align="stretch" gap="small" className={styles["panel"]}>
         <Screenshot detail={detail} />
         <Notices detail={detail} />
       </Stack>
     );
   }
   const { kind, object, count } = labelParts(call, t);
-  const title = usePlainHeadline(call)
+  const title = shouldUsePlainHeadline(call)
     ? t("plainHeadline", object, kind, count)
     : t("headline", object, kind, false, count);
   let caption: string;
@@ -84,13 +81,13 @@ function MacuseArtifactCard({ call }: { readonly call: ItemCall }) {
     caption = [detail.target, summary].filter(Boolean).join(" · ");
   }
   return (
-    <Stack align="stretch" gap="small" className={styles.panel}>
-      <FileCard.Root className={styles.card}>
+    <Stack align="stretch" gap="small" className={styles["panel"]}>
+      <FileCard.Root className={styles["card"]}>
         <FileCard.Icon>
           <ComputerIcon />
         </FileCard.Icon>
         <FileCard.Title>{title}</FileCard.Title>
-        <FileCard.Description className={styles.caption}>
+        <FileCard.Description className={styles["caption"]}>
           {caption === "" ? t("noScreenshot") : caption}
         </FileCard.Description>
       </FileCard.Root>
@@ -111,10 +108,10 @@ function Notice({
       align="start"
       direction="row"
       gap="small"
-      className={error ? styles.negative : styles.warning}
+      className={error ? styles["negative"] : styles["warning"]}
     >
       {error ? <ErrorIcon /> : <WarningIcon />}
-      <Text className={styles.line}>{children}</Text>
+      <Text className={styles["line"]}>{children}</Text>
     </Stack>
   );
 }
@@ -140,41 +137,40 @@ function Notices({
   );
 }
 
-function Step({ item, live }: { readonly item: Detail["items"][number]; readonly live: boolean }) {
+function Step({ item }: { readonly item: Detail["items"][number] }) {
   const { t } = useMessages(messages);
-  const muted = !item.done && !item.failed && !item.unconfirmed && !item.pending;
+  const plain = () => t("plainHeadline", item.object, item.kind, 1);
   let Icon = ComputerIcon;
-  let className = styles.row;
-  if (item.failed) {
-    Icon = ErrorIcon;
-    className = styles.failed;
-  } else if (item.unconfirmed) {
-    Icon = WarningIcon;
-    className = styles.unconfirmed;
-  } else if (item.done) {
-    Icon = CheckIcon;
-  } else if (muted) {
-    className = styles.muted;
-  }
+  let className = styles["row"];
   let text: string;
-  if (item.pending) {
-    text = t("headline", item.object, item.kind, true, 1);
-  } else if (item.done) {
-    text = t("headline", item.object, item.kind, false, 1);
-  } else {
-    text = t("plainHeadline", item.object, item.kind, 1);
-  }
-  if (item.failed) {
-    text = t("stepFailed", text);
-  } else if (item.unconfirmed) {
-    text = t("incomplete", text);
-  } else if (muted) {
-    text = t(live ? "queued" : "notRun", text);
+  switch (item.status) {
+    case "done":
+      Icon = CheckIcon;
+      text = t("headline", item.object, item.kind, false, 1);
+      break;
+    case "failed":
+      Icon = ErrorIcon;
+      className = styles["failed"];
+      text = t("stepFailed", plain());
+      break;
+    case "unconfirmed":
+      Icon = WarningIcon;
+      className = styles["unconfirmed"];
+      text = t("incomplete", plain());
+      break;
+    case "pending":
+      text = t("headline", item.object, item.kind, true, 1);
+      break;
+    case "queued":
+    case "notRun":
+      className = styles["muted"];
+      text = t(item.status, plain());
+      break;
   }
   return (
     <Stack role="listitem" className={className} direction="row" gap="small" align="start">
       <Icon />
-      <Text className={styles.line}>{t("step", item.index + 1, text)}</Text>
+      <Text className={styles["line"]}>{t("step", item.index + 1, text)}</Text>
     </Stack>
   );
 }
@@ -184,21 +180,18 @@ function MacuseDetail({ call }: { readonly call: ToolCall | NestedCall }) {
   const detail = detailOf(call, t);
   const { target, facts, image, items } = detail;
   const context = [target, facts, image?.metadata].filter(Boolean).join(" · ");
-  const live =
-    detail.reason === undefined &&
-    (call.status === "running" || call.status === "pending" || call.status === "parked");
   return (
-    <Stack align="stretch" gap="small" className={styles.panel}>
+    <Stack align="stretch" gap="small" className={styles["panel"]}>
       {context !== "" && (
-        <Stack className={styles.context} direction="row" align="start" gap="small">
+        <Stack className={styles["context"]} direction="row" align="start" gap="small">
           <ComputerIcon />
-          <Text className={styles.line}>{context}</Text>
+          <Text className={styles["line"]}>{context}</Text>
         </Stack>
       )}
       {items.length > 0 && (
         <Stack role="list" gap="small">
           {items.map((item) => (
-            <Step key={item.index} item={item} live={live} />
+            <Step key={item.index} item={item} />
           ))}
         </Stack>
       )}
@@ -232,7 +225,8 @@ export function macuseCard(tool: string): ToolCard {
         ? /"saveImagePath"\s*:\s*"(?:\s|\\(?:[fnrt]|u00(?:0[9aAcCdD]|20)))*(?:\\(?![fnrt]|u00(?:0[9aAcCdD]|20)|$)|[^"\\\s])/u.test(
             args.text,
           )
-        : typeof args.value.saveImagePath === "string" && args.value.saveImagePath.trim() !== "",
+        : typeof args.value["saveImagePath"] === "string" &&
+          args.value["saveImagePath"].trim() !== "",
     item: MacuseArtifactCard,
     ...(nativeImages ? {} : { detail: MacuseDetail }),
     callDetail: MacuseNestedDetail,

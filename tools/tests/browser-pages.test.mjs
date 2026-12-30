@@ -58,8 +58,8 @@ function fixture(transport = {}) {
     async call(method, params) {
       calls.push({ method, ...params });
       assert.equal(method, "browser_page");
-      assert.ok(typeof params.script === "string");
-      const reply = /** @type {unknown} */ (runInContext(params.script, page));
+      assert.ok(typeof params["script"] === "string");
+      const reply = /** @type {unknown} */ (runInContext(params["script"], page));
       assert.ok(typeof reply === "string");
       return {
         ...transport,
@@ -116,14 +116,14 @@ nodeTest("published page actions validate for linked profiles and pinned native 
   ]) {
     const { valid, errorMessage } = validateInput(input);
     assert.ok(valid, errorMessage);
-    assert.deepEqual(validatedInput("macuse_act", input).actions, input.actions);
+    assert.deepEqual(validatedInput("macuse_act", input)["actions"], input.actions);
   }
 });
 
 nodeTest("linked presentation and private entry expose no internal wire fields", () => {
   const route = { browserId: "profile", tabId };
   const input = { ...route, action: enterCode };
-  assert.deepEqual(validatedInput("macuse_act", input).actions, [enterCode]);
+  assert.deepEqual(validatedInput("macuse_act", input)["actions"], [enterCode]);
   for (const action of [
     { ...show, bounds: { left: 0, top: 0, width: 800, height: 600 } },
     { ...returnTab, browserWindowId: 4 },
@@ -241,8 +241,8 @@ nodeTest(
       { method: "browser_page", windowId, tabIndex: 2, mutating: false },
       { method: "browser_page", ...pinned, mutating: true },
     ]);
-    assert.equal(calls[0]?.tabId, undefined);
-    assert.equal(calls[1]?.tabIndex, undefined);
+    assert.equal(calls[0]?.["tabId"], undefined);
+    assert.equal(calls[1]?.["tabIndex"], undefined);
     assert.equal(document.marks, 1);
     const evaluation = { title: "Fixture", marks: [1, null] };
     assert.partialDeepStrictEqual(result, {
@@ -260,7 +260,7 @@ nodeTest(
     });
     const { valid, errorMessage } = validateOutput(result);
     assert.ok(valid, errorMessage);
-    assert.equal(result.steps[1]?.value, undefined);
+    assert.equal(result.steps[1]?.["value"], undefined);
   },
 );
 
@@ -272,7 +272,7 @@ nodeTest("page_eval returns JSON null for an expression that evaluates to undefi
   });
   assert.equal(result.isError, false, result.error?.message);
   assert.equal(document.marks, 1);
-  assert.equal(result.steps[0]?.result, null);
+  assert.equal(result.steps[0]?.["result"], null);
 });
 
 nodeTest("page_eval serializes once and returns normalized JSON", async () => {
@@ -286,7 +286,7 @@ nodeTest("page_eval serializes once and returns normalized JSON", async () => {
   });
   assert.equal(result.isError, false, result.error?.message);
   assert.equal(document.marks, 1);
-  assert.deepEqual(result.steps[0]?.result, { marks: 1 });
+  assert.deepEqual(result.steps[0]?.["result"], { marks: 1 });
   const { valid, errorMessage } = validateOutput(result);
   assert.ok(valid, errorMessage);
 });
@@ -359,7 +359,7 @@ nodeTest("Apple Events reports page_eval syntax, execution and serialization err
       tabIndex: 2,
       action: { type: "page_eval", expression },
     });
-    assert.equal(result.error?.code, "action_failed");
+    assert.equal(result.error?.["code"], "action_failed");
     assert.match(result.error.message, reason);
     assert.notEqual(result.outcome, "unknown");
   }
@@ -390,7 +390,7 @@ nodeTest("page_wait tolerates navigation but stops on permanent tab errors", asy
       throw new NativeRpcError(code, "Cannot access a navigating tab.");
     };
     const failed = await session.callTool("macuse_act", input);
-    assert.equal(failed.structuredContent.error?.code, code);
+    assert.equal(failed.structuredContent.error?.["code"], code);
     assert.equal(calls, 1);
   }
 });
@@ -444,7 +444,7 @@ nodeTest("an expired page wait preserves an earlier edit and skips later mutatio
     actions: [mark, { ...wait, url: "/missing", timeoutMs: 50 }, mark],
   });
   assert.equal(document.marks, 1);
-  assert.equal(calls.filter((call) => call.mutating === true).length, 1);
+  assert.equal(calls.filter((call) => call["mutating"] === true).length, 1);
   assert.partialDeepStrictEqual(result, {
     isError: true,
     dispatched: true,
@@ -476,10 +476,10 @@ nodeTest(
       ...pinned,
       action: { ...wait, url: "/missing", timeoutMs: 50 },
     });
-    assert.equal(result.error?.code, "verification_failed");
+    assert.equal(result.error?.["code"], "verification_failed");
     assert.doesNotMatch(result.error.message, /example\.test|Fixture/u);
-    assert.equal(result.steps[0]?.url, undefined);
-    assert.equal(result.steps[0]?.title, undefined);
+    assert.equal(result.steps[0]?.["url"], undefined);
+    assert.equal(result.steps[0]?.["title"], undefined);
   },
 );
 
@@ -505,7 +505,7 @@ for (const cause of ["caller cancellation", "batch deadline"]) {
     let waiting;
     nativeClient.call = async (...args) => {
       const response = await execute(...args);
-      if (args[1].mutating === false) {
+      if (args[1]["mutating"] === false) {
         waiting = args[2]?.signal;
         if (cause === "caller cancellation") {
           controller.abort();
@@ -601,7 +601,7 @@ nodeTest("page wait does not pair a previous title with a new URL", async () => 
     },
     steps: [{ url, timedOut: true }],
   });
-  assert.equal(result.steps[0]?.title, undefined);
+  assert.equal(result.steps[0]?.["title"], undefined);
 });
 
 nodeTest("a malformed Apple Events result or error cannot pin a new tab ID", async () => {
@@ -619,9 +619,9 @@ nodeTest("a malformed Apple Events result or error cannot pin a new tab ID", asy
       tabIndex: 2,
       action: read,
     });
-    assert.equal(result.error?.code, transportError ? "target_changed" : "action_failed");
-    assert.equal(result.tabId, undefined);
-    assert.equal(result.tabIndex, 2);
+    assert.equal(result.error?.["code"], transportError ? "target_changed" : "action_failed");
+    assert.equal(result["tabId"], undefined);
+    assert.equal(result["tabIndex"], 2);
   }
 });
 
@@ -981,7 +981,7 @@ nodeTest(
       { ...pinned, actions: [{ type: "page_upload", target: { css: "input" }, path: target }] },
       {
         call: async (_method, params) => {
-          sent.push(params.script);
+          sent.push(params["script"]);
           return {
             tabId,
             reply: JSON.stringify({
@@ -1142,7 +1142,7 @@ nodeTest("page_upload opens and closes 120 files sequentially one handle at a ti
     { ...pinned, actions: [{ type: "page_upload", target: { css: "input" }, paths }] },
     {
       call: async (_method, params) => {
-        sent.push(String(params.script));
+        sent.push(String(params["script"]));
         return {
           tabId,
           reply: JSON.stringify({

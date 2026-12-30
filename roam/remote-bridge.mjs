@@ -5,10 +5,25 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-/** @import { SessionCallOptions } from "../lib/macuse-session.mjs" */
+/** @import { SessionCallOptions, SessionOptions } from "../lib/macuse-session.mjs" */
 /** @import { MacuseSessionLike } from "../lib/durable/types.d.mts" */
 
 const MAX_QUEUED_OUTPUT_BYTES = 64 * 1024 * 1024;
+const SHUTDOWN_SIGNALS = /** @type {const} */ (["SIGINT", "SIGTERM", "SIGHUP"]);
+
+/** @typedef {(typeof SHUTDOWN_SIGNALS)[number]} ShutdownSignal */
+
+/** @param {ShutdownSignal} signal */
+function shutdownExitCode(signal) {
+  switch (signal) {
+    case "SIGINT":
+      return 130;
+    case "SIGTERM":
+      return 143;
+    case "SIGHUP":
+      return 129;
+  }
+}
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 function object(value) {
@@ -16,7 +31,7 @@ function object(value) {
 }
 
 function installedSession() {
-  const configured = process.env.PI_CODING_AGENT_DIR;
+  const configured = process.env["PI_CODING_AGENT_DIR"];
   const agentDir =
     configured === undefined || configured === "" ? join(homedir(), ".pi", "agent") : configured;
   const piInstall = join(
@@ -31,7 +46,7 @@ function installedSession() {
   if (existsSync(piInstall)) {
     return piInstall;
   }
-  for (const directory of (process.env.PATH ?? "").split(delimiter)) {
+  for (const directory of (process.env["PATH"] ?? "").split(delimiter)) {
     if (!isAbsolute(directory)) {
       continue;
     }
@@ -90,8 +105,8 @@ async function requestCode(send, id, call, host, signal) {
 
 /** @param {Call} call @param {Record<string, unknown>} params */
 function answerCode(call, { error, value }) {
-  if (object(error) && typeof error.code === "string" && typeof error.message === "string") {
-    call.code?.reject(Object.assign(new Error(error.message), { code: error.code }));
+  if (object(error) && typeof error["code"] === "string" && typeof error["message"] === "string") {
+    call.code?.reject(Object.assign(new Error(error["message"]), { code: error["code"] }));
   } else {
     call.code?.resolve(typeof value === "string" ? value : undefined);
   }
@@ -109,13 +124,13 @@ async function dispatch(session, id, call, tool, params, send) {
   /** @type {SessionCallOptions} */
   const options = {
     signal: call.controller.signal,
-    cwd: typeof params.cwd === "string" ? params.cwd : undefined,
-    timeoutMs: typeof params.timeoutMs === "number" ? params.timeoutMs : undefined,
+    cwd: typeof params["cwd"] === "string" ? params["cwd"] : undefined,
+    timeoutMs: typeof params["timeoutMs"] === "number" ? params["timeoutMs"] : undefined,
   };
-  if (params.privateCode === true) {
+  if (params["privateCode"] === true) {
     options.requestCode = (host, signal) => requestCode(send, id, call, host, signal);
   }
-  const result = await session.callTool(tool, params.input, options);
+  const result = await session.callTool(tool, params["input"], options);
   if (!call.controller.signal.aborted) {
     send({ id, result });
   }
@@ -173,8 +188,8 @@ function parseFrame(line) {
   }
   try {
     const frame = /** @type {unknown} */ (JSON.parse(line));
-    if (object(frame) && frame.jsonrpc === "2.0" && object(frame.params)) {
-      return { id: frame.id, method: frame.method, params: frame.params };
+    if (object(frame) && frame["jsonrpc"] === "2.0" && object(frame["params"])) {
+      return { id: frame["id"], method: frame["method"], params: frame["params"] };
     }
   } catch {
     // A malformed line does not interrupt other calls on the same pipe.
@@ -225,21 +240,40 @@ function bridgeOutput(stopInput) {
   };
 }
 
+/** @param {{ exitIfOverflowed: () => void }} output @param {ShutdownSignal | undefined} signal */
+function exitAfterShutdown(output, signal) {
+  output.exitIfOverflowed();
+  if (signal !== undefined) {
+    // Node leaves stdio descriptors open on destroy; exit after cleanup even if stdout is blocked.
+    process.exit(shutdownExitCode(signal));
+  }
+}
+
 /** @param {MacuseSessionLike} session */
 async function serve(session) {
   /** @type {Map<number, Call>} */
   const calls = new Map();
   let inputFailed = false;
+  /** @type {ShutdownSignal | undefined} */
+  let shutdownSignal;
   const isInputFailed = () => inputFailed;
   const stopInput = () => {
     inputFailed = true;
     process.stdin.destroy();
+  };
+  /** @param {ShutdownSignal} signal */
+  const onShutdownSignal = (signal) => {
+    shutdownSignal ??= signal;
+    stopInput();
   };
   process.stdin.on("error", stopInput);
   const output = bridgeOutput(stopInput);
   const { send } = output;
   /** @param {number} id @param {number} code @param {string} message */
   const fail = (id, code, message) => send({ id, error: { code, message } });
+  SHUTDOWN_SIGNALS.forEach((signal) => {
+    process.on(signal, onShutdownSignal);
+  });
   try {
     send({ method: "ready" });
     for await (const line of inputLines()) {
@@ -254,7 +288,7 @@ async function serve(session) {
       if (
         frame.method === "call" &&
         typeof frame.id === "number" &&
-        typeof params.tool === "string"
+        typeof params["tool"] === "string"
       ) {
         const { id } = frame;
         if (calls.has(id)) {
@@ -265,7 +299,7 @@ async function serve(session) {
         const call = { controller: new AbortController() };
         calls.set(id, call);
         // Keep reading so cancellation and code answers are handled while a tool is in flight.
-        void dispatch(session, id, call, params.tool, params, send)
+        void dispatch(session, id, call, params["tool"], params, send)
           .catch(() => {
             if (!call.controller.signal.aborted) {
               fail(id, -32603, "Macuse on the target Mac failed during the call.");
@@ -276,13 +310,13 @@ async function serve(session) {
               calls.delete(id);
             }
           });
-      } else if (typeof params.id === "number") {
-        const call = calls.get(params.id);
+      } else if (typeof params["id"] === "number") {
+        const call = calls.get(params["id"]);
         if (call === undefined) {
           continue;
         }
         if (frame.method === "cancel") {
-          calls.delete(params.id);
+          calls.delete(params["id"]);
           cancel(call);
         } else if (frame.method === "code/answer") {
           answerCode(call, params);
@@ -301,14 +335,33 @@ async function serve(session) {
     try {
       await session.stop();
     } finally {
-      output.exitIfOverflowed();
+      process.stdin.off("error", stopInput);
+      SHUTDOWN_SIGNALS.forEach((signal) => {
+        process.off(signal, onShutdownSignal);
+      });
+      exitAfterShutdown(output, shutdownSignal);
     }
   }
 }
 
 /** @param {unknown} value @returns {value is MacuseSessionLike} */
 function isSession(value) {
-  return object(value) && typeof value.callTool === "function" && typeof value.stop === "function";
+  return (
+    object(value) && typeof value["callTool"] === "function" && typeof value["stop"] === "function"
+  );
+}
+
+/** @param {unknown} value @returns {value is new (options: SessionOptions) => unknown} */
+function isSessionConstructor(value) {
+  if (typeof value !== "function") {
+    return false;
+  }
+  const prototype = /** @type {unknown} */ (value.prototype);
+  return (
+    object(prototype) &&
+    typeof prototype["callTool"] === "function" &&
+    typeof prototype["stop"] === "function"
+  );
 }
 
 async function main() {
@@ -318,21 +371,19 @@ async function main() {
   const path = installedSession();
   /** @type {unknown} */
   const loaded = await import(pathToFileURL(path).href);
-  if (!object(loaded) || typeof loaded.MacuseSession !== "function") {
+  const Session = object(loaded) ? loaded["MacuseSession"] : undefined;
+  if (!isSessionConstructor(Session)) {
     throw new Error(
       "The Macuse installation on this Mac does not provide a session. Update Macuse.",
     );
   }
   const settings = /** @type {unknown} */ (JSON.parse(process.argv[1] ?? "{}"));
-  const idle = object(settings) ? settings.idleTimeoutMs : undefined;
-  const prompts = object(settings) ? settings.promptOnFirstUse : undefined;
-  /** @type {unknown} */
-  const session = Reflect.construct(loaded.MacuseSession, [
-    {
-      idleTimeoutMs: typeof idle === "number" ? idle : undefined,
-      promptOnFirstUse: typeof prompts === "boolean" ? prompts : undefined,
-    },
-  ]);
+  const idle = object(settings) ? settings["idleTimeoutMs"] : undefined;
+  const prompts = object(settings) ? settings["promptOnFirstUse"] : undefined;
+  const session = new Session({
+    idleTimeoutMs: typeof idle === "number" ? idle : undefined,
+    promptOnFirstUse: typeof prompts === "boolean" ? prompts : undefined,
+  });
   if (!isSession(session)) {
     throw new Error(
       "The Macuse installation on this Mac does not provide a session. Update Macuse.",

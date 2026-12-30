@@ -51,6 +51,8 @@ async function checkout(home, revision) {
   }
   await copyFile(join(repo, "lib/browser-install.mjs"), join(root, "lib/browser-install.mjs"));
   await copyFile(join(repo, "lib/browser-link.mjs"), join(root, "lib/browser-link.mjs"));
+  await symlink(join(repo, "lib/atomic-write.mjs"), join(root, "lib/atomic-write.mjs"));
+  await symlink(join(repo, "lib/process-signals.mjs"), join(root, "lib/process-signals.mjs"));
   await symlink(join(repo, "lib/browser-actions.mjs"), join(root, "lib/browser-actions.mjs"));
   await symlink(join(repo, "lib/request-budget.mjs"), join(root, "lib/request-budget.mjs"));
   await symlink(join(repo, "lib/request-queue.mjs"), join(root, "lib/request-queue.mjs"));
@@ -250,11 +252,11 @@ nodeTest(
       const path = join(support, browser, "NativeMessagingHosts/com.fitchmultz.macuse.json");
       const registration = /** @type {unknown} */ (JSON.parse(await readFile(path, "utf8")));
       assert.ok(isObject(registration));
-      assert.equal(registration.name, "com.fitchmultz.macuse");
-      assert.equal(registration.type, "stdio");
-      assert.equal(registration.path, launcher);
+      assert.equal(registration["name"], "com.fitchmultz.macuse");
+      assert.equal(registration["type"], "stdio");
+      assert.equal(registration["path"], launcher);
       assert.deepEqual(
-        registration.allowed_origins,
+        registration["allowed_origins"],
         extensionIds.map((item) => `chrome-extension://${item}/`),
       );
     }
@@ -336,7 +338,7 @@ nodeTest(
       JSON.parse(await readFile(join(support, "browser/manifest.json"), "utf8"))
     );
     assert.ok(isObject(installedManifest));
-    assert.equal(installedManifest.version, "1.0.4");
+    assert.equal(installedManifest["version"], "1.0.4");
   },
 );
 

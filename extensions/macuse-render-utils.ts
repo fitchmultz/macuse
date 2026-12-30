@@ -11,18 +11,14 @@ import {
   type Theme,
   type ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
+import { isObject } from "../lib/guards.mjs";
 import {
   sanitizeInlineText,
   sanitizeLiteralText,
   sanitizeMultilineText,
 } from "../lib/inline-text.mjs";
 
-export { sanitizeInlineText };
-
 export type RenderContext = Parameters<NonNullable<ToolRenderers["renderCall"]>>[2];
-
-export const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 
 export const stringField = (
   record: Record<string, unknown> | undefined,
@@ -58,7 +54,7 @@ export const recordField = (
   key: string,
 ): Record<string, unknown> | undefined => {
   const value = record?.[key];
-  return isRecord(value) ? value : undefined;
+  return isObject(value) ? value : undefined;
 };
 
 export const clipInline = (value: string, maxWidth = 72): string => {
@@ -103,19 +99,19 @@ export const browserTarget = (target: Evidence | undefined): string => {
 
 export const browserTabCountTag = (browser: Evidence | undefined): string => {
   const tabs = arrayField(browser, "tabs").length;
-  const incomplete = browser?.truncated === true ? "; scan incomplete" : "";
+  const incomplete = browser?.["truncated"] === true ? "; scan incomplete" : "";
   return `[${tabs} tab${tabs === 1 ? "" : "s"} shown${incomplete}]`;
 };
 
 export const browserTabLines = (browser: Evidence | undefined): string[] =>
   arrayField(browser, "tabs")
-    .filter(isRecord)
+    .filter(isObject)
     .flatMap((tab) => {
-      const target = browserTarget({ tabId: tab.tabId, tabIndex: tab.index });
+      const target = browserTarget({ tabId: tab["tabId"], tabIndex: tab["index"] });
       if (target === "") {
         return [];
       }
-      const selected = tab.selected === true ? " [selected]" : "";
+      const selected = tab["selected"] === true ? " [selected]" : "";
       const title = clipInline(stringField(tab, "title") ?? "", 56);
       return [[target + selected, title].filter(Boolean).join(" — ")];
     });
@@ -137,8 +133,9 @@ export const pageControlLabel = (target: Evidence | undefined): string =>
 export const pageReadLabel = (step: Evidence, input: Evidence | undefined): string => {
   const format = stringField(step, "format") ?? stringField(input, "format") ?? "controls";
   const total = numberField(step, "total");
-  const count = Array.isArray(step.items) ? step.items.length : stringField(step, "text")?.length;
-  const more = step.hasMore === true ? ", more" : "";
+  const items = step["items"];
+  const count = Array.isArray(items) ? items.length : stringField(step, "text")?.length;
+  const more = step["hasMore"] === true ? ", more" : "";
   const summary =
     count === undefined || total === undefined ? "" : ` (${count} of ${total}${more})`;
   return `page_read ${format}${summary}`;
@@ -160,7 +157,7 @@ export const pageStepMetadata = (step: Evidence): Evidence => {
 
 export const batchLabel = (actions: unknown[]): string => {
   const count = `${actions.length} actions`;
-  const types = actions.filter(isRecord).map((step) => stringField(step, "type"));
+  const types = actions.filter(isObject).map((step) => stringField(step, "type"));
   return types[0]?.startsWith("page_") === true ? `${count} · ${types.join(" → ")}` : count;
 };
 
@@ -181,13 +178,13 @@ export const callNote = (
   if (note === undefined) {
     return undefined;
   }
-  const actions = [args?.action, ...arrayField(args, "actions")].filter(isRecord);
+  const actions = [args?.["action"], ...arrayField(args, "actions")].filter(isObject);
   // Free-form notes can repeat an expression or the text being entered.
   if (actions.some((step) => stringField(step, "type")?.startsWith("page_") === true)) {
     return undefined;
   }
   const privateCall =
-    args?.scope === "clipboard" ||
+    args?.["scope"] === "clipboard" ||
     name === "macuse_record_start" ||
     actions.some((step) => {
       const type = stringField(step, "type");
@@ -197,7 +194,7 @@ export const callNote = (
 };
 
 export const isOcrCondition = (condition: Evidence | undefined): boolean =>
-  condition?.kind === "ocr_present" || condition?.kind === "ocr_absent";
+  condition?.["kind"] === "ocr_present" || condition?.["kind"] === "ocr_absent";
 
 export const selectorLabel = (selector: Evidence | undefined): string => {
   const ocr = stringField(selector, "ocr");
@@ -241,7 +238,7 @@ const rowPreview = (
 const whereLabel = (query: Evidence): string | undefined => {
   const filters = arrayField(query, "where");
   const condition = (value: unknown): string =>
-    isRecord(value) ? `${columnLabel(value.column)} ${selectorLabel(value)}` : "";
+    isObject(value) ? `${columnLabel(value["column"])} ${selectorLabel(value)}` : "";
   return filters.length === 0 ? undefined : `where ${rowPreview(filters, condition, " and ")}`;
 };
 
@@ -252,15 +249,15 @@ const rowScope = (input: Evidence | undefined): string => {
 
 export const readRowsLabel = (action: Evidence, input: Evidence | undefined): string => {
   const total = numberField(action, "rowCount");
-  if (total === undefined || !Array.isArray(action.rows)) {
+  const rows = action["rows"];
+  if (total === undefined || !Array.isArray(rows)) {
     return "read_rows";
   }
-  const columns = Array.isArray(action.columns) ? action.columns.length : undefined;
+  const rawColumns = action["columns"];
+  const columns = Array.isArray(rawColumns) ? rawColumns.length : undefined;
   const width = columns === undefined ? "" : `, ${columns} column${columns === 1 ? "" : "s"}`;
   const filtered = rowScope(input) !== "" || arrayField(input, "where").length > 0;
-  const counts = filtered
-    ? `${action.rows.length} matched, ${total} total`
-    : `${action.rows.length} of ${total}`;
+  const counts = filtered ? `${rows.length} matched, ${total} total` : `${rows.length} of ${total}`;
   return `read_rows (${counts} row${total === 1 ? "" : "s"}${width})`;
 };
 
@@ -268,8 +265,8 @@ const rowSelectionLabel = (rows: unknown[]): string => {
   const shown: Evidence[] = [];
   for (const row of rows) {
     if (
-      isRecord(row) &&
-      (shown.length === 0 || row.index !== undefined || row.where !== undefined)
+      isObject(row) &&
+      (shown.length === 0 || row["index"] !== undefined || row["where"] !== undefined)
     ) {
       shown.push(row);
     }
@@ -302,15 +299,16 @@ export const findTextLabel = (step: Evidence, input: Evidence | undefined): stri
   if (total === undefined) {
     return "find_text";
   }
-  const returned = Array.isArray(step.ranges) ? step.ranges.length : undefined;
+  const ranges = step["ranges"];
+  const returned = Array.isArray(ranges) ? ranges.length : undefined;
   const paged = returned !== undefined && (returned !== total || pageLabel(input) !== "");
   const count = paged ? `${returned} of ${total}` : String(total);
-  const more = step.hasMore === true ? ", more" : "";
+  const more = step["hasMore"] === true ? ", more" : "";
   return `find_text (${count} ${total === 1 ? "match" : "matches"}${more})`;
 };
 
 export const rowContext = (action: Evidence, target: string, scope: string): string => {
-  if (action.type === "read_rows") {
+  if (action["type"] === "read_rows") {
     const columns = arrayField(action, "columns");
     return [
       target,
@@ -327,19 +325,17 @@ export const rowContext = (action: Evidence, target: string, scope: string): str
   return [row, target === "" ? "" : `on ${target}`, scope].filter(Boolean).join(" ");
 };
 
-export const wantsOcrText = (args: Evidence | undefined): boolean =>
-  args?.ocr === "text" || args?.ocrAfter === "text";
-
 export const requestsOcr = (args: Evidence | undefined): boolean =>
-  args?.ocr === true ||
-  args?.ocr === "text" ||
-  args?.ocrAfter === true ||
-  args?.ocrAfter === "text";
+  args?.["ocr"] === true ||
+  args?.["ocr"] === "text" ||
+  args?.["ocrAfter"] === true ||
+  args?.["ocrAfter"] === "text";
 
 export const captureLabel = (args: Evidence | undefined): string => {
   const crop = recordField(recordField(args, "observeOptions") ?? args, "cropRef");
   const region = [selectorLabel(crop), withinLabel(crop)].filter(Boolean).join(" ");
-  return [wantsOcrText(args) ? "OCR text" : "", region === "" ? "" : `crop ${region}`]
+  const ocrText = args?.["ocr"] === "text" || args?.["ocrAfter"] === "text";
+  return [ocrText ? "OCR text" : "", region === "" ? "" : `crop ${region}`]
     .filter(Boolean)
     .join(" · ");
 };
@@ -396,8 +392,8 @@ const tileLabel = (action: Evidence | undefined): string => {
 const readTextLabel = (action: Evidence | undefined): string =>
   [
     "read_text",
-    valueLabel(action?.text) ?? stringField(action, "ref"),
-    action?.selectionOnly === true ? "selection" : rangeLabel(recordField(action, "range")),
+    valueLabel(action?.["text"]) ?? stringField(action, "ref"),
+    action?.["selectionOnly"] === true ? "selection" : rangeLabel(recordField(action, "range")),
   ]
     .filter(Boolean)
     .join(" ");
@@ -450,10 +446,11 @@ const openUrlLabel = (action: Evidence | undefined): string => {
 };
 
 const clipboardWriteLabel = (action: Evidence | undefined): string => {
-  if (!Array.isArray(action?.items)) {
+  const items = action?.["items"];
+  if (!Array.isArray(items)) {
     return "";
   }
-  const count = action.items.length;
+  const count = items.length;
   return `(${count} ${count === 1 ? "item" : "items"})`;
 };
 
@@ -480,7 +477,7 @@ export const dataActionLabel = (type: string, action: Evidence | undefined): str
       detail = rangeLabel(recordField(action, "selectedRange")) ?? editLabel(action);
       break;
     case "read_value":
-      detail = valueLabel(action?.value);
+      detail = valueLabel(action?.["value"]);
       break;
     case "action": {
       const name = stringField(action, "name");
@@ -650,8 +647,8 @@ export const extractTextBlocks = (content: unknown): string[] => {
   }
   const texts: string[] = [];
   for (const part of content) {
-    if (isRecord(part) && part.type === "text" && typeof part.text === "string") {
-      texts.push(part.text);
+    if (isObject(part) && part["type"] === "text" && typeof part["text"] === "string") {
+      texts.push(part["text"]);
     }
   }
   return texts;
@@ -663,7 +660,7 @@ export const countImageBlocks = (content: unknown): number => {
   }
   let count = 0;
   for (const part of content) {
-    if (isRecord(part) && part.type === "image") {
+    if (isObject(part) && part["type"] === "image") {
       count++;
     }
   }
@@ -671,10 +668,10 @@ export const countImageBlocks = (content: unknown): number => {
 };
 
 export const extractMacuseMeta = (details: unknown): Record<string, unknown> | undefined => {
-  if (!isRecord(details) || !isRecord(details.macuse)) {
+  if (!isObject(details) || !isObject(details["macuse"])) {
     return undefined;
   }
-  return details.macuse;
+  return details["macuse"];
 };
 
 export const styleOutputBlocks = (

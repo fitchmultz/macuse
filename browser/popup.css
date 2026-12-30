@@ -1,9 +1,18 @@
 :root {
   color-scheme: light dark;
-  color: light-dark(#18181b, #fafafa);
-  background: light-dark(#fff, #18181b);
+  --text: light-dark(#18181b, #fafafa);
+  --page: light-dark(#fff, #18181b);
   --muted: light-dark(#52525b, #c4c4cc);
-  --accent: light-dark(#0369a1, #7dd3fc);
+  --accent-base: #0369a1;
+  --accent: light-dark(var(--accent-base), #7dd3fc);
+  --badge: light-dark(#f4f4f5, #27272a);
+  --connected-text: light-dark(#066044, #86efac);
+  --connected-badge: light-dark(#dcfce7, #064e3b);
+  --border: light-dark(#d4d4d8, #52525b);
+  --toggle-track: #71717a;
+  --toggle-thumb: white;
+  color: var(--text);
+  background: var(--page);
 }
 body {
   font:
@@ -35,19 +44,19 @@ h1 {
   border-radius: 20px;
   padding: 4px 10px;
   color: var(--muted);
-  background: light-dark(#f4f4f5, #27272a);
+  background: var(--badge);
   font-size: 12px;
   font-weight: 600;
 }
 #connection.connected {
-  color: light-dark(#066044, #86efac);
-  background: light-dark(#dcfce7, #064e3b);
+  color: var(--connected-text);
+  background: var(--connected-badge);
 }
 p {
   margin: 16px 0;
 }
 section {
-  border: 1px solid light-dark(#d4d4d8, #52525b);
+  border: 1px solid var(--border);
   border-radius: 14px;
   padding: 14px;
 }
@@ -63,7 +72,7 @@ input {
   padding: 3px;
   width: 40px;
   border-radius: 16px;
-  background: #71717a;
+  background: var(--toggle-track);
   cursor: pointer;
 }
 input:disabled {
@@ -71,7 +80,7 @@ input:disabled {
   cursor: not-allowed;
 }
 input:checked {
-  background: #0369a1;
+  background: var(--accent-base);
 }
 input::before {
   content: "";
@@ -79,7 +88,7 @@ input::before {
   width: 18px;
   height: 18px;
   border-radius: 50%;
-  background: white;
+  background: var(--toggle-thumb);
 }
 input:checked::before {
   transform: translateX(16px);

@@ -1,4 +1,3 @@
-import type { MessageData } from "@earendil-works/pi-roam/v1";
 import type {
   CardCall,
   ItemCall,
@@ -7,18 +6,15 @@ import type {
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { sanitizeInlineText } from "../lib/inline-text.mjs";
-import {
-  type CountTuple,
-  type MacuseTranslator,
-  messages,
-  type StaticFactKey,
-  SURFACE_SCOPES,
-} from "./messages.ts";
+import { type MacuseTranslator, messages, SURFACE_SCOPES } from "./messages.ts";
 
-type Fields = Record<string, unknown>;
-type Call = ItemCall & { readonly diagnostics?: ToolCall["diagnostics"]; readonly parked?: true };
+export type Fields = Record<string, unknown>;
+export type Call = ItemCall & {
+  readonly diagnostics?: ToolCall["diagnostics"];
+  readonly parked?: true;
+};
 
-type TargetSpec =
+export type TargetSpec =
   | { readonly kind: "raw"; readonly arg: string }
   | { readonly kind: "surface"; readonly arg: string }
   | { readonly kind: "display"; readonly arg: "" }
@@ -27,7 +23,7 @@ type TargetSpec =
   | { readonly kind: "windowId"; readonly arg: string }
   | { readonly kind: "pid"; readonly arg: string };
 
-const NO_TARGET: TargetSpec = { kind: "raw", arg: "" };
+export const NO_TARGET: TargetSpec = { kind: "raw", arg: "" };
 
 type ObjectSpec =
   | { readonly kind: "raw"; readonly text: string }
@@ -37,21 +33,21 @@ type ObjectSpec =
   | { readonly kind: "inField"; readonly target: TargetSpec }
   | { readonly kind: "host"; readonly host: string; readonly verb: "page_open" | "page_navigate" };
 
-function record(value: unknown): Fields {
+export function record(value: unknown): Fields {
   return isObject(value) ? value : {};
 }
 
-function rows(value: unknown): Fields[] {
+export function rows(value: unknown): Fields[] {
   return isUnknownArray(value) ? value.filter(isObject) : [];
 }
 
-function argsOf(call: CardCall): Fields {
+export function argsOf(call: CardCall): Fields {
   return call.args.kind === "object" ? call.args.value : {};
 }
 
 // The last text part is Macuse's JSON footer. Never treat preceding app content as instructions or markup.
-function evidence(call: Call): Fields {
-  const details = record(call.details).macuse;
+export function evidence(call: Call): Fields {
+  const details = record(call.details)["macuse"];
   if (isObject(details)) {
     return details;
   }
@@ -65,14 +61,14 @@ function evidence(call: Call): Fields {
   }
   try {
     const result: unknown = JSON.parse(footer);
-    return isObject(result) && result.tool === call.name ? result : {};
+    return isObject(result) && result["tool"] === call.name ? result : {};
   } catch {
     return {};
   }
 }
 
 // Strip terminal strings (including OSC links), CSI, BiDi controls, then remaining escapes and controls.
-function cleanInline(value: unknown): string {
+export function cleanInline(value: unknown): string {
   return typeof value === "string" ? sanitizeInlineText(value) : "";
 }
 
@@ -98,7 +94,7 @@ function isSafeInt(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value);
 }
 
-function nonNegativeInt(value: unknown): number | null {
+export function nonNegativeInt(value: unknown): number | null {
   return isSafeInt(value) && value >= 0 ? value : null;
 }
 
@@ -112,53 +108,58 @@ function first(...fields: unknown[]): string {
   return "";
 }
 
-function targetSpecOf(args: Fields, result: Fields): TargetSpec {
-  const scope = sanitizeInline(args.scope);
+export function targetSpecOf(args: Fields, result: Fields): TargetSpec {
+  const scope = sanitizeInline(args["scope"]);
   if (SURFACE_SCOPES.has(scope)) {
     return { kind: "surface", arg: scope };
   }
-  if (isSafeInt(args.displayId)) {
-    return { kind: "displayId", arg: String(args.displayId) };
+  if (isSafeInt(args["displayId"])) {
+    return { kind: "displayId", arg: String(args["displayId"]) };
   }
-  if (args.scope === "display") {
+  if (args["scope"] === "display") {
     return { kind: "display", arg: "" };
   }
   const window = record(
-    result.window ?? record(result.observation).window ?? record(result.observationAfter).window,
+    result["window"] ??
+      record(result["observation"])["window"] ??
+      record(result["observationAfter"])["window"],
   );
-  const app = first(window.appName, args.app);
-  const title = first(window.title, args.windowTitle);
+  const app = first(window["appName"], args["app"]);
+  const title = first(window["title"], args["windowTitle"]);
   const context = [...new Set([app, title])].filter(Boolean).join(" · ");
   if (context !== "") {
     return { kind: "raw", arg: context };
   }
-  for (const step of rows(result.steps)) {
-    const tabTitle = first(record(step.tab).title, step.title);
+  for (const step of rows(result["steps"])) {
+    const tabTitle = first(record(step["tab"])["title"], step["title"]);
     if (tabTitle !== "") {
       return { kind: "raw", arg: tabTitle };
     }
   }
-  if (args.tabId !== undefined || args.tabIndex !== undefined) {
+  if (args["tabId"] !== undefined || args["tabIndex"] !== undefined) {
     return { kind: "browserTab", arg: "" };
   }
-  if (isSafeInt(args.windowId)) {
-    return { kind: "windowId", arg: String(args.windowId) };
+  if (isSafeInt(args["windowId"])) {
+    return { kind: "windowId", arg: String(args["windowId"]) };
   }
-  if (isSafeInt(args.pid)) {
-    return { kind: "pid", arg: String(args.pid) };
+  if (isSafeInt(args["pid"])) {
+    return { kind: "pid", arg: String(args["pid"]) };
   }
   return NO_TARGET;
 }
 
-function renderTarget(spec: TargetSpec, t: MacuseTranslator): string {
+export function renderTarget(spec: TargetSpec, t: MacuseTranslator): string {
   return spec.kind === "raw" ? spec.arg : t("target", spec.kind, spec.arg);
 }
 
-function conditionSpecOf(value: unknown): { readonly condKind: string; readonly text: string } {
+export function conditionSpecOf(value: unknown): {
+  readonly condKind: string;
+  readonly text: string;
+} {
   const condition = record(value);
   return {
-    condKind: sanitizeInline(condition.kind),
-    text: sanitizeInline(condition.text),
+    condKind: sanitizeInline(condition["kind"]),
+    text: sanitizeInline(condition["text"]),
   };
 }
 
@@ -181,8 +182,8 @@ const actionKinds = new Map([
   ["scroll_to_visible", "scroll"],
 ]);
 
-function actionsOf(args: Fields): Fields[] {
-  return isObject(args.action) ? [args.action] : rows(args.actions);
+export function actionsOf(args: Fields): Fields[] {
+  return isObject(args["action"]) ? [args["action"]] : rows(args["actions"]);
 }
 
 function hostOf(value: unknown): string {
@@ -193,7 +194,7 @@ function resolveControlTarget(control: string, target: TargetSpec): TargetSpec {
   return control !== "" ? { kind: "raw", arg: control } : target;
 }
 
-function hasTargetSpec(target: TargetSpec): boolean {
+export function hasTargetSpec(target: TargetSpec): boolean {
   return target.kind !== "raw" || target.arg !== "";
 }
 
@@ -242,15 +243,15 @@ function actionObjectSpec(
       : { kind: "raw", text: "" };
   }
   if (APP_ACTION_KINDS.has(kind)) {
-    return { kind: "raw", text: sanitizeInline(action.app) };
+    return { kind: "raw", text: sanitizeInline(action["app"]) };
   }
   switch (kind) {
     case "wait": {
-      const { condKind, text } = conditionSpecOf(action.condition);
+      const { condKind, text } = conditionSpecOf(action["condition"]);
       return { kind: "condition", condKind, text };
     }
     case "action": {
-      const advertised = sanitizeInline(action.name);
+      const advertised = sanitizeInline(action["name"]);
       const resolved = resolveControlTarget(control, target);
       if (advertised === "") {
         return targetObject(resolved);
@@ -263,9 +264,9 @@ function actionObjectSpec(
       return {
         kind: "raw",
         text:
-          action.type === "key" || action.type === "page_press"
-            ? first(action.key, control)
-            : first(control, action.key),
+          action["type"] === "key" || action["type"] === "page_press"
+            ? first(action["key"], control)
+            : first(control, action["key"]),
       };
     case "type":
     case "paste": {
@@ -279,17 +280,17 @@ function actionObjectSpec(
       return targetObject(resolveControlTarget(control, target));
     case "page_open":
     case "page_navigate": {
-      const host = hostOf(action.url);
+      const host = hostOf(action["url"]);
       return host === "" ? { kind: "raw", text: "" } : { kind: "host", host, verb: kind };
     }
     case "open_url":
-      return { kind: "raw", text: hostOf(action.url) };
+      return { kind: "raw", text: hostOf(action["url"]) };
     default:
       return { kind: "raw", text: "" };
   }
 }
 
-function renderObjectSpec(spec: ObjectSpec, t: MacuseTranslator): string {
+export function renderObjectSpec(spec: ObjectSpec, t: MacuseTranslator): string {
   switch (spec.kind) {
     case "raw":
       return spec.text;
@@ -306,15 +307,15 @@ function renderObjectSpec(spec: ObjectSpec, t: MacuseTranslator): string {
   }
 }
 
-function actionKindOf(action: Fields): string {
-  const type = sanitizeInline(action.type);
+export function actionKindOf(action: Fields): string {
+  const type = sanitizeInline(action["type"]);
   return actionKinds.get(type) ?? type;
 }
 
-function actionSpec(action: Fields, target: TargetSpec): LabelSpec {
+export function actionSpec(action: Fields, target: TargetSpec): LabelSpec {
   const kind = actionKindOf(action);
-  const selector = record(action.target ?? action.ref);
-  const control = first(selector.name, selector.text, selector.ocr);
+  const selector = record(action["target"] ?? action["ref"]);
+  const control = first(selector["name"], selector["text"], selector["ocr"]);
   return { kind, object: actionObjectSpec(kind, action, control, target), count: 1 };
 }
 
@@ -330,10 +331,10 @@ function labelSpecOf(call: CardCall): LabelSpec {
     }
     return { kind, object, count: actions.length };
   }
-  if (kind === "macuse_list" && args.includeBrowserTabs === true) {
+  if (kind === "macuse_list" && args["includeBrowserTabs"] === true) {
     kind = "tabs";
   }
-  if (kind === "macuse_reset" && args.restart === true) {
+  if (kind === "macuse_reset" && args["restart"] === true) {
     kind = "restart";
   }
   if (kind === "macuse_observe") {
@@ -342,7 +343,7 @@ function labelSpecOf(call: CardCall): LabelSpec {
   }
   if (kind === "macuse_wait") {
     kind = "wait";
-    const { condKind, text } = conditionSpecOf(args.condition);
+    const { condKind, text } = conditionSpecOf(args["condition"]);
     object = { kind: "condition", condKind, text };
   }
   return { kind, object, count: 1 };
@@ -365,7 +366,7 @@ const TEXT_CONDITION_KINDS = new Set([
 
 export function cardLabel(call: CardCall, running: boolean): Label {
   const { kind, object, count } = labelSpecOf(call);
-  const plain = !running && usePlainHeadline(call);
+  const plain = !running && shouldUsePlainHeadline(call);
   switch (object.kind) {
     case "raw": {
       const verb = plain
@@ -434,12 +435,12 @@ export function plainHeadline(object: string, kind: string, count: number): stri
   return messages("plainHeadline", object, kind, count);
 }
 
-function isPartialBatch(result: Fields, actionCount: number): boolean {
-  const total = typeof result.totalCount === "number" ? result.totalCount : actionCount;
-  return typeof result.completedCount === "number" && result.completedCount < total;
+export function isPartialBatch(result: Fields, actionCount: number): boolean {
+  const total = typeof result["totalCount"] === "number" ? result["totalCount"] : actionCount;
+  return typeof result["completedCount"] === "number" && result["completedCount"] < total;
 }
 
-export function usePlainHeadline(call: Call): boolean {
+export function shouldUsePlainHeadline(call: Call): boolean {
   if (call.name !== "macuse_act" && call.name !== "macuse_observe" && call.name !== "macuse_wait") {
     return false;
   }
@@ -458,7 +459,7 @@ export function usePlainHeadline(call: Call): boolean {
   const result = evidence(call);
   return (
     isPartialBatch(result, actionsOf(argsOf(call)).length) ||
-    contradictedNotDispatched(result, rows(result.steps))
+    contradictedNotDispatched(result, rows(result["steps"]))
   );
 }
 
@@ -466,7 +467,7 @@ export function runSummary(tool: string, count: number, place: "first" | "later"
   return messages("runSummary", tool, count, place);
 }
 
-type Failure = keyof typeof recovery;
+export type Failure = keyof typeof recovery;
 
 const reasons = new Map<string, Failure>([
   ["wrong_host", "wrongMac"],
@@ -495,20 +496,20 @@ function unknownOutcome(value: unknown): boolean {
   return value === "unknown" || value === "unknown_outcome";
 }
 
-function stepUnknown(step: Fields | undefined): boolean {
+export function stepUnknown(step: Fields | undefined): boolean {
   return (
     step !== undefined &&
-    (unknownOutcome(step.status) ||
-      unknownOutcome(step.outcome) ||
-      sanitizeInline(record(step.error).code) === "unknown_outcome")
+    (unknownOutcome(step["status"]) ||
+      unknownOutcome(step["outcome"]) ||
+      sanitizeInline(record(step["error"])["code"]) === "unknown_outcome")
   );
 }
 
-function stepFailed(step: Fields | undefined): boolean {
+export function stepFailed(step: Fields | undefined): boolean {
   return (
     step !== undefined &&
     !stepUnknown(step) &&
-    (step.status === "failed" || step.status === "refused" || step.isError === true)
+    (step["status"] === "failed" || step["status"] === "refused" || step["isError"] === true)
   );
 }
 
@@ -518,8 +519,8 @@ function codeOf(call: Call, result: Fields, failed: Fields | undefined): Failure
     .map((entry) => entry.code);
   let firstMapped: Failure | undefined;
   for (const candidate of [
-    record(result.error).code,
-    record(failed?.error).code,
+    record(result["error"])["code"],
+    record(failed?.["error"])["code"],
     ...diagnosticCodes,
   ]) {
     const mapped = reasons.get(sanitizeInline(candidate));
@@ -528,38 +529,39 @@ function codeOf(call: Call, result: Fields, failed: Fields | undefined): Failure
     }
     firstMapped ??= mapped;
   }
-  if (result.timedOut === true || failed?.timedOut === true) {
+  if (result["timedOut"] === true || failed?.["timedOut"] === true) {
     return "timeout";
   }
   return (
-    firstMapped ?? (call.name === "macuse_wait" && result.matched === false ? "timeout" : undefined)
+    firstMapped ??
+    (call.name === "macuse_wait" && result["matched"] === false ? "timeout" : undefined)
   );
 }
 
 function hasDispatchEvidence(result: Fields, steps: readonly Fields[]): boolean {
   return (
-    result.dispatched === true ||
-    (result.completedCount ?? 0) !== 0 ||
-    steps.some((step) => step.status === "ok")
+    result["dispatched"] === true ||
+    (result["completedCount"] ?? 0) !== 0 ||
+    steps.some((step) => step["status"] === "ok")
   );
 }
 
-function contradictedNotDispatched(result: Fields, steps: readonly Fields[]): boolean {
-  return result.outcome === "not_dispatched" && hasDispatchEvidence(result, steps);
+export function contradictedNotDispatched(result: Fields, steps: readonly Fields[]): boolean {
+  return result["outcome"] === "not_dispatched" && hasDispatchEvidence(result, steps);
 }
 
-function notDispatched(
+export function notDispatched(
   result: Fields,
   steps: readonly Fields[],
   failed: Fields | undefined,
 ): boolean {
   return (
     !hasDispatchEvidence(result, steps) &&
-    (result.outcome === "not_dispatched" || failed?.status === "refused")
+    (result["outcome"] === "not_dispatched" || failed?.["status"] === "refused")
   );
 }
 
-function showNotSent(
+export function showNotSent(
   call: Call,
   reason: Failure | undefined,
   result: Fields,
@@ -572,8 +574,8 @@ function showNotSent(
   );
 }
 
-function reasonOf(call: Call, result: Fields, steps: Fields[]) {
-  if (unknownOutcome(result.outcome) || steps.some(stepUnknown)) {
+export function reasonOf(call: Call, result: Fields, steps: Fields[]): Failure | undefined {
+  if (unknownOutcome(result["outcome"]) || steps.some(stepUnknown)) {
     return "unknown";
   }
   const failed = steps.find(stepFailed);
@@ -587,263 +589,14 @@ function reasonOf(call: Call, result: Fields, steps: Fields[]) {
   if (notDispatched(result, steps, failed)) {
     return call.name === "macuse_act" ? "notSent" : "failed";
   }
-  return call.status === "error" || result.isError === true || failed !== undefined
+  return call.status === "error" || result["isError"] === true || failed !== undefined
     ? "failed"
     : undefined;
 }
 
 export function failure(call: Call): Failure | undefined {
   const result = evidence(call);
-  return reasonOf(call, result, rows(result.steps));
-}
-
-function validPath(value: unknown): string | undefined {
-  return typeof value === "string" && value !== "" && !value.includes("\0") ? value : undefined;
-}
-
-function savedImage(result: Fields, subject: unknown) {
-  const { path, width, height, mimeType } = record(result.savedImage);
-  const direct = validPath(path);
-  if (direct !== undefined) {
-    const positive = (v: unknown): v is number =>
-      typeof v === "number" && Number.isFinite(v) && v > 0;
-    const size = positive(width) && positive(height) ? `${width} × ${height}` : "";
-    const format =
-      typeof mimeType === "string" && /^image\/(?:png|webp|jpeg|gif)$/u.test(mimeType)
-        ? mimeType.slice(6).toUpperCase()
-        : "";
-    return { path: direct, metadata: [size, format].filter(Boolean).join(" · ") };
-  }
-  const settled = record(subject);
-  const fallback =
-    validPath(settled.savedImagePath) ??
-    validPath(settled.path) ??
-    validPath(record(settled.savedImage).path);
-  return fallback === undefined ? undefined : { path: fallback, metadata: "" };
-}
-
-export function file(call: Call): string | undefined {
-  return savedImage(evidence(call), call.subject)?.path;
-}
-
-function countTuple(result: Fields): CountTuple {
-  const windows = rows(result.windows);
-  const browsers = [...rows(result.browsers), ...windows.map((window) => record(window.browser))];
-  const tabs = browsers.reduce((n, browser) => n + rows(browser.tabs).length, 0);
-  return [
-    isUnknownArray(result.apps) ? result.apps.length : null,
-    isUnknownArray(result.windows) ? windows.length : null,
-    isUnknownArray(result.browsers) || tabs > 0 ? tabs : null,
-    isUnknownArray(result.displays) ? result.displays.length : null,
-    isUnknownArray(result.elements) ? result.elements.length : nonNegativeInt(result.elementCount),
-    nonNegativeInt(result.stepCount),
-  ];
-}
-
-const FOCUS_FLAGS = [
-  ["userFocusChanged", "focusMoved"],
-  ["browserTabChanged", "tabChanged"],
-  ["browserFocusChanged", "browserFocus"],
-  ["focusChanged", "windowFocus"],
-] as const;
-
-function focusOf(result: Fields): (typeof FOCUS_FLAGS)[number][1] | undefined {
-  return FOCUS_FLAGS.find(([key]) => result[key] === true)?.[1];
-}
-
-type FactSpec =
-  | { readonly kind: "none" }
-  | { readonly kind: "recording"; readonly active: boolean; readonly counts: CountTuple }
-  | { readonly kind: "static"; readonly key: StaticFactKey }
-  | {
-      readonly kind: "completed";
-      readonly completed: number;
-      readonly total: number;
-      readonly closed: boolean;
-      readonly truncated: boolean;
-    }
-  | {
-      readonly kind: "counts";
-      readonly counts: CountTuple;
-      readonly closed: boolean;
-      readonly truncated: boolean;
-    }
-  | {
-      readonly kind: "listScope";
-      readonly apps: boolean;
-      readonly windows: boolean;
-      readonly displays: boolean;
-      readonly tabs: boolean;
-      readonly query: string;
-    }
-  | {
-      readonly kind: "wait";
-      readonly condKind: string;
-      readonly text: string;
-      readonly running: boolean;
-    }
-  | { readonly kind: "headline"; readonly tool: string; readonly running: boolean };
-
-function selectRequestFactSpec(call: Call, args: Fields, hasTarget: boolean): FactSpec {
-  switch (call.name) {
-    case "macuse_list":
-      return call.args.kind === "cut"
-        ? { kind: "static", key: "requestMacTargets" }
-        : {
-            kind: "listScope",
-            apps: args.includeApps !== false,
-            windows: args.includeWindows !== false,
-            displays: args.includeDisplays === true,
-            tabs: args.includeBrowserTabs === true,
-            query: sanitizeInline(args.query),
-          };
-    case "macuse_reset":
-      if (call.args.kind === "cut") {
-        return { kind: "static", key: "requestMacuseSession" };
-      }
-      return {
-        kind: "static",
-        key: args.restart === true ? "requestRestartHelper" : "requestResetSession",
-      };
-    case "macuse_wait": {
-      const { condKind, text } = conditionSpecOf(args.condition);
-      return { kind: "wait", condKind, text, running: call.status !== "done" };
-    }
-    case "macuse_observe":
-      return hasTarget ? { kind: "none" } : { kind: "static", key: "requestMacScreen" };
-    case "macuse_act":
-      if (call.args.kind === "cut") {
-        return { kind: "static", key: "factActionDetailsTruncated" };
-      }
-      return hasTarget ? { kind: "none" } : { kind: "static", key: "requestMacActions" };
-    default:
-      return { kind: "headline", tool: call.name, running: call.status !== "done" };
-  }
-}
-
-function selectFactSpec(
-  call: Call,
-  args: Fields,
-  result: Fields,
-  reason: Failure | undefined,
-  hasTarget: boolean,
-  itemCount: number,
-  truncated: boolean,
-): FactSpec {
-  const counts = countTuple(result);
-  const closed = result.observationSkipped === "window_closed";
-  if (call.name.startsWith("macuse_record_") && typeof result.active === "boolean") {
-    return { kind: "recording", active: result.active, counts };
-  }
-  if (result.matched === true) {
-    return {
-      kind: "static",
-      key:
-        record(result.matchedCondition).kind === "window_absent"
-          ? "factWindowClosed"
-          : "factConditionMet",
-    };
-  }
-  if (
-    call.name === "macuse_reset" &&
-    call.status === "done" &&
-    result.isError !== true &&
-    reason === undefined
-  ) {
-    return { kind: "static", key: "factClearedSnapshots" };
-  }
-  if (typeof result.completedCount === "number" && typeof result.totalCount === "number") {
-    return {
-      kind: "completed",
-      completed: result.completedCount,
-      total: result.totalCount,
-      closed,
-      truncated,
-    };
-  }
-  if (counts.some((count) => count !== null) || closed) {
-    return { kind: "counts", counts, closed, truncated };
-  }
-  if (itemCount === 0) {
-    return selectRequestFactSpec(call, args, hasTarget);
-  }
-  return truncated ? { kind: "static", key: "factActionDetailsTruncated" } : { kind: "none" };
-}
-
-function factSpecMessage(
-  spec: FactSpec,
-  targetSpec: TargetSpec = NO_TARGET,
-  metadata = "",
-): MessageData | undefined {
-  const { kind, arg } = targetSpec;
-  switch (spec.kind) {
-    case "none":
-      return hasTargetSpec(targetSpec) || metadata !== ""
-        ? messages.message("contextFact", kind, arg, null, metadata)
-        : undefined;
-    case "recording":
-      return messages.message("contextRecording", kind, arg, spec.active, metadata, ...spec.counts);
-    case "static":
-      return messages.message("contextFact", kind, arg, spec.key, metadata);
-    case "completed":
-      return messages.message(
-        "contextCompleted",
-        kind,
-        arg,
-        spec.completed,
-        spec.total,
-        spec.closed,
-        spec.truncated,
-        metadata,
-      );
-    case "counts":
-      return messages.message(
-        "contextCounts",
-        kind,
-        arg,
-        spec.closed,
-        spec.truncated,
-        metadata,
-        ...spec.counts,
-      );
-    case "listScope":
-      return messages.message(
-        "contextListScope",
-        kind,
-        arg,
-        spec.apps,
-        spec.windows,
-        spec.displays,
-        spec.tabs,
-        spec.query,
-      );
-    case "wait":
-      return messages.message(
-        "contextWait",
-        kind,
-        arg,
-        spec.condKind,
-        spec.text,
-        spec.running,
-        metadata,
-      );
-    case "headline":
-      return messages.message("contextHeadline", kind, arg, spec.tool, spec.running, metadata);
-  }
-}
-
-function recordingNoticeOf(result: Fields): MessageData | undefined {
-  if (result.stopReason !== "disconnect") {
-    return;
-  }
-  const previousHost = cleanInline(result.recordingHostId);
-  const currentHost = cleanInline(result.hostId);
-  if (previousHost !== "" && currentHost !== "" && previousHost !== currentHost) {
-    return messages.message("disconnectedAcrossHosts", previousHost, currentHost);
-  }
-  return messages.message(
-    result.recordingHostId === undefined ? "disconnected" : "disconnectedFromHost",
-  );
+  return reasonOf(call, result, rows(result["steps"]));
 }
 
 const recovery = {
@@ -875,200 +628,4 @@ export function recoveryKey(detail: {
     return;
   }
   return detail.waitTimeout ? "recoverWaitTimeout" : recovery[detail.reason];
-}
-
-export interface Detail {
-  target: string;
-  facts: string;
-  image: ReturnType<typeof savedImage>;
-  focus: ReturnType<typeof focusOf>;
-  reason: Failure | undefined;
-  waitTimeout: boolean;
-  recordingNotice: string | undefined;
-  notSent: boolean;
-  truncatedActions: boolean;
-  items: {
-    index: number;
-    kind: string;
-    object: string;
-    done: boolean;
-    failed: boolean;
-    unconfirmed: boolean;
-    pending: boolean;
-  }[];
-}
-
-function isWaitKind(kind: string): boolean {
-  return kind === "wait" || kind === "page_wait";
-}
-
-function isWaitTimeout(
-  call: Call,
-  reason: Failure | undefined,
-  actions: readonly Fields[],
-  steps: readonly Fields[],
-  completed: number,
-): boolean {
-  if (reason !== "timeout") {
-    return false;
-  }
-  if (call.name === "macuse_wait") {
-    return true;
-  }
-  const count = Math.max(actions.length, steps.length);
-  for (let index = 0; index < count; index += 1) {
-    const step = steps[index];
-    if (
-      step !== undefined &&
-      !stepUnknown(step) &&
-      index >= completed &&
-      (stepFailed(step) || step.status !== "ok")
-    ) {
-      return isWaitKind(actionKindOf(actions[index] ?? step));
-    }
-  }
-  if (count === 0) {
-    return false;
-  }
-  for (let index = 0; index < count; index += 1) {
-    if (!isWaitKind(actionKindOf(actions[index] ?? steps[index] ?? {}))) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function contextOf(call: Call) {
-  const args = argsOf(call);
-  const result = evidence(call);
-  const targetSpec = targetSpecOf(args, result);
-  const steps = rows(result.steps);
-  const actions = actionsOf(args);
-  const reason = reasonOf(call, result, steps);
-  const focus = focusOf(result);
-  const truncatedActions = call.name === "macuse_act" && call.args.kind === "cut";
-  const image = savedImage(result, call.subject);
-  const completed = typeof result.completedCount === "number" ? result.completedCount : 0;
-  const itemCount = Math.max(actions.length, steps.length);
-  const factSpec = selectFactSpec(
-    call,
-    args,
-    result,
-    reason,
-    hasTargetSpec(targetSpec),
-    itemCount,
-    truncatedActions,
-  );
-  return {
-    result,
-    actions,
-    steps,
-    targetSpec,
-    factSpec,
-    image,
-    focus,
-    reason,
-    waitTimeout: isWaitTimeout(call, reason, actions, steps, completed),
-    recordingNotice: recordingNoticeOf(result),
-    notSent: showNotSent(call, reason, result, steps),
-    truncatedActions,
-    completed,
-  };
-}
-
-export function cardDescription(call: Call): MessageData | undefined {
-  const ctx = contextOf(call);
-  const recover = recoveryKey(ctx);
-  if (recover !== undefined) {
-    return messages.message(recover);
-  }
-  if (ctx.recordingNotice !== undefined) {
-    return ctx.recordingNotice;
-  }
-  if (ctx.focus !== undefined) {
-    return messages.message(ctx.focus);
-  }
-  return factSpecMessage(ctx.factSpec, ctx.targetSpec, ctx.image?.metadata ?? "");
-}
-
-type CallContext = ReturnType<typeof contextOf>;
-
-function stepDone(
-  step: Fields | undefined,
-  index: number,
-  completed: number,
-  succeeded: boolean,
-): boolean {
-  if (stepUnknown(step) || stepFailed(step)) {
-    return false;
-  }
-  return step?.status === "ok" || index < completed || (step === undefined && succeeded);
-}
-
-function detailItemOf(
-  ctx: CallContext,
-  index: number,
-  t: MacuseTranslator,
-  flags: {
-    readonly canBePending: boolean;
-    readonly missingOutcomes: boolean;
-    readonly succeeded: boolean;
-  },
-): Detail["items"][number] {
-  const step = ctx.steps[index];
-  const spec = actionSpec(ctx.actions[index] ?? step ?? {}, NO_TARGET);
-  const done = stepDone(step, index, ctx.completed, flags.succeeded);
-  const unconfirmed = !done && ((step === undefined && flags.missingOutcomes) || stepUnknown(step));
-  const failed = !done && !unconfirmed && step !== undefined;
-  const pending = flags.canBePending && !done && !unconfirmed && index === ctx.steps.length;
-  return {
-    index,
-    kind: spec.kind,
-    object: renderObjectSpec(spec.object, t),
-    done,
-    failed,
-    unconfirmed,
-    pending,
-  };
-}
-
-export function detailOf(call: Call, t: MacuseTranslator = messages): Detail {
-  const ctx = contextOf(call);
-  const target = renderTarget(ctx.targetSpec, t);
-  const fact = factSpecMessage(ctx.factSpec);
-  const running = call.status === "running" && call.parked !== true;
-  // Contact can be lost after any prefix. Missing results do not prove a step never ran.
-  const notSentBeforeStart = notDispatched(ctx.result, ctx.steps, undefined);
-  const contradicted = contradictedNotDispatched(ctx.result, ctx.steps);
-  const missingOutcomes =
-    call.status === "interrupted" ||
-    ctx.reason === "interrupted" ||
-    ctx.reason === "unknown" ||
-    contradicted ||
-    (ctx.steps.length === 0 && ctx.reason !== undefined && !notSentBeforeStart);
-  const succeeded =
-    call.status === "done" &&
-    ctx.reason === undefined &&
-    !contradicted &&
-    !isPartialBatch(ctx.result, ctx.actions.length);
-  const flags = {
-    canBePending: running && ctx.reason === undefined,
-    missingOutcomes,
-    succeeded,
-  };
-  const items = Array.from({ length: Math.max(ctx.actions.length, ctx.steps.length) }, (_, index) =>
-    detailItemOf(ctx, index, t, flags),
-  );
-  return {
-    target,
-    items,
-    facts: fact === undefined ? "" : t.render(fact),
-    image: ctx.image,
-    focus: ctx.focus,
-    reason: ctx.reason,
-    waitTimeout: ctx.waitTimeout,
-    recordingNotice: ctx.recordingNotice === undefined ? undefined : t.render(ctx.recordingNotice),
-    notSent: ctx.notSent,
-    truncatedActions: ctx.truncatedActions,
-  };
 }

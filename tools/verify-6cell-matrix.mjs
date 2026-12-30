@@ -20,7 +20,7 @@ const agent = "@earendil-works/pi-coding-agent";
 /** @returns {string} */
 function readExpectedVersion() {
   const repoPackage = object(readFileSync(join(repo, "package.json"), "utf8"));
-  const devDependencies = repoPackage.devDependencies;
+  const devDependencies = repoPackage["devDependencies"];
   assert.ok(isObject(devDependencies), "package.json devDependencies must be an object");
   const version = devDependencies[agent];
   assert.ok(
@@ -46,7 +46,7 @@ const { values } = parseArgs({
     json: { type: "boolean" },
   },
 });
-const selectedHosts = values["hosts-dir"] ?? process.env.MACUSE_MATRIX_HOSTS_DIR;
+const selectedHosts = values["hosts-dir"] ?? process.env["MACUSE_MATRIX_HOSTS_DIR"];
 const hosts = resolve(selectedHosts ?? "/Volumes/Scratch/pi-subagents-6cell-hosts");
 const selected = new Set(values.cells.split(","));
 assert.ok(
@@ -66,7 +66,7 @@ function object(json) {
 /** @param {string} scratch */
 function environment(scratch) {
   return {
-    PATH: process.env.PATH,
+    PATH: process.env["PATH"],
     LANG: "en_US.UTF-8",
     HOME: scratch,
     TMPDIR: scratch,
@@ -110,17 +110,17 @@ function installedFitch() {
     return;
   }
   try {
-    const pkg = object(info.stdout).package;
+    const pkg = object(info.stdout)["package"];
     assert.ok(
       isObject(pkg) &&
-        typeof pkg.path === "string" &&
-        pkg.name === agent &&
-        pkg.version === expectedVersion,
+        typeof pkg["path"] === "string" &&
+        pkg["name"] === agent &&
+        pkg["version"] === expectedVersion,
     );
-    const root = realpathSync(pkg.path);
+    const root = realpathSync(pkg["path"]);
     const manifest = object(readFileSync(join(root, "package.json"), "utf8"));
-    assert.equal(manifest.name, agent);
-    assert.equal(manifest.version, expectedVersion);
+    assert.equal(manifest["name"], agent);
+    assert.equal(manifest["version"], expectedVersion);
     identity(root, false, env);
     return root;
   } catch {
@@ -152,23 +152,23 @@ function companion(cell) {
 function targets(cell) {
   if (cell === 1) {
     const vanilla =
-      process.env.MACUSE_MATRIX_VANILLA ??
+      process.env["MACUSE_MATRIX_VANILLA"] ??
       join(homedir(), ".local/share/pi-vanilla/lib/node_modules", agent);
     const official = join(hosts, "official/node_modules", agent);
     const primary =
-      process.env.MACUSE_MATRIX_OFFICIAL ??
+      process.env["MACUSE_MATRIX_OFFICIAL"] ??
       (selectedHosts !== undefined || existsSync(official)
         ? official
         : join(repo, "node_modules", agent));
-    const checkVanilla = process.env.MACUSE_MATRIX_VANILLA !== undefined || existsSync(vanilla);
+    const checkVanilla = process.env["MACUSE_MATRIX_VANILLA"] !== undefined || existsSync(vanilla);
     return [primary, ...(checkVanilla ? [vanilla] : [])].map((root) => ({ root, name: agent }));
   }
   if (cell === 2) {
-    return [{ root: process.env.MACUSE_MATRIX_FITCH ?? fitchAgent(), name: agent }];
+    return [{ root: process.env["MACUSE_MATRIX_FITCH"] ?? fitchAgent(), name: agent }];
   }
   if (cell === 7) {
     const root =
-      process.env.MACUSE_MATRIX_DEVICE ??
+      process.env["MACUSE_MATRIX_DEVICE"] ??
       join(homedir(), "Projects/AI/pi-ecosystem/pi-durable/device");
     return [{ root, name: "pi-durable-device" }];
   }
@@ -188,14 +188,15 @@ function identity(root, official, env) {
   }
   assert.equal(info.status, 0, info.stderr);
   const build = object(info.stdout);
-  const pkg = build.package;
-  assert.ok(isObject(pkg) && typeof pkg.path === "string");
-  assert.ok(realpathSync(pkg.path) === root);
-  assert.equal(pkg.version, expectedVersion);
-  assert.equal(pkg.name, agent);
+  const pkg = build["package"];
+  assert.ok(isObject(pkg) && typeof pkg["path"] === "string");
+  assert.ok(realpathSync(pkg["path"]) === root);
+  assert.equal(pkg["version"], expectedVersion);
+  assert.equal(pkg["name"], agent);
   // Unpackaged Fitch workspaces expose the switch but have no release receipt.
   assert.ok(
-    isObject(build.fork) || (build.fork === null && existsSync(join(root, "FORK_CHANGELOG.md"))),
+    isObject(build["fork"]) ||
+      (build["fork"] === null && existsSync(join(root, "FORK_CHANGELOG.md"))),
   );
   return build;
 }
@@ -206,8 +207,8 @@ function baseline(cell, root, env) {
   const sdk = object(node(["tools/validate-pi-host.mjs", root], env));
   const cli = object(node([".github/scripts/validate-pi-cli.mjs", root], env));
   for (const probe of [sdk, cli]) {
-    assert.equal(probe.host, root);
-    assert.equal(probe.version, expectedVersion);
+    assert.equal(probe["host"], root);
+    assert.equal(probe["version"], expectedVersion);
   }
   const lifecycle = node(["--test", "--test-reporter=tap", "tools/tests/pi-lifecycle.test.mjs"], {
     ...env,
@@ -236,18 +237,18 @@ function verify(cell, target) {
       );
     }
     const pkg = object(readFileSync(join(root, "package.json"), "utf8"));
-    assert.ok(typeof pkg.version === "string");
-    host.version = pkg.version;
-    assert.equal(pkg.name, target.name);
+    assert.ok(typeof pkg["version"] === "string");
+    host.version = pkg["version"];
+    assert.equal(pkg["name"], target.name);
     // The device wrapper has its own release cycle. Check its installed Pi SDK.
     let runtime = pkg;
     if (cell === 7) {
       const sdk = findPackageJSON(agent, join(root, "tool-host.mjs"));
       assert.ok(sdk !== undefined);
       runtime = object(readFileSync(sdk, "utf8"));
-      assert.equal(runtime.name, agent);
+      assert.equal(runtime["name"], agent);
     }
-    assert.equal(runtime.version, expectedVersion);
+    assert.equal(runtime["version"], expectedVersion);
     using temp = mkdtempDisposableSync(join(tempRoot, "macuse-cell-"));
     const env = environment(temp.path);
     const args = [

@@ -50,7 +50,8 @@ private final class BackgroundWindow: NSWindow {
             if let wid = axWindowId(for: el), let cg = discovery.cg.first(where: { $0.id == wid }) {
               item["windowId"] = wid
               item["windowPid"] = cg.pid
-              item["windowBundleId"] = NSRunningApplication(processIdentifier: cg.pid)?
+              item["windowBundleId"] =
+                NSRunningApplication(processIdentifier: cg.pid)?
                 .bundleIdentifier
             }
             controls.append(item)

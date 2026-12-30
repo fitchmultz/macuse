@@ -1,5 +1,6 @@
-.scratch/
-subagent-output/
-configs/*.local.json
 node_modules/
 dist/
+.scratch/
+subagent-output/
+subagent-artifacts/
+configs/*.local.json

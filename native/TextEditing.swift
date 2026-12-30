@@ -1,12 +1,12 @@
 import ApplicationServices
 import Foundation
 
-private extension NSRange {
-  var json: Object { ["location": location, "length": length] }
+extension NSRange {
+  fileprivate var json: Object { ["location": location, "length": length] }
 
   // AX offsets count UTF-16 code units. Require both ends to be Swift Character
   // boundaries too, including for empty ranges and multi-scalar emoji.
-  func coversWholeCharacters(in text: String) -> Bool {
+  fileprivate func coversWholeCharacters(in text: String) -> Bool {
     location >= 0 && length >= 0 && location <= text.utf16.count
       && length <= text.utf16.count - location
       && String.Index(utf16Offset: location, in: text).samePosition(in: text) != nil
@@ -21,7 +21,9 @@ private func literal(_ action: Object, _ key: String) throws -> String {
 }
 
 enum TextRead: Equatable {
-  case value, selection, range(NSRange), find(String, start: Int, count: Int)
+  case value, selection
+  case range(NSRange)
+  case find(String, start: Int, count: Int)
 
   init(_ kind: String, _ action: Object) throws {
     if kind == "find_text" {
@@ -70,7 +72,10 @@ enum TextRead: Equatable {
         if search.count > start && ranges.count < count { ranges.append(match.json) }
       }
       try checkReadDeadline(deadline)
-      return ["ranges": ranges, "matchCount": search.count, "hasMore": search.count - start > ranges.count]
+      return [
+        "ranges": ranges, "matchCount": search.count,
+        "hasMore": search.count - start > ranges.count,
+      ]
     }
   }
 }
@@ -102,7 +107,8 @@ private struct LiteralSearch {
     while start < source.length {
       try Task.checkCancellation()
       try checkReadDeadline(deadline)
-      let match = source.range(of: needle, options: .literal,
+      let match = source.range(
+        of: needle, options: .literal,
         range: NSRange(location: start, length: source.length - start))
       guard match.location != NSNotFound else { break }
       start = match.location + 1
@@ -116,12 +122,23 @@ private struct LiteralSearch {
 }
 
 private enum TextOccurrence: Equatable {
-  case unique, index(Int), last, all
+  case unique
+  case index(Int)
+  case last, all
 
   init(_ action: Object, allowAll: Bool) throws {
-    guard let raw = action["occurrence"] else { self = .unique; return }
-    if raw as? String == "last" { self = .last; return }
-    if allowAll, raw as? String == "all" { self = .all; return }
+    guard let raw = action["occurrence"] else {
+      self = .unique
+      return
+    }
+    if raw as? String == "last" {
+      self = .last
+      return
+    }
+    if allowAll, raw as? String == "all" {
+      self = .all
+      return
+    }
     let index: Int = try action.integer("occurrence")
     guard index > 0 else { throw RPCError(.invalidArgument, "occurrence starts at 1.") }
     self = .index(index)
@@ -137,7 +154,9 @@ private enum TextOccurrence: Equatable {
         if search.count == index { return [match] }
       case .last: matches = [match]
       case .unique where !matches.isEmpty:
-        throw RPCError(.ambiguousTarget, "Text matches more than once. Specify occurrence or include more surrounding text.")
+        throw RPCError(
+          .ambiguousTarget,
+          "Text matches more than once. Specify occurrence or include more surrounding text.")
       case .unique, .all: matches.append(match)
       }
     }
@@ -169,7 +188,8 @@ struct LiteralTextEdit {
     edit: (TextSelection) async throws -> String
   ) async throws -> Object {
     let matches = try ranges(in: text)
-    var current = text, verified = 0
+    var current = text
+    var verified = 0
     do {
       // Editing right to left preserves the remaining offsets. A replacement
       // beginning with a combining mark can still change a character boundary.
@@ -188,13 +208,17 @@ struct LiteralTextEdit {
     } catch {
       guard occurrence == .all else { throw error }
       let failure = errorFor(error)
-      throw RPCError(failure.code, "\(failure.message) Verified \(verified) of \(matches.count) replacements.",
+      throw RPCError(
+        failure.code, "\(failure.message) Verified \(verified) of \(matches.count) replacements.",
         ["replacedCount": verified, "matchCount": matches.count], axError: failure.axError)
     }
     guard let replacement else { return ["verified": true, "selectedRange": matches[0].json] }
     var result: Object = ["verified": true, "newLength": replacement.utf16.count]
-    if occurrence == .all { result["replacedCount"] = verified }
-    else { result["replacedRange"] = matches[0].json }
+    if occurrence == .all {
+      result["replacedCount"] = verified
+    } else {
+      result["replacedRange"] = matches[0].json
+    }
     return result
   }
 }

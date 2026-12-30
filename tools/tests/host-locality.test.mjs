@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
+import { writeAtomicFile, writeExclusiveFileSync } from "../../lib/atomic-write.mjs";
 import {
   createRuntimeTargets,
   isLocalExecutionEnv,
@@ -25,6 +26,7 @@ nodeTest("persistentHostId unlinks its temporary file if writeFileSync throws", 
   const dir = await mkdtemp(join(tmpdir(), "mu-host-id-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const url = new URL("../../lib/host-locality.mjs?write-fail", import.meta.url).href;
+  const atomicWriteUrl = new URL("../../lib/atomic-write.mjs?write-fail", import.meta.url).href;
   const fsStubUrl = `data:text/javascript,${encodeURIComponent(
     `import * as fs from "node:fs";
      export * from "node:fs";
@@ -37,7 +39,10 @@ nodeTest("persistentHostId unlinks its temporary file if writeFileSync throws", 
   )}`;
   const hooks = registerHooks({
     resolve(specifier, context, next) {
-      if (context.parentURL === url && specifier === "node:fs") {
+      if (context.parentURL === url && specifier === "./atomic-write.mjs") {
+        return { url: atomicWriteUrl, shortCircuit: true };
+      }
+      if (context.parentURL === atomicWriteUrl && specifier === "node:fs") {
         return { url: fsStubUrl, shortCircuit: true };
       }
       return next(specifier, context);
@@ -54,6 +59,36 @@ nodeTest("persistentHostId unlinks its temporary file if writeFileSync throws", 
   assert.match(persisted, /^[a-f0-9]{16}$/u);
   assert.deepEqual(await readdir(dir), ["host-id"]);
 });
+
+nodeTest(
+  "writeAtomicFile and writeExclusiveFileSync succeed in an unlistable mode 0o300 directory",
+  async (t) => {
+    if (process.getuid?.() === 0) {
+      t.skip("root bypasses directory mode 0o300");
+      return;
+    }
+    const dir = await mkdtemp(join(tmpdir(), "mu-atomic-300-"));
+    const unlistable = join(dir, "unlistable");
+    await mkdir(unlistable, { mode: 0o300 });
+    await chmod(unlistable, 0o300);
+    t.after(async () => {
+      await chmod(unlistable, 0o700).catch(() => undefined);
+      await rm(dir, { recursive: true, force: true });
+    });
+    try {
+      const atomicPath = join(unlistable, "atomic.txt");
+      await writeAtomicFile(atomicPath, "atomic-payload");
+      assert.equal(await readFile(atomicPath, "utf8"), "atomic-payload");
+
+      const exclusivePath = join(unlistable, "exclusive.txt");
+      assert.equal(writeExclusiveFileSync(exclusivePath, "exclusive-payload"), true);
+      assert.equal(writeExclusiveFileSync(exclusivePath, "ignored-payload"), false);
+      assert.equal(await readFile(exclusivePath, "utf8"), "exclusive-payload");
+    } finally {
+      await chmod(unlistable, 0o700);
+    }
+  },
+);
 
 nodeTest(
   "checkCall ignores explicit undefined keys on selectors so verification cannot be bypassed",
@@ -235,7 +270,7 @@ nodeTest("filtered macuse_list never overwrites or clears singleBrowser pinning"
   });
   const checkSingle = tracker.checkCall("macuse_act", { action: open });
   assert.ok("args" in checkSingle);
-  assert.equal(/** @type {Record<string, unknown>} */ (checkSingle.args).browserId, "chrome");
+  assert.equal(/** @type {Record<string, unknown>} */ (checkSingle.args)["browserId"], "chrome");
 });
 
 nodeTest(
@@ -296,8 +331,8 @@ nodeTest(
         browsers: [{ browserId: "chrome", tabs: [{ tabId: "c1" }] }],
       };
       const meta = targetMetadata(baseResult, request);
-      assert.equal(meta.browserFiltered, true);
-      assert.equal(meta.filtered, undefined);
+      assert.equal(meta["browserFiltered"], true);
+      assert.equal(meta["filtered"], undefined);
       const replayTracker = createRuntimeTargets("restarted");
       replayTracker.recordResult({ ...baseResult, ...meta });
       const replayCheck = replayTracker.checkCall("macuse_act", { action: open });
@@ -313,7 +348,7 @@ nodeTest(
     });
     const beforePin = pinTracker.checkCall("macuse_act", { action: open });
     assert.ok("args" in beforePin);
-    assert.equal(/** @type {Record<string, unknown>} */ (beforePin.args).browserId, "chrome");
+    assert.equal(/** @type {Record<string, unknown>} */ (beforePin.args)["browserId"], "chrome");
 
     pinTracker.recordResult(
       {

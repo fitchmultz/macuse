@@ -238,8 +238,8 @@ async function invokeTool(
   assert.ok(isCallable(execute));
   /** @param {unknown} token @param {unknown} id */
   const stateFor = (token, id) => {
-    assert.ok(isObject(token) && isObject(token.definition));
-    const { kind, initial } = token.definition;
+    assert.ok(isObject(token) && isObject(token["definition"]));
+    const { kind, initial } = token["definition"];
     const key = `${String(kind)}:${String(id)}`;
     let current = docs.get(key);
     if (current === undefined) {
@@ -564,7 +564,7 @@ nodeTest(
     );
     assert.deepEqual(initial.tools, [...MACUSE_TOOLS]);
     const firstResult = await executeOfferedTool(harness, "macuse_list", server.home);
-    assert.equal(firstResult.isError, false);
+    assert.equal(firstResult["isError"], false);
     assert.equal(spy.options.length, 1);
     assert.equal("idleTimeoutMs" in (spy.options[0] ?? {}), false);
     assert.equal("promptOnFirstUse" in (spy.options[0] ?? {}), false);
@@ -628,14 +628,14 @@ nodeTest(
       stopGate.resolve();
     }
     const secondResult = await midStopCall;
-    assert.equal(secondResult.isError, false);
+    assert.equal(secondResult["isError"], false);
     assert.equal(stopCount(), 1);
     assert.equal(dispatchCount(), 2);
     assert.equal(spy.options.length, 2);
     const secondOptions = spy.options[1];
     assert.ok(secondOptions !== undefined);
-    assert.equal(secondOptions.idleTimeoutMs, 120_000);
-    assert.equal(secondOptions.promptOnFirstUse, false);
+    assert.equal(secondOptions["idleTimeoutMs"], 120_000);
+    assert.equal(secondOptions["promptOnFirstUse"], false);
 
     // 4. Restoring runtime knobs back to null omits both options again (env fallback).
     await server.host.root(
@@ -649,7 +649,7 @@ nodeTest(
     );
     await waitForStops(spy, 2, "stopped session after null reset");
     const thirdResult = await executeOfferedTool(harness, "macuse_list", server.home);
-    assert.equal(thirdResult.isError, false);
+    assert.equal(thirdResult["isError"], false);
     assert.equal(spy.options.length, 3);
     assert.equal("idleTimeoutMs" in (spy.options[2] ?? {}), false);
     assert.equal("promptOnFirstUse" in (spy.options[2] ?? {}), false);
@@ -689,11 +689,11 @@ nodeTest(
     );
     assert.equal(overridden.tools.includes("macuse_record_start"), true);
     const fourthResult = await executeOfferedTool(harness, "macuse_list", server.home);
-    assert.equal(fourthResult.isError, false);
+    assert.equal(fourthResult["isError"], false);
     const lastOptions = spy.options.at(-1);
     assert.ok(lastOptions !== undefined);
-    assert.equal(lastOptions.idleTimeoutMs, 0);
-    assert.equal(lastOptions.promptOnFirstUse, true);
+    assert.equal(lastOptions["idleTimeoutMs"], 0);
+    assert.equal(lastOptions["promptOnFirstUse"], true);
 
     // 6. Hiding Macuse in the workspace withdraws all Macuse tools and sections and stops sessions.
     const holding = await harness.host.registry(HeldThings, context);
@@ -781,7 +781,7 @@ nodeTest(
 
     const capturedListTool = await getOfferedTool(harness, "macuse_list");
     const firstResult = await invokeTool(capturedListTool, server.home);
-    assert.equal(firstResult.isError, false);
+    assert.equal(firstResult["isError"], false);
     assert.equal(dispatchCount(), 1);
     assert.equal(spy.options.length, 1);
 
@@ -876,7 +876,7 @@ nodeTest(
     // 1. Start a session, capture macuse_record_start, then disable ONLY macuse_record_stop.
     const capturedRecordStart = await getOfferedTool(harness, "macuse_record_start");
     const initialList = await executeOfferedTool(harness, "macuse_list", server.home);
-    assert.equal(initialList.isError, false);
+    assert.equal(initialList["isError"], false);
     assert.equal(dispatchCount(), 1);
     assert.equal(stopCount(), 0);
 
@@ -908,7 +908,7 @@ nodeTest(
     //    runtime change while the first teardown is still pending. The second empty stopAll() must
     //    not swallow the first teardown's rejection.
     const secondList = await executeOfferedTool(harness, "macuse_list", server.home);
-    assert.equal(secondList.isError, false);
+    assert.equal(secondList["isError"], false);
     assert.equal(dispatchCount(), 2);
 
     /** @type {PromiseWithResolvers<void>} */
@@ -987,9 +987,9 @@ nodeTest(
       "all Macuse tools restored after re-enabling record_stop",
     );
     const recovered = await executeOfferedTool(harness, "macuse_list", server.home);
-    assert.equal(recovered.isError, false);
+    assert.equal(recovered["isError"], false);
     assert.equal(dispatchCount(), 3);
-    assert.equal(spy.options.at(-1)?.idleTimeoutMs, 60_000);
+    assert.equal(spy.options.at(-1)?.["idleTimeoutMs"], 60_000);
   },
 );
 
@@ -1300,16 +1300,16 @@ nodeTest(
               close,
               write(data) {
                 const request = /** @type {unknown} */ (JSON.parse(Buffer.from(data).toString()));
-                assert.ok(isObject(request) && isObject(request.params));
+                assert.ok(isObject(request) && isObject(request["params"]));
                 const expectedCwd = oldFolderRemoved ? movedMac.cwd : legacyMac.cwd;
-                assert.equal(request.params.cwd, expectedCwd);
-                const tool = request.params.tool;
+                assert.equal(request["params"]["cwd"], expectedCwd);
+                const tool = request["params"]["tool"];
                 if (tool === "macuse_record_start") {
                   recording = true;
                 }
                 emit({
                   jsonrpc: "2.0",
-                  id: request.id,
+                  id: request["id"],
                   result: {
                     content: [{ type: "text", text: `on ${env.id}` }],
                     isError: false,
@@ -1469,7 +1469,7 @@ nodeTest(
         );
         const localList = await getOfferedTool(harness, "macuse_list");
         const localResult = await invokeTool(localList, localEnv.cwd, localEnv, primary);
-        assert.equal(localResult.isError, false);
+        assert.equal(localResult["isError"], false);
         assert.equal(spy.dispatched, 1);
         assert.equal(spy.stopped, 0);
 
@@ -1494,7 +1494,10 @@ nodeTest(
     await t.test("successful settings teardown clears a failed scoped stop", async () => {
       await move({}, "back on the default local Mac");
       const localList = await getOfferedTool(harness, "macuse_list");
-      assert.equal((await invokeTool(localList, localEnv.cwd, localEnv, primary)).isError, false);
+      assert.equal(
+        (await invokeTool(localList, localEnv.cwd, localEnv, primary))["isError"],
+        false,
+      );
       const stopStarted = Promise.withResolvers();
       spy.onStopStarted = () => stopStarted.resolve(undefined);
       spy.stopError = new Error("scoped helper teardown failed");
@@ -1516,7 +1519,7 @@ nodeTest(
             localEnv,
             primary,
           )
-        ).isError,
+        )["isError"],
         false,
       );
       await move({ 1: remoteMacLocation }, "remote Mac after settings restore");
@@ -1530,8 +1533,8 @@ nodeTest(
     );
     const remoteList = await getOfferedTool(harness, "macuse_list");
     const remoteResult = await invokeTool(remoteList, remoteMac.cwd, remoteMac, primary);
-    assert.equal(remoteResult.isError, false, JSON.stringify(remoteResult.structuredOutput));
-    assert.deepEqual(remoteResult.output, [{ type: "text", text: "on ssh:mac" }]);
+    assert.equal(remoteResult["isError"], false, JSON.stringify(remoteResult["structuredOutput"]));
+    assert.deepEqual(remoteResult["output"], [{ type: "text", text: "on ssh:mac" }]);
     const started = starts[0];
     assert.ok(started);
     assert.equal(started.id, remoteMac.id);
@@ -1559,7 +1562,7 @@ nodeTest(
             invokeTool(remoteList, remoteMac.cwd, remoteMac, primary),
             within("first Mac answers while the second Mac is still being verified", context),
           );
-          assert.deepEqual(duringProbe.output, remoteResult.output);
+          assert.deepEqual(duringProbe["output"], remoteResult["output"]);
           assert.deepEqual(remoteCloses, []);
           assert.equal(starts.length, 1);
         } finally {
@@ -1580,7 +1583,7 @@ nodeTest(
           conversationId: "2",
           docs,
         });
-        assert.deepEqual(legacyResult.output, [{ type: "text", text: "on ssh:legacy-mac" }]);
+        assert.deepEqual(legacyResult["output"], [{ type: "text", text: "on ssh:legacy-mac" }]);
         assert.deepEqual(remoteCloses, [], "adding a location must not disconnect the first Mac");
         const second = starts[1];
         assert.ok(second);
@@ -1593,7 +1596,7 @@ nodeTest(
         await readyFn(context);
         assert.deepEqual(remoteCloses, [legacyMac.id]);
         const again = await invokeTool(remoteList, remoteMac.cwd, remoteMac, primary);
-        assert.deepEqual(again.output, remoteResult.output);
+        assert.deepEqual(again["output"], remoteResult["output"]);
         assert.deepEqual(
           starts.map(({ id }) => id),
           [remoteMac.id, legacyMac.id],
@@ -1617,7 +1620,7 @@ nodeTest(
           unavailable,
         );
         const again = await invokeTool(list, remoteMac.cwd, remoteMac, primary);
-        assert.deepEqual(again.output, remoteResult.output);
+        assert.deepEqual(again["output"], remoteResult["output"]);
         assert.deepEqual(remoteCloses, [legacyMac.id]);
         assert.deepEqual(
           starts.map(({ id }) => id),
@@ -1702,8 +1705,8 @@ nodeTest(
     });
 
     const legacyResult = await invokeTool(remoteList, legacyMac.cwd, legacyMac, primary);
-    assert.equal(legacyResult.isError, false);
-    assert.deepEqual(legacyResult.output, [{ type: "text", text: "on ssh:legacy-mac" }]);
+    assert.equal(legacyResult["isError"], false);
+    assert.deepEqual(legacyResult["output"], [{ type: "text", text: "on ssh:legacy-mac" }]);
     const legacyBridge = starts.at(-1);
     assert.ok(legacyBridge);
 
@@ -1733,7 +1736,10 @@ nodeTest(
           gate.release.resolve(undefined);
         }
         await nextTick();
-        assert.equal((await invokeTool(remoteList, otherMac.cwd, otherMac, second)).isError, false);
+        assert.equal(
+          (await invokeTool(remoteList, otherMac.cwd, otherMac, second))["isError"],
+          false,
+        );
         assert.equal(otherProbes, 2);
         const opened = starts.at(-1);
         assert.ok(opened);
@@ -1745,7 +1751,10 @@ nodeTest(
     await t.test("an inherited target bound during location lookup keeps its bridge", async () => {
       const second = { conversationId: "2", docs };
       const third = { conversationId: "3", docs };
-      assert.equal((await invokeTool(remoteList, legacyMac.cwd, legacyMac, second)).isError, false);
+      assert.equal(
+        (await invokeTool(remoteList, legacyMac.cwd, legacyMac, second))["isError"],
+        false,
+      );
       const existing = starts.at(-1);
       assert.ok(existing);
       const before = remoteCloses.length;
@@ -1767,7 +1776,7 @@ nodeTest(
           "readiness must wait for the inherited location lookup",
         );
         assert.equal(
-          (await invokeTool(remoteList, legacyMac.cwd, legacyMac, third)).isError,
+          (await invokeTool(remoteList, legacyMac.cwd, legacyMac, third))["isError"],
           false,
         );
       } finally {
@@ -1779,7 +1788,10 @@ nodeTest(
       const fresh = starts.at(-1);
       assert.ok(fresh !== undefined && fresh !== existing);
       assert.equal(remoteCloses.length, before);
-      assert.equal((await invokeTool(remoteList, legacyMac.cwd, legacyMac, third)).isError, false);
+      assert.equal(
+        (await invokeTool(remoteList, legacyMac.cwd, legacyMac, third))["isError"],
+        false,
+      );
       assert.equal(starts.at(-1), fresh);
       await move(
         { 1: legacyMacLocation, 2: remoteLocation, 3: intelMacLocation },
@@ -1795,36 +1807,41 @@ nodeTest(
       const before = starts.length;
       await move({ 1: movedMacLocation }, "same Mac with a new working folder");
       oldFolderRemoved = true;
-      assert.equal((await invokeTool(remoteList, movedMac.cwd, movedMac, primary)).isError, false);
+      assert.equal(
+        (await invokeTool(remoteList, movedMac.cwd, movedMac, primary))["isError"],
+        false,
+      );
       assert.equal(starts.length, before, "a folder move alone must keep the bridge alive");
       const recordStart = await getOfferedTool(harness, "macuse_record_start");
       const recordStatus = await getOfferedTool(harness, "macuse_record_status");
       const recording = await invokeTool(recordStart, movedMac.cwd, movedMac, primary);
-      assert.ok(isObject(recording.structuredOutput));
-      assert.equal(recording.structuredOutput.active, true);
+      assert.ok(isObject(recording["structuredOutput"]));
+      assert.equal(recording["structuredOutput"]["active"], true);
       const observe = await getOfferedTool(harness, "macuse_observe");
       const observation = await invokeTool(observe, movedMac.cwd, movedMac, primary, {
         windowId: 42,
       });
-      assert.ok(isObject(observation.structuredOutput));
-      assert.equal(observation.structuredOutput.snapshotId, "old-snapshot");
+      assert.ok(isObject(observation["structuredOutput"]));
+      assert.equal(observation["structuredOutput"]["snapshotId"], "old-snapshot");
       legacyBridge.disconnect();
       await nextTick();
       const stopped = await invokeTool(recordStatus, movedMac.cwd, movedMac, primary);
-      assert.ok(isObject(stopped.structuredOutput));
-      assert.equal(stopped.structuredOutput.stopReason, "disconnect");
-      assert.equal(stopped.structuredOutput.dispatched, false);
+      assert.ok(isObject(stopped["structuredOutput"]));
+      assert.equal(stopped["structuredOutput"]["stopReason"], "disconnect");
+      assert.equal(stopped["structuredOutput"]["dispatched"], false);
       const act = await getOfferedTool(harness, "macuse_act");
       const stale = await invokeTool(act, movedMac.cwd, movedMac, primary, {
         windowId: 42,
         snapshotId: "old-snapshot",
         action: { type: "press", ref: "e1" },
       });
-      assert.ok(isObject(stale.structuredOutput) && isObject(stale.structuredOutput.error));
-      assert.equal(stale.structuredOutput.error.code, "stale_snapshot");
+      assert.ok(
+        isObject(stale["structuredOutput"]) && isObject(stale["structuredOutput"]["error"]),
+      );
+      assert.equal(stale["structuredOutput"]["error"]["code"], "stale_snapshot");
       assert.equal(starts.length, before, "status and stale actions must not launch a new bridge");
       const result = await invokeTool(remoteList, movedMac.cwd, movedMac, primary);
-      assert.equal(result.isError, false, JSON.stringify(result.structuredOutput));
+      assert.equal(result["isError"], false, JSON.stringify(result["structuredOutput"]));
       assert.equal(starts.length, before + 1);
       assert.equal(starts.at(-1)?.cwd, movedMacLocation.folder);
     });

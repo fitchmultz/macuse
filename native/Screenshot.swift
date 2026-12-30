@@ -1,6 +1,6 @@
 import AppKit
-import os
 import ScreenCaptureKit
+import os
 
 private struct CaptureWindowChanged: Error {
   let current: CGEntry?
@@ -45,7 +45,9 @@ final class CaptureCompletion: Sendable {
   private let continuation = OSAllocatedUnfairLock<CheckedContinuation<ScreenshotRaster, Error>?>(
     initialState: nil)
 
-  static func capture(_ start: @Sendable (CaptureCompletion) -> Void) async throws -> ScreenshotRaster {
+  static func capture(_ start: @Sendable (CaptureCompletion) -> Void) async throws
+    -> ScreenshotRaster
+  {
     let completion = CaptureCompletion()
     let timeout = DispatchWorkItem {
       completion.finish(
@@ -68,7 +70,8 @@ final class CaptureCompletion: Sendable {
     }
   }
   func finish(_ result: Result<ScreenshotRaster, Error>) {
-    let pendingContinuation = continuation.withLock { current -> CheckedContinuation<ScreenshotRaster, Error>? in
+    let pendingContinuation = continuation.withLock {
+      current -> CheckedContinuation<ScreenshotRaster, Error>? in
       let next = current
       current = nil
       return next
@@ -112,10 +115,13 @@ enum Screenshot {
     let window: CaptureWindow
     let scale: CGFloat
 
-    init?(_ window: CaptureWindow, displayScale: (CGDirectDisplayID) -> CGFloat? = { id in
-      guard let mode = CGDisplayCopyDisplayMode(id), mode.width > 0 else { return nil }
-      return CGFloat(mode.pixelWidth) / CGFloat(mode.width)
-    }) {
+    init?(
+      _ window: CaptureWindow,
+      displayScale: (CGDirectDisplayID) -> CGFloat? = { id in
+        guard let mode = CGDisplayCopyDisplayMode(id), mode.width > 0 else { return nil }
+        return CGFloat(mode.pixelWidth) / CGFloat(mode.width)
+      }
+    ) {
       guard let cg = window.cg, cg.id == window.id, cg.pid == window.pid,
         cg.onScreen, cg.alpha > 0,
         let display = window.displayId, let scale = displayScale(display), scale.isFinite, scale > 0
@@ -167,8 +173,12 @@ enum Screenshot {
 
     func resolveAndCapture(_ request: CaptureWaiter) async {
       let waiterID = ObjectIdentifier(request.completion)
-      let snapshot = Screenshot.registry.withLock { state -> (Bool, UInt64?, UInt64, ContinuousClock.Instant?) in
-        (request.completion.pending, state.cachedFlightID, state.cacheGeneration, state.cachedExpires)
+      let snapshot = Screenshot.registry.withLock {
+        state -> (Bool, UInt64?, UInt64, ContinuousClock.Instant?) in
+        (
+          request.completion.pending, state.cachedFlightID, state.cacheGeneration,
+          state.cachedExpires
+        )
       }
       guard snapshot.0 else { return }
 
@@ -179,11 +189,14 @@ enum Screenshot {
         let reuse: Bool
         if let window = request.window {
           let frame = current.content.captureWindow(window)?.frame
-          reuse = request.pin?.canReuse(current.pin, fresh: fresh, inventoryFrame: frame)
+          reuse =
+            request.pin?.canReuse(current.pin, fresh: fresh, inventoryFrame: frame)
             ?? (fresh && window.matchesInventory(current.pin?.window, frame: frame))
         } else {
-          reuse = fresh && (request.display == nil
-            || current.content.displays.contains { $0.displayID == request.display })
+          reuse =
+            fresh
+            && (request.display == nil
+              || current.content.displays.contains { $0.displayID == request.display })
         }
         if reuse {
           let committed = Screenshot.registry.withLock { state -> Bool in
@@ -231,7 +244,8 @@ enum Screenshot {
             state.cachedExpires = .now + .milliseconds(400)
             state.cachedHasPin = request.pin != nil
           }
-          let waiters = state.flights.removeValue(forKey: flightID).map { Array($0.waiters.values) } ?? []
+          let waiters =
+            state.flights.removeValue(forKey: flightID).map { Array($0.waiters.values) } ?? []
           return (shouldCache, state.cacheGeneration, waiters)
         }
         if result.0 {
@@ -263,8 +277,11 @@ enum Screenshot {
       var localCrop = request.crop
       if let w = request.window {
         guard let sc = content.captureWindow(w) else {
-          completion.finish(.failure(RPCError(.captureUnavailable,
-            "Window is off-display, missing, or represented by a scaled thumbnail.")))
+          completion.finish(
+            .failure(
+              RPCError(
+                .captureUnavailable,
+                "Window is off-display, missing, or represented by a scaled thumbnail.")))
           return
         }
         filter = SCContentFilter(desktopIndependentWindow: sc)
@@ -304,7 +321,9 @@ enum Screenshot {
       let initialSource: ScreenshotCrop?
       do {
         initialSource = try localCrop.map {
-          try ScreenshotCrop($0, in: bounds, pixelSize: screenshotSize(bounds.size, scale: CGFloat(filter.pointPixelScale)))
+          try ScreenshotCrop(
+            $0, in: bounds,
+            pixelSize: screenshotSize(bounds.size, scale: CGFloat(filter.pointPixelScale)))
         }
       } catch {
         completion.finish(.failure(error))
@@ -328,10 +347,12 @@ enum Screenshot {
       while true {
         guard completion.pending else { return }
         // Only a failed source capture needs the full native pixels for software cropping.
-        let size = source == nil && crop != nil
+        let size =
+          source == nil && crop != nil
           ? nativeSize : screenshotSize(source?.pixels.size ?? nativeSize, maxDimension: maxSize)
         guard let (width, height) = screenshotPixelDimensions(size) else {
-          completion.finish(.failure(RPCError(.captureUnavailable, "Screenshot dimensions are invalid.")))
+          completion.finish(
+            .failure(RPCError(.captureUnavailable, "Screenshot dimensions are invalid.")))
           return
         }
         let config = SCStreamConfiguration()
@@ -355,9 +376,11 @@ enum Screenshot {
             }
           }
           // An SCK crop already represents the expanded pixel edges, even after resizing.
-          completion.finish(.success(ScreenshotRaster(
-            image: image, logicalRect: source?.logicalRect ?? bounds,
-            requestedCrop: source?.logicalRect ?? crop)))
+          completion.finish(
+            .success(
+              ScreenshotRaster(
+                image: image, logicalRect: source?.logicalRect ?? bounds,
+                requestedCrop: source?.logicalRect ?? crop)))
           return
         } catch {
           if source != nil {
@@ -415,7 +438,9 @@ enum Screenshot {
     }
   }
 
-  fileprivate static func unsubscribe(_ waiter: CaptureCompletion, _ result: Result<ScreenshotRaster, Error>) {
+  fileprivate static func unsubscribe(
+    _ waiter: CaptureCompletion, _ result: Result<ScreenshotRaster, Error>
+  ) {
     let waiterID = ObjectIdentifier(waiter)
     let clearGeneration = registry.withLock { state -> UInt64? in
       guard let flightID = state.waiterFlights.removeValue(forKey: waiterID) else { return nil }
@@ -494,7 +519,8 @@ extension CaptureWindow {
     if let cg, !matches(cg) || displayId == nil { return false }
     guard let previous, previous.id == id else { return true }
     return pid == previous.pid && birth == previous.birth && element == previous.element
-      && frame == previous.frame && (cg == nil || (matches(previous.cg) && displayId == previous.displayId))
+      && frame == previous.frame
+      && (cg == nil || (matches(previous.cg) && displayId == previous.displayId))
   }
 
   func matches(_ current: CGEntry?) -> Bool {
@@ -504,11 +530,12 @@ extension CaptureWindow {
   }
 }
 
-private extension SCShareableContent {
-  func captureWindow(_ w: CaptureWindow) -> SCWindow? {
-    guard let sc = windows.first(where: {
-      $0.windowID == w.id && $0.owningApplication?.processID == w.pid
-    }), sc.isOnScreen, displays.contains(where: { sc.frame.intersects($0.frame) }),
+extension SCShareableContent {
+  fileprivate func captureWindow(_ w: CaptureWindow) -> SCWindow? {
+    guard
+      let sc = windows.first(where: {
+        $0.windowID == w.id && $0.owningApplication?.processID == w.pid
+      }), sc.isOnScreen, displays.contains(where: { sc.frame.intersects($0.frame) }),
       abs(w.frame.width - sc.frame.width) <= max(24, 0.15 * w.frame.width),
       abs(w.frame.height - sc.frame.height) <= max(24, 0.15 * w.frame.height)
     else { return nil }
@@ -524,7 +551,8 @@ private extension SCShareableContent {
   guard frame.isMeasurable else {
     throw RPCError(.captureUnavailable, "Surface has no measurable frame.")
   }
-  return try await screenshot(p, nil, showsCursor: showsCursor, screenRegion: frame, deadline: deadline)
+  return try await screenshot(
+    p, nil, showsCursor: showsCursor, screenRegion: frame, deadline: deadline)
 }
 
 @MainActor func screenshot(
@@ -538,9 +566,13 @@ private extension SCShareableContent {
 // actual AX window. Only resolve AX again when presentation moved during OCR.
 @MainActor func checkOCRPresentation(
   _ window: NativeWindow, current: (CGWindowID) -> CGEntry? = CGEntry.pinned,
-  resolve: @escaping @Sendable (Object) throws -> NativeWindow = { try Discovery().resolveWindow($0) }
+  resolve: @escaping @Sendable (Object) throws -> NativeWindow = {
+    try Discovery().resolveWindow($0)
+  }
 ) async throws {
-  guard let before = window.cg, let now = current(before.id), now.frame != before.frame else { return }
+  guard let before = window.cg, let now = current(before.id), now.frame != before.frame else {
+    return
+  }
   let pid = window.pid
   let windowId = before.id
   let live = try await AXWorker.run { try resolve(["pid": pid, "windowId": windowId]) }
@@ -572,10 +604,14 @@ private extension SCShareableContent {
   _ p: Object, _ window: CaptureWindow?, crop: CGRect? = nil, marks: [ScreenshotMark]? = nil,
   showsCursor: Bool = false, screenRegion: CGRect? = nil, deadline: ContinuousClock.Instant? = nil
 ) async throws -> Object {
-  guard let image = try await withCaptureDeadline(deadline, {
-    try await captureScreenshot(
-      p, window, crop: crop, marks: marks, showsCursor: showsCursor, screenRegion: screenRegion)
-  }) else { throw RPCError(.captureUnavailable, "Request deadline expired during screen capture.") }
+  guard
+    let image = try await withCaptureDeadline(
+      deadline,
+      {
+        try await captureScreenshot(
+          p, window, crop: crop, marks: marks, showsCursor: showsCursor, screenRegion: screenRegion)
+      })
+  else { throw RPCError(.captureUnavailable, "Request deadline expired during screen capture.") }
   return image
 }
 
@@ -583,7 +619,8 @@ private extension SCShareableContent {
   _ p: Object, _ window: CaptureWindow?, crop: CGRect?, marks: [ScreenshotMark]?,
   showsCursor: Bool, screenRegion: CGRect?
 ) async throws -> Object {
-  let raster: ScreenshotRaster, maxSize: Int
+  let raster: ScreenshotRaster
+  let maxSize: Int
   do {
     (raster, maxSize) = try await captureRaster(
       p, window, crop: crop, showsCursor: showsCursor, screenRegion: screenRegion)
@@ -608,7 +645,8 @@ private extension SCShareableContent {
   guard PermissionPrompt.onUse.screenCapture() else {
     throw RPCError(
       .permissionDenied,
-      "Enable Macuse Helper in System Settings > Privacy & Security > Screen & System Audio Recording, then call macuse_reset({ restart: true }).")
+      "Enable Macuse Helper in System Settings > Privacy & Security > Screen & System Audio Recording, then call macuse_reset({ restart: true })."
+    )
   }
   let raster = try await CaptureCompletion.capture { completion in
     Screenshot.resolveAndCapture(

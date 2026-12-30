@@ -470,7 +470,8 @@ export async function observeFocus(act, knownTabId) {
   try {
     const before = await sample(knownTabId);
     const reply = await act();
-    const replyTabId = typeof reply.tabId === "string" ? Number(reply.tabId) : NaN;
+    const rawTabId = reply["tabId"];
+    const replyTabId = typeof rawTabId === "string" ? Number(rawTabId) : NaN;
     const targetTabId =
       knownTabId ?? (Number.isSafeInteger(replyTabId) && replyTabId >= 0 ? replyTabId : undefined);
     const after = await sample(targetTabId);

@@ -72,8 +72,11 @@ async function buildFixture(dir, signal) {
     </dict></plist>`,
   );
   const native = join(root, "native");
+  const excludedNative = new Set(["Main.swift", "ActBatch.swift"]);
   const sources = (await readdir(native))
-    .filter((name) => name.endsWith(".swift") && name !== "Main.swift" && name !== "Daemon.swift")
+    .filter(
+      (name) => name.endsWith(".swift") && !excludedNative.has(name) && !name.startsWith("Daemon"),
+    )
     .sort();
   await exec(
     "/usr/bin/xcrun",
@@ -84,7 +87,7 @@ async function buildFixture(dir, signal) {
       join(native, "ApplicationName.h"),
       ...sources.map((name) => join(native, name)),
       // The fixture owns @main. Use the offline observation stub for Wait.swift.
-      join(root, "tools/tests/wait-conditions.swift"),
+      join(root, "tools/tests/WaitConditionsTests.swift"),
       join(root, "tools/fixtures/xpc-sheet.swift"),
       "-o",
       probe,
@@ -117,10 +120,10 @@ async function checked(session, tool, input) {
 
 /** @param {Record<string, unknown>} details @param {Record<string, unknown>} focus */
 function assertDesktopFocus(details, { frontmostPid, keyWindowId }) {
-  for (const state of [details.focusBefore, details.focusAfter]) {
+  for (const state of [details["focusBefore"], details["focusAfter"]]) {
     assert.ok(isObject(state));
-    expectSame(state.frontmostPid, frontmostPid);
-    expectSame(state.frontmostWindowId, keyWindowId);
+    expectSame(state["frontmostPid"], frontmostPid);
+    expectSame(state["frontmostWindowId"], keyWindowId);
   }
 }
 
@@ -149,27 +152,33 @@ function panelControls(elements) {
 /** @param {string} probe @param {Sheet} sheet @param {Record<string, unknown>} focus @param {AbortSignal} signal */
 async function inspectBridge(probe, { pid, windowId, parentWindowId }, focus, signal) {
   const live = await inspect(probe, signal, pid, windowId);
-  expectSame(live.frontmostPid, focus.frontmostPid);
-  expectSame(live.keyWindowId, focus.keyWindowId);
-  const stack = records(live.windows).filter(({ id }) => id === parentWindowId || id === windowId);
+  expectSame(live["frontmostPid"], focus["frontmostPid"]);
+  expectSame(live["keyWindowId"], focus["keyWindowId"]);
+  const stack = records(live["windows"]).filter(
+    ({ id }) => id === parentWindowId || id === windowId,
+  );
   assert.equal(stack.length, 2);
   assert.ok(
     stack.every(({ layer }) => typeof layer === "number" && layer < 0),
     JSON.stringify(stack),
   );
-  const remote = panelControls(records(live.controls));
-  const remotePid = remote.name.windowPid;
+  const remote = panelControls(records(live["controls"]));
+  const remotePid = remote.name["windowPid"];
   assert.ok(typeof remotePid === "number");
   assert.notEqual(remotePid, pid);
-  assert.notEqual(remote.name.windowId, windowId);
-  assert.equal(remote.name.pid, remotePid, "Name column button must be owned by the XPC process.");
-  assert.equal(remote.search.pid, pid, "Search must report the host PID through the AX bridge.");
-  assert.equal(remote.search.windowPid, remotePid, "Search's backing window must be remote.");
+  assert.notEqual(remote.name["windowId"], windowId);
+  assert.equal(
+    remote.name["pid"],
+    remotePid,
+    "Name column button must be owned by the XPC process.",
+  );
+  assert.equal(remote.search["pid"], pid, "Search must report the host PID through the AX bridge.");
+  assert.equal(remote.search["windowPid"], remotePid, "Search's backing window must be remote.");
   assert.ok(
-    remote.cancel.pid === remotePid || remote.cancel.windowPid === remotePid,
+    remote.cancel["pid"] === remotePid || remote.cancel["windowPid"] === remotePid,
     "Cancel must be a remote button or backed by the XPC window.",
   );
-  assert.equal(remote.name.windowBundleId, "com.apple.appkit.xpc.openAndSavePanelService");
+  assert.equal(remote.name["windowBundleId"], "com.apple.appkit.xpc.openAndSavePanelService");
   return stack;
 }
 
@@ -177,10 +186,10 @@ async function inspectBridge(probe, { pid, windowId, parentWindowId }, focus, si
 async function assertPointerRefusal(act, controls) {
   for (const action of [
     { type: "click", x: 10, y: 10 },
-    { type: "click", ref: controls.search.ref },
-    { type: "click", delivery: "background", ref: controls.name.ref },
+    { type: "click", ref: controls.search["ref"] },
+    { type: "click", delivery: "background", ref: controls.name["ref"] },
     { type: "drag", fromX: 10, fromY: 10, toX: 20, toY: 20 },
-    { type: "scroll", ref: controls.search.ref, direction: "down" },
+    { type: "scroll", ref: controls.search["ref"], direction: "down" },
   ]) {
     const result = await act(action);
     assert.equal(
@@ -190,10 +199,10 @@ async function assertPointerRefusal(act, controls) {
     );
     const { error, steps } = result.details.macuse;
     assert.ok(isObject(error));
-    assert.equal(error.code, "focus_required");
+    assert.equal(error["code"], "focus_required");
     const [step] = records(steps);
-    assert.equal(step?.status, "refused");
-    assert.equal(step.dispatched, false);
+    assert.equal(step?.["status"], "refused");
+    assert.equal(step["dispatched"], false);
   }
   console.log("PASS pointer: coordinate and ref click, drag, and scroll refused before dispatch");
 }
@@ -203,15 +212,17 @@ async function cancelSheet(act, ref, windowId) {
   const result = await act({ type: "click", ref });
   assert.equal(result.isError, false, JSON.stringify(result.details.macuse));
   const cancel = result.details.macuse;
-  const [step] = records(cancel.steps);
-  assert.equal(step?.method, "AXPress");
-  assert.equal(step.delivery, "background");
-  assert.equal(step.dispatched, true);
-  if (cancel.focusChanged === true) {
+  const [step] = records(cancel["steps"]);
+  assert.equal(step?.["method"], "AXPress");
+  assert.equal(step["delivery"], "background");
+  assert.equal(step["dispatched"], true);
+  if (cancel["focusChanged"] === true) {
     // Closing the background sheet can clear its app-local AXFocusedWindow without taking desktop focus.
-    assert.ok(isObject(cancel.focusBefore) && isObject(cancel.focusAfter));
-    assert.equal(cancel.focusBefore.targetFocusedWindowId, windowId);
-    assert.equal(cancel.focusAfter.targetFocusedWindowId, null);
+    const focusBefore = cancel["focusBefore"];
+    const focusAfter = cancel["focusAfter"];
+    assert.ok(isObject(focusBefore) && isObject(focusAfter));
+    assert.equal(focusBefore["targetFocusedWindowId"], windowId);
+    assert.equal(focusAfter["targetFocusedWindowId"], null);
     console.log("PASS Cancel focus: only the background app lost its dismissed AX focused window");
   }
 }
@@ -228,11 +239,11 @@ async function validateSheet(session, sheet, probe, focus, signal) {
   const target = { pid, windowId };
   const listing = await checked(session, "macuse_list", { pid });
   assert.ok(
-    records(listing.windows).some(
+    records(listing["windows"]).some(
       (window) =>
-        window.role === "AXSheet" &&
-        window.windowId === windowId &&
-        window.parentWindowId === parentWindowId,
+        window["role"] === "AXSheet" &&
+        window["windowId"] === windowId &&
+        window["parentWindowId"] === parentWindowId,
     ),
   );
   console.log("PASS list: sandboxed NSOpenPanel is an AXSheet with parentWindowId");
@@ -241,16 +252,16 @@ async function validateSheet(session, sheet, probe, focus, signal) {
     condition: { kind: "element_present", text: "CancelButton" },
     includeAx: false,
   });
-  assert.equal(ready.matched, true, JSON.stringify(ready));
+  assert.equal(ready["matched"], true, JSON.stringify(ready));
   const stack = await inspectBridge(probe, sheet, focus, signal);
   const { snapshotId, elements } = await checked(session, "macuse_observe", target);
   const controls = panelControls(records(elements));
   const nameReady = await checked(session, "macuse_wait", {
     ...target,
-    condition: { kind: "element_present", snapshotId, ref: controls.name.ref },
+    condition: { kind: "element_present", snapshotId, ref: controls.name["ref"] },
     includeAx: false,
   });
-  assert.equal(nameReady.matched, true);
+  assert.equal(nameReady["matched"], true);
   console.log("PASS observe/wait: Search, remote-PID Name column, and Cancel controls");
 
   /** @type {Act} */
@@ -262,11 +273,11 @@ async function validateSheet(session, sheet, probe, focus, signal) {
       action,
     });
     assertDesktopFocus(result.details.macuse, focus);
-    if (action.ref !== controls.cancel.ref) {
+    if (action["ref"] !== controls.cancel["ref"]) {
       assert.equal(
-        result.details.macuse.focusChanged,
+        result.details.macuse["focusChanged"],
         false,
-        JSON.stringify(result.details.macuse.steps),
+        JSON.stringify(result.details.macuse["steps"]),
       );
     }
     return result;
@@ -274,12 +285,13 @@ async function validateSheet(session, sheet, probe, focus, signal) {
   await assertPointerRefusal(act, controls);
   const { details, isError } = await act({ type: "type", text: "" });
   assert.equal(isError, true);
-  assert.ok(isObject(details.macuse.error));
-  assert.equal(details.macuse.error.code, "focus_required");
+  const typeError = details.macuse["error"];
+  assert.ok(isObject(typeError));
+  assert.equal(typeError["code"], "focus_required");
   console.log("PASS keyboard guard: a background XPC sheet requires frontmost key focus");
   for (const action of [
-    { type: "press", ref: controls.name.ref },
-    { type: "set_value", ref: controls.search.ref, value: marker },
+    { type: "press", ref: controls.name["ref"] },
+    { type: "set_value", ref: controls.search["ref"], value: marker },
   ]) {
     const result = await act(action);
     assert.equal(result.isError, false, JSON.stringify(result.details.macuse));
@@ -290,17 +302,17 @@ async function validateSheet(session, sheet, probe, focus, signal) {
     condition: {
       kind: "element_value",
       snapshotId,
-      ref: controls.search.ref,
+      ref: controls.search["ref"],
       value: marker,
     },
   });
-  assert.equal(readback.matched, true, JSON.stringify(readback));
+  assert.equal(readback["matched"], true, JSON.stringify(readback));
   console.log("PASS AX: Name press and Search set_value/ref wait succeeded without focus changes");
-  const after = records((await inspect(probe, signal, pid, windowId)).windows).filter(
+  const after = records((await inspect(probe, signal, pid, windowId))["windows"]).filter(
     ({ id }) => id === parentWindowId || id === windowId,
   );
   expectDeepEqual(after, stack, "Fixture windows changed level or order before Cancel.");
-  await cancelSheet(act, controls.cancel.ref, windowId);
+  await cancelSheet(act, controls.cancel["ref"], windowId);
 }
 
 assert.equal(process.platform, "darwin", "This live validation requires macOS.");
@@ -314,15 +326,15 @@ await withSignals(async ({ signal }) => {
         async () => {
           const { binary, probe } = await buildFixture(dir, signal);
           const focus = await inspect(probe, signal);
-          assert.equal(typeof focus.frontmostPid, "number");
+          assert.equal(typeof focus["frontmostPid"], "number");
           assert.equal(
-            typeof focus.keyWindowId,
+            typeof focus["keyWindowId"],
             "number",
             "Keep a regular app window key for validation.",
           );
           const { permissions } = await checked(session, "macuse_list", { includeWindows: false });
           assert.ok(
-            isObject(permissions) && permissions.accessibility === true,
+            isObject(permissions) && permissions["accessibility"] === true,
             "Grant MacuseHelper Accessibility.",
           );
 
@@ -344,8 +356,8 @@ await withSignals(async ({ signal }) => {
                 includeAx: false,
               });
               assert.equal(matched, true);
-              assert.ok(isObject(observation) && isObject(observation.window));
-              const { windowId } = observation.window;
+              assert.ok(isObject(observation) && isObject(observation["window"]));
+              const { windowId } = observation["window"];
               assert.ok(typeof windowId === "number");
               await validateSheet(session, { pid, windowId, parentWindowId }, probe, focus, signal);
               assert.deepEqual(await receipt(lines), {
@@ -360,7 +372,7 @@ await withSignals(async ({ signal }) => {
                 condition: { kind: "window_absent", role: "AXSheet" },
                 includeAx: false,
               });
-              assert.equal(absent.matched, true);
+              assert.equal(absent["matched"], true);
               console.log(
                 "PASS Cancel: auto click used background AXPress and dismissed the XPC sheet",
               );

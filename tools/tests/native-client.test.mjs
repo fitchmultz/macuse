@@ -91,9 +91,11 @@ async function listeningDaemon(t, handle) {
     }
     createInterface({ input: socket }).on("line", (line) => {
       const request = /** @type {unknown} */ (JSON.parse(line));
-      assert.ok(isObject(request) && typeof request.method === "string");
-      methods.push(request.method);
-      socket.write(JSON.stringify({ id: request.id, ok: true, result: request.params }) + "\n");
+      assert.ok(isObject(request) && typeof request["method"] === "string");
+      methods.push(request["method"]);
+      socket.write(
+        JSON.stringify({ id: request["id"], ok: true, result: request["params"] }) + "\n",
+      );
     });
   });
   t.after(async () => {
@@ -237,7 +239,7 @@ nodeTest("ping never replaces a valid helper PID with invalid data", async (t) =
     const patch = t.mock.method(session.output, "write", (/** @type {string} */ line) => {
       const request = /** @type {unknown} */ (JSON.parse(line));
       assert.ok(isObject(request));
-      session.input.push(`${JSON.stringify({ id: request.id, ok: true, result: { pid } })}\n`);
+      session.input.push(`${JSON.stringify({ id: request["id"], ok: true, result: { pid } })}\n`);
       return true;
     });
     await client.call("ping");
@@ -353,9 +355,9 @@ nodeTest(
   "tool sessions opt into first-use prompts; diagnostics and unattended runs do not",
   async (t) => {
     const env = { ...process.env };
-    delete env.CI;
-    delete env.NODE_TEST_CONTEXT;
-    delete env.MACUSE_NO_PERMISSION_PROMPT;
+    delete env["CI"];
+    delete env["NODE_TEST_CONTEXT"];
+    delete env["MACUSE_NO_PERMISSION_PROMPT"];
     t.mock.property(process, "env", env);
     const diagnostic = new NativeClient();
     t.after(() => diagnostic.stop());
@@ -397,17 +399,17 @@ nodeTest(
     await nextTurn();
     assert.deepEqual(methods.slice(start), ["wait", "wait", "list", "observe"]);
     assert.equal(sessions.opened, opened + 1);
-    assert.equal((await list).details.macuse.includeApps, false);
-    assert.equal((await observe).details.macuse.windowId, 7);
+    assert.equal((await list).details.macuse["includeApps"], false);
+    assert.equal((await observe).details.macuse["windowId"], 7);
     assert.equal(session.status().native.activeRequests, 2);
     release();
-    assert.equal((await wait).details.macuse.app, waitInput.app);
-    assert.equal((await secondWait).details.macuse.app, "second");
+    assert.equal((await wait).details.macuse["app"], waitInput.app);
+    assert.equal((await secondWait).details.macuse["app"], "second");
     await nextTurn();
     assert.deepEqual(methods.slice(start), ["wait", "wait", "list", "observe", "act"]);
     await session.stop();
-    assert.equal((await action).details.macuse.outcome, "unknown");
-    assert.equal((await after).details.macuse.outcome, "not_dispatched");
+    assert.equal((await action).details.macuse["outcome"], "unknown");
+    assert.equal((await after).details.macuse["outcome"], "not_dispatched");
   },
 );
 
@@ -841,10 +843,10 @@ nodeTest("reset aborts both active calls and clears queued work", async (t) => {
   await nextTurn();
   assert.equal(session.status().native.activeRequests, 2);
   assert.equal((await session.reset()).isError, false);
-  assert.equal((await wait).details.macuse.outcome, "unknown");
-  assert.equal((await observe).details.macuse.outcome, "unknown");
-  assert.equal((await action).details.macuse.outcome, "not_dispatched");
-  assert.equal((await list).details.macuse.outcome, "not_dispatched");
+  assert.equal((await wait).details.macuse["outcome"], "unknown");
+  assert.equal((await observe).details.macuse["outcome"], "unknown");
+  assert.equal((await action).details.macuse["outcome"], "not_dispatched");
+  assert.equal((await list).details.macuse["outcome"], "not_dispatched");
   assert.equal(session.status().native.activeRequests, 0);
 });
 nodeTest("a helper disconnect after reading record_stop leaves the outcome unknown", async (t) => {
@@ -924,8 +926,8 @@ nodeTest("aborting an exclusive action sends its cancellation before daemon EOF"
     { code: "unknown_outcome", details: { dispatched: true, outcome: "unknown" } },
   );
   await ended.promise;
-  assert.equal(frames[0]?.method, "act");
-  assert.deepEqual(frames.slice(1), [{ cancel: frames[0].id }]);
+  assert.equal(frames[0]?.["method"], "act");
+  assert.deepEqual(frames.slice(1), [{ cancel: frames[0]["id"] }]);
   assert.equal(client.status().running, false);
 });
 

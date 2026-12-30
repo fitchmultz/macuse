@@ -3,9 +3,9 @@ import CoreText
 import CryptoKit
 import Foundation
 import ImageIO
-import os
 import UniformTypeIdentifiers
 import Vision
+import os
 
 struct ScreenshotMark: Sendable {
   let ref: String
@@ -30,7 +30,8 @@ struct CaptureRequest: Sendable {
     let text = p[key] as? String == "text"
     ocr = try Self.requestsOCR(p, key: key)
     let geometry = options ?? p
-    image = try p.flag(options == nil ? "screenshot" : "screenshotAfter")
+    image =
+      try p.flag(options == nil ? "screenshot" : "screenshotAfter")
       || geometry.flag("annotate") || p["saveImagePath"] != nil
       || (!text && (ocr || geometry["cropRect"] != nil || geometry["cropRef"] != nil))
   }
@@ -42,7 +43,8 @@ struct OCRQuery: Sendable {
   let sameRowAs: String?, sameColumnAs: String?
 
   init(
-    text: String, mode: TextMatchMode = .exact, sameRowAs: String? = nil, sameColumnAs: String? = nil
+    text: String, mode: TextMatchMode = .exact, sameRowAs: String? = nil,
+    sameColumnAs: String? = nil
   ) {
     self.text = text
     self.mode = mode
@@ -96,14 +98,14 @@ struct OCRMatch: Sendable {
   }
 }
 
-private extension CGRect {
-  var hasFiniteOriginAndSize: Bool {
+extension CGRect {
+  fileprivate var hasFiniteOriginAndSize: Bool {
     origin.x.isFinite && origin.y.isFinite && width.isFinite && height.isFinite
   }
-  var hasPositiveFiniteBounds: Bool {
+  fileprivate var hasPositiveFiniteBounds: Bool {
     hasFiniteOriginAndSize && width > 0 && height > 0
   }
-  func logicalOCRFrame(_ r: CGRect) -> CGRect {
+  fileprivate func logicalOCRFrame(_ r: CGRect) -> CGRect {
     CGRect(
       x: minX + r.minX * width, y: minY + (1 - r.maxY) * height,
       width: r.width * width, height: r.height * height)
@@ -150,7 +152,8 @@ struct OCRPage: Sendable {
       let text = line.text
       var start = text.startIndex
       while let range = text.range(
-        of: query.text, options: query.mode == .prefix ? .anchored : [], range: start..<text.endIndex)
+        of: query.text, options: query.mode == .prefix ? .anchored : [],
+        range: start..<text.endIndex)
       {
         // Vision's accurate mode locates whole words even for a subword. Apply the
         // column test to these bounds, not to the entire recognized line.
@@ -178,7 +181,8 @@ struct OCRPage: Sendable {
     if try CaptureRequest(p).textOnly { return ["ocr": lines.map(\.json)] }
     guard let raster else { throw RPCError(.captureUnavailable, "Missing OCR image.") }
     return try await raster.result(
-      p, crop: nil, maxDimension: p.int("maxImageDimension", max(raster.image.width, raster.image.height)),
+      p, crop: nil,
+      maxDimension: p.int("maxImageDimension", max(raster.image.width, raster.image.height)),
       marks: nil, recognizedLines: lines)
   }
 }
@@ -299,7 +303,9 @@ struct ScreenshotRaster: Sendable {
     }
   }
 
-  private func rendered(maxDimension: Int, marks: [ScreenshotMark]) throws -> (image: CGImage, drawn: Int) {
+  private func rendered(maxDimension: Int, marks: [ScreenshotMark]) throws -> (
+    image: CGImage, drawn: Int
+  ) {
     let original = CGSize(width: image.width, height: image.height)
     guard original.width > 0, original.height > 0 else {
       throw RPCError(.captureUnavailable, "Screenshot image has empty dimensions.")
@@ -383,7 +389,8 @@ struct ScreenshotRaster: Sendable {
       source = self
     }
 
-    async let recognized: [OCRMatch] = request.ocr
+    async let recognized: [OCRMatch] =
+      request.ocr
       ? Self.process { try recognizedLines ?? source.recognize() } : []
     if request.textOnly { return ["ocr": try await recognized.map(\.json)] }
     let marked = try await Self.process {

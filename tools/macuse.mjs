@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
-import { withCleanup, withSignals } from "./macuse-utils.mjs";
+import { withCleanup, withSignals } from "../lib/process-signals.mjs";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
@@ -97,14 +97,14 @@ function parseSessionRequest(line) {
   } catch {
     return { error: 'Expected a valid JSON object with a "tool" name.' };
   }
-  if (!isObject(request) || typeof request.tool !== "string") {
+  if (!isObject(request) || typeof request["tool"] !== "string") {
     return { error: 'Expected a JSON object with a "tool" name and an optional "input" object.' };
   }
-  const input = request.input === undefined ? {} : request.input;
+  const input = request["input"] === undefined ? {} : request["input"];
   if (!isObject(input)) {
     return { error: 'Expected "input" to be a JSON object.' };
   }
-  return { tool: request.tool, input };
+  return { tool: request["tool"], input };
 }
 
 /** @param {MacuseSession} session @param {AbortSignal} signal */
@@ -191,10 +191,14 @@ async function streamFocus(signal) {
             await once(process.stdout, "drain", { signal });
           }
           const reply = await client.call("focus_next", { promptAccessibility: false }, { signal });
-          if (!isObject(reply) || !isUnknownArray(reply.events) || !reply.events.every(isObject)) {
+          if (
+            !isObject(reply) ||
+            !isUnknownArray(reply["events"]) ||
+            !reply["events"].every(isObject)
+          ) {
             throw new Error("Invalid focus response.");
           }
-          for (const row of reply.events) {
+          for (const row of reply["events"]) {
             await printLine(row, signal);
           }
         }

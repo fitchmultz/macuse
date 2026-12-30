@@ -26,10 +26,25 @@ jobs:
       actions: write
     uses: ./.github/workflows/ci-prune.yml
 
-  # Always invoke the shared workflow so its required compatibility check exists.
-  compatibility:
+  qualification:
     needs: scope
-    if: ${{ !cancelled() }}
     uses: fitchmultz/.github/.github/workflows/pi-compatibility.yml@main
     with:
-      docs-only: ${{ needs.scope.result == 'success' && needs.scope.outputs.docs-only == 'true' }}
+      docs-only: ${{ needs.scope.outputs.docs-only == 'true' }}
+
+  # A skipped reusable workflow cannot enforce the required check.
+  compatibility:
+    name: compatibility / compatibility
+    needs: [scope, qualification]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require successful classification and qualification
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          QUALIFICATION_RESULT: ${{ needs.qualification.result }}
+        run: |
+          if [[ "$SCOPE_RESULT" != success || "$QUALIFICATION_RESULT" != success ]]; then
+            printf '::error::Compatibility did not succeed (scope: %s, qualification: %s).\n' "$SCOPE_RESULT" "$QUALIFICATION_RESULT"
+            exit 1
+          fi

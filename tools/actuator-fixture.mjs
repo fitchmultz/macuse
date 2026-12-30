@@ -102,46 +102,46 @@ const isRecord = (value) => typeof value === "object" && value !== null && !Arra
 function isWindowAState(value) {
   return (
     isRecord(value) &&
-    typeof value.title === "string" &&
-    typeof value.isKey === "boolean" &&
-    typeof value.isSelectedTab === "boolean" &&
-    typeof value.userInputValue === "string" &&
-    typeof value.becameKeyCount === "number" &&
-    (value.cardMoved === undefined || typeof value.cardMoved === "boolean")
+    typeof value["title"] === "string" &&
+    typeof value["isKey"] === "boolean" &&
+    typeof value["isSelectedTab"] === "boolean" &&
+    typeof value["userInputValue"] === "string" &&
+    typeof value["becameKeyCount"] === "number" &&
+    (value["cardMoved"] === undefined || typeof value["cardMoved"] === "boolean")
   );
 }
 
 /** @param {Record<string, unknown>} value */
 function hasWindowBSurfaceFields(value) {
   return (
-    typeof value.sheetOpen === "boolean" &&
-    typeof value.sheetConfirmCount === "number" &&
-    typeof value.sheetInputValue === "string" &&
-    typeof value.popoverOpen === "boolean" &&
-    typeof value.popoverActionCount === "number" &&
-    typeof value.popupMenuCount === "number" &&
-    typeof value.lastPopupCommand === "string"
+    typeof value["sheetOpen"] === "boolean" &&
+    typeof value["sheetConfirmCount"] === "number" &&
+    typeof value["sheetInputValue"] === "string" &&
+    typeof value["popoverOpen"] === "boolean" &&
+    typeof value["popoverActionCount"] === "number" &&
+    typeof value["popupMenuCount"] === "number" &&
+    typeof value["lastPopupCommand"] === "string"
   );
 }
 
 /** @param {Record<string, unknown>} value */
 function hasWindowBCoreFields(value) {
   return (
-    typeof value.title === "string" &&
-    typeof value.isKey === "boolean" &&
-    typeof value.pressCount === "number" &&
-    typeof value.agentInputValue === "string" &&
-    typeof value.checkboxState === "boolean"
+    typeof value["title"] === "string" &&
+    typeof value["isKey"] === "boolean" &&
+    typeof value["pressCount"] === "number" &&
+    typeof value["agentInputValue"] === "string" &&
+    typeof value["checkboxState"] === "boolean"
   );
 }
 
 /** @param {Record<string, unknown>} value */
 function hasWindowBPointerFields(value) {
   return (
-    typeof value.mouseClickCount === "number" &&
-    typeof value.rightClickCount === "number" &&
-    typeof value.scrollCount === "number" &&
-    typeof value.scrollOffset === "number"
+    typeof value["mouseClickCount"] === "number" &&
+    typeof value["rightClickCount"] === "number" &&
+    typeof value["scrollCount"] === "number" &&
+    typeof value["scrollOffset"] === "number"
   );
 }
 
@@ -152,13 +152,13 @@ const isStringArray = (value) =>
 /** @param {Record<string, unknown>} value */
 function hasWindowBRichAndOutlineFields(value) {
   return (
-    typeof value.richTextValue === "string" &&
-    typeof value.richTextSelectedLocation === "number" &&
-    typeof value.richTextSelectedLength === "number" &&
-    isStringArray(value.outlineSelectedTitles) &&
-    isStringArray(value.outlineExpandedTitles) &&
-    isStringArray(value.outlinePinnedTitles) &&
-    isStringArray(value.outlineVisibleTitles)
+    typeof value["richTextValue"] === "string" &&
+    typeof value["richTextSelectedLocation"] === "number" &&
+    typeof value["richTextSelectedLength"] === "number" &&
+    isStringArray(value["outlineSelectedTitles"]) &&
+    isStringArray(value["outlineExpandedTitles"]) &&
+    isStringArray(value["outlinePinnedTitles"]) &&
+    isStringArray(value["outlineVisibleTitles"])
   );
 }
 
@@ -183,13 +183,13 @@ function isWindowBState(value) {
 function isFixtureState(value) {
   return (
     isRecord(value) &&
-    typeof value.pid === "number" &&
-    typeof value.bundleId === "string" &&
-    typeof value.menuInvocations === "number" &&
-    typeof value.lastMenuCommand === "string" &&
-    typeof value.lastMenuWindowTitle === "string" &&
-    isWindowAState(value.windowA) &&
-    isWindowBState(value.windowB)
+    typeof value["pid"] === "number" &&
+    typeof value["bundleId"] === "string" &&
+    typeof value["menuInvocations"] === "number" &&
+    typeof value["lastMenuCommand"] === "string" &&
+    typeof value["lastMenuWindowTitle"] === "string" &&
+    isWindowAState(value["windowA"]) &&
+    isWindowBState(value["windowB"])
   );
 }
 
@@ -225,21 +225,28 @@ function compileFixture(binary, signal) {
         "6",
         "-default-isolation",
         "MainActor",
+        "-parse-as-library",
         "-warnings-as-errors",
         "-target",
         "arm64-apple-macosx14.0",
         fileURLToPath(new URL("./fixtures/actuator-app.swift", import.meta.url)),
+        fileURLToPath(new URL("./fixtures/actuator-views.swift", import.meta.url)),
         "-o",
         binary,
       ],
-      { stdio: ["ignore", "ignore", "pipe"], signal, killSignal: "SIGKILL" },
+      { stdio: ["ignore", "pipe", "pipe"], signal, killSignal: "SIGKILL" },
     );
+    let stdout = "";
     let stderr = "";
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
       compiler.kill("SIGKILL");
     }, 60_000);
+    compiler.stdout.setEncoding("utf8");
+    compiler.stdout.on("data", (/** @type {string} */ chunk) => {
+      stdout = (stdout + chunk).slice(-8000);
+    });
     compiler.stderr.setEncoding("utf8");
     compiler.stderr.on("data", (/** @type {string} */ chunk) => {
       stderr = (stderr + chunk).slice(-8000);
@@ -254,6 +261,11 @@ function compileFixture(binary, signal) {
       if (failure !== undefined) {
         reject(failure);
       } else if (code === 0) {
+        if (/ActorIsolatedCall/u.test(stdout) || /ActorIsolatedCall/u.test(stderr)) {
+          const detail = (stderr !== "" ? stderr : stdout).trim();
+          reject(new Error(`Fixture compilation emitted ActorIsolatedCall: ${detail}`));
+          return;
+        }
         resolve();
       } else {
         let status = `exit code ${code === null ? "unknown" : String(code)}`;
@@ -314,7 +326,7 @@ function fixtureReady(proc, readStderr) {
           const parsed = JSON.parse(output.split("\n")[0] ?? "");
           const receipt = isRecord(parsed) ? parsed : {};
           finish(
-            receipt.ready === true && receipt.pid === proc.pid
+            receipt["ready"] === true && receipt["pid"] === proc.pid
               ? undefined
               : new Error("Fixture identity receipt did not match owned process."),
           );

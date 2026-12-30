@@ -28,7 +28,7 @@ nodeTest(
         repoTestPath("../../native/Protocol.swift"),
         repoTestPath("../../native/ScreenshotRaster.swift"),
         repoTestPath("./test-helpers.swift"),
-        repoTestPath("./screenshot-raster.swift"),
+        repoTestPath("./ScreenshotRasterTests.swift"),
       ],
       checkOutput(stdout) {
         assert.match(

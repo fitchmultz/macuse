@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtempDisposableSync } from "node:fs";
-import { chmod, copyFile, mkdir, rename, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, open, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { promisify } from "node:util";
@@ -72,7 +72,7 @@ async function stagePackage(stagePath, store) {
   // Info-ZIP: no timestamps beyond the fixed DOS date, local UID/GID or extra attributes.
   await promisify(execFile)("zip", ["-Xq", "upload.zip", ...browserFiles], {
     cwd: stagePath,
-    env: { PATH: process.env.PATH, TZ: "UTC" },
+    env: { PATH: process.env["PATH"], TZ: "UTC" },
   });
 }
 
@@ -85,8 +85,14 @@ async function writeAtomic(source, destination) {
     `.${basename(destination)}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`,
   );
   try {
+    await using directory = await open(destinationDir);
     await copyFile(source, temp);
+    {
+      await using file = await open(temp, "r+");
+      await file.sync();
+    }
     await rename(temp, destination);
+    await directory.sync();
   } catch (error) {
     await rm(temp, { force: true }).catch(() => undefined);
     throw error;

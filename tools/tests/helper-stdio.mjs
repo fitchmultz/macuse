@@ -83,26 +83,26 @@ async function runStdioRpc(binary, requests) {
 /** @param {unknown} window @param {boolean} includeOffSpace */
 function checkListedWindow(window, includeOffSpace) {
   assert.ok(isObject(window));
-  assert.equal(typeof window.visibility, "string");
-  assert.equal(typeof window.isLikelyCapturable, "boolean");
-  assert.equal(typeof window.axAccessible, "boolean");
+  assert.equal(typeof window["visibility"], "string");
+  assert.equal(typeof window["isLikelyCapturable"], "boolean");
+  assert.equal(typeof window["axAccessible"], "boolean");
   if (!includeOffSpace) {
-    assert.notEqual(window.visibility, "off_space");
+    assert.notEqual(window["visibility"], "off_space");
   }
-  if (window.axAccessible === true) {
+  if (window["axAccessible"] === true) {
     return;
   }
-  assert.equal(window.layer, 0);
-  assert.ok(typeof window.alpha === "number" && window.alpha > 0);
-  if (window.isOnScreen === true) {
-    assert.equal(typeof window.windowId, "number");
+  assert.equal(window["layer"], 0);
+  assert.ok(typeof window["alpha"] === "number" && window["alpha"] > 0);
+  if (window["isOnScreen"] === true) {
+    assert.equal(typeof window["windowId"], "number");
     return;
   }
   assert.equal(includeOffSpace, true);
-  assert.ok(typeof window.title === "string" && window.title.trim().length > 0);
-  assert.ok(window.visibility === "off_space" || window.visibility === "app_hidden");
-  assert.equal(window.isLikelyCapturable, false);
-  assert.equal(window.captureBlockReason, window.visibility);
+  assert.ok(typeof window["title"] === "string" && window["title"].trim().length > 0);
+  assert.ok(window["visibility"] === "off_space" || window["visibility"] === "app_hidden");
+  assert.equal(window["isLikelyCapturable"], false);
+  assert.equal(window["captureBlockReason"], window["visibility"]);
 }
 
 /** @param {string} binary */
@@ -115,17 +115,17 @@ async function checkWindowInventory(binary) {
       params: { kind: "windows", promptOnFirstUse: false, ...option },
     })),
   ]);
-  const report = status?.result;
-  assert.ok(isObject(report) && isObject(report.permissions));
+  const report = status?.["result"];
+  assert.ok(isObject(report) && isObject(report["permissions"]));
   for (const [index, { ok, result, error }] of responses.entries()) {
-    if (report.permissions.accessibility === false) {
+    if (report["permissions"]["accessibility"] === false) {
       assert.equal(ok, false);
-      assert.ok(isObject(error) && error.code === "permission_denied");
+      assert.ok(isObject(error) && error["code"] === "permission_denied");
       continue;
     }
     assert.equal(ok, true);
-    assert.ok(isObject(result) && Array.isArray(result.windows));
-    for (const window of /** @type {unknown[]} */ (result.windows)) {
+    assert.ok(isObject(result) && Array.isArray(result["windows"]));
+    for (const window of /** @type {unknown[]} */ (result["windows"])) {
       checkListedWindow(window, options[index]?.includeOffSpace === true);
     }
   }
@@ -371,8 +371,8 @@ async function checkDaemonShutdownUnderFlock(binary) {
     assert.equal(lockNext.value, "LOCKED");
     client.write('{"id":"shut","method":"shutdown","params":{}}\n');
     const reply = await read();
-    assert.equal(reply.id, "shut");
-    assert.equal(reply.ok, true);
+    assert.equal(reply["id"], "shut");
+    assert.equal(reply["ok"], true);
     client.destroy();
     await delay(100);
     assert.equal(child.exitCode, null, "daemon exited while parent directory flock was held");
@@ -446,10 +446,10 @@ async function checkOversizedStdioFrame(binary, delimited) {
       ? writeOversized(child.stdin, MAX_RPC_FRAME_BYTES, SIXTY_FOUR_KIB_CHUNK, Buffer.from("a\n"))
       : writeOversized(child.stdin, MAX_RPC_FRAME_BYTES + 1, ONE_MIB_CHUNK);
     const [response] = await Promise.all([read(), writer]);
-    assert.equal(response.ok, false);
-    assert.ok(isObject(response.error));
-    assert.equal(response.error.code, "invalid_argument");
-    assert.match(String(response.error.message), /maximum size/u);
+    assert.equal(response["ok"], false);
+    assert.ok(isObject(response["error"]));
+    assert.equal(response["error"]["code"], "invalid_argument");
+    assert.match(String(response["error"]["message"]), /maximum size/u);
     assert.deepEqual(await exited, [0, null]);
   } finally {
     lines.close();
@@ -516,16 +516,16 @@ async function checkOversizedDaemonFrame(binary) {
     assert.ok(replies.length > 0, "expected oversized-frame error reply before close");
     for (const line of replies) {
       const parsed = /** @type {unknown} */ (JSON.parse(line));
-      assert.ok(isObject(parsed) && parsed.ok === false && isObject(parsed.error));
-      assert.equal(parsed.error.code, "invalid_argument");
-      assert.match(String(parsed.error.message), /maximum size/u);
+      assert.ok(isObject(parsed) && parsed["ok"] === false && isObject(parsed["error"]));
+      assert.equal(parsed["error"]["code"], "invalid_argument");
+      assert.match(String(parsed["error"]["message"]), /maximum size/u);
     }
     peer.write('{"id":"ok","method":"ping","params":{}}\n');
     const pong = await readPeer();
-    assert.equal(pong.id, "ok");
-    assert.equal(pong.ok, true);
+    assert.equal(pong["id"], "ok");
+    assert.equal(pong["ok"], true);
     peer.write('{"id":"shut","method":"shutdown","params":{}}\n');
-    assert.equal((await readPeer()).ok, true);
+    assert.equal((await readPeer())["ok"], true);
     assert.deepEqual(await exited, [0, null]);
   } finally {
     abuserLines?.close();
@@ -562,11 +562,11 @@ async function checkDaemon(binary) {
     const readFirst = reader(createInterface({ input: first }));
     const readSecond = reader(createInterface({ input: second }));
     const hello = await readFirst();
-    assert.equal(hello.hello, true);
-    assert.equal(hello.daemon, true);
-    assert.equal(hello.transport, "socket");
-    assert.equal(hello.pid, child.pid);
-    assert.equal(typeof hello.buildTag, "string");
+    assert.equal(hello["hello"], true);
+    assert.equal(hello["daemon"], true);
+    assert.equal(hello["transport"], "socket");
+    assert.equal(hello["pid"], child.pid);
+    assert.equal(typeof hello["buildTag"], "string");
     assert.deepEqual(await readSecond(), hello);
     // Force a multi-read input frame and backpressure the first reply. A second
     // connection must still be able to read and cross a mutation barrier.
@@ -588,14 +588,14 @@ async function checkDaemon(binary) {
       assert.equal(ok, true);
       assert.ok(isObject(result));
       if (id !== "1") {
-        assert.equal(result.pid, child.pid);
-        assert.equal(result.daemon, true);
-        assert.equal(result.buildTag, hello.buildTag);
+        assert.equal(result["pid"], child.pid);
+        assert.equal(result["daemon"], true);
+        assert.equal(result["buildTag"], hello["buildTag"]);
       }
     }
-    assert.equal((await readSecond()).id, "3");
+    assert.equal((await readSecond())["id"], "3");
     first.resume();
-    assert.ok((await readFirst()).id === largeId);
+    assert.ok((await readFirst())["id"] === largeId);
     // A sleeping wait on one connection must not block an exclusive mutation on another.
     first.write(
       `${JSON.stringify({
@@ -615,15 +615,15 @@ async function checkDaemon(binary) {
       '{"id":"mut-during-wait","method":"act","params":{"action":{"type":"sleep","ms":1}}}\n',
     );
     const duringWait = await readSecond();
-    assert.equal(duringWait.id, "mut-during-wait");
-    assert.equal(duringWait.ok, true);
+    assert.equal(duringWait["id"], "mut-during-wait");
+    assert.equal(duringWait["ok"], true);
     assert.ok(
       Date.now() - mutationStart < 2000,
       "mutation blocked on another client's sleeping wait",
     );
     first.write('{"cancel":"wait-sleep"}\n');
     const cancelledWait = await readFirst();
-    assert.equal(cancelledWait.id, "wait-sleep");
+    assert.equal(cancelledWait["id"], "wait-sleep");
     // Pipelining wait + act on one socket must not deadlock wait's next probe or block another socket.
     first.write(
       `${JSON.stringify({
@@ -640,13 +640,13 @@ async function checkDaemon(binary) {
     );
     second.write('{"id":"peer-ping","method":"ping","params":{}}\n');
     const peerPing = await readSecond();
-    assert.equal(peerPing.id, "peer-ping");
-    assert.equal(peerPing.ok, true);
+    assert.equal(peerPing["id"], "peer-ping");
+    assert.equal(peerPing["ok"], true);
     const pipeWait = await readFirst();
-    assert.equal(pipeWait.id, "pipe-wait");
+    assert.equal(pipeWait["id"], "pipe-wait");
     const pipeAct = await readFirst();
-    assert.equal(pipeAct.id, "pipe-act");
-    assert.equal(pipeAct.ok, true);
+    assert.equal(pipeAct["id"], "pipe-act");
+    assert.equal(pipeAct["ok"], true);
     // Cancelling a read on another socket while a writer holds the barrier still returns an error frame.
     first.write(
       '{"id":"hold-write","method":"act","params":{"action":{"type":"sleep","ms":200}}}\n',
@@ -658,10 +658,12 @@ async function checkDaemon(binary) {
       '{"id":"cancelled-read","method":"ping","params":{}}\n{"cancel":"cancelled-read"}\n',
     );
     const cancelledRead = await readSecond();
-    assert.equal(cancelledRead.id, "cancelled-read");
-    assert.equal(cancelledRead.ok, false);
-    assert.ok(isObject(cancelledRead.error) && cancelledRead.error.code === "action_failed");
-    assert.equal((await readFirst()).id, "hold-write");
+    assert.equal(cancelledRead["id"], "cancelled-read");
+    assert.equal(cancelledRead["ok"], false);
+    assert.ok(
+      isObject(cancelledRead["error"]) && cancelledRead["error"]["code"] === "action_failed",
+    );
+    assert.equal((await readFirst())["id"], "hold-write");
     first.destroy();
     // A cancellation frame can interrupt an exclusive step without waiting for it.
     second.write(
@@ -669,14 +671,15 @@ async function checkDaemon(binary) {
         '{"cancel":"sleep"}\n',
     );
     const cancelled = await readSecond();
-    assert.equal(cancelled.id, "sleep");
+    assert.equal(cancelled["id"], "sleep");
     assert.ok(
-      cancelled.ok === false || (isObject(cancelled.result) && cancelled.result.isError === true),
+      cancelled["ok"] === false ||
+        (isObject(cancelled["result"]) && cancelled["result"]["isError"] === true),
     );
     second.write('{"id":"4","method":"shutdown","params":{}}\n');
     const shutdown = await readSecond();
-    assert.equal(shutdown.id, "4");
-    assert.equal(shutdown.ok, true);
+    assert.equal(shutdown["id"], "4");
+    assert.equal(shutdown["ok"], true);
     assert.deepEqual(await exited, [0, null]);
     await assert.rejects(stat(path), { code: "ENOENT" });
   } finally {
@@ -838,32 +841,32 @@ export async function checkStdio(binary) {
   for (const [index, { code }] of expectedFailures.entries()) {
     const response = responses[index];
     assert.ok(response !== undefined, `missing response ${index}`);
-    assert.equal(response.ok, false, `case ${index}`);
+    assert.equal(response["ok"], false, `case ${index}`);
     const { error } = response;
     assert.ok(isObject(error));
-    assert.equal(error.code, code, `case ${index}: ${JSON.stringify(error)}`);
+    assert.equal(error["code"], code, `case ${index}: ${JSON.stringify(error)}`);
   }
-  const ping = responses.at(-4)?.result;
+  const ping = responses.at(-4)?.["result"];
   assert.ok(isObject(ping));
-  assert.equal(ping.transport, "stdio");
-  assert.equal(ping.daemon, false);
-  assert.equal(typeof ping.buildTag, "string");
-  const script = responses.at(-3)?.result;
-  assert.ok(isObject(script) && Array.isArray(script.steps));
-  const [step] = /** @type {unknown[]} */ (script.steps);
+  assert.equal(ping["transport"], "stdio");
+  assert.equal(ping["daemon"], false);
+  assert.equal(typeof ping["buildTag"], "string");
+  const script = responses.at(-3)?.["result"];
+  assert.ok(isObject(script) && Array.isArray(script["steps"]));
+  const [step] = /** @type {unknown[]} */ (script["steps"]);
   assert.ok(isObject(step));
-  assert.equal(step.output, "42");
-  const hover = responses.at(-2)?.result;
-  assert.ok(isObject(hover) && isObject(hover.error));
-  assert.equal(hover.error.code, "focus_required");
-  assert.equal(hover.dispatched, false);
+  assert.equal(step["output"], "42");
+  const hover = responses.at(-2)?.["result"];
+  assert.ok(isObject(hover) && isObject(hover["error"]));
+  assert.equal(hover["error"]["code"], "focus_required");
+  assert.equal(hover["dispatched"], false);
   const okSleep = responses.at(-1);
   assert.ok(okSleep !== undefined);
-  assert.equal(okSleep.ok, true, JSON.stringify(okSleep));
+  assert.equal(okSleep["ok"], true, JSON.stringify(okSleep));
   const { result } = okSleep;
   assert.ok(isObject(result));
-  assert.equal(result.completedCount, 1);
-  assert.equal(result.settle, undefined);
+  assert.equal(result["completedCount"], 1);
+  assert.equal(result["settle"], undefined);
   const outOfBounds = await runStdioRpc(binary, [
     ...[0, Number.MAX_SAFE_INTEGER + 1].map((maxImageDimension) => ({
       method: "observe",
@@ -876,8 +879,8 @@ export async function checkStdio(binary) {
     { method: "record_start", params: { maxDurationSec: 0 } },
   ]);
   for (const response of outOfBounds) {
-    assert.ok(response.ok === false && isObject(response.error));
-    assert.equal(response.error.code, "invalid_argument");
+    assert.ok(response["ok"] === false && isObject(response["error"]));
+    assert.equal(response["error"]["code"], "invalid_argument");
   }
   await checkWindowInventory(binary);
   await checkDaemon(binary);

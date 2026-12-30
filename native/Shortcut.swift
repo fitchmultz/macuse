@@ -164,7 +164,8 @@ enum Shortcut {
     -> [String: any Sendable]
   {
     child.standardInput = FileHandle.nullDevice
-    let stdout = Pipe(), stderr = Pipe()
+    let stdout = Pipe()
+    let stderr = Pipe()
     child.standardOutput = stdout
     child.standardError = stderr
     let id = UUID()

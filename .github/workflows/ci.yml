@@ -18,9 +18,16 @@ permissions:
 jobs:
   contracts:
     name: Offline contracts (Linux)
+    needs: scope
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
+      - name: Require successful change classification
+        if: ${{ needs.scope.result != 'success' }}
+        run: |
+          echo "::error::Change classification did not succeed."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -33,7 +40,7 @@ jobs:
         run: |
           set -euo pipefail
           PM="$(node -p 'require(process.env.GITHUB_WORKSPACE + "/package.json").packageManager')"
-          npm exec --yes --package="$PM" -- npm install --global "$PM"
+          npm exec --yes --package="$PM" -- npm install --global --ignore-scripts "$PM"
       - name: Install checksum-verified shellcheck and actionlint
         run: |
           set -euo pipefail
@@ -46,6 +53,7 @@ jobs:
               wait "$child_pid" 2>/dev/null || true
             fi
             rm -rf -- "$tools_dir"
+            trap - EXIT INT TERM
             exit "$status"
           }
           trap cleanup EXIT
@@ -88,6 +96,7 @@ jobs:
               wait "$child_pid" 2>/dev/null || true
             fi
             rm -rf -- "$fresh"
+            trap - EXIT INT TERM
             exit "$status"
           }
           trap cleanup EXIT
@@ -129,6 +138,11 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 12
     steps:
+      - name: Require successful change classification
+        if: ${{ needs.scope.result != 'success' }}
+        run: |
+          echo "::error::Change classification did not succeed."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -146,7 +160,7 @@ jobs:
         run: |
           set -euo pipefail
           PM="$(node -p 'require(process.env.GITHUB_WORKSPACE + "/package.json").packageManager')"
-          npm exec --yes --package="$PM" -- npm install --global "$PM"
+          npm exec --yes --package="$PM" -- npm install --global --ignore-scripts "$PM"
       - run: npm ci --ignore-scripts
       - name: Verify engineering policy and macOS waiver expiry
         run: node tools/check-engineering-policy.mjs

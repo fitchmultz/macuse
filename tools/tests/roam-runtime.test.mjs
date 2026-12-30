@@ -181,7 +181,7 @@ nodeTest("optional Roam skill loading tolerates filesystem errors", async (t) =>
     },
   });
   const loaded = /** @type {unknown} */ (await import(own.href).finally(() => hooks.deregister()));
-  assert.ok(isObject(loaded) && typeof loaded.contributeSkills === "function");
+  assert.ok(isObject(loaded) && typeof loaded["contributeSkills"] === "function");
   const { contributeSkills } = loaded;
   /** @type {unknown[]} */
   const contributed = [];

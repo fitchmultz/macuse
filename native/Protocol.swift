@@ -9,8 +9,12 @@ typealias Object = [String: Any]
 /// Foundation dictionaries are convenient while constructing an RPC, but are
 /// never shared with a worker. Snapshot only the JSON types the wire can carry.
 enum JSONValue: Sendable {
-  case null, boolean(Bool), number(NSNumber), string(String)
-  case array([JSONValue]), object([String: JSONValue])
+  case null
+  case boolean(Bool)
+  case number(NSNumber)
+  case string(String)
+  case array([JSONValue])
+  case object([String: JSONValue])
 
   init?(_ value: Any) {
     switch value {
@@ -57,9 +61,11 @@ enum JSONValue: Sendable {
   }
 }
 
-/// ARC pins the opaque CF identity across workers. Set timeouts before sharing
-/// a handle or use setAXMessagingTimeout to serialize updates on shared handles.
-/// AX attributes, observers, and mutable caches do not cross this boundary.
+/// Safety: the wrapper transfers only an immutable, opaque CF handle. Core Foundation
+/// retain/release is thread-safe, so ARC pins the identity across workers. Initial
+/// timeouts are set before publication; `setAXMessagingTimeout` serializes updates
+/// to shared handles under `OSAllocatedUnfairLock`. No AX attributes, observers, or
+/// mutable caches cross this boundary.
 @propertyWrapper struct AXReference: @unchecked Sendable, Hashable {
   let wrappedValue: AXUIElement
 }

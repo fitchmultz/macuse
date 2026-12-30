@@ -16,7 +16,19 @@ const warningFlags = objcBridgeFlags.filter((flag) => flag !== "-Xcc");
 if (warningFlags.length === 0) {
   throw new Error("objcBridgeFlags must declare clang warning flags.");
 }
-const baseFlags = ["-x", "objective-c", "-target", deploymentTarget, "-fobjc-arc", ...warningFlags];
+const baseFlags = [
+  "-x",
+  "objective-c",
+  "-target",
+  deploymentTarget,
+  "-fobjc-arc",
+  ...warningFlags,
+  "-Wconversion",
+  "-Wsign-conversion",
+  "-Wundef",
+  "-Wpedantic",
+];
+const sanitizers = "address,undefined,float-divide-by-zero";
 
 const probeSource = `#import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
@@ -187,9 +199,9 @@ export function runObjcBridgeCheck(nativeDir = defaultNativeDir) {
       "static analyzer",
       [
         "--analyze",
-        "-Xclang",
+        "-Xanalyzer",
         "-analyzer-output=text",
-        "-Xclang",
+        "-Xanalyzer",
         "-analyzer-werror",
         ...baseFlags,
         `-I${includeDir}`,
@@ -202,12 +214,12 @@ export function runObjcBridgeCheck(nativeDir = defaultNativeDir) {
 
     const asanBin = join(dir, "probe-asan");
     runClang(
-      "ASan+UBSan+function compile",
+      `${sanitizers} sanitizer compile`,
       [
         ...baseFlags,
         "-O1",
         "-g",
-        "-fsanitize=address,undefined,function",
+        `-fsanitize=${sanitizers}`,
         "-fno-sanitize-recover=all",
         `-I${includeDir}`,
         ...frameworks,
@@ -217,7 +229,7 @@ export function runObjcBridgeCheck(nativeDir = defaultNativeDir) {
       ],
       dir,
     );
-    runBinary("ASan+UBSan+function", asanBin, dir, {
+    runBinary(`${sanitizers} sanitizer`, asanBin, dir, {
       ...process.env,
       ASAN_OPTIONS: "halt_on_error=1:detect_leaks=0",
       UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1",
@@ -253,5 +265,5 @@ export function runObjcBridgeCheck(nativeDir = defaultNativeDir) {
 
 if (import.meta.main) {
   runObjcBridgeCheck();
-  console.log("Objective-C bridge checks passed (ARC, analyzer, ASan/UBSan/function, TSan).");
+  console.log(`Objective-C bridge checks passed (ARC, analyzer, ${sanitizers}, thread).`);
 }

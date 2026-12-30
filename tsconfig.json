@@ -1,8 +1,8 @@
 {
   "extends": "@earendil-works/pi-roam/tsconfig.plugin.json",
   "compilerOptions": {
-    "target": "ES2024",
-    "lib": ["ES2024", "ESNext.Disposable", "DOM", "DOM.Iterable"],
+    "target": "ES2025",
+    "lib": ["ES2025", "ESNext.Disposable", "DOM", "DOM.Iterable"],
     "module": "NodeNext",
     "jsx": "react-jsx",
     "moduleResolution": "NodeNext",
@@ -12,13 +12,17 @@
     "noFallthroughCasesInSwitch": true,
     "noImplicitOverride": true,
     "noUncheckedIndexedAccess": true,
+    "noPropertyAccessFromIndexSignature": true,
     "exactOptionalPropertyTypes": true,
+    "allowUnusedLabels": false,
+    "allowUnreachableCode": false,
     "noUncheckedSideEffectImports": true,
     "forceConsistentCasingInFileNames": true,
     "noCheck": false,
     "allowJs": true,
     "checkJs": true,
     "noEmit": true,
+    "isolatedDeclarations": false,
     "types": ["node", "chrome"],
     "erasableSyntaxOnly": true,
     "verbatimModuleSyntax": true,
@@ -37,6 +41,5 @@
     "scripts/**/*.mjs",
     ".github/scripts/**/*.ts",
     ".github/scripts/**/*.mjs"
-  ],
-  "exclude": ["node_modules", ".scratch", "subagent-artifacts", "subagent-output"]
+  ]
 }

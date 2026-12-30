@@ -10,9 +10,9 @@ import { expectDeepEqual, expectSame } from "./validate-assert.mjs";
 /** @param {MacuseSession} session @param {Record<string, unknown>} input */
 async function waitForObservation(session, input) {
   const wait = await checked(session, "macuse_wait", { ...input, timeoutMs: 3000 });
-  assert.equal(wait.matched, true, JSON.stringify(wait.observation));
-  assert.ok(isObject(wait.observation));
-  return wait.observation;
+  assert.equal(wait["matched"], true, JSON.stringify(wait["observation"]));
+  assert.ok(isObject(wait["observation"]));
+  return wait["observation"];
 }
 
 /** @param {Record<string, unknown>} live @param {Record<string, unknown>[]} steps */
@@ -20,32 +20,33 @@ function checkSheetFocus(live, steps) {
   // The app can move focus when presenting a sheet, even without an activation request.
   // A changed keyboard recipient within one window isn't visible in the window IDs.
   for (const result of [...steps, live]) {
-    assert.equal(result.dispatched, true);
-    assert.ok(isObject(result.focusBefore) && isObject(result.focusAfter));
-    assert.equal(typeof result.focusChanged, "boolean");
+    assert.equal(result["dispatched"], true);
+    assert.ok(isObject(result["focusBefore"]) && isObject(result["focusAfter"]));
+    assert.equal(typeof result["focusChanged"], "boolean");
     for (const key of ["frontmostPid", "frontmostWindowId"]) {
-      const before = result.focusBefore[key];
-      const after = result.focusAfter[key];
+      const before = result["focusBefore"][key];
+      const after = result["focusAfter"][key];
       if (![before, after].every(Number.isInteger)) {
         // A different keyboard recipient or another sample can still prove a move.
-        assert.ok(result.userFocusChanged === null || result.userFocusChanged === true);
+        assert.ok(result["userFocusChanged"] === null || result["userFocusChanged"] === true);
       } else if (before !== after) {
-        assert.equal(result.userFocusChanged, true);
+        assert.equal(result["userFocusChanged"], true);
       }
     }
-    if (result.focusChanged === false) {
-      expectDeepEqual(result.focusAfter, result.focusBefore);
+    if (result["focusChanged"] === false) {
+      expectDeepEqual(result["focusAfter"], result["focusBefore"]);
     }
-    if (live.focusChanged === false) {
-      assert.equal(result.focusChanged, false);
-      assert.deepEqual(result.focusBefore, live.focusBefore);
+    if (live["focusChanged"] === false) {
+      assert.equal(result["focusChanged"], false);
+      assert.deepEqual(result["focusBefore"], live["focusBefore"]);
     }
   }
-  expectDeepEqual(live.focusBefore, steps[0]?.focusBefore);
+  expectDeepEqual(live["focusBefore"], steps[0]?.["focusBefore"]);
   // The sheet may finish closing between the last step and the post-action observation.
-  return [...steps.flatMap((step) => [step.focusBefore, step.focusAfter]), live.focusAfter].filter(
-    isObject,
-  );
+  return [
+    ...steps.flatMap((step) => [step["focusBefore"], step["focusAfter"]]),
+    live["focusAfter"],
+  ].filter(isObject);
 }
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
@@ -63,21 +64,21 @@ async function validateLiveSheet(session, pinned, fixture) {
       { type: "press", ref: { childRole: "AXSheet", text: "Confirm Sheet" } },
     ],
   });
-  assert.ok(isObject(live.window));
-  assert.equal(live.window.windowId, pinned.target.windowId);
-  assert.equal(live.completedCount, 3);
-  const steps = records(live.steps);
+  assert.ok(isObject(live["window"]));
+  assert.equal(live["window"]["windowId"], pinned.target.windowId);
+  assert.equal(live["completedCount"], 3);
+  const steps = records(live["steps"]);
   assert.deepEqual(
-    steps.map((step) => step.type),
+    steps.map((step) => step["type"]),
     ["press", "set_value", "press"],
   );
-  assert.equal(steps[1]?.verified, true);
-  assert.equal(steps[1].readbackMatched, "exact");
+  assert.equal(steps[1]?.["verified"], true);
+  assert.equal(steps[1]["readbackMatched"], "exact");
   const samples = checkSheetFocus(live, steps);
-  assert.ok(isObject(live.focusBefore));
-  assert.ok(isObject(live.focusAfter));
-  assert.equal(live.focusBefore.frontmostPid, fixture.pid);
-  expectSame(live.focusBefore.targetFocusedWindowId, pinned.windowA.windowId);
+  assert.ok(isObject(live["focusBefore"]));
+  assert.ok(isObject(live["focusAfter"]));
+  assert.equal(live["focusBefore"]["frontmostPid"], fixture.pid);
+  expectSame(live["focusBefore"]["targetFocusedWindowId"], pinned.windowA.windowId);
   await waitForObservation(session, {
     ...pinned.target,
     condition: { kind: "window_absent", role: "AXSheet" },
@@ -92,7 +93,7 @@ async function validateLiveSheet(session, pinned, fixture) {
     isKey: after.windowA.isKey,
     becameKeyCount: after.windowA.becameKeyCount,
   });
-  if (live.focusChanged === false) {
+  if (live["focusChanged"] === false) {
     expectSame(after.windowA.becameKeyCount, before.windowA.becameKeyCount);
   }
   const leftUserWindow = samples.some(
@@ -103,9 +104,9 @@ async function validateLiveSheet(session, pinned, fixture) {
   }
   expectSame(after.windowB.agentInputValue, before.windowB.agentInputValue);
   if (after.windowA.isKey || after.windowB.isKey) {
-    assert.equal(live.focusAfter.frontmostPid, fixture.pid);
+    assert.equal(live["focusAfter"]["frontmostPid"], fixture.pid);
     expectSame(
-      live.focusAfter.targetFocusedWindowId,
+      live["focusAfter"]["targetFocusedWindowId"],
       after.windowA.isKey ? pinned.windowA.windowId : pinned.target.windowId,
     );
   }
@@ -120,18 +121,20 @@ export async function validateSheetSurface(session, pinned, fixture) {
     ...pinned.target,
     condition: { kind: "window_present", role: "AXSheet" },
   });
-  const sheet = obs.window;
-  assert.ok(isObject(sheet) && sheet.role === "AXSheet" && typeof sheet.windowId === "number");
-  assert.equal(sheet.parentWindowId, pinned.target.windowId);
-  assert.notEqual(sheet.windowId, pinned.target.windowId);
-  const elements = records(obs.elements);
-  const inputRef = elements.find((el) => el.identifier === "sheet-input")?.ref;
-  const confirmRef = elements.find((el) => el.identifier === "sheet-confirm-button")?.ref;
+  const sheet = obs["window"];
+  assert.ok(
+    isObject(sheet) && sheet["role"] === "AXSheet" && typeof sheet["windowId"] === "number",
+  );
+  assert.equal(sheet["parentWindowId"], pinned.target.windowId);
+  assert.notEqual(sheet["windowId"], pinned.target.windowId);
+  const elements = records(obs["elements"]);
+  const inputRef = elements.find((el) => el["identifier"] === "sheet-input")?.["ref"];
+  const confirmRef = elements.find((el) => el["identifier"] === "sheet-confirm-button")?.["ref"];
   assert.equal(typeof inputRef, "string");
   assert.equal(typeof confirmRef, "string");
   await checked(session, "macuse_act", {
-    windowId: sheet.windowId,
-    snapshotId: obs.snapshotId,
+    windowId: sheet["windowId"],
+    snapshotId: obs["snapshotId"],
     actions: [
       { type: "set_value", ref: inputRef, value: "Sheet OK" },
       { type: "press", ref: confirmRef },
@@ -146,7 +149,7 @@ export async function validateSheetSurface(session, pinned, fixture) {
     (s) => !s.windowB.sheetOpen && s.windowB.sheetConfirmCount === 2,
   );
   assert.equal(state.windowB.sheetInputValue, "Sheet OK");
-  return { sheetWindowId: sheet.windowId };
+  return { sheetWindowId: sheet["windowId"] };
 }
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
@@ -157,19 +160,19 @@ export async function validatePopoverSurface(session, pinned, fixture) {
     ...pinned.target,
     condition: { kind: "window_present", role: "AXPopover" },
   });
-  const popover = obs.window;
+  const popover = obs["window"];
   assert.ok(
-    isObject(popover) && popover.role === "AXPopover" && typeof popover.windowId === "number",
+    isObject(popover) && popover["role"] === "AXPopover" && typeof popover["windowId"] === "number",
   );
-  assert.equal(popover.parentWindowId, pinned.target.windowId);
-  assert.notEqual(popover.windowId, pinned.target.windowId);
-  const actionRef = records(obs.elements).find(
-    (el) => el.identifier === "popover-action-button",
-  )?.ref;
+  assert.equal(popover["parentWindowId"], pinned.target.windowId);
+  assert.notEqual(popover["windowId"], pinned.target.windowId);
+  const actionRef = records(obs["elements"]).find(
+    (el) => el["identifier"] === "popover-action-button",
+  )?.["ref"];
   assert.equal(typeof actionRef, "string");
   await checked(session, "macuse_act", {
-    windowId: popover.windowId,
-    snapshotId: obs.snapshotId,
+    windowId: popover["windowId"],
+    snapshotId: obs["snapshotId"],
     action: { type: "press", ref: actionRef },
   });
   await waitForObservation(session, {
@@ -177,7 +180,7 @@ export async function validatePopoverSurface(session, pinned, fixture) {
     condition: { kind: "window_absent", role: "AXPopover" },
   });
   await waitState(fixture, (s) => !s.windowB.popoverOpen && s.windowB.popoverActionCount === 1);
-  return { popoverWindowId: popover.windowId };
+  return { popoverWindowId: popover["windowId"] };
 }
 
 /** @param {MacuseSession} session @param {PinnedTarget} pinned @param {Fixture} fixture */
@@ -189,25 +192,25 @@ export async function validateOpenMenuSurface(session, pinned, fixture) {
     pid: fixture.pid,
     condition: { kind: "element_present", role: "AXMenuItem", title: "Popup Action" },
   });
-  const item = snap.element;
-  assert.ok(isObject(item) && typeof item.ref === "string");
-  assert.equal(item.cmdChar, "K");
-  const submenuItem = records(snap.elements).find(
-    (el) => el.role === "AXMenuItem" && el.title === "Popup Submenu",
+  const item = snap["element"];
+  assert.ok(isObject(item) && typeof item["ref"] === "string");
+  assert.equal(item["cmdChar"], "K");
+  const submenuItem = records(snap["elements"]).find(
+    (el) => el["role"] === "AXMenuItem" && el["title"] === "Popup Submenu",
   );
-  assert.equal(submenuItem?.hasSubmenu, true);
+  assert.equal(submenuItem?.["hasSubmenu"], true);
   await checked(session, "macuse_act", {
-    snapshotId: snap.snapshotId,
+    snapshotId: snap["snapshotId"],
     pid: fixture.pid,
-    action: { type: "press", ref: item.ref },
+    action: { type: "press", ref: item["ref"] },
   });
   await waitForObservation(session, {
-    condition: { kind: "element_absent", ref: item.ref, snapshotId: snap.snapshotId },
+    condition: { kind: "element_absent", ref: item["ref"], snapshotId: snap["snapshotId"] },
     includeAx: false,
   });
   const state = await waitState(fixture, (s) => s.windowB.popupMenuCount === 1);
   assert.equal(state.windowB.lastPopupCommand, "Popup Action");
-  return { menuElements: records(snap.elements).length };
+  return { menuElements: records(snap["elements"]).length };
 }
 
 /** Read-only verification of live Dock and Notification Center; never mutates them.
@@ -215,17 +218,17 @@ export async function validateOpenMenuSurface(session, pinned, fixture) {
  */
 export async function validateReadOnlySystemSurfaces(session) {
   const dock = await checked(session, "macuse_observe", { scope: "dock" });
-  assert.equal(dock.scope, "dock");
-  assert.equal(typeof dock.snapshotId, "string");
-  assert.equal(dock.window, undefined);
-  const dockItems = records(dock.elements);
+  assert.equal(dock["scope"], "dock");
+  assert.equal(typeof dock["snapshotId"], "string");
+  assert.equal(dock["window"], undefined);
+  const dockItems = records(dock["elements"]);
   assert.ok(dockItems.length > 0, "Expected at least one Dock item");
-  assert.ok(dockItems.every((item) => item.role === "AXDockItem"));
+  assert.ok(dockItems.every((item) => item["role"] === "AXDockItem"));
 
   const notifications = await checked(session, "macuse_observe", { scope: "notifications" });
-  assert.equal(notifications.scope, "notifications");
-  assert.equal(typeof notifications.snapshotId, "string");
-  assert.equal(notifications.window, undefined);
-  const notificationItems = records(notifications.elements);
+  assert.equal(notifications["scope"], "notifications");
+  assert.equal(typeof notifications["snapshotId"], "string");
+  assert.equal(notifications["window"], undefined);
+  const notificationItems = records(notifications["elements"]);
   return { dockItems: dockItems.length, notificationElements: notificationItems.length };
 }

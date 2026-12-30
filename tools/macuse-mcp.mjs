@@ -134,12 +134,12 @@ function compactReceipt(step) {
           (typeof value === "string" && value.length <= 128)),
     ),
   );
-  if (isObject(step.error)) {
-    const { code, message } = step.error;
+  if (isObject(step["error"])) {
+    const { code, message } = step["error"];
     const shortMessage =
       typeof message === "string" && message.length <= MAX_RECEIPT_MESSAGE_LENGTH;
     if (typeof code === "string" || shortMessage) {
-      receipt.error = {
+      receipt["error"] = {
         ...(typeof code === "string" ? { code: code.slice(0, 128) } : {}),
         ...(shortMessage ? { message } : {}),
       };
@@ -164,7 +164,7 @@ function evidenceOnly(result, context, notice) {
         ? null
         : {
             message: error.message,
-            ...(typeof error.code === "string" ? { code: error.code } : {}),
+            ...(typeof error["code"] === "string" ? { code: error["code"] } : {}),
           },
     steps: evidence.steps.map(stepDispatchEvidence),
   };
@@ -216,7 +216,7 @@ function fitCompactReply(result, context, notice, images) {
   // Native appends the exact text slice to its AX description. Keep the tree,
   // slice header and structured slice before giving up any unique evidence.
   const { axText, ...rest } = result;
-  const text = isObject(rest.textSlice) ? rest.textSlice.text : undefined;
+  const text = isObject(rest["textSlice"]) ? rest["textSlice"]["text"] : undefined;
   if (
     typeof axText !== "string" ||
     typeof text !== "string" ||
@@ -283,7 +283,7 @@ function boundedReply(result, context) {
 async function loadSession() {
   const { MacuseSession, failureResult } = await import("../lib/macuse-session.mjs");
   return {
-    session: new MacuseSession({ cwd: process.env.MACUSE_CWD ?? process.cwd() }),
+    session: new MacuseSession({ cwd: process.env["MACUSE_CWD"] ?? process.cwd() }),
     failureResult,
   };
 }

@@ -152,9 +152,9 @@ nodeTest(
       .map((line) => {
         const row = /** @type {unknown} */ (JSON.parse(line));
         assert.ok(isObject(row));
-        if (row.event === "dropped") {
-          assert.ok(typeof row.at === "string" && Number.isFinite(Date.parse(row.at)));
-          delete row.at;
+        if (row["event"] === "dropped") {
+          assert.ok(typeof row["at"] === "string" && Number.isFinite(Date.parse(row["at"])));
+          delete row["at"];
         }
         return row;
       });
@@ -231,27 +231,30 @@ nodeTest("session reports malformed lines in the tool-result shape and defaults 
   const [malformed, omitted, explicit] = lines;
   assert.ok(malformed && omitted && explicit);
   assert.deepEqual(Object.keys(malformed).sort(), Object.keys(omitted).sort());
-  assert.ok(isObject(malformed.details) && isObject(malformed.details.macuse));
-  assert.ok(isObject(malformed.structuredContent));
-  assert.ok(isObject(omitted.structuredContent) && isObject(explicit.structuredContent));
-  assert.equal(malformed.isError, true);
-  assert.equal(malformed.details.macuse.tool, "session");
-  assert.equal(malformed.details.macuse.outcome, "not_dispatched");
-  assert.equal(malformed.structuredContent.tool, "session");
-  assert.equal(malformed.structuredContent.outcome, "not_dispatched");
-  assert.ok(isObject(malformed.structuredContent.error));
-  assert.match(String(malformed.structuredContent.error.message), /Expected a valid JSON object/u);
-  assert.deepEqual(
-    Object.keys(malformed.structuredContent).sort(),
-    Object.keys(omitted.structuredContent).sort(),
-  );
-  assert.equal(omitted.structuredContent.tool, "macuse_act");
-  assert.ok(isObject(omitted.structuredContent.error));
+  assert.ok(isObject(malformed["details"]) && isObject(malformed["details"]["macuse"]));
+  assert.ok(isObject(malformed["structuredContent"]));
+  assert.ok(isObject(omitted["structuredContent"]) && isObject(explicit["structuredContent"]));
+  assert.equal(malformed["isError"], true);
+  assert.equal(malformed["details"]["macuse"]["tool"], "session");
+  assert.equal(malformed["details"]["macuse"]["outcome"], "not_dispatched");
+  assert.equal(malformed["structuredContent"]["tool"], "session");
+  assert.equal(malformed["structuredContent"]["outcome"], "not_dispatched");
+  assert.ok(isObject(malformed["structuredContent"]["error"]));
   assert.match(
-    String(omitted.structuredContent.error.message),
+    String(malformed["structuredContent"]["error"]["message"]),
+    /Expected a valid JSON object/u,
+  );
+  assert.deepEqual(
+    Object.keys(malformed["structuredContent"]).sort(),
+    Object.keys(omitted["structuredContent"]).sort(),
+  );
+  assert.equal(omitted["structuredContent"]["tool"], "macuse_act");
+  assert.ok(isObject(omitted["structuredContent"]["error"]));
+  assert.match(
+    String(omitted["structuredContent"]["error"]["message"]),
     /macuse_act requires exactly one of action or actions/u,
   );
-  assert.deepEqual(explicit.structuredContent.error, omitted.structuredContent.error);
+  assert.deepEqual(explicit["structuredContent"]["error"], omitted["structuredContent"]["error"]);
 });
 
 /**
@@ -327,8 +330,8 @@ function runDoctor(mode, args, reply) {
 /** @param {string} output */
 function doctorChecks(output) {
   const report = /** @type {unknown} */ (JSON.parse(output));
-  assert.ok(isObject(report) && Array.isArray(report.checks));
-  return report.checks.map((entry) => {
+  assert.ok(isObject(report) && Array.isArray(report["checks"]));
+  return report["checks"].map((entry) => {
     assert.ok(isObject(entry));
     return entry;
   });
@@ -336,14 +339,14 @@ function doctorChecks(output) {
 
 /** @param {Record<string, unknown>[]} checks @param {string} name */
 function doctorCheck(checks, name) {
-  const found = checks.find((entry) => entry.name === name);
+  const found = checks.find((entry) => entry["name"] === name);
   assert.ok(found, `Missing doctor check ${name}`);
   return found;
 }
 
 /** @param {Record<string, unknown>[]} checks @param {string} name */
 function doctorStatus(checks, name) {
-  return doctorCheck(checks, name).status;
+  return doctorCheck(checks, name)["status"];
 }
 
 nodeTest("macuse-doctor reports automation, permission, discovery and launch checks", () => {
@@ -351,9 +354,9 @@ nodeTest("macuse-doctor reports automation, permission, discovery and launch che
   assert.ok(!normal.some(({ name }) => String(name).includes("Swift compiler")));
   assert.equal(doctorStatus(normal, "Accessibility permission"), "pass");
   const screen = doctorCheck(normal, "Screen Recording permission");
-  assert.equal(screen.status, "fail");
+  assert.equal(screen["status"], "fail");
   assert.match(
-    String(screen.summary),
+    String(screen["summary"]),
     /System Settings > Privacy & Security > Screen & System Audio Recording.*macuse-doctor --prompt/u,
   );
   assert.equal(doctorStatus(normal, "Browser Automation (granted, PID 1)"), "pass");
@@ -363,17 +366,17 @@ nodeTest("macuse-doctor reports automation, permission, discovery and launch che
   assert.equal(doctorStatus(normal, "Browser Automation (null, PID 5)"), "pass");
   assert.equal(doctorStatus(normal, "Display discovery"), "fail");
   const windows = doctorCheck(normal, "Window discovery");
-  assert.equal(windows.status, "fail");
-  assert.equal(windows.summary, "No accessible windows found; 1 app could not be inspected.");
+  assert.equal(windows["status"], "fail");
+  assert.equal(windows["summary"], "No accessible windows found; 1 app could not be inspected.");
 
   const prompted = doctorChecks(runDoctor("normal", ["--json", "--prompt"]).stdout);
   assert.equal(doctorStatus(prompted, "Browser Automation (prompt, PID 2)"), "fail");
 
   const denied = doctorChecks(runDoctor("denied", ["--json"]).stdout);
   const deniedAccessibility = doctorCheck(denied, "Accessibility permission");
-  assert.equal(deniedAccessibility.status, "fail");
+  assert.equal(deniedAccessibility["status"], "fail");
   assert.equal(
-    deniedAccessibility.summary,
+    deniedAccessibility["summary"],
     "Not granted. Enable Macuse Helper in System Settings > Privacy & Security > Accessibility, or run macuse-doctor --prompt.",
   );
   assert.equal(doctorStatus(denied, "Browser Automation"), "skip");
@@ -385,10 +388,13 @@ nodeTest("macuse-doctor reports automation, permission, discovery and launch che
   assert.equal(doctorStatus(failedChecks, "MacuseHelper.app installation"), "skip");
   assert.equal(doctorStatus(failedChecks, "Helper code signing"), "skip");
   assert.match(
-    String(doctorCheck(failedChecks, "Helper code signing").summary),
+    String(doctorCheck(failedChecks, "Helper code signing")["summary"]),
     /because the helper ping failed/u,
   );
-  assert.equal(doctorCheck(failedChecks, "Helper launch and ping").summary, "helper launch failed");
+  assert.equal(
+    doctorCheck(failedChecks, "Helper launch and ping")["summary"],
+    "helper launch failed",
+  );
 
   const stopped = runDoctor("launch-failed-with-bundle", ["--json"]);
   assert.equal(stopped.status, 1);
@@ -422,7 +428,7 @@ nodeTest("macuse-doctor reports malformed helper replies as failures", () => {
     const checks = doctorChecks(result.stdout);
     assert.equal(doctorStatus(checks, "Helper launch and ping"), "fail");
     assert.match(
-      String(doctorCheck(checks, "Helper launch and ping").summary),
+      String(doctorCheck(checks, "Helper launch and ping")["summary"]),
       /invalid ping reply/u,
     );
   }
@@ -441,7 +447,10 @@ nodeTest("macuse-doctor reports malformed helper replies as failures", () => {
     const checks = doctorChecks(result.stdout);
     assert.equal(doctorStatus(checks, "Accessibility permission"), "pass");
     assert.equal(doctorStatus(checks, "Browser Automation"), "fail");
-    assert.match(String(doctorCheck(checks, "Browser Automation").summary), /invalid Automation/u);
+    assert.match(
+      String(doctorCheck(checks, "Browser Automation")["summary"]),
+      /invalid Automation/u,
+    );
   }
 
   const result = runDoctor("normal", ["--json"], {
@@ -450,8 +459,8 @@ nodeTest("macuse-doctor reports malformed helper replies as failures", () => {
   });
   assert.equal(result.status, 1);
   const discovery = doctorCheck(doctorChecks(result.stdout), "Display and window discovery");
-  assert.equal(discovery.status, "fail");
-  assert.match(String(discovery.summary), /"displays"/u);
+  assert.equal(discovery["status"], "fail");
+  assert.match(String(discovery["summary"]), /"displays"/u);
 });
 
 nodeTest("macuse-doctor preserves display results when window discovery is malformed", () => {
@@ -472,8 +481,8 @@ nodeTest("macuse-doctor preserves display results when window discovery is malfo
       summary,
     });
     const windows = doctorCheck(checks, "Window discovery");
-    assert.equal(windows.status, "fail");
-    assert.match(String(windows.summary), new RegExp(`"${field}"`, "u"));
+    assert.equal(windows["status"], "fail");
+    assert.match(String(windows["summary"]), new RegExp(`"${field}"`, "u"));
   }
 });
 
