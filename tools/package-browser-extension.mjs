@@ -3,16 +3,11 @@ import { randomBytes } from "node:crypto";
 import { mkdtempDisposableSync } from "node:fs";
 import { chmod, copyFile, mkdir, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { promisify } from "node:util";
 import manifest from "../browser/manifest.json" with { type: "json" };
 import { browserFiles, storeVersion } from "../lib/browser-install.mjs";
 import { manifestVersion } from "../lib/browser-wire.mjs";
-
-const output = process.argv[2];
-if (output === undefined || output === "") {
-  throw new Error("Usage: node tools/package-browser-extension.mjs <output.zip>");
-}
 
 // The dashboard assigns the item ID. Only the unpacked build uses the development key.
 // Agent expressions aren't user-provided scripts: omit both the API and the implementation.
@@ -27,6 +22,15 @@ function buildStoreManifest(source) {
   if (typeof source.key !== "string" || source.key === "") {
     throw new Error("Expected a non-empty unpacked manifest key.");
   }
+  const worker = source.background.service_worker;
+  if (/[?#]/u.test(worker)) {
+    throw new Error("The Store service worker must not contain a query or fragment.");
+  }
+  for (const asset of [worker, source.action.default_popup, ...Object.values(source.icons)]) {
+    if (!browserFiles.includes(asset)) {
+      throw new Error(`Manifest asset is not packaged: ${JSON.stringify(asset)}.`);
+    }
+  }
   const { key: _key, permissions, ...common } = source;
   const store = {
     ...common,
@@ -39,7 +43,6 @@ function buildStoreManifest(source) {
   return store;
 }
 
-const store = buildStoreManifest(manifest);
 const denied = `export async function evaluate() {
   return {
     error: {
@@ -50,8 +53,8 @@ const denied = `export async function evaluate() {
 }
 `;
 
-/** @param {string} stagePath */
-async function stagePackage(stagePath) {
+/** @param {string} stagePath @param {ReturnType<typeof buildStoreManifest>} store */
+async function stagePackage(stagePath, store) {
   const stamp = new Date("2000-01-01T00:00:00Z");
   for (const file of browserFiles) {
     const target = join(stagePath, file);
@@ -90,14 +93,34 @@ async function writeAtomic(source, destination) {
   }
 }
 
-try {
-  using stage = mkdtempDisposableSync(join(tmpdir(), "macuse-cws-"));
-  await stagePackage(stage.path);
-  await writeAtomic(join(stage.path, "upload.zip"), output);
-} catch (err) {
-  if (err instanceof SuppressedError) {
-    console.error("Failed to remove temporary staging directory:", err.error);
-    throw err.suppressed instanceof Error ? err.suppressed : new Error(String(err.suppressed));
+/** @param {string} output */
+async function packageExtension(output) {
+  const store = buildStoreManifest(manifest);
+  try {
+    using stage = mkdtempDisposableSync(join(tmpdir(), "macuse-cws-"));
+    await stagePackage(stage.path, store);
+    await writeAtomic(join(stage.path, "upload.zip"), output);
+  } catch (err) {
+    if (err instanceof SuppressedError) {
+      console.error("Failed to remove temporary staging directory:", err.error);
+      throw err.suppressed instanceof Error ? err.suppressed : new Error(String(err.suppressed));
+    }
+    throw err;
   }
-  throw err;
+}
+
+const usage = "Usage: node tools/package-browser-extension.mjs <output.zip>";
+const output = process.argv[2];
+if (process.argv.length === 3 && (output === "-h" || output === "--help")) {
+  console.log(usage);
+} else if (
+  process.argv.length !== 3 ||
+  output === undefined ||
+  output.trim() === "" ||
+  output.endsWith("/") ||
+  output.endsWith(sep)
+) {
+  throw new Error(usage);
+} else {
+  await packageExtension(output);
 }

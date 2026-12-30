@@ -564,6 +564,64 @@ nodeTest("only Chromium's off-screen refusal points to linked background tabs", 
     assert.match(hint, /\/macuse-setup/u);
     assert.match(hint, /activate.*unminimize.*AppleScript.*navigate_url/u);
     assert.deepEqual(content[0], { type: "text", text: hint });
+
+    let polls = 0;
+    nativeClient.call = async () => {
+      polls++;
+      throw new NativeRpcError("target_changed", reason);
+    };
+    const waited = await session.callTool("macuse_act", {
+      ...pinned,
+      action: { ...wait, timeoutMs: 1_000 },
+    });
+    assert.equal(polls, 1);
+    assert.deepEqual(waited.structuredContent.error, result.error);
+    assert.partialDeepStrictEqual(waited.structuredContent.steps, [
+      { type: "page_wait", status: "refused", timedOut: false },
+    ]);
+  }
+});
+
+nodeTest("page wait does not pair a previous title with a new URL", async () => {
+  const { session, nativeClient } = fixture();
+  const locations = [{ url: "https://example.test/old", title: "Old" }, { url }];
+  nativeClient.call = async () => ({
+    tabId,
+    reply: '{"matched":false}',
+    ...locations.shift(),
+  });
+  const { structuredContent: result } = await session.callTool("macuse_act", {
+    ...pinned,
+    action: { ...wait, timeoutMs: 650 },
+  });
+  assert.partialDeepStrictEqual(result, {
+    error: {
+      code: "verification_failed",
+      message: `Page wait condition not met. Last page: ${JSON.stringify({ url })}.`,
+    },
+    steps: [{ url, timedOut: true }],
+  });
+  assert.equal(result.steps[0]?.title, undefined);
+});
+
+nodeTest("a malformed Apple Events result or error cannot pin a new tab ID", async () => {
+  const { session, nativeClient } = fixture();
+  for (const transportError of [false, true]) {
+    nativeClient.call = async () => {
+      const identity = { tabId, tabIndex: 0 };
+      if (transportError) {
+        throw new NativeRpcError("target_changed", "The tab moved.", identity);
+      }
+      return { ...identity, reply: '{"items":[]}' };
+    };
+    const { structuredContent: result } = await session.callTool("macuse_act", {
+      windowId,
+      tabIndex: 2,
+      action: read,
+    });
+    assert.equal(result.error?.code, transportError ? "target_changed" : "action_failed");
+    assert.equal(result.tabId, undefined);
+    assert.equal(result.tabIndex, 2);
   }
 });
 
@@ -600,6 +658,14 @@ nodeTest("validatePageBatch rejects unknown page_* actions and empty-host URLs",
   assert.throws(
     () => validatePageBatch([{ type: "page_open", url: "https://" }], {}),
     /absolute HTTP or HTTPS/u,
+  );
+});
+
+nodeTest("page batches require an action and private code entry requires a linked profile", () => {
+  assert.throws(() => validatePageBatch([], pinned), /at least one page action/u);
+  assert.throws(
+    () => validatePageBatch([enterCode], pinned),
+    /page_enter_code requires a linked profile, not windowId/u,
   );
 });
 

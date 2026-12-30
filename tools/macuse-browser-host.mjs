@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, unlinkSync } from "node:fs";
+import { chmodSync, unlinkSync, writeSync } from "node:fs";
 import { createServer } from "node:net";
 import { constants as osConstants } from "node:os";
 import { join } from "node:path";
@@ -16,7 +16,6 @@ import { isObject } from "../lib/guards.mjs";
 const chunkSliceChars = 600_000;
 const drainGraceMs = 2_000;
 const maxClients = 64;
-const maxPending = 64;
 
 /** @param {Buffer} body @param {import("node:stream").Writable} [output] */
 function writeFrame(body, output = process.stdout) {
@@ -218,10 +217,6 @@ const server = createServer((socket) => {
     if (stopping || draining) {
       return;
     }
-    if (pending.size >= maxPending) {
-      sendError(id, socket, "action_failed", "Too many concurrent browser requests.");
-      return;
-    }
     requestId = id;
     if (writePayload(body, id, socket)) {
       pending.set(id, { socket, inventory: step.type === "page_tabs" });
@@ -233,7 +228,13 @@ process.once("exit", removeSocket);
 process.once("SIGINT", () => stop(128 + osConstants.signals.SIGINT));
 process.once("SIGTERM", () => stop(128 + osConstants.signals.SIGTERM));
 process.once("SIGHUP", () => stop(128 + osConstants.signals.SIGHUP));
-process.stdin.on("error", () => stop());
+process.stdin.on("error", (error) => {
+  try {
+    writeSync(process.stderr.fd, `Macuse browser host stdin: ${error.message}\n`);
+  } finally {
+    stop(1);
+  }
+});
 process.stdin.once("end", () => drainAndStop());
 process.stdout.on("error", () => stop());
 server.on("error", () => stop(1));
@@ -262,7 +263,6 @@ readFrames(process.stdin, fromBrowser, (id, message, header, body) => {
   }
 });
 server.listen(socketPath, () => {
-  ownsSocket = true;
   try {
     chmodSync(socketPath, 0o600);
   } catch {
@@ -274,3 +274,6 @@ server.listen(socketPath, () => {
     writeFrame(Buffer.from('{"id":""}'));
   }
 });
+// Node binds a Unix socket synchronously, but emits "listening" on the next tick.
+// A refused bind leaves listening false, so we never unlink an EADDRINUSE socket.
+ownsSocket = server.listening;

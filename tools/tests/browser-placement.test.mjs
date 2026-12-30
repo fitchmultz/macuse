@@ -112,6 +112,17 @@ nodeTest(
 );
 
 nodeTest(
+  "a partially obscured display smaller than both layouts keeps its full bounds",
+  async () => {
+    const bounds = await place({
+      displays: [{ visibleFrame: frame(-360, 24, 360, 500) }],
+      windows: [shown(frame(-330, 100, 320, 375))],
+    });
+    assert.deepEqual(bounds, { left: -360, top: 24, width: 360, height: 500 });
+  },
+);
+
+nodeTest(
   "unavailable desktop geometry leaves placement to the browser without swallowing cancellation",
   async () => {
     assert.equal(await place({ windows: [] }), undefined);
