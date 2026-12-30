@@ -474,6 +474,10 @@ export async function observeFocus(act, knownTabId) {
     const targetTabId =
       knownTabId ?? (Number.isSafeInteger(replyTabId) && replyTabId >= 0 ? replyTabId : undefined);
     const after = await sample(targetTabId);
+    // A newly opened tab can close before page_open saves ownership.
+    if (knownTabId === undefined && targetTabId !== undefined && after.windowId === undefined) {
+      forgetTab(targetTabId);
+    }
     const targetWindowId = before.windowId ?? after.windowId;
     return {
       ...reply,

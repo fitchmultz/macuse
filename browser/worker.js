@@ -483,9 +483,6 @@ async function open(step) {
   }
   const tabId = tab.id;
   const [reply] = await Promise.all([navigationResult(tabId, step), rememberTab(tabId, windowId)]);
-  if (!(await chrome.tabs.get(tabId).catch(() => undefined))) {
-    forgetTab(tabId);
-  }
   return reply;
 }
 

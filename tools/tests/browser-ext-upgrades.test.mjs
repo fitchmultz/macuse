@@ -725,13 +725,9 @@ nodeTest("a tab closed before page_open records ownership is not retained", asyn
     return { id: 9, ...props };
   };
   // A vanished tab rejects tabs.get just like Chrome does, even though create returned its ID.
-  const get = fx.tabs.get;
-  fx.tabs.get = async (id) => {
-    if (id === 9) {
-      throw new Error("No tab with id: 9.");
-    }
-    return get(id);
-  };
+  const get = t.mock.method(fx.tabs, "get", async () => {
+    throw new Error("No tab with id: 9.");
+  });
   assert.partialDeepStrictEqual(
     await workerReply(fx, undefined, {
       type: "page_open",
@@ -739,6 +735,11 @@ nodeTest("a tab closed before page_open records ownership is not retained", asyn
       timeoutMs: 500,
     }),
     { tabId: "9", dispatched: true, error: { code: "unknown_outcome" } },
+  );
+  // Navigation and the final focus sample each look up the tab once; cleanup reuses the latter.
+  assert.deepEqual(
+    get.mock.calls.map((call) => call.arguments),
+    [[9], [9]],
   );
   assert.equal(fx.session.size, 0);
 });
