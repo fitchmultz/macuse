@@ -8,8 +8,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  # A docs-only push must not cancel a previous push's native tests.
-  group: ci-${{ github.event_name == 'push' && github.sha || github.ref }}
+  # Pushes share a group only at the same SHA. An older push may start later.
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -27,7 +27,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26"
-          check-latest: true
           cache: npm
       - name: Use the reviewed npm resolver
         working-directory: ${{ runner.temp }}
@@ -114,6 +113,14 @@ jobs:
   scope:
     uses: ./.github/workflows/ci-scope.yml
 
+  prune:
+    needs: scope
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.docs-only == 'false' }}
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/ci-prune.yml
+
   # A conditional job still reports the required check on docs-only changes.
   native-hosts:
     name: Native and Pi hosts (macOS)
@@ -128,7 +135,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "26"
-          check-latest: true
           cache: npm
       - name: Report Xcode and Swift toolchain versions
         run: |
