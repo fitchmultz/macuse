@@ -14,6 +14,7 @@ import {
 } from "../../lib/inline-text.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
 import { macuseImageIndex } from "../../lib/pi-images.mjs";
+import { validatedInput } from "../../lib/session-validation.mjs";
 import { deepFreeze } from "../../lib/tool-schema.mjs";
 import {
   isGlobalAction,
@@ -220,6 +221,18 @@ nodeTest("Pi rejects fractional action counts, positions, and timings without tr
       /expected a multiple of 1/u,
       `${name} ${path.join(".")}`,
     );
+  }
+});
+
+nodeTest("scroll accepts amounts that round to positive Int32 pixel deltas", () => {
+  /** @param {number} amount */
+  const scroll = (amount) => ({ type: "scroll", direction: "down", x: 1, y: 2, amount });
+  for (const amount of [0.5, 0.75, 2_147_483_647.4]) {
+    const action = scroll(amount);
+    assert.deepEqual(validatedInput("macuse_act", { action }).actions, [action]);
+  }
+  for (const amount of [0.49, 2_147_483_647.5]) {
+    assert.throws(() => validatedInput("macuse_act", { action: scroll(amount) }), /amount/u);
   }
 });
 
