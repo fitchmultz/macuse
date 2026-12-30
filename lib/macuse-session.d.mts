@@ -1,4 +1,5 @@
 import type { JsonObject } from "@earendil-works/pi-ai";
+import type { NativeCallOptions, NativeStatus } from "./native-client.mjs";
 
 export type Content =
   | { type: "text"; text: string }
@@ -44,20 +45,11 @@ export type SessionNativeClient = {
   call: (
     method: string,
     params: Record<string, unknown>,
-    options?: { signal?: AbortSignal; timeoutMs?: number },
+    options?: NativeCallOptions,
   ) => Promise<unknown>;
   reset: (options?: { restart?: boolean }) => Promise<{ cleared?: number; restarted?: boolean }>;
   stop: () => Promise<void>;
-  status: () => {
-    running: boolean;
-    launchError?: string;
-    bundlePath?: string;
-    signingMode?: string;
-    pid?: number;
-    transport?: "stdio" | "socket";
-    sharedDaemon?: boolean;
-    activeRequests: number;
-  };
+  status: () => NativeStatus;
 };
 
 export type SessionOptions = {

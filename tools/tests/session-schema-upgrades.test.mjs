@@ -184,10 +184,11 @@ async function linkedSession(t, capabilities = { pageEvalAvailable: false }) {
     });
   });
   const closeLinkedServer = trackServerSockets(server);
+  cleanups.push(closeLinkedServer);
   server.listen(join(await linkDirectory(true), "aaaaaaaaaaaaaaaa.sock"));
   await once(server, "listening");
   const session = new MacuseSession({ cwd });
-  cleanups.push(closeLinkedServer, () => session.stop());
+  cleanups.push(() => session.stop());
   return {
     session,
     steps,
@@ -205,9 +206,9 @@ nodeTest(
     const { session, trackCleanup } = await linkedSession(t);
     const stalled = createServer((socket) => socket.resume());
     const closeStalled = trackServerSockets(stalled);
+    trackCleanup(closeStalled);
     stalled.listen(join(await linkDirectory(true), "bbbbbbbbbbbbbbbb.sock"));
     await once(stalled, "listening");
-    trackCleanup(() => closeStalled());
     const result = await session.callTool(
       "macuse_list",
       {
