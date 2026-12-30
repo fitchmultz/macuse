@@ -1349,6 +1349,13 @@ nodeTest(
       );
       withTextEdit(
         workspace,
+        ".github/workflows/ci-prune.yml",
+        "          fetch-depth: 0\n",
+        "",
+        () => assertPolicyFails(workspace, /Prune checkout settings: policy mismatch/),
+      );
+      withTextEdit(
+        workspace,
         ".github/workflows/ci-scope.yml",
         "value: ${{ jobs.scope.outputs.docs-only }}",
         "value: 'true'",

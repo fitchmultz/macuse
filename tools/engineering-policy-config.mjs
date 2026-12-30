@@ -865,15 +865,25 @@ function checkPruneWorkflow() {
     throw new Error(`${pruneWorkflow} prune job is missing`);
   }
   same("Prune main push condition", job.if, `\${{ ${mainPush} }}`);
-  const mutation = job.steps.filter((step) => isRecord(step) && step.env !== undefined);
-  same("Prune mutation step", mutation, [
-    {
-      name: "Cancel runs of earlier commits in this workflow",
-      "continue-on-error": true,
-      env: { GH_TOKEN: "${{ github.token }}", WORKFLOW_REF: "${{ github.workflow_ref }}" },
-      run: "bash .github/scripts/ci-prune.sh",
-    },
-  ]);
+  const [checkout, mutation] = job.steps;
+  if (
+    job.steps.length !== 2 ||
+    !isRecord(checkout) ||
+    typeof checkout.uses !== "string" ||
+    !checkout.uses.startsWith("actions/checkout@")
+  ) {
+    throw new Error(`${pruneWorkflow} must check out full history before requesting cancellations`);
+  }
+  same("Prune checkout settings", checkout, {
+    uses: checkout.uses,
+    with: { "persist-credentials": false, "fetch-depth": 0 },
+  });
+  same("Prune mutation step", mutation, {
+    name: "Cancel runs of earlier commits in this workflow",
+    "continue-on-error": true,
+    env: { GH_TOKEN: "${{ github.token }}", WORKFLOW_REF: "${{ github.workflow_ref }}" },
+    run: "bash .github/scripts/ci-prune.sh",
+  });
 }
 
 function checkCi() {
