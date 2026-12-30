@@ -343,24 +343,42 @@ nodeTest(
       { type: "page_read" },
       { type: "page_wait", target },
       { type: "page_click", target },
+      {
+        type: "page_enter_code",
+        target: { ref: "code" },
+        origin: "https://example.org",
+        value: "001234",
+      },
     ]) {
       const { type } = step;
       const sent = postMessage.mock.callCount();
       const scripts = executeScript.mock.callCount();
+      const privateCode = type === "page_enter_code";
       if (type !== "page_tabs") {
-        executeScript.mock.mockImplementationOnce(() => [{ result: { matched: true, items: [] } }]);
+        executeScript.mock.mockImplementationOnce(() => [
+          {
+            result: privateCode
+              ? { dispatched: true, verified: true }
+              : { matched: true, items: [] },
+          },
+        ]);
       }
       postMessage.mock.mockImplementationOnce(() => {
-        throw new Error("Reply too large");
+        throw new Error(privateCode ? "Could not send private code 001234" : "Reply too large");
       });
       onMessage.fire({ id: type, tabId: type === "page_tabs" ? undefined : "8", step });
       await nextTurn();
       assert.equal(postMessage.mock.callCount(), sent + 2);
-      const dispatched = type === "page_click";
+      const dispatched = type === "page_click" || privateCode;
       const code = dispatched ? "unknown_outcome" : "action_failed";
-      assert.partialDeepStrictEqual(postMessage.mock.calls[sent + 1]?.arguments, [
-        { id: type, dispatched, error: { code } },
-      ]);
+      const fallback = postMessage.mock.calls[sent + 1]?.arguments;
+      assert.partialDeepStrictEqual(fallback, [{ id: type, dispatched, error: { code } }]);
+      const text = JSON.stringify(fallback);
+      if (privateCode) {
+        assert.doesNotMatch(text, /001234|Could not send private code/u);
+      } else {
+        assert.match(text, /Reply too large/u);
+      }
       assert.equal(executeScript.mock.callCount(), scripts + (type === "page_tabs" ? 0 : 1));
     }
     onDisconnect.fire();
@@ -724,7 +742,7 @@ nodeTest(
 );
 
 nodeTest(
-  "popup.js handles onDisconnect, storage.local.get failure, and out-of-order tab counts",
+  "popup handles connection status and failed or out-of-order storage and tab requests",
   async (t) => {
     const onMessage = event();
     const onDisconnect = event();
@@ -753,7 +771,15 @@ nodeTest(
     class FakeInput extends Object {}
     class FakeButton extends Object {}
     class FakeHTMLElement extends Object {}
-    const toggle = Object.assign(new FakeInput(), makeEl());
+    const toggle = Object.assign(new FakeInput(), makeEl(), {
+      /** @type {(() => void) | undefined} */
+      onChange: undefined,
+      addEventListener(/** @type {string} */ name, /** @type {() => void} */ handler) {
+        if (name === "change") {
+          this.onChange = handler;
+        }
+      },
+    });
     const retry = Object.assign(new FakeButton(), makeEl(), {
       hidden: true,
       disabled: false,
@@ -781,6 +807,15 @@ nodeTest(
     let storageReads = 0;
     let resolveStorage = false;
     const onCreated = event();
+    const onReplaced = event();
+    const onChanged = event();
+    const setEnabled = t.mock.fn(async (/** @type {{enabled: boolean}} */ _stored) => {});
+    const query = t.mock.fn(
+      () =>
+        new Promise((resolve) => {
+          queryResolvers.push(resolve);
+        }),
+    );
     Object.defineProperty(globalThis, "HTMLInputElement", { configurable: true, value: FakeInput });
     Object.defineProperty(globalThis, "HTMLButtonElement", {
       configurable: true,
@@ -810,17 +845,15 @@ nodeTest(
               }
               return Promise.resolve({ enabled: false });
             },
-            set: async () => undefined,
-            onChanged: event(),
+            set: setEnabled,
+            onChanged,
           },
         },
         tabs: {
-          query: () =>
-            new Promise((resolve) => {
-              queryResolvers.push(resolve);
-            }),
+          query,
           onCreated,
           onRemoved: event(),
+          onReplaced,
           onUpdated: event(),
         },
       },
@@ -877,5 +910,62 @@ nodeTest(
     queryResolvers[0]?.([{}]);
     await nextTurn();
     assert.equal(tabs.textContent, "3 open web tabs");
+
+    await t.test("a synchronous tab query failure appears in the popup", async () => {
+      query.mock.mockImplementationOnce(() => {
+        throw new Error("Extension context invalidated");
+      });
+      onCreated.fire();
+      await nextTurn();
+      assert.equal(tabs.textContent, "Tab count unavailable");
+    });
+    await t.test("tab replacements update the count", async () => {
+      onReplaced.fire(12, 10);
+      assert.equal(queryResolvers.length, 3);
+      queryResolvers[2]?.([{}]);
+      await nextTurn();
+      assert.equal(tabs.textContent, "1 open web tab");
+    });
+    await t.test("saves unlock the switch even without a storage change event", async () => {
+      assert.ok(toggle.onChange);
+      toggle.checked = true;
+      toggle.onChange();
+      assert.equal(toggle.disabled, true);
+      await nextTurn();
+      assert.deepEqual(setEnabled.mock.calls.at(-1)?.arguments, [{ enabled: true }]);
+      assert.equal(toggle.disabled, false);
+      assert.equal(sharing.textContent, "Sharing allowed");
+    });
+    await t.test("synchronous save errors restore the prior setting", async () => {
+      onChanged.fire({ enabled: { newValue: true } });
+      setEnabled.mock.mockImplementationOnce(() => {
+        throw new Error("Extension context invalidated");
+      });
+      toggle.checked = false;
+      toggle.onChange?.();
+      await nextTurn();
+      assert.equal(toggle.checked, true);
+      assert.equal(toggle.disabled, false);
+      assert.equal(sharing.textContent, "Couldn’t save change");
+    });
+    await t.test("a stale save cannot overwrite newer storage state", async () => {
+      for (const succeed of [false, true]) {
+        onChanged.fire({ enabled: { newValue: true } });
+        const write = Promise.withResolvers();
+        setEnabled.mock.mockImplementationOnce(() => write.promise);
+        toggle.checked = false;
+        toggle.onChange?.();
+        onChanged.fire({ enabled: { newValue: true } });
+        if (succeed) {
+          write.resolve(undefined);
+        } else {
+          write.reject(new Error("Write failed"));
+        }
+        await nextTurn();
+        assert.equal(toggle.checked, true);
+        assert.equal(toggle.disabled, false);
+        assert.equal(sharing.textContent, "Sharing allowed");
+      }
+    });
   },
 );

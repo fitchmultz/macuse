@@ -19,13 +19,19 @@ div {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+}
+div {
+  flex-wrap: wrap;
 }
 h1 {
   font-size: 21px;
   letter-spacing: -0.5px;
-  margin: 0 auto 0 8px;
+  margin: 0 auto 0 0;
 }
 #connection {
+  flex-shrink: 0;
+  white-space: nowrap;
   border-radius: 20px;
   padding: 4px 10px;
   color: var(--muted);
@@ -51,12 +57,18 @@ label {
 }
 input {
   appearance: none;
+  box-sizing: border-box;
+  flex-shrink: 0;
   margin: 0;
   padding: 3px;
   width: 40px;
   border-radius: 16px;
   background: #71717a;
   cursor: pointer;
+}
+input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 input:checked {
   background: #0369a1;

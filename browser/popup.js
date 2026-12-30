@@ -109,11 +109,27 @@ retry.addEventListener("click", () => {
   loadEnabled(false);
 });
 toggle.addEventListener("change", () => {
+  const version = ++enabledVersion;
+  const enabled = toggle.checked;
   toggle.disabled = true;
-  void chrome.storage.local.set({ enabled: toggle.checked }).catch(() => {
-    render(!toggle.checked);
-    sharing.textContent = "Couldn’t save change";
-  });
+  let writing;
+  try {
+    writing = chrome.storage.local.set({ enabled });
+  } catch (error) {
+    writing = Promise.reject(error);
+  }
+  void writing
+    .then(() => {
+      if (version === enabledVersion) {
+        render(enabled);
+      }
+    })
+    .catch(() => {
+      if (version === enabledVersion) {
+        render(!enabled);
+        sharing.textContent = "Couldn’t save change";
+      }
+    });
 });
 chrome.storage.local.onChanged.addListener((changes) => {
   if (changes.enabled) {
@@ -125,8 +141,13 @@ loadEnabled(true);
 let tabCountRequest = 0;
 const countTabs = () => {
   const requestId = ++tabCountRequest;
-  void chrome.tabs
-    .query({ url: ["http://*/*", "https://*/*"] })
+  let querying;
+  try {
+    querying = chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
+  } catch (error) {
+    querying = Promise.reject(error);
+  }
+  void querying
     .then((webTabs) => {
       if (requestId === tabCountRequest) {
         tabs.textContent = `${webTabs.length} open web ${webTabs.length === 1 ? "tab" : "tabs"}`;
@@ -140,6 +161,7 @@ const countTabs = () => {
 };
 chrome.tabs.onCreated.addListener(countTabs);
 chrome.tabs.onRemoved.addListener(countTabs);
+chrome.tabs.onReplaced.addListener(countTabs);
 chrome.tabs.onUpdated.addListener((_id, change) => {
   if (change.url !== undefined) {
     countTabs();
