@@ -865,9 +865,10 @@ function checkPruneWorkflow() {
     throw new Error(`${pruneWorkflow} prune job is missing`);
   }
   same("Prune main push condition", job.if, `\${{ ${mainPush} }}`);
-  const [checkout, mutation] = job.steps;
+  const steps = /** @type {unknown[]} */ (job.steps);
+  const [checkout, mutation] = steps;
   if (
-    job.steps.length !== 2 ||
+    steps.length !== 2 ||
     !isRecord(checkout) ||
     typeof checkout.uses !== "string" ||
     !checkout.uses.startsWith("actions/checkout@")
