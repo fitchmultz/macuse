@@ -5129,6 +5129,13 @@ nodeTest(
     );
     assert.equal(staleOutcome.outcome, "unknown");
     assert.equal(staleOutcome.dispatched, true);
+
+    const unknown = fixture(
+      new NativeRpcError("action_failed", "No completion evidence.", { outcome: "unknown" }),
+    );
+    const uncertain = assertStructured(await unknown.session.callTool("macuse_act", pressRequest));
+    assert.equal(uncertain.outcome, "unknown");
+    assert.equal(uncertain.dispatched, null);
   },
 );
 
@@ -5296,6 +5303,7 @@ nodeTest(
       { scope: "menus", app: "" },
       { windowId: 7, app: "" },
       { windowId: 7, diffFromSnapshotId: "" },
+      { windowId: 7, snapshotId: "" },
       { windowId: 7, rootRef: "e2" },
       { windowId: 7, rootRef: "e2", snapshotId: "" },
       { windowId: 7, rootRef: "", snapshotId: "s" },
