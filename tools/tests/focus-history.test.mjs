@@ -205,29 +205,33 @@ nodeTest(
   },
 );
 
-nodeTest("focusHistory reaps a SIGTERM-ignoring child before settling", () => {
+/** @param {string} scenario */
+function runHistoryWithChild(scenario) {
   const focusHistoryUrl = new URL("../../lib/focus-history.mjs", import.meta.url).href;
   const script = `
     import assert from "node:assert/strict";
     import { registerHooks } from "node:module";
     import { EventEmitter } from "node:events";
     import { PassThrough } from "node:stream";
-    let childState = { killed: [], exitCode: null, signalCode: null, closed: false };
+    const childState = { killed: [], closed: false };
     const fakeChild = Object.assign(new EventEmitter(), {
       pid: 12345,
       stdout: new PassThrough(),
       stderr: new PassThrough(),
-      get exitCode() { return childState.exitCode; },
-      get signalCode() { return childState.signalCode; },
+      exitCode: null,
+      signalCode: null,
+      finish(exitCode, signalCode) {
+        this.exitCode = exitCode;
+        this.signalCode = signalCode;
+        childState.closed = true;
+        this.stdout.end();
+        this.stderr.end();
+        this.emit("close", exitCode, signalCode);
+      },
       kill(sig = "SIGTERM") {
         childState.killed.push(sig);
         if (sig === "SIGKILL") {
-          queueMicrotask(() => {
-            childState.signalCode = "SIGKILL";
-            childState.closed = true;
-            this.stdout.end();
-            this.emit("close", null, "SIGKILL");
-          });
+          queueMicrotask(() => this.finish(null, "SIGKILL"));
         }
         return true;
       },
@@ -246,6 +250,19 @@ nodeTest("focusHistory reaps a SIGTERM-ignoring child before settling", () => {
     });
     const { focusHistory } = await import(${JSON.stringify(focusHistoryUrl)});
     const controller = new AbortController();
+    const gen = focusHistory("1m", controller.signal);
+    ${scenario}
+  `;
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    encoding: "utf8",
+    timeout: 8000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr !== "" ? result.stderr : result.stdout);
+}
+
+nodeTest("focusHistory reaps a SIGTERM-ignoring child when the caller stops reading", () => {
+  runHistoryWithChild(`
     fakeChild.stdout.write(JSON.stringify({
       timestamp: "2026-03-18 10:28:32.847910-0700",
       threadID: 12,
@@ -253,69 +270,85 @@ nodeTest("focusHistory reaps a SIGTERM-ignoring child before settling", () => {
       category: "Focus",
       eventMessage: ${JSON.stringify(policy)},
     }) + "\\n");
-    const gen = focusHistory("1m", controller.signal);
     const first = await gen.next();
     assert.equal(first.done, false);
     // An error while pid is defined must not prematurely settle reaping before close.
-    fakeChild.on("error", () => undefined);
     fakeChild.emit("error", new Error("transient"));
     await gen.return(undefined);
     assert.equal(childState.closed, true, "child must be reaped before generator settles");
     assert.deepEqual(childState.killed, ["SIGTERM", "SIGKILL"]);
-  `;
-  const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
-    encoding: "utf8",
-    timeout: 8000,
-  });
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stderr !== "" ? result.stderr : result.stdout);
+  `);
 });
 
-nodeTest("focusHistory includes log stderr when the history command fails", () => {
-  const focusHistoryUrl = new URL("../../lib/focus-history.mjs", import.meta.url).href;
-  const script = `
-    import assert from "node:assert/strict";
-    import { registerHooks } from "node:module";
-    import { EventEmitter } from "node:events";
-    import { PassThrough } from "node:stream";
-    const fakeChild = Object.assign(new EventEmitter(), {
-      pid: 12345,
-      stdout: new PassThrough(),
-      stderr: new PassThrough(),
-      exitCode: null,
-      signalCode: null,
-      kill() { return true; },
-    });
-    const fakeModuleUrl = "data:text/javascript," + encodeURIComponent(
-      "export function spawn() { return globalThis.__macuseFakeChild; }",
-    );
-    globalThis.__macuseFakeChild = fakeChild;
-    registerHooks({
-      resolve(specifier, context, next) {
-        if (specifier === "node:child_process") {
-          return { url: fakeModuleUrl, shortCircuit: true };
-        }
-        return next(specifier, context);
-      },
-    });
-    const { focusHistory } = await import(${JSON.stringify(focusHistoryUrl)});
-    fakeChild.stdout.end();
-    fakeChild.stderr.end("log: failed to access WindowServer: permission denied");
-    fakeChild.exitCode = 2;
-    const gen = focusHistory("1m", new AbortController().signal);
+nodeTest("focusHistory aborts and reaps even after stdout reached EOF", () => {
+  runHistoryWithChild(`
     const pending = gen.next();
+    fakeChild.stdout.end();
     await new Promise((resolve) => setImmediate(resolve));
-    fakeChild.emit("close", 2, null);
-    await assert.rejects(pending, (error) =>
-      error instanceof Error &&
-      error.message.includes("Unable to read WindowServer focus history") &&
-      error.message.includes("permission denied")
-    );
-  `;
-  const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
-    encoding: "utf8",
-    timeout: 8000,
-  });
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stderr !== "" ? result.stderr : result.stdout);
+    assert.equal(fakeChild.stdout.readableEnded, true);
+    assert.deepEqual(childState.killed, []);
+    const reason = new Error("aborted after EOF");
+    controller.abort(reason);
+    await assert.rejects(pending, (error) => error === reason);
+    assert.equal(childState.closed, true);
+    assert.deepEqual(childState.killed, ["SIGTERM", "SIGKILL"]);
+  `);
 });
+
+nodeTest("focusHistory waits for the final close status despite transient child errors", () => {
+  runHistoryWithChild(`
+    const pending = gen.next();
+    fakeChild.stdout.end();
+    fakeChild.emit("error", new Error("transient"));
+    await new Promise((resolve) => setImmediate(resolve));
+    fakeChild.finish(0, null);
+    assert.deepEqual(await pending, { done: true, value: undefined });
+    assert.deepEqual(childState.killed, []);
+  `);
+});
+
+nodeTest(
+  "focusHistory reports stderr, spawn errors, and the close exit status or signal",
+  async (t) => {
+    const cases = [
+      {
+        name: "stderr",
+        setup: 'fakeChild.stderr.write("log: failed to access WindowServer: permission denied");',
+        close: [2, null],
+        detail: "log: failed to access WindowServer: permission denied",
+      },
+      {
+        name: "spawn error without stderr",
+        setup:
+          'fakeChild.pid = undefined; fakeChild.emit("error", new Error("spawn /usr/bin/log ENOENT"));',
+        close: [-2, null],
+        detail: "spawn /usr/bin/log ENOENT (exit status -2)",
+      },
+      {
+        name: "exit status without stderr",
+        setup: "",
+        close: [2, null],
+        detail: "exit status 2",
+      },
+      {
+        name: "signal without stderr",
+        setup: "",
+        close: [null, "SIGTERM"],
+        detail: "terminated by SIGTERM",
+      },
+    ];
+    for (const { name, setup, close, detail } of cases) {
+      await t.test(name, () =>
+        runHistoryWithChild(`
+    const pending = gen.next();
+    fakeChild.stdout.end();
+    ${setup}
+    await new Promise((resolve) => setImmediate(resolve));
+    fakeChild.finish(...${JSON.stringify(close)});
+    await assert.rejects(pending, { message: ${JSON.stringify(`Unable to read WindowServer focus history: ${detail}`)} });
+    assert.deepEqual(childState.killed, []);
+    `),
+      );
+    }
+  },
+);
