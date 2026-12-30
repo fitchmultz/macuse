@@ -4,9 +4,9 @@ import { getEventListeners, once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { registerHooks } from "node:module";
-import { Socket, createConnection, createServer } from "node:net";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { Server, Socket, createConnection, createServer } from "node:net";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import nodeTest from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 
@@ -338,3 +338,216 @@ for (const reason of ["abort", "timeout"]) {
     },
   );
 }
+
+nodeTest("daemonSocketPath rejects paths containing NUL bytes", async () => {
+  bundlePromise ??= loadBundle();
+  const { daemonSocketPath } = await bundlePromise;
+  assert.equal(daemonSocketPath("/tmp/bad\0dir/MacuseHelper.app"), undefined);
+  assert.equal(daemonSocketPath("/tmp/dir/Macuse\0Helper.app"), undefined);
+  assert.equal(daemonSocketPath("/tmp/dir/MacuseHelper.app"), "/tmp/dir/helper.sock");
+});
+
+nodeTest(
+  "ensureHelperBundle trims MACUSE_HELPER_DIR and falls back to default when blank",
+  async (t) => {
+    /** @type {string[]} */
+    const seenBaseDirs = [];
+    const url = new URL("../../lib/helper-bundle.mjs?env-dir-test", import.meta.url).href;
+    const stubUrl = `data:text/javascript,${encodeURIComponent(
+      `export const HELPER_BUNDLE_ID = "com.fitchmultz.macuse.helper";
+       export async function installReleasedHelper(baseDir) {
+         globalThis.__macuseTestBaseDirs.push(baseDir);
+         return { appPath: baseDir + "/MacuseHelper.app", bundleId: HELPER_BUNDLE_ID, signingMode: "release", buildTag: "tag" };
+       }`,
+    )}`;
+    Object.assign(globalThis, { __macuseTestBaseDirs: seenBaseDirs });
+    t.after(() => {
+      Reflect.deleteProperty(globalThis, "__macuseTestBaseDirs");
+    });
+    const hooks = registerHooks({
+      resolve(specifier, context, next) {
+        if (context.parentURL === url && specifier === "./helper-release.mjs") {
+          return { url: stubUrl, shortCircuit: true };
+        }
+        return next(specifier, context);
+      },
+    });
+    /** @returns {Promise<typeof import("../../lib/helper-bundle.mjs")>} */
+    const load = () => import(url);
+    const mod = await load().finally(() => hooks.deregister());
+    const env = { ...process.env };
+    delete env.MACUSE_HELPER_SIGN_IDENTITY;
+    t.mock.property(process, "env", env);
+    const defaultDir = resolvePath(join(homedir(), "Library", "Application Support", "macuse"));
+    for (const raw of ["", "   "]) {
+      env.MACUSE_HELPER_DIR = raw;
+      await mod.ensureHelperBundle();
+      assert.equal(seenBaseDirs.at(-1), defaultDir);
+    }
+    env.MACUSE_HELPER_DIR = "  /tmp/custom-helper  ";
+    await mod.ensureHelperBundle();
+    assert.equal(seenBaseDirs.at(-1), resolvePath("/tmp/custom-helper"));
+  },
+);
+
+nodeTest(
+  "direct() detaches its exit listener on natural child exit and memoizes concurrent close calls",
+  async (t) => {
+    bundlePromise ??= loadBundle();
+    const { launchHelperSession } = await bundlePromise;
+    const baseListeners = process.listenerCount("exit");
+    const natural = start(process.execPath, ["-e", "process.exit(0)"]);
+    const naturalClosed = once(natural, "close");
+    t.mock.method(platform, "launch", () => natural);
+    const naturalSession = await launchHelperSession("offline", { stdio: true });
+    await naturalClosed;
+    await nextTurn();
+    assert.equal(process.listenerCount("exit"), baseListeners);
+    // Destroyed stdin and repeated/concurrent close() calls must resolve cleanly.
+    naturalSession.output.destroy();
+    const firstClose = naturalSession.close();
+    const secondClose = naturalSession.close();
+    assert.equal(firstClose, secondClose);
+    await firstClose;
+  },
+);
+
+nodeTest("isolatedSession() memoizes concurrent close calls", { timeout: 4000 }, async (t) => {
+  const { launch, wrapper } = await fixture(t, true);
+  /** @type {PromiseWithResolvers<string>} */
+  const launched = Promise.withResolvers();
+  wrapper.mock.mockImplementation((file, args, options) => {
+    assert.equal(file, "/usr/bin/open");
+    const path = args.at(-1);
+    assert.ok(path !== undefined);
+    launched.resolve(path);
+    return start(process.execPath, ["-e", "process.exit(0)"], options);
+  });
+  const pending = launch(new AbortController().signal);
+  const path = await launched.promise;
+  const peer = createConnection(path);
+  t.after(() => {
+    peer.destroy();
+  });
+  const session = await pending;
+  const c1 = session.close();
+  const c2 = session.close();
+  assert.equal(c1, c2);
+  await c1;
+  assert.equal(existsSync(dirname(path)), false);
+});
+
+nodeTest(
+  "launchServices cleanup detaches exit listener and removes temp dir even when server listen fails",
+  { timeout: 4000 },
+  async (t) => {
+    const { launch } = await fixture(t, true);
+    const beforeListeners = process.listenerCount("exit");
+    const caller = new AbortController();
+    /** @type {string | undefined} */
+    let socketDir;
+    const patch = t.mock.method(
+      Server.prototype,
+      "listen",
+      /** @param {unknown} path @this {import("node:net").Server} */
+      function listen(path) {
+        if (typeof path === "string") {
+          socketDir = dirname(path);
+        }
+        // Abort before listening fires so server[Symbol.asyncDispose]() rejects with ERR_SERVER_NOT_RUNNING.
+        caller.abort();
+        return this;
+      },
+    );
+    t.after(() => {
+      patch.mock.restore();
+    });
+    await assert.rejects(launch(caller.signal), { name: "AbortError" });
+    assert.ok(socketDir !== undefined);
+    assert.equal(existsSync(socketDir), false);
+    assert.equal(process.listenerCount("exit"), beforeListeners);
+  },
+);
+
+nodeTest(
+  "settled daemon launch is evicted so a later caller launches fresh instead of joining a claimed entry",
+  { timeout: 4000 },
+  async (t) => {
+    const { launch, opened, wrapper } = await fixture(t, false);
+    const first = launch(new AbortController().signal);
+    const { path } = await opened;
+    const server = createServer();
+    server.listen(path);
+    await once(server, "listening");
+    const firstSession = await first;
+    await firstSession.close();
+    await server[Symbol.asyncDispose]();
+    assert.equal(wrapper.mock.callCount(), 1);
+
+    // Daemon is now gone; a subsequent caller must trigger a fresh launch instead of reusing the settled one.
+    /** @type {PromiseWithResolvers<string>} */
+    const secondReady = Promise.withResolvers();
+    wrapper.mock.mockImplementation((file, args, options) => {
+      if (file !== "/usr/bin/open") {
+        throw new Error("unexpected stdio");
+      }
+      const nextPath = args.at(-1);
+      assert.ok(nextPath !== undefined);
+      secondReady.resolve(nextPath);
+      const child = start(process.execPath, ["-e", "setInterval(() => {}, 1000)"], options);
+      const closed = new Promise((resolve) => {
+        child.once("close", resolve);
+      });
+      t.after(async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+        await closed;
+      });
+      return child;
+    });
+    const second = launch(new AbortController().signal);
+    const nextPath = await secondReady.promise;
+    await using replacementServer = createServer();
+    replacementServer.listen(nextPath);
+    await once(replacementServer, "listening");
+    await using secondSession = await second;
+    assert.equal(secondSession.sharedDaemon, true);
+    assert.equal(wrapper.mock.callCount(), 2);
+  },
+);
+
+nodeTest(
+  "terminateHelperPid uses monotonic performance.now() rather than wall-clock Date.now()",
+  async (t) => {
+    bundlePromise ??= loadBundle();
+    const { terminateHelperPid } = await bundlePromise;
+    let monotonicNow = 1_000;
+    t.mock.method(performance, "now", () => monotonicNow);
+    // Wall-clock jumps backwards/forwards must not affect waitForPidExit; monotonic advances must.
+    let wallClock = 10_000;
+    t.mock.method(Date, "now", () => {
+      wallClock += 60_000;
+      return wallClock;
+    });
+    let probes = 0;
+    const kill = t.mock.method(
+      process,
+      "kill",
+      (/** @type {number} */ _pid, /** @type {string | number | undefined} */ sig) => {
+        if (sig === 0) {
+          probes += 1;
+          if (probes >= 2) {
+            monotonicNow += 3_000;
+          }
+        }
+        return true;
+      },
+    );
+    await assert.rejects(terminateHelperPid(999_999), /still running after SIGKILL/u);
+    assert.deepEqual(kill.mock.calls.map(({ arguments: [, sig] }) => sig).filter(Boolean), [
+      "SIGTERM",
+      "SIGKILL",
+    ]);
+  },
+);
