@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { isDeepStrictEqual } from "node:util";
+import { inspect, isDeepStrictEqual } from "node:util";
 import { parse as parseYaml } from "yaml";
 import { helperSwiftArgs } from "../lib/helper-build.mjs";
 import {
@@ -40,10 +40,18 @@ function resolvedLintConfig() {
   return value;
 }
 
+/** @param {unknown} value @returns {string} */
+function summarizeValue(value) {
+  const raw = inspect(value, { compact: true, breakLength: Infinity, depth: 6 });
+  return raw.length > 200 ? `${raw.slice(0, 197)}...` : raw;
+}
+
 /** @param {string} label @param {unknown} actual @param {unknown} expected */
 function same(label, actual, expected) {
   if (!isDeepStrictEqual(actual, expected)) {
-    throw new Error(`${label}: policy mismatch`);
+    throw new Error(
+      `${label}: policy mismatch (expected ${summarizeValue(expected)}, got ${summarizeValue(actual)})`,
+    );
   }
 }
 
@@ -135,22 +143,27 @@ const standardOverrides = [
   },
 ];
 
+/** @param {unknown} entry @returns {boolean} */
+function isNodeTestSafeCall(entry) {
+  if (!isRecord(entry) || entry.from !== "package" || entry.package !== "node:test") {
+    return false;
+  }
+  if (entry.name === undefined) {
+    return true;
+  }
+  if (typeof entry.name === "string") {
+    return entry.name === "nodeTest";
+  }
+  return Array.isArray(entry.name) && entry.name.includes("nodeTest");
+}
+
 /** @param {unknown} rule @returns {boolean} */
-function allowsNodeTestOnly(rule) {
+function allowsNodeTest(rule) {
   if (!Array.isArray(rule) || !isRecord(rule[1])) {
     return false;
   }
   const calls = rule[1].allowForKnownSafeCalls;
-  if (!Array.isArray(calls) || calls.length !== 1) {
-    return false;
-  }
-  const entry = /** @type {unknown} */ (calls[0]);
-  return (
-    isRecord(entry) &&
-    entry.from === "package" &&
-    entry.package === "node:test" &&
-    isDeepStrictEqual(entry.name, ["nodeTest"])
-  );
+  return Array.isArray(calls) && calls.some(isNodeTestSafeCall);
 }
 
 /** @param {Record<string, unknown>} config */
@@ -328,6 +341,13 @@ function checkRawOverrides(overrides, waivers) {
       throw new Error(`Stale Oxlint override waiver ${waiver.id}`);
     }
   }
+  const knownOrder = new Set(overridePrecedenceOrder);
+  const unordered = [...matched.waivers].filter((id) => !knownOrder.has(id));
+  if (unordered.length > 0) {
+    throw new Error(
+      `Oxlint override waiver(s) missing from overridePrecedenceOrder: ${unordered.join(", ")}`,
+    );
+  }
   const activeIds = new Set([...matched.standard, ...matched.waivers]);
   same(
     "Oxlint override order",
@@ -380,7 +400,7 @@ function checkLintConfig(waivers) {
       throw new Error(`Oxlint root rules must not retain retired rule ${retired}`);
     }
   }
-  if (allowsNodeTestOnly(config.rules["typescript/no-floating-promises"])) {
+  if (allowsNodeTest(config.rules["typescript/no-floating-promises"])) {
     throw new Error("node:test floating-promise allowance must be scoped to test overrides");
   }
   if (!Array.isArray(config.overrides)) {
@@ -622,6 +642,7 @@ function checkContractsSupplyChain(steps, jobName) {
       step.run.trim() === "npm audit --package-lock-only" &&
       step.if === undefined &&
       step.shell === undefined &&
+      step["working-directory"] === undefined &&
       step["continue-on-error"] === undefined,
   );
   if (!hasAudit) {
@@ -656,7 +677,8 @@ function checkAcceptanceStep(steps, jobName, phase) {
     !isRecord(step) ||
     step.if !== undefined ||
     step["continue-on-error"] !== undefined ||
-    step.shell !== undefined
+    step.shell !== undefined ||
+    step["working-directory"] !== undefined
   ) {
     throw new Error(`CI ${jobName} acceptance step may not skip or ignore failure`);
   }
@@ -674,6 +696,7 @@ function checkNativePolicyStep(steps, jobName) {
       step.run.trim() === "node tools/check-engineering-policy.mjs" &&
       step.if === undefined &&
       step.shell === undefined &&
+      step["working-directory"] === undefined &&
       step["continue-on-error"] === undefined,
   );
   if (!hasPolicy) {
@@ -718,9 +741,15 @@ function checkCiJob(job, jobName, phase) {
 }
 
 /** @param {unknown} defaults @param {string} label */
-function rejectDefaultShell(defaults, label) {
-  if (isRecord(defaults) && isRecord(defaults.run) && defaults.run.shell !== undefined) {
+function rejectRunDefaults(defaults, label) {
+  if (!isRecord(defaults) || !isRecord(defaults.run)) {
+    return;
+  }
+  if (defaults.run.shell !== undefined) {
     throw new Error(`${label} may not override defaults.run.shell`);
+  }
+  if (defaults.run["working-directory"] !== undefined) {
+    throw new Error(`${label} may not override defaults.run.working-directory`);
   }
 }
 
@@ -734,7 +763,7 @@ function checkAllWorkflowJobs(jobs, file) {
       throw new Error(`${file} job ${jobName} may not ignore failure`);
     }
     rejectCompatHostEnv(job.env, `${file} job ${jobName}`);
-    rejectDefaultShell(job.defaults, `${file} job ${jobName}`);
+    rejectRunDefaults(job.defaults, `${file} job ${jobName}`);
     checkJobPermissions(job, `${file} job ${jobName}`);
     if (job.uses !== undefined && job.uses !== `./${scopeWorkflow}`) {
       checkPinnedUses(job.uses, `${file} job ${jobName}`);
@@ -758,7 +787,7 @@ function checkWorkflow(file, label = file) {
     throw new Error(`${file} jobs are missing`);
   }
   rejectCompatHostEnv(workflow.env, label);
-  rejectDefaultShell(workflow.defaults, label);
+  rejectRunDefaults(workflow.defaults, label);
   checkAllWorkflowJobs(workflow.jobs, file);
   if (file !== scopeWorkflow) {
     same(`${file} scope`, workflow.jobs.scope, { uses: `./${scopeWorkflow}` });

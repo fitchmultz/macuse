@@ -8,6 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { crc32, deflateSync, zstdDecompressSync } from "node:zlib";
 import { withCleanup } from "./macuse-utils.mjs";
+import { expectDeepEqual, expectSame } from "./validate-assert.mjs";
 import { primaryTools, recordingTools } from "../lib/tools.mjs";
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
@@ -150,7 +151,7 @@ function checkResponsesTools(payload, api, usesAdditionalTools) {
   // @earendil-works/pi-ai/dist/api/constrained-sampling.js:66–70 (both 1.10.0 hosts)
   // rejects cropRef's string/object anyOf for strict sampling, not ocr's scalar union.
   // With strict: "prefer", observe must retain its full schema just like act and wait.
-  assert.equal(toolsPayload.length, primaryTools.length);
+  expectSame(toolsPayload.length, primaryTools.length);
   for (const spec of primaryTools) {
     /** @type {Record<string, unknown> | undefined} */
     const wire = toolsPayload.find((t) => t.name === spec.name);
@@ -548,10 +549,13 @@ try {
   assert.ok(topLevelPayload !== undefined, "Missing GPT-4.1 fixture request");
   checkResponsesTools(topLevelPayload, topLevelModel.api, false);
 
+  const responsesApis = new Set(["openai-responses", "openai-codex-responses"]);
   /** @type {Record<string, unknown> | undefined} */
   let payload;
   for (const adapter of [openai, openaiCodexProvider()]) {
-    const visionModels = adapter.getModels().filter((model) => model.input.includes("image"));
+    const visionModels = adapter
+      .getModels()
+      .filter((model) => responsesApis.has(model.api) && model.input.includes("image"));
     // Prefer Astra when present; otherwise use the first Responses image model in the catalog.
     const current = visionModels.find((model) => model.id === "gpt-6.3-astra") ?? visionModels[0];
     assert.ok(current !== undefined, `Installed host has no ${adapter.id} Responses image model`);
@@ -603,7 +607,7 @@ try {
     );
     const signed = { ...signature, ...identity };
     const grouped = await send(adapter, current, auth, [...history, signed]);
-    assert.deepEqual(itemBlocks(callOutputItem(grouped)), [
+    expectDeepEqual(itemBlocks(callOutputItem(grouped)), [
       { type: "input_text", text: "Controlled synthetic image\nObservation footer" },
       outputImage,
     ]);
@@ -616,7 +620,7 @@ try {
       },
     };
     const replay = await send(adapter, current, auth, [...history, ordered]);
-    assert.deepEqual(itemBlocks(callOutputItem(replay)), itemBlocks(output));
+    expectDeepEqual(itemBlocks(callOutputItem(replay)), itemBlocks(output));
     const redactedItem = callOutputItem(payload, "call_redacted");
     const redactedImage = itemBlocks(redactedItem).find((part) => part.type === "input_image");
     if (redactedImage === undefined) {

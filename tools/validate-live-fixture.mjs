@@ -13,6 +13,7 @@ import {
   stopFixture,
   waitState,
 } from "./actuator-fixture.mjs";
+import { expectDeepEqual, expectSame } from "./validate-assert.mjs";
 import {
   validateOpenMenuSurface,
   validatePopoverSurface,
@@ -111,7 +112,7 @@ async function titleTargets(session, pinned, fixture) {
       windowTitleMatchMode: "prefix",
     });
     assert.ok(isObject(snapshot.window));
-    assert.equal(snapshot.window.windowId, id);
+    expectSame(snapshot.window.windowId, id);
     const result = await checked(session, "macuse_act", {
       pid: fixture.pid,
       windowTitle: title,
@@ -131,12 +132,12 @@ async function titleTargets(session, pinned, fixture) {
     const state = await fixture.readState();
     assert.equal(state.windowA.isKey, true);
     assert.equal(state.windowB.isKey, false);
-    assert.equal(state.windowA.becameKeyCount, before.windowA.becameKeyCount);
+    expectSame(state.windowA.becameKeyCount, before.windowA.becameKeyCount);
     return state;
   };
   const b = await edit(fixture.windowB.title, pinned.target.windowId, "Document B");
   assert.equal(b.windowB.agentInputValue, "Document B");
-  assert.equal(b.windowA.userInputValue, before.windowA.userInputValue);
+  expectSame(b.windowA.userInputValue, before.windowA.userInputValue);
   const a = await edit(fixture.windowA.title, pinned.windowA.windowId, "Document A");
   assert.equal(a.windowA.userInputValue, "Document A");
   assert.equal(a.windowB.agentInputValue, "Document B");
@@ -164,8 +165,8 @@ async function orderedActions(session, { target }, fixture) {
       assert.equal(step.focusChanged, false);
     }
     const after = await fixture.readState();
-    assert.equal(after.windowB.agentInputValue, value);
-    assert.deepEqual(after.windowA, before.windowA);
+    expectSame(after.windowB.agentInputValue, value);
+    expectDeepEqual(after.windowA, before.windowA);
     assert.equal(after.windowB.isKey, false);
     return steps;
   };
@@ -224,7 +225,7 @@ async function inactiveTab(session, pinned, fixture) {
   assert.equal(waited.observation.window.windowId, pinned.target.windowId);
   // Repeat the write/wait/read and stop-on-miss checks with B's original window ID.
   await orderedActions(session, pinned, fixture);
-  assert.deepEqual((await fixture.readState()).windowA, grouped.windowA);
+  expectDeepEqual((await fixture.readState()).windowA, grouped.windowA);
 }
 /** @param {Awaited<ReturnType<typeof checked>>} observation */
 function diffOf({ diff }) {
@@ -241,7 +242,7 @@ async function observationDiffValidation(session, { target, windowA }) {
   assert.equal(limitedDiff.truncated, true);
   const { snapshotId } = await observe({ scope: "menubar" });
   const menu = await observe({ scope: "menubar", diffFromSnapshotId: snapshotId });
-  assert.equal(diffOf(menu).fromSnapshotId, snapshotId);
+  expectSame(diffOf(menu).fromSnapshotId, snapshotId);
   for (const [input, code] of /** @type {const} */ ([
     [{ diffFromSnapshotId: "missing" }, "stale_snapshot"],
     [{ diffFromSnapshotId: snapshotId }, "target_changed"],
@@ -264,7 +265,7 @@ function changedValue(observation, identifier, { beforeRef, before, after }) {
     ({ element }) => isObject(element) && element.identifier === identifier,
   );
   assert.ok(change && isObject(change.element) && isObject(change.changes));
-  assert.equal(change.beforeRef, beforeRef);
+  expectSame(change.beforeRef, beforeRef);
   assert.equal(change.element.value, after);
   assert.deepEqual(change.changes.value, { before, after });
   assert.equal(change.changes.ref, undefined);
@@ -368,7 +369,7 @@ async function observationDiffs(session, pinned, fixture) {
       assert.notEqual(delta.snapshotId, full.snapshotId);
       assert.ok(isObject(delta.window) && delta.window.windowId === pinned.target.windowId);
       assert.equal(delta.elements, undefined);
-      assert.equal(diffOf(delta).fromSnapshotId, full.snapshotId);
+      expectSame(diffOf(delta).fromSnapshotId, full.snapshotId);
       assert.deepEqual([diffOf(delta).baselineTruncated, delta.truncated], [false, false]);
       const values = { before: original, after: marker };
       const newRef = changedValue(delta, identifier, { ...values, beforeRef: field.ref });
@@ -422,7 +423,7 @@ async function refusals(pinned, fixture) {
     assert.equal(meta.outcome, "not_dispatched");
     assert.equal(meta.completedCount, 0);
     assert.equal(records(meta.steps)[0]?.focusChanged, false);
-    assert.deepEqual(await fixture.readState(), before);
+    expectDeepEqual(await fixture.readState(), before);
   }
 }
 /** @param {Awaited<ReturnType<MacuseSession["callTool"]>>} result @param {string} code */
@@ -466,7 +467,7 @@ async function namedRows(session, { target, observe }, fixture) {
       [3, ["Group B", "Pin"]],
     ],
   );
-  assert.deepEqual((await fixture.readState()).windowB.outlinePinnedTitles, ["Item A2"]);
+  expectDeepEqual((await fixture.readState()).windowB.outlinePinnedTitles, ["Item A2"]);
   // A window-wide wait would still see three other Pin buttons.
   const absent = await checked(session, "macuse_wait", {
     ...target,
@@ -498,7 +499,7 @@ async function namedRows(session, { target, observe }, fixture) {
   const [selection, page] = records(selected.steps);
   assert.equal(selection?.selectedCount, 1);
   assert.equal(page?.rowCount, 12);
-  assert.deepEqual((await fixture.readState()).windowB.outlineSelectedTitles, ["Item B7"]);
+  expectDeepEqual((await fixture.readState()).windowB.outlineSelectedTitles, ["Item B7"]);
   const rows = records(page.rows);
   assert.equal(rows.length, 1);
   const [row] = rows;
@@ -510,10 +511,10 @@ async function namedRows(session, { target, observe }, fixture) {
   });
   assert.equal(indexed.focusChanged, false);
   const after = await fixture.readState();
-  assert.deepEqual(after.windowB.outlineSelectedTitles, [last]);
-  assert.deepEqual(after.windowB.outlineVisibleTitles, viewport);
+  expectDeepEqual(after.windowB.outlineSelectedTitles, [last]);
+  expectDeepEqual(after.windowB.outlineVisibleTitles, viewport);
   assert.equal(after.windowB.isKey, false);
-  assert.deepEqual(after.windowA, before.windowA);
+  expectDeepEqual(after.windowA, before.windowA);
 
   // Neither partial selection nor falling back to the right label at the wrong index is safe.
   for (const [code, rowRefs] of /** @type {const} */ ([
@@ -526,7 +527,7 @@ async function namedRows(session, { target, observe }, fixture) {
     });
     assertRefused(result, code);
     assert.equal(result.details.macuse.dispatched, false);
-    assert.deepEqual(await fixture.readState(), after);
+    expectDeepEqual(await fixture.readState(), after);
   }
 }
 /** @param {MacuseSession} session @param {Pinned} pinned @param {Fixture} fixture */
@@ -582,7 +583,7 @@ async function menuCommands(session, pinned, fixture) {
   assert.equal(step.focusChanged, false);
   const state = await waitState(fixture, (s) => s.menuInvocations === 1);
   assert.equal(state.lastMenuCommand, "PDF…");
-  assert.equal(state.lastMenuWindowTitle, fixture.windowA.title);
+  expectSame(state.lastMenuWindowTitle, fixture.windowA.title);
   assert.equal(state.windowA.isKey, true);
 }
 /** @param {MacuseSession} session @param {Fixture} fixture @param {string} title */
@@ -685,7 +686,7 @@ async function checkOcrDrag(session, fixture, windowA) {
   });
   assertRefused(ambiguous, "ambiguous_target");
   assert.equal(ambiguous.details.macuse.dispatched, false);
-  assert.deepEqual((await fixture.readState()).windowA, before);
+  expectDeepEqual((await fixture.readState()).windowA, before);
   const result = await checked(session, "macuse_act", {
     ...input,
     actions: [
@@ -744,7 +745,7 @@ async function checkOcrActions(session, fixture, pinned) {
       );
       assert.equal(after.windowB.isKey, false);
       await checkOcrDrag(session, fixture, pinned.windowA);
-      assert.deepEqual((await foreground.readState()).windowA, before.windowA);
+      expectDeepEqual((await foreground.readState()).windowA, before.windowA);
     },
     () => stopFixture(foreground),
   );

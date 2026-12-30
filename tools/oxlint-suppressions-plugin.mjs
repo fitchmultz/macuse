@@ -22,7 +22,8 @@ const TS_NOCHECK = /^[\s/*]*@ts-nocheck/imu;
 const TS_LINE_DIRECTIVE = /^[\s/*]*@ts-(?:ignore|expect-error)/mu;
 const QX_JUSTIFICATION = /^(QX-\d{3}):\s+\S/u;
 const TWO_DASH_SEPARATOR = /^\s*oxlint-disable-next-line\s+\S+\s+--\s+/u;
-const INDIRECT_TEST_METHODS = new Set(["call", "apply", "bind", "only", "skip", "todo"]);
+const TEST_VARIANT_METHODS = new Set(["only", "skip", "todo"]);
+const CALL_HELPER_METHODS = new Set(["call", "apply", "bind"]);
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 function isRecord(value) {
@@ -34,42 +35,82 @@ function isAstNode(value) {
   return isRecord(value) && typeof value.type === "string";
 }
 
+/** @param {OxlintNode} node @returns {OxlintNode} */
+function unwrapCallee(node) {
+  let current = node;
+  while (true) {
+    if (current.type === "ChainExpression") {
+      current = current.expression;
+      continue;
+    }
+    if (current.type === "SequenceExpression") {
+      const last = current.expressions.at(-1);
+      if (last !== undefined) {
+        current = last;
+        continue;
+      }
+    }
+    return current;
+  }
+}
+
 /** @param {OxlintNode} node @returns {boolean} */
 function isNodeTestIdentifier(node) {
   return node.type === "Identifier" && node.name === "nodeTest";
 }
 
+/** @param {OxlintNode} node @returns {string | null} */
+function memberPropertyName(node) {
+  if (node.type !== "MemberExpression") {
+    return null;
+  }
+  if (!node.computed && node.property.type === "Identifier") {
+    return node.property.name;
+  }
+  if (
+    node.computed &&
+    node.property.type === "Literal" &&
+    typeof node.property.value === "string"
+  ) {
+    return node.property.value;
+  }
+  return null;
+}
+
 /** @param {OxlintNode} callee @returns {boolean} */
-function isIndirectNodeTestMember(callee) {
-  if (callee.type !== "MemberExpression" || !isNodeTestIdentifier(callee.object)) {
+function isNodeTestCallable(callee) {
+  const current = unwrapCallee(callee);
+  if (isNodeTestIdentifier(current)) {
+    return true;
+  }
+  if (current.type !== "MemberExpression") {
     return false;
   }
-  if (!callee.computed && callee.property.type === "Identifier") {
-    return INDIRECT_TEST_METHODS.has(callee.property.name);
+  const prop = memberPropertyName(current);
+  if (prop === null) {
+    return false;
   }
-  return (
-    callee.computed &&
-    callee.property.type === "Literal" &&
-    typeof callee.property.value === "string" &&
-    INDIRECT_TEST_METHODS.has(callee.property.value)
-  );
+  if (TEST_VARIANT_METHODS.has(prop)) {
+    return isNodeTestIdentifier(unwrapCallee(current.object));
+  }
+  return CALL_HELPER_METHODS.has(prop) && isNodeTestCallable(current.object);
 }
 
 /** @param {OxlintNode} node @returns {boolean} */
 function isReflectApplyNodeTest(node) {
-  if (
-    node.type !== "CallExpression" ||
-    node.callee.type !== "MemberExpression" ||
-    node.callee.object.type !== "Identifier" ||
-    node.callee.object.name !== "Reflect" ||
-    node.callee.computed ||
-    node.callee.property.type !== "Identifier" ||
-    node.callee.property.name !== "apply"
-  ) {
+  if (node.type !== "CallExpression") {
+    return false;
+  }
+  const callee = unwrapCallee(node.callee);
+  if (callee.type !== "MemberExpression" || memberPropertyName(callee) !== "apply") {
+    return false;
+  }
+  const target = unwrapCallee(callee.object);
+  if (target.type !== "Identifier" || target.name !== "Reflect") {
     return false;
   }
   const firstArg = node.arguments[0];
-  return firstArg !== undefined && isNodeTestIdentifier(firstArg);
+  return firstArg !== undefined && isNodeTestCallable(firstArg);
 }
 
 /** @param {OxlintNode} node @returns {boolean} */
@@ -77,11 +118,7 @@ function isRegistration(node) {
   if (node.type !== "CallExpression") {
     return false;
   }
-  return (
-    isNodeTestIdentifier(node.callee) ||
-    isIndirectNodeTestMember(node.callee) ||
-    isReflectApplyNodeTest(node)
-  );
+  return isNodeTestCallable(node.callee) || isReflectApplyNodeTest(node);
 }
 
 /** @param {OxlintNode} node @returns {node is OxlintNode & { type: "MethodDefinition" | "FunctionDeclaration" }} */

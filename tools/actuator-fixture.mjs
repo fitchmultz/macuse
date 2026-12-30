@@ -235,26 +235,41 @@ function compileFixture(binary, signal) {
       { stdio: ["ignore", "ignore", "pipe"], signal, killSignal: "SIGKILL" },
     );
     let stderr = "";
-    const timer = setTimeout(() => compiler.kill("SIGKILL"), 60_000);
-    compiler.stderr.on("data", (chunk) => {
-      if (!Buffer.isBuffer(chunk)) {
-        return;
-      }
-      stderr = (stderr + chunk.toString()).slice(-8000);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      compiler.kill("SIGKILL");
+    }, 60_000);
+    compiler.stderr.setEncoding("utf8");
+    compiler.stderr.on("data", (/** @type {string} */ chunk) => {
+      stderr = (stderr + chunk).slice(-8000);
     });
     /** @type {Error | undefined} */
     let failure;
     compiler.once("error", (error) => {
       failure = error;
     });
-    compiler.once("close", (code) => {
+    compiler.once("close", (code, closeSignal) => {
       clearTimeout(timer);
       if (failure !== undefined) {
         reject(failure);
       } else if (code === 0) {
         resolve();
       } else {
-        reject(new Error(`Fixture compilation failed: ${stderr}`));
+        let status = `exit code ${code === null ? "unknown" : String(code)}`;
+        if (timedOut) {
+          status = "timed out after 60000ms";
+        } else if (closeSignal !== null) {
+          status = `signal ${closeSignal}`;
+        }
+        const detail = stderr.trim();
+        reject(
+          new Error(
+            detail === ""
+              ? `Fixture compilation failed (${status})`
+              : `Fixture compilation failed (${status}): ${detail}`,
+          ),
+        );
       }
     });
   });
@@ -276,6 +291,7 @@ function fixtureReady(proc, readStderr) {
     const finish = (error) => {
       clearTimeout(timer);
       proc.stdout.off("data", onData);
+      proc.stdout.resume();
       proc.off("error", finish);
       proc.off("close", onClose);
       if (error !== undefined) {
@@ -285,12 +301,9 @@ function fixtureReady(proc, readStderr) {
       }
     };
     const onClose = () => finish(new Error(`Fixture exited before ready: ${readStderr()}`));
-    /** @param {unknown} chunk */
+    /** @param {string} chunk */
     const onData = (chunk) => {
-      if (!Buffer.isBuffer(chunk)) {
-        return;
-      }
-      output += chunk.toString();
+      output += chunk;
       if (output.length > 4000) {
         finish(new Error("Fixture startup output exceeds budget."));
         return;
@@ -310,6 +323,7 @@ function fixtureReady(proc, readStderr) {
         }
       }
     };
+    proc.stdout.setEncoding("utf8");
     proc.once("error", finish);
     proc.once("close", onClose);
     proc.stdout.on("data", onData);
@@ -409,11 +423,9 @@ async function startActuatorFixture(options = {}) {
     const proc = spawn(executable, args, { stdio: ["ignore", "pipe", "pipe"] });
     child = monitorChild(proc, options.signal);
     let stderr = "";
-    proc.stderr.on("data", (chunk) => {
-      if (!Buffer.isBuffer(chunk)) {
-        return;
-      }
-      stderr = (stderr + chunk.toString()).slice(-4000);
+    proc.stderr.setEncoding("utf8");
+    proc.stderr.on("data", (/** @type {string} */ chunk) => {
+      stderr = (stderr + chunk).slice(-4000);
     });
     await fixtureReady(proc, () => stderr);
     options.signal?.throwIfAborted();

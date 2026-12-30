@@ -63,7 +63,7 @@ Retired IDs remain reserved: `QX-001`–`QX-007`, `QX-009`, `QX-010` and `QX-014
 
 ### QX-013: Runtime equality assertions in integration probes
 
-- **Scope:** Only the seven files in the [integration-probe override](../../.oxlintrc.json) set `checkTypePredicates: false` for `typescript/no-unnecessary-condition`. Other condition checks and production limits remain enabled.
-- **Evidence:** Removing that override with Oxlint 1.99.0 produced 43 diagnostics, all on Node `assert.equal` or `assert.deepEqual` calls. For example, the [desktop probe](../../tools/validate-desktop-surfaces.mjs) compares the focused window ID to the pinned window ID. Both can be numbers and still differ.
+- **Scope:** Only [`.github/scripts/validate-pi-cli.mjs`](../../.github/scripts/validate-pi-cli.mjs) in the [integration-probe override](../../.oxlintrc.json) sets `checkTypePredicates: false` for `typescript/no-unnecessary-condition` (the other six validation scripts were retired from this override). Other condition checks and production limits remain enabled.
+- **Evidence:** Removing that override with Oxlint 1.99.0 produces 3 diagnostics on `.github/scripts/validate-pi-cli.mjs`, all on Node `assert.ok` or `assert.equal` type-predicate calls (for example, comparing `realpathSync(observed.packageDir)` to `realpathSync(root)` and `observed.version` to `manifestVersion`, where both values are strings that can still differ at runtime).
 - **Decision:** Keep the assertions. Removing them would stop detecting incorrect runtime values. Widening the operands to `unknown` would discard useful type information to satisfy the [predicate check](https://typescript-eslint.io/rules/no-unnecessary-condition/#checktypepredicates).
-- **Expiry:** On Node declaration or lint backend changes, remove each path that passes `npm run lint` outside the override with its assertions intact. Delete the override when no paths remain.
+- **Expiry:** On Node declaration or lint backend changes, remove `.github/scripts/validate-pi-cli.mjs` once it passes `npm run lint` outside the override with its assertions intact, and delete the override.

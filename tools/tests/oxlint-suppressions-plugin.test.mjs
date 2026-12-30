@@ -609,6 +609,48 @@ nodeTest("RuleTester verifies no-nested-node-test including indirect calls", () 
         code: 'export function register() { Reflect.apply(nodeTest, null, ["child", () => 1]); }\n',
         errors: [{ message: /Nested nodeTest registrations are forbidden/ }],
       },
+      {
+        name: 'Reflect["apply"](nodeTest, ...) inside helper',
+        filename: "tools/tests/example.test.mjs",
+        code: 'export function register() { Reflect["apply"](nodeTest, null, ["child", () => 1]); }\n',
+        errors: [{ message: /Nested nodeTest registrations are forbidden/ }],
+      },
+      {
+        name: "chained nodeTest.only.call inside helper",
+        filename: "tools/tests/example.test.mjs",
+        code: 'export function register() { nodeTest.only.call(null, "child", () => 1); }\n',
+        errors: [{ message: /Nested nodeTest registrations are forbidden/ }],
+      },
+      {
+        name: "chained nodeTest.skip.apply inside test callback",
+        filename: "tools/tests/example.test.mjs",
+        code: 'nodeTest("outer", () => { nodeTest.skip.apply(null, ["child", () => 1]); });\n',
+        errors: [{ message: /Nested nodeTest registrations are forbidden/ }],
+      },
+      {
+        name: "chained nodeTest.todo.bind inside helper",
+        filename: "tools/tests/example.test.mjs",
+        code: 'export function register() { nodeTest.todo.bind(null)("child", () => 1); }\n',
+        errors: [{ message: /Nested nodeTest registrations are forbidden/ }],
+      },
+      {
+        name: 'computed chained nodeTest["only"]["call"] inside helper',
+        filename: "tools/tests/example.test.mjs",
+        code: 'export function register() { nodeTest["only"]["call"](null, "child", () => 1); }\n',
+        errors: [{ message: /Nested nodeTest registrations are forbidden/ }],
+      },
+      {
+        name: "SequenceExpression (0, nodeTest) inside helper",
+        filename: "tools/tests/example.test.mjs",
+        code: 'export function register() { (0, nodeTest)("child", () => 1); }\n',
+        errors: [{ message: /Nested nodeTest registrations are forbidden/ }],
+      },
+      {
+        name: "SequenceExpression (0, nodeTest.skip) inside test callback",
+        filename: "tools/tests/example.test.mjs",
+        code: 'nodeTest("outer", () => { (0, nodeTest.skip)("child", () => 1); });\n',
+        errors: [{ message: /Nested nodeTest registrations are forbidden/ }],
+      },
     ],
   });
 });

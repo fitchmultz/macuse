@@ -14,6 +14,7 @@ import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { NativeClient, NativeRpcError } from "../lib/native-client.mjs";
 import { tools } from "../lib/tools.mjs";
 import { liveFixture } from "./validate-live-fixture.mjs";
+import { expectSame } from "./validate-assert.mjs";
 import { monitorChild, VERSION, withCleanup, withSignals } from "./macuse-utils.mjs";
 
 /** @param {string} name */
@@ -447,7 +448,7 @@ async function main() {
   switch (mode) {
     case "extension": {
       const instructions = await offlineMcp("legacy");
-      assert.equal(await offlineMcp("modern"), instructions);
+      expectSame(await offlineMcp("modern"), instructions);
       if (values["mcp-only"] !== true) {
         const cli = execFileSync(process.execPath, [script("./macuse.mjs"), "tools"], {
           encoding: "utf8",

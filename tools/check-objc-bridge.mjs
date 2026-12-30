@@ -4,19 +4,19 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { helperSwiftArgs, objcBridgeFlags } from "../lib/helper-build.mjs";
 
 const defaultNativeDir = fileURLToPath(new URL("../native", import.meta.url));
-const baseFlags = [
-  "-x",
-  "objective-c",
-  "-target",
-  "arm64-apple-macosx14.0",
-  "-fobjc-arc",
-  "-Wall",
-  "-Wextra",
-  "-Werror",
-  "-Wshadow",
-];
+const targetFlagIndex = helperSwiftArgs.indexOf("-target");
+const deploymentTarget = targetFlagIndex === -1 ? undefined : helperSwiftArgs[targetFlagIndex + 1];
+if (deploymentTarget === undefined || deploymentTarget === "") {
+  throw new Error("helperSwiftArgs is missing a -target deployment triple.");
+}
+const warningFlags = objcBridgeFlags.filter((flag) => flag !== "-Xcc");
+if (warningFlags.length === 0) {
+  throw new Error("objcBridgeFlags must declare clang warning flags.");
+}
+const baseFlags = ["-x", "objective-c", "-target", deploymentTarget, "-fobjc-arc", ...warningFlags];
 
 const probeSource = `#import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>

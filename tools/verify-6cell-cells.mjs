@@ -85,6 +85,33 @@ function dependency(name) {
 const invalid = {};
 const validationMessage = "macuse_act requires exactly one of action or actions.";
 
+/**
+ * @template T
+ * @param {() => Promise<T>} run
+ * @param {(failed: boolean) => Promise<void>} teardown
+ * @returns {Promise<T>}
+ */
+async function runWithTeardown(run, teardown) {
+  /** @type {T} */
+  let result;
+  try {
+    result = await run();
+  } catch (primaryError) {
+    try {
+      await teardown(true);
+    } catch (teardownError) {
+      throw new AggregateError(
+        [primaryError, teardownError],
+        "Primary failure and teardown failure",
+        { cause: teardownError },
+      );
+    }
+    throw primaryError;
+  }
+  await teardown(false);
+  return result;
+}
+
 async function connectedMac() {
   const sdk = dependency("pi-coding-agent");
   assert.ok(sdk.version === expectedVersion, `Unexpected device Pi SDK ${sdk.version}`);
@@ -96,32 +123,37 @@ async function connectedMac() {
     { cwd: scratch, tools: all, extensions: [extension] },
     scratch,
   );
-  try {
-    const names = records(record(host).declarations)
-      .map((tool) => string(tool.name))
-      .sort();
-    assert.deepEqual(names, all);
-    const response = record(
-      await call(host, "execute", {
-        id: "offline-validation",
-        tool: "macuse_act",
-        argsJson: JSON.stringify(invalid),
-      }),
-    );
-    assert.equal(response.status, "failed", JSON.stringify(response));
-    const text = records(response.content)
-      .map((part) => string(part.text))
-      .join("\n");
-    assert.ok(text.includes(validationMessage), text);
-    return { sdk, names, status: response.status, text, shutdown: "closed" };
-  } finally {
-    await call(host, "close");
-    await setImmediate();
-    const handles = process
-      .getActiveResourcesInfo()
-      .filter((name) => !["PipeWrap", "TTYWrap"].includes(name));
-    assert.deepEqual(handles, [], "Connected Mac left active resources after session_shutdown");
-  }
+  return runWithTeardown(
+    async () => {
+      const names = records(record(host).declarations)
+        .map((tool) => string(tool.name))
+        .sort();
+      assert.deepEqual(names, all);
+      const response = record(
+        await call(host, "execute", {
+          id: "offline-validation",
+          tool: "macuse_act",
+          argsJson: JSON.stringify(invalid),
+        }),
+      );
+      assert.equal(response.status, "failed", JSON.stringify(response));
+      const text = records(response.content)
+        .map((part) => string(part.text))
+        .join("\n");
+      assert.ok(text.includes(validationMessage), text);
+      return { sdk, names, status: response.status, text, shutdown: "closed" };
+    },
+    async (failed) => {
+      await call(host, "close");
+      if (!failed) {
+        await setImmediate();
+        const handles = process
+          .getActiveResourcesInfo()
+          .filter((name) => !["PipeWrap", "TTYWrap"].includes(name));
+        assert.deepEqual(handles, [], "Connected Mac left active resources after session_shutdown");
+      }
+    },
+  );
 }
 
 function stagePlugin() {
@@ -183,7 +215,10 @@ function checkPlugin(stage) {
     encoding: "utf8",
     timeout: 45_000,
   });
-  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  const detail = [result.error?.message ?? result.signal, result.stdout, result.stderr]
+    .filter((part) => typeof part === "string" && part.trim() !== "")
+    .join("\n");
+  assert.equal(result.status, 0, detail);
   const findings = records(JSON.parse(result.stdout));
   assert.deepEqual(findings, []);
   return findings;
@@ -394,34 +429,46 @@ async function roam({ expectToolSearch }) {
     { plugins: [plugin, testing.TEST_MODEL_PROVIDER] },
     context,
   );
-  try {
-    const plugins = [
-      plugin,
-      ...["environments", "mentions", "prompt"].map((name) => call(testing, "builtInPlugin", name)),
-    ];
-    const harness = await call(
-      testing,
-      "testHarness",
-      server,
-      { plugins, settings: "agent thing" },
-      context,
-    );
-    try {
-      /** @param {string} id */
-      const probe = (id) => probeRoam(harness, worker, ai, context, expectToolSearch, id);
-      const before = await probe("before-restart");
-      await call(harness, "restart", context);
-      const after = await probe("after-restart");
-      assert.ok(isDeepStrictEqual(after, before), "Roam exposure changed after restart");
-      return { plugin: "fitchmultz.macuse", cliCheck, web, ...before, restart: "passed" };
-    } finally {
-      await call(harness, "close", context);
-      assert.deepEqual(record(harness).errors, []);
-    }
-  } finally {
-    await call(server, "close", context);
-    assert.deepEqual(record(server).errors, []);
-  }
+  return runWithTeardown(
+    async () => {
+      const plugins = [
+        plugin,
+        ...["environments", "mentions", "prompt"].map((name) =>
+          call(testing, "builtInPlugin", name),
+        ),
+      ];
+      const harness = await call(
+        testing,
+        "testHarness",
+        server,
+        { plugins, settings: "agent thing" },
+        context,
+      );
+      return runWithTeardown(
+        async () => {
+          /** @param {string} id */
+          const probe = (id) => probeRoam(harness, worker, ai, context, expectToolSearch, id);
+          const before = await probe("before-restart");
+          await call(harness, "restart", context);
+          const after = await probe("after-restart");
+          assert.ok(isDeepStrictEqual(after, before), "Roam exposure changed after restart");
+          return { plugin: "fitchmultz.macuse", cliCheck, web, ...before, restart: "passed" };
+        },
+        async (failed) => {
+          await call(harness, "close", context);
+          if (!failed) {
+            assert.deepEqual(record(harness).errors, []);
+          }
+        },
+      );
+    },
+    async (failed) => {
+      await call(server, "close", context);
+      if (!failed) {
+        assert.deepEqual(record(server).errors, []);
+      }
+    },
+  );
 }
 
 async function durableModules() {

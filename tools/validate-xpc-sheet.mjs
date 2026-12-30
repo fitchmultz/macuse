@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { helperSwiftArgs, objcBridgeFlags } from "../lib/helper-build.mjs";
-import { monitorChild, withCleanup } from "./macuse-utils.mjs";
+import { monitorChild, validationSession, withCleanup, withSignals } from "./macuse-utils.mjs";
 import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -9,12 +9,15 @@ import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { MacuseSession } from "../lib/macuse-session.mjs";
+import { expectDeepEqual, expectSame } from "./validate-assert.mjs";
 
 const exec = promisify(execFile);
 const root = resolve(import.meta.dirname, "..");
 const marker = "macuse disposable search";
+const execTimeoutMs = 60_000;
 
 /** @typedef {{ pid: number, windowId: number, parentWindowId: number }} Sheet */
+/** @typedef {ReturnType<typeof validationSession>} ValidationSession */
 /** @typedef {(action: Record<string, unknown>) => ReturnType<MacuseSession["callTool"]>} Act */
 
 /** @param {string} raw */
@@ -44,8 +47,8 @@ async function receipt(lines) {
   return record(result.value);
 }
 
-/** @param {string} dir */
-async function buildFixture(dir) {
+/** @param {string} dir @param {AbortSignal} signal */
+async function buildFixture(dir, signal) {
   const app = join(dir, "XPCSheetFixture.app");
   const contents = join(app, "Contents");
   const binary = join(contents, "MacOS", "XPCSheetFixture");
@@ -72,30 +75,40 @@ async function buildFixture(dir) {
   const sources = (await readdir(native))
     .filter((name) => name.endsWith(".swift") && name !== "Main.swift" && name !== "Daemon.swift")
     .sort();
-  await exec("/usr/bin/xcrun", [
-    ...helperSwiftArgs,
-    ...objcBridgeFlags,
-    "-import-objc-header",
-    join(native, "ApplicationName.h"),
-    ...sources.map((name) => join(native, name)),
-    // The fixture owns @main. Use the offline observation stub for Wait.swift.
-    join(root, "tools/tests/wait-conditions.swift"),
-    join(root, "tools/fixtures/xpc-sheet.swift"),
-    "-o",
-    probe,
-  ]);
+  await exec(
+    "/usr/bin/xcrun",
+    [
+      ...helperSwiftArgs,
+      ...objcBridgeFlags,
+      "-import-objc-header",
+      join(native, "ApplicationName.h"),
+      ...sources.map((name) => join(native, name)),
+      // The fixture owns @main. Use the offline observation stub for Wait.swift.
+      join(root, "tools/tests/wait-conditions.swift"),
+      join(root, "tools/fixtures/xpc-sheet.swift"),
+      "-o",
+      probe,
+    ],
+    { signal, timeout: execTimeoutMs },
+  );
   await copyFile(probe, binary);
-  await exec("/usr/bin/codesign", ["--force", "--sign", "-", "--entitlements", entitlements, app]);
+  await exec("/usr/bin/codesign", ["--force", "--sign", "-", "--entitlements", entitlements, app], {
+    signal,
+    timeout: execTimeoutMs,
+  });
   return { binary, probe };
 }
 
-/** @param {string} probe @param {...(string | number)} args */
-async function inspect(probe, ...args) {
-  const { stdout } = await exec(probe, ["--inspect", ...args.map(String)]);
+/** @param {string} probe @param {AbortSignal} signal @param {...(string | number)} args */
+async function inspect(probe, signal, ...args) {
+  const { stdout } = await exec(probe, ["--inspect", ...args.map(String)], {
+    signal,
+    timeout: execTimeoutMs,
+  });
   return record(stdout);
 }
 
-/** @param {MacuseSession} session @param {string} tool @param {Record<string, unknown>} input */
+/** @param {ValidationSession} session @param {string} tool @param {Record<string, unknown>} input */
 async function checked(session, tool, input) {
   const result = await session.callTool(tool, input);
   assert.equal(result.isError, false, JSON.stringify(result.details.macuse));
@@ -106,8 +119,8 @@ async function checked(session, tool, input) {
 function assertDesktopFocus(details, { frontmostPid, keyWindowId }) {
   for (const state of [details.focusBefore, details.focusAfter]) {
     assert.ok(isObject(state));
-    assert.equal(state.frontmostPid, frontmostPid);
-    assert.equal(state.frontmostWindowId, keyWindowId);
+    expectSame(state.frontmostPid, frontmostPid);
+    expectSame(state.frontmostWindowId, keyWindowId);
   }
 }
 
@@ -133,11 +146,11 @@ function panelControls(elements) {
   return { search, name, cancel };
 }
 
-/** @param {string} probe @param {Sheet} sheet @param {Record<string, unknown>} focus */
-async function inspectBridge(probe, { pid, windowId, parentWindowId }, focus) {
-  const live = await inspect(probe, pid, windowId);
-  assert.equal(live.frontmostPid, focus.frontmostPid);
-  assert.equal(live.keyWindowId, focus.keyWindowId);
+/** @param {string} probe @param {Sheet} sheet @param {Record<string, unknown>} focus @param {AbortSignal} signal */
+async function inspectBridge(probe, { pid, windowId, parentWindowId }, focus, signal) {
+  const live = await inspect(probe, signal, pid, windowId);
+  expectSame(live.frontmostPid, focus.frontmostPid);
+  expectSame(live.keyWindowId, focus.keyWindowId);
   const stack = records(live.windows).filter(({ id }) => id === parentWindowId || id === windowId);
   assert.equal(stack.length, 2);
   assert.ok(
@@ -204,12 +217,13 @@ async function cancelSheet(act, ref, windowId) {
 }
 
 /**
- * @param {MacuseSession} session
+ * @param {ValidationSession} session
  * @param {Sheet} sheet
  * @param {string} probe
  * @param {Record<string, unknown>} focus
+ * @param {AbortSignal} signal
  */
-async function validateSheet(session, sheet, probe, focus) {
+async function validateSheet(session, sheet, probe, focus, signal) {
   const { pid, windowId, parentWindowId } = sheet;
   const target = { pid, windowId };
   const listing = await checked(session, "macuse_list", { pid });
@@ -228,7 +242,7 @@ async function validateSheet(session, sheet, probe, focus) {
     includeAx: false,
   });
   assert.equal(ready.matched, true, JSON.stringify(ready));
-  const stack = await inspectBridge(probe, sheet, focus);
+  const stack = await inspectBridge(probe, sheet, focus, signal);
   const { snapshotId, elements } = await checked(session, "macuse_observe", target);
   const controls = panelControls(records(elements));
   const nameReady = await checked(session, "macuse_wait", {
@@ -282,75 +296,86 @@ async function validateSheet(session, sheet, probe, focus) {
   });
   assert.equal(readback.matched, true, JSON.stringify(readback));
   console.log("PASS AX: Name press and Search set_value/ref wait succeeded without focus changes");
-  const after = records((await inspect(probe, pid, windowId)).windows).filter(
+  const after = records((await inspect(probe, signal, pid, windowId)).windows).filter(
     ({ id }) => id === parentWindowId || id === windowId,
   );
-  assert.deepEqual(after, stack, "Fixture windows changed level or order before Cancel.");
+  expectDeepEqual(after, stack, "Fixture windows changed level or order before Cancel.");
   await cancelSheet(act, controls.cancel.ref, windowId);
 }
 
 assert.equal(process.platform, "darwin", "This live validation requires macOS.");
-const dir = await mkdtemp(join(tmpdir(), "macuse-xpc-sheet-"));
-await withCleanup(
-  async () => {
-    const session = new MacuseSession();
-    await withCleanup(
-      async () => {
-        const { binary, probe } = await buildFixture(dir);
-        const focus = await inspect(probe);
-        assert.equal(typeof focus.frontmostPid, "number");
-        assert.equal(
-          typeof focus.keyWindowId,
-          "number",
-          "Keep a regular app window key for validation.",
-        );
-        const { permissions } = await checked(session, "macuse_list", { includeWindows: false });
-        assert.ok(
-          isObject(permissions) && permissions.accessibility === true,
-          "Grant MacuseHelper Accessibility.",
-        );
-
-        const fixture = spawn(binary, [], { stdio: ["ignore", "pipe", "inherit"] });
-        const child = monitorChild(fixture);
-        const lines = createInterface({ input: fixture.stdout })[Symbol.asyncIterator]();
-        await withCleanup(async () => {
-          const { pid, parentWindowId } = await receipt(lines);
-          assert.ok(typeof pid === "number");
-          assert.equal(pid, fixture.pid);
-          assert.ok(typeof parentWindowId === "number");
-          const { matched, observation } = await checked(session, "macuse_wait", {
-            pid,
-            windowId: parentWindowId,
-            condition: { kind: "window_present", role: "AXSheet" },
-            includeAx: false,
-          });
-          assert.equal(matched, true);
-          assert.ok(isObject(observation) && isObject(observation.window));
-          const { windowId } = observation.window;
-          assert.ok(typeof windowId === "number");
-          await validateSheet(session, { pid, windowId, parentWindowId }, probe, focus);
-          assert.deepEqual(await receipt(lines), {
-            cancelled: true,
-            activations: 0,
-            becameKey: 0,
-            fixtureActive: false,
-          });
-          const absent = await checked(session, "macuse_wait", {
-            pid,
-            windowId: parentWindowId,
-            condition: { kind: "window_absent", role: "AXSheet" },
-            includeAx: false,
-          });
-          assert.equal(absent.matched, true);
-          console.log(
-            "PASS Cancel: auto click used background AXPress and dismissed the XPC sheet",
+await withSignals(async ({ signal }) => {
+  const dir = await mkdtemp(join(tmpdir(), "macuse-xpc-sheet-"));
+  await withCleanup(
+    async () => {
+      const owner = new MacuseSession();
+      const session = validationSession(owner, signal);
+      await withCleanup(
+        async () => {
+          const { binary, probe } = await buildFixture(dir, signal);
+          const focus = await inspect(probe, signal);
+          assert.equal(typeof focus.frontmostPid, "number");
+          assert.equal(
+            typeof focus.keyWindowId,
+            "number",
+            "Keep a regular app window key for validation.",
           );
-        }, child.stop);
-        assert.deepEqual(await inspect(probe), focus);
-        console.log("PASS focus: frontmost app and key window unchanged; fixture stayed behind");
-      },
-      () => session.stop(),
-    );
-  },
-  () => rm(dir, { recursive: true, force: true }),
-);
+          const { permissions } = await checked(session, "macuse_list", { includeWindows: false });
+          assert.ok(
+            isObject(permissions) && permissions.accessibility === true,
+            "Grant MacuseHelper Accessibility.",
+          );
+
+          signal.throwIfAborted();
+          const fixture = spawn(binary, [], { stdio: ["ignore", "pipe", "inherit"] });
+          const child = monitorChild(fixture, signal);
+          const reader = createInterface({ input: fixture.stdout });
+          const lines = reader[Symbol.asyncIterator]();
+          await withCleanup(
+            async () => {
+              const { pid, parentWindowId } = await receipt(lines);
+              assert.ok(typeof pid === "number");
+              assert.equal(pid, fixture.pid);
+              assert.ok(typeof parentWindowId === "number");
+              const { matched, observation } = await checked(session, "macuse_wait", {
+                pid,
+                windowId: parentWindowId,
+                condition: { kind: "window_present", role: "AXSheet" },
+                includeAx: false,
+              });
+              assert.equal(matched, true);
+              assert.ok(isObject(observation) && isObject(observation.window));
+              const { windowId } = observation.window;
+              assert.ok(typeof windowId === "number");
+              await validateSheet(session, { pid, windowId, parentWindowId }, probe, focus, signal);
+              assert.deepEqual(await receipt(lines), {
+                cancelled: true,
+                activations: 0,
+                becameKey: 0,
+                fixtureActive: false,
+              });
+              const absent = await checked(session, "macuse_wait", {
+                pid,
+                windowId: parentWindowId,
+                condition: { kind: "window_absent", role: "AXSheet" },
+                includeAx: false,
+              });
+              assert.equal(absent.matched, true);
+              console.log(
+                "PASS Cancel: auto click used background AXPress and dismissed the XPC sheet",
+              );
+            },
+            async () => {
+              reader.close();
+              await child.stop();
+            },
+          );
+          expectDeepEqual(await inspect(probe, signal), focus);
+          console.log("PASS focus: frontmost app and key window unchanged; fixture stayed behind");
+        },
+        () => owner.stop(),
+      );
+    },
+    () => rm(dir, { recursive: true, force: true }),
+  );
+});

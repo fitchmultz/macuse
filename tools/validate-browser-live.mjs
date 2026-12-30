@@ -325,12 +325,16 @@ async function checkControls(act, url) {
 
 function frontmostPid() {
   const pid = Number(
-    execFileSync("/usr/bin/osascript", [
-      "-l",
-      "JavaScript",
-      "-e",
-      'ObjC.import("AppKit"); $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier',
-    ]),
+    execFileSync(
+      "/usr/bin/osascript",
+      [
+        "-l",
+        "JavaScript",
+        "-e",
+        'ObjC.import("AppKit"); $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier',
+      ],
+      { encoding: "utf8", timeout: 15_000 },
+    ).trim(),
   );
   assert.ok(Number.isInteger(pid) && pid > 0, "Could not check the frontmost macOS app");
   return pid;
@@ -580,6 +584,10 @@ function fixtureServer(files, received) {
     response.end(html);
   });
   const close = async () => {
+    if (!server.listening) {
+      await Promise.all(pending);
+      return;
+    }
     const closed = server[Symbol.asyncDispose]();
     server.closeAllConnections();
     await withCleanup(
@@ -615,6 +623,7 @@ if (import.meta.main) {
         const received = [];
         const { server, close } = fixtureServer(files, received);
         await withCleanup(async () => {
+          signal.throwIfAborted();
           server.listen(0, "127.0.0.1");
           await once(server, "listening", { signal });
           const address = server.address();

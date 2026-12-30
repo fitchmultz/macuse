@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
 
 /** @param {string} pkgPath @returns {string} */
@@ -21,8 +21,15 @@ function readExpectedNpmVersion(pkgPath) {
 function verifyNpmVersion(pkgPath) {
   const expected = readExpectedNpmVersion(pkgPath);
   const actual = spawnSync("npm", ["--version"], { encoding: "utf8", timeout: 15_000 });
-  if (actual.error !== undefined || actual.status !== 0) {
-    throw new Error(`Failed to query npm version: ${actual.error?.message ?? actual.stderr}`);
+  if (actual.error !== undefined) {
+    throw new Error(`Failed to query npm version: ${actual.error.message}`, {
+      cause: actual.error,
+    });
+  }
+  if (actual.status !== 0) {
+    const stderr = actual.stderr.trim();
+    const detail = stderr !== "" ? stderr : String(actual.signal ?? actual.status ?? "unknown");
+    throw new Error(`Failed to query npm version: ${detail}`);
   }
   const version = actual.stdout.trim();
   if (version !== expected) {
@@ -30,8 +37,16 @@ function verifyNpmVersion(pkgPath) {
   }
 }
 
-/** @param {string} cwd @returns {Promise<void>} */
-function regenerateLockfile(cwd) {
+/**
+ * @param {string} cwd
+ * @param {{ getInterrupted: () => NodeJS.Signals | null, setStopper: (stopper: (() => void) | null) => void }} control
+ * @returns {Promise<void>}
+ */
+function regenerateLockfile(cwd, control) {
+  const interrupted = control.getInterrupted();
+  if (interrupted !== null) {
+    return Promise.reject(new Error(`Interrupted by ${interrupted}`));
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(
       "npm",
@@ -41,8 +56,6 @@ function regenerateLockfile(cwd) {
     let stderr = "";
     /** @type {string | undefined} */
     let abortReason;
-    /** @type {number | undefined} */
-    let exitStatus;
     /** @type {NodeJS.Timeout | undefined} */
     let killTimer;
     let terminating = false;
@@ -64,44 +77,35 @@ function regenerateLockfile(cwd) {
         }, 5_000);
       }
     };
-    const onInt = () => {
-      abortReason = "Interrupted by SIGINT";
-      exitStatus = 130;
-      stopChild();
-    };
-    const onTerm = () => {
-      abortReason = "Interrupted by SIGTERM";
-      exitStatus = 143;
-      stopChild();
-    };
     const timeoutTimer = setTimeout(() => {
       abortReason = "Lockfile generation timed out after 60000ms";
       stopChild();
     }, 60_000);
-    const cleanupListeners = () => {
+    const cleanup = () => {
       clearTimeout(timeoutTimer);
       if (killTimer !== undefined) {
         clearTimeout(killTimer);
       }
-      process.off("SIGINT", onInt);
-      process.off("SIGTERM", onTerm);
+      control.setStopper(null);
     };
-    process.on("SIGINT", onInt);
-    process.on("SIGTERM", onTerm);
+    control.setStopper(() => {
+      const sig = control.getInterrupted();
+      if (sig !== null && abortReason === undefined) {
+        abortReason = `Interrupted by ${sig}`;
+      }
+      stopChild();
+    });
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
       stderr = `${stderr}${String(chunk)}`.slice(-8000);
     });
     child.once("error", (error) => {
-      cleanupListeners();
+      cleanup();
       reject(error);
     });
     // Wait for close so the temp directory is removed only after npm exits.
     child.once("close", (code, signal) => {
-      cleanupListeners();
-      if (exitStatus !== undefined) {
-        process.exitCode = exitStatus;
-      }
+      cleanup();
       if (abortReason !== undefined) {
         reject(new Error(abortReason));
         return;
@@ -121,6 +125,19 @@ function regenerateLockfile(cwd) {
 
 verifyNpmVersion("package.json");
 const temporary = mkdtempSync(join(tmpdir(), "macuse-lock-check-"));
+/** @type {{ interrupted: NodeJS.Signals | null, stopActiveChild: (() => void) | null }} */
+const signalState = { interrupted: null, stopActiveChild: null };
+const getInterrupted = () => signalState.interrupted;
+/** @param {NodeJS.Signals} signal */
+const onSignal = (signal) => {
+  if (signalState.interrupted === null) {
+    signalState.interrupted = signal;
+    process.exitCode = 128 + constants.signals[signal];
+  }
+  signalState.stopActiveChild?.();
+};
+process.on("SIGINT", onSignal);
+process.on("SIGTERM", onSignal);
 try {
   const project = join(temporary, "macuse");
   mkdirSync(project);
@@ -130,15 +147,26 @@ try {
   if (existsSync(".npmrc")) {
     copyFileSync(".npmrc", join(project, ".npmrc"));
   }
-  await regenerateLockfile(project);
+  await regenerateLockfile(project, {
+    getInterrupted,
+    setStopper: (stopper) => {
+      signalState.stopActiveChild = stopper;
+    },
+  });
+  const interrupted = getInterrupted();
+  if (interrupted !== null) {
+    throw new Error(`Interrupted by ${interrupted}`);
+  }
   if (!readFileSync("package-lock.json").equals(readFileSync(join(project, "package-lock.json")))) {
     throw new Error("package-lock.json is stale; regenerate it with npm install.");
   }
   console.log("package-lock.json matches npm's generated output.");
 } catch (error) {
-  if (process.exitCode !== 130 && process.exitCode !== 143) {
+  if (getInterrupted() === null) {
     throw error;
   }
 } finally {
+  process.off("SIGINT", onSignal);
+  process.off("SIGTERM", onSignal);
   rmSync(temporary, { recursive: true, force: true });
 }
