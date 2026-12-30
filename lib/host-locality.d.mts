@@ -30,7 +30,13 @@ export type TargetCheck<T> =
 
 export type RuntimeTargets = {
   readonly recordResult: (result: Record<string, unknown>, request?: unknown) => void;
-  readonly checkCall: <T>(tool: string, args: T) => TargetCheck<T>;
+  readonly checkCall: {
+    <T>(
+      tool: string,
+      args: T & Record<string, unknown> & { browserId?: string },
+    ): TargetCheck<T & { browserId?: string }>;
+    <T>(tool: string, args: T): TargetCheck<T>;
+  };
 };
 
 export function targetMetadata(

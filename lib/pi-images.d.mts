@@ -1,6 +1,5 @@
-import type { ExtensionContext, MessageEndEvent } from "@earendil-works/pi-coding-agent";
-import type { ModelImageResizeOptions } from "@earendil-works/pi-ai";
-type AgentMessage = MessageEndEvent["message"];
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ModelImageResizeOptions, ToolResultMessage } from "@earendil-works/pi-ai";
 export type HookMessage = {
   readonly role: string;
   readonly toolName?: string | undefined;
@@ -35,5 +34,5 @@ export function macuseImageIndex(): {
     manager: ExtensionContext["sessionManager"],
     messages: readonly HookMessage[],
     resizeOptions?: ModelImageResizeOptions,
-  ) => Map<string, AgentMessage> | Promise<Map<string, AgentMessage>>;
+  ) => Map<string, ToolResultMessage> | Promise<Map<string, ToolResultMessage>>;
 };
