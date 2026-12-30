@@ -5067,20 +5067,28 @@ nodeTest("recording status gives a summary with missing session or count metadat
   }
 });
 
-nodeTest("combined list reports a rejected profile probe as an action failure", async (t) => {
-  await isolatedListHome(t);
-  await chmod(await linkDirectory(true), 0o755);
-  const { session, calls } = fixture({ apps: [] });
-  const result = assertStructured(
-    await session.callTool("macuse_list", { includeBrowserTabs: true }),
-  );
-  assert.equal(calls.length, 1);
-  assert.equal(result.isError, true);
-  assert.deepEqual(result.error, {
-    code: "action_failed",
-    message: "Macuse browser links require a private directory owned by this user.",
-  });
-});
+nodeTest(
+  "a rejected profile probe reports an action failure with or without native inventory",
+  async (t) => {
+    await isolatedListHome(t);
+    await chmod(await linkDirectory(true), 0o755);
+    for (const includeNative of [true, false]) {
+      const { session, calls } = fixture({ apps: [] });
+      const result = assertStructured(
+        await session.callTool("macuse_list", {
+          includeBrowserTabs: true,
+          ...(includeNative ? {} : { includeApps: false, includeWindows: false }),
+        }),
+      );
+      assert.equal(calls.length, includeNative ? 1 : 0);
+      assert.equal(result.isError, true);
+      assert.deepEqual(result.error, {
+        code: "action_failed",
+        message: "Macuse browser links require a private directory owned by this user.",
+      });
+    }
+  },
+);
 
 nodeTest("combined list forwards the programmatic timeout to native inventory", async (t) => {
   await isolatedListHome(t);
