@@ -376,17 +376,17 @@ nodeTest(
     const load = () => import(url);
     const mod = await load().finally(() => hooks.deregister());
     const env = { ...process.env };
-    delete env.MACUSE_HELPER_SIGN_IDENTITY;
+    delete env["MACUSE_HELPER_SIGN_IDENTITY"];
     t.mock.property(process, "platform", "darwin");
     t.mock.property(process, "arch", "arm64");
     t.mock.property(process, "env", env);
     const defaultDir = resolvePath(join(homedir(), "Library", "Application Support", "macuse"));
     for (const raw of ["", "   "]) {
-      env.MACUSE_HELPER_DIR = raw;
+      env["MACUSE_HELPER_DIR"] = raw;
       await mod.ensureHelperBundle();
       assert.equal(seenBaseDirs.at(-1), defaultDir);
     }
-    env.MACUSE_HELPER_DIR = "  /tmp/custom-helper  ";
+    env["MACUSE_HELPER_DIR"] = "  /tmp/custom-helper  ";
     await mod.ensureHelperBundle();
     assert.equal(seenBaseDirs.at(-1), resolvePath("/tmp/custom-helper"));
   },

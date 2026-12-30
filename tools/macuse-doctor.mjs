@@ -3,20 +3,13 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { NativeClient } from "../lib/native-client.mjs";
-import {
-  firstText,
-  markdownTable,
-  runCommand,
-  VERSION,
-  withCleanup,
-  withSignals,
-  writeJsonFile,
-  writeAtomic,
-} from "./macuse-utils.mjs";
+import { runCommand, withCleanup, withSignals } from "../lib/process-signals.mjs";
+import { firstText, markdownTable } from "../lib/text-format.mjs";
+import { VERSION, writeAtomic, writeJsonFile } from "./macuse-utils.mjs";
 
 /** @typedef {{ name: string, status: "pass" | "fail" | "skip", summary: string }} Check */
 
-const sourceIdentity = process.env.MACUSE_HELPER_SIGN_IDENTITY?.trim() ?? "";
+const sourceIdentity = process.env["MACUSE_HELPER_SIGN_IDENTITY"]?.trim() ?? "";
 
 /** @param {unknown} error */
 const errorMessage = (error) => (error instanceof Error ? error.message : String(error));
@@ -44,17 +37,17 @@ async function pingHelper(native, signal) {
     const reply = await native.call("ping", {}, { signal });
     if (
       !isObject(reply) ||
-      reply.pong !== true ||
-      !validPid(reply.pid) ||
-      typeof reply.version !== "string" ||
-      reply.version.length === 0
+      reply["pong"] !== true ||
+      !validPid(reply["pid"]) ||
+      typeof reply["version"] !== "string" ||
+      reply["version"].length === 0
     ) {
       throw new Error("Macuse Helper returned an invalid ping reply.");
     }
     return check(
       "Helper launch and ping",
       true,
-      `Macuse Helper ${reply.version}, PID ${reply.pid} (${native.status().transport ?? "unknown transport"}).`,
+      `Macuse Helper ${reply["version"]}, PID ${reply["pid"]} (${native.status().transport ?? "unknown transport"}).`,
     );
   } catch (error) {
     return check("Helper launch and ping", false, errorMessage(error));
@@ -112,8 +105,8 @@ function automationStatus(status, prompt) {
 
 /** @param {Record<string, unknown>} reply @param {boolean} prompt @returns {Check[]} */
 function automationChecks({ automation, automationError }, prompt) {
-  if (isObject(automationError) && typeof automationError.message === "string") {
-    return [check("Browser Automation", false, automationError.message)];
+  if (isObject(automationError) && typeof automationError["message"] === "string") {
+    return [check("Browser Automation", false, automationError["message"])];
   }
   if (!isUnknownArray(automation)) {
     return [check("Browser Automation", false, "Macuse Helper did not report Automation status.")];
@@ -131,9 +124,9 @@ function automationChecks({ automation, automationError }, prompt) {
     // A browser detected through its scripting dictionary can lack a bundle ID.
     if (
       !isObject(entry) ||
-      (entry.bundleId !== null && typeof entry.bundleId !== "string") ||
-      !validPid(entry.pid) ||
-      typeof entry.status !== "string"
+      (entry["bundleId"] !== null && typeof entry["bundleId"] !== "string") ||
+      !validPid(entry["pid"]) ||
+      typeof entry["status"] !== "string"
     ) {
       return check(
         "Browser Automation",
@@ -164,8 +157,8 @@ async function checkPermissions(native, prompt, checks, signal) {
     );
     if (
       !isObject(reply) ||
-      typeof reply.accessibility !== "boolean" ||
-      typeof reply.screenCapture !== "boolean"
+      typeof reply["accessibility"] !== "boolean" ||
+      typeof reply["screenCapture"] !== "boolean"
     ) {
       throw new Error("Macuse Helper returned an invalid permissions reply.");
     }
@@ -179,17 +172,17 @@ async function checkPermissions(native, prompt, checks, signal) {
     checks.push(
       check(
         "Accessibility permission",
-        reply.accessibility,
-        reply.accessibility ? granted : accessibilityHelp,
+        reply["accessibility"],
+        reply["accessibility"] ? granted : accessibilityHelp,
       ),
       check(
         "Screen Recording permission",
-        reply.screenCapture,
-        reply.screenCapture ? granted : screenHelp,
+        reply["screenCapture"],
+        reply["screenCapture"] ? granted : screenHelp,
       ),
       ...automationChecks(reply, prompt),
     );
-    return reply.accessibility;
+    return reply["accessibility"];
   } catch (error) {
     checks.push(check("Helper permissions", false, errorMessage(error)));
     return false;
@@ -211,12 +204,12 @@ async function checkDiscovery(native, includeWindows, signal) {
     if (!isObject(reply)) {
       throw new Error("Macuse Helper returned an invalid discovery reply.");
     }
-    if (!Array.isArray(reply.displays)) {
+    if (!Array.isArray(reply["displays"])) {
       throw new Error(
         'Invalid "displays" in the Macuse Helper discovery reply: expected an array.',
       );
     }
-    const displays = reply.displays.length;
+    const displays = reply["displays"].length;
     return [
       check("Display discovery", displays > 0, `${countLabel(displays, "display")}.`),
       windowDiscoveryCheck(reply, includeWindows),
@@ -233,7 +226,7 @@ function countLabel(count, noun) {
 
 /** @param {Record<string, unknown>} reply @param {boolean} includeWindows @returns {Check} */
 function windowDiscoveryCheck(reply, includeWindows) {
-  if (Object.hasOwn(reply, "unavailable") && !Array.isArray(reply.unavailable)) {
+  if (Object.hasOwn(reply, "unavailable") && !Array.isArray(reply["unavailable"])) {
     return check(
       "Window discovery",
       false,
@@ -247,15 +240,15 @@ function windowDiscoveryCheck(reply, includeWindows) {
       summary: "Accessibility permission not confirmed.",
     };
   }
-  if (!Array.isArray(reply.windows)) {
+  if (!Array.isArray(reply["windows"])) {
     return check(
       "Window discovery",
       false,
       'Invalid "windows" in the Macuse Helper discovery reply: expected an array.',
     );
   }
-  const count = reply.windows.length;
-  const unavailable = Array.isArray(reply.unavailable) ? reply.unavailable.length : 0;
+  const count = reply["windows"].length;
+  const unavailable = Array.isArray(reply["unavailable"]) ? reply["unavailable"].length : 0;
   const windows = countLabel(count, "window");
   const apps = countLabel(unavailable, "app");
   if (count === 0 && unavailable > 0) {

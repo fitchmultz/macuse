@@ -8,11 +8,12 @@ import { isObject } from "../lib/guards.mjs";
 type SkillsRegistry = Registry<readonly { id: string; text: string }[], unknown>;
 
 function isSkillsRegistry(value: unknown): value is SkillsRegistry {
-  return isObject(value) && value.kind === "registry";
+  return isObject(value) && value["kind"] === "registry";
 }
 
 export function contributeSkills(self: FacetSelf): boolean {
-  const registry: unknown = Reflect.get(promptApi, "PluginSkills");
+  const api: object = promptApi;
+  const registry = "PluginSkills" in api ? api.PluginSkills : undefined;
   if (!isSkillsRegistry(registry)) {
     return false;
   }

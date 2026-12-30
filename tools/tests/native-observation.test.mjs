@@ -1,42 +1,50 @@
 import assert from "node:assert/strict";
+import { readdir } from "node:fs/promises";
 import nodeTest from "node:test";
 import { objcBridgeFlags } from "../../lib/helper-build.mjs";
 import { isObject } from "../../lib/guards.mjs";
 import { observeOptionProperties } from "../../lib/tools.mjs";
 import { repoTestPath, runSwiftTestModes, swiftSuiteTimeoutMs } from "./swift-test-runner.mjs";
 
-const inputs = [
-  "-j",
-  "4",
-  "-D",
-  "MACUSE_OFFLINE_TESTS",
-  "-import-objc-header",
-  repoTestPath("../../native/ApplicationName.h"),
-  repoTestPath("../../native/Protocol.swift"),
-  repoTestPath("../../native/Discovery.swift"),
-  repoTestPath("../../native/Accessibility.swift"),
-  repoTestPath("../../native/RowQuery.swift"),
-  repoTestPath("../../native/RowScope.swift"),
-  repoTestPath("../../native/Rows.swift"),
-  repoTestPath("../../native/LiveActionRef.swift"),
-  repoTestPath("../../native/Drag.swift"),
-  repoTestPath("../../native/BrowserMetadata.swift"),
-  repoTestPath("../../native/BrowserScripting.swift"),
-  repoTestPath("../../native/Observer.swift"),
-  repoTestPath("../../native/FocusTrace.swift"),
-  repoTestPath("../../native/ClipboardWorkspace.swift"),
-  repoTestPath("../../native/Input.swift"),
-  repoTestPath("../../native/TextEditing.swift"),
-  repoTestPath("../../native/WindowLayout.swift"),
-  repoTestPath("../../native/ScreenshotRaster.swift"),
-  repoTestPath("../../native/Shortcut.swift"),
-  repoTestPath("../../native/Screenshot.swift"),
-  repoTestPath("../../native/Wait.swift"),
+const excludedNativeFiles = new Set(["Main.swift", "ActBatch.swift"]);
+
+const testInputs = [
   repoTestPath("./test-helpers.swift"),
-  repoTestPath("./native-observation.swift"),
-  repoTestPath("./set-value.swift"),
-  repoTestPath("./wait-conditions.swift"),
+  repoTestPath("./NativeObservationTests.swift"),
+  repoTestPath("./NativeObservationDiscoveryTests.swift"),
+  repoTestPath("./NativeObservationInputTests.swift"),
+  repoTestPath("./NativeObservationActBrowserTests.swift"),
+  repoTestPath("./NativeObservationActionsTests.swift"),
+  repoTestPath("./NativeObservationWalkTests.swift"),
+  repoTestPath("./SetValueTests.swift"),
+  repoTestPath("./WaitConditionsTests.swift"),
+  repoTestPath("./WaitConditionsLifecycleTests.swift"),
+  repoTestPath("./WaitConditionsMultiPredicateTests.swift"),
 ];
+
+async function collectCompileInputs() {
+  const nativeDir = repoTestPath("../../native");
+  const nativeSources = (await readdir(nativeDir))
+    .filter(
+      (name) =>
+        name.endsWith(".swift") &&
+        !excludedNativeFiles.has(name) &&
+        !name.startsWith("Daemon") &&
+        !name.startsWith("Recorder"),
+    )
+    .sort()
+    .map((name) => repoTestPath(`../../native/${name}`));
+  return [
+    "-j",
+    "8",
+    "-D",
+    "MACUSE_OFFLINE_TESTS",
+    "-import-objc-header",
+    repoTestPath("../../native/ApplicationName.h"),
+    ...nativeSources,
+    ...testInputs,
+  ];
+}
 
 /** @param {string} stdout */
 function checkOutput(stdout) {
@@ -81,8 +89,8 @@ function checkOutput(stdout) {
     "snapshotId",
   ]);
   const expectedAx = expectedAllowed.filter((key) => !nonAxKeys.has(key));
-  assert.deepEqual(swiftKeys.allowed, expectedAllowed);
-  assert.deepEqual(swiftKeys.ax, expectedAx);
+  assert.deepEqual(swiftKeys["allowed"], expectedAllowed);
+  assert.deepEqual(swiftKeys["ax"], expectedAx);
   assert.match(
     stdout,
     /Passed offline walk budgets, truncation reasons, and waitMatch deadline checks/u,
@@ -92,7 +100,7 @@ function checkOutput(stdout) {
   assert.match(stdout, /Passed Dock\/list error resilience and menu capture bounds checks/u);
 }
 
-const compileTimeoutMs = 300_000;
+const compileTimeoutMs = 600_000;
 const runTimeoutMs = 30_000;
 
 nodeTest(
@@ -102,6 +110,7 @@ nodeTest(
     timeout: swiftSuiteTimeoutMs(compileTimeoutMs, runTimeoutMs),
   },
   async (t) => {
+    const inputs = await collectCompileInputs();
     await runSwiftTestModes(t, {
       prefix: "macuse-native-observation-",
       binaryName: "native-observation-test",

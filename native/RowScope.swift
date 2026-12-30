@@ -4,7 +4,8 @@ enum RowScope: String, Sendable {
   case all, selected, visible
 
   init(_ action: Object) throws {
-    guard let name = (action["rowScope"] ?? "all") as? String, let scope = Self(rawValue: name) else {
+    guard let name = (action["rowScope"] ?? "all") as? String, let scope = Self(rawValue: name)
+    else {
       throw RPCError(.invalidArgument, "rowScope must be all, selected, or visible.")
     }
     self = scope

@@ -13,7 +13,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
 import { buildPackage } from "../../scripts/build.mjs";
-import { markdownTable, monitorChild, writeJsonFile } from "../macuse-utils.mjs";
+import { monitorChild } from "../../lib/process-signals.mjs";
+import { markdownTable } from "../../lib/text-format.mjs";
+import { writeJsonFile } from "../macuse-utils.mjs";
 
 const cli = join(import.meta.dirname, "../macuse.mjs");
 

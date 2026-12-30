@@ -48,12 +48,12 @@ function packedFiles() {
   } else if (isRecord(parsed)) {
     entry = Object.values(parsed)[0];
   }
-  assert.ok(isRecord(entry) && Array.isArray(entry.files), "Unexpected npm pack --json output");
+  assert.ok(isRecord(entry) && Array.isArray(entry["files"]), "Unexpected npm pack --json output");
   /** @type {string[]} */
   const files = [];
-  for (const item of entry.files) {
-    if (isRecord(item) && typeof item.path === "string") {
-      files.push(item.path);
+  for (const item of entry["files"]) {
+    if (isRecord(item) && typeof item["path"] === "string") {
+      files.push(item["path"]);
     }
   }
   return files.sort((left, right) => left.localeCompare(right));
@@ -181,11 +181,11 @@ nodeTest(
       assert.equal(schema.required.includes("safetyNote"), false);
       assert.equal(schema.properties[flag]?.type, "boolean");
       assert.equal(schema.properties[flag].const, undefined);
-      assert.equal(schema.properties.safetyNote?.type, "string");
+      assert.equal(schema.properties["safetyNote"]?.type, "string");
     }
     const act = tools.find((spec) => spec.name === "macuse_act");
     assert.ok(act);
-    assert.equal(act.inputSchema.properties.allowFocus?.default, false);
+    assert.equal(act.inputSchema.properties["allowFocus"]?.default, false);
     for (const instruction of [
       "background AX/window events first (default allowFocus: false)",
       "Honor no-focus requests",
@@ -202,7 +202,7 @@ nodeTest(
       assert.ok(act.description.includes(instruction), instruction);
     }
     const list = tools.find((spec) => spec.name === "macuse_list");
-    assert.equal(list?.inputSchema.properties.includeOffSpace?.default, false);
+    assert.equal(list?.inputSchema.properties["includeOffSpace"]?.default, false);
   },
 );
 
@@ -212,11 +212,11 @@ nodeTest("package metadata keeps Pi entrypoints shipped and docs aligned with en
   );
   assert.ok(
     isRecord(pkg) &&
-      isRecord(pkg.engines) &&
-      typeof pkg.engines.node === "string" &&
-      isRecord(pkg.pi),
+      isRecord(pkg["engines"]) &&
+      typeof pkg["engines"]["node"] === "string" &&
+      isRecord(pkg["pi"]),
   );
-  const expectedSupport = documentedNodeSupport(pkg.engines.node);
+  const expectedSupport = documentedNodeSupport(pkg["engines"]["node"]);
   for (const doc of [
     "README.md",
     "docs/reference/local-install.md",
@@ -230,18 +230,18 @@ nodeTest("package metadata keeps Pi entrypoints shipped and docs aligned with en
   }
 
   assert.ok(
-    Array.isArray(pkg.pi.extensions) && pkg.pi.extensions.length > 0,
+    Array.isArray(pkg["pi"]["extensions"]) && pkg["pi"]["extensions"].length > 0,
     "package.json pi.extensions must be a non-empty array",
   );
   assert.ok(
-    Array.isArray(pkg.pi.skills) && pkg.pi.skills.length > 0,
+    Array.isArray(pkg["pi"]["skills"]) && pkg["pi"]["skills"].length > 0,
     "package.json pi.skills must be a non-empty array",
   );
   const shipped = packedFiles();
   const shippedSet = new Set(shipped);
   /** @type {string[]} */
   const paths = [];
-  for (const field of [pkg.pi.extensions, pkg.pi.skills]) {
+  for (const field of [pkg["pi"]["extensions"], pkg["pi"]["skills"]]) {
     for (const entry of field) {
       assert.ok(typeof entry === "string", "Pi entrypoint must be a string");
       paths.push(entry);
@@ -272,21 +272,21 @@ nodeTest(
       JSON.parse(readFileSync(resolve(repoRoot, ".agents/skills.json"), "utf8"))
     );
 
-    assert.ok(isRecord(pkg) && typeof pkg.version === "string");
+    assert.ok(isRecord(pkg) && typeof pkg["version"] === "string");
     assert.ok(isRecord(plugin));
-    assert.equal(plugin.name, "macuse");
-    assert.equal(plugin.version, pkg.version);
-    assert.equal(typeof plugin.logo, "string");
-    assert.ok(existsSync(resolve(repoRoot, String(plugin.logo))));
+    assert.equal(plugin["name"], "macuse");
+    assert.equal(plugin["version"], pkg["version"]);
+    assert.equal(typeof plugin["logo"], "string");
+    assert.ok(existsSync(resolve(repoRoot, String(plugin["logo"]))));
 
-    assert.ok(isRecord(mcpConfig) && isRecord(mcpConfig.mcpServers));
-    assert.deepEqual(mcpConfig.mcpServers.macuse, {
+    assert.ok(isRecord(mcpConfig) && isRecord(mcpConfig["mcpServers"]));
+    assert.deepEqual(mcpConfig["mcpServers"]["macuse"], {
       command: "node",
       args: ["${PLUGIN_ROOT}/tools/macuse-mcp.mjs"],
     });
 
-    assert.ok(isRecord(skillsConfig) && Array.isArray(skillsConfig.entries));
-    assert.deepEqual(skillsConfig.entries, [{ path: "skills" }]);
+    assert.ok(isRecord(skillsConfig) && Array.isArray(skillsConfig["entries"]));
+    assert.deepEqual(skillsConfig["entries"], [{ path: "skills" }]);
     assert.ok(existsSync(resolve(repoRoot, "skills/macuse/SKILL.md")));
   },
 );
@@ -313,11 +313,13 @@ nodeTest("macuse-config supports antigravity and merges into existing mcp_config
     });
     const parsed = /** @type {unknown} */ (JSON.parse(stdout));
     assert.ok(
-      isRecord(parsed) && isRecord(parsed.mcpServers) && isRecord(parsed.mcpServers.macuse),
+      isRecord(parsed) &&
+        isRecord(parsed["mcpServers"]) &&
+        isRecord(parsed["mcpServers"]["macuse"]),
     );
-    assert.equal(parsed.mcpServers.macuse.command, process.execPath);
+    assert.equal(parsed["mcpServers"]["macuse"]["command"], process.execPath);
     if (client === "claude-code") {
-      assert.equal(parsed.mcpServers.macuse.type, "stdio");
+      assert.equal(parsed["mcpServers"]["macuse"]["type"], "stdio");
     }
   }
   const codexStdout = execFileSync(process.execPath, [configBin, "codex"], {
@@ -348,14 +350,14 @@ nodeTest("macuse-config supports antigravity and merges into existing mcp_config
       encoding: "utf8",
     });
     const merged = /** @type {unknown} */ (JSON.parse(readFileSync(outPath, "utf8")));
-    assert.ok(isRecord(merged) && isRecord(merged.mcpServers));
-    assert.equal(merged.extraKey, true);
-    assert.deepEqual(merged.mcpServers.existing, {
+    assert.ok(isRecord(merged) && isRecord(merged["mcpServers"]));
+    assert.equal(merged["extraKey"], true);
+    assert.deepEqual(merged["mcpServers"]["existing"], {
       command: "npx",
       args: ["-y", "existing-mcp"],
     });
-    assert.ok(isRecord(merged.mcpServers.macuse));
-    assert.equal(merged.mcpServers.macuse.command, process.execPath);
+    assert.ok(isRecord(merged["mcpServers"]["macuse"]));
+    assert.equal(merged["mcpServers"]["macuse"]["command"], process.execPath);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -452,28 +454,28 @@ nodeTest(
     );
     assert.ok(
       isRecord(pkg) &&
-        typeof pkg.version === "string" &&
-        typeof pkg.description === "string" &&
-        isRecord(pkg.exports) &&
-        isRecord(pkg.chord) &&
-        Array.isArray(pkg.keywords) &&
-        isRecord(pkg.dependencies) &&
-        isRecord(pkg.devDependencies) &&
-        isRecord(pkg.peerDependencies) &&
-        isRecord(pkg.peerDependenciesMeta),
+        typeof pkg["version"] === "string" &&
+        typeof pkg["description"] === "string" &&
+        isRecord(pkg["exports"]) &&
+        isRecord(pkg["chord"]) &&
+        Array.isArray(pkg["keywords"]) &&
+        isRecord(pkg["dependencies"]) &&
+        isRecord(pkg["devDependencies"]) &&
+        isRecord(pkg["peerDependencies"]) &&
+        isRecord(pkg["peerDependenciesMeta"]),
     );
 
-    const durableExport = pkg.exports["./durable"];
+    const durableExport = pkg["exports"]["./durable"];
     assert.ok(
       isRecord(durableExport) &&
-        typeof durableExport.types === "string" &&
-        typeof durableExport.import === "string",
+        typeof durableExport["types"] === "string" &&
+        typeof durableExport["import"] === "string",
       'package.json exports["./durable"] must declare string types and import targets',
     );
 
     const shipped = packedFiles();
     const shippedSet = new Set(shipped);
-    for (const target of [durableExport.types, durableExport.import]) {
+    for (const target of [durableExport["types"], durableExport["import"]]) {
       assert.ok(
         existsSync(resolve(repoRoot, target)),
         `Missing ./durable export target: ${target}`,
@@ -486,27 +488,32 @@ nodeTest(
     }
 
     assert.ok(
-      Array.isArray(pkg.chord.plugins) && pkg.chord.plugins.includes("roam"),
+      Array.isArray(pkg["chord"]["plugins"]) && pkg["chord"]["plugins"].includes("roam"),
       'package.json chord.plugins must include "roam"',
     );
     assert.ok(
-      pkg.keywords.includes("pi-roam-plugin"),
+      pkg["keywords"].includes("pi-roam-plugin"),
       'package.json keywords must include "pi-roam-plugin"',
     );
 
     for (const peer of ["@earendil-works/pi-durable", "@earendil-works/pi-roam"]) {
-      assert.equal(pkg.peerDependencies[peer], "*", `${peer} must accept the host version`);
-      const meta = pkg.peerDependenciesMeta[peer];
+      assert.equal(pkg["peerDependencies"][peer], "*", `${peer} must accept the host version`);
+      /** @type {unknown} */
+      const meta = pkg["peerDependenciesMeta"][peer];
       assert.ok(
-        isRecord(meta) && meta.optional === true,
+        isRecord(meta) && meta["optional"] === true,
         `package.json peerDependenciesMeta[${peer}].optional must be true`,
       );
       assert.equal(
-        Object.hasOwn(pkg.dependencies, peer),
+        Object.hasOwn(pkg["dependencies"], peer),
         false,
         `${peer} must not be in dependencies`,
       );
-      assert.equal(pkg.devDependencies[peer], "1.12.0", `${peer} must be pinned for type checking`);
+      assert.equal(
+        pkg["devDependencies"][peer],
+        "1.12.0",
+        `${peer} must be pinned for type checking`,
+      );
     }
 
     const roamManifestPath = resolve(repoRoot, "roam/plugin.json");
@@ -523,10 +530,10 @@ nodeTest(
       JSON.parse(readFileSync(roamManifestPath, "utf8"))
     );
     assert.ok(isRecord(roamManifest));
-    assert.equal(roamManifest.name, "fitchmultz.macuse");
-    assert.equal(roamManifest.version, pkg.version);
-    assert.equal(roamManifest.description, pkg.description);
-    assert.equal(roamManifest.default, "on");
+    assert.equal(roamManifest["name"], "fitchmultz.macuse");
+    assert.equal(roamManifest["version"], pkg["version"]);
+    assert.equal(roamManifest["description"], pkg["description"]);
+    assert.equal(roamManifest["default"], "on");
 
     const roamPluginTs = readFileSync(resolve(repoRoot, "roam/plugin.ts"), "utf8");
     assert.match(

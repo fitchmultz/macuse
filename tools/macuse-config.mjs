@@ -22,14 +22,8 @@ import {
   modify,
   parseTree,
 } from "jsonc-parser";
-import {
-  ensureDir,
-  REPO_ROOT,
-  VERSION,
-  withCleanup,
-  withSignals,
-  writeAtomic,
-} from "./macuse-utils.mjs";
+import { withCleanup, withSignals } from "../lib/process-signals.mjs";
+import { ensureDir, REPO_ROOT, VERSION, writeAtomic } from "./macuse-utils.mjs";
 
 const supportedClients = new Set([
   "antigravity",

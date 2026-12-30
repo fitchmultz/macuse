@@ -37,7 +37,7 @@ nodeTest("launch and open resolve only path-shaped applications, leaving argv in
     { type: "open_file", path: "local.txt", application: "Tools/Editor.app" },
     { type: "open_file", path: "/file", application: "~/Applications/Editor.app" },
   ];
-  assert.deepEqual(validatedInput("macuse_act", { actions }, "/project/src").actions, [
+  assert.deepEqual(validatedInput("macuse_act", { actions }, "/project/src")["actions"], [
     { ...actions[0], app: "/project/src/build/Test.app" },
     actions[1],
     { ...actions[2], application: "/project/Browser.app" },
@@ -73,7 +73,7 @@ nodeTest("published and session schemas agree on page controls, modifiers and up
       const input = { ...route, action };
       const { valid, errorMessage } = validate(input);
       assert.ok(valid, errorMessage);
-      assert.deepEqual(validatedInput("macuse_act", input).actions, [action]);
+      assert.deepEqual(validatedInput("macuse_act", input)["actions"], [action]);
       assert.equal(requestAccess("act", input), "exclusive");
     }
   }
@@ -123,11 +123,11 @@ function trackServerSockets(server) {
 
 /** @param {import("node:test").TestContext} t @param {Record<string,unknown>} [capabilities] */
 async function linkedSession(t, capabilities = { pageEvalAvailable: false }) {
-  const previous = process.env.HOME;
+  const previous = process.env["HOME"];
   const cwd = await mkdtemp("/tmp/macuse-page-");
   /** @type {Array<() => unknown>} */
   const cleanups = [];
-  process.env.HOME = cwd;
+  process.env["HOME"] = cwd;
   t.after(async () => {
     /** @type {unknown[]} */
     const errors = [];
@@ -141,9 +141,9 @@ async function linkedSession(t, capabilities = { pageEvalAvailable: false }) {
       }
     } finally {
       if (previous === undefined) {
-        delete process.env.HOME;
+        delete process.env["HOME"];
       } else {
-        process.env.HOME = previous;
+        process.env["HOME"] = previous;
       }
       await rm(cwd, { recursive: true, force: true });
     }
@@ -161,20 +161,20 @@ async function linkedSession(t, capabilities = { pageEvalAvailable: false }) {
     readFrames(socket, fromBrowser, (id, { step, tabId: requested }) => {
       assert.ok(isObject(step));
       steps.push(step);
-      if (step.type === "page_tabs") {
+      if (step["type"] === "page_tabs") {
         assert.equal(requested, undefined);
       }
       const body = Buffer.from(
         JSON.stringify({
           id,
-          ...(step.type === "page_tabs"
+          ...(step["type"] === "page_tabs"
             ? { browser: "Chrome", tabs: [], ...capabilities }
             : {
                 tabId,
                 dispatched: true,
                 verified: true,
-                ...(step.type === "page_wait" ? { matched: true } : {}),
-                ...(step.type === "page_eval" ? { result: 42 } : {}),
+                ...(step["type"] === "page_wait" ? { matched: true } : {}),
+                ...(step["type"] === "page_eval" ? { result: 42 } : {}),
               }),
         }),
       );
@@ -275,14 +275,14 @@ nodeTest("one file input can receive multiple files totaling more than 25 MiB", 
   const result = await session.callTool("macuse_act", { tabId, action: { ...upload, paths } });
   assert.equal(result.isError, false, result.structuredContent.error?.message);
   assert.equal(steps.length, 2);
-  const files = steps[1]?.files;
+  const files = steps[1]?.["files"];
   assert.ok(Array.isArray(files));
   assert.equal(files.length, paths.length);
   for (const [index, file] of files.entries()) {
-    assert.ok(isObject(file) && typeof file.base64 === "string");
-    assert.equal(file.name, paths[index]);
-    assert.equal(file.base64.length, 4 * Math.ceil(size / 3));
-    assert.equal(file.base64.slice(0, 4), index === 0 ? "YQAA" : "YgAA");
+    assert.ok(isObject(file) && typeof file["base64"] === "string");
+    assert.equal(file["name"], paths[index]);
+    assert.equal(file["base64"].length, 4 * Math.ceil(size / 3));
+    assert.equal(file["base64"].slice(0, 4), index === 0 ? "YQAA" : "YgAA");
   }
 });
 
@@ -319,7 +319,7 @@ nodeTest(
       actions: [open, { type: "page_fill", target, value: "é".repeat(524_288) }],
     });
     assert.equal(result.outcome, "not_dispatched");
-    assert.equal(result.error?.code, "unsupported_action");
+    assert.equal(result.error?.["code"], "unsupported_action");
     assert.match(result.error.message, /1 MiB/u);
     assert.deepEqual(steps, [probe]);
   },
@@ -344,11 +344,13 @@ nodeTest(
     assert.equal(steps.length, 5);
     for (const step of steps) {
       assert.ok(
-        typeof step.timeoutMs === "number" && step.timeoutMs > 0 && step.timeoutMs <= 28_800,
+        typeof step["timeoutMs"] === "number" &&
+          step["timeoutMs"] > 0 &&
+          step["timeoutMs"] <= 28_800,
       );
     }
     const wait = steps.at(-1);
-    assert.ok(typeof wait?.timeoutMs === "number" && wait.timeoutMs <= 850);
+    assert.ok(typeof wait?.["timeoutMs"] === "number" && wait["timeoutMs"] <= 850);
   },
 );
 
@@ -378,9 +380,11 @@ nodeTest("long list, batch and nested page deadlines survive linked dispatch", a
     ["page_tabs", "page_tabs", "page_open", "page_wait", "page_eval"],
   );
   for (const step of steps.slice(2)) {
-    const budget = step.type === "page_wait" ? wait.timeoutMs : timeoutMs;
+    const budget = step["type"] === "page_wait" ? wait.timeoutMs : timeoutMs;
     assert.ok(
-      typeof step.timeoutMs === "number" && step.timeoutMs > budget / 2 && step.timeoutMs < budget,
+      typeof step["timeoutMs"] === "number" &&
+        step["timeoutMs"] > budget / 2 &&
+        step["timeoutMs"] < budget,
     );
   }
 });
@@ -394,13 +398,13 @@ nodeTest("more navigation time never shortens the linked worker's deadline", asy
     const result = await session.callTool("macuse_act", { action: open, timeoutMs });
     assert.equal(result.isError, false, result.structuredContent.error?.message);
     const step = steps.at(-1);
-    assert.ok(step?.type === "page_open" && typeof step.timeoutMs === "number");
+    assert.ok(step?.["type"] === "page_open" && typeof step["timeoutMs"] === "number");
     assert.ok(
-      step.timeoutMs >= previous,
-      `${timeoutMs} ms reduced ${previous} to ${step.timeoutMs}`,
+      step["timeoutMs"] >= previous,
+      `${timeoutMs} ms reduced ${previous} to ${step["timeoutMs"]}`,
     );
-    assert.ok(step.timeoutMs > timeoutMs / 2 && step.timeoutMs < timeoutMs);
-    previous = step.timeoutMs;
+    assert.ok(step["timeoutMs"] > timeoutMs / 2 && step["timeoutMs"] < timeoutMs);
+    previous = step["timeoutMs"];
   }
 });
 
@@ -467,7 +471,7 @@ nodeTest(
       includeWindows: false,
       includeApps: false,
     });
-    assert.deepEqual(inventory.structuredContent.browsers, [
+    assert.deepEqual(inventory.structuredContent["browsers"], [
       {
         ...capabilities,
         versionSkew: true,
@@ -496,7 +500,7 @@ nodeTest(
     const store = await session.callTool("macuse_act", { browserId, tabId, action: evaluate });
     assert.match(store.structuredContent.error?.message ?? "", /Store.*unpacked/u);
     capabilities.supportedActions = [];
-    assert.equal((await pressKey()).error?.code, "unsupported_action");
+    assert.equal((await pressKey()).error?.["code"], "unsupported_action");
     assert.deepEqual(
       steps.map(({ type }) => type),
       [
@@ -560,9 +564,9 @@ nodeTest("only a valid live version and a known channel establish skew", async (
       ],
     });
   }
-  capabilities.extensionVersion = storeVersion;
+  capabilities["extensionVersion"] = storeVersion;
   const missing = await session.callTool("macuse_act", { tabId, action: scroll });
-  assert.equal(missing.structuredContent.error?.code, "unsupported_action");
+  assert.equal(missing.structuredContent.error?.["code"], "unsupported_action");
   assert.doesNotMatch(
     missing.structuredContent.error.message,
     /mismatch|outdated|expected|older/iu,

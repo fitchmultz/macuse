@@ -120,7 +120,7 @@ function removeSocket() {
   try {
     unlinkSync(socketPath);
   } catch (error) {
-    if (!isObject(error) || error.code !== "ENOENT") {
+    if (!isObject(error) || error["code"] !== "ENOENT") {
       throw error;
     }
   }
@@ -208,7 +208,7 @@ const server = createServer((socket) => {
       requestId !== undefined ||
       pending.has(id) ||
       !isObject(step) ||
-      typeof step.type !== "string" ||
+      typeof step["type"] !== "string" ||
       (tabId !== undefined && typeof tabId !== "string")
     ) {
       socket.destroy();
@@ -219,7 +219,7 @@ const server = createServer((socket) => {
     }
     requestId = id;
     if (writePayload(body, id, socket)) {
-      pending.set(id, { socket, inventory: step.type === "page_tabs" });
+      pending.set(id, { socket, inventory: step["type"] === "page_tabs" });
     }
   });
 });
@@ -248,8 +248,8 @@ readFrames(
       if (
         inventory &&
         installation !== undefined &&
-        installation !== message.installation &&
-        Array.isArray(message.tabs)
+        installation !== message["installation"] &&
+        Array.isArray(message["tabs"])
       ) {
         const rewritten = Buffer.from(JSON.stringify({ ...message, installation }));
         if (rewritten.length > fromBrowser) {

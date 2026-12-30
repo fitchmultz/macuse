@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { isObject } from "../lib/guards.mjs";
 import { MacuseSession as Session } from "../lib/macuse-session.mjs";
-import { validationSession, withCleanup, withSignals } from "./macuse-utils.mjs";
+import { withCleanup, withSignals } from "../lib/process-signals.mjs";
+import { validationSession } from "./macuse-utils.mjs";
 /** @typedef {ReturnType<typeof validationSession>} MacuseSession */
 import { NativeClient } from "../lib/native-client.mjs";
 import {
@@ -26,27 +27,27 @@ import { validateRichTextAndOutline, validateRowQueries } from "./validate-rich-
 /** @param {MacuseSession} session @param {Fixture} fixture */
 async function discover(session, fixture) {
   const listing = await checked(session, "macuse_list", { pid: fixture.pid });
-  const windows = records(listing.windows);
-  const windowA = windows.find((w) => w.title === fixture.windowA.title);
-  const windowB = windows.find((w) => w.title === fixture.windowB.title);
+  const windows = records(listing["windows"]);
+  const windowA = windows.find((w) => w["title"] === fixture.windowA.title);
+  const windowB = windows.find((w) => w["title"] === fixture.windowB.title);
   assert.ok(
-    windowA?.isFocused === true && windowA.isFrontmostApp === true,
+    windowA?.["isFocused"] === true && windowA["isFrontmostApp"] === true,
     "Fixture Window A must be key in the frontmost app",
   );
   assert.ok(
-    windowB?.isFocused === false && typeof windowB.windowId === "number",
+    windowB?.["isFocused"] === false && typeof windowB["windowId"] === "number",
     "Fixture Window B must be a distinct non-key window",
   );
-  assert.notEqual(windowA.windowId, windowB.windowId);
-  const target = { pid: fixture.pid, windowId: windowB.windowId };
+  assert.notEqual(windowA["windowId"], windowB["windowId"]);
+  const target = { pid: fixture.pid, windowId: windowB["windowId"] };
   const observe = () => checked(session, "macuse_observe", target);
   const snapshot = await observe();
-  assert.ok(isObject(snapshot.window));
-  assert.equal(snapshot.window.windowId, target.windowId);
-  assert.equal(typeof snapshot.snapshotId, "string");
+  assert.ok(isObject(snapshot["window"]));
+  assert.equal(snapshot["window"]["windowId"], target.windowId);
+  assert.equal(typeof snapshot["snapshotId"], "string");
   /** @param {string} id */
   const ref = (id) => {
-    const value = records(snapshot.elements).find((el) => el.identifier === id)?.ref;
+    const value = records(snapshot["elements"]).find((el) => el["identifier"] === id)?.["ref"];
     assert.equal(typeof value, "string", id);
     return value;
   };
@@ -54,11 +55,17 @@ async function discover(session, fixture) {
   const act = (action) =>
     session.callTool("macuse_act", {
       ...target,
-      snapshotId: snapshot.snapshotId,
+      snapshotId: snapshot["snapshotId"],
       allowFocus: false,
       action,
     });
-  return { target, windowA: { pid: fixture.pid, windowId: windowA.windowId }, observe, ref, act };
+  return {
+    target,
+    windowA: { pid: fixture.pid, windowId: windowA["windowId"] },
+    observe,
+    ref,
+    act,
+  };
 }
 /** @typedef {Awaited<ReturnType<typeof discover>>} Pinned */
 /** @param {Pinned} pinned @param {Fixture} fixture */
@@ -75,15 +82,15 @@ async function backgroundActions(pinned, fixture) {
     const result = await pinned.act(action);
     const meta = result.details.macuse;
     assert.equal(result.isError, false, JSON.stringify(meta));
-    const step = records(meta.steps)[0];
-    assert.equal(step?.focusChanged, false, action.type);
-    assert.equal(step.dispatched, true, action.type);
+    const step = records(meta["steps"])[0];
+    assert.equal(step?.["focusChanged"], false, action.type);
+    assert.equal(step["dispatched"], true, action.type);
     if (action.type === "click") {
-      assert.equal(step.delivery, "background");
-      assert.equal(step.method, "AXPress");
-      assert.equal(step.verified, false);
+      assert.equal(step["delivery"], "background");
+      assert.equal(step["method"], "AXPress");
+      assert.equal(step["verified"], false);
     }
-    assert.equal(meta.dispatched, true, action.type);
+    assert.equal(meta["dispatched"], true, action.type);
     assert.equal((await fixture.readState()).windowA.isKey, true);
   }
   const state = await waitState(
@@ -91,9 +98,9 @@ async function backgroundActions(pinned, fixture) {
     (s) => s.windowB.pressCount === 2 && s.windowB.scrollOffset > 0,
   );
   assert.equal(state.windowA.userInputValue, "");
-  const elements = records((await pinned.observe()).elements);
-  assert.equal(elements.find((el) => el.identifier === "agent-input")?.value, marker);
-  const notes = elements.find((el) => el.identifier === "agent-notes")?.value;
+  const elements = records((await pinned.observe())["elements"]);
+  assert.equal(elements.find((el) => el["identifier"] === "agent-input")?.["value"], marker);
+  const notes = elements.find((el) => el["identifier"] === "agent-notes")?.["value"];
   assert.ok(
     typeof notes === "string" && notes.includes(marker),
     "Selected text must reach Window B",
@@ -111,24 +118,24 @@ async function titleTargets(session, pinned, fixture) {
       windowTitle: title.slice(0, title.lastIndexOf(" ")),
       windowTitleMatchMode: "prefix",
     });
-    assert.ok(isObject(snapshot.window));
-    expectSame(snapshot.window.windowId, id);
+    assert.ok(isObject(snapshot["window"]));
+    expectSame(snapshot["window"]["windowId"], id);
     const result = await checked(session, "macuse_act", {
       pid: fixture.pid,
       windowTitle: title,
       allowFocus: false,
       action: { type: "set_value", ref: field, value },
     });
-    const step = records(result.steps)[0];
-    assert.equal(step?.verified, true);
-    assert.equal(step.focusChanged, false);
+    const step = records(result["steps"])[0];
+    assert.equal(step?.["verified"], true);
+    assert.equal(step["focusChanged"], false);
     const wait = await checked(session, "macuse_wait", {
       pid: fixture.pid,
       windowTitle: title.slice(fixture.titlePrefix.length + 1),
       windowTitleMatchMode: "contains",
       condition: { kind: "element_value", ...field, value },
     });
-    assert.equal(wait.matched, true);
+    assert.equal(wait["matched"], true);
     const state = await fixture.readState();
     assert.equal(state.windowA.isKey, true);
     assert.equal(state.windowB.isKey, false);
@@ -153,16 +160,16 @@ async function orderedActions(session, { target }, fixture) {
   const input = { ...target, allowFocus: false };
   /** @param {Awaited<ReturnType<typeof checked>>} batch @param {string[]} types @param {string} value */
   const checkBatch = async (batch, types, value) => {
-    assert.equal(batch.dispatched, true);
-    assert.equal(batch.focusChanged, false);
-    const steps = records(batch.steps);
+    assert.equal(batch["dispatched"], true);
+    assert.equal(batch["focusChanged"], false);
+    const steps = records(batch["steps"]);
     assert.deepEqual(
-      steps.map((step) => step.type),
+      steps.map((step) => step["type"]),
       types,
     );
     for (const step of steps) {
-      assert.equal(step.dispatched, step.type === "set_value");
-      assert.equal(step.focusChanged, false);
+      assert.equal(step["dispatched"], step["type"] === "set_value");
+      assert.equal(step["focusChanged"], false);
     }
     const after = await fixture.readState();
     expectSame(after.windowB.agentInputValue, value);
@@ -178,10 +185,10 @@ async function orderedActions(session, { target }, fixture) {
       { type: "read_text", ref: field },
     ],
   });
-  assert.equal(success.completedCount, 3);
+  assert.equal(success["completedCount"], 3);
   const steps = await checkBatch(success, ["set_value", "wait", "read_text"], marker);
-  assert.equal(steps[1]?.matched, true);
-  assert.equal(steps[2]?.text, marker);
+  assert.equal(steps[1]?.["matched"], true);
+  assert.equal(steps[2]?.["text"], marker);
 
   // Restoring the original value makes the same predicate miss. The sentinel must never run.
   const result = await session.callTool("macuse_act", {
@@ -193,12 +200,12 @@ async function orderedActions(session, { target }, fixture) {
     ],
   });
   const failure = result.details.macuse;
-  assert.ok(result.isError && isObject(failure.error), JSON.stringify(failure));
-  assert.equal(failure.error.code, "verification_failed");
-  assert.equal(failure.completedCount, 1);
+  assert.ok(result.isError && isObject(failure["error"]), JSON.stringify(failure));
+  assert.equal(failure["error"]["code"], "verification_failed");
+  assert.equal(failure["completedCount"], 1);
   const stopped = await checkBatch(failure, ["set_value", "wait"], original);
-  assert.equal(stopped[1]?.matched, false);
-  assert.equal(stopped[1].timedOut, true);
+  assert.equal(stopped[1]?.["matched"], false);
+  assert.equal(stopped[1]["timedOut"], true);
 }
 /** @param {MacuseSession} session @param {Pinned} pinned @param {Fixture} fixture */
 async function inactiveTab(session, pinned, fixture) {
@@ -220,9 +227,9 @@ async function inactiveTab(session, pinned, fixture) {
     condition: { kind: "window_title", text: fixture.windowB.title, matchMode: "exact" },
     includeAx: false,
   });
-  assert.equal(waited.matched, true);
-  assert.ok(isObject(waited.observation) && isObject(waited.observation.window));
-  assert.equal(waited.observation.window.windowId, pinned.target.windowId);
+  assert.equal(waited["matched"], true);
+  assert.ok(isObject(waited["observation"]) && isObject(waited["observation"]["window"]));
+  assert.equal(waited["observation"]["window"]["windowId"], pinned.target.windowId);
   // Repeat the write/wait/read and stop-on-miss checks with B's original window ID.
   await orderedActions(session, pinned, fixture);
   expectDeepEqual((await fixture.readState()).windowA, grouped.windowA);
@@ -237,12 +244,12 @@ async function observationDiffValidation(session, { target, windowA }) {
   const observe = (/** @type {Record<string, unknown>} */ params) =>
     checked(session, "macuse_observe", { ...target, ...params });
   const limited = await observe({ maxElements: 1 });
-  const limitedDiff = await observe({ maxElements: 1, diffFromSnapshotId: limited.snapshotId });
-  assert.equal(diffOf(limitedDiff).baselineTruncated, true);
-  assert.equal(limitedDiff.truncated, true);
+  const limitedDiff = await observe({ maxElements: 1, diffFromSnapshotId: limited["snapshotId"] });
+  assert.equal(diffOf(limitedDiff)["baselineTruncated"], true);
+  assert.equal(limitedDiff["truncated"], true);
   const { snapshotId } = await observe({ scope: "menubar" });
   const menu = await observe({ scope: "menubar", diffFromSnapshotId: snapshotId });
-  expectSame(diffOf(menu).fromSnapshotId, snapshotId);
+  expectSame(diffOf(menu)["fromSnapshotId"], snapshotId);
   for (const [input, code] of /** @type {const} */ ([
     [{ diffFromSnapshotId: "missing" }, "stale_snapshot"],
     [{ diffFromSnapshotId: snapshotId }, "target_changed"],
@@ -252,7 +259,7 @@ async function observationDiffValidation(session, { target, windowA }) {
     const result = await session.callTool("macuse_observe", { ...target, ...input });
     const { error } = result.details.macuse;
     assert.ok(result.isError && isObject(error));
-    assert.equal(error.code, code);
+    assert.equal(error["code"], code);
   }
 }
 /**
@@ -261,16 +268,16 @@ async function observationDiffValidation(session, { target, windowA }) {
  * @param {{beforeRef: unknown, before: string, after: string}} expected
  */
 function changedValue(observation, identifier, { beforeRef, before, after }) {
-  const change = records(diffOf(observation).changed).find(
-    ({ element }) => isObject(element) && element.identifier === identifier,
+  const change = records(diffOf(observation)["changed"]).find(
+    ({ element }) => isObject(element) && element["identifier"] === identifier,
   );
-  assert.ok(change && isObject(change.element) && isObject(change.changes));
-  expectSame(change.beforeRef, beforeRef);
-  assert.equal(change.element.value, after);
-  assert.deepEqual(change.changes.value, { before, after });
-  assert.equal(change.changes.ref, undefined);
-  assert.equal(typeof change.element.ref, "string");
-  return change.element.ref;
+  assert.ok(change && isObject(change["element"]) && isObject(change["changes"]));
+  expectSame(change["beforeRef"], beforeRef);
+  assert.equal(change["element"]["value"], after);
+  assert.deepEqual(change["changes"]["value"], { before, after });
+  assert.equal(change["changes"]["ref"], undefined);
+  assert.equal(typeof change["element"]["ref"], "string");
+  return change["element"]["ref"];
 }
 /**
  * @param {Pinned["target"]} target
@@ -305,9 +312,9 @@ async function waitForFieldChange(target, { identifier, value, signal }, change)
         throw new Error("Fixture wait failed", { cause: read.reason });
       }
       const wait = read.value;
-      assert.equal(wait.matched, true);
+      assert.equal(wait["matched"], true);
       assert.ok(
-        typeof wait.elapsedMs === "number" && wait.elapsedMs < 5000,
+        typeof wait["elapsedMs"] === "number" && wait["elapsedMs"] < 5000,
         "Notification must beat the fallback poll",
       );
     },
@@ -324,16 +331,16 @@ async function observationDiffs(session, pinned, fixture) {
   const observe = (params = {}) =>
     checked(session, "macuse_observe", { ...pinned.target, ...params });
   const full = await observe();
-  const field = records(full.elements).find((element) => element.identifier === identifier);
-  assert.ok(field && typeof field.ref === "string");
-  assert.equal(field.value, original);
-  const subtree = await observe({ snapshotId: full.snapshotId, rootRef: field.ref });
+  const field = records(full["elements"]).find((element) => element["identifier"] === identifier);
+  assert.ok(field && typeof field["ref"] === "string");
+  assert.equal(field["value"], original);
+  const subtree = await observe({ snapshotId: full["snapshotId"], rootRef: field["ref"] });
   const filtered = await observe({ query: identifier });
-  const renumbered = records(filtered.elements).find(
-    (element) => element.identifier === identifier,
+  const renumbered = records(filtered["elements"]).find(
+    (element) => element["identifier"] === identifier,
   );
-  assert.ok(renumbered && typeof renumbered.ref === "string");
-  assert.notEqual(renumbered.ref, field.ref);
+  assert.ok(renumbered && typeof renumbered["ref"] === "string");
+  assert.notEqual(renumbered["ref"], field["ref"]);
   const filteredOut = await observe({ query: marker });
 
   /** @param {unknown} snapshotId @param {unknown} ref @param {string} value */
@@ -345,10 +352,13 @@ async function observationDiffs(session, pinned, fixture) {
       observeAfter: true,
       settleMs: 80,
     });
-    assert.ok(isObject(result.settle) && typeof result.settle.elapsedMs === "number");
-    assert.ok(result.settle.elapsedMs >= 80);
-    assert.ok(result.settle.reason === "quiet" || result.settle.reason === "deadline");
-    assert.equal(records(result.elements).find((el) => el.identifier === identifier)?.value, value);
+    assert.ok(isObject(result["settle"]) && typeof result["settle"]["elapsedMs"] === "number");
+    assert.ok(result["settle"]["elapsedMs"] >= 80);
+    assert.ok(result["settle"]["reason"] === "quiet" || result["settle"]["reason"] === "deadline");
+    assert.equal(
+      records(result["elements"]).find((el) => el["identifier"] === identifier)?.["value"],
+      value,
+    );
     await waitState(fixture, (state) => state.windowB.agentInputValue === value);
   };
   await withCleanup(
@@ -356,48 +366,53 @@ async function observationDiffs(session, pinned, fixture) {
       await waitForFieldChange(
         pinned.target,
         { identifier, value: marker, signal: session.signal },
-        () => setValue(full.snapshotId, field.ref, marker),
+        () => setValue(full["snapshotId"], field["ref"], marker),
       );
       const delta = await observe({
-        diffFromSnapshotId: full.snapshotId,
+        diffFromSnapshotId: full["snapshotId"],
         compact: true,
         interactiveOnly: false,
         includeBounds: false,
         maxDepth: 24,
         maxElements: 600,
       });
-      assert.notEqual(delta.snapshotId, full.snapshotId);
-      assert.ok(isObject(delta.window) && delta.window.windowId === pinned.target.windowId);
-      assert.equal(delta.elements, undefined);
-      expectSame(diffOf(delta).fromSnapshotId, full.snapshotId);
-      assert.deepEqual([diffOf(delta).baselineTruncated, delta.truncated], [false, false]);
+      assert.notEqual(delta["snapshotId"], full["snapshotId"]);
+      assert.ok(
+        isObject(delta["window"]) && delta["window"]["windowId"] === pinned.target.windowId,
+      );
+      assert.equal(delta["elements"], undefined);
+      expectSame(diffOf(delta)["fromSnapshotId"], full["snapshotId"]);
+      assert.deepEqual([diffOf(delta)["baselineTruncated"], delta["truncated"]], [false, false]);
       const values = { before: original, after: marker };
-      const newRef = changedValue(delta, identifier, { ...values, beforeRef: field.ref });
+      const newRef = changedValue(delta, identifier, { ...values, beforeRef: field["ref"] });
 
       const scoped = await observe({
-        diffFromSnapshotId: subtree.snapshotId,
-        snapshotId: filtered.snapshotId,
-        rootRef: renumbered.ref,
+        diffFromSnapshotId: subtree["snapshotId"],
+        snapshotId: filtered["snapshotId"],
+        rootRef: renumbered["ref"],
       });
       changedValue(scoped, identifier, { ...values, beforeRef: "e1" });
-      const entered = await observe({ diffFromSnapshotId: filteredOut.snapshotId, query: marker });
-      const added = records(diffOf(entered).added).find(
-        (element) => element.identifier === identifier,
+      const entered = await observe({
+        diffFromSnapshotId: filteredOut["snapshotId"],
+        query: marker,
+      });
+      const added = records(diffOf(entered)["added"]).find(
+        (element) => element["identifier"] === identifier,
       );
-      assert.ok(added && typeof added.ref === "string");
-      assert.equal(added.value, marker);
+      assert.ok(added && typeof added["ref"] === "string");
+      assert.equal(added["value"], marker);
 
       // A diff that reports no changes still retains every fresh element for actions.
-      const empty = await observe({ diffFromSnapshotId: delta.snapshotId });
+      const empty = await observe({ diffFromSnapshotId: delta["snapshotId"] });
       const { added: appeared, removed, changed } = diffOf(empty);
       assert.deepEqual([appeared, removed, changed], [[], [], []]);
-      await setValue(empty.snapshotId, newRef, original);
-      const left = await observe({ diffFromSnapshotId: entered.snapshotId, query: marker });
-      assert.deepEqual(diffOf(left).removed, [added]);
+      await setValue(empty["snapshotId"], newRef, original);
+      const left = await observe({ diffFromSnapshotId: entered["snapshotId"], query: marker });
+      assert.deepEqual(diffOf(left)["removed"], [added]);
     },
     async () => {
       if ((await fixture.readState()).windowB.agentInputValue !== original) {
-        await setValue(full.snapshotId, field.ref, original);
+        await setValue(full["snapshotId"], field["ref"], original);
       }
     },
   );
@@ -417,21 +432,21 @@ async function refusals(pinned, fixture) {
     const result = await pinned.act(action);
     assert.equal(result.isError, true, action.type);
     const meta = result.details.macuse;
-    assert.ok(isObject(meta.error));
-    assert.equal(meta.error.code, "focus_required", JSON.stringify(meta));
-    assert.equal(meta.dispatched, false);
-    assert.equal(meta.outcome, "not_dispatched");
-    assert.equal(meta.completedCount, 0);
-    assert.equal(records(meta.steps)[0]?.focusChanged, false);
+    assert.ok(isObject(meta["error"]));
+    assert.equal(meta["error"]["code"], "focus_required", JSON.stringify(meta));
+    assert.equal(meta["dispatched"], false);
+    assert.equal(meta["outcome"], "not_dispatched");
+    assert.equal(meta["completedCount"], 0);
+    assert.equal(records(meta["steps"])[0]?.["focusChanged"], false);
     expectDeepEqual(await fixture.readState(), before);
   }
 }
 /** @param {Awaited<ReturnType<MacuseSession["callTool"]>>} result @param {string} code */
 function assertRefused(result, code) {
   const meta = result.details.macuse;
-  assert.ok(result.isError && isObject(meta.error), JSON.stringify(meta));
-  assert.equal(meta.error.code, code, JSON.stringify(meta));
-  assert.equal(meta.completedCount, 0);
+  assert.ok(result.isError && isObject(meta["error"]), JSON.stringify(meta));
+  assert.equal(meta["error"]["code"], code, JSON.stringify(meta));
+  assert.equal(meta["completedCount"], 0);
 }
 /** @param {MacuseSession} session @param {Pinned} pinned @param {Fixture} fixture */
 async function namedRows(session, { target, observe }, fixture) {
@@ -453,13 +468,13 @@ async function namedRows(session, { target, observe }, fixture) {
       { type: "read_rows", ref },
     ],
   });
-  assert.equal(batch.focusChanged, false);
-  const [, wait, table] = records(batch.steps);
-  assert.equal(wait?.matched, true);
-  assert.equal(table?.dispatched, false);
-  assert.equal(table.rowCount, 4);
+  assert.equal(batch["focusChanged"], false);
+  const [, wait, table] = records(batch["steps"]);
+  assert.equal(wait?.["matched"], true);
+  assert.equal(table?.["dispatched"], false);
+  assert.equal(table["rowCount"], 4);
   assert.deepEqual(
-    records(table.rows).map(({ index, cells }) => [index, cells]),
+    records(table["rows"]).map(({ index, cells }) => [index, cells]),
     [
       [0, ["Group A", "Pin"]],
       [1, ["Item A1", "Pin"]],
@@ -473,18 +488,18 @@ async function namedRows(session, { target, observe }, fixture) {
     ...target,
     condition: { kind: "element_absent", ...pin, matchMode: "exact", within },
   });
-  assert.equal(absent.matched, true);
+  assert.equal(absent["matched"], true);
   await validateRowQueries(session, target, fixture);
 
   const snapshot = await observe();
-  const groupB = records(snapshot.elements).findLast((el) => el.role === "AXRow");
-  assert.ok(groupB && typeof groupB.ref === "string");
+  const groupB = records(snapshot["elements"]).findLast((el) => el["role"] === "AXRow");
+  assert.ok(groupB && typeof groupB["ref"] === "string");
   const expanded = await checked(session, "macuse_act", {
     ...input,
-    snapshotId: snapshot.snapshotId,
-    action: { type: "set_disclosing", ref: groupB.ref, disclosing: true },
+    snapshotId: snapshot["snapshotId"],
+    action: { type: "set_disclosing", ref: groupB["ref"], disclosing: true },
   });
-  assert.equal(expanded.focusChanged, false);
+  assert.equal(expanded["focusChanged"], false);
   const viewport = (await fixture.readState()).windowB.outlineVisibleTitles;
   const last = "Item B8";
   assert.ok(viewport.length > 0 && !viewport.includes(last), JSON.stringify(viewport));
@@ -495,21 +510,21 @@ async function namedRows(session, { target, observe }, fixture) {
       { type: "read_rows", start: 11, count: 1 },
     ],
   });
-  assert.equal(selected.focusChanged, false);
-  const [selection, page] = records(selected.steps);
-  assert.equal(selection?.selectedCount, 1);
-  assert.equal(page?.rowCount, 12);
+  assert.equal(selected["focusChanged"], false);
+  const [selection, page] = records(selected["steps"]);
+  assert.equal(selection?.["selectedCount"], 1);
+  assert.equal(page?.["rowCount"], 12);
   expectDeepEqual((await fixture.readState()).windowB.outlineSelectedTitles, ["Item B7"]);
-  const rows = records(page.rows);
+  const rows = records(page["rows"]);
   assert.equal(rows.length, 1);
   const [row] = rows;
-  assert.equal(row?.index, 11);
-  assert.deepEqual(row.cells, [last, "Pin"]);
+  assert.equal(row?.["index"], 11);
+  assert.deepEqual(row["cells"], [last, "Pin"]);
   const indexed = await checked(session, "macuse_act", {
     ...input,
-    action: { type: "select_rows", rowRefs: [{ index: row.index, text: row.cells[0] }] },
+    action: { type: "select_rows", rowRefs: [{ index: row["index"], text: row["cells"][0] }] },
   });
-  assert.equal(indexed.focusChanged, false);
+  assert.equal(indexed["focusChanged"], false);
   const after = await fixture.readState();
   expectDeepEqual(after.windowB.outlineSelectedTitles, [last]);
   expectDeepEqual(after.windowB.outlineVisibleTitles, viewport);
@@ -519,37 +534,37 @@ async function namedRows(session, { target, observe }, fixture) {
   // Neither partial selection nor falling back to the right label at the wrong index is safe.
   for (const [code, rowRefs] of /** @type {const} */ ([
     ["ambiguous_target", [{ text: "Item A2" }, { text: "Item A", matchMode: "prefix" }]],
-    ["target_changed", [{ index: row.index - 1, text: "Item A2" }]],
+    ["target_changed", [{ index: row["index"] - 1, text: "Item A2" }]],
   ])) {
     const result = await session.callTool("macuse_act", {
       ...input,
       action: { type: "select_rows", ref, rowRefs },
     });
     assertRefused(result, code);
-    assert.equal(result.details.macuse.dispatched, false);
+    assert.equal(result.details.macuse["dispatched"], false);
     expectDeepEqual(await fixture.readState(), after);
   }
 }
 /** @param {MacuseSession} session @param {Pinned} pinned @param {Fixture} fixture */
 async function menuCommands(session, pinned, fixture) {
   const snapshot = await checked(session, "macuse_observe", { ...pinned.target, scope: "menubar" });
-  const pdf = records(snapshot.elements).find(
-    (el) => el.role === "AXMenuItem" && el.title === "PDF…",
+  const pdf = records(snapshot["elements"]).find(
+    (el) => el["role"] === "AXMenuItem" && el["title"] === "PDF…",
   );
   assert.ok(
-    pdf && typeof pdf.ref === "string" && pdf.cmdChar === "P",
+    pdf && typeof pdf["ref"] === "string" && pdf["cmdChar"] === "P",
     "Expected fixture PDF menu command and shortcut",
   );
 
   for (const action of [
-    { type: "press", ref: pdf.ref },
-    { type: "action", name: "AXPress", ref: pdf.ref },
+    { type: "press", ref: pdf["ref"] },
+    { type: "action", name: "AXPress", ref: pdf["ref"] },
   ]) {
     assertRefused(
       await session.callTool("macuse_act", {
         allowFocus: false,
         ...pinned.target,
-        snapshotId: snapshot.snapshotId,
+        snapshotId: snapshot["snapshotId"],
         action,
       }),
       "focus_required",
@@ -576,11 +591,11 @@ async function menuCommands(session, pinned, fixture) {
     ...pinned.windowA,
     action: { type: "select_menu", path: ["Fixture", "Export", "PDF..."] },
   });
-  const step = records(result.steps)[0];
-  assert.deepEqual(step?.matchedPath, ["Fixture", "Export", "PDF…"]);
-  assert.equal(step.dispatched, true);
-  assert.equal(step.verified, false);
-  assert.equal(step.focusChanged, false);
+  const step = records(result["steps"])[0];
+  assert.deepEqual(step?.["matchedPath"], ["Fixture", "Export", "PDF…"]);
+  assert.equal(step["dispatched"], true);
+  assert.equal(step["verified"], false);
+  assert.equal(step["focusChanged"], false);
   const state = await waitState(fixture, (s) => s.menuInvocations === 1);
   assert.equal(state.lastMenuCommand, "PDF…");
   expectSame(state.lastMenuWindowTitle, fixture.windowA.title);
@@ -594,7 +609,7 @@ async function waitForStatusItem(session, fixture, title) {
       scope: "extras",
       pid: fixture.pid,
     });
-    if (records(snapshot.elements).some((item) => item.title === title)) {
+    if (records(snapshot["elements"]).some((item) => item["title"] === title)) {
       return;
     }
     await delay(40);
@@ -604,9 +619,9 @@ async function waitForStatusItem(session, fixture, title) {
 /** @param {MacuseSession} session */
 async function extrasIdentity(session) {
   const desktop = await checked(session, "macuse_observe", { scope: "extras" });
-  assert.equal(typeof desktop.snapshotId, "string");
-  assert.ok(records(desktop.elements).length > 0);
-  assert.equal(desktop.window, undefined);
+  assert.equal(typeof desktop["snapshotId"], "string");
+  assert.ok(records(desktop["elements"]).length > 0);
+  assert.equal(desktop["window"], undefined);
 
   const title = "MX";
   const first = await startStatusItemFixture(title, session.signal);
@@ -618,25 +633,27 @@ async function extrasIdentity(session) {
           await waitForStatusItem(session, first, title);
           await waitForStatusItem(session, second, title);
           const snap = await checked(session, "macuse_observe", { scope: "extras", query: title });
-          const items = records(snap.elements);
+          const items = records(snap["elements"]);
           /** @param {Fixture} fixture */
           const ref = (fixture) => {
             const matches = items.filter(
               (el) =>
-                el.pid === fixture.pid && el.bundleId === fixture.bundleId && el.title === title,
+                el["pid"] === fixture.pid &&
+                el["bundleId"] === fixture.bundleId &&
+                el["title"] === title,
             );
             assert.ok(
-              matches.length === 1 && typeof matches[0]?.ref === "string",
+              matches.length === 1 && typeof matches[0]?.["ref"] === "string",
               `Missing owned status item for PID ${fixture.pid}`,
             );
-            return matches[0].ref;
+            return matches[0]["ref"];
           };
           const a = ref(first),
             b = ref(second);
           assert.notEqual(a, b);
           assert.notEqual(first.pid, second.pid);
           const args = {
-            snapshotId: snap.snapshotId,
+            snapshotId: snap["snapshotId"],
           };
           await stopFixture(first);
           assertRefused(
@@ -652,13 +669,13 @@ async function extrasIdentity(session) {
     },
     () => stopFixture(first),
   );
-  return { desktopItems: records(desktop.elements).length, identicalStatusItems: 2 };
+  return { desktopItems: records(desktop["elements"]).length, identicalStatusItems: 2 };
 }
 
 /** @param {unknown} match @param {string} label */
 function assertOcrMatch(match, label) {
   assert.ok(isObject(match));
-  assert.equal(match.text, label);
+  assert.equal(match["text"], label);
   const { confidence, frame, center } = match;
   assert.ok(typeof confidence === "number" && confidence >= 0 && confidence <= 1);
   assert.ok(isObject(frame) && isObject(center));
@@ -666,8 +683,8 @@ function assertOcrMatch(match, label) {
   assert.ok(typeof x === "number" && typeof y === "number");
   assert.ok(typeof width === "number" && width > 0);
   assert.ok(typeof height === "number" && height > 0);
-  assert.equal(center.x, x + width / 2);
-  assert.equal(center.y, y + height / 2);
+  assert.equal(center["x"], x + width / 2);
+  assert.equal(center["y"], y + height / 2);
 }
 
 /** @param {MacuseSession} session @param {Fixture} fixture @param {Pinned["windowA"]} windowA */
@@ -685,7 +702,7 @@ async function checkOcrDrag(session, fixture, windowA) {
     action: { type: "drag", fromRef: { ocr: "Card", sameColumnAs: "Queue" }, toRef },
   });
   assertRefused(ambiguous, "ambiguous_target");
-  assert.equal(ambiguous.details.macuse.dispatched, false);
+  assert.equal(ambiguous.details.macuse["dispatched"], false);
   expectDeepEqual((await fixture.readState()).windowA, before);
   const result = await checked(session, "macuse_act", {
     ...input,
@@ -694,26 +711,26 @@ async function checkOcrDrag(session, fixture, windowA) {
       { type: "wait", condition: { kind: "ocr_present", text: "Card", ...destination } },
     ],
   });
-  const [drag, wait] = records(result.steps);
+  const [drag, wait] = records(result["steps"]);
   // The inactive app can move AX focus from B to A without taking keyboard focus.
-  assert.equal(result.userFocusChanged, false);
-  assert.equal(drag?.delivery, "background");
-  assert.equal(drag.dispatched, true);
-  assertOcrMatch(drag.fromOcrMatch, "Card");
-  assertOcrMatch(drag.toOcrMatch, "Drop");
-  assert.equal(wait?.matched, true);
-  assert.ok(isObject(wait.observation));
-  assert.equal(wait.observation.ocrMatchCount, 1);
-  assertOcrMatch(wait.observation.ocrMatch, "Card");
+  assert.equal(result["userFocusChanged"], false);
+  assert.equal(drag?.["delivery"], "background");
+  assert.equal(drag["dispatched"], true);
+  assertOcrMatch(drag["fromOcrMatch"], "Card");
+  assertOcrMatch(drag["toOcrMatch"], "Drop");
+  assert.equal(wait?.["matched"], true);
+  assert.ok(isObject(wait["observation"]));
+  assert.equal(wait["observation"]["ocrMatchCount"], 1);
+  assertOcrMatch(wait["observation"]["ocrMatch"], "Card");
   // A Card remains in the same row and another in the same column, but not at their intersection.
   const absent = await checked(session, "macuse_wait", {
     ...windowA,
     condition: { kind: "ocr_absent", text: "Card", ...source },
   });
-  assert.equal(absent.matched, true);
-  assert.ok(isObject(absent.observation));
-  assert.equal(absent.observation.ocrMatchCount, 0);
-  assert.equal(absent.observation.ocrMatch, undefined);
+  assert.equal(absent["matched"], true);
+  assert.ok(isObject(absent["observation"]));
+  assert.equal(absent["observation"]["ocrMatchCount"], 0);
+  assert.equal(absent["observation"]["ocrMatch"], undefined);
   assert.deepEqual((await fixture.readState()).windowA, { ...before, cardMoved: true });
 }
 
@@ -734,11 +751,11 @@ async function checkOcrActions(session, fixture, pinned) {
         allowFocus: false,
         action: { type: "click", ref: { ocr: label } },
       });
-      const step = records(result.steps)[0];
-      assert.equal(step?.delivery, "background");
-      assert.equal(step.dispatched, true);
-      assert.equal(step.focusChanged, false);
-      assertOcrMatch(step.ocrMatch, label);
+      const step = records(result["steps"])[0];
+      assert.equal(step?.["delivery"], "background");
+      assert.equal(step["dispatched"], true);
+      assert.equal(step["focusChanged"], false);
+      assertOcrMatch(step["ocrMatch"], label);
       const after = await waitState(
         fixture,
         (s) => s.windowB.pressCount === target.windowB.pressCount + 1,
@@ -755,13 +772,13 @@ async function checkOcrActions(session, fixture, pinned) {
 async function checkCaptureAndOcr(session, client, pinned, fixture) {
   const access = await client.call("permissions", {}, { signal: session.signal });
   assert.ok(isObject(access));
-  if (access.screenCapture !== true) {
+  if (access["screenCapture"] !== true) {
     return "not granted";
   }
   /** @param {Record<string, unknown>} options */
   const observe = async (options) => {
     const result = await session.callTool("macuse_observe", { ...pinned.target, ...options });
-    assert.equal(result.isError, false, JSON.stringify(result.details.macuse.error));
+    assert.equal(result.isError, false, JSON.stringify(result.details.macuse["error"]));
     assert.ok(
       result.content.some((p) => p.type === "text" && /OCR:[\s\S]*Count/i.test(p.text)),
       "Expected counter in OCR from Window B",
@@ -770,12 +787,12 @@ async function checkCaptureAndOcr(session, client, pinned, fixture) {
   };
   const full = await observe({ screenshot: true, ocr: true });
   assert.ok(full.content.some((p) => p.type === "image"));
-  assert.ok(records(full.details.macuse.ocr).some((line) => line.text === "Increment"));
+  assert.ok(records(full.details.macuse["ocr"]).some((line) => line["text"] === "Increment"));
   const cropRef = { text: "agent-status" };
   const cropped = await observe({ cropRef, includeAx: false, ocr: "text" });
-  assert.equal(cropped.details.macuse.screenshot, undefined);
+  assert.equal(cropped.details.macuse["screenshot"], undefined);
   assert.ok(cropped.content.every((p) => p.type !== "image"));
-  assert.ok(!records(cropped.details.macuse.ocr).some((line) => line.text === "Increment"));
+  assert.ok(!records(cropped.details.macuse["ocr"]).some((line) => line["text"] === "Increment"));
   await checkOcrActions(session, fixture, pinned);
   return "passed";
 }
@@ -792,7 +809,7 @@ export async function liveFixture({ withCapture = false } = {}) {
         return withCleanup(
           async () => {
             const ping = await nativeClient.call("ping", {}, { signal });
-            assert.ok(isObject(ping) && typeof ping.pid === "number");
+            assert.ok(isObject(ping) && typeof ping["pid"] === "number");
             await waitState(fixture, (s) => s.windowA.isKey && !s.windowB.isKey);
             const pinned = await discover(session, fixture);
             await backgroundActions(pinned, fixture);
@@ -807,21 +824,23 @@ export async function liveFixture({ withCapture = false } = {}) {
               ...pinned.target,
               condition: { kind: "title_contains", text: fixture.windowB.title },
             });
-            assert.equal(waited.matched, true);
+            assert.equal(waited["matched"], true);
             const waitedEl = await checked(session, "macuse_wait", {
               ...pinned.target,
               condition: { kind: "element_present", role: "AXButton", text: "agent-button" },
             });
-            assert.equal(waitedEl.matched, true);
-            assert.ok(isObject(waitedEl.observation) && isObject(waitedEl.observation.element));
-            const waitedRef = waitedEl.observation.element.ref;
-            const waitedSnapId = waitedEl.observation.snapshotId;
+            assert.equal(waitedEl["matched"], true);
+            assert.ok(
+              isObject(waitedEl["observation"]) && isObject(waitedEl["observation"]["element"]),
+            );
+            const waitedRef = waitedEl["observation"]["element"]["ref"];
+            const waitedSnapId = waitedEl["observation"]["snapshotId"];
             assert.equal(typeof waitedRef, "string");
             assert.equal(typeof waitedSnapId, "string");
-            const waitedSnapMatch = records(waitedEl.observation.elements).find(
-              (el) => el.ref === waitedRef,
+            const waitedSnapMatch = records(waitedEl["observation"]["elements"]).find(
+              (el) => el["ref"] === waitedRef,
             );
-            assert.equal(waitedSnapMatch?.identifier, "agent-button");
+            assert.equal(waitedSnapMatch?.["identifier"], "agent-button");
             const state = await fixture.readState();
             assert.equal(state.windowA.isKey, true, JSON.stringify(state));
             await menuCommands(session, pinned, fixture);

@@ -10,7 +10,9 @@ struct RecorderApp: Equatable, Sendable {
 
 struct RecorderPointer: Sendable {
   enum Phase: String, Sendable {
-    case down = "pointer_down", dragged = "pointer_dragged", up = "pointer_up"
+    case down = "pointer_down"
+    case dragged = "pointer_dragged"
+    case up = "pointer_up"
   }
 
   private static let phases: [NSEvent.EventType: Phase] = [
@@ -116,7 +118,9 @@ struct RecorderSteps: Sendable {
     if a["locator"] == nil && b["locator"] == nil {
       return a["location"] as? [String: Double] == b["location"] as? [String: Double]
     }
-    guard var first = a["locator"] as? Object, var next = b["locator"] as? Object else { return false }
+    guard var first = a["locator"] as? Object, var next = b["locator"] as? Object else {
+      return false
+    }
     // The fallback point follows the cursor, not the identity of the AX control.
     first.removeValue(forKey: "fallbackWindowPoint")
     next.removeValue(forKey: "fallbackWindowPoint")
@@ -130,8 +134,9 @@ struct RecorderSteps: Sendable {
       flushMenuClicks()
       if var current = pending?.object, current["kind"] as? String == kind,
         current["pid"] as? pid_t == event["pid"] as? pid_t,
-        kind != "scroll" || (current["direction"] as? String == event["direction"] as? String
-          && sameScrollTarget(current, event))
+        kind != "scroll"
+          || (current["direction"] as? String == event["direction"] as? String
+            && sameScrollTarget(current, event))
       {
         current["timestamp"] = time
         if let text = event["text"] as? String { pendingText.append(contentsOf: text) }
@@ -194,7 +199,8 @@ final class RecorderArtifacts: Sendable {
   }
   private let state = OSAllocatedUnfairLock(initialState: State())
 
-  init(maxDurationSec: Int, temporaryDirectory: URL = FileManager.default.temporaryDirectory) throws {
+  init(maxDurationSec: Int, temporaryDirectory: URL = FileManager.default.temporaryDirectory) throws
+  {
     self.maxDurationSec = maxDurationSec
     let root = temporaryDirectory.appendingPathComponent("macuse-recordings", isDirectory: true)
     directory = root.appendingPathComponent(id, isDirectory: true)
@@ -219,15 +225,19 @@ final class RecorderArtifacts: Sendable {
     }
   }
 
-  private static func close(_ handles: [FileHandle], removing directory: URL? = nil, after failure: Error? = nil) throws {
+  private static func close(
+    _ handles: [FileHandle], removing directory: URL? = nil, after failure: Error? = nil
+  ) throws {
     var errors = [String]()
     for handle in handles.reversed() {
-      do { try handle.close() }
-      catch { errors.append("Closing a recording file: \(error.localizedDescription)") }
+      do { try handle.close() } catch {
+        errors.append("Closing a recording file: \(error.localizedDescription)")
+      }
     }
     if let directory {
-      do { try FileManager.default.removeItem(at: directory) }
-      catch { errors.append("Removing the recording directory: \(error.localizedDescription)") }
+      do { try FileManager.default.removeItem(at: directory) } catch {
+        errors.append("Removing the recording directory: \(error.localizedDescription)")
+      }
     }
     guard !errors.isEmpty else { return }
     if let failure { errors.insert(errorFor(failure).message, at: 0) }
@@ -248,7 +258,8 @@ final class RecorderArtifacts: Sendable {
   }
 
   private static func encode(_ object: Object) throws -> Data {
-    try JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes, .sortedKeys])
+    try JSONSerialization.data(
+      withJSONObject: object, options: [.withoutEscapingSlashes, .sortedKeys])
   }
 
   func summary(active: Bool, stoppedAt: Date? = nil, reason: String? = nil, uptime: Double? = nil)
@@ -270,8 +281,11 @@ final class RecorderArtifacts: Sendable {
   }
 
   func append(_ fields: Object, app: RecorderApp, at time: Double) throws {
-    let event = fields.merging(app.json) { old, _ in old }.merging(["timestamp": time]) { old, _ in old }
-    let encoded = try Self.encode(event), payload = JSONPayload(event)
+    let event = fields.merging(app.json) { old, _ in old }.merging(["timestamp": time]) { old, _ in
+      old
+    }
+    let encoded = try Self.encode(event)
+    let payload = JSONPayload(event)
     try state.withLock { state in
       // A timed-out AX lookup may finish after the recorder has stopped.
       guard !state.closed else { return }
@@ -315,18 +329,23 @@ final class RecorderArtifacts: Sendable {
     return result
   }
 
-  private func writeSummary(_ recorded: [Object], at date: Date, uptime: Double, reason: String) throws -> Object {
+  private func writeSummary(_ recorded: [Object], at date: Date, uptime: Double, reason: String)
+    throws -> Object
+  {
     var result = summary(active: false, stoppedAt: date, reason: reason, uptime: uptime)
-    try workflow.write(contentsOf: Self.encode([
-      "version": 1, "sessionId": id, "startedAt": result["startedAt"] ?? "",
-      "stoppedAt": date.ISO8601Format(), "stopReason": reason, "durationMs": result["elapsedMs"] ?? 0,
-      "redactedCount": result["redactedCount"] ?? 0, "steps": recorded,
-    ]))
+    try workflow.write(
+      contentsOf: Self.encode([
+        "version": 1, "sessionId": id, "startedAt": result["startedAt"] ?? "",
+        "stoppedAt": date.ISO8601Format(), "stopReason": reason,
+        "durationMs": result["elapsedMs"] ?? 0,
+        "redactedCount": result["redactedCount"] ?? 0, "steps": recorded,
+      ]))
     try session.truncate(atOffset: 0)
     try session.seek(toOffset: 0)
     try session.write(contentsOf: Self.encode(result))
     // Bound the JSON preview by size, including steps with long typed text or titles.
-    var bytes = 0, preview = [Object]()
+    var bytes = 0
+    var preview = [Object]()
     for step in recorded {
       bytes += try Self.encode(step).count + 1
       if bytes > 8192 { break }

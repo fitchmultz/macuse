@@ -31,7 +31,7 @@ func parseInternationalURL(_ text: String) -> URL? {
     var components = URLComponents(string: encoded, encodingInvalidCharacters: false)
   else { return nil }
   if let host = components.host, !host.unicodeScalars.allSatisfy(\.isASCII) {
-    components.host = host // Apply Foundation's IDNA encoding to the decoded hostname.
+    components.host = host  // Apply Foundation's IDNA encoding to the decoded hostname.
   }
   return components.url
 }
@@ -50,7 +50,8 @@ private func tabMetadata(_ tab: AXUIElement, identity: AXBatch?) -> Object {
   var keys = [kAXTitleAttribute, kAXDescriptionAttribute, kAXSelectedAttribute, kAXURLAttribute]
   if attrs.role == kAXRadioButtonRole && attrs.canReadValue { keys.append(kAXValueAttribute) }
   attrs.read(keys)
-  let title = (attrs[kAXTitleAttribute] as? String).flatMap { $0.isEmpty ? nil : $0 }
+  let title =
+    (attrs[kAXTitleAttribute] as? String).flatMap { $0.isEmpty ? nil : $0 }
     ?? attrs[kAXDescriptionAttribute] as? String
   var selected = attrs[kAXSelectedAttribute] as? Bool
   if selected == nil, let value = attrs.scalar as? NSNumber, value == 0 || value == 1 {
@@ -233,7 +234,8 @@ func browserMetadataForApps(
         group.addTask {
           let metadata = try await AXWorker.run {
             try Task.checkCancellation()
-            return browserMetadata(window, maxDepth: maxDepth, scripting: scripting, deadline: deadline)
+            return browserMetadata(
+              window, maxDepth: maxDepth, scripting: scripting, deadline: deadline)
           }
           return (id, metadata)
         }

@@ -3,8 +3,8 @@ import ApplicationServices
 import Carbon.HIToolbox
 import os
 
-private extension RecorderApp {
-  init?(_ app: NSRunningApplication?) {
+extension RecorderApp {
+  fileprivate init?(_ app: NSRunningApplication?) {
     guard let app else { return nil }
     self.init(pid: app.processIdentifier, name: app.localizedName, bundleId: app.bundleIdentifier)
   }
@@ -23,7 +23,8 @@ private struct RecorderEvent: Sendable {
     self.app = app
     flags = event.modifierFlags
     let point = event.locationInWindow
-    location = cg?.location ?? CGPoint(x: point.x, y: CGDisplayBounds(CGMainDisplayID()).height - point.y)
+    location =
+      cg?.location ?? CGPoint(x: point.x, y: CGDisplayBounds(CGMainDisplayID()).height - point.y)
     targetPid = cg.flatMap { pid_t(exactly: $0.getIntegerValueField(.eventTargetUnixProcessID)) }
     pointer = RecorderPointer(event)
     scrollX = type == .scrollWheel ? event.scrollingDeltaX : 0
@@ -44,10 +45,14 @@ private struct RecorderEvent: Sendable {
     let code = Int(event.keyCode)
     let base = event.charactersIgnoringModifiers ?? ""
     let characters = event.characters ?? ""
-    var fields: Object = ["keyCode": code, "charactersIgnoringModifiers": base, "characters": characters]
+    var fields: Object = [
+      "keyCode": code, "charactersIgnoringModifiers": base, "characters": characters,
+    ]
     let shortcut = !flags.intersection([.command, .control, .option]).isEmpty
     if !shortcut, Self.keys[code] == nil, !characters.isEmpty,
-      characters.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) && $0.properties.generalCategory != .privateUse })
+      characters.unicodeScalars.allSatisfy({
+        !CharacterSet.controlCharacters.contains($0) && $0.properties.generalCategory != .privateUse
+      })
     {
       fields["kind"] = "type"
       fields["text"] = characters
@@ -72,7 +77,9 @@ private func recorderAX(_ el: AXUIElement) -> AXUIElement {
 
 private func recorderAttributes(_ el: AXUIElement, _ keys: [String]) -> [String: CFTypeRef] {
   var values: CFArray?
-  guard AXUIElementCopyMultipleAttributeValues(recorderAX(el), keys as CFArray, [], &values) == .success,
+  guard
+    AXUIElementCopyMultipleAttributeValues(recorderAX(el), keys as CFArray, [], &values)
+      == .success,
     let read = values as? [CFTypeRef], read.count == keys.count
   else { return [:] }
   return Dictionary(uniqueKeysWithValues: zip(keys, read))
@@ -80,27 +87,33 @@ private func recorderAttributes(_ el: AXUIElement, _ keys: [String]) -> [String:
 
 private func pointJSON(_ point: CGPoint) -> [String: Double] { ["x": point.x, "y": point.y] }
 
-private func recorderHit(at point: CGPoint, in owner: RecorderApp? = nil) -> (app: RecorderApp, locator: Object)? {
+private func recorderHit(at point: CGPoint, in owner: RecorderApp? = nil) -> (
+  app: RecorderApp, locator: Object
+)? {
   // The system-wide root uses AX's default messaging timeout. Setting a timeout
   // on that root would change it for unrelated helper actions across the process.
-  let root = owner.map { recorderAX(AXUIElementCreateApplication($0.pid)) } ?? AXUIElementCreateSystemWide()
+  let root =
+    owner.map { recorderAX(AXUIElementCreateApplication($0.pid)) } ?? AXUIElementCreateSystemWide()
   var found: AXUIElement?
   guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &found) == .success,
     let found, let pid = axPid(found)
   else { return nil }
-  let app = owner ?? RecorderApp(NSRunningApplication(processIdentifier: pid))
+  let app =
+    owner ?? RecorderApp(NSRunningApplication(processIdentifier: pid))
     ?? RecorderApp(pid: pid, name: nil, bundleId: nil)
   return (app, recorderLocator(recorderAX(found), point: point))
 }
 
 private func recorderLocator(_ found: AXUIElement, point: CGPoint) -> Object {
   let values = recorderAttributes(found, [kAXRoleAttribute, kAXSubroleAttribute])
-  let role = values[kAXRoleAttribute] as? String, subrole = values[kAXSubroleAttribute] as? String
+  let role = values[kAXRoleAttribute] as? String
+  let subrole = values[kAXSubroleAttribute] as? String
   var locator: Object = [:]
   locator["role"] = role
   locator["subrole"] = subrole
   if role != nil, !isSecureAXRole(role, subrole) {
-    let details = recorderAttributes(found, [kAXTitleAttribute, kAXIdentifierAttribute, kAXDescriptionAttribute])
+    let details = recorderAttributes(
+      found, [kAXTitleAttribute, kAXIdentifierAttribute, kAXDescriptionAttribute])
     locator["title"] = details[kAXTitleAttribute] as? String
     locator["identifier"] = details[kAXIdentifierAttribute] as? String
     locator["description"] = details[kAXDescriptionAttribute] as? String
@@ -109,7 +122,8 @@ private func recorderLocator(_ found: AXUIElement, point: CGPoint) -> Object {
   locator["windowTitle"] = ax(window, kAXTitleAttribute) as? String
   locator["windowId"] = axWindowId(for: window)
   if let frame = axFrame(window) {
-    locator["fallbackWindowPoint"] = pointJSON(CGPoint(x: point.x - frame.minX, y: point.y - frame.minY))
+    locator["fallbackWindowPoint"] = pointJSON(
+      CGPoint(x: point.x - frame.minX, y: point.y - frame.minY))
   }
   return locator
 }
@@ -121,7 +135,8 @@ private func recorderMenuPath(_ element: AXUIElement) -> [String]? {
   if role == kAXMenuRole {
     current = checkedAXElements(ax(el, kAXSelectedChildrenAttribute))?.first
   }
-  var path = [String](), seen = Set<AXUIElement>()
+  var path = [String]()
+  var seen = Set<AXUIElement>()
   while let item = current.map(recorderAX), seen.insert(item).inserted {
     let role = ax(item, kAXRoleAttribute) as? String
     if role == kAXMenuBarRole { return path.count >= 2 ? path.reversed() : nil }
@@ -148,18 +163,24 @@ private final class RecordingObserver {
 
   init?(_ app: RecorderApp, capture: RecordingCapture) {
     var created: AXObserver?
-    let result = AXObserverCreate(app.pid, { _, element, notification, refcon in
-      guard let refcon,
-        let capture = Unmanaged<Context>.fromOpaque(refcon).takeUnretainedValue().capture
-      else { return }
-      let reference = AXReference(wrappedValue: element), name = notification as String
-      MainActor.assumeIsolated { capture.receiveAX(reference, name) }
-    }, &created)
+    let result = AXObserverCreate(
+      app.pid,
+      { _, element, notification, refcon in
+        guard let refcon,
+          let capture = Unmanaged<Context>.fromOpaque(refcon).takeUnretainedValue().capture
+        else { return }
+        let reference = AXReference(wrappedValue: element)
+        let name = notification as String
+        MainActor.assumeIsolated { capture.receiveAX(reference, name) }
+      }, &created)
     guard result == .success, let created else { return nil }
     observer = created
     context = .passRetained(Context(capture))
     let application = recorderAX(AXUIElementCreateApplication(app.pid))
-    for name in [kAXMenuItemSelectedNotification, kAXValueChangedNotification, kAXFocusedUIElementChangedNotification] {
+    for name in [
+      kAXMenuItemSelectedNotification, kAXValueChangedNotification,
+      kAXFocusedUIElementChangedNotification,
+    ] {
       AXObserverAddNotification(observer, application, name as CFString, context.toOpaque())
     }
   }
@@ -181,7 +202,8 @@ private final class RecordingObserver {
 private final class RecordingCapture: Sendable {
   let artifacts: RecorderArtifacts
   private let pending = DispatchGroup()
-  private let worker = DispatchQueue(label: "macuse.recorder.ax", qos: .utility, autoreleaseFrequency: .workItem)
+  private let worker = DispatchQueue(
+    label: "macuse.recorder.ax", qos: .utility, autoreleaseFrequency: .workItem)
   private let deadline: Double
   private struct State: Sendable {
     var finalized = false
@@ -202,19 +224,27 @@ private final class RecordingCapture: Sendable {
   }
 
   @MainActor func attach() throws {
-    guard let monitor = NSEvent.addGlobalMonitorForEvents(matching: RecorderEvent.mask, handler: {
-      [weak self] event in
-      MainActor.assumeIsolated { self?.receive(event) }
-    }) else { throw RPCError(.actionFailed, "Could not install the recording event monitor.") }
+    guard
+      let monitor = NSEvent.addGlobalMonitorForEvents(
+        matching: RecorderEvent.mask,
+        handler: {
+          [weak self] event in
+          MainActor.assumeIsolated { self?.receive(event) }
+        })
+    else { throw RPCError(.actionFailed, "Could not install the recording event monitor.") }
     eventMonitor = monitor
     workspaceMonitor = NSWorkspace.shared.notificationCenter.addObserver(
       forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
     ) { [weak self] note in
-      guard let app = RecorderApp(note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+      guard
+        let app = RecorderApp(
+          note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
       else { return }
       MainActor.assumeIsolated { self?.activate(app, record: true) }
     }
-    if let app = RecorderApp(NSWorkspace.shared.frontmostApplication) { activate(app, record: false) }
+    if let app = RecorderApp(NSWorkspace.shared.frontmostApplication) {
+      activate(app, record: false)
+    }
   }
 
   @MainActor func armTimer(onTimeout: @escaping @MainActor @Sendable () -> Void) {
@@ -232,7 +262,9 @@ private final class RecordingCapture: Sendable {
     observer?.invalidate()
     observer = nil
     if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
-    if let workspaceMonitor { NSWorkspace.shared.notificationCenter.removeObserver(workspaceMonitor) }
+    if let workspaceMonitor {
+      NSWorkspace.shared.notificationCenter.removeObserver(workspaceMonitor)
+    }
     eventMonitor = nil
     workspaceMonitor = nil
   }
@@ -252,8 +284,9 @@ private final class RecordingCapture: Sendable {
     artifactLock.lock()
     defer { artifactLock.unlock() }
     guard state.withLock({ !$0.finalized && $0.captureError == nil }) else { return }
-    do { try artifacts.append(event, app: app, at: time) }
-    catch { state.withLock { $0.captureError = errorFor(error).message } }
+    do { try artifacts.append(event, app: app, at: time) } catch {
+      state.withLock { $0.captureError = errorFor(error).message }
+    }
   }
 
   @MainActor private func receive(_ event: NSEvent) {
@@ -279,7 +312,8 @@ private final class RecordingCapture: Sendable {
     let app = recorderAX(AXUIElementCreateApplication(pid))
     guard let el = axElement(app, kAXFocusedUIElementAttribute) else { return .unchecked }
     let values = recorderAttributes(el, [kAXRoleAttribute, kAXSubroleAttribute])
-    let role = values[kAXRoleAttribute] as? String, subrole = values[kAXSubroleAttribute] as? String
+    let role = values[kAXRoleAttribute] as? String
+    let subrole = values[kAXSubroleAttribute] as? String
     if isSecureAXRole(role, subrole) { return .secure }
     return role == nil ? .unchecked : .normal
   }
@@ -293,7 +327,9 @@ private final class RecordingCapture: Sendable {
       case .up: return state.withLock { $0.pointerApps.removeValue(forKey: pointer.button) }
       }
     }
-    let recipient = raw.targetPid.flatMap { $0 > 0 ? RecorderApp(NSRunningApplication(processIdentifier: $0)) : nil }
+    let recipient = raw.targetPid.flatMap {
+      $0 > 0 ? RecorderApp(NSRunningApplication(processIdentifier: $0)) : nil
+    }
     let hit = raw.pointer?.phase == .dragged ? nil : recorderHit(at: raw.location, in: pinned)
     guard let app = pinned ?? hit?.app ?? recipient ?? raw.app else { return }
     var fields = raw.pointer?.fields ?? [:]
@@ -306,7 +342,8 @@ private final class RecordingCapture: Sendable {
       let delta = horizontal ? raw.scrollX : raw.scrollY
       guard delta != 0, delta.isFinite else { return }
       fields["kind"] = "scroll"
-      fields["direction"] = horizontal ? (delta > 0 ? "left" : "right") : (delta > 0 ? "up" : "down")
+      fields["direction"] =
+        horizontal ? (delta > 0 ? "left" : "right") : (delta > 0 ? "up" : "down")
       fields["amount"] = abs(delta)
       fields["deltaX"] = raw.scrollX
       fields["deltaY"] = raw.scrollY
@@ -335,7 +372,9 @@ private final class RecordingCapture: Sendable {
   }
 
   @MainActor fileprivate func receiveAX(_ reference: AXReference, _ name: String) {
-    guard accepting, let app = observedApp, !WorkflowRecorder.shared.isHelperActionActive else { return }
+    guard accepting, let app = observedApp, !WorkflowRecorder.shared.isHelperActionActive else {
+      return
+    }
     let time = ProcessInfo.processInfo.systemUptime
     submit(at: time) { [self] in
       let element = reference.wrappedValue
@@ -355,7 +394,8 @@ private final class RecordingCapture: Sendable {
   }
 
   func drainAndFinish(reason: String) -> Object {
-    let date = Date(), uptime = min(deadline, ProcessInfo.processInfo.systemUptime)
+    let date = Date()
+    let uptime = min(deadline, ProcessInfo.processInfo.systemUptime)
     let drained = pending.wait(timeout: .now() + .milliseconds(900)) == .success
     state.withLock { $0.finalized = true }
     // If the drain timed out, wait for an in-flight flush, but not a stalled AX query.
@@ -396,11 +436,13 @@ final class WorkflowRecorder: Sendable {
   }
 
   private enum Phase: Sendable {
-    case idle, starting, active(Recording)
+    case idle, starting
+    case active(Recording)
   }
 
   private let phase = OSAllocatedUnfairLock(initialState: Phase.idle)
-  private let finalization = DispatchQueue(label: "macuse.recorder.finalize", autoreleaseFrequency: .workItem)
+  private let finalization = DispatchQueue(
+    label: "macuse.recorder.finalize", autoreleaseFrequency: .workItem)
   @MainActor private var helperActionDepth = 0
 
   var isRecording: Bool {
@@ -428,14 +470,15 @@ final class WorkflowRecorder: Sendable {
 
   @MainActor func start(maxDurationSec: Int, owner: Session) throws -> Object {
     try phase.withLock { phase in
-      guard case .idle = phase else { throw RPCError(.alreadyRecording, "A recording is already active.") }
+      guard case .idle = phase else {
+        throw RPCError(.alreadyRecording, "A recording is already active.")
+      }
       phase = .starting
     }
     // AppKit and AX setup can reenter the main run loop. Never call them under the phase lock.
     do {
       let capture = RecordingCapture(try RecorderArtifacts(maxDurationSec: maxDurationSec))
-      do { try capture.attach() }
-      catch {
+      do { try capture.attach() } catch {
         capture.stopAccepting()
         try capture.artifacts.discard(after: error)
         throw error
@@ -458,28 +501,36 @@ final class WorkflowRecorder: Sendable {
     switch phase.withLock({ $0 }) {
     case .starting: return ["active": false]
     case .active(let current):
-      return current.owner === owner ? current.capture.artifacts.summary(active: true) : ["active": false]
+      return current.owner === owner
+        ? current.capture.artifacts.summary(active: true) : ["active": false]
     case .idle:
-      return owner.completed.withLock { $0 }.object.filter { $0.key != "stepsPreview" && $0.key != "previewTruncated" }
+      return owner.completed.withLock { $0 }.object.filter {
+        $0.key != "stepsPreview" && $0.key != "previewTruncated"
+      }
     }
   }
 
   @MainActor private func detach(owner: Session?, sessionId: String? = nil) -> Recording? {
     let recording = phase.withLock { phase -> Recording? in
       guard case .active(let current) = phase, owner == nil || current.owner === owner,
-        sessionId == nil || current.capture.artifacts.id == sessionId else { return nil }
+        sessionId == nil || current.capture.artifacts.id == sessionId
+      else { return nil }
       phase = .idle
       return current
     }
     guard let recording else { return nil }
     recording.owner.completed.withLock {
-      $0 = JSONPayload(["sessionId": recording.capture.artifacts.id, "active": false, "state": "stopping"])
+      $0 = JSONPayload([
+        "sessionId": recording.capture.artifacts.id, "active": false, "state": "stopping",
+      ])
     }
     recording.capture.stopAccepting()
     return recording
   }
 
-  @MainActor private func finish(reason: String, owner: Session, sessionId: String? = nil) async -> Object {
+  @MainActor private func finish(reason: String, owner: Session, sessionId: String? = nil) async
+    -> Object
+  {
     let detached = detach(owner: owner, sessionId: sessionId)
     let otherRecording = isRecording
     let result: JSONPayload = await withCheckedContinuation { continuation in
@@ -488,7 +539,9 @@ final class WorkflowRecorder: Sendable {
           if let detached {
             continuation.resume(returning: detached.finish(reason: reason))
           } else {
-            continuation.resume(returning: otherRecording ? JSONPayload(["active": false]) : owner.completed.withLock { $0 })
+            continuation.resume(
+              returning: otherRecording
+                ? JSONPayload(["active": false]) : owner.completed.withLock { $0 })
           }
         }
       }

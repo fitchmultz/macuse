@@ -49,8 +49,6 @@ import {
 } from "./settings-contract.ts";
 import { messages } from "./messages.ts";
 
-export { SETTINGS_READ };
-
 type SettingsProps = ThingSettingsProps<typeof MacuseSettingsKind, typeof SETTINGS_READ>;
 type SettingsMakeProps = MakeProps<InputOf<typeof MacuseSettingsKind>>;
 type SettingsEdit = SettingsProps["held"]["can"]["edit"];

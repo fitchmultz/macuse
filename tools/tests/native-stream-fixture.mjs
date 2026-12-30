@@ -27,7 +27,7 @@ function resultFor(method, params) {
   if (method === "reset_snapshots") {
     return { cleared: 1 };
   }
-  if (method === "observe" && isObject(params) && params.screenshot === true) {
+  if (method === "observe" && isObject(params) && params["screenshot"] === true) {
     return {
       snapshotId: "fixture-snapshot",
       screenshot: { base64: screenshotData, mimeType: "image/png", width: 1, height: 1 },
@@ -82,26 +82,26 @@ export async function launchHelperSession(_appPath, options) {
     if (!isObject(req)) {
       throw new Error("Expected a request");
     }
-    if (typeof req.cancel === "string") {
+    if (typeof req["cancel"] === "string") {
       methods.push("cancel");
       return;
     }
-    if (typeof req.method !== "string") {
+    if (typeof req["method"] !== "string") {
       throw new Error("Expected a method");
     }
-    methods.push(req.method);
-    if (req.method === "act") {
+    methods.push(req["method"]);
+    if (req["method"] === "act") {
       return;
     }
-    if (req.method === "record_stop") {
+    if (req["method"] === "record_stop") {
       input.end();
       return;
     }
     /** @type {Record<string, unknown>} */
     let reply;
-    if (req.method === "refuse") {
+    if (req["method"] === "refuse") {
       reply = {
-        id: req.id,
+        id: req["id"],
         ok: false,
         error: {
           code: "stale_snapshot",
@@ -110,8 +110,8 @@ export async function launchHelperSession(_appPath, options) {
         },
       };
     } else if (
-      req.method === "frame_error" ||
-      (isObject(req.params) && req.params.frameError === true)
+      req["method"] === "frame_error" ||
+      (isObject(req["params"]) && req["params"]["frameError"] === true)
     ) {
       reply = {
         id: "",
@@ -122,7 +122,7 @@ export async function launchHelperSession(_appPath, options) {
         },
       };
     } else {
-      reply = { id: req.id, ok: true, result: resultFor(req.method, req.params) };
+      reply = { id: req["id"], ok: true, result: resultFor(req["method"], req["params"]) };
     }
     const frame = JSON.stringify(reply);
     const write = () => {
@@ -131,7 +131,7 @@ export async function launchHelperSession(_appPath, options) {
         input.write(frame.slice(5) + "\n");
       }
     };
-    const gate = gates.get(req.method);
+    const gate = gates.get(req["method"]);
     if (gate === undefined) {
       write();
     } else {

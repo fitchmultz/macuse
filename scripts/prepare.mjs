@@ -36,7 +36,7 @@ if (esbuild !== null) {
     `esbuild@${manifest.devDependencies.esbuild}`,
   ];
   // Other package managers also set npm_execpath, sometimes to a native executable.
-  const npm = process.env.npm_execpath;
+  const npm = process.env["npm_execpath"];
   if (npm !== undefined && basename(npm) === "npm-cli.js") {
     execFileSync(process.execPath, [npm, ...args], { cwd: temp.path, stdio: "inherit" });
   } else {

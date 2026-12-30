@@ -9,6 +9,8 @@ import type {
   SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { isObject } from "../lib/guards.mjs";
+import { sanitizeInlineText } from "../lib/inline-text.mjs";
 import { tools } from "../lib/tools.mjs";
 import { MACOS_GUIDANCE, MACOS_DEFERRED_GUIDANCE, promptSnippets } from "../lib/guidance.mjs";
 import {
@@ -32,14 +34,7 @@ import {
 } from "../lib/pi-images.mjs";
 import type { MacuseResult, MacuseSession } from "../lib/macuse-session.mjs";
 import { renderersForTool } from "./macuse-renderers.ts";
-import {
-  arrayField,
-  booleanField,
-  isRecord,
-  recordField,
-  sanitizeInlineText,
-  stringField,
-} from "./macuse-render-utils.ts";
+import { arrayField, booleanField, recordField, stringField } from "./macuse-render-utils.ts";
 
 type AgentMessage = MessageEndEvent["message"];
 
@@ -60,21 +55,22 @@ type ExecutionCwd =
 
 const parseDirectoryReply = (result: unknown): ExecutionCwd => {
   const invalid = "pi-change-working-dir returned an invalid execution directory.";
-  if (!isRecord(result)) {
+  if (!isObject(result)) {
     return { kind: "error", message: invalid };
   }
-  if (result.error !== undefined) {
+  const error = result["error"];
+  if (error !== undefined) {
     return {
       kind: "error",
-      message: typeof result.error === "string" && result.error.length > 0 ? result.error : invalid,
+      message: typeof error === "string" && error.length > 0 ? error : invalid,
     };
   }
-  const directory = validateLocalCwd(result.cwd);
+  const directory = validateLocalCwd(result["cwd"]);
   return directory.ok ? { kind: "ok", cwd: directory.cwd } : { kind: "error", message: invalid };
 };
 
 const contextExecutionCwd = (ctx: unknown): string | undefined =>
-  isRecord(ctx) ? stringField(ctx, "executionCwd") : undefined;
+  isObject(ctx) ? stringField(ctx, "executionCwd") : undefined;
 
 const resolveExecutionCwd = (pi: ExtensionAPI, ctx: ExtensionContext): ExecutionCwd => {
   const baseCwd = validateLocalCwd(ctx.cwd);
@@ -124,15 +120,16 @@ const recordTargets = (
   request?: unknown,
 ): void => {
   branch.observedTargets?.recordResult(details, request);
-  if (details.isError === true) {
+  if (details["isError"] === true) {
     return;
   }
-  if (details.tool === "macuse_reset") {
+  const tool = details["tool"];
+  if (tool === "macuse_reset") {
     branch.liveSnapshots.clear();
-    if (details.restarted === true) {
+    if (details["restarted"] === true) {
       branch.observedTargets = createRuntimeTargets("restarted");
     }
-  } else if (typeof details.tool === "string" && MACUSE_IMAGE_TOOLS.has(details.tool)) {
+  } else if (typeof tool === "string" && MACUSE_IMAGE_TOOLS.has(tool)) {
     for (const id of extractMintedSnapshotIds(details)) {
       addBoundedSnapshot(branch.liveSnapshots, id);
     }
@@ -143,11 +140,11 @@ const compactStep = (step: Record<string, unknown>): Record<string, unknown> => 
   const compact = compactTargets(step);
   const dispatched = booleanField(step, "dispatched");
   if (dispatched !== undefined) {
-    compact.dispatched = dispatched;
+    compact["dispatched"] = dispatched;
   }
   const errorCode = stringField(recordField(step, "error"), "code");
   if (errorCode !== undefined) {
-    compact.error = { code: errorCode };
+    compact["error"] = { code: errorCode };
   }
   return compact;
 };
@@ -181,17 +178,17 @@ const compactTargets = (result: Record<string, unknown>): Record<string, unknown
   }
   for (const key of ["window", "browser", "observation", "observationAfter"]) {
     const value = result[key];
-    if (isRecord(value)) {
+    if (isObject(value)) {
       targets[key] = compactTargets(value);
     }
   }
   for (const key of ["windows", "apps", "displays", "browsers", "tabs"]) {
     if (Array.isArray(result[key])) {
-      targets[key] = arrayField(result, key).filter(isRecord).map(compactTargets);
+      targets[key] = arrayField(result, key).filter(isObject).map(compactTargets);
     }
   }
   const steps = arrayField(result, "steps")
-    .filter(isRecord)
+    .filter(isObject)
     .filter(
       ({ type }) =>
         type === "page_read" ||
@@ -200,27 +197,28 @@ const compactTargets = (result: Record<string, unknown>): Record<string, unknown
         type === "close_tab",
     );
   if (steps.length > 0) {
-    targets.steps = steps.map(compactStep);
+    targets["steps"] = steps.map(compactStep);
   }
   return targets;
 };
 
 const branchResult = (entry: SessionEntry): Record<string, unknown> | undefined => {
-  if (entry.type === "custom" && entry.customType === localityEntry && isRecord(entry.data)) {
+  if (entry.type === "custom" && entry.customType === localityEntry && isObject(entry.data)) {
     return entry.data;
   }
   if (entry.type !== "message" || entry.message.role !== "toolResult") {
     return;
   }
   const { toolName, toolCallId, details, isError } = entry.message;
-  if (!ownedToolNames.has(toolName) || !isRecord(details) || !isRecord(details.macuse)) {
+  if (!ownedToolNames.has(toolName) || !isObject(details) || !isObject(details["macuse"])) {
     return;
   }
+  const macuseDetails = details["macuse"];
   return {
-    ...details.macuse,
+    ...macuseDetails,
     tool: toolName,
     toolCallId,
-    isError: isError || details.macuse.isError === true,
+    isError: isError || macuseDetails["isError"] === true,
   };
 };
 
@@ -234,17 +232,22 @@ const restoreBranchTargets = (
   let restarted = false;
   for (const entry of entries) {
     const details = branchResult(entry);
-    if (typeof details?.hostId !== "string") {
+    if (details === undefined) {
       continue;
     }
-    if (details.hostId !== locality.hostId) {
-      previousHost = details.hostId;
-    } else if (details.runtimeId !== locality.runtimeId) {
+    const hostId = details["hostId"];
+    if (typeof hostId !== "string") {
+      continue;
+    }
+    if (hostId !== locality.hostId) {
+      previousHost = hostId;
+    } else if (details["runtimeId"] !== locality.runtimeId) {
       restarted = true;
     } else {
       // The host and runtime already match. Keep completion order when Pi
       // appends direct results later, and keep command resets without call IDs.
-      const key = typeof details.toolCallId === "string" ? details.toolCallId : entry;
+      const toolCallId = details["toolCallId"];
+      const key = typeof toolCallId === "string" ? toolCallId : entry;
       if (entry.type === "message" || !local.has(key)) {
         local.set(key, details);
       }
@@ -321,7 +324,7 @@ const registerOwnedTools = (pi: ExtensionAPI, runtime: MacuseRuntime, locality: 
           const image = result.content.find((part) => part.type === "image");
           if (image !== undefined) {
             result.structuredContent.image = image;
-            result.details.macuse.originalContent = result.content;
+            result.details.macuse["originalContent"] = result.content;
           }
         }
         return finish(result, checked.args);
@@ -351,10 +354,10 @@ const toolSearchRemovedBySettings = (pi: ExtensionAPI): boolean => {
     return false;
   }
   const settings = host.getSettings();
-  if (!isRecord(settings)) {
+  if (!isObject(settings)) {
     return false;
   }
-  const raw = settings.defaultTools;
+  const raw = settings["defaultTools"];
   if (!Array.isArray(raw)) {
     return false;
   }
@@ -461,7 +464,7 @@ const attachResultMarker = (pi: ExtensionAPI, owned: ReadonlySet<string>): void 
       return;
     }
     const details: unknown = event.details;
-    return isRecord(details) && isRecord(details.macuse) && details.macuse.isError === true
+    return isObject(details) && isObject(details["macuse"]) && details["macuse"]["isError"] === true
       ? { isError: true }
       : undefined;
   });
@@ -691,9 +694,9 @@ const setupSafari = (
   permissions: Record<string, unknown> | undefined,
 ): void => {
   const safari = arrayField(permissions, "automation")
-    .filter(isRecord)
-    .find((entry) => entry.bundleId === accessRequests.Safari.app);
-  const status = safari?.status;
+    .filter(isObject)
+    .find((entry) => entry["bundleId"] === accessRequests.Safari.app);
+  const status = safari?.["status"];
   const failures = [
     stringField(recordField(safari, "error"), "message"),
     stringField(recordField(permissions, "automationError"), "message"),
@@ -743,7 +746,7 @@ const setupAccess = async (
   const { structuredContent } = result;
   const { error } = structuredContent;
   if (error !== null) {
-    if (choice === "Safari" && error.code === "target_not_found") {
+    if (choice === "Safari" && error["code"] === "target_not_found") {
       ui.notify("Open Safari, then choose Safari in /macuse-setup.", "warning");
     } else {
       ui.notify(sanitizeInlineText(error.message), "error");
@@ -942,9 +945,9 @@ function macuse(pi: ExtensionAPI): void {
   pi.on("before_agent_start", (event, ctx) => {
     const options = event.systemPromptOptions;
     if (
-      !isRecord(options) ||
-      !isRecord(options.sections) ||
-      !isRecord(options.toolGuidelines) ||
+      !isObject(options) ||
+      !isObject(options.sections) ||
+      !isObject(options.toolGuidelines) ||
       !Array.isArray(options.selectedTools) ||
       !Array.isArray(options.hiddenTools)
     ) {
@@ -952,7 +955,7 @@ function macuse(pi: ExtensionAPI): void {
     }
     const section = selectMacosSection(pi, options);
     if (section !== undefined) {
-      event.systemPromptOptions.sections.macos = section;
+      event.systemPromptOptions.sections["macos"] = section;
       for (const { name } of tools) {
         event.systemPromptOptions.toolGuidelines[name] = [];
       }

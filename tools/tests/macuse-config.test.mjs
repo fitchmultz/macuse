@@ -18,7 +18,7 @@ import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parse as parseJsonc } from "jsonc-parser";
-import { isObject } from "../../lib/guards.mjs";
+import { isObject, isUnknownArray } from "../../lib/guards.mjs";
 import { writeAtomic } from "../macuse-utils.mjs";
 
 const exec = promisify(execFile);
@@ -124,10 +124,10 @@ nodeTest(
     const { stdout } = await exec(process.execPath, [configBin, "--out", path], { timeout: 5000 });
     assert.equal(stdout.trim(), path);
     const updated = /** @type {unknown} */ (JSON.parse(await readFile(path, "utf8")));
-    assert.ok(isObject(updated) && isObject(updated.mcpServers));
-    assert.deepEqual(updated.mcpServers.other, { command: "node" });
-    assert.ok(isObject(updated.mcpServers.macuse));
-    assert.equal(updated.mcpServers.macuse.command, process.execPath);
+    assert.ok(isObject(updated) && isObject(updated["mcpServers"]));
+    assert.deepEqual(updated["mcpServers"]["other"], { command: "node" });
+    assert.ok(isObject(updated["mcpServers"]["macuse"]));
+    assert.equal(updated["mcpServers"]["macuse"]["command"], process.execPath);
     await assert.rejects(stat(`${path}.lock`), { code: "ENOENT" });
   },
 );
@@ -147,6 +147,58 @@ nodeTest("atomic writes reject dangling links and preserve existing targets' mod
   assert.equal(await readFile(target, "utf8"), "new");
   assert.equal((await stat(target)).mode & 0o777, 0o600);
 });
+
+nodeTest(
+  "writeAtomic fsyncs the staged file before rename and the parent directory after rename",
+  async (t) => {
+    const { dir, path } = await fixture(t);
+    const utils = new URL("../macuse-utils.mjs", import.meta.url).href;
+    const trace = `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const events = [];
+    const fds = new Map();
+    const open = fs.openSync;
+    fs.openSync = (target, ...args) => {
+      const fd = open(target, ...args);
+      fds.set(fd, String(target));
+      return fd;
+    };
+    const fsync = fs.fsyncSync;
+    fs.fsyncSync = (fd) => {
+      events.push(["fsync", fds.get(fd) ?? "unknown"]);
+      return fsync(fd);
+    };
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      events.push(["rename", String(to)]);
+      return rename(from, to);
+    };
+    syncBuiltinESMExports();
+    globalThis.__writeAtomicEvents = events;
+  `;
+    const { stdout } = await exec(process.execPath, [
+      "--import",
+      `data:text/javascript,${encodeURIComponent(trace)}`,
+      "--input-type=module",
+      "-e",
+      `import { writeAtomic } from ${JSON.stringify(utils)};
+     writeAtomic(process.argv[1], "durable\\n");
+     process.stdout.write(JSON.stringify(globalThis.__writeAtomicEvents));`,
+      path,
+    ]);
+    const events = /** @type {unknown} */ (JSON.parse(stdout));
+    assert.ok(isUnknownArray(events));
+    assert.equal(events.length, 3);
+    const [first, second, third] = events;
+    assert.ok(isUnknownArray(first) && typeof first[1] === "string");
+    assert.equal(first[0], "fsync");
+    assert.ok(first[1].startsWith(join(dir, ".macuse-")));
+    assert.deepEqual(second, ["rename", path]);
+    assert.deepEqual(third, ["fsync", dir]);
+    assert.equal(await readFile(path, "utf8"), "durable\n");
+  },
+);
 
 nodeTest("installing through dangling config symlinks creates their final target", async (t) => {
   const { dir, path, run } = await fixture(t);
@@ -205,7 +257,8 @@ nodeTest("an interrupted lock waiter removes its owner and prints no success pat
       "--out",
       path,
     ]),
-    (error) => isObject(error) && error.code === 143 && error.stdout === "" && error.stderr === "",
+    (error) =>
+      isObject(error) && error["code"] === 143 && error["stdout"] === "" && error["stderr"] === "",
   );
   assert.deepEqual(await readdir(dir), ["mcp_config.json.lock"]);
   assert.equal(await readFile(`${path}.lock`, "utf8"), String(process.pid));
@@ -252,7 +305,7 @@ nodeTest("a SIGKILL leaves only the published lock except during publication its
         ],
         { env: { ...process.env, KILL_DURING_LINK: duringLink ? "1" : "0" }, timeout: 5000 },
       ),
-      (error) => isObject(error) && error.signal === "SIGKILL",
+      (error) => isObject(error) && error["signal"] === "SIGKILL",
     );
     const files = await readdir(dir);
     assert.ok(files.includes("mcp_config.json.lock"));
@@ -345,8 +398,8 @@ nodeTest(
     assert.ok(raw.startsWith(`${prefix},"mcpServers":`));
     assert.ok(raw.endsWith(suffix));
     const parsed = /** @type {unknown} */ (JSON.parse(raw));
-    assert.ok(isObject(parsed) && isObject(parsed.mcpServers));
-    assert.ok(Object.hasOwn(parsed.mcpServers, "__proto__"));
+    assert.ok(isObject(parsed) && isObject(parsed["mcpServers"]));
+    assert.ok(Object.hasOwn(parsed["mcpServers"], "__proto__"));
 
     // --pretty must also preserve unrelated whitespace and large integer tokens byte-for-byte.
     const prettyPrefix = '{"unrelated":   {"v": 9223372036854775807}';
@@ -506,14 +559,14 @@ nodeTest("JSONC comments and trailing commas are preserved during merges", async
   const errors = [];
   const parsed = /** @type {unknown} */ (parseJsonc(updated, errors, { allowTrailingComma: true }));
   assert.deepEqual(errors, []);
-  assert.ok(isObject(parsed) && isObject(parsed.mcpServers));
-  assert.deepEqual(parsed.mcpServers.other, { command: "node" });
-  assert.deepEqual(parsed.mcpServers.macuse, {
+  assert.ok(isObject(parsed) && isObject(parsed["mcpServers"]));
+  assert.deepEqual(parsed["mcpServers"]["other"], { command: "node" });
+  assert.deepEqual(parsed["mcpServers"]["macuse"], {
     command: process.execPath,
     args: [fileURLToPath(new URL("../macuse-mcp.mjs", import.meta.url))],
     env: { KEEP: "1", MACUSE_CWD: "/" },
   });
-  assert.deepEqual(parsed.outside, [1, 2]);
+  assert.deepEqual(parsed["outside"], [1, 2]);
 });
 
 nodeTest(
@@ -597,8 +650,10 @@ nodeTest("installing through a dangling symlink creates a missing target parent"
   assert.equal(await readlink(path), join("nested", "deep", "target.json"));
   const target = join(dir, "nested", "deep", "target.json");
   const parsed = /** @type {unknown} */ (JSON.parse(await readFile(target, "utf8")));
-  assert.ok(isObject(parsed) && isObject(parsed.mcpServers) && isObject(parsed.mcpServers.macuse));
-  assert.equal(parsed.mcpServers.macuse.command, process.execPath);
+  assert.ok(
+    isObject(parsed) && isObject(parsed["mcpServers"]) && isObject(parsed["mcpServers"]["macuse"]),
+  );
+  assert.equal(parsed["mcpServers"]["macuse"]["command"], process.execPath);
   assert.equal((await stat(target)).mode & 0o777, 0o600);
   assert.deepEqual((await readdir(dir)).sort(), ["mcp_config.json", "nested"]);
 });
@@ -614,9 +669,9 @@ nodeTest("unknown clients and extra positional arguments report actionable error
       exec(process.execPath, [configBin, "cursor", argument]),
       (error) =>
         isObject(error) &&
-        typeof error.stderr === "string" &&
-        /Unexpected extra positional argument/u.test(error.stderr) &&
-        /--out <path>/u.test(error.stderr),
+        typeof error["stderr"] === "string" &&
+        /Unexpected extra positional argument/u.test(error["stderr"]) &&
+        /--out <path>/u.test(error["stderr"]),
     );
   }
 });

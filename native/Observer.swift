@@ -170,7 +170,8 @@ extension AXWake {
         center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
           let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
           MainActor.assumeIsolated {
-            guard let self, self.workspacePID == nil || self.workspacePID == app?.processIdentifier else { return }
+            guard let self, self.workspacePID == nil || self.workspacePID == app?.processIdentifier
+            else { return }
             if name == NSWorkspace.didActivateApplicationNotification, let app {
               self.onActivation?(app)
             }
@@ -223,7 +224,9 @@ extension AXWake {
           do {
             try await ContinuousClock().sleep(until: next)
             continuation.yield(())
-          } catch { /* Cancellation disarms the timer. */  }
+          } catch {
+            // Cancellation disarms the timer.
+          }
         }
       }
     }

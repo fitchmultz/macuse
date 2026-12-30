@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { crc32, deflateSync, zstdDecompressSync } from "node:zlib";
-import { withCleanup } from "./macuse-utils.mjs";
+import { withCleanup } from "../lib/process-signals.mjs";
 import { expectDeepEqual, expectSame } from "./validate-assert.mjs";
 import { primaryTools, recordingTools } from "../lib/tools.mjs";
 
@@ -137,15 +137,15 @@ function checkRegisteredTools(registeredTools) {
  * @param {boolean} usesAdditionalTools
  */
 function checkResponsesTools(payload, api, usesAdditionalTools) {
-  let toolsPayload = payload.tools;
+  let toolsPayload = payload["tools"];
   if (usesAdditionalTools) {
     assert.equal(toolsPayload, undefined, "Incremental declarations must not use top-level tools");
-    assert.ok(isUnknownArray(payload.input));
-    const initial = payload.input.find(
-      (item) => isRecord(item) && item.type === "additional_tools",
+    assert.ok(isUnknownArray(payload["input"]));
+    const initial = payload["input"].find(
+      (item) => isRecord(item) && item["type"] === "additional_tools",
     );
     assert.ok(isRecord(initial), "Missing initial additional_tools declaration");
-    toolsPayload = initial.tools;
+    toolsPayload = initial["tools"];
   }
   assert.ok(isUnknownArray(toolsPayload) && toolsPayload.every(isRecord));
   // @earendil-works/pi-ai/dist/api/constrained-sampling.js:66–70 (both 1.10.0 hosts)
@@ -154,13 +154,13 @@ function checkResponsesTools(payload, api, usesAdditionalTools) {
   expectSame(toolsPayload.length, primaryTools.length);
   for (const spec of primaryTools) {
     /** @type {Record<string, unknown> | undefined} */
-    const wire = toolsPayload.find((t) => t.name === spec.name);
+    const wire = toolsPayload.find((t) => t["name"] === spec.name);
     assert.ok(wire !== undefined, `Missing Responses definition for ${spec.name}`);
     const strict = ["macuse_list", "macuse_reset"].includes(spec.name);
     const nonStrict = api === "openai-codex-responses" ? null : false;
-    assert.equal(wire.strict, strict ? true : nonStrict, spec.name);
+    assert.equal(wire["strict"], strict ? true : nonStrict, spec.name);
     if (!strict) {
-      assert.deepEqual(wire.parameters, spec.inputSchema, spec.name);
+      assert.deepEqual(wire["parameters"], spec.inputSchema, spec.name);
     }
   }
   assert.equal(
@@ -191,14 +191,14 @@ const collectHostTools = (extensions) => {
 const isRequestBody = (value) =>
   typeof value === "string" || value instanceof ArrayBuffer || ArrayBuffer.isView(value);
 const originalFetch = globalThis.fetch;
-const originalPiRoot = process.env.PI_PACKAGE_DIR;
+const originalPiRoot = process.env["PI_PACKAGE_DIR"];
 using _environment = {
   [Symbol.dispose]() {
     globalThis.fetch = originalFetch;
     if (originalPiRoot === undefined) {
-      delete process.env.PI_PACKAGE_DIR;
+      delete process.env["PI_PACKAGE_DIR"];
     } else {
-      process.env.PI_PACKAGE_DIR = originalPiRoot;
+      process.env["PI_PACKAGE_DIR"] = originalPiRoot;
     }
   },
 };
@@ -238,8 +238,8 @@ const hostPackage = /** @type {unknown} */ (
   JSON.parse(await readFile(join(root, "package.json"), "utf8"))
 );
 assert.ok(isRecord(hostPackage), "Host package.json must be an object");
-assert.ok(typeof hostPackage.version === "string", "Host package.json version must be a string");
-process.env.PI_PACKAGE_DIR = root;
+assert.ok(typeof hostPackage["version"] === "string", "Host package.json version must be a string");
+process.env["PI_PACKAGE_DIR"] = root;
 const ai = packageDirectory(
   "@earendil-works/pi-ai",
   pathToFileURL(join(root, "package.json")).href,
@@ -416,14 +416,14 @@ try {
   );
   const normalizedDetails = normalized.details;
   assert.ok(isRecord(normalizedDetails), "Normalized tool result must carry macuse details");
-  const normalizedMacuse = normalizedDetails.macuse;
+  const normalizedMacuse = normalizedDetails["macuse"];
   assert.ok(isRecord(normalizedMacuse), "Normalized macuse details missing");
-  assert.equal(normalizedMacuse.originalContent, undefined);
-  const originalImages = normalizedMacuse.originalImages;
+  assert.equal(normalizedMacuse["originalContent"], undefined);
+  const originalImages = normalizedMacuse["originalImages"];
   assert.ok(isUnknownArray(originalImages), "Normalized macuse originalImages missing");
   const firstOriginal = originalImages[0];
   assert.ok(isRecord(firstOriginal), "Normalized macuse originalImages[0] missing");
-  assert.equal(firstOriginal.data, originalImage.data);
+  assert.equal(firstOriginal["data"], originalImage.data);
   assert.equal(
     JSON.stringify(normalized).split(originalImage.data).length - 1,
     1,
@@ -435,11 +435,11 @@ try {
     assert.ok(result.role === "toolResult", "Redaction filter must keep toolResult messages");
     const redactedDetails = result.details;
     assert.ok(isRecord(redactedDetails), "Redacted result must carry details");
-    const redactedMacuse = redactedDetails.macuse;
+    const redactedMacuse = redactedDetails["macuse"];
     assert.ok(isRecord(redactedMacuse), "Redacted result must carry macuse details");
-    assert.equal(redactedMacuse.originalContent, undefined);
+    assert.equal(redactedMacuse["originalContent"], undefined);
     assert.equal(
-      redactedMacuse.originalImages,
+      redactedMacuse["originalImages"],
       undefined,
       "A later tool_result redaction is not attributable to Pi resizing",
     );
@@ -486,12 +486,12 @@ try {
     if (request === undefined) {
       assert.fail("Fixture request missing");
     }
-    const input = isUnknownArray(request.input) ? request.input : [];
+    const input = isUnknownArray(request["input"]) ? request["input"] : [];
     const item = input.find(
       (candidate) =>
         isRecord(candidate) &&
-        candidate.type === "function_call_output" &&
-        (callId === undefined || candidate.call_id === callId),
+        candidate["type"] === "function_call_output" &&
+        (callId === undefined || candidate["call_id"] === callId),
     );
     if (item === undefined || !isRecord(item)) {
       assert.fail(`function_call_output ${callId ?? "(first)"} missing`);
@@ -503,10 +503,10 @@ try {
    * @returns {Record<string, unknown>[]}
    */
   const itemBlocks = (item) => {
-    if (!Array.isArray(item.output)) {
+    if (!Array.isArray(item["output"])) {
       assert.fail("function_call_output output missing");
     }
-    return item.output.filter(isRecord);
+    return item["output"].filter(isRecord);
   };
   const messages = sm.buildSessionContext().messages;
   /**
@@ -583,12 +583,12 @@ try {
         current.compat.supportsMidConvoSystemMessages === true,
     );
     const output = callOutputItem(payload);
-    const outputImage = itemBlocks(output).find((p) => p.type === "input_image");
+    const outputImage = itemBlocks(output).find((p) => p["type"] === "input_image");
     if (outputImage === undefined) {
       assert.fail("input_image part missing");
     }
-    assert.equal(outputImage.image_url, `data:image/png;base64,${originalImage.data}`);
-    assert.equal(outputImage.detail, "auto");
+    assert.equal(outputImage["image_url"], `data:image/png;base64,${originalImage.data}`);
+    assert.equal(outputImage["detail"], "auto");
     assert.equal(JSON.stringify(output).includes("displayed at"), false);
     const signature = fauxAssistantMessage({
       type: "thinking",
@@ -622,7 +622,7 @@ try {
     const replay = await send(adapter, current, auth, [...history, ordered]);
     expectDeepEqual(itemBlocks(callOutputItem(replay)), itemBlocks(output));
     const redactedItem = callOutputItem(payload, "call_redacted");
-    const redactedImage = itemBlocks(redactedItem).find((part) => part.type === "input_image");
+    const redactedImage = itemBlocks(redactedItem).find((part) => part["type"] === "input_image");
     if (redactedImage === undefined) {
       assert.fail("Redacted input_image part missing");
     }
@@ -630,22 +630,22 @@ try {
     if (redactedImageBlock === undefined || redactedImageBlock.type !== "image") {
       assert.fail("Redacted fixture image missing");
     }
-    assert.equal(redactedImage.image_url, `data:image/png;base64,${redactedImageBlock.data}`);
-    const redactedText = itemBlocks(redactedItem).find((part) => part.type === "input_text");
+    assert.equal(redactedImage["image_url"], `data:image/png;base64,${redactedImageBlock.data}`);
+    const redactedText = itemBlocks(redactedItem).find((part) => part["type"] === "input_text");
     if (redactedText === undefined) {
       assert.fail("Redacted input_text part missing");
     }
-    assert.equal(redactedText.text, "Redacted screenshot");
+    assert.equal(redactedText["text"], "Redacted screenshot");
     const textRedactedItem = callOutputItem(payload, "call_text_redacted");
     const textRedactedText = itemBlocks(textRedactedItem).find(
-      (part) => part.type === "input_text",
+      (part) => part["type"] === "input_text",
     );
     if (textRedactedText === undefined) {
       assert.fail("Redacted text input_text part missing");
     }
     assert.equal(
-      typeof textRedactedText.text === "string" &&
-        textRedactedText.text.startsWith("Redacted text"),
+      typeof textRedactedText["text"] === "string" &&
+        textRedactedText["text"].startsWith("Redacted text"),
       true,
     );
     /**
@@ -665,12 +665,12 @@ try {
         ),
       );
       const changedItem = callOutputItem(changedIdentity, "call_image");
-      const changedImage = itemBlocks(changedItem).find((part) => part.type === "input_image");
+      const changedImage = itemBlocks(changedItem).find((part) => part["type"] === "input_image");
       if (changedImage === undefined) {
         assert.fail("Changed-identity input_image part missing");
       }
       assert.equal(
-        changedImage.image_url,
+        changedImage["image_url"],
         `data:${resizedImage.mimeType};base64,${normalizedImageData}`,
         "Different full result identity must not restore originals",
       );
@@ -717,19 +717,21 @@ try {
     await runner.emit({ type: "session_tree", oldLeafId: editedLeaf, newLeafId: originalLeaf });
     const branched = await send(adapter, current, auth, sm.buildSessionContext().messages);
     const branchedImage = itemBlocks(callOutputItem(branched)).find(
-      (p) => p.type === "input_image",
+      (p) => p["type"] === "input_image",
     );
     if (branchedImage === undefined) {
       assert.fail("Branched input_image part missing");
     }
-    assert.equal(branchedImage.image_url, `data:image/png;base64,${originalImage.data}`);
+    assert.equal(branchedImage["image_url"], `data:image/png;base64,${originalImage.data}`);
     await runner.emit({ type: "session_start", reason: "resume" });
     const resumed = await send(adapter, current, auth, sm.buildSessionContext().messages);
-    const resumedImage = itemBlocks(callOutputItem(resumed)).find((p) => p.type === "input_image");
+    const resumedImage = itemBlocks(callOutputItem(resumed)).find(
+      (p) => p["type"] === "input_image",
+    );
     if (resumedImage === undefined) {
       assert.fail("Resumed input_image part missing");
     }
-    assert.equal(resumedImage.image_url, `data:image/png;base64,${originalImage.data}`);
+    assert.equal(resumedImage["image_url"], `data:image/png;base64,${originalImage.data}`);
   }
   sm.appendCompaction("Synthetic retained-none boundary", null, 100);
   await runner.emitContext(sm.buildSessionContext().messages);
@@ -741,7 +743,7 @@ try {
   console.log(
     JSON.stringify({
       host: root,
-      version: hostPackage.version,
+      version: hostPackage["version"],
       ok: true,
       checks: [
         "actual tool execution and tool_result error flag",

@@ -6,7 +6,7 @@ import { isObject } from "../../lib/guards.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
 import { NativeClient } from "../../lib/native-client.mjs";
 
-const runLive = process.platform === "darwin" && process.env.MACUSE_TEST_RECORDING_LIVE === "1";
+const runLive = process.platform === "darwin" && process.env["MACUSE_TEST_RECORDING_LIVE"] === "1";
 
 /** @param {Record<string, unknown>} recording @param {string} reason */
 async function checkArtifacts(recording, reason) {
@@ -23,16 +23,16 @@ async function checkArtifacts(recording, reason) {
   const metadata = JSON.parse(await readFile(sessionPath, "utf8"));
   /** @type {unknown} */
   const workflow = JSON.parse(await readFile(stepsPath, "utf8"));
-  assert.ok(isObject(metadata) && isObject(workflow) && Array.isArray(workflow.steps));
-  assert.equal(metadata.sessionId, recording.sessionId);
-  assert.equal(metadata.state, "stopped");
-  assert.equal(metadata.stopReason, reason);
-  assert.equal(workflow.stopReason, reason);
-  assert.equal(workflow.version, 1);
-  assert.equal(workflow.steps.length, metadata.stepCount);
-  assert.equal(metadata.safetyNote, undefined);
+  assert.ok(isObject(metadata) && isObject(workflow) && Array.isArray(workflow["steps"]));
+  assert.equal(metadata["sessionId"], recording["sessionId"]);
+  assert.equal(metadata["state"], "stopped");
+  assert.equal(metadata["stopReason"], reason);
+  assert.equal(workflow["stopReason"], reason);
+  assert.equal(workflow["version"], 1);
+  assert.equal(workflow["steps"].length, metadata["stepCount"]);
+  assert.equal(metadata["safetyNote"], undefined);
   assert.equal(
-    metadata.eventCount,
+    metadata["eventCount"],
     (await readFile(eventsPath, "utf8")).split("\n").filter(Boolean).length,
   );
 }
@@ -62,25 +62,25 @@ nodeTest(
         maxDurationSec,
       });
       const recording = result.details.macuse;
-      assert.equal(result.isError, false, JSON.stringify(recording.error));
-      assert.equal(recording.active, true);
-      assert.equal(recording.maxDurationSec, maxDurationSec);
-      assert.ok(typeof recording.directory === "string");
-      directories.add(recording.directory);
+      assert.equal(result.isError, false, JSON.stringify(recording["error"]));
+      assert.equal(recording["active"], true);
+      assert.equal(recording["maxDurationSec"], maxDurationSec);
+      assert.ok(typeof recording["directory"] === "string");
+      directories.add(recording["directory"]);
       return recording;
     };
     const status = async () => (await session.callTool("macuse_record_status")).details.macuse;
     const stop = async () => (await session.callTool("macuse_record_stop")).details.macuse;
     assert.equal((await session.callTool("macuse_record_stop")).isError, false);
-    assert.equal((await stop()).active, false);
+    assert.equal((await stop())["active"], false);
     await assert.rejects(native.call("record_start", { allowRecording: true, safetyNote: " " }), {
       code: "permission_denied",
     });
     const recording = await start();
     assert.equal(native.status().transport, "socket");
     const active = await status();
-    assert.equal(active.active, true);
-    assert.equal(active.sessionId, recording.sessionId);
+    assert.equal(active["active"], true);
+    assert.equal(active["sessionId"], recording["sessionId"]);
     await assert.rejects(
       native.call("record_start", { allowRecording: true, safetyNote: "Check duplicate start." }),
       {
@@ -88,26 +88,26 @@ nodeTest(
       },
     );
     const stopped = await stop();
-    assert.equal(stopped.active, false);
-    assert.equal(stopped.stopReason, "requested");
-    assert.equal(stopped.sessionId, recording.sessionId);
-    assert.ok(Array.isArray(stopped.stepsPreview));
+    assert.equal(stopped["active"], false);
+    assert.equal(stopped["stopReason"], "requested");
+    assert.equal(stopped["sessionId"], recording["sessionId"]);
+    assert.ok(Array.isArray(stopped["stepsPreview"]));
     assert.deepEqual(await stop(), stopped);
-    assert.equal((await status()).stepsPreview, undefined);
+    assert.equal((await status())["stepsPreview"], undefined);
     await checkArtifacts(stopped, "requested");
 
     const reset = await start();
     assert.equal((await session.reset()).isError, false);
     const afterReset = await status();
-    assert.equal(afterReset.active, true);
-    assert.equal(afterReset.sessionId, reset.sessionId);
+    assert.equal(afterReset["active"], true);
+    assert.equal(afterReset["sessionId"], reset["sessionId"]);
     assert.equal((await session.reset({ restart: true })).isError, false);
-    assert.equal((await status()).sessionId, undefined);
+    assert.equal((await status())["sessionId"], undefined);
     await checkArtifacts(reset, "disconnect");
 
     const expiring = await start();
     await delay(1_100);
-    assert.equal((await status()).stopReason, "duration_limit");
+    assert.equal((await status())["stopReason"], "duration_limit");
     await checkArtifacts(expiring, "duration_limit");
 
     const disconnected = await start();

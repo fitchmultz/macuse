@@ -99,14 +99,14 @@ const piPackage = findPackageJSON("@earendil-works/pi-coding-agent", import.meta
 if (piPackage === undefined) {
   assert.fail("pi-coding-agent package not found");
 }
-const root = process.env.MACUSE_TEST_PI_ROOT ?? dirname(piPackage);
-const originalPiRoot = process.env.PI_PACKAGE_DIR;
-process.env.PI_PACKAGE_DIR = root;
+const root = process.env["MACUSE_TEST_PI_ROOT"] ?? dirname(piPackage);
+const originalPiRoot = process.env["PI_PACKAGE_DIR"];
+process.env["PI_PACKAGE_DIR"] = root;
 nodeTest.after(() => {
   if (originalPiRoot === undefined) {
-    delete process.env.PI_PACKAGE_DIR;
+    delete process.env["PI_PACKAGE_DIR"];
   } else {
-    process.env.PI_PACKAGE_DIR = originalPiRoot;
+    process.env["PI_PACKAGE_DIR"] = originalPiRoot;
   }
 });
 /**
@@ -136,13 +136,13 @@ if (!isRecord(aiModule)) {
   assert.fail("pi-ai index module missing");
 }
 if (
-  !isGetCurrentTools(aiModule.getCurrentTools) ||
-  !isGetToolStateChanges(aiModule.getToolStateChanges)
+  !isGetCurrentTools(aiModule["getCurrentTools"]) ||
+  !isGetToolStateChanges(aiModule["getToolStateChanges"])
 ) {
   assert.fail("pi-ai test helpers missing");
 }
-const getCurrentTools = aiModule.getCurrentTools;
-const getToolStateChanges = aiModule.getToolStateChanges;
+const getCurrentTools = aiModule["getCurrentTools"];
+const getToolStateChanges = aiModule["getToolStateChanges"];
 /** @returns {Promise<typeof import("@earendil-works/pi-ai")>} */
 const loadAi = () => import(pathToFileURL(join(ai, "dist/index.js")).href);
 const {
@@ -351,7 +351,7 @@ nodeTest(
       assert.equal(f.session.extensionRunner.getCommand(name), undefined, name);
     }
     const start = await beforeAgentStart(f, "Offline guidance off macOS");
-    assert.equal(start.systemPromptOptions.sections.macos, undefined);
+    assert.equal(start.systemPromptOptions.sections["macos"], undefined);
     assert.deepEqual(f.errors, []);
   },
 );
@@ -390,7 +390,7 @@ nodeTest(
       assert.equal(f.session.getToolDefinition(retired), undefined, retired);
     }
     const start = await beforeAgentStart(f, "Offline standalone guidance");
-    const macos = start.systemPromptOptions.sections.macos ?? "";
+    const macos = start.systemPromptOptions.sections["macos"] ?? "";
     assert.ok(
       macos.length > 0 && macos.length < 2000,
       `macos section is ${macos.length} characters`,
@@ -418,11 +418,11 @@ nodeTest(
     }
     assert.ok(request.tools.includes("macuse_observe"));
     assert.match(
-      request.sections.tools ?? "",
+      request.sections["tools"] ?? "",
       /macuse_act: [^\n]*signed-in tabs in the background by default/u,
     );
-    assert.match(request.sections.tools ?? "", /macuse_wait: [^\n]*OCR/u);
-    assert.equal(request.sections.macos, macosSection);
+    assert.match(request.sections["tools"] ?? "", /macuse_wait: [^\n]*OCR/u);
+    assert.equal(request.sections["macos"], macosSection);
     assert.equal(guidanceCount(request.prompt), 1);
     assert.deepEqual(f.errors, []);
   },
@@ -462,15 +462,18 @@ nodeTest(
       assert.fail(`expected three model requests, got ${f.requests.length}`);
     }
     assert.ok(!withoutMacuse.tools.includes("macuse_observe"));
-    assert.equal(withoutMacuse.sections.macos, undefined);
+    assert.equal(withoutMacuse.sections["macos"], undefined);
     assert.doesNotMatch(withoutMacuse.prompt, /Use macuse for native macOS UI/);
     // The request after the load, in the same run.
     assert.ok(loaded.tools.includes("macuse_observe"));
-    assert.equal(loaded.sections.macos, undefined);
-    assert.ok(loaded.sections.rules?.includes(guidance) === true, loaded.sections.rules ?? "");
+    assert.equal(loaded.sections["macos"], undefined);
+    assert.ok(
+      loaded.sections["rules"]?.includes(guidance) === true,
+      loaded.sections["rules"] ?? "",
+    );
     assert.equal(guidanceCount(loaded.prompt), 1);
     assert.ok(nextRun.tools.includes("macuse_observe"));
-    assert.equal(nextRun.sections.macos, macosSection);
+    assert.equal(nextRun.sections["macos"], macosSection);
     assert.equal(guidanceCount(nextRun.prompt), 1);
     assert.deepEqual(f.errors, []);
   },
@@ -634,8 +637,8 @@ for (const prefix of ["", "mcp__fixture__"]) {
     }
     assert.ok(first.tools.includes("codemode"));
     assert.ok(!first.tools.includes("macuse_observe"));
-    assert.equal(first.sections.macos, undefined);
-    const codemodeSection = first.sections.codemode;
+    assert.equal(first.sections["macos"], undefined);
+    const codemodeSection = first.sections["codemode"];
     assert.ok(typeof codemodeSection === "string", "missing codemode section");
     assert.match(codemodeSection, /macuse_observe/u);
     assert.equal(guidanceCount(first.prompt), guidanceCount(codemodeSection));
@@ -701,16 +704,16 @@ nodeTest("Pi codemode displays macuse images and receives structured errors", ma
       resetFixture();
     }
   });
-  const oldTmp = process.env.TMPDIR;
-  process.env.TMPDIR = f.dir;
+  const oldTmp = process.env["TMPDIR"];
+  process.env["TMPDIR"] = f.dir;
   try {
     f.session.setActiveToolsByName([...f.session.getActiveToolNames(), "codemode"]);
     await f.session.prompt("Observe an offline fixture and show the screenshot from codemode.");
   } finally {
     if (oldTmp === undefined) {
-      delete process.env.TMPDIR;
+      delete process.env["TMPDIR"];
     } else {
-      process.env.TMPDIR = oldTmp;
+      process.env["TMPDIR"] = oldTmp;
     }
   }
   const result = f.session.messages.find(
@@ -826,17 +829,17 @@ nodeTest(
     }
     assert.equal(turn1.tools.includes("tool_search"), true);
     assert.equal(turn1.tools.includes("macuse_record_stop"), false);
-    assert.equal(turn1.sections.macos, deferredMacosSection);
+    assert.equal(turn1.sections["macos"], deferredMacosSection);
     assert.equal(guidanceCount(turn1.prompt), 0);
     // Loading a macuse tool mid-turn via tool_search must NOT dump full MACOS_GUIDANCE into <rules>.
     assert.equal(loadedMidTurn.tools.includes("macuse_record_stop"), true);
-    assert.equal(loadedMidTurn.sections.macos, deferredMacosSection);
-    assert.equal(loadedMidTurn.sections.rules?.includes(guidance) ?? false, false);
+    assert.equal(loadedMidTurn.sections["macos"], deferredMacosSection);
+    assert.equal(loadedMidTurn.sections["rules"]?.includes(guidance) ?? false, false);
     assert.equal(guidanceCount(loadedMidTurn.prompt), 0);
     // The next run promotes <macos> to full MACOS_GUIDANCE while keeping <rules> free of macuse churn.
     assert.equal(turn2.tools.includes("macuse_record_stop"), true);
-    assert.equal(turn2.sections.macos, macosSection);
-    assert.equal(turn2.sections.rules?.includes(guidance) ?? false, false);
+    assert.equal(turn2.sections["macos"], macosSection);
+    assert.equal(turn2.sections["rules"]?.includes(guidance) ?? false, false);
     assert.equal(guidanceCount(turn2.prompt), 1);
     assert.deepEqual(f.errors, []);
   },
@@ -883,7 +886,7 @@ for (const boundary of ["resume", "fork"]) {
         [...entries].sort(),
       );
       const start = await beforeAgentStart(next, "Offline guidance");
-      assert.match(start.systemPromptOptions.sections.macos ?? "", /allowFocus: false/);
+      assert.match(start.systemPromptOptions.sections["macos"] ?? "", /allowFocus: false/);
       // Record the loadout first: Pi treats a never-mentioned extension tool as newly
       // registered on the next resume, while a recorded removal stays inactive.
       declare(next);
@@ -1082,11 +1085,11 @@ nodeTest(
       if (details === undefined) {
         assert.fail("missing macuse result details");
       }
-      const dispatchMeta = isRecord(details.macuse) ? details.macuse : undefined;
+      const dispatchMeta = isRecord(details["macuse"]) ? details["macuse"] : undefined;
       if (dispatchMeta === undefined) {
         assert.fail("missing macuse dispatch meta");
       }
-      assert.equal(dispatchMeta.dispatched, false);
+      assert.equal(dispatchMeta["dispatched"], false);
       const statusCommand = f.session.extensionRunner.getCommand("macuse-status");
       if (statusCommand === undefined) {
         assert.fail("macuse-status command missing");
@@ -1124,7 +1127,7 @@ nodeTest(
     const owner = (pi) => {
       pi.events.on("pi-change-working-dir:resolve-execution-cwd", (request) => {
         if (isRecord(request) && "sessionManager" in request) {
-          request.result = { cwd: "/deleted", error: dirError };
+          request["result"] = { cwd: "/deleted", error: dirError };
         }
       });
     };
@@ -1149,10 +1152,10 @@ nodeTest(
     );
     const details = isRecord(toolResult.details) ? toolResult.details : undefined;
     const macuseMeta =
-      details !== undefined && isRecord(details.macuse) ? details.macuse : undefined;
+      details !== undefined && isRecord(details["macuse"]) ? details["macuse"] : undefined;
     assert.ok(macuseMeta !== undefined);
-    assert.equal(macuseMeta.dispatched, false);
-    assert.equal(macuseMeta.outcome, "not_dispatched");
+    assert.equal(macuseMeta["dispatched"], false);
+    assert.equal(macuseMeta["outcome"], "not_dispatched");
     assert.deepEqual(f.errors, []);
   },
 );

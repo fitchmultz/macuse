@@ -8,7 +8,8 @@ struct DragDestination {
     snapshot = try action["toSnapshotId"].map { _ in
       try store.get(action.string("toSnapshotId")).requireWindow()
     }
-    id = try action["toWindowId"].map { _ in try action.integer("toWindowId") } ?? snapshot?.windowId
+    id =
+      try action["toWindowId"].map { _ in try action.integer("toWindowId") } ?? snapshot?.windowId
     if let id { try snapshot?.validateExplicitTarget(["windowId": id]) }
   }
 }
@@ -124,9 +125,12 @@ struct LiveDrag {
     checkPresentation: @escaping @MainActor (NativeWindow) async throws -> Void = {
       try await checkOCRPresentation($0)
     },
-    capture: @escaping @MainActor (NativeWindow) async throws -> OCRPage = { try await ocrPage(in: $0) }
+    capture: @escaping @MainActor (NativeWindow) async throws -> OCRPage = {
+      try await ocrPage(in: $0)
+    }
   ) async throws -> ResolvedDrag {
-    let source, end: ResolvedDrag.Endpoint
+    let source: ResolvedDrag.Endpoint
+    let end: ResolvedDrag.Endpoint
     let id = destination.id
     func params(_ base: NativeWindow?, destination: Bool) -> Object {
       if destination, let id { return ["windowId": id] }
@@ -146,7 +150,9 @@ struct LiveDrag {
         return ResolvedDrag.Endpoint(hit, selector)
       }
       if let shared { return ResolvedDrag.Endpoint(shared, endpoint.element) }
-      let base = try await AXWorker.run { [args = JSONPayload(args)] in try resolveWindow(args.object, nil) }
+      let base = try await AXWorker.run { [args = JSONPayload(args)] in
+        try resolveWindow(args.object, nil)
+      }
       if let pin, !sameWindow(base, pin) {
         throw RPCError(.targetChanged, "Drag window changed during batch.")
       }
@@ -167,7 +173,10 @@ struct LiveDrag {
         // the original source geometry while the destination label appears.
         let shared = id == nil || id == base.id
         let args = params(base, destination: true)
-        let parent = try await shared ? base : AXWorker.run { [args = JSONPayload(args)] in try resolveWindow(args.object, nil) }
+        let parent =
+          try await shared
+          ? base
+          : AXWorker.run { [args = JSONPayload(args)] in try resolveWindow(args.object, nil) }
         try otherSnapshot?.validate(parent)
         let otherWindow: NativeWindow
         if shared, ref.childRole == other.childRole {
@@ -180,31 +189,37 @@ struct LiveDrag {
           destinationParent = parent
           var childTarget = args
           childTarget["pid"] = parent.pid
-          otherWindow = try await AXWorker.run { [childTarget = JSONPayload(childTarget)] in try resolveWindow(childTarget.object, role) }
+          otherWindow = try await AXWorker.run { [childTarget = JSONPayload(childTarget)] in
+            try resolveWindow(childTarget.object, role)
+          }
           guard otherWindow.parentEl == parent.el, otherWindow.birth == parent.birth else {
             throw RPCError(.targetChanged, "Attached \(role) changed.")
           }
         } else {
           otherWindow = parent
         }
-        try destinationPin?.validate(parent: parent, window: otherWindow, allowMovement: allowMovement)
+        try destinationPin?.validate(
+          parent: parent, window: otherWindow, allowMovement: allowMovement)
         destinationPin = OCRPin(parent: parent, window: otherWindow)
         // An interrupted capture must retry against the same AX frames.
         // A completed, unmatched pair can follow the next layout.
         allowMovement = false
-        guard let pair = try await Self.visualPair(
-          from: window, query: query, to: otherWindow, destination: second, deadline: deadline,
-          checkPresentation: checkPresentation, capture: capture)
+        guard
+          let pair = try await Self.visualPair(
+            from: window, query: query, to: otherWindow, destination: second, deadline: deadline,
+            checkPresentation: checkPresentation, capture: capture)
         else {
           allowMovement = true
           return nil
         }
-        let visual = VisualPointer(match: pair.to, parent: parent, window: otherWindow, childRole: other.childRole)
+        let visual = VisualPointer(
+          match: pair.to, parent: parent, window: otherWindow, childRole: other.childRole)
         paired = ResolvedDrag.Endpoint((parent, otherWindow, .visual(visual)), other)
         return pair.from
       }
       let hit = try await ref.resolve(
-        target: target, pinned: pinned, prior: prior, deadline: deadline, resolveWindow: resolveWindow,
+        target: target, pinned: pinned, prior: prior, deadline: deadline,
+        resolveWindow: resolveWindow,
         ocrLookup: lookupPair)
       guard let paired else { throw RPCError(.targetNotFound, "Missing OCR drag destination.") }
       source = ResolvedDrag.Endpoint(hit, ref)
@@ -247,10 +262,12 @@ struct ResolvedDrag {
       var target: Object = ["pid": parent.pid]
       target["windowId"] = parent.id
       let base = try Discovery().resolveWindow(target)
-      guard sameWindow(base, parent), parent.document == nil || base.document == parent.document else {
+      guard sameWindow(base, parent), parent.document == nil || base.document == parent.document
+      else {
         throw RPCError(.targetChanged, "Drag window or document changed before input.")
       }
-      let live = try selector?.childRole == nil
+      let live =
+        try selector?.childRole == nil
         ? base : Discovery().resolveWindow(target, childRole: selector?.childRole)
       guard sameWindow(live, window), live.parentEl == window.parentEl, live.frame == window.frame,
         window.document == nil || live.document == window.document
@@ -271,7 +288,10 @@ struct ResolvedDrag {
   func validate(from start: CGPoint, to end: CGPoint) throws {
     try from.validate(start, deadline: deadline)
     if from.visual != nil, to.visual != nil, sameOCRWindow(from.parent, to.parent),
-      sameOCRWindow(from.window, to.window) { return }
+      sameOCRWindow(from.window, to.window)
+    {
+      return
+    }
     try to.validate(end, deadline: deadline)
   }
 }

@@ -92,7 +92,7 @@ nodeTest("aborting one of two cold calls does not stop the remote bridge", async
           },
         };
         handlers.onStdout(
-          Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, result })}\n`),
+          Buffer.from(`${JSON.stringify({ jsonrpc: "2.0", id: request["id"], result })}\n`),
         );
       },
     };
@@ -232,7 +232,7 @@ nodeTest("a failed cold launch is not dispatched and the next call reconnects", 
             Buffer.from(
               `${JSON.stringify({
                 jsonrpc: "2.0",
-                id: frame.id,
+                id: frame["id"],
                 result: {
                   content: [{ type: "text", text: "reconnected" }],
                   isError: false,
@@ -628,8 +628,8 @@ nodeTest(
 
     const listed = await remote.callTool("macuse_list", {}, { cwd: "/Users/remote/folder" });
     assert.deepEqual(listed.content, [{ type: "text", text: "Remote Mac 🖥" }]);
-    assert.equal(listed.structuredContent.cwd, "/Users/remote/folder");
-    assert.deepEqual(listed.structuredContent.settings, settings);
+    assert.equal(listed.structuredContent["cwd"], "/Users/remote/folder");
+    assert.deepEqual(listed.structuredContent["settings"], settings);
     await remote.callTool("macuse_record_start", {});
     const abort = new AbortController();
     const pending = remote.callTool("macuse_wait", {}, { signal: abort.signal });
@@ -639,7 +639,7 @@ nodeTest(
     await refused;
     await cancelled.promise;
     assert.equal(
-      (await remote.callTool("macuse_record_status", {})).structuredContent.active,
+      (await remote.callTool("macuse_record_status", {})).structuredContent["active"],
       true,
     );
     const privateResult = await remote.callTool(
@@ -652,7 +652,7 @@ nodeTest(
         },
       },
     );
-    assert.equal(privateResult.structuredContent.codeAccepted, true);
+    assert.equal(privateResult.structuredContent["codeAccepted"], true);
     assert.equal(JSON.stringify(privateResult).includes("012345"), false);
     assert.equal(stderr.includes("012345"), false);
     const message =
@@ -666,7 +666,7 @@ nodeTest(
         },
       },
     );
-    assert.deepEqual(unavailable.structuredContent.codeError, {
+    assert.deepEqual(unavailable.structuredContent["codeError"], {
       code: "code_entry_unavailable",
       message,
     });
@@ -678,10 +678,13 @@ nodeTest(
         requestCode: () => assert.fail("an invalid host must not open a prompt"),
       },
     );
-    const invalidHostError = invalidHost.structuredContent.codeError;
+    const invalidHostError = invalidHost.structuredContent["codeError"];
     assert.ok(isObject(invalidHostError));
-    assert.equal(invalidHostError.code, "code_entry_unavailable");
-    assert.equal((await remote.callTool("macuse_record_stop", {})).structuredContent.active, false);
+    assert.equal(invalidHostError["code"], "code_entry_unavailable");
+    assert.equal(
+      (await remote.callTool("macuse_record_stop", {})).structuredContent["active"],
+      false,
+    );
     await remote.stop();
     assert.match(stderr, /stopped\n/u);
     assert.equal(processExits, 1);

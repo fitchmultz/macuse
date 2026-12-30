@@ -12,7 +12,8 @@ import { isDeepStrictEqual, parseArgs } from "node:util";
 import { originalPageActions } from "../lib/browser-link.mjs";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { MacuseSession as Session } from "../lib/macuse-session.mjs";
-import { validationSession, withCleanup, withSignals } from "./macuse-utils.mjs";
+import { withCleanup, withSignals } from "../lib/process-signals.mjs";
+import { validationSession } from "./macuse-utils.mjs";
 /** @typedef {Pick<Session, "callTool">} MacuseSession */
 
 // Observe the page's own events, independently of the extension's isolated world.
@@ -177,8 +178,12 @@ const pages = new Map([
 /** @typedef {import("../lib/macuse-session.mjs").MacuseStructuredContent} Result */
 /** @param {Result} result */
 function unchanged(result) {
-  assert.equal(result.browserTabChanged, false, "Selected tab changed or could not be checked");
-  assert.equal(result.browserFocusChanged, false, "Window focus changed or could not be checked");
+  assert.equal(result["browserTabChanged"], false, "Selected tab changed or could not be checked");
+  assert.equal(
+    result["browserFocusChanged"],
+    false,
+    "Window focus changed or could not be checked",
+  );
 }
 
 /** @param {MacuseSession} session @param {string} browserId @param {string} tabId */
@@ -194,7 +199,7 @@ function inTab(session, browserId, tabId) {
       assert.equal(result.isError, true);
       assert.equal(result.dispatched, false);
       if (typeof failure === "string") {
-        assert.equal(result.error?.code, failure);
+        assert.equal(result.error?.["code"], failure);
       } else {
         assert.match(result.error?.message ?? "", failure);
       }
@@ -219,9 +224,9 @@ async function checkReads(act) {
   const links = { type: "page_read", format: "links", css: "nav", query: "REPORT", count: 1 };
   for (const [start, title] of ["First report", "Second report"].entries()) {
     const page = await act({ ...links, start });
-    assert.equal(page.total, 2);
-    assert.equal(page.hasMore, start === 0);
-    const rows = items(page.items);
+    assert.equal(page["total"], 2);
+    assert.equal(page["hasMore"], start === 0);
+    const rows = items(page["items"]);
     assert.equal(rows.length, 1);
     const [row] = rows;
     assert.ok(row && Object.values(row).includes(title));
@@ -230,12 +235,18 @@ async function checkReads(act) {
       Object.values(row).some((value) => typeof value === "string" && value.endsWith(path)),
     );
   }
-  const controls = items((await act({ type: "page_read", css: "main" })).items);
-  assert.ok(controls.some((item) => item.role === "textbox" && item.name === "Report filter"));
-  assert.ok(controls.some((item) => item.role === "checkbox" && item.name === "Include archived"));
-  const refresh = controls.filter((item) => item.role === "button" && item.name === "Refresh");
+  const controls = items((await act({ type: "page_read", css: "main" }))["items"]);
+  assert.ok(
+    controls.some((item) => item["role"] === "textbox" && item["name"] === "Report filter"),
+  );
+  assert.ok(
+    controls.some((item) => item["role"] === "checkbox" && item["name"] === "Include archived"),
+  );
+  const refresh = controls.filter(
+    (item) => item["role"] === "button" && item["name"] === "Refresh",
+  );
   assert.equal(refresh.length, 1);
-  const ref = refresh[0]?.ref;
+  const ref = refresh[0]?.["ref"];
   assert.ok(typeof ref === "string" && ref.length > 0);
   return ref;
 }
@@ -250,10 +261,10 @@ async function checkLinksAndRows(act, url) {
     { page: { count: 2 }, expected: [first, second], hasMore: false },
   ]) {
     const rows = await act({ type: "page_read", format: "rows", css: "table", ...page });
-    assert.equal(rows.total, 2);
-    assert.equal(rows.hasMore, hasMore);
+    assert.equal(rows["total"], 2);
+    assert.equal(rows["hasMore"], hasMore);
     assert.deepEqual(
-      items(rows.items).map((row) => row.cells),
+      items(rows["items"]).map((row) => row["cells"]),
       expected,
     );
   }
@@ -261,13 +272,13 @@ async function checkLinksAndRows(act, url) {
   await act(readLinks, /\bcount\b/i);
   const links = await act({ ...readLinks, count: 1 });
   assert.deepEqual(
-    items(links.items).map((link) => link.name),
+    items(links["items"]).map((link) => link["name"]),
     [longText],
   );
-  assert.equal(items(links.items)[0]?.href, `${url}#destination`);
+  assert.equal(items(links["items"])[0]?.["href"], `${url}#destination`);
   for (const css of ["#blank", "#blank span", "#svg-child"]) {
     const refusal = await act({ type: "page_click", target: { css } }, "focus_required");
-    assert.equal(refusal.href, `${url}#destination`);
+    assert.equal(refusal["href"], `${url}#destination`);
   }
   await act({ type: "page_click", target: { css: "#same" } });
   await act({ type: "page_wait", url: "#same-tab" });
@@ -278,12 +289,12 @@ async function checkMultipleSelection(act) {
   const select = { type: "page_select", target: { role: "listbox", name: "Choices" } };
   const inspect = { type: "page_click", target: { css: "#inspect" } };
   const unchangedChoice = await act({ ...select, value: "C" });
-  assert.equal(unchangedChoice.dispatched, false);
-  assert.equal(unchangedChoice.verified, true);
+  assert.equal(unchangedChoice["dispatched"], false);
+  assert.equal(unchangedChoice["verified"], true);
   await act(inspect);
   const added = await act({ ...select, value: "B" });
-  assert.equal(added.dispatched, true);
-  assert.equal(added.verified, true);
+  assert.equal(added["dispatched"], true);
+  assert.equal(added["verified"], true);
   await act(inspect);
 }
 
@@ -295,17 +306,17 @@ async function checkControls(act, url) {
     target: { role: "textbox", name: "Report filter" },
     value: "Résumé",
   });
-  assert.equal(fill.verified, true);
+  assert.equal(fill["verified"], true);
   const target = { role: "checkbox", name: "Include archived" };
   const check = { type: "page_check", target, checked: true };
-  assert.equal((await act(check)).verified, true);
-  assert.equal((await act(check)).dispatched, false);
+  assert.equal((await act(check))["verified"], true);
+  assert.equal((await act(check))["dispatched"], false);
   const order = await act({
     type: "page_select",
     target: { name: "Order" },
     value: "Alphabetical",
   });
-  assert.equal(order.verified, true);
+  assert.equal(order["verified"], true);
   await checkMultipleSelection(act);
   await act({ type: "page_click", target: { role: "button", name: "Publish" } }, /disabled/i);
   await act({ type: "page_click", target: { ref } });
@@ -317,7 +328,7 @@ async function checkControls(act, url) {
   await checkLinksAndRows(act, url);
   const log = await act({ type: "page_read", format: "text", css: "#events" });
   assert.equal(
-    log.text,
+    log["text"],
     "ready loaded input:Résumé change:Résumé change:true change:az " +
       "selected:AC input:ABC change:ABC selected:ABC refresh nested",
   );
@@ -348,10 +359,10 @@ async function profile(session, requested) {
     includeApps: false,
   });
   assert.equal(result.isError, false, result.error?.message);
-  const browsers = items(result.browsers);
+  const browsers = items(result["browsers"]);
   assert.ok(browsers.length > 0, "No linked browser available");
   assert.ok(requested !== undefined || browsers.length === 1, "Choose a profile with --browser-id");
-  const found = browsers.find((item) => requested === undefined || item.browserId === requested);
+  const found = browsers.find((item) => requested === undefined || item["browserId"] === requested);
   assert.ok(found, "Requested browser is not linked");
   const { browserId, extensionVersion, installation, pageEvalAvailable, supportedActions } = found;
   assert.ok(typeof browserId === "string" && browserId !== "");
@@ -363,11 +374,11 @@ async function profile(session, requested) {
   return {
     browserId,
     extensionVersion,
-    currentWorker: found.versionSkew === false,
+    currentWorker: found["versionSkew"] === false,
     installation,
     pageEvalAvailable,
     supported: new Set(supportedActions),
-    tabs: items(found.tabs),
+    tabs: items(found["tabs"]),
   };
 }
 
@@ -386,9 +397,9 @@ function checkAdvertisement({ supported, installation, pageEvalAvailable }) {
 
 /** @param {Profile} browser */
 function selected({ tabs }) {
-  const active = tabs.filter((tab) => tab.selected === true);
+  const active = tabs.filter((tab) => tab["selected"] === true);
   assert.ok(active.length > 0, "No selected tab to check");
-  return new Map(active.map((tab) => [tab.browserWindowId, tab.tabId]));
+  return new Map(active.map((tab) => [tab["browserWindowId"], tab["tabId"]]));
 }
 
 /** @param {MacuseSession} session @param {Profile} browser @param {string} tabId */
@@ -406,13 +417,13 @@ function probeInTab(session, { browserId, supported }, tabId) {
       actions: [{ type: "page_click", target: { css: "#canary" } }, action],
     });
     assert.equal(result.isError, true, type);
-    assert.equal(result.error?.code, "unsupported_action", type);
+    assert.equal(result.error?.["code"], "unsupported_action", type);
     assert.equal(result.dispatched, false);
     assert.equal(result.outcome, "not_dispatched");
     assert.equal(result.completedCount, 0);
     assert.equal(result.steps.length, 0);
-    assert.equal(result.browserFocusChanged, null);
-    assert.equal(result.browserTabChanged, null);
+    assert.equal(result["browserFocusChanged"], null);
+    assert.equal(result["browserTabChanged"], null);
     return null;
   };
 }
@@ -422,7 +433,7 @@ async function checkCapabilities(act, probe, files, currentWorker) {
   const expected = ["ready", "loaded"];
   const scroll = await probe("page_scroll", { to: "top", dy: 320 });
   if (scroll !== null) {
-    assert.equal(scroll.scrollY, 320);
+    assert.equal(scroll["scrollY"], 320);
     // Hidden pages can defer scroll events. Sample the viewport from the page itself.
     await act({ type: "page_click", target: { css: "#measure" } });
     expected.push("scroll:320");
@@ -444,17 +455,17 @@ async function checkCapabilities(act, probe, files, currentWorker) {
     await writeFile(path, bytes);
     const upload = await probe("page_upload", { target: { css: "#upload" }, path });
     if (upload !== null) {
-      assert.equal(upload.verified, true);
+      assert.equal(upload["verified"], true);
       await act({ type: "page_wait", text: name });
       expected.push(`received:${name}`);
     }
   }
   const evaluation = await probe("page_eval", { expression: "Promise.resolve(document.title)" });
   if (evaluation !== null) {
-    assert.equal(evaluation.result, "Macuse capabilities");
+    assert.equal(evaluation["result"], "Macuse capabilities");
   }
   const log = await act({ type: "page_read", format: "text", css: "#events" });
-  assert.equal(log.text, expected.join(" "));
+  assert.equal(log["text"], expected.join(" "));
 }
 
 /** @param {MacuseSession} session @param {string} browserId @param {string} tabId @param {string} url */
@@ -472,10 +483,10 @@ async function readLateDocument(session, browserId, tabId, url) {
   assert.equal(result.isError, false, result.error?.message);
   unchanged(result);
   const [navigation, read] = result.steps;
-  assert.equal(navigation?.verified, true);
-  assert.equal(navigation.url, url);
-  assert.ok(typeof read?.text === "string");
-  const marker = /^late ([a-f0-9]+) interactive response:(\d+) image-pending$/u.exec(read.text);
+  assert.equal(navigation?.["verified"], true);
+  assert.equal(navigation["url"], url);
+  assert.ok(typeof read?.["text"] === "string");
+  const marker = /^late ([a-f0-9]+) interactive response:(\d+) image-pending$/u.exec(read["text"]);
   assert.ok(marker, "Expected the new interactive document with its image still pending");
   return { nonce: marker[1], responseMs: Number(marker[2]) };
 }
@@ -492,14 +503,14 @@ async function validate(session, browser, url, { files, lateNavigation, cleanupS
   });
   const { tabId } = opened;
   assert.ok(typeof tabId === "string" && tabId.length > 0, opened.error?.message);
-  assert.ok(!browser.tabs.some((tab) => tab.tabId === tabId), "Expected a new fixture tab");
+  assert.ok(!browser.tabs.some((tab) => tab["tabId"] === tabId), "Expected a new fixture tab");
   const act = inTab(session, browserId, tabId);
   await withCleanup(
     async () => {
       session.signal.throwIfAborted();
       assert.equal(opened.isError, false, opened.error?.message);
       unchanged(opened);
-      assert.equal(opened.steps[0]?.url, `${url}capabilities`);
+      assert.equal(opened.steps[0]?.["url"], `${url}capabilities`);
       await checkCapabilities(
         act,
         probeInTab(session, browser, tabId),
@@ -520,18 +531,18 @@ async function validate(session, browser, url, { files, lateNavigation, cleanupS
     },
     async () => {
       const current = await profile(cleanupSession, browserId);
-      const fixture = current.tabs.find((tab) => tab.tabId === tabId);
+      const fixture = current.tabs.find((tab) => tab["tabId"] === tabId);
       assert.ok(
-        fixture?.selected === false &&
-          typeof fixture.url === "string" &&
-          fixture.url.startsWith(url),
+        fixture?.["selected"] === false &&
+          typeof fixture["url"] === "string" &&
+          fixture["url"].startsWith(url),
         "Fixture tab no longer inactive or on the loopback server; not closing it",
       );
       await inTab(cleanupSession, browserId, tabId)({ type: "page_close" });
     },
   );
   const after = await profile(session, browserId);
-  assert.ok(!after.tabs.some((tab) => tab.tabId === tabId), "Fixture tab still open");
+  assert.ok(!after.tabs.some((tab) => tab["tabId"] === tabId), "Fixture tab still open");
   assert.ok(isDeepStrictEqual(selected(after), before), "Selected tabs changed");
 }
 

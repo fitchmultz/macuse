@@ -1,10 +1,13 @@
 import Foundation
 
-private typealias RowPredicate<Column: Sendable> = (column: Column, text: String, mode: TextMatchMode)
+private typealias RowPredicate<Column: Sendable> = (
+  column: Column, text: String, mode: TextMatchMode
+)
 
 struct RowQuery: Sendable {
   private enum Column: Sendable {
-    case index(Int), header(String)
+    case index(Int)
+    case header(String)
 
     init(_ raw: Any) throws {
       if let name = raw as? String, !name.isEmpty {
@@ -15,7 +18,8 @@ struct RowQuery: Sendable {
       {
         self = .index(index)
       } else {
-        throw RPCError(.invalidArgument, "A column must be a nonempty header or a nonnegative integer index.")
+        throw RPCError(
+          .invalidArgument, "A column must be a nonempty header or a nonnegative integer index.")
       }
     }
   }
@@ -31,24 +35,26 @@ struct RowQuery: Sendable {
       }
       return try values.map(Column.init)
     }
-    predicates = try fields["where"].map { raw in
-      guard let conditions = raw as? [Object], !conditions.isEmpty else {
-        throw RPCError(.invalidArgument, "where must be a nonempty array of column conditions.")
-      }
-      return try conditions.map { condition in
-        guard let column = condition["column"], let text = condition["text"] as? String,
-          condition.keys.allSatisfy({ ["column", "text", "matchMode"].contains($0) })
-        else {
-          throw RPCError(.invalidArgument,
-            "Each where condition requires column and text, with optional matchMode.")
+    predicates =
+      try fields["where"].map { raw in
+        guard let conditions = raw as? [Object], !conditions.isEmpty else {
+          throw RPCError(.invalidArgument, "where must be a nonempty array of column conditions.")
         }
-        let mode = try TextMatchMode(condition["matchMode"] ?? "exact")
-        guard !text.isEmpty || mode == .exact else {
-          throw RPCError(.invalidArgument, "Empty cell text requires exact matching.")
+        return try conditions.map { condition in
+          guard let column = condition["column"], let text = condition["text"] as? String,
+            condition.keys.allSatisfy({ ["column", "text", "matchMode"].contains($0) })
+          else {
+            throw RPCError(
+              .invalidArgument,
+              "Each where condition requires column and text, with optional matchMode.")
+          }
+          let mode = try TextMatchMode(condition["matchMode"] ?? "exact")
+          guard !text.isEmpty || mode == .exact else {
+            throw RPCError(.invalidArgument, "Empty cell text requires exact matching.")
+          }
+          return try (Column(column), text, mode)
         }
-        return try (Column(column), text, mode)
-      }
-    } ?? []
+      } ?? []
   }
 
   func resolve(names: [Int: String], count: Int?) throws -> ResolvedRowQuery {
@@ -63,14 +69,16 @@ struct RowQuery: Sendable {
           throw RPCError(.targetNotFound, "No column has header \(name.debugDescription).")
         }
         guard positions.count == 1 else {
-          throw RPCError(.ambiguousTarget,
+          throw RPCError(
+            .ambiguousTarget,
             "Multiple columns have header \(name.debugDescription). Use a column index.")
         }
         index = position
       }
       // Header labels alone don't establish the width of a sparse table.
       if let count, index >= count {
-        throw RPCError(.targetNotFound, "Column index \(index) is outside the table's \(count) columns.")
+        throw RPCError(
+          .targetNotFound, "Column index \(index) is outside the table's \(count) columns.")
       }
       return index
     }

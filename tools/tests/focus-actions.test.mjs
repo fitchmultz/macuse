@@ -40,11 +40,11 @@ function trackServerSockets(server) {
 
 /** @param {import("node:test").TestContext} t */
 async function isolate(t) {
-  const previous = process.env.HOME;
+  const previous = process.env["HOME"];
   const home = await mkdtemp("/tmp/macuse-focus-");
   /** @type {Array<() => unknown>} */
   const cleanups = [];
-  process.env.HOME = home;
+  process.env["HOME"] = home;
   t.after(async () => {
     /** @type {unknown[]} */
     const errors = [];
@@ -58,9 +58,9 @@ async function isolate(t) {
       }
     } finally {
       if (previous === undefined) {
-        delete process.env.HOME;
+        delete process.env["HOME"];
       } else {
-        process.env.HOME = previous;
+        process.env["HOME"] = previous;
       }
       await rm(home, { recursive: true, force: true });
     }
@@ -90,7 +90,7 @@ async function watch(trackCleanup) {
   const rows = [];
   const stop = await listenFocusActions((row) => {
     rows.push(row);
-    (row.event === "start" ? started : ended).resolve(row);
+    (row["event"] === "start" ? started : ended).resolve(row);
   }, controller.signal);
   trackCleanup(stop);
   return { controller, stop, rows, started: started.promise, ended: ended.promise };
@@ -98,16 +98,16 @@ async function watch(trackCleanup) {
 
 /** @param {Record<string, unknown>[]} rows @param {Record<string, unknown>} batch @param {boolean|null} changed */
 function assertBatch(rows, batch, changed) {
-  const batchId = rows[0]?.batchId;
+  const batchId = rows[0]?.["batchId"];
   assert.ok(Number.isSafeInteger(batchId));
   for (const row of rows) {
-    assert.ok(typeof row.at === "string");
-    assert.equal(new Date(row.at).toISOString(), row.at);
+    assert.ok(typeof row["at"] === "string");
+    assert.equal(new Date(row["at"]).toISOString(), row["at"]);
   }
   const base = { source: "macuse", batchId, ...batch };
   assert.deepEqual(rows, [
-    { ...base, at: rows[0]?.at, event: "start" },
-    { ...base, at: rows[1]?.at, event: "end", dispatched: true, userFocusChanged: changed },
+    { ...base, at: rows[0]?.["at"], event: "start" },
+    { ...base, at: rows[1]?.["at"], event: "end", dispatched: true, userFocusChanged: changed },
   ]);
 }
 
@@ -180,7 +180,7 @@ nodeTest(
     const server = createNetServer((socket) => {
       readFrames(socket, toBrowser, (id, { step }) => {
         const reply =
-          isObject(step) && step.type === "page_tabs"
+          isObject(step) && step["type"] === "page_tabs"
             ? { browser: "Chrome", tabs: [], supportedActions: ["page_click"] }
             : { tabId: "7", verified: true, dispatched: true, title: "private" };
         const body = Buffer.from(JSON.stringify({ id, ...reply }));
@@ -384,8 +384,8 @@ nodeTest(
     const batchIds = [];
     const seenFour = Promise.withResolvers();
     const stop = await listenFocusActions((row) => {
-      if (row.event === "start") {
-        batchIds.push(row.batchId);
+      if (row["event"] === "start") {
+        batchIds.push(row["batchId"]);
         if (batchIds.length === 4) {
           seenFour.resolve(undefined);
         }

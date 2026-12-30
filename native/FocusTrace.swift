@@ -35,9 +35,13 @@ struct FocusTarget: Equatable, Sendable {
   }
 
   init(_ element: AXUIElement?) {
-    guard let element else { self.init(); return }
+    guard let element else {
+      self.init()
+      return
+    }
     let pid = axPid(element)
-    let window = axWindowId(for: element)
+    let window =
+      axWindowId(for: element)
       ?? axElement(element, kAXWindowAttribute).flatMap { axWindowId(for: $0) }
     self.init(
       pid: pid, app: pid.flatMap { NSRunningApplication(processIdentifier: $0)?.localizedName },
@@ -45,12 +49,18 @@ struct FocusTarget: Equatable, Sendable {
   }
 
   var json: Object {
-    ["pid": nullable(pid), "app": nullable(app), "windowId": nullable(windowId), "role": nullable(role)]
+    [
+      "pid": nullable(pid), "app": nullable(app), "windowId": nullable(windowId),
+      "role": nullable(role),
+    ]
   }
 }
 
 private func focusRow(_ at: Date, _ event: String) -> Object {
-  ["at": at.ISO8601Format(.init(includingFractionalSeconds: true)), "source": "focus", "event": event]
+  [
+    "at": at.ISO8601Format(.init(includingFractionalSeconds: true)), "source": "focus",
+    "event": event,
+  ]
 }
 
 struct FocusLog {
@@ -63,8 +73,10 @@ struct FocusLog {
   ) -> sending Object? {
     let moved = previous?.recipient != focus.recipient
     let initial = previous == nil
-    guard initial || moved || previous?.pid != focus.pid || previous?.app != focus.app
-      || keyboard != lastKeyboard || pointer != lastPointer else { return nil }
+    guard
+      initial || moved || previous?.pid != focus.pid || previous?.app != focus.app
+        || keyboard != lastKeyboard || pointer != lastPointer
+    else { return nil }
     if moved, focus.recipient != nil { recipient += 1 }
     previous = focus
     lastKeyboard = keyboard
@@ -85,7 +97,9 @@ struct FocusNotice: Sendable {
     kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification,
   ]
   private enum Subject: Sendable {
-    case element(AXReference), app(FocusTarget), dropped(Int)
+    case element(AXReference)
+    case app(FocusTarget)
+    case dropped(Int)
   }
   private let at: Date
   private let name: String
@@ -169,16 +183,21 @@ private actor FocusProbe {
     let system = AXIsProcessTrusted() ? AXUIElementCreateSystemWide() : nil
     var pids = Set<pid_t>()
     if system != nil {
-      if let front = NSWorkspace.shared.frontmostApplication { pids.insert(front.processIdentifier) }
+      if let front = NSWorkspace.shared.frontmostApplication {
+        pids.insert(front.processIdentifier)
+      }
       for id in BrowserFamily.linkedBundleIDs {
-        pids.formUnion(NSRunningApplication.runningApplications(withBundleIdentifier: id).map(\.processIdentifier))
+        pids.formUnion(
+          NSRunningApplication.runningApplications(withBundleIdentifier: id).map(
+            \.processIdentifier))
       }
     }
-    subscriptions.setWatches(pids.flatMap { pid in
-      let app = AXUIElementCreateApplication(pid)
-      AXUIElementSetMessagingTimeout(app, 0.25)
-      return AXWatch.on(pid, app, FocusNotice.notifications)
-    }, wake: wake)
+    subscriptions.setWatches(
+      pids.flatMap { pid in
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        return AXWatch.on(pid, app, FocusNotice.notifications)
+      }, wake: wake)
     try Task.checkCancellation()
     var rows = [Object]()
     for note in notices {
@@ -231,7 +250,8 @@ private actor FocusProbe {
     while true {
       try Task.checkCancellation()
       guard !wake.invalidated else { throw CancellationError() }
-      let seen = wake.revision, notices = pending.drain()
+      let seen = wake.revision
+      let notices = pending.drain()
       let rows = try await probe.sample(wake, notices: notices)
       try Task.checkCancellation()
       guard !wake.invalidated else { throw CancellationError() }

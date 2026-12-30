@@ -84,24 +84,24 @@ nodeTest(
       const request = { name: "macuse_act", arguments: {} };
       const first = await client.callTool(request);
       assert.ok(isObject(first.structuredContent));
-      assert.equal(first.structuredContent.outcome, "not_dispatched");
-      assert.deepEqual(first.structuredContent.error, {
+      assert.equal(first.structuredContent["outcome"], "not_dispatched");
+      assert.deepEqual(first.structuredContent["error"], {
         message: "Macuse failed to start: startup unavailable",
       });
       for (const short of [false, true]) {
         const retry = await client.callTool({ ...request, arguments: { short } });
         assert.ok(isObject(retry.structuredContent));
-        assert.equal(retry.structuredContent.outcome, "unknown");
-        assert.deepEqual(retry.structuredContent.error, {
+        assert.equal(retry.structuredContent["outcome"], "unknown");
+        assert.deepEqual(retry.structuredContent["error"], {
           message: short
             ? "permission denied"
             : "The original error exceeded the MCP stdio reply budget.",
           code: "unknown_outcome",
         });
-        assert.equal(retry.structuredContent.dispatched, true);
-        assert.equal(retry.structuredContent.browserTabChanged, false);
-        assert.equal(retry.structuredContent.browserFocusChanged, true);
-        assert.deepEqual(retry.structuredContent.steps, [
+        assert.equal(retry.structuredContent["dispatched"], true);
+        assert.equal(retry.structuredContent["browserTabChanged"], false);
+        assert.equal(retry.structuredContent["browserFocusChanged"], true);
+        assert.deepEqual(retry.structuredContent["steps"], [
           {
             type: "page_click",
             status: "unknown",
@@ -224,18 +224,18 @@ nodeTest(
     );
     const [line] = /** @type {unknown[]} */ (await response);
     const reply = /** @type {unknown} */ (JSON.parse(String(line)));
-    assert.ok(isObject(reply) && isObject(reply.result), String(line));
-    assert.equal(reply.id, 1);
+    assert.ok(isObject(reply) && isObject(reply["result"]), String(line));
+    assert.equal(reply["id"], 1);
     const { result } = reply;
-    assert.equal(result.resultType, "complete");
-    assert.ok(isObject(result._meta));
-    const server = result._meta[SERVER_INFO_META_KEY];
+    assert.equal(result["resultType"], "complete");
+    assert.ok(isObject(result["_meta"]));
+    const server = result["_meta"][SERVER_INFO_META_KEY];
     assert.ok(isObject(server));
-    assert.equal(server.name, "macuse");
-    assert.equal(result.isError, true);
-    assert.ok(isObject(result.structuredContent));
-    assert.equal(result.structuredContent.outcome, "unknown");
-    assert.deepEqual(result.structuredContent.error, {
+    assert.equal(server["name"], "macuse");
+    assert.equal(result["isError"], true);
+    assert.ok(isObject(result["structuredContent"]));
+    assert.equal(result["structuredContent"]["outcome"], "unknown");
+    assert.deepEqual(result["structuredContent"]["error"], {
       message:
         "macuse failed: tool call threw. Inspect application state; do not automatically replay an action.",
     });

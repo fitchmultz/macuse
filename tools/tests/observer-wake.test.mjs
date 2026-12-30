@@ -13,7 +13,7 @@ nodeTest(
         repoTestPath("../../native/Protocol.swift"),
         repoTestPath("../../native/Observer.swift"),
         repoTestPath("./test-helpers.swift"),
-        repoTestPath("./observer-wake.swift"),
+        repoTestPath("./ObserverWakeTests.swift"),
       ],
       checkOutput(stdout) {
         assert.match(stdout, /Passed AXObserver teardown/u);

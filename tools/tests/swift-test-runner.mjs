@@ -198,6 +198,8 @@ export async function runSwiftCommand(command, args, options) {
   for (const signal of signals) {
     process.on(signal, onSignal);
   }
+  const isSwiftCompile =
+    (command === "xcrun" || command === "/usr/bin/xcrun") && args[0] === "swiftc";
   try {
     const result = await waitForChildClose(child);
     if (state.signal !== undefined) {
@@ -215,6 +217,16 @@ export async function runSwiftCommand(command, args, options) {
       [0, null],
       withStderrTail(`${command} failed (${String(result[0])}/${String(result[1])})`, stderr),
     );
+    if (isSwiftCompile) {
+      assert.doesNotMatch(
+        `${stdout}\n${stderr}`,
+        /ActorIsolatedCall/u,
+        withStderrTail(
+          `${command} emitted Swift ActorIsolatedCall diagnostic (not promoted by -warnings-as-errors)`,
+          `${stdout}\n${stderr}`,
+        ),
+      );
+    }
     return stdout;
   } finally {
     clearTimeout(timeout);

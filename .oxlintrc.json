@@ -11,7 +11,6 @@
     "restriction": "off",
     "nursery": "off"
   },
-  "ignorePatterns": ["node_modules", ".scratch", "subagent-artifacts", "subagent-output"],
   "options": {
     "typeAware": true,
     "typeCheck": false,
@@ -295,9 +294,10 @@
         "checkArrowFunctionBody": false
       }
     ],
-    "unicorn/no-abusive-eslint-disable": "error",
     "typescript/prefer-readonly-parameter-types": "off",
     "no-await-in-loop": "off",
+    "no-new": "off",
+    "unicorn/prefer-add-event-listener": "off",
     "oxc/no-async-endpoint-handlers": "off",
     "require-await": "off",
     "typescript/require-await": "off",
@@ -364,19 +364,7 @@
             "max": 8
           }
         ],
-        "max-lines": "off"
-      }
-    },
-    {
-      "files": [".github/scripts/validate-pi-cli.mjs"],
-      "rules": {
-        "typescript/no-unnecessary-condition": [
-          "error",
-          {
-            "checkTypePredicates": false,
-            "allowConstantLoopConditions": "only-allowed-literals"
-          }
-        ]
+        "max-lines": ["error", { "max": 2000, "skipBlankLines": true, "skipComments": true }]
       }
     },
     {
@@ -410,7 +398,7 @@
       }
     },
     {
-      "files": ["**/*.test-d.{ts,mts,cts}", "**/*.spec-d.{ts,mts,cts}"],
+      "files": ["**/*.test-d.{ts,tsx,mts,cts}", "**/*.spec-d.{ts,tsx,mts,cts}"],
       "rules": {
         "typescript/ban-ts-comment": [
           "error",
@@ -449,7 +437,40 @@
             "max": 8
           }
         ],
-        "max-lines": "off"
+        "max-lines": ["error", { "max": 2000, "skipBlankLines": true, "skipComments": true }]
+      }
+    },
+    {
+      "files": ["roam/**/*.{js,jsx,ts,tsx}"],
+      "plugins": ["react"],
+      "rules": {
+        "react/exhaustive-deps": "off",
+        "react/jsx-key": "error",
+        "react/jsx-no-duplicate-props": "error",
+        "react/jsx-no-undef": "error",
+        "react/react-in-jsx-scope": "off",
+        "react/no-object-type-as-default-prop": "off",
+        "import/no-unassigned-import": [
+          "error",
+          { "allow": ["**/*.css", "server-only", "client-only"] }
+        ]
+      }
+    },
+    {
+      "files": ["roam/**/*.{js,jsx,tsx}"],
+      "plugins": ["jsx-a11y"],
+      "rules": {
+        "jsx-a11y/no-noninteractive-element-interactions": "error",
+        "jsx-a11y/no-noninteractive-tabindex": "error",
+        "jsx-a11y/prefer-tag-over-role": "off",
+        "jsx-a11y/no-autofocus": "off"
+      }
+    },
+    {
+      "files": ["roam/**/*.{jsx,tsx}"],
+      "rules": {
+        "typescript/explicit-module-boundary-types": "off",
+        "typescript/no-misused-promises": ["error", { "checksConditionals": true }]
       }
     }
   ]

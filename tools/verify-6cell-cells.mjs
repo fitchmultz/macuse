@@ -11,6 +11,7 @@ import { satisfies } from "semver";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { primaryTools, recordingTools } from "../lib/tools.mjs";
 import { screenshotData } from "./tests/native-stream-fixture.mjs";
+import { expectDeepEqual } from "./validate-assert.mjs";
 
 /** @typedef {Record<string, unknown>} Fields */
 
@@ -76,8 +77,8 @@ function dependency(name) {
   );
   assert.ok(manifest.startsWith(ancestor + sep), `Wrong distribution: ${manifest}`);
   const pkg = record(JSON.parse(readFileSync(manifest, "utf8")));
-  assert.equal(pkg.name, `@earendil-works/${name}`);
-  return { realpath: dirname(manifest), version: string(pkg.version) };
+  assert.equal(pkg["name"], `@earendil-works/${name}`);
+  return { realpath: dirname(manifest), version: string(pkg["version"]) };
 }
 
 // {} satisfies Pi's wire schema. Macuse's own semantic validator must reject it
@@ -125,8 +126,8 @@ async function connectedMac() {
   );
   return runWithTeardown(
     async () => {
-      const names = records(record(host).declarations)
-        .map((tool) => string(tool.name))
+      const names = records(record(host)["declarations"])
+        .map((tool) => string(tool["name"]))
         .sort();
       assert.deepEqual(names, all);
       const response = record(
@@ -136,12 +137,12 @@ async function connectedMac() {
           argsJson: JSON.stringify(invalid),
         }),
       );
-      assert.equal(response.status, "failed", JSON.stringify(response));
-      const text = records(response.content)
-        .map((part) => string(part.text))
+      assert.equal(response["status"], "failed", JSON.stringify(response));
+      const text = records(response["content"])
+        .map((part) => string(part["text"]))
         .join("\n");
       assert.ok(text.includes(validationMessage), text);
-      return { sdk, names, status: response.status, text, shutdown: "closed" };
+      return { sdk, names, status: response["status"], text, shutdown: "closed" };
     },
     async (failed) => {
       await call(host, "close");
@@ -179,31 +180,22 @@ function stagePlugin() {
     join(scope, "pi-schema"),
     "dir",
   );
-  const plugin = join(stage, "roam");
-  assert.equal(
-    record(JSON.parse(readFileSync(join(plugin, "plugin.json"), "utf8"))).name,
-    "fitchmultz.macuse",
-  );
-  const cliCheck = runRoamCliCheck(stage);
+  const manifest = record(JSON.parse(readFileSync(join(stage, "roam/plugin.json"), "utf8")));
+  assert.equal(manifest["name"], "fitchmultz.macuse");
   // chord.plugins declares roam/ relative to the package. The package is the
   // plugin root so that Chord can also bundle its sibling lib/durable/core.mjs.
-  return { plugin: stage, cliCheck };
+  return { plugin: stage, cliCheck: runRoamCliCheck(stage) };
 }
 
 /** @param {string} stage */
 function runRoamCliCheck(stage) {
-  const manifest = record(JSON.parse(readFileSync(join(root, "package.json"), "utf8")));
-  const range =
-    isObject(manifest.engines) && typeof manifest.engines.node === "string"
-      ? manifest.engines.node.trim()
-      : "";
-  if (range !== "" && !satisfies(process.versions.node, range)) {
-    return {
-      skipped: true,
-      reason: `Node ${process.versions.node} does not satisfy ${range}`,
-    };
+  const { engines } = record(JSON.parse(readFileSync(join(root, "package.json"), "utf8")));
+  const { node } = isObject(engines) ? engines : {};
+  const range = typeof node === "string" ? node.trim() : "";
+  if (range === "" || satisfies(process.versions.node, range)) {
+    return { skipped: false, findings: checkPlugin(stage) };
   }
-  return { skipped: false, findings: checkPlugin(stage) };
+  return { skipped: true, reason: `Node ${process.versions.node} does not satisfy ${range}` };
 }
 
 /** @param {string} stage @returns {Fields[]} */
@@ -238,7 +230,7 @@ function done(ai) {
 /** @param {unknown} conversation @param {unknown} context @param {string} id */
 async function resultFor(conversation, context, id) {
   const page = record(await call(conversation, "entries", {}, 500, undefined, context));
-  const matches = records(page.items)
+  const matches = records(page["items"])
     .filter(({ kind }) => kind === "pi.tool-result")
     .flatMap(({ model }) => records(model))
     .filter(({ toolCallId }) => toolCallId === id);
@@ -275,7 +267,7 @@ return JSON.stringify({
   const script = toolMessage(worker, "codemode", { code }, id);
   /** @param {unknown} request */
   const captureOfferedTools = (request) => {
-    for (const { name } of records(call(ai, "getCurrentTools", record(request).messages))) {
+    for (const { name } of records(call(ai, "getCurrentTools", record(request)["messages"]))) {
       offered.add(string(name));
     }
   };
@@ -302,7 +294,7 @@ return JSON.stringify({
     toolSearch === expectToolSearch,
     `${id}: expected tool_search ${expectToolSearch ? "present" : "absent"} on the initial request`,
   );
-  assert.equal(settled.status, "done", JSON.stringify(settled));
+  assert.equal(settled["status"], "done", JSON.stringify(settled));
   const direct = [...offered].filter((tool) => tool.startsWith("macuse_")).sort();
   assert.deepEqual(direct, []);
   assert.ok(offered.has("codemode"));
@@ -322,16 +314,16 @@ return JSON.stringify({
     assert.match(guidance, /Never replay dispatched/u);
   }
   const opened = record(await call(harness, "harness", context));
-  const conversation = await call(opened.durable, "root", context);
+  const conversation = await call(opened["durable"], "root", context);
   if (expectToolSearch) {
     const result = await resultFor(conversation, context, searchId);
-    assert.equal(result.isError, false, JSON.stringify(result));
-    assert.match(string(records(result.content).at(-1)?.text), /tools\.macuse_act/u);
+    assert.equal(result["isError"], false, JSON.stringify(result));
+    assert.match(string(records(result["content"]).at(-1)?.["text"]), /tools\.macuse_act/u);
   }
   const response = await resultFor(conversation, context, id);
-  assert.equal(response.isError, false, JSON.stringify(response));
+  assert.equal(response["isError"], false, JSON.stringify(response));
   const { names, declared, found, result } = record(
-    JSON.parse(string(records(response.content).at(-1)?.text)),
+    JSON.parse(string(records(response["content"]).at(-1)?.["text"])),
   );
   assert.ok(isUnknownArray(names));
   const codeMode = names.map(string).sort();
@@ -340,21 +332,21 @@ return JSON.stringify({
   assert.deepEqual(declared.map(string).sort(), all);
   assert.equal(found, true);
   const evidence = record(result);
-  assert.equal(evidence.isError, true);
-  assert.equal(record(evidence.error).message, validationMessage);
-  assert.equal(evidence.outcome, "not_dispatched");
-  assert.equal(evidence.dispatched, false);
-  return { direct, codeMode, toolSearch, outcome: evidence.outcome };
+  assert.equal(evidence["isError"], true);
+  assert.equal(record(evidence["error"])["message"], validationMessage);
+  assert.equal(evidence["outcome"], "not_dispatched");
+  assert.equal(evidence["dispatched"], false);
+  return { direct, codeMode, toolSearch, outcome: evidence["outcome"] };
 }
 
 /** @param {string} stage @param {Fields} api */
 async function verifyWebFacet(stage, api) {
   const src = join(root, "dist/src");
   const app = join(src, "app.js");
-  const kinds = record((await load(app)).KINDS);
+  const kinds = record((await load(app))["KINDS"]);
   const discovery = await load(join(src, "repository-discovery.js"));
   const chord = await load(join(dependency("chord").realpath, "dist/node/plugins/index.js"));
-  const context = api.BACKGROUND_CONTEXT;
+  const context = api["BACKGROUND_CONTEXT"];
   const { plugins, problems } = record(
     await call(discovery, "discoverOneRepository", stage, Object.keys(kinds), context),
   );
@@ -362,15 +354,15 @@ async function verifyWebFacet(stage, api) {
   const found = records(plugins);
   assert.equal(found.length, 1);
   const plugin = record(found[0]);
-  assert.equal(record(plugin.facets).web, join(stage, "roam/web.tsx"));
+  assert.equal(record(plugin["facets"])["web"], join(stage, "roam/web.tsx"));
   const options = {
-    ...record(kinds.web),
-    api: (await load(join(src, "install.js"))).PLUGIN_API,
-    hostExports: (await load(join(src, "api/v1/testing/host-exports.js"))).HOST_EXPORTS,
+    ...record(kinds["web"]),
+    api: (await load(join(src, "install.js")))["PLUGIN_API"],
+    hostExports: (await load(join(src, "api/v1/testing/host-exports.js")))["HOST_EXPORTS"],
     plugins,
   };
   const built = record(await call(chord, "buildFacet", plugin, "web", options, context));
-  assert.equal(built.kind, "script", JSON.stringify(built.errors));
+  assert.equal(built["kind"], "script", JSON.stringify(built["errors"]));
   const req = createRequire(app);
   const hostPackages = {
     react: await load(req.resolve("react")),
@@ -391,13 +383,13 @@ async function verifyWebFacet(stage, api) {
     {
       /** @param {Fields} registry @param {unknown} values */
       contribute(registry, values) {
-        registries.set(string(registry.name), values);
+        registries.set(string(registry["name"]), values);
       },
     },
   );
   const cards = records(registries.get("pi.transcript.tool-cards"))
     .map(({ tool, card }) => {
-      assert.ok(callable(record(card).describe));
+      assert.ok(callable(record(card)["describe"]));
       return string(tool);
     })
     .sort();
@@ -405,7 +397,7 @@ async function verifyWebFacet(stage, api) {
   const translations = records(registries.get("chord.translations")).map(
     ({ namespace, locale, messages }) => {
       assert.equal(namespace, "fitchmultz.macuse");
-      assert.ok(callable(record(messages).headline));
+      assert.ok(callable(record(messages)["headline"]));
       return { namespace, locale: string(locale) };
     },
   );
@@ -426,7 +418,7 @@ async function roam({ expectToolSearch }) {
   const server = await call(
     testing,
     "testServer",
-    { plugins: [plugin, testing.TEST_MODEL_PROVIDER] },
+    { plugins: [plugin, testing["TEST_MODEL_PROVIDER"]] },
     context,
   );
   return runWithTeardown(
@@ -457,7 +449,7 @@ async function roam({ expectToolSearch }) {
         async (failed) => {
           await call(harness, "close", context);
           if (!failed) {
-            assert.deepEqual(record(harness).errors, []);
+            assert.deepEqual(record(harness)["errors"], []);
           }
         },
       );
@@ -465,7 +457,7 @@ async function roam({ expectToolSearch }) {
     async (failed) => {
       await call(server, "close", context);
       if (!failed) {
-        assert.deepEqual(record(server).errors, []);
+        assert.deepEqual(record(server)["errors"], []);
       }
     },
   );
@@ -479,10 +471,10 @@ async function durableModules() {
   assert.ok(schema.version === expectedVersion, `Unexpected pi-schema ${schema.version}`);
   const entry = join(repo, "dist/durable/index.js");
   const ctx = await load(join(chord.realpath, "dist/context/index.js"));
-  assert.ok(ctx.BACKGROUND_CONTEXT !== undefined);
+  assert.ok(ctx["BACKGROUND_CONTEXT"] !== undefined);
   return {
     graph: { ai, chord, schema, entry },
-    context: ctx.BACKGROUND_CONTEXT,
+    context: ctx["BACKGROUND_CONTEXT"],
     ai: await load(join(ai.realpath, "dist/index.js")),
     durable: await load(join(root, "dist/index.js")),
     sqlite: await load(join(root, "dist/storage/sqlite/node.js")),
@@ -621,11 +613,11 @@ function install(modules, options) {
   const { durable, macuse } = modules;
   const registry = call(durable, "createRegistry");
   const host = record(call(macuse, "createMacuseDurableHost", durable, options));
-  call(registry, "install", host.extension);
+  call(registry, "install", host["extension"]);
   const snapshot = call(registry, "snapshot");
   const tools = records(call(snapshot, "tools")).map(({ tool }) => record(tool));
   const sections = records(call(snapshot, "sections"));
-  return { registry, tools, sections, controller: record(host.controller) };
+  return { registry, tools, sections, controller: record(host["controller"]) };
 }
 
 /** @param {Fields[]} tools */
@@ -633,11 +625,11 @@ function registrations(tools) {
   const names = tools.map(({ name }) => string(name)).sort();
   assert.ok(isDeepStrictEqual(names, all), JSON.stringify(names));
   for (const tool of tools) {
-    const name = string(tool.name);
-    assert.ok((tool.deferred === true) === deferred.some((item) => item === name), name);
-    assert.ok(isObject(tool.structuredOutputSchema), name);
+    const name = string(tool["name"]);
+    assert.ok((tool["deferred"] === true) === deferred.some((item) => item === name), name);
+    assert.ok(isObject(tool["structuredOutputSchema"]), name);
     if (name === "macuse_act" || name === "macuse_list") {
-      assert.equal(tool.replay, name === "macuse_act" ? "unsafe" : "safe");
+      assert.equal(tool["replay"], name === "macuse_act" ? "unsafe" : "safe");
     }
   }
 }
@@ -661,10 +653,10 @@ function runtime(modules, session) {
   const observed = new Map();
   // Model calls keep only output and details in history. Observe structured
   // results via the host's hook and fail on the Harness's own schema reports.
-  const hook = call(durable, "hook", durable.ToolTask, {
+  const hook = call(durable, "hook", durable["ToolTask"], {
     /** @param {Fields} request @param {Fields} result */
     afterTool(request, result) {
-      observed.set(string(request.id), result);
+      observed.set(string(request["id"]), result);
     },
   });
   call(
@@ -675,11 +667,11 @@ function runtime(modules, session) {
   const faux = record(call(ai, "fauxProvider", { provider: "faux", models: [{ id: "faux-1" }] }));
   call(faux, "setResponses", [done(ai)]);
   const models = call(ai, "createModels");
-  call(models, "setProvider", faux.provider);
-  const Env = modules.node.NodeExecutionEnv;
+  call(models, "setProvider", faux["provider"]);
+  const Env = modules.node["NodeExecutionEnv"];
   assert.ok(constructor(Env));
   const environment = new Env({ cwd: scratch });
-  assert.equal(environment.id, "node:local");
+  assert.equal(environment["id"], "node:local");
   /** @type {unknown[]} */
   const reports = [];
   const options = {
@@ -720,7 +712,7 @@ async function usingHarness(modules, session, exercise) {
     join(scratch, "harness.sqlite"),
   );
   try {
-    const harness = await call(modules.durable.Harness, "open", storage, state.options, context);
+    const harness = await call(modules.durable["Harness"], "open", storage, state.options, context);
     try {
       const conversation = await call(harness, "root", context, {
         agent: { model: { provider: "faux", modelId: "faux-1" } },
@@ -737,7 +729,7 @@ async function usingHarness(modules, session, exercise) {
     }
   }
   assert.deepEqual(state.reports, []);
-  return string(state.controller.runtimeId);
+  return string(state.controller["runtimeId"]);
 }
 
 /** @param {Opened} opened @param {string} id @param {string} name @param {Fields} args */
@@ -745,6 +737,11 @@ async function submit(opened, id, name, args) {
   const { faux, ai, conversation, context } = opened;
   call(faux, "setResponses", [toolMessage(ai, name, args, id), done(ai)]);
   return call(conversation, "submit", { type: "input", content: id }, context);
+}
+
+/** @param {Opened} opened @param {string} id */
+function observedOutput(opened, id) {
+  return record(record(opened.observed.get(id))["structuredOutput"]);
 }
 
 /**
@@ -759,20 +756,20 @@ async function turn(opened, id, name, args, expectedError) {
   const count = session.calls.length;
   const submission = await submit(opened, id, name, args);
   const settled = record(await call(submission, "wait", context));
-  assert.equal(settled.status, "done", JSON.stringify(settled));
+  assert.equal(settled["status"], "done", JSON.stringify(settled));
   const result = await resultFor(conversation, context, id);
   const evidence = JSON.stringify({ id, result });
-  assert.equal(result.isError, expectedError !== undefined, evidence);
+  assert.equal(result["isError"], expectedError !== undefined, evidence);
   assert.equal(session.calls.length - count, expectedError === undefined ? 1 : 0, evidence);
-  const output = record(record(opened.observed.get(id)).structuredOutput);
-  assert.equal(output.tool, name, evidence);
-  if (args.screenshot === true) {
-    assert.deepEqual(output.image, image, "The structured result lost its screenshot");
+  const output = observedOutput(opened, id);
+  assert.equal(output["tool"], name, evidence);
+  if (args["screenshot"] === true) {
+    assert.deepEqual(output["image"], image, "The structured result lost its screenshot");
   }
   if (expectedError !== undefined) {
-    assert.equal(record(output.error).code, expectedError, evidence);
-    assert.equal(output.outcome, "not_dispatched");
-    assert.equal(output.dispatched, false);
+    assert.equal(record(output["error"])["code"], expectedError, evidence);
+    assert.equal(output["outcome"], "not_dispatched");
+    assert.equal(output["dispatched"], false);
   }
   return result;
 }
@@ -799,17 +796,14 @@ async function recover(opened, name) {
   await call(harness, "waitForIdle", context);
   const id = `crash-${name}`;
   const result = await resultFor(conversation, context, id);
-  assert.equal(result.isError, name === "macuse_act", JSON.stringify(result));
+  assert.equal(result["isError"], name === "macuse_act", JSON.stringify(result));
   const observed = record(opened.observed.get(id));
   if (name === "macuse_act") {
-    assert.ok(records(observed.diagnostics).some(({ code }) => code === "interrupted"));
+    assert.ok(records(observed["diagnostics"]).some(({ code }) => code === "interrupted"));
     assert.deepEqual(opened.session.calls, []);
   } else {
-    assert.equal(record(observed.structuredOutput).tool, "macuse_list");
-    assert.ok(
-      isDeepStrictEqual(opened.session.calls, ["macuse_list"]),
-      JSON.stringify(opened.session.calls),
-    );
+    assert.equal(record(observed["structuredOutput"])["tool"], "macuse_list");
+    expectDeepEqual(opened.session.calls, ["macuse_list"]);
   }
 }
 
@@ -820,24 +814,24 @@ const page = { action: { type: "page_read" } };
 
 /** @param {Opened} opened */
 async function enableRecording(opened) {
-  const add = opened.tools.filter((tool) => tool.deferred === true);
+  const add = opened.tools.filter((tool) => tool["deferred"] === true);
   await call(opened.conversation, "configure", { modelTools: { add } }, opened.context);
 }
 
 /** @param {Modules} modules @param {Opened} opened */
 async function verifySessionIsolation(modules, opened) {
   const { context, controller, conversation, options } = opened;
-  const MemoryStorage = modules.durable.MemoryStorage;
+  const MemoryStorage = modules.durable["MemoryStorage"];
   assert.ok(constructor(MemoryStorage));
   const storage = new MemoryStorage({});
   try {
-    const harness = await call(modules.durable.Harness, "open", storage, options, context);
+    const harness = await call(modules.durable["Harness"], "open", storage, options, context);
     try {
       const other = await call(harness, "root", context, {
         agent: { model: { provider: "faux", modelId: "faux-1" } },
       });
-      assert.equal(record(conversation).id, 1);
-      assert.equal(record(other).id, 1);
+      assert.equal(record(conversation)["id"], 1);
+      assert.equal(record(other)["id"], 1);
       await turn({ ...opened, harness, conversation: other }, "second-store", "macuse_list", {});
       const keys = call(controller, "activeConversationIds");
       assert.ok(isUnknownArray(keys));
@@ -851,16 +845,16 @@ async function verifySessionIsolation(modules, opened) {
 
   await turn(opened, "parent-record", "macuse_record_start", {});
   const entries = record(await call(conversation, "entries", {}, 500, undefined, context));
-  const at = record(records(entries.items).at(-1)).id;
+  const at = record(records(entries["items"]).at(-1))["id"];
   const fork = await call(conversation, "fork", at, { ownership: { kind: "ownerless" } }, context);
   const child = { ...opened, conversation: fork };
   // The fork inherits the epoch, but neither the parent’s observations nor its recording.
   await turn(child, "fork-recycled-window", "macuse_act", window42, "stale_snapshot");
   await enableRecording(child);
   await turn(child, "fork-status", "macuse_record_status", {});
-  assert.equal(record(record(opened.observed.get("fork-status")).structuredOutput).active, false);
+  assert.equal(observedOutput(opened, "fork-status")["active"], false);
   await turn(opened, "parent-status", "macuse_record_status", {});
-  assert.equal(record(record(opened.observed.get("parent-status")).structuredOutput).active, true);
+  assert.equal(observedOutput(opened, "parent-status")["active"], true);
   await turn(opened, "parent-stop", "macuse_record_stop", {});
 }
 
@@ -882,8 +876,8 @@ async function crossHost(modules, opened) {
   await act("matched-tab", { ...page, browserId: "b1", tabId: "12" });
   const implicit = { ...page, tabId: "12" };
   await act("missing-browser", implicit, "wrong_host");
-  const refusal = record(record(opened.observed.get("missing-browser")).structuredOutput);
-  assert.match(string(record(refusal.error).message), /browserId/u);
+  const refusal = observedOutput(opened, "missing-browser");
+  assert.match(string(record(refusal["error"])["message"]), /browserId/u);
   opened.session.unlinkSecondBrowser();
   await turn(opened, "single-browser", "macuse_list", listArgs);
   await act("unique-tab", implicit);
@@ -893,7 +887,7 @@ async function crossHost(modules, opened) {
   await act("rediscovered-window", window42);
   await verifySessionIsolation(modules, opened);
   const stops = opened.session.stops;
-  opened.environment.id = "pi.ssh:remote-box";
+  opened.environment["id"] = "pi.ssh:remote-box";
   await turn(opened, "remote", "macuse_list", {}, "wrong_host");
   assert.ok(opened.session.stops === stops + 1, "Remote execution left the local session open");
 }
@@ -928,17 +922,14 @@ async function verifyDurable() {
       windowId: 42,
       screenshot: true,
     });
-    assert.ok(records(observation.content).some((part) => isDeepStrictEqual(part, image)));
+    assert.ok(records(observation["content"]).some((part) => isDeepStrictEqual(part, image)));
     await interrupt(opened, "macuse_act", {
       windowId: 42,
       snapshotId: "snapshot-mac-1",
       action: { type: "click", ref: "e1" },
     });
   });
-  assert.ok(
-    isDeepStrictEqual(first.calls, ["macuse_list", "macuse_observe", "macuse_act"]),
-    JSON.stringify(first.calls),
-  );
+  expectDeepEqual(first.calls, ["macuse_list", "macuse_observe", "macuse_act"]);
   const two = await usingHarness(modules, second, async (opened) => {
     await recover(opened, "macuse_act");
     await turn(
@@ -950,7 +941,7 @@ async function verifyDurable() {
     );
     await interrupt(opened, "macuse_list", listArgs);
   });
-  assert.ok(isDeepStrictEqual(second.calls, ["macuse_list"]), JSON.stringify(second.calls));
+  expectDeepEqual(second.calls, ["macuse_list"]);
   const three = await usingHarness(modules, third, async (opened) => {
     await recover(opened, "macuse_list");
     await remainingTools(opened);
@@ -995,11 +986,8 @@ async function main() {
   if (cell === 7) {
     return connectedMac();
   }
-  if (cell === 5) {
-    return roam({ expectToolSearch: false });
-  }
-  if (cell === 6) {
-    return roam({ expectToolSearch: true });
+  if (cell === 5 || cell === 6) {
+    return roam({ expectToolSearch: cell === 6 });
   }
   if (cell === 3 || cell === 4) {
     return verifyDurable();

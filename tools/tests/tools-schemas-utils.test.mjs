@@ -56,6 +56,21 @@ nodeTest("published selector sets expose only the read-only collection interface
       seen,
     );
     assert.deepEqual(seen.values, expected);
+    assert.throws(() => Set.prototype.add.call(view, "x"), TypeError);
+    assert.throws(() => Set.prototype.delete.call(view, expected[0] ?? ""), TypeError);
+    assert.throws(() => Set.prototype.clear.call(view), TypeError);
+    assert.equal(view.size, expected.length);
+    assert.equal(view.has("x"), false);
+    assert.deepEqual([...view], expected);
+    const first = expected[0] ?? "";
+    const other = new Set([first, "extra"]);
+    assert.deepEqual([...view.union(other)], [...expected, "extra"]);
+    assert.deepEqual([...view.intersection(other)], [first]);
+    assert.deepEqual([...view.difference(other)], expected.slice(1));
+    assert.deepEqual([...view.symmetricDifference(other)], [...expected.slice(1), "extra"]);
+    assert.equal(view.isSubsetOf(new Set([...expected, "extra"])), true);
+    assert.equal(view.isSupersetOf(new Set([first])), true);
+    assert.equal(view.isDisjointFrom(new Set(["extra"])), true);
   }
 });
 
@@ -94,11 +109,11 @@ nodeTest("deepFreeze reaches the mutable entries of a shallowly frozen cycle", (
 
 /** @param {string} type */
 function actionProperties(type) {
-  const branches = toolByName.get("macuse_act")?.inputSchema.properties.action?.oneOf;
+  const branches = toolByName.get("macuse_act")?.inputSchema.properties["action"]?.oneOf;
   assert.ok(isUnknownArray(branches));
   for (const branch of branches) {
     const properties = isObject(branch) ? branch.properties : undefined;
-    if (isObject(properties) && isObject(properties.type) && properties.type.const === type) {
+    if (isObject(properties) && isObject(properties["type"]) && properties["type"].const === type) {
       return properties;
     }
   }
@@ -110,13 +125,19 @@ nodeTest("global actions are frozen at their source and publish the native defau
   assert.equal(Reflect.deleteProperty(globalActions, "open_url"), false);
   assert.equal(actionProperties("open_url"), globalActions.open_url.properties);
   assert.ok(Object.isFrozen(globalActions.open_url.properties));
-  assert.deepEqual(actionProperties("paste").preserveClipboard, { type: "boolean", default: true });
-  assert.deepEqual(actionProperties("window_minimize").minimized, {
+  assert.deepEqual(actionProperties("paste")["preserveClipboard"], {
     type: "boolean",
     default: true,
   });
-  assert.deepEqual(actionProperties("run_shortcut").overwrite, { type: "boolean", default: true });
-  const fullscreen = actionProperties("window_fullscreen").fullscreen;
+  assert.deepEqual(actionProperties("window_minimize")["minimized"], {
+    type: "boolean",
+    default: true,
+  });
+  assert.deepEqual(actionProperties("run_shortcut")["overwrite"], {
+    type: "boolean",
+    default: true,
+  });
+  const fullscreen = actionProperties("window_fullscreen")["fullscreen"];
   assert.ok(isObject(fullscreen) && typeof fullscreen.description === "string");
   assert.match(fullscreen.description, /omit to toggle/iu);
   assert.equal(Object.hasOwn(fullscreen, "default"), false);
@@ -229,7 +250,7 @@ nodeTest("scroll accepts amounts that round to positive Int32 pixel deltas", () 
   const scroll = (amount) => ({ type: "scroll", direction: "down", x: 1, y: 2, amount });
   for (const amount of [0.5, 0.75, 2_147_483_647.4]) {
     const action = scroll(amount);
-    assert.deepEqual(validatedInput("macuse_act", { action }).actions, [action]);
+    assert.deepEqual(validatedInput("macuse_act", { action })["actions"], [action]);
   }
   for (const amount of [0.49, 2_147_483_647.5]) {
     assert.throws(() => validatedInput("macuse_act", { action: scroll(amount) }), /amount/u);

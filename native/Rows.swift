@@ -34,14 +34,18 @@ struct RowSelector: Sendable {
       text != nil || selector["matchMode"] == nil,
       selector.keys.allSatisfy({ ["index", "text", "matchMode", "where"].contains($0) })
     else {
-      throw RPCError(.invalidArgument,
-        "Use a nonnegative index, nonempty text or where. matchMode requires text; where excludes text.")
+      throw RPCError(
+        .invalidArgument,
+        "Use a nonnegative index, nonempty text or where. matchMode requires text; where excludes text."
+      )
     }
     mode = try TextMatchMode(selector["matchMode"] ?? "exact")
   }
 }
 
-func readRows(_ action: Object, table: StoredElement, deadline: DispatchTime? = nil) throws -> Object {
+func readRows(_ action: Object, table: StoredElement, deadline: DispatchTime? = nil) throws
+  -> Object
+{
   try AXTableRows(table: table.el, deadline: deadline).read(action)
 }
 
@@ -57,14 +61,16 @@ private func checkRowsStatus(_ status: AXError) throws {
     throw RPCError(.unsupportedAction, "The element does not expose AXRows.", axError: status)
   }
   guard status == .success else {
-    throw RPCError(status == .apiDisabled ? .permissionDenied : .actionFailed,
+    throw RPCError(
+      status == .apiDisabled ? .permissionDenied : .actionFailed,
       "Reading AXRows returned AX error \(status.rawValue).", axError: status)
   }
 }
 
 private func rowCount(_ table: AXUIElement) throws -> Int {
   var count = 0
-  try checkRowsStatus(AXUIElementGetAttributeValueCount(table, kAXRowsAttribute as CFString, &count))
+  try checkRowsStatus(
+    AXUIElementGetAttributeValueCount(table, kAXRowsAttribute as CFString, &count))
   return count
 }
 
@@ -73,8 +79,9 @@ private func rowSlice(_ table: AXUIElement, _ range: Range<Int>) throws -> [AXUI
     throw RPCError(.invalidArgument, "AXRows range start must be nonnegative.")
   }
   var raw: CFArray?
-  try checkRowsStatus(AXUIElementCopyAttributeValues(
-    table, kAXRowsAttribute as CFString, range.lowerBound, range.count, &raw))
+  try checkRowsStatus(
+    AXUIElementCopyAttributeValues(
+      table, kAXRowsAttribute as CFString, range.lowerBound, range.count, &raw))
   return try rowElements(raw, key: kAXRowsAttribute)
 }
 
@@ -172,7 +179,8 @@ struct AXTableRows: Sendable {
       if deferForLayout {
         deferred.append((index, row))
       } else {
-        result.append(try formatRow(index: index, row: &row, projection: query.projection, width: &width))
+        result.append(
+          try formatRow(index: index, row: &row, projection: query.projection, width: &width))
       }
     }
     try check()
@@ -200,7 +208,8 @@ struct AXTableRows: Sendable {
       page["columnIndices"] = sorted
       page["rows"] = result
     } else if columns.hasNamedHeader {
-      page["columns"] = query.project(header: columns.name(at:))
+      page["columns"] =
+        query.project(header: columns.name(at:))
         ?? (0..<width).map { columns.name(at: $0) }
     }
     return page
@@ -226,11 +235,13 @@ struct AXTableRows: Sendable {
     try check()
     guard !queries.isEmpty else { return [] }
     let total = try validatedRowCount()
-    var positions = [Int: [Int]](), searches = [Int]()
+    var positions = [Int: [Int]]()
+    var searches = [Int]()
     for (i, query) in queries.enumerated() {
       if let index = query.index {
         guard index >= 0, index < total else {
-          throw RPCError(.targetNotFound, "Row index \(index) is outside the table's \(total) rows.")
+          throw RPCError(
+            .targetNotFound, "Row index \(index) is outside the table's \(total) rows.")
         }
         positions[index, default: []].append(i)
       } else {
@@ -245,7 +256,8 @@ struct AXTableRows: Sendable {
     var matches = [(row: LiveRowMatch, enabled: Bool)?](repeating: nil, count: queries.count)
     func visit(_ el: AXUIElement, index: Int) throws {
       let applicable = positions[index].map { $0 + searches } ?? searches
-      var row = try selectionData(el, needsText: applicable.contains { queries[$0].text != nil },
+      var row = try selectionData(
+        el, needsText: applicable.contains { queries[$0].text != nil },
         columns: applicable.contains { filters[$0] != nil } ? columns : nil)
       for i in applicable {
         let query = queries[i]
@@ -257,7 +269,8 @@ struct AXTableRows: Sendable {
           }
           guard matched != nil else {
             if query.index != nil {
-              throw RPCError(.targetChanged, "Row \(index) does not match \(text.debugDescription).")
+              throw RPCError(
+                .targetChanged, "Row \(index) does not match \(text.debugDescription).")
             }
             continue
           }
@@ -274,8 +287,11 @@ struct AXTableRows: Sendable {
           let label = query.text?.debugDescription ?? "the column conditions"
           throw RPCError(.ambiguousTarget, "Multiple rows match \(label).")
         }
-        matches[i] = (LiveRowMatch(el: el, index: index, text: matched,
-          columns: filters[i] == nil ? nil : columns, cells: cells), row.enabled)
+        matches[i] = (
+          LiveRowMatch(
+            el: el, index: index, text: matched,
+            columns: filters[i] == nil ? nil : columns, cells: cells), row.enabled
+        )
       }
     }
     // Only an unpositioned selector needs to prove uniqueness across the whole table.
@@ -287,9 +303,12 @@ struct AXTableRows: Sendable {
     return try zip(queries, matches).map { query, match in
       try check()
       guard let match else {
-        throw RPCError(.targetNotFound, "No row matches \(query.text?.debugDescription ?? "the selector").")
+        throw RPCError(
+          .targetNotFound, "No row matches \(query.text?.debugDescription ?? "the selector").")
       }
-      guard match.enabled else { throw RPCError(.unsupportedAction, "The matching row is disabled.") }
+      guard match.enabled else {
+        throw RPCError(.unsupportedAction, "The matching row is disabled.")
+      }
       return match.row
     }
   }
@@ -309,9 +328,12 @@ struct AXTableRows: Sendable {
       guard group.allSatisfy({ $0.columns == nil || $0.columns == columns }) else {
         throw RPCError(.targetChanged, "The table's columns changed.")
       }
-      var current = try selectionData(match.el, needsText: group.contains { $0.text != nil },
+      var current = try selectionData(
+        match.el, needsText: group.contains { $0.text != nil },
         columns: group.contains(where: \.hasCellGuard) ? columns : nil)
-      guard current.enabled else { throw RPCError(.targetChanged, "The matching row was disabled.") }
+      guard current.enabled else {
+        throw RPCError(.targetChanged, "The matching row was disabled.")
+      }
       for guardRow in group {
         if let text = guardRow.text, !current.strings.contains(text) {
           throw RPCError(.targetChanged, "The matching row's text changed.")
@@ -326,7 +348,9 @@ struct AXTableRows: Sendable {
     try check()
   }
 
-  private func selectionData(_ el: AXUIElement, needsText: Bool, columns: Columns?) throws -> RowData {
+  private func selectionData(_ el: AXUIElement, needsText: Bool, columns: Columns?) throws
+    -> RowData
+  {
     if !needsText && columns == nil {
       let attrs = try attributes(el, [kAXEnabledAttribute], labels: false)
       return RowData(enabled: try attrs.checked(kAXEnabledAttribute) as? Bool != false)
@@ -334,7 +358,9 @@ struct AXTableRows: Sendable {
     return try readRow(el, columns: columns, selecting: true, sparse: !needsText)
   }
 
-  private func attributes(_ el: AXUIElement, _ keys: [String], labels: Bool = true) throws -> AXBatch {
+  private func attributes(_ el: AXUIElement, _ keys: [String], labels: Bool = true) throws
+    -> AXBatch
+  {
     try check()
     let attrs = batch(el, AXBatch.identity + (labels ? AXBatch.textLabels : []) + keys)
     try check()
@@ -370,23 +396,28 @@ struct AXTableRows: Sendable {
 
   private func columnLayout() throws -> Columns {
     try check()
-    let attrs = batch(table, [
-      kAXColumnCountAttribute, kAXColumnsAttribute, kAXColumnHeaderUIElementsAttribute, kAXHeaderAttribute,
-    ])
+    let attrs = batch(
+      table,
+      [
+        kAXColumnCountAttribute, kAXColumnsAttribute, kAXColumnHeaderUIElementsAttribute,
+        kAXHeaderAttribute,
+      ])
     try check()
     let columns = try attrs.elements(kAXColumnsAttribute)
     let reported = asAXInt(try attrs.checked(kAXColumnCountAttribute))
     if let reported, reported < 0 {
       throw RPCError(.actionFailed, "AXColumnCount returned a negative column count.")
     }
-    let reportedCount = reported.flatMap { $0 > 0 && $0 != NSNotFound ? $0 : nil }
+    let reportedCount =
+      reported.flatMap { $0 > 0 && $0 != NSNotFound ? $0 : nil }
       ?? (columns.isEmpty ? nil : columns.count)
     var headers = try attrs.elements(kAXColumnHeaderUIElementsAttribute)
     if headers.isEmpty, let header = try attrs.header() {
       try check()
       headers = try batch(header, [kAXChildrenAttribute]).elements(kAXChildrenAttribute)
     }
-    let exposedCount = min(max(columns.count, headers.count), reportedCount ?? max(columns.count, headers.count))
+    let exposedCount = min(
+      max(columns.count, headers.count), reportedCount ?? max(columns.count, headers.count))
     // Iterate only over columns/headers returned by AX; never allocate or loop to an unbacked AXColumnCount.
     var names = [Int: String]()
     var exposedIndices = Set<Int>()
@@ -514,7 +545,9 @@ struct AXTableRows: Sendable {
       // unbacked AXColumnCount. Keep AX order and return source indices instead.
       let denseWidth = columns.denseWidth(backedBy: indices.count)
       row.width = denseWidth ?? max(columns.exposedCount, indices.count)
-      if denseWidth == nil, indices.contains(where: { $0 >= row.width }) { row.columnIndices = indices }
+      if denseWidth == nil, indices.contains(where: { $0 >= row.width }) {
+        row.columnIndices = indices
+      }
     }
     if selecting {
       row.enabled = try attrs.checked(kAXEnabledAttribute) as? Bool != false
@@ -528,9 +561,11 @@ struct AXTableRows: Sendable {
     strings += try cell.selectorText()
     if cell.secure { return nil }
     let visitLimit = AXWalkDefaults.filteredVisitLimit
-    let overflow = RPCError(.actionFailed, "Cell text traversal exceeded its safe accessibility limit.")
+    let overflow = RPCError(
+      .actionFailed, "Cell text traversal exceeded its safe accessibility limit.")
     var parts = [String]()
-    var explicitEmpty = false, redacted = false
+    var explicitEmpty = false
+    var redacted = false
     var seen: Set<AXUIElement> = [cell.el]
     var pending = [(el: AXUIElement, depth: Int)]()
     func enqueue(_ children: [AXUIElement], depth: Int) throws {
@@ -553,7 +588,10 @@ struct AXTableRows: Sendable {
       try check()
       var attrs = try attributes(el, [])
       strings += try attrs.selectorText()
-      if attrs.secure { redacted = true; continue }
+      if attrs.secure {
+        redacted = true
+        continue
+      }
       if attrs.role == kAXDisclosureTriangleRole { continue }
       if let value = display(attrs) {
         if value.isEmpty { explicitEmpty = true } else { parts.append(value) }
@@ -578,9 +616,70 @@ struct AXTableRows: Sendable {
       attrs.el, kAXChildrenAttribute as CFString, 0, CFIndex(limit), &raw)
     if status == .attributeUnsupported || status == .noValue { return [] }
     guard status == .success else {
-      throw RPCError(status == .apiDisabled ? .permissionDenied : .actionFailed,
+      throw RPCError(
+        status == .apiDisabled ? .permissionDenied : .actionFailed,
         "Reading \(kAXChildrenAttribute) returned AX error \(status.rawValue).", axError: status)
     }
     return try rowElements(raw, key: kAXChildrenAttribute)
+  }
+}
+
+func resolveSelectedRows(
+  _ refs: [Any], reader: AXTableRows, snapshot: WindowSnapshot?, window: NativeWindow
+) throws -> (rows: [AXUIElement], named: [LiveRowMatch]) {
+  let selectors = refs.compactMap { $0 as? Object }
+  var retained = [AXUIElement?]()
+  if selectors.count != refs.count {
+    guard let snapshot else { throw RPCError(.staleSnapshot, "Row refs require snapshotId.") }
+    // A live table in a sheet uses refs retained against its parent window.
+    let parent =
+      try window.parentEl == snapshot.windowElement
+      ? Discovery().resolveWindow(["windowId": snapshot.windowId, "pid": snapshot.pid]) : window
+    retained = try refs.map { ref in
+      try reader.check()
+      if ref is Object { return nil }
+      guard let key = ref as? String else {
+        throw RPCError(.invalidArgument, "Expected a row ref or row selector.")
+      }
+      return try snapshot.resolve(key, parent).el
+    }
+  }
+  let named = try reader.resolve(selectors)
+  guard !retained.isEmpty else { return (named.map(\.el), named) }
+  let members = checkedAXElements(try readAX(reader.table, kAXRowsAttribute)).map { Set($0) }
+  var matches = named.makeIterator()
+  let rows = try retained.map { entry in
+    guard let row = entry ?? matches.next()?.el,
+      members?.contains(row) ?? (row != reader.table && isDescendant(row, of: reader.table))
+    else {
+      throw RPCError(.targetChanged, "A requested row does not belong to the target table.")
+    }
+    return row
+  }
+  return (rows, named)
+}
+
+@MainActor func writeSelectedRows(
+  _ rows: [AXUIElement], changes: [(AXUIElement, Bool)]?, reader: AXTableRows,
+  named: [LiveRowMatch],
+  write: (AXUIElement, String, CFTypeRef) throws -> Void
+) async throws {
+  let matchesByRow = changes == nil ? [:] : Dictionary(grouping: named, by: \.el)
+  // Window validation, fallback planning and observer setup can all outlive a
+  // table refresh. Check every guard before the first write, even a deselection.
+  if !named.isEmpty {
+    try await AXWorker.run { try reader.recheck(named) }
+  }
+  try reader.check()
+  guard let changes else {
+    try write(reader.table, kAXSelectedRowsAttribute, rows as CFArray)
+    return
+  }
+  for (index, (row, selected)) in changes.enumerated() {
+    // A previous toggle can recycle this handle. Recheck all selectors for this write only.
+    if index > 0, let matches = matchesByRow[row] {
+      try await AXWorker.run { try reader.recheck(matches) }
+    }
+    try write(row, kAXSelectedAttribute, selected ? kCFBooleanTrue : kCFBooleanFalse)
   }
 }

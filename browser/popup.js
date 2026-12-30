@@ -85,7 +85,7 @@ const loadEnabled = (allowRetry) => {
   void reading
     .then((stored) => {
       if (version === enabledVersion) {
-        render(stored.enabled !== false);
+        render(stored["enabled"] !== false);
       }
     })
     .catch(() => {
@@ -128,8 +128,9 @@ toggle.addEventListener("change", () => {
   void saveEnabled().catch(console.error);
 });
 chrome.storage.local.onChanged.addListener((changes) => {
-  if (changes.enabled) {
-    render(changes.enabled.newValue !== false);
+  const enabledChange = changes["enabled"];
+  if (enabledChange !== undefined) {
+    render(enabledChange.newValue !== false);
   }
 });
 loadEnabled(true);

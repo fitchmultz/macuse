@@ -15,7 +15,7 @@ nodeTest(
         repoTestPath("../../native/Protocol.swift"),
         repoTestPath("../../native/ClipboardWorkspace.swift"),
         repoTestPath("./test-helpers.swift"),
-        repoTestPath("./clipboard-workspace.swift"),
+        repoTestPath("./ClipboardWorkspaceTests.swift"),
       ],
       binaryArgs: (dir) => [dir],
       checkOutput(stdout) {

@@ -1,4 +1,4 @@
-import type { JsonObject, JsonValue } from "@earendil-works/pi-ai";
+import type { JsonObject, JsonValue } from "../json-types.d.mts";
 import type { ExecutionTarget } from "../host-locality.mjs";
 import type {
   Content,

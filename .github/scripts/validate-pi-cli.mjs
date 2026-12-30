@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { monitorChild, withCleanup, withSignals } from "../../tools/macuse-utils.mjs";
+import { expectSame } from "../../tools/validate-assert.mjs";
 import { primaryTools, tools } from "../../lib/tools.mjs";
 
 /**
@@ -40,18 +41,19 @@ function checkProbeEvents(stdout) {
     }
   }
   assert.deepEqual(
-    events.filter((event) => event.type === "extension_error"),
+    events.filter((event) => event["type"] === "extension_error"),
     [],
     "Pi extension startup failed",
   );
   assert.ok(
     events.some(
-      (event) => event.id === "macuse-ci" && event.type === "response" && event.success === true,
+      (event) =>
+        event["id"] === "macuse-ci" && event["type"] === "response" && event["success"] === true,
     ),
     "The prompt was not accepted",
   );
   assert.ok(
-    events.some((event) => event.type === "agent_settled" && event.aborted === false),
+    events.some((event) => event["type"] === "agent_settled" && event["aborted"] === false),
     "The run did not settle",
   );
 }
@@ -66,11 +68,11 @@ function readObservation(path) {
   if (!isRecord(observedJson)) {
     throw new Error("The CI observer produced a malformed observation.");
   }
-  const packageDir = observedJson.packageDir;
+  const packageDir = observedJson["packageDir"];
   if (!nonempty(packageDir)) {
     throw new Error("The CI observer reported no package directory.");
   }
-  const observedVersion = observedJson.version;
+  const observedVersion = observedJson["version"];
   if (!nonempty(observedVersion)) {
     throw new Error("The CI observer reported no version.");
   }
@@ -101,9 +103,9 @@ if (process.argv.includes("--help") || process.argv.includes("-h")) {
   process.exit(0);
 }
 function piPackageDir() {
-  const explicit = process.argv[2] ?? process.env.PI_PACKAGE_DIR;
+  const explicit = process.argv[2] ?? process.env["PI_PACKAGE_DIR"];
   if (explicit !== undefined) {
-    assert.ok(nonempty(explicit), "PI_PACKAGE_DIR must not be empty.");
+    assert.ok(explicit.trim() !== "", "PI_PACKAGE_DIR must not be empty.");
     return resolve(explicit);
   }
   const discovered = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url);
@@ -120,12 +122,12 @@ const manifestJson = JSON.parse(readFileSync(join(root, "package.json"), "utf8")
 if (!isRecord(manifestJson)) {
   throw new Error(`The Pi host package manifest at ${root} is malformed.`);
 }
-const bin = manifestJson.bin;
-if (!isRecord(bin) || !nonempty(bin.pi)) {
+const bin = manifestJson["bin"];
+if (!isRecord(bin) || !nonempty(bin["pi"])) {
   throw new Error(`The Pi host package manifest at ${root} has no usable pi binary.`);
 }
-const piBin = join(root, bin.pi);
-const manifestVersion = manifestJson.version;
+const piBin = join(root, bin["pi"]);
+const manifestVersion = manifestJson["version"];
 if (!nonempty(manifestVersion)) {
   throw new Error(`The Pi host package manifest at ${root} has no version.`);
 }
@@ -201,8 +203,8 @@ await withSignals(async ({ signal }) => {
   assert.equal(status, 0, processOutput(stderr, stdout));
   checkProbeEvents(stdout);
   const observed = readObservation(observation);
-  assert.equal(realpathSync(observed.packageDir), realpathSync(root), "The wrong Pi host loaded");
-  assert.equal(observed.version, manifestVersion);
+  expectSame(realpathSync(observed.packageDir), realpathSync(root), "The wrong Pi host loaded");
+  expectSame(observed.version, manifestVersion);
   const expectedTools = tools.map(({ name }) => name).sort();
   const macuseTools = (/** @type {string[]} */ names) =>
     names.filter((name) => name.startsWith("macuse_")).sort();

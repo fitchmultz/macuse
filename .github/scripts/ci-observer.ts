@@ -8,7 +8,7 @@ export default function (pi: ExtensionAPI): void {
   faux.setResponses([fauxAssistantMessage("ok")]);
   pi.registerProvider(faux.provider);
   pi.on("before_agent_start", () => {
-    const observationPath = process.env.MACUSE_CI_OBSERVATION;
+    const observationPath = process.env["MACUSE_CI_OBSERVATION"];
     if (observationPath === undefined || observationPath === "") {
       throw new Error("MACUSE_CI_OBSERVATION must specify an output path.");
     }

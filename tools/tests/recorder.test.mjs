@@ -13,7 +13,7 @@ nodeTest(
         repoTestPath("../../native/Protocol.swift"),
         repoTestPath("../../native/RecorderArtifacts.swift"),
         repoTestPath("./test-helpers.swift"),
-        repoTestPath("./recorder.swift"),
+        repoTestPath("./RecorderTests.swift"),
       ],
       checkOutput(stdout) {
         assert.match(stdout, /Passed RecorderArtifacts partial-init cleanup/u);
