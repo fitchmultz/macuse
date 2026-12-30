@@ -377,6 +377,8 @@ nodeTest(
     const mod = await load().finally(() => hooks.deregister());
     const env = { ...process.env };
     delete env.MACUSE_HELPER_SIGN_IDENTITY;
+    t.mock.property(process, "platform", "darwin");
+    t.mock.property(process, "arch", "arm64");
     t.mock.property(process, "env", env);
     const defaultDir = resolvePath(join(homedir(), "Library", "Application Support", "macuse"));
     for (const raw of ["", "   "]) {
