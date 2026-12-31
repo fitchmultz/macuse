@@ -424,9 +424,14 @@ nodeTest("repo guards reject ignored sources and unsafe added workflows or nativ
     /required gate "npm run check:workflows" must not override shell/u,
   );
   rejectCiMutation(
-    "      - run: npm run check:native\n",
-    "      - working-directory: /tmp\n        run: npm run check:native\n",
-    /required gate "npm run check:native" must not override working-directory/u,
+    "      - run: node tools/check-compat.mjs helper\n",
+    "      - working-directory: /tmp\n        run: node tools/check-compat.mjs helper\n",
+    /required gate "node tools\/check-compat\.mjs helper" must not override working-directory/u,
+  );
+  rejectCiMutation(
+    "      - run: node tools/check-compat.mjs vision\n",
+    "",
+    /missing required command node tools\/check-compat\.mjs vision/u,
   );
 });
 

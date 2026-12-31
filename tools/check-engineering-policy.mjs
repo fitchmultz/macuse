@@ -167,7 +167,8 @@ function allowsSharedWorkflow(workflow, job) {
 const requiredCiCommands = new Set([
   "npm run check:workflows",
   "npm run check:static",
-  "npm run check:native",
+  "node tools/check-compat.mjs helper",
+  "node tools/check-compat.mjs vision",
   "npm audit --package-lock-only",
 ]);
 

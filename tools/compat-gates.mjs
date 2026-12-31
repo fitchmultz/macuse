@@ -2,7 +2,7 @@ import { existsSync, readdirSync } from "node:fs";
 
 /** @typedef {{ name: string, command: string, args: string[] }} Gate */
 
-const nativeTests = [
+const helperTests = [
   "clipboard-workspace",
   "daemon-installer",
   "helper-bundle",
@@ -10,8 +10,8 @@ const nativeTests = [
   "objc-bridge",
   "observer-wake",
   "recorder",
-  "screenshot-raster",
 ];
+const visionTests = ["screenshot-raster"];
 const macOnlyRuntimeTests = ["pi-lifecycle"];
 const runtimeTests = [
   "native-client",
@@ -29,7 +29,8 @@ const portableTests = readdirSync(new URL("./tests/", import.meta.url))
   .filter(
     (name) =>
       name !== "recorder-live" &&
-      !nativeTests.includes(name) &&
+      !helperTests.includes(name) &&
+      !visionTests.includes(name) &&
       !runtimeTests.includes(name) &&
       !macOnlyRuntimeTests.includes(name),
   );
@@ -103,7 +104,8 @@ export const nativeGates = [
         },
       ]
     : []),
-  testGate("native", nativeTests, nativeTestTimeoutMs),
+  testGate("helper", helperTests, nativeTestTimeoutMs),
+  testGate("vision", visionTests, nativeTestTimeoutMs),
 ];
 
 // pi-compatibility.yml passes PI_PACKAGE_DIR for official Pi and Fitch Pi.

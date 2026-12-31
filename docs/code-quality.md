@@ -15,3 +15,7 @@ The [engineering standard record](reference/engineering-standard-records.md) lin
 The [repo guard](../tools/check-engineering-policy.mjs) limits the pragma to the lookup statement. Swift's `@diagnose` cannot catch an `NSException` or silence a diagnostic while Clang imports the header. Remove the pragma when a supported API can resolve names and aliases without losing this boundary.
 
 The bridge test forces an exception and checks that the caller gets `nil` and the local autorelease pool drains. It runs an optimized build, Clang Static Analyzer, fatal ASan and UBSan with floating-point division checks, and separate TSan. Apple Clang on arm64 does not instrument the function sanitizer. The Swift suites run optimized, ASan, and TSan binaries separately. The compiler runners check both output streams for `ActorIsolatedCall` even on a successful exit.
+
+## Vision on Apple Silicon
+
+`npm run check:native` runs the helper and Vision suites together. In CI the [Xcode 27 VM fails accurate OCR](https://github.com/fitchmultz/macuse/actions/runs/53017995261/job/164164142562) on generated images in all three modes, while the same tests pass on a physical Mac with Xcode 27.3. The required native check runs the raster suite on `macos-26` and the other suites on `xcode-27`. Reunite them when the Xcode 27 image passes all three raster modes without changing Vision's recognition level.
