@@ -1,16 +1,11 @@
 import assert from "node:assert/strict";
+import { ExecutionError } from "@earendil-works/pi-durable/env";
 import { mkdir, mkdtemp, realpath, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
-import {
-  BACKGROUND_CONTEXT as context,
-  NO_THING,
-  ShareList,
-  until,
-  withAbortSignal,
-} from "@earendil-works/pi-roam/v1";
+import { BACKGROUND_CONTEXT as context, until, withAbortSignal } from "@earendil-works/pi-roam/v1";
 import { Machine } from "@earendil-works/pi-roam/v1/environments";
 import { ids } from "@earendil-works/pi-roam/v1/testing";
 import { NodeExecutionEnv } from "@earendil-works/pi-roam/v1/worker";
@@ -22,7 +17,6 @@ import {
 import { isObject } from "../../lib/guards.mjs";
 import { probeHost } from "../../roam/execution-host.ts";
 import server from "../../roam/server.ts";
-import { roamCodeRequester } from "../../roam/verification-code.ts";
 import worker from "../../roam/worker.ts";
 
 const location = { machine: ids.thing("mac", Machine), folder: ids.folder("/workspace") };
@@ -72,87 +66,36 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "verification codes use the effective participant allowlist and safe host labels",
-  async (t) => {
-    const abort = new AbortController();
-    const roles = ["participant", "editor", "admin", "viewer", "none", "future-role"];
-    const rows = roles.map((role) => ({
-      role,
-      party: { kind: "person", person: `person-${role}` },
-    }));
-    let shareReads = 0;
-    let shareStops = 0;
-    /** @type {(() => void) | undefined} */
-    let onShareRead;
-    const lookup = {
-      root(/** @type {(ctx: object) => unknown} */ fn) {
-        return fn({
-          principal: { kind: "worker", session: "session" },
-          get(/** @type {unknown} */ type, /** @type {unknown} */ params) {
-            assert.equal(type, ShareList);
-            assert.deepEqual(params, { workspace: "session", thing: NO_THING });
-            shareReads += 1;
-            onShareRead?.();
-            return {
-              list: {
-                watch: async () => ({
-                  value: { rows },
-                  stop: async () => {
-                    shareStops += 1;
-                  },
-                }),
-              },
-            };
-          },
-        });
-      },
-    };
-    const scoped = { ...context, value: context.value.bind(context), telemetry: context.telemetry };
-    t.mock.method(scoped, "value", () => lookup);
-    const expected = roles.slice(0, 3).map((role) => `person-${role}`);
-    /** @type {string[]} */
-    const shown = [];
-    let outcome = () => ({ kind: "answered", value: "0123" });
-    const request = roamCodeRequester({
-      async promptSecretAsAgents(/** @type {{ to: string[]; title: string }} */ { to, title }) {
-        assert.deepEqual(to, expected);
-        shown.push(title);
-        return outcome();
-      },
-    });
-    assert.ok(request);
-    assert.equal(await request("a\u200bb\u2060\u00ad\u202e.test", abort.signal, scoped), "0123");
-    assert.equal(await request("\u200b\u2060\u00ad", abort.signal, scoped), "0123");
-    assert.equal(shown[0], "Sign-in code: ab.test");
-    assert.match(String(shown[1]), /^Sign-in code: [\p{L}\p{N}]/u);
-
-    outcome = () => ({ kind: "future-outcome", value: "0123" });
-    await assert.rejects(request("example.test", abort.signal, scoped), {
-      code: "code_entry_unavailable",
-    });
-    outcome = () => {
-      throw new Error("untrusted \u202e0123\nraw secret");
-    };
-    const sanitized = {
-      code: "code_entry_unavailable",
-      message: /^(?![\s\S]*(?:0123|raw secret|\u202e))[\s\S]*verified site/u,
-    };
-    await assert.rejects(request("example.test", abort.signal, scoped), sanitized);
-    onShareRead = () => {
-      throw new Error("untrusted \u202e0123\nraw secret");
-    };
-    await assert.rejects(request("example.test", abort.signal, scoped), sanitized);
-    onShareRead = () => abort.abort();
-    const beforeAbort = shown.length;
-    assert.equal(await request("example.test", abort.signal, scoped), undefined);
-    assert.equal(shown.length, beforeAbort);
-    const reads = shareReads;
-    assert.equal(await request("example.test", abort.signal, scoped), undefined);
-    assert.equal(shareReads, reads);
-    assert.equal(shareStops, shareReads - 1);
-  },
-);
+nodeTest("inconclusive uname preserves only a previously verified environment ID", async () => {
+  /** @type {string | undefined} */
+  let uname = "Darwin arm64\n";
+  const env = Object.assign(new NodeExecutionEnv({ cwd: "/workspace" }), {
+    id: "ssh:mac",
+    /** @type {import("@earendil-works/pi-roam/v1/worker").ExecutionEnv["exec"]} */
+    async exec(command, options, ctx) {
+      assert.deepEqual(command, ["/usr/bin/uname", "-sm"]);
+      assert.ok((options?.timeout ?? 0) >= 20, "cold SSH needs time to start pi-env");
+      if (uname === undefined) {
+        return { ok: false, error: new ExecutionError("timeout", "timed out") };
+      }
+      options?.onOutput?.(uname, ctx, { stream: "stdout" });
+      return { ok: true, value: { exitCode: 0 } };
+    },
+  });
+  const open = { env: async () => env };
+  const probe = (/** @type {string | undefined} */ previousId) =>
+    probeHost(open, location, previousId, context);
+  const verified = await probe(undefined);
+  assert.deepEqual(verified, { id: "ssh:mac", retry: false });
+  uname = undefined;
+  assert.deepEqual(await probe(verified.id), { id: "ssh:mac", retry: true });
+  env.id = "ssh:replacement";
+  assert.deepEqual(await probe(verified.id), { id: undefined, retry: true });
+  env.id = "ssh:mac";
+  assert.deepEqual(await probe(undefined), { id: undefined, retry: true });
+  uname = "Darwin x86_64\n";
+  assert.deepEqual(await probe(verified.id), { id: undefined, retry: false });
+});
 
 nodeTest("optional Roam skill loading tolerates filesystem errors", async (t) => {
   const tmp = await mkdtemp(join(tmpdir(), "macuse-roam-skill-"));

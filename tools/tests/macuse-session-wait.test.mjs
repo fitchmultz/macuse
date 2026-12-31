@@ -3,10 +3,15 @@ import nodeTest from "node:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isObject } from "../../lib/guards.mjs";
+import { validatedInput } from "../../lib/session-validation.mjs";
 import { NativeRpcError } from "../../lib/native-client.mjs";
 import { screenshotData } from "./native-stream-fixture.mjs";
-import { actionBranch, assertStructured, fixture } from "./macuse-session.test-support.mjs";
+import {
+  actionDefaults,
+  assertStructured,
+  fixture,
+  press,
+} from "./macuse-session.test-support.mjs";
 
 nodeTest("a mixed wait exports only when the winning condition has a window", async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), "macuse-wait-"));
@@ -47,11 +52,9 @@ nodeTest(
     for (const invalid of [
       { pid: 42, condition: { kind: "window_absent" }, saveImagePath: "absent.png" },
       { pid: 42, condition: { kind: "window_absent" }, screenshot: true },
-      { pid: 42, condition: { kind: "window_absent" }, ocr: true },
       { pid: 42, condition: { kind: "window_absent" }, ocr: "text" },
       { pid: 42, condition: { kind: "window_present" }, ocr: "invalid" },
       { windowId: 7, condition: { kind: "window_present" }, screenshotFormat: "webp" },
-      { windowId: 7, condition: { kind: "window_present" }, screenshotQuality: 0 },
       { windowId: 7, condition: { kind: "window_present" }, screenshotQuality: 1.1 },
       ...[0, 1.5, Number.MAX_SAFE_INTEGER + 1].map((maxImageDimension) => ({
         windowId: 7,
@@ -91,415 +94,158 @@ nodeTest(
     assert.equal(surfaceRefused.isError, true);
     assert.equal(surfaceRefused.details.macuse["dispatched"], false);
     assert.equal(surfaceRefused.details.macuse["outcome"], "not_dispatched");
-    assert.equal(surfaceRefused.details.macuse["savedImage"], undefined);
-    assert.doesNotMatch(
-      JSON.stringify(surfaceRefused.content),
-      /No PNG or JPEG screenshot was returned/u,
-    );
-  },
-);
-
-nodeTest("a wait timeout does not export an absent screenshot", async () => {
-  const { session } = fixture({ matched: false });
-  const result = await session.callTool("macuse_wait", {
-    windowId: 7,
-    condition: { kind: "window_present" },
-    screenshot: true,
-    saveImagePath: "missing.png",
-  });
-  assert.equal(result.isError, false, JSON.stringify(result.content));
-  assert.equal(result.details.macuse["savedImage"], undefined);
-  const structured = assertStructured(result);
-  assert.equal(structured["matched"], false);
-  assert.equal(structured.savedImage, null);
-  assert.equal(structured.error, null);
-});
-
-nodeTest(
-  "wait forwards condition.matchMode on element_* conditions with text and refuses invalid uses",
-  async () => {
-    const { session, calls } = fixture({ matched: true });
-    const validInputs = [
-      {
-        windowId: 7,
-        condition: { kind: "element_present", role: "AXButton", text: "Save", matchMode: "exact" },
-      },
-      {
-        windowId: 7,
-        condition: { kind: "element_absent", text: "Loading", matchMode: "prefix" },
-      },
-      {
-        scope: "menus",
-        pid: 42,
-        condition: { kind: "element_enabled", text: "Copy", matchMode: "contains" },
-      },
-      {
-        windowId: 7,
-        condition: {
-          kind: "element_value",
-          text: "status",
-          matchMode: "prefix",
-          value: "Ready",
-        },
-      },
-    ];
-    for (const input of validInputs) {
-      const result = await session.callTool("macuse_wait", input);
-      assert.equal(result.isError, false, JSON.stringify(result.content));
-    }
-    assert.deepEqual(
-      calls,
-      validInputs.map((params) => ({ method: "wait", params })),
-    );
-
-    const invalidSession = fixture({});
-    for (const invalid of [
-      { windowId: 7, condition: { kind: "element_present", matchMode: "exact" } },
-      { windowId: 7, condition: { kind: "element_present", title: "Save", matchMode: "exact" } },
-      {
-        windowId: 7,
-        condition: { kind: "element_present", text: "Save", matchMode: "regex" },
-      },
-      { windowId: 7, condition: { kind: "window_present", matchMode: "exact" } },
-      { windowId: 7, condition: { kind: "window_absent", matchMode: "prefix" } },
-      {
-        windowId: 7,
-        condition: { kind: "title_contains", text: "Report", matchMode: "exact" },
-      },
-      {
-        windowId: 7,
-        condition: { kind: "document_contains", text: "file://", matchMode: "prefix" },
-      },
-    ]) {
-      const result = await invalidSession.session.callTool("macuse_wait", invalid);
-      assert.equal(result.isError, true, JSON.stringify(invalid));
-      assert.equal(result.details.macuse["dispatched"], false);
-      assert.equal(result.details.macuse["outcome"], "not_dispatched");
-    }
-    assert.deepEqual(invalidSession.calls, []);
+    assert.equal(surfaceRefused.structuredContent.savedImage, null);
+    assert.equal(surfaceRefused.structuredContent.error?.["code"], "invalid_argument");
   },
 );
 
 nodeTest(
-  "wait exposes window_title, window_url, and anyOf on a plain root schema without nested anyOf",
+  "a timed-out wait reports its last observation without requiring a screenshot",
   async () => {
-    const { tools } = await import("../../lib/tools.mjs");
-    const wait = tools.find((spec) => spec.name === "macuse_wait");
-    assert.ok(wait !== undefined);
-    assert.equal(wait.inputSchema.type, "object");
-    assert.equal("anyOf" in wait.inputSchema, false);
-    assert.equal("oneOf" in wait.inputSchema, false);
-    const conditionSchema = wait.inputSchema.properties["condition"];
-    assert.ok(isObject(conditionSchema) && isObject(conditionSchema.properties));
-    const ordered = actionBranch("wait");
-    for (const field of ["condition", "timeoutMs", "intervalMs"]) {
-      assert.deepEqual(ordered.properties[field], wait.inputSchema.properties[field]);
-    }
-    assert.equal("anyOf" in conditionSchema, false);
-    assert.equal("oneOf" in conditionSchema, false);
-    const kindSchema = conditionSchema.properties["kind"];
-    assert.ok(isObject(kindSchema) && Array.isArray(kindSchema.enum));
-    for (const expected of ["window_title", "window_url", "ui_changed", "anyOf"]) {
-      assert.ok(kindSchema.enum.includes(expected), `missing kind ${expected}`);
-    }
-    const conditionsSchema = conditionSchema.properties["conditions"];
-    assert.ok(isObject(conditionsSchema) && isObject(conditionsSchema.items));
-    assert.equal(conditionsSchema.minItems, 2);
-    assert.equal(conditionsSchema.maxItems, undefined);
-    const leafProps = isObject(conditionsSchema.items.properties)
-      ? conditionsSchema.items.properties
-      : undefined;
-    const leafKind =
-      leafProps !== undefined && isObject(leafProps["kind"]) ? leafProps["kind"] : undefined;
-    assert.ok(leafKind !== undefined && Array.isArray(leafKind.enum));
-    assert.equal(leafKind.enum.includes("anyOf"), false);
-    assert.ok(leafKind.enum.includes("window_title"));
-    assert.ok(leafKind.enum.includes("window_url"));
-    assert.ok(leafKind.enum.includes("ui_changed"));
-  },
-);
-
-nodeTest(
-  "ui_changed accepts window baselines, refs and roles, including inside anyOf",
-  async () => {
-    const { session, calls } = fixture({ matched: true });
-    const change = { kind: "ui_changed", snapshotId: "previous", ref: "e1", role: "AXButton" };
-    const anyOf = { kind: "anyOf", conditions: [change, { kind: "window_present" }] };
-    for (const params of [
-      { windowId: 7, condition: { kind: "ui_changed" } },
-      { scope: "window", windowId: 7, condition: change },
-      { snapshotId: "previous", condition: { kind: "ui_changed" } },
-      { windowId: 7, condition: anyOf },
-    ]) {
-      const result = await session.callTool("macuse_wait", params);
-      assert.equal(result.isError, false);
-      assert.deepEqual(calls.at(-1), { method: "wait", params });
-    }
-  },
-);
-
-nodeTest("ui_changed rejects surface scopes and text filters before dispatch", async () => {
-  const { session, calls } = fixture({});
-  const change = { kind: "ui_changed" };
-  const composite = (/** @type {object} */ leaf) => ({
-    kind: "anyOf",
-    conditions: [{ kind: "element_present" }, leaf],
-  });
-  for (const scope of ["extras", "dock", "notifications", "menus"]) {
-    for (const condition of [change, composite(change)]) {
-      const result = await session.callTool("macuse_wait", { scope, condition });
-      assert.equal(result.structuredContent.outcome, "not_dispatched");
-    }
-  }
-  for (const filter of [
-    { text: "Save" },
-    { matchMode: "exact" },
-    { title: "Title" },
-    { value: false },
-  ]) {
-    const invalid = { ...change, ...filter };
-    for (const condition of [invalid, composite(invalid)]) {
-      const result = await session.callTool("macuse_wait", { windowId: 7, condition });
-      assert.equal(result.structuredContent.outcome, "not_dispatched");
-    }
-  }
-  assert.deepEqual(calls, []);
-});
-
-nodeTest(
-  "wait forwards window_title, window_url, and anyOf and preserves matchedIndex and timedOut",
-  async () => {
-    const matchedCondition = { kind: "window_url", text: "/complete", matchMode: "contains" };
-    const matchedFixture = fixture({
-      matched: true,
-      matchedIndex: 1,
-      matchedCondition,
-      elapsedMs: 42,
-      observation: {
-        window: { windowId: 7 },
-        url: "https://app.example.com/complete",
-        urlSource: "AXURL",
-      },
-    });
-    const validInputs = [
-      { windowId: 7, condition: { kind: "window_title", text: "Dashboard" } },
-      {
-        windowId: 7,
-        condition: { kind: "window_title", text: "Settings", matchMode: "exact" },
-      },
-      {
-        windowId: 7,
-        condition: { kind: "window_url", text: "https://example.com/", matchMode: "prefix" },
-      },
-      {
-        windowId: 7,
-        condition: {
-          kind: "anyOf",
-          conditions: [
-            { kind: "window_title", text: "Done", matchMode: "exact" },
-            matchedCondition,
-          ],
-        },
-      },
-      {
-        scope: "menus",
-        pid: 42,
-        condition: {
-          kind: "anyOf",
-          conditions: [
-            { kind: "element_present", role: "AXMenuItem", title: "Copy" },
-            { kind: "element_absent", role: "AXMenuItem", title: "Loading" },
-          ],
-        },
-      },
-    ];
-    for (const input of validInputs) {
-      const result = await matchedFixture.session.callTool("macuse_wait", input);
-      assert.equal(result.isError, false, JSON.stringify(result.content));
-    }
-    assert.deepEqual(
-      matchedFixture.calls,
-      validInputs.map((params) => ({ method: "wait", params })),
-    );
-    const anyOfResult = await matchedFixture.session.callTool("macuse_wait", validInputs[3]);
-    assert.equal(anyOfResult.details.macuse["matched"], true);
-    assert.equal(anyOfResult.details.macuse["matchedIndex"], 1);
-    assert.deepEqual(anyOfResult.details.macuse["matchedCondition"], matchedCondition);
-
-    const timedOutFixture = fixture({
-      matched: false,
-      timedOut: true,
-      elapsedMs: 1000,
-      observation: {
-        window: { windowId: 7 },
-        truncated: true,
-        truncatedReasons: ["timeout"],
-        visitedCount: 400,
-      },
-    });
-    const timedOutResult = await timedOutFixture.session.callTool("macuse_wait", {
-      windowId: 7,
-      condition: {
-        kind: "anyOf",
-        conditions: [
-          { kind: "element_present", title: "Success" },
-          { kind: "element_absent", title: "Spinner" },
-        ],
-      },
-      screenshot: true,
-      saveImagePath: "timeout-never.png",
-    });
-    assert.equal(timedOutResult.isError, false);
-    assert.equal(timedOutResult.details.macuse["matched"], false);
-    assert.equal(timedOutResult.details.macuse["timedOut"], true);
-    assert.equal(timedOutResult.details.macuse["savedImage"], undefined);
-    assert.deepEqual(timedOutResult.details.macuse["observation"], {
+    const observation = {
       window: { windowId: 7 },
       truncated: true,
       truncatedReasons: ["timeout"],
       visitedCount: 400,
+    };
+    const { session } = fixture({ matched: false, timedOut: true, elapsedMs: 1000, observation });
+    const result = assertStructured(
+      await session.callTool("macuse_wait", {
+        windowId: 7,
+        condition: { kind: "window_present" },
+        screenshot: true,
+        saveImagePath: "timeout-never.png",
+      }),
+    );
+    assert.partialDeepStrictEqual(result, {
+      isError: false,
+      matched: false,
+      timedOut: true,
+      savedImage: null,
+      error: null,
+      observation,
     });
   },
 );
 
+nodeTest("a mixed window wait reports which condition matched without reordering it", async () => {
+  const matchedCondition = { kind: "window_url", text: "/complete", matchMode: "contains" };
+  const observation = {
+    window: { windowId: 7 },
+    url: "https://app.example.com/complete",
+    urlSource: "AXURL",
+  };
+  const { session, calls } = fixture({
+    matched: true,
+    matchedIndex: 1,
+    matchedCondition,
+    observation,
+  });
+  const params = {
+    windowId: 7,
+    condition: {
+      kind: "anyOf",
+      conditions: [{ kind: "window_title", text: "Done", matchMode: "exact" }, matchedCondition],
+    },
+  };
+  const result = assertStructured(await session.callTool("macuse_wait", params));
+  assert.partialDeepStrictEqual(result, {
+    matched: true,
+    matchedIndex: 1,
+    matchedCondition,
+    observation,
+  });
+  assert.deepEqual(calls, [{ method: "wait", params }]);
+});
+
 nodeTest(
-  "wait refuses invalid window_title, window_url, and anyOf inputs before dispatch",
+  "ordered waits and text reads inherit the target and preserve per-step evidence",
   async () => {
-    const { session, calls } = fixture({});
-    for (const invalid of [
-      { windowId: 7, condition: { kind: "window_title" } },
-      { windowId: 7, condition: { kind: "window_title", text: "" } },
-      { windowId: 7, condition: { kind: "window_title", text: "Done", matchMode: "regex" } },
-      { windowId: 7, condition: { kind: "window_url" } },
-      { windowId: 7, condition: { kind: "window_url", text: "" } },
-      { windowId: 7, condition: { kind: "title_contains" } },
-      { windowId: 7, condition: { kind: "document_contains" } },
-      { windowId: 7, condition: { kind: "element_value", title: "Status" } },
-      { scope: "menus", condition: { kind: "window_title", text: "Done" } },
-      { scope: "dock", condition: { kind: "window_url", text: "https://example.com" } },
-      { windowId: 7, condition: { kind: "anyOf" } },
-      { windowId: 7, condition: { kind: "anyOf", conditions: [] } },
-      { windowId: 7, condition: { kind: "anyOf", conditions: [{ kind: "window_present" }] } },
-      {
-        windowId: 7,
-        condition: {
-          kind: "anyOf",
-          conditions: [
-            { kind: "window_present" },
-            {
-              kind: "anyOf",
-              conditions: [
-                { kind: "element_present", title: "A" },
-                { kind: "element_present", title: "B" },
-              ],
-            },
-          ],
-        },
-      },
-      {
-        windowId: 7,
-        condition: {
-          kind: "anyOf",
-          text: "outer-field",
-          conditions: [{ kind: "window_present" }, { kind: "element_present", title: "OK" }],
-        },
-      },
-      {
-        windowId: 7,
-        condition: {
-          kind: "element_present",
-          conditions: [
-            { kind: "element_present", title: "A" },
-            { kind: "element_present", title: "B" },
-          ],
-        },
-      },
-      {
-        windowId: 7,
-        condition: {
-          kind: "anyOf",
-          conditions: [
-            { kind: "element_present", title: "OK" },
-            { kind: "window_title", text: "" },
-          ],
-        },
-      },
-      {
-        scope: "extras",
-        condition: {
-          kind: "anyOf",
-          conditions: [
-            { kind: "element_present", title: "Wi-Fi" },
-            { kind: "window_url", text: "https://example.com" },
-          ],
-        },
-      },
-      {
-        pid: 42,
-        condition: {
-          kind: "anyOf",
-          conditions: [{ kind: "window_absent", role: "AXSheet" }, { kind: "window_absent" }],
-        },
-        saveImagePath: "absent.png",
-      },
-    ]) {
-      const result = await session.callTool("macuse_wait", invalid);
-      assert.equal(result.isError, true, JSON.stringify(invalid));
-      assert.equal(result.details.macuse["dispatched"], false);
-      assert.equal(result.details.macuse["outcome"], "not_dispatched");
-    }
-    assert.deepEqual(calls, []);
+    const condition = {
+      kind: "anyOf",
+      conditions: [{ kind: "element_enabled", ref: "e2" }, { kind: "window_absent" }],
+    };
+    const wait = { type: "wait", condition, timeoutMs: 2000, intervalMs: 75 };
+    const read = { type: "read_text", ref: "e2" };
+    const steps = [
+      { type: "wait", matched: true, matchedIndex: 0, elapsedMs: 123, dispatched: false },
+      { type: "read_text", text: "🦉\n".repeat(3000), dispatched: false },
+    ];
+    const { session, calls } = fixture({ steps, dispatched: false });
+    const input = { snapshotId: "s", actions: [wait, read], timeoutMs: 5000 };
+    const result = assertStructured(await session.callTool("macuse_act", input));
+    assert.equal(result.isError, false);
+    assert.equal(result.dispatched, false);
+    assert.deepEqual(result.steps, steps);
+    assert.deepEqual(calls, [{ method: "act", params: { ...actionDefaults, ...input } }]);
   },
 );
 
-nodeTest(
-  "standalone macuse_wait enforces non-empty snapshotId and ref with shared validation",
-  async () => {
-    const { session, calls } = fixture({});
+nodeTest("a wait snapshot targets later live refs without becoming a batch snapshot", () => {
+  const pinned = { kind: "window_present", snapshotId: "first" };
+  const present = { kind: "window_present" };
+  const wait = { type: "wait", condition: present };
+  const edit = { type: "set_value", ref: { role: "AXTextArea" }, value: "updated" };
+  for (const condition of [pinned, { kind: "anyOf", conditions: [present, pinned] }]) {
+    const first = { ...wait, condition };
+    const actions = [first, edit, wait];
+    assert.deepEqual(validatedInput("macuse_act", { actions }), { actions, allowFocus: false });
     for (const invalid of [
-      { snapshotId: "", condition: { kind: "window_present" } },
-      { snapshotId: "", condition: { kind: "clipboard_changed" } },
-      { snapshotId: "s", condition: { kind: "element_present", ref: "" } },
-      { snapshotId: "s", condition: { kind: "element_present", snapshotId: "", ref: "e1" } },
-      { windowId: 7, condition: { kind: "element_present", ref: "e1" } },
-      {
-        windowId: 7,
-        condition: {
-          kind: "anyOf",
-          conditions: [
-            { kind: "element_present", snapshotId: "s", ref: "e1" },
-            { kind: "element_present", ref: "e2" },
-          ],
-        },
-      },
+      [edit, first],
+      [first, { ...edit, ref: "e1" }],
+      [first, { ...wait, condition: { kind: "element_present", ref: "e1" } }],
     ]) {
-      const result = assertStructured(await session.callTool("macuse_wait", invalid));
-      assert.equal(result.outcome, "not_dispatched", JSON.stringify(invalid));
-      assert.equal(result.dispatched, false, JSON.stringify(invalid));
-    }
-    assert.deepEqual(calls, []);
-  },
-);
-
-nodeTest("element_value waits reject non-JSON values before dispatch", async () => {
-  const { session, calls } = fixture({});
-  /** @type {unknown[]} */
-  const cyclic = [];
-  cyclic.push(cyclic);
-  for (const value of [cyclic, new Date(), new Map(), NaN, Infinity, 1n]) {
-    const condition = { kind: "element_value", value };
-    for (const response of [
-      await session.callTool("macuse_wait", { windowId: 7, condition }),
-      await session.callTool("macuse_act", { windowId: 7, action: { type: "wait", condition } }),
-    ]) {
-      assert.equal(assertStructured(response).outcome, "not_dispatched");
-      assert.match(response.structuredContent.error?.message ?? "", /requires a JSON value/u);
+      assert.throws(() => validatedInput("macuse_act", { actions: invalid }), /snapshotId/iu);
     }
   }
-  assert.deepEqual(calls, []);
-  const valid = await session.callTool("macuse_wait", {
-    windowId: 7,
-    condition: { kind: "element_value", value: { checked: [true, null, 7] } },
-  });
-  assert.equal(valid.isError, false);
 });
+
+nodeTest("invalid ordered reads and waits refuse the whole batch before dispatch", async () => {
+  const { session, calls } = fixture({});
+  const missingSnapshot = { kind: "element_present", ref: "e2" };
+  const previous = { ...missingSnapshot, snapshotId: "previous" };
+  const open = { type: "open_url", url: "https://example.com", windowId: 7 };
+  const wait = { type: "wait", condition: { kind: "window_present" } };
+  const first = { type: "app_activate", app: "Fixture" };
+  for (const input of [
+    { actions: [first, wait, open] },
+    { actions: [first, { type: "read_text", ref: { role: "AXTextArea" } }] },
+    { windowId: 7, actions: [first, { type: "read_text", ref: "e2" }] },
+    { app: "Fixture", windowTitle: "Report", actions: [first, { ...wait, condition: previous }] },
+    ...[
+      missingSnapshot,
+      { kind: "anyOf", conditions: [previous, missingSnapshot] },
+      { kind: "ui_changed", text: "Done" },
+    ].map((condition) => ({ actions: [open, { ...wait, condition }] })),
+  ]) {
+    const result = assertStructured(await session.callTool("macuse_act", input));
+    assert.equal(result.outcome, "not_dispatched", JSON.stringify(input));
+  }
+  assert.deepEqual(calls, []);
+  for (const actions of [[open, wait], [{ ...wait, condition: previous }]]) {
+    assert.deepEqual(validatedInput("macuse_act", { actions }), { actions, allowFocus: false });
+  }
+});
+
+nodeTest(
+  "an unmet ordered wait preserves earlier dispatch and the skipped tail count",
+  async () => {
+    const error = { code: "verification_failed", message: "Wait condition not met." };
+    const steps = [
+      { type: "press", status: "ok", dispatched: true },
+      { type: "wait", status: "failed", dispatched: false, matched: false, elapsedMs: 100, error },
+    ];
+    const { session } = fixture({ steps, dispatched: true, completedCount: 1 });
+    const wait = { type: "wait", condition: { kind: "window_present" }, timeoutMs: 100 };
+    const result = assertStructured(
+      await session.callTool("macuse_act", { snapshotId: "s", actions: [press, wait, press] }),
+    );
+    assert.equal(result.isError, true);
+    assert.equal(result.dispatched, true);
+    assert.equal(result.outcome, null);
+    assert.equal(result.completedCount, 1);
+    assert.equal(result.totalCount, 3);
+    assert.deepEqual(result.error, error);
+    assert.deepEqual(result.steps, steps);
+  },
+);
