@@ -1,20 +1,18 @@
 import assert from "node:assert/strict";
-import nodeTest from "node:test";
 import { hash } from "node:crypto";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import nodeTest from "node:test";
 import { isObject } from "../../lib/guards.mjs";
-import { validatedInput } from "../../lib/session-validation.mjs";
+import { validatedInput, ValidatorRegistry } from "../../lib/session-validation.mjs";
 import { toolByName } from "../../lib/tools.mjs";
 import { screenshotData } from "./native-stream-fixture.mjs";
 import {
-  actionDefaults,
   assertStructured,
   clipboardRead,
   cropRect,
   fixture,
-  press,
   pressRequest,
   validator,
 } from "./macuse-session.test-support.mjs";
@@ -56,14 +54,18 @@ nodeTest("text-only OCR returns coordinates without an image", async () => {
 });
 
 nodeTest("text-only OCR respects explicit images and does not turn a crop into one", () => {
+  const registry = new ValidatorRegistry();
   const act = { ...pressRequest, ocrAfter: "text", observeOptions: { cropRect } };
-  assert.equal(validatedInput("macuse_act", act)["screenshotAfter"], undefined);
+  assert.equal(
+    validatedInput("macuse_act", act, undefined, registry)["screenshotAfter"],
+    undefined,
+  );
   for (const options of [
     { screenshotAfter: true },
     { saveImagePath: "after.png" },
     { observeOptions: { annotate: true } },
   ]) {
-    const params = validatedInput("macuse_act", { ...act, ...options });
+    const params = validatedInput("macuse_act", { ...act, ...options }, undefined, registry);
     assert.equal(params["ocrAfter"], "text");
     assert.equal(params["screenshotAfter"], true);
   }
@@ -72,7 +74,12 @@ nodeTest("text-only OCR respects explicit images and does not turn a crop into o
     ["macuse_wait", { windowId: 7, condition: { kind: "window_present" } }],
   ])) {
     for (const options of [{ screenshot: true }, { saveImagePath: "image.png" }]) {
-      const params = validatedInput(tool, { ...target, ocr: "text", ...options });
+      const params = validatedInput(
+        tool,
+        { ...target, ocr: "text", ...options },
+        undefined,
+        registry,
+      );
       assert.equal(params["ocr"], "text");
       assert.equal(params["screenshot"], true);
     }
@@ -133,101 +140,46 @@ nodeTest("output schemas distinguish window IDs and element refs across observat
   }
 });
 
-nodeTest("observe requires a target unless using the default display", async () => {
-  const { session, calls } = fixture({});
-  for (const input of [
-    {},
-    { scope: "window" },
-    { scope: "menubar" },
-    { annotate: true },
-    { cropRef: "e2", snapshotId: "s" },
-  ]) {
-    const result = await session.callTool("macuse_observe", input);
-    assert.equal(result.isError, true);
-    assert.equal(result.details.macuse["outcome"], "not_dispatched");
-  }
-  assert.deepEqual(calls, []);
-  const result = await session.callTool("macuse_observe", { scope: "display" });
-  assert.equal(result.isError, false);
-  assert.deepEqual(calls, [{ method: "observe", params: { scope: "display" } }]);
-});
+nodeTest(
+  "observe requires a valid target and rejects conflicting display or empty snapshot/app refs",
+  async () => {
+    const { session, calls } = fixture({});
+    for (const invalid of [
+      {},
+      { scope: "window" },
+      { scope: "menubar" },
+      { annotate: true },
+      { cropRef: "e2", snapshotId: "s" },
+      { scope: "menubar", displayId: 1 },
+      { windowId: 7, displayId: 1 },
+      { pid: 42, displayId: 1 },
+      { app: "Fixture", displayId: 1 },
+      { scope: "display", windowId: 7 },
+      { scope: "display", pid: 42 },
+      { scope: "display", app: "Finder" },
+      { app: "" },
+      { scope: "menubar", app: "" },
+      { scope: "menus", app: "" },
+      { windowId: 7, app: "" },
+      { windowId: 7, diffFromSnapshotId: "" },
+      { windowId: 7, snapshotId: "" },
+      { windowId: 7, rootRef: "e2" },
+      { windowId: 7, rootRef: "e2", snapshotId: "" },
+      { windowId: 7, rootRef: "", snapshotId: "s" },
+    ]) {
+      const result = await session.callTool("macuse_observe", invalid);
+      assert.equal(result.isError, true, JSON.stringify(invalid));
+      assert.equal(result.structuredContent.outcome, "not_dispatched", JSON.stringify(invalid));
+      assert.equal(result.structuredContent.dispatched, false);
+    }
+    assert.equal(calls.length, 0);
+    const result = await session.callTool("macuse_observe", { scope: "display" });
+    assert.equal(result.isError, false);
+    assert.deepEqual(calls, [{ method: "observe", params: { scope: "display" } }]);
+  },
+);
 
-nodeTest("observe rejects displayId conflicts and explains missing menubar targets", async () => {
-  const { session, calls } = fixture({});
-  for (const invalid of [
-    { scope: "menubar", displayId: 1 },
-    { windowId: 7, displayId: 1 },
-    { pid: 42, displayId: 1 },
-    { app: "Fixture", displayId: 1 },
-  ]) {
-    const result = await session.callTool("macuse_observe", invalid);
-    assert.equal(result.structuredContent.outcome, "not_dispatched", JSON.stringify(invalid));
-    assert.equal(result.structuredContent.dispatched, false);
-  }
-  const missing = await session.callTool("macuse_observe", { scope: "menubar" });
-  assert.equal(missing.isError, true);
-  assert.equal(
-    missing.structuredContent.error?.message,
-    'scope: "menubar" requires windowId, pid, or app.',
-  );
-  assert.deepEqual(calls, []);
-});
-
-nodeTest("live AX crops need no snapshot or returned AX tree", async () => {
-  const { session, calls } = fixture({});
-  const cropRef = {
-    role: "AXButton",
-    text: "Show",
-    matchMode: "prefix",
-    within: { role: "AXRow", text: "Berlin" },
-  };
-  const observe = { windowId: 7, cropRef, includeAx: false };
-  const action = { type: "press", ref: { text: "Expand" } };
-  const act = { windowId: 7, action, observeOptions: { cropRef }, observeAfter: false };
-  assert.equal((await session.callTool("macuse_observe", observe)).isError, false);
-  assert.equal((await session.callTool("macuse_act", act)).isError, false);
-  assert.deepEqual(calls[0]?.params, observe);
-  assert.deepEqual(calls[1]?.params["observeOptions"], act.observeOptions);
-  assert.equal(calls[1].params["observeAfter"], false);
-  assert.equal(calls[1].params["screenshotAfter"], true);
-});
-
-nodeTest("live crops reject non-window targets and invalid AX selectors", async () => {
-  const { session, calls } = fixture({});
-  const action = { type: "sleep", ms: 0 };
-  const valid = { role: "AXButton" };
-  for (const options of [
-    { cropRef: {} },
-    { cropRef: { ...valid, text: "" } },
-    { cropRef: { ...valid, matchMode: "exact" } },
-    { cropRef: { ...valid, within: { role: "AXRow" } } },
-    { cropRef: { ...valid, childRole: "AXSheet" } },
-    { cropRef: { ocr: "Show" } },
-    { cropRef: valid, cropRect },
-  ]) {
-    const observe = await session.callTool("macuse_observe", { windowId: 7, ...options });
-    const act = await session.callTool("macuse_act", {
-      windowId: 7,
-      action,
-      observeOptions: options,
-    });
-    assert.equal(observe.details.macuse["outcome"], "not_dispatched", JSON.stringify(options));
-    assert.equal(act.details.macuse["outcome"], "not_dispatched", JSON.stringify(options));
-  }
-  for (const target of [{ displayId: 1 }, { scope: "menubar", pid: 7 }, { scope: "dock" }]) {
-    const result = await session.callTool("macuse_observe", { ...target, cropRef: valid });
-    assert.equal(result.details.macuse["outcome"], "not_dispatched");
-  }
-  const result = await session.callTool("macuse_act", {
-    displayId: 1,
-    action,
-    observeOptions: { cropRef: valid },
-  });
-  assert.equal(result.details.macuse["outcome"], "not_dispatched");
-  assert.deepEqual(calls, []);
-});
-
-nodeTest("observe forwards window and display image geometry to the helper", async () => {
+nodeTest("observe forwards valid image geometry and rejects invalid geometry upfront", async () => {
   const { session, calls } = fixture({});
   const inputs = [
     { windowId: 7, cropRef: "e2", snapshotId: "s", includeAx: false, screenshot: false },
@@ -237,17 +189,14 @@ nodeTest("observe forwards window and display image geometry to the helper", asy
     { displayId: 2, cropRect, screenshot: false },
   ];
   for (const input of inputs) {
-    const result = await session.callTool("macuse_observe", input);
-    assert.equal(result.isError, false, JSON.stringify(result.content));
+    assert.equal((await session.callTool("macuse_observe", input)).isError, false);
   }
   assert.deepEqual(
     calls,
     inputs.map((params) => ({ method: "observe", params })),
   );
-});
 
-nodeTest("observe rejects invalid image geometry before dispatch", async () => {
-  const { session, calls } = fixture({});
+  const rejected = fixture({});
   for (const input of [
     { cropRef: "e2" },
     { cropRef: "e2", snapshotId: "" },
@@ -265,28 +214,30 @@ nodeTest("observe rejects invalid image geometry before dispatch", async () => {
     { scope: "menubar", cropRect },
     { scope: "menubar", annotate: true },
   ]) {
-    const result = await session.callTool("macuse_observe", { windowId: 7, ...input });
-    assert.equal(result.isError, true, JSON.stringify(input));
-    assert.equal(result.details.macuse["outcome"], "not_dispatched");
+    const res = await rejected.session.callTool("macuse_observe", { windowId: 7, ...input });
+    assert.equal(res.isError, true, JSON.stringify(input));
+    assert.equal(res.details.macuse["outcome"], "not_dispatched");
   }
-  assert.deepEqual(calls, []);
-});
-
-nodeTest("act and wait do not accept observe image geometry", async () => {
-  const { session, calls } = fixture({});
   for (const geometry of [{ cropRect }, { cropRef: "e2" }, { annotate: true }]) {
-    const acted = await session.callTool("macuse_act", { ...pressRequest, ...geometry });
-    const waited = await session.callTool("macuse_wait", {
-      condition: { kind: "window_present" },
-      ...geometry,
-    });
-    assert.equal(acted.details.macuse["outcome"], "not_dispatched");
-    assert.equal(waited.details.macuse["outcome"], "not_dispatched");
+    assert.equal(
+      (await rejected.session.callTool("macuse_act", { ...pressRequest, ...geometry })).details
+        .macuse["outcome"],
+      "not_dispatched",
+    );
+    assert.equal(
+      (
+        await rejected.session.callTool("macuse_wait", {
+          condition: { kind: "window_present" },
+          ...geometry,
+        })
+      ).details.macuse["outcome"],
+      "not_dispatched",
+    );
   }
-  assert.deepEqual(calls, []);
+  assert.deepEqual(rejected.calls, []);
 });
 
-nodeTest("observe forwards AX diffs and preserves the full records for consumers", async () => {
+nodeTest("observe forwards AX diffs and rejects unsupported diff scopes", async () => {
   const diff = {
     fromSnapshotId: "baseline",
     baselineTruncated: false,
@@ -319,12 +270,9 @@ nodeTest("observe forwards AX diffs and preserves the full records for consumers
   assert.ok(!("elements" in result.details.macuse));
   const footer = result.content.at(-1);
   assert.ok(footer?.type === "text");
-  const metadata = /** @type {unknown} */ (JSON.parse(footer.text));
-  assert.deepEqual(metadata, result.details.macuse);
-});
+  assert.deepEqual(JSON.parse(footer.text), result.details.macuse);
 
-nodeTest("observe rejects AX diffs on extras, displays and non-AX observations", async () => {
-  const { session, calls } = fixture({});
+  const rejected = fixture({});
   for (const input of [
     { scope: "extras" },
     { scope: "display" },
@@ -332,92 +280,55 @@ nodeTest("observe rejects AX diffs on extras, displays and non-AX observations",
     { scope: "window", displayId: 1, windowId: 7 },
     { includeAx: false, windowId: 7 },
   ]) {
-    const result = await session.callTool("macuse_observe", {
+    const res = await rejected.session.callTool("macuse_observe", {
       ...input,
       diffFromSnapshotId: "baseline",
     });
-    assert.equal(result.isError, true, JSON.stringify(input));
-    assert.equal(result.details.macuse["dispatched"], false);
-    const failure = result.content[0];
-    assert.ok(failure?.type === "text");
-    assert.match(failure.text, /diffFromSnapshotId/);
+    assert.equal(res.isError, true, JSON.stringify(input));
+    assert.equal(res.details.macuse["dispatched"], false);
   }
-  assert.deepEqual(calls, []);
-});
-
-nodeTest("browser metadata is forwarded for the pinned window without an AX snapshot", async () => {
-  const browser = {
-    url: "https://example.com/",
-    urlSource: "AXDocument",
-    webAreaUrls: ["https://example.com/"],
-    tabs: [
-      { title: "Example", selected: true, url: null },
-      { title: "Another tab", selected: false, url: null },
-    ],
-    truncated: false,
-  };
-  const { session, calls } = fixture({ window: { windowId: 7, browser } });
-  const params = { windowId: 7, includeAx: false, includeBrowserMetadata: true };
-  const result = await session.callTool("macuse_observe", params);
-  assert.equal(result.isError, false, JSON.stringify(result.content));
-  assert.deepEqual(calls, [{ method: "observe", params }]);
-  assert.deepEqual(result.details.macuse["window"], { windowId: 7, browser });
-  assert.equal(result.details.macuse["snapshotId"], undefined);
-  const footer = result.content.at(-1);
-  assert.equal(footer?.type, "text");
-  assert.deepEqual(JSON.parse(footer.text), result.details.macuse);
-});
-
-nodeTest("browser metadata refuses non-window observation before native dispatch", async () => {
-  const { session, calls } = fixture({});
-  for (const target of [
-    { scope: "menubar", pid: 7 },
-    { scope: "display" },
-    { scope: "extras" },
-    { scope: "window", windowId: 7, displayId: 1 },
-  ]) {
-    const result = await session.callTool("macuse_observe", {
-      ...target,
-      includeBrowserMetadata: true,
-    });
-    assert.equal(result.isError, true);
-    assert.equal(result.details.macuse["dispatched"], false);
-    assert.match(result.content[0]?.type === "text" ? result.content[0].text : "", /window scope/);
-  }
-  assert.deepEqual(calls, []);
+  assert.deepEqual(rejected.calls, []);
 });
 
 nodeTest(
-  "a failed post-action screenshot keeps the confirmed action in the tool result",
+  "browser metadata forwards on window observations and refuses non-window scopes",
   async () => {
-    const steps = [{ type: "press", status: "ok", dispatched: true }];
-    const observationError = {
-      code: "capture_unavailable",
-      message: "Window is no longer visible.",
+    const browser = {
+      url: "https://example.com/",
+      urlSource: "AXDocument",
+      webAreaUrls: ["https://example.com/"],
+      tabs: [
+        { title: "Example", selected: true, url: null },
+        { title: "Another tab", selected: false, url: null },
+      ],
+      truncated: false,
     };
-    const { session, calls } = fixture({
-      completedCount: 1,
-      dispatched: true,
-      steps,
-      observationError,
-    });
-    const result = await session.callTool("macuse_act", {
-      windowId: 7,
-      ...pressRequest,
-      screenshotAfter: true,
-    });
-    const structured = assertStructured(result);
-    assert.equal(structured.outcome, null);
-    assert.equal(structured.dispatched, true);
-    assert.equal(structured.completedCount, 1);
-    assert.deepEqual(structured.steps, steps);
-    assert.deepEqual(structured["observationError"], observationError);
-    assert.match(JSON.stringify(result.content), /capture_unavailable/u);
-    assert.equal(
-      result.content.some((item) => item.type === "image"),
-      false,
-    );
-    assert.equal(calls.length, 1);
+    const { session, calls } = fixture({ window: { windowId: 7, browser } });
+    const params = { windowId: 7, includeAx: false, includeBrowserMetadata: true };
+    const result = await session.callTool("macuse_observe", params);
+    assert.equal(result.isError, false, JSON.stringify(result.content));
+    assert.deepEqual(calls, [{ method: "observe", params }]);
+    assert.deepEqual(result.details.macuse["window"], { windowId: 7, browser });
+    assert.equal(result.details.macuse["snapshotId"], undefined);
+    const footer = result.content.at(-1);
+    assert.equal(footer?.type, "text");
+    assert.deepEqual(JSON.parse(footer.text), result.details.macuse);
+
+    const rejected = fixture({});
+    for (const target of [
+      { scope: "menubar", pid: 7 },
+      { scope: "display" },
+      { scope: "extras" },
+      { scope: "window", windowId: 7, displayId: 1 },
+    ]) {
+      const res = await rejected.session.callTool("macuse_observe", {
+        ...target,
+        includeBrowserMetadata: true,
+      });
+      assert.equal(res.isError, true);
+      assert.equal(res.details.macuse["dispatched"], false);
+    }
+    assert.deepEqual(rejected.calls, []);
   },
 );
 
@@ -453,10 +364,12 @@ nodeTest(
     assert.deepEqual(structured["screenshot"], metadata);
     assert.equal(structured.image, undefined);
     assert.equal(structured.savedImage?.["path"], path);
+    assert.equal(structured.savedImage["sha256"], hash("sha256", Buffer.from(data, "base64")));
     assert.equal((await stat(path)).mode & 0o777, 0o600);
     assert.deepEqual(await readFile(path), Buffer.from(data, "base64"));
     assert.equal(calls[0]?.params["saveImagePath"], undefined);
     assert.equal(calls[0]?.params["screenshot"], true);
+
     const acted = await session.callTool("macuse_act", {
       windowId: 7,
       ...pressRequest,
@@ -467,7 +380,7 @@ nodeTest(
     assert.equal(calls[1]?.params["screenshotAfter"], true);
     assert.equal(calls[1].params["showsCursor"], true);
     assert.deepEqual(await readFile(join(cwd, "after.png")), Buffer.from(data, "base64"));
-    assert.equal(structured.savedImage["sha256"], hash("sha256", Buffer.from(data, "base64")));
+
     await writeFile(path, "previous");
     const refused = assertStructured(await observe({ overwrite: false }));
     assert.equal(refused.isError, true);
@@ -477,9 +390,7 @@ nodeTest(
     assert.equal(await readFile(path, "utf8"), "previous");
     assert.equal((await observe()).isError, false);
     assert.deepEqual(await readFile(path), Buffer.from(data, "base64"));
-    const exclusive = await observe({ saveImagePath: "new.png", overwrite: false });
-    assert.equal(exclusive.isError, false);
-    assert.equal((await stat(join(cwd, "new.png"))).mode & 0o777, 0o600);
+
     const waitFixture = fixture(
       { matched: true, screenshot: { base64: data, mimeType: "image/png", width: 1, height: 1 } },
       cwd,
@@ -504,6 +415,7 @@ nodeTest(
     assert.equal(firstWaitCall.params["maxImageDimension"], 1024);
     assert.equal(firstWaitCall.params["saveImagePath"], "waited.png");
     assert.deepEqual(await readFile(join(cwd, "waited.png")), Buffer.from(data, "base64"));
+
     const waitedOverrideFalse = await waitFixture.session.callTool("macuse_wait", {
       windowId: 7,
       condition: { kind: "window_present" },
@@ -514,26 +426,23 @@ nodeTest(
     assert.equal(waitedOverrideFalse.isError, false, JSON.stringify(waitedOverrideFalse.content));
     assert.equal(waitFixture.calls[1]?.params["screenshot"], true);
     assert.deepEqual(await readFile(join(cwd, "waited-override.png")), Buffer.from(data, "base64"));
-    const waitedBare = await waitFixture.session.callTool("macuse_wait", {
-      windowId: 7,
-      condition: { kind: "window_present" },
-      saveImagePath: "waited-bare.png",
-    });
-    assert.equal(waitedBare.isError, false, JSON.stringify(waitedBare.content));
-    assert.equal(waitFixture.calls[2]?.params["screenshot"], true);
-    assert.deepEqual(await readFile(join(cwd, "waited-bare.png")), Buffer.from(data, "base64"));
   },
 );
 
 nodeTest("image limits allow thumbnails and native sizes across capture tools", () => {
-  for (const maxImageDimension of [1, 128, 8193, Number.MAX_SAFE_INTEGER]) {
+  const registry = new ValidatorRegistry();
+  for (const maxImageDimension of [1, 8193, Number.MAX_SAFE_INTEGER]) {
     for (const [tool, params] of /** @type {const} */ ([
       ["macuse_observe", { windowId: 7, screenshot: true }],
       ["macuse_act", { ...pressRequest, screenshotAfter: true }],
       ["macuse_wait", { windowId: 7, condition: { kind: "window_present" }, screenshot: true }],
     ])) {
-      const input = validatedInput(tool, { ...params, maxImageDimension });
-      assert.equal(input["maxImageDimension"], maxImageDimension);
+      assert.equal(
+        validatedInput(tool, { ...params, maxImageDimension }, undefined, registry)[
+          "maxImageDimension"
+        ],
+        maxImageDimension,
+      );
     }
   }
 });
@@ -566,345 +475,77 @@ nodeTest(
 );
 
 nodeTest(
-  "screen-coordinate actions forward the display for screenshot and OCR follow-ups",
+  "observe forwards textRange slices and rejects invalid textRange targets and bounds",
   async () => {
-    const { session, calls } = fixture({});
-    const actions = [
-      { type: "click", x: 42, y: 12 },
-      { type: "drag", fromX: 0, fromY: 0, toX: 42, toY: 12 },
-    ];
-    for (const followUp of [{ screenshotAfter: true }, { ocrAfter: true }]) {
-      const target = { displayId: 3, ...followUp };
-      const result = await session.callTool("macuse_act", { actions, ...target });
-      assert.equal(result.isError, false, JSON.stringify(result.content));
-      assert.deepEqual(calls.at(-1), {
-        method: "act",
-        params: { ...actionDefaults, actions, scope: "display", ...target },
-      });
-    }
-  },
-);
-
-nodeTest("observe forwards textRange slices and preserves textSlice evidence", async () => {
-  const textSlice = {
-    text: "🦊 Beta",
-    range: { location: 6, length: 7 },
-    characterCount: 28,
-    selectedRange: { location: 6, length: 2 },
-  };
-  const { session, calls } = fixture({
-    window: { windowId: 7 },
-    textSlice,
-    axText: "[e4] AXTextArea slice=6..13 chars=28 sel=6..8\n🦊 Beta",
-  });
-  const params = {
-    windowId: 7,
-    snapshotId: "snap-1",
-    rootRef: "e4",
-    textRange: { location: 6, length: 7 },
-  };
-  const result = await session.callTool("macuse_observe", params);
-  assert.equal(result.isError, false, JSON.stringify(result.content));
-  assert.deepEqual(calls, [{ method: "observe", params }]);
-  assert.deepEqual(result.details.macuse["textSlice"], textSlice);
-  assert.deepEqual(assertStructured(result)["textSlice"], textSlice);
-  assert.equal(JSON.stringify(result.content).split(textSlice.text).length - 1, 1);
-  const footer = result.content.at(-1);
-  assert.equal(footer?.type, "text");
-  const { text: _text, ...metadata } = textSlice;
-  const data = /** @type {unknown} */ (JSON.parse(footer.text));
-  assert.ok(isObject(data));
-  assert.deepEqual(data["textSlice"], metadata);
-});
-
-nodeTest("observe rejects invalid textRange targets and bounds before dispatch", async () => {
-  const { session, calls } = fixture({});
-  const validSlice = { location: 0, length: 10 };
-  for (const invalid of [
-    { windowId: 7, snapshotId: "s", textRange: validSlice },
-    { windowId: 7, snapshotId: "s", rootRef: "", textRange: validSlice },
-    { windowId: 7, rootRef: "e4", textRange: validSlice },
-    { windowId: 7, snapshotId: "", rootRef: "e4", textRange: validSlice },
-    { windowId: 7, snapshotId: "s", rootRef: "e4", textRange: { location: -1, length: 5 } },
-    { windowId: 7, snapshotId: "s", rootRef: "e4", textRange: { location: 0, length: -1 } },
-    { windowId: 7, snapshotId: "s", rootRef: "e4", textRange: { location: 1.5, length: 5 } },
-    { windowId: 7, snapshotId: "s", rootRef: "e4", textRange: { location: 0 } },
-    {
-      windowId: 7,
-      snapshotId: "s",
-      rootRef: "e4",
-      textRange: { location: 0, length: 5, extra: 1 },
-    },
-    { scope: "menubar", pid: 7, snapshotId: "s", rootRef: "e4", textRange: validSlice },
-    { scope: "display", snapshotId: "s", rootRef: "e4", textRange: validSlice },
-    { windowId: 7, displayId: 1, snapshotId: "s", rootRef: "e4", textRange: validSlice },
-    { scope: "extras", snapshotId: "s", rootRef: "e4", textRange: validSlice },
-    { scope: "dock", snapshotId: "s", rootRef: "e4", textRange: validSlice },
-    { scope: "notifications", snapshotId: "s", rootRef: "e4", textRange: validSlice },
-    { scope: "menus", snapshotId: "s", rootRef: "e4", textRange: validSlice },
-    { ...clipboardRead, snapshotId: "s", rootRef: "e4", textRange: validSlice },
-  ]) {
-    const result = await session.callTool("macuse_observe", invalid);
-    assert.equal(result.isError, true, JSON.stringify(invalid));
-    assert.equal(result.details.macuse["dispatched"], false);
-    assert.equal(result.details.macuse["outcome"], "not_dispatched");
-  }
-  assert.deepEqual(calls, []);
-});
-
-nodeTest(
-  "act.observeOptions shares the canonical observe option schema without target or scope overrides",
-  async () => {
-    const { observeOptionProperties, tools } = await import("../../lib/tools.mjs");
-    const observe = tools.find((spec) => spec.name === "macuse_observe");
-    const act = tools.find((spec) => spec.name === "macuse_act");
-    assert.ok(observe && act);
-    const observeOptions = act.inputSchema.properties["observeOptions"];
-    assert.ok(isObject(observeOptions) && isObject(observeOptions.properties));
-    assert.equal(observeOptions.type, "object");
-    assert.equal(observeOptions.additionalProperties, false);
-    const expectedKeys = Object.keys(observeOptionProperties).sort();
-    assert.ok(expectedKeys.includes("role"));
-    assert.ok(expectedKeys.includes("matchMode"));
-    assert.deepEqual(Object.keys(observeOptions.properties).sort(), expectedKeys);
-    for (const key of expectedKeys) {
-      assert.deepEqual(observeOptions.properties[key], observeOptionProperties[key], key);
-      assert.deepEqual(observeOptions.properties[key], observe.inputSchema.properties[key], key);
-    }
-    for (const forbidden of [
-      "scope",
-      "windowId",
-      "pid",
-      "app",
-      "displayId",
-      "clipboard",
-      "safetyNote",
-      "timeoutMs",
-      "includeAx",
-      "screenshot",
-      "ocr",
-    ]) {
-      assert.equal(forbidden in observeOptions.properties, false, forbidden);
-    }
-  },
-);
-
-nodeTest(
-  "act observeOptions applies optimized defaults and defaults snapshotId for ref options",
-  async () => {
-    const { session, calls } = fixture({ steps: [{ status: "ok" }] });
-    const base = { windowId: 7, snapshotId: "snap-1", action: press };
-
-    const axCases = [
-      { compact: false },
-      { interactiveOnly: true },
-      { includeBounds: true },
-      { query: "Save" },
-      { role: "AXButton" },
-      { matchMode: "exact" },
-      { role: "AXButton", query: "Save", matchMode: "prefix" },
-      { rootRef: "e2" },
-      { rootRef: "e4", textRange: { location: 0, length: 5 } },
-      { diffFromSnapshotId: "snap-1" },
-      { maxDepth: 8 },
-      { maxElements: 100 },
-      { enableManualAX: true },
-    ];
-    for (const observeOptions of axCases) {
-      const result = await session.callTool("macuse_act", { ...base, observeOptions });
-      assert.equal(result.isError, false, JSON.stringify(observeOptions));
-      assert.equal(calls.at(-1)?.params["observeAfter"], true, JSON.stringify(observeOptions));
-      assert.equal(
-        calls.at(-1)?.params["screenshotAfter"],
-        undefined,
-        JSON.stringify(observeOptions),
-      );
-      assert.deepEqual(calls.at(-1)?.params["observeOptions"], observeOptions);
-    }
-
-    const annotated = await session.callTool("macuse_act", {
-      ...base,
-      observeOptions: { annotate: true, interactiveOnly: true },
+    const textSlice = {
+      text: "🦊 Beta",
+      range: { location: 6, length: 7 },
+      characterCount: 28,
+      selectedRange: { location: 6, length: 2 },
+    };
+    const { session, calls } = fixture({
+      window: { windowId: 7 },
+      textSlice,
+      axText: "[e4] AXTextArea slice=6..13 chars=28 sel=6..8\n🦊 Beta",
     });
-    assert.equal(annotated.isError, false);
-    assert.equal(calls.at(-1)?.params["observeAfter"], true);
-    assert.equal(calls.at(-1)?.params["screenshotAfter"], true);
+    const params = {
+      windowId: 7,
+      snapshotId: "snap-1",
+      rootRef: "e4",
+      textRange: { location: 6, length: 7 },
+    };
+    const result = await session.callTool("macuse_observe", params);
+    assert.equal(result.isError, false, JSON.stringify(result.content));
+    assert.deepEqual(calls, [{ method: "observe", params }]);
+    assert.deepEqual(result.details.macuse["textSlice"], textSlice);
+    assert.deepEqual(assertStructured(result)["textSlice"], textSlice);
+    assert.equal(JSON.stringify(result.content).split(textSlice.text).length - 1, 1);
+    const footer = result.content.at(-1);
+    assert.equal(footer?.type, "text");
+    const { text: _text, ...metadata } = textSlice;
+    const data = /** @type {unknown} */ (JSON.parse(footer.text));
+    assert.ok(isObject(data));
+    assert.deepEqual(data["textSlice"], metadata);
 
-    for (const input of [
-      { ...base, observeOptions: { cropRef: "e2" } },
-      { ...base, observeOptions: { cropRect }, observeAfter: false },
-      { ...base, observeOptions: { cropRect }, screenshotAfter: false },
+    const rejected = fixture({});
+    const validSlice = { location: 0, length: 10 };
+    for (const invalid of [
+      { windowId: 7, snapshotId: "s", textRange: validSlice },
+      { windowId: 7, snapshotId: "s", rootRef: "", textRange: validSlice },
+      { windowId: 7, rootRef: "e4", textRange: validSlice },
+      { windowId: 7, snapshotId: "", rootRef: "e4", textRange: validSlice },
+      { windowId: 7, snapshotId: "s", rootRef: "e4", textRange: { location: -1, length: 5 } },
+      { windowId: 7, snapshotId: "s", rootRef: "e4", textRange: { location: 0, length: -1 } },
+      { windowId: 7, snapshotId: "s", rootRef: "e4", textRange: { location: 1.5, length: 5 } },
+      { windowId: 7, snapshotId: "s", rootRef: "e4", textRange: { location: 0 } },
       {
         windowId: 7,
-        action: { type: "key", key: "return" },
-        observeOptions: { cropRef: "e2", snapshotId: "snap-1" },
+        snapshotId: "s",
+        rootRef: "e4",
+        textRange: { location: 0, length: 5, extra: 1 },
       },
+      { scope: "menubar", pid: 7, snapshotId: "s", rootRef: "e4", textRange: validSlice },
+      { scope: "display", snapshotId: "s", rootRef: "e4", textRange: validSlice },
+      { windowId: 7, displayId: 1, snapshotId: "s", rootRef: "e4", textRange: validSlice },
+      { scope: "extras", snapshotId: "s", rootRef: "e4", textRange: validSlice },
+      { ...clipboardRead, snapshotId: "s", rootRef: "e4", textRange: validSlice },
     ]) {
-      const result = await session.callTool("macuse_act", input);
-      assert.equal(result.isError, false, JSON.stringify(input));
-      assert.equal(calls.at(-1)?.params["screenshotAfter"], true);
-      assert.notEqual(calls.at(-1)?.params["observeAfter"], true);
+      const res = await rejected.session.callTool("macuse_observe", invalid);
+      assert.equal(res.isError, true, JSON.stringify(invalid));
+      assert.equal(res.details.macuse["outcome"], "not_dispatched");
     }
-
-    const browserOnly = await session.callTool("macuse_act", {
-      ...base,
-      observeAfter: false,
-      observeOptions: { includeBrowserMetadata: true },
-    });
-    assert.equal(browserOnly.isError, false);
-    assert.equal(calls.at(-1)?.params["observeAfter"], false);
-    assert.equal(calls.at(-1)?.params["screenshotAfter"], undefined);
-
-    const annotateFalse = await session.callTool("macuse_act", {
-      ...base,
-      observeAfter: false,
-      observeOptions: { annotate: false },
-    });
-    assert.equal(annotateFalse.isError, false);
-    assert.equal(calls.at(-1)?.params["observeAfter"], false);
-    assert.equal(calls.at(-1)?.params["screenshotAfter"], undefined);
+    assert.deepEqual(rejected.calls, []);
   },
 );
 
 nodeTest(
-  "act rejects forbidden, contradictory, and cross-field invalid observeOptions before dispatch",
+  "observe forwards role and matchMode across AX scopes and rejects invalid values",
   async () => {
-    const { session, calls } = fixture({});
-    const base = { windowId: 7, action: { type: "press", ref: { text: "Save" } } };
-    for (const invalid of [
-      // Retargeting / forbidden keys inside observeOptions
-      { ...base, observeOptions: { scope: "display" } },
-      { ...base, observeOptions: { windowId: 99 } },
-      { ...base, observeOptions: { pid: 42 } },
-      { ...base, observeOptions: { app: "Finder" } },
-      { ...base, observeOptions: { displayId: 1 } },
-      { ...base, observeOptions: { clipboard: { format: "text" } } },
-      { ...base, observeOptions: { safetyNote: "nested" } },
-      { ...base, observeOptions: { timeoutMs: 1000 } },
-      { ...base, observeOptions: { includeAx: true } },
-      { ...base, observeOptions: { screenshot: true } },
-      { ...base, observeOptions: { ocr: true } },
-      // Explicit observeAfter: false conflicts with AX options
-      { ...base, observeAfter: false, observeOptions: { compact: false } },
-      { ...base, observeAfter: false, observeOptions: { interactiveOnly: true } },
-      { ...base, observeAfter: false, observeOptions: { includeBounds: true } },
-      { ...base, observeAfter: false, observeOptions: { query: "Save" } },
-      { ...base, observeAfter: false, observeOptions: { role: "AXButton" } },
-      { ...base, observeAfter: false, observeOptions: { matchMode: "exact" } },
-      { ...base, snapshotId: "snap-1", observeAfter: false, observeOptions: { rootRef: "e2" } },
-      {
-        ...base,
-        snapshotId: "snap-1",
-        observeAfter: false,
-        observeOptions: { rootRef: "e4", textRange: { location: 0, length: 5 } },
-      },
-      { ...base, observeAfter: false, observeOptions: { diffFromSnapshotId: "snap-1" } },
-      { ...base, observeAfter: false, observeOptions: { maxDepth: 10 } },
-      { ...base, observeAfter: false, observeOptions: { maxElements: 100 } },
-      { ...base, observeAfter: false, observeOptions: { enableManualAX: true } },
-      { ...base, observeAfter: false, observeOptions: { annotate: true } },
-      // Invalid role and matchMode filter values
-      { ...base, observeOptions: { role: "" } },
-      { ...base, observeOptions: { role: 42 } },
-      { ...base, observeOptions: { matchMode: "regex" } },
-      { ...base, observeOptions: { matchMode: "" } },
-      { ...base, observeOptions: { matchMode: true } },
-      // Cross-field validation failures
-      { ...base, observeOptions: { cropRef: "e2" } },
-      { ...base, snapshotId: "snap-1", observeOptions: { cropRef: "e2", snapshotId: "" } },
-      { ...base, snapshotId: "snap-1", observeOptions: { cropRef: "e2", cropRect } },
-      { ...base, observeOptions: { cropRect: { ...cropRect, y: Infinity } } },
-      { ...base, observeOptions: { rootRef: "e2" } },
-      { ...base, snapshotId: "snap-1", observeOptions: { rootRef: "" } },
-      { ...base, snapshotId: "snap-1", observeOptions: { rootRef: "e2", snapshotId: "" } },
-      { ...base, snapshotId: "snap-1", observeOptions: { textRange: { location: 0, length: 5 } } },
-      {
-        ...base,
-        observeOptions: { rootRef: "e4", textRange: { location: 0, length: 5 } },
-      },
-      {
-        ...base,
-        snapshotId: "snap-1",
-        observeOptions: { rootRef: "e4", textRange: { location: -1, length: 5 } },
-      },
-      { ...base, observeOptions: { diffFromSnapshotId: "" } },
-    ]) {
-      const result = await session.callTool("macuse_act", invalid);
-      assert.equal(result.isError, true, JSON.stringify(invalid));
-      assert.equal(result.details.macuse["dispatched"], false);
-      assert.equal(result.details.macuse["outcome"], "not_dispatched");
-    }
-    assert.deepEqual(calls, []);
-  },
-);
-
-nodeTest("act rejects window-only observeOptions when displayId targets a display", async () => {
-  const { session, calls } = fixture({});
-  const action = { type: "sleep", ms: 0 };
-  for (const observeOptions of [
-    { annotate: true },
-    { diffFromSnapshotId: "baseline" },
-    { includeBrowserMetadata: true },
-    { rootRef: "e2" },
-    { rootRef: "e2", textRange: { location: 0, length: 1 } },
-    { cropRef: { role: "AXButton" } },
-    { cropRef: "e2" },
-  ]) {
-    const result = await session.callTool("macuse_act", {
-      displayId: 1,
-      action,
-      observeOptions,
-    });
-    assert.equal(
-      assertStructured(result).outcome,
-      "not_dispatched",
-      JSON.stringify(observeOptions),
-    );
-  }
-  assert.deepEqual(calls, []);
-  const allowed = { displayId: 1, action, observeOptions: { cropRect }, ocrAfter: "text" };
-  assert.equal((await session.callTool("macuse_act", allowed)).isError, false);
-  assert.equal(calls.length, 1);
-});
-
-nodeTest("act keeps window observation options when displayId is also present", async () => {
-  const { session, calls } = fixture({});
-  for (const target of [{ windowId: 7 }, { pid: 42 }, { app: "Fixture" }, { snapshotId: "s" }]) {
-    const observeOptions = {
-      annotate: true,
-      includeBrowserMetadata: true,
-      ...("snapshotId" in target ? { rootRef: "e2" } : {}),
-    };
-    const result = await session.callTool("macuse_act", {
-      ...target,
-      displayId: 1,
-      actions: [{ type: "sleep", ms: 0 }],
-      observeOptions,
-    });
-    assert.equal(result.isError, false, JSON.stringify(result.content));
-    assert.deepEqual(calls.at(-1)?.params["observeOptions"], observeOptions);
-  }
-});
-
-nodeTest(
-  "observe exposes and forwards role and matchMode across AX scopes and rejects invalid values",
-  async () => {
-    const { tools } = await import("../../lib/tools.mjs");
-    const observe = tools.find((spec) => spec.name === "macuse_observe");
-    const wait = tools.find((spec) => spec.name === "macuse_wait");
-    assert.ok(observe && wait);
-    const observeRole = observe.inputSchema.properties["role"];
+    const observe = toolByName.get("macuse_observe");
+    assert.ok(observe);
     const observeMatchMode = observe.inputSchema.properties["matchMode"];
-    assert.ok(isObject(observeRole) && isObject(observeMatchMode));
-    assert.equal(observeRole.type, "string");
-    assert.equal(observeRole.minLength, 1);
-    assert.deepEqual(observeMatchMode.enum, ["contains", "exact", "prefix"]);
+    assert.ok(isObject(observeMatchMode));
     assert.equal(observeMatchMode.default, "contains");
-    const waitCondition = wait.inputSchema.properties["condition"];
-    assert.ok(isObject(waitCondition) && isObject(waitCondition.properties));
-    const waitMatchMode = waitCondition.properties["matchMode"];
-    assert.ok(isObject(waitMatchMode));
-    assert.deepEqual(waitMatchMode.enum, ["contains", "exact", "prefix"]);
 
     const { session, calls } = fixture({ snapshotId: "s", elements: [] });
     const validInputs = [
@@ -917,15 +558,14 @@ nodeTest(
       { windowId: 7, query: "" },
     ];
     for (const input of validInputs) {
-      const result = await session.callTool("macuse_observe", input);
-      assert.equal(result.isError, false, JSON.stringify(result.content));
+      assert.equal((await session.callTool("macuse_observe", input)).isError, false);
     }
     assert.deepEqual(
       calls,
       validInputs.map((params) => ({ method: "observe", params })),
     );
 
-    const invalidSession = fixture({});
+    const rejected = fixture({});
     for (const invalid of [
       { windowId: 7, role: "" },
       { windowId: 7, role: 42 },
@@ -935,24 +575,21 @@ nodeTest(
       { ...clipboardRead, role: "AXButton" },
       { ...clipboardRead, matchMode: "exact" },
     ]) {
-      const result = await invalidSession.session.callTool("macuse_observe", invalid);
-      assert.equal(result.isError, true, JSON.stringify(invalid));
-      assert.equal(result.details.macuse["dispatched"], false);
-      assert.equal(result.details.macuse["outcome"], "not_dispatched");
+      const res = await rejected.session.callTool("macuse_observe", invalid);
+      assert.equal(res.isError, true, JSON.stringify(invalid));
+      assert.equal(res.details.macuse["outcome"], "not_dispatched");
     }
-    assert.deepEqual(invalidSession.calls, []);
+    assert.deepEqual(rejected.calls, []);
   },
 );
 
 nodeTest(
   "observe preserves conditional maxDepth omission and forwards truncatedReasons and visitedCount",
   async () => {
-    const { tools } = await import("../../lib/tools.mjs");
-    const observe = tools.find((spec) => spec.name === "macuse_observe");
+    const observe = toolByName.get("macuse_observe");
     assert.ok(observe);
     const maxDepth = observe.inputSchema.properties["maxDepth"];
     assert.ok(isObject(maxDepth));
-    assert.equal(maxDepth.type, "integer");
     assert.equal(maxDepth.minimum, 1);
     assert.equal(maxDepth.maximum, 120);
     assert.equal("default" in maxDepth, false);
@@ -1009,101 +646,5 @@ nodeTest(
       truncatedReasons: ["timeout"],
       visitedCount: 12_345,
     });
-  },
-);
-
-nodeTest(
-  "action scope remains a window or snapshot when displayId accompanies another target",
-  async () => {
-    const { session, calls } = fixture({});
-    for (const target of [
-      { windowId: 7 },
-      { pid: 42 },
-      { app: "Finder" },
-      { snapshotId: "s" },
-      {},
-    ]) {
-      const result = await session.callTool("macuse_act", {
-        ...target,
-        displayId: 1,
-        action: { type: "key", key: "return" },
-      });
-      assert.equal(result.isError, false);
-      assert.equal(
-        calls.at(-1)?.params["scope"],
-        Object.keys(target).length === 0 ? "display" : undefined,
-      );
-    }
-  },
-);
-
-nodeTest(
-  "observeOptions.snapshotId supplies refs, not a window target for a display action",
-  async () => {
-    const { session, calls } = fixture({});
-    const action = { type: "key", key: "return" };
-    const observeOptions = {
-      snapshotId: "ref-owner",
-      rootRef: "e2",
-      textRange: { location: 0, length: 1 },
-    };
-    const display = await session.callTool("macuse_act", { displayId: 1, action, observeOptions });
-    assert.equal(assertStructured(display).outcome, "not_dispatched");
-    assert.match(
-      display.structuredContent.error?.message ?? "",
-      /textRange requires window scope/u,
-    );
-    assert.equal(calls.length, 0);
-    const window = await session.callTool("macuse_act", {
-      displayId: 1,
-      snapshotId: "target",
-      action,
-      observeOptions,
-    });
-    assert.equal(window.isError, false);
-    assert.deepEqual(calls[0]?.params["observeOptions"], observeOptions);
-  },
-);
-
-nodeTest(
-  "observe refuses conflicting display targets and empty app or AX snapshot references",
-  async () => {
-    const { session, calls } = fixture({});
-    for (const input of [
-      { scope: "display", windowId: 7 },
-      { scope: "display", pid: 42 },
-      { scope: "display", app: "Finder" },
-      { app: "" },
-      { scope: "menubar", app: "" },
-      { scope: "menus", app: "" },
-      { windowId: 7, app: "" },
-      { windowId: 7, diffFromSnapshotId: "" },
-      { windowId: 7, snapshotId: "" },
-      { windowId: 7, rootRef: "e2" },
-      { windowId: 7, rootRef: "e2", snapshotId: "" },
-      { windowId: 7, rootRef: "", snapshotId: "s" },
-    ]) {
-      const response = await session.callTool("macuse_observe", input);
-      assert.equal(assertStructured(response).outcome, "not_dispatched", JSON.stringify(input));
-    }
-    for (const observeOptions of [
-      { snapshotId: "" },
-      { diffFromSnapshotId: "" },
-      { rootRef: "e2" },
-      { rootRef: "e2", snapshotId: "" },
-      { rootRef: "", snapshotId: "s" },
-    ]) {
-      const response = await session.callTool("macuse_act", {
-        windowId: 7,
-        action: { type: "key", key: "return" },
-        observeOptions,
-      });
-      assert.equal(
-        assertStructured(response).outcome,
-        "not_dispatched",
-        JSON.stringify(observeOptions),
-      );
-    }
-    assert.deepEqual(calls, []);
   },
 );

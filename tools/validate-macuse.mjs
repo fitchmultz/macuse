@@ -13,6 +13,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
 import { NativeClient, NativeRpcError } from "../lib/native-client.mjs";
 import { tools } from "../lib/tools.mjs";
+import { piValidationTestFiles } from "./compat-gates.mjs";
 import { liveFixture } from "./validate-live-fixture.mjs";
 import { expectSame } from "./validate-assert.mjs";
 import { monitorChild, VERSION, withCleanup, withSignals } from "./macuse-utils.mjs";
@@ -460,15 +461,7 @@ async function main() {
         assert.deepEqual(JSON.parse(cli), tools);
         execFileSync(
           process.execPath,
-          [
-            "--test",
-            script("./tests/pi-extension.test.mjs"),
-            script("./tests/pi-extension-images.test.mjs"),
-            script("./tests/pi-extension-locality.test.mjs"),
-            script("./tests/pi-action-cards.test.mjs"),
-            script("./tests/pi-observation-cards.test.mjs"),
-            script("./tests/pi-lifecycle.test.mjs"),
-          ],
+          ["--test", ...piValidationTestFiles.map((file) => script(`../${file}`))],
           { stdio: "inherit" },
         );
         if (process.platform === "darwin") {

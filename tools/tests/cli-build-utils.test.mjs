@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { getEventListeners, once } from "node:events";
 import {
   copyFileSync,
@@ -12,11 +12,15 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
-import { buildPackage } from "../../scripts/build.mjs";
+import { promisify } from "node:util";
+import { isObject } from "../../lib/guards.mjs";
 import { monitorChild } from "../../lib/process-signals.mjs";
 import { markdownTable } from "../../lib/text-format.mjs";
+import { buildPackage } from "../../scripts/build.mjs";
 import { writeJsonFile } from "../macuse-utils.mjs";
+import { parseValidationArgs } from "../validate-macuse.mjs";
 
+const execFileAsync = promisify(execFile);
 const cli = join(import.meta.dirname, "../macuse.mjs");
 
 nodeTest("Markdown tables escape backslashes and pipes and normalize line endings", () => {
@@ -24,6 +28,14 @@ nodeTest("Markdown tables escape backslashes and pipes and normalize line ending
     markdownTable(["Name"], [["A\\|B\r\nC\rD\nE"]]),
     "| Name |\n| --- |\n| A\\\\\\|B<br>C<br>D<br>E |",
   );
+});
+
+nodeTest("live fixture capture requires an explicit opt-in", () => {
+  assert.equal(parseValidationArgs(["live-fixture"]).withCapture, false);
+  assert.equal(parseValidationArgs(["live-fixture", "--skip-capture"]).withCapture, false);
+  assert.equal(parseValidationArgs(["live-fixture", "--with-capture"]).withCapture, true);
+  assert.throws(() => parseValidationArgs(["live-fixture", "--with-capture", "--skip-capture"]));
+  assert.throws(() => parseValidationArgs(["quick", "--with-capture"]));
 });
 
 nodeTest(
@@ -188,23 +200,29 @@ nodeTest("prepare falls back to a temporary install when local esbuild's entry i
 
 nodeTest(
   "CLI prioritizes command and arity errors and never echoes malformed focus arguments",
-  () => {
-    for (const [args, message] of /** @type {const} */ ([
-      [["nonsense", "extra"], /Unknown command: nonsense/u],
+  async () => {
+    const cases = /** @type {const} */ ([
       [["nonsense", "--file", "path", "extra"], /Unknown command: nonsense/u],
       [["call", "macuse_list", "{}", "extra", "--file", "path"], /Usage: .*call <tool>/u],
       [["call", "macuse_list", "{}", "--file", "path"], /Use inline JSON or --file, not both/u],
       [["-h", "focus", "--fixture-private"], /Usage: .*focus/u],
-    ])) {
-      const result = spawnSync(process.execPath, [cli, ...args], {
-        encoding: "utf8",
-        timeout: 5000,
-      });
-      assert.ifError(result.error);
-      assert.equal(result.status, 1, result.stderr);
-      assert.equal(result.stdout, "");
-      assert.match(result.stderr, message);
-      assert.doesNotMatch(result.stderr, /fixture-private/u);
-    }
+    ]);
+    await Promise.all(
+      cases.map(async ([args, message]) => {
+        await assert.rejects(
+          execFileAsync(process.execPath, [cli, ...args], { encoding: "utf8", timeout: 5000 }),
+          (error) => {
+            assert.ok(isObject(error));
+            assert.equal(error["code"], 1);
+            assert.equal(error["stdout"], "");
+            const stderr = error["stderr"];
+            assert.ok(typeof stderr === "string");
+            assert.match(stderr, message);
+            assert.doesNotMatch(stderr, /fixture-private/u);
+            return true;
+          },
+        );
+      }),
+    );
   },
 );

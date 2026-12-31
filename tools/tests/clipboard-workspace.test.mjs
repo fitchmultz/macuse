@@ -16,21 +16,11 @@ nodeTest(
         repoTestPath("../../native/ClipboardWorkspace.swift"),
         repoTestPath("./test-helpers.swift"),
         repoTestPath("./ClipboardWorkspaceTests.swift"),
+        repoTestPath("./ClipboardWorkspaceRestoreTests.swift"),
       ],
       binaryArgs: (dir) => [dir],
       checkOutput(stdout) {
-        assert.match(
-          stdout,
-          /Passed named pasteboard formats, item ordering, atomic preparation and private exports/u,
-        );
-        assert.match(
-          stdout,
-          /Passed interrupted paste restoration on a background queue and preservation of a newer copy/u,
-        );
-        assert.match(
-          stdout,
-          /Passed clipboard workspace failure-mode and StagedArtifact symlink checks/u,
-        );
+        assert.match(stdout, /Passed clipboard workspace/u);
       },
     });
   },

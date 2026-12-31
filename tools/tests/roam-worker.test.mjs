@@ -5,160 +5,25 @@ import nodeTest from "node:test";
 import { defineRegistry } from "@earendil-works/chord";
 import { testPlugin } from "@earendil-works/chord/plugins";
 import {
-  BACKGROUND_CONTEXT,
-  NO_THING,
+  BACKGROUND_CONTEXT as context,
   Server,
-  ShareList,
+  sessionOf,
+  sleep,
+  until,
   withAbortSignal,
 } from "@earendil-works/pi-roam/v1";
+import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
+import { OneThing } from "@earendil-works/pi-roam/v1/server";
+import { SessionControl, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
+import {
+  ids,
+  owner,
+  TEST_MODEL_PROVIDER,
+  testServer,
+  thingsStore,
+} from "@earendil-works/pi-roam/v1/testing";
 import * as roamWorker from "@earendil-works/pi-roam/v1/worker";
-import { isObject } from "../../lib/guards.mjs";
-import { roamCodeRequester } from "../../roam/verification-code.ts";
-import { hostFunction, record, repo, session } from "./roam-web-ui.test-support.mjs";
-
-/** @param {unknown[]} rows @param {AbortSignal} [signal] */
-function promptScope(rows, signal, principal = { kind: "worker", session }) {
-  let watching = 0;
-  /** @param {unknown[]} items */
-  const list = (items) => ({
-    async watch() {
-      watching += 1;
-      return {
-        value: { rows: items },
-        async stop() {
-          watching -= 1;
-        },
-      };
-    },
-  });
-  const host = {
-    /** @param {unknown} run @param {import("@earendil-works/pi-roam/v1").Context} ctx */
-    async root(run, ctx) {
-      assert.ok(hostFunction(run));
-      return run({
-        principal,
-        abortSignal: ctx.abortSignal,
-        /** @param {unknown} contract @param {unknown} args */
-        async get(contract, args) {
-          assert.equal(contract, ShareList);
-          assert.deepEqual(args, { workspace: session, thing: NO_THING });
-          return { list: list(rows) };
-        },
-      });
-    },
-  };
-  const { withChordHost } = record(roamWorker);
-  assert.ok(hostFunction(withChordHost));
-  const parent =
-    signal === undefined ? BACKGROUND_CONTEXT : withAbortSignal(signal, BACKGROUND_CONTEXT);
-  const context = withChordHost(host, parent);
-  assert.ok(isObject(context));
-  return { context, watching: () => watching };
-}
-
-/**
- * @param {() => Promise<unknown>} run
- * @param {RegExp} reason
- * @param {string} [secret]
- */
-async function assertCodeUnavailable(run, reason, secret) {
-  await assert.rejects(run, (/** @type {unknown} */ error) => {
-    assert.ok(error instanceof Error);
-    assert.equal(Reflect.get(error, "code"), "code_entry_unavailable");
-    assert.match(error.message, reason);
-    assert.match(
-      error.message,
-      /Have the user enter the code directly on the verified site, never in chat\./u,
-    );
-    if (secret !== undefined) {
-      assert.equal(error.message.includes(secret), false);
-    }
-    return true;
-  });
-}
-
-nodeTest(
-  "Roam private entry targets listed participants without expanding groups or prompting empty audiences",
-  async () => {
-    assert.equal(roamCodeRequester({}), undefined);
-    const direct = { party: { kind: "person", person: "direct" }, role: "participant" };
-    const owner = { party: { kind: "person", person: "owner" }, role: "admin" };
-    const excluded = { party: { kind: "person", person: "excluded" }, role: "viewer" };
-    const group = { party: { kind: "group", group: "team" }, role: "editor" };
-    const signal = new AbortController().signal;
-    const scope = promptScope([direct, group, excluded, owner, direct]);
-    let calls = 0;
-    let kind = "answered";
-    const code = "001234";
-    const request = roamCodeRequester({
-      /** @param {unknown} args */
-      async promptSecretAsAgents(args) {
-        calls += 1;
-        assert.equal(scope.watching(), 0);
-        assert.deepEqual(args, {
-          to: ["direct", "owner"],
-          title: "Sign-in code: auth.example",
-          description:
-            "Enter the numeric verification code here. It goes directly to the sign-in field and is never saved to the transcript.",
-          inputMode: "numeric",
-        });
-        return { kind, value: code };
-      },
-    });
-    assert.ok(request);
-    const host = " \na\u0000uth.\u202eexample\u2069\t";
-    assert.equal(await request(host, signal, scope.context), code);
-    for (const [nextKind, reason] of /** @type {const} */ ([
-      ["declined", /declined/u],
-      ["expired", /expired/u],
-      ["closed", /closed/u],
-    ])) {
-      kind = nextKind;
-      await assertCodeUnavailable(() => request(host, signal, scope.context), reason, code);
-    }
-    for (const empty of [
-      promptScope([group, excluded]),
-      promptScope([direct], signal, { kind: "person", session }),
-    ]) {
-      await assertCodeUnavailable(
-        () => request(host, signal, empty.context),
-        /No directly shared/u,
-      );
-      assert.equal(empty.watching(), 0);
-    }
-    await assertCodeUnavailable(() => request(host, signal, undefined), /active worker context/u);
-    assert.equal(calls, 4);
-  },
-);
-
-nodeTest("Roam private entry closes when either Macuse or the worker cancels", async () => {
-  for (const cancelWorker of [true, false]) {
-    const worker = new AbortController();
-    const macuse = new AbortController();
-    const { context } = promptScope(
-      [{ party: { kind: "person", person: "direct" }, role: "editor" }],
-      worker.signal,
-    );
-    const request = roamCodeRequester({
-      /** @param {{title:string}} args @param {import("@earendil-works/pi-roam/v1").Context} ctx */
-      async promptSecretAsAgents(args, ctx) {
-        assert.ok(args.title.length <= 110);
-        assert.ok(args.title.endsWith(".example.test"));
-        assert.equal(ctx.abortSignal?.aborted, false);
-        (cancelWorker ? worker : macuse).abort();
-        assert.equal(ctx.abortSignal.aborted, true);
-        return { kind: "closed", why: "cancelled" };
-      },
-    });
-    assert.ok(request);
-    await assertCodeUnavailable(
-      () => request(`${"x".repeat(1000)}.example.test`, macuse.signal, context),
-      /closed/u,
-    );
-    assert.equal(worker.signal.aborted, cancelWorker);
-    assert.equal(macuse.signal.aborted, !cancelWorker);
-  }
-});
+import { REPO_ROOT, stagePlugin } from "./roam-worker-fixture.test-support.mjs";
 
 nodeTest("Roam contributes only the Macuse skill before and during a session", async (t) => {
   const PluginSkills = defineRegistry("pi.prompt.plugin-skills", { version: 1 });
@@ -174,16 +39,64 @@ nodeTest("Roam contributes only the Macuse skill before and during a session", a
       await import("@earendil-works/pi-roam/v1/worker/harness"),
   };
   const api = { name: "@earendil-works/pi-roam", versions: ["v1"] };
-  const text = readFileSync(join(repo, "skills/macuse/SKILL.md"), "utf8");
+  const text = readFileSync(join(REPO_ROOT, "skills/macuse/SKILL.md"), "utf8");
   for (const kind of ["server", "worker"]) {
     const facet = await testPlugin(
-      join(repo, "roam"),
+      join(REPO_ROOT, "roam"),
       { kind, modules, api, principal: { kind: "server" }, address: Server() },
-      BACKGROUND_CONTEXT,
+      context,
     );
-    t.after(() => facet.close(BACKGROUND_CONTEXT));
+    t.after(() => facet.close(context));
     const entries = facet.contributions(PluginSkills);
     assert.equal(entries.length, 1, kind);
     assert.deepEqual(entries[0]?.value, [{ id: "macuse", text }], kind);
   }
+});
+
+nodeTest("Roam worker exits cleanly on idle with Macuse location tracking active", async (t) => {
+  const setup = withAbortSignal(t.signal, context);
+  const { pluginRoot } = await stagePlugin(t);
+  const server = await testServer({ plugins: [pluginRoot, TEST_MODEL_PROVIDER] }, setup);
+  t.after(() => server.close(context));
+  const machine = await server.host.root(async (root) => {
+    const device = await root.get(OneThing, { kind: ThisDevice.name });
+    return ids.thing(await until(device.thing, (id) => id !== "", root), ThisDevice);
+  }, setup);
+  const by = await owner(server, setup);
+  const store = await thingsStore(server.host, setup);
+  const session = sessionOf(
+    await store.makeWorkspace(
+      {
+        kind: SessionWorkspace.name,
+        workspace: store.pi,
+        name: "Macuse idle worker",
+        input: {
+          model: null,
+          location: { kind: "folder", location: { machine, folder: ids.folder(server.home) } },
+        },
+        by: { kind: "person", person: by.person },
+      },
+      setup,
+    ),
+  );
+
+  const ctx = withAbortSignal(AbortSignal.timeout(25_000), setup);
+  const control = await server.host.get(SessionControl, { session }, ctx);
+  try {
+    assert.equal((await control.answer({}, ctx)).state, "idle");
+    assert.equal((await server.workers(ctx))[session]?.status, "running");
+  } finally {
+    control.release();
+  }
+
+  // The real runner removes a cleanly exited worker but retains a failed exit.
+  for (;;) {
+    const worker = (await server.workers(ctx))[session];
+    if (worker === undefined) {
+      break;
+    }
+    assert.notEqual(worker.status, "failed", JSON.stringify(worker));
+    await sleep(50, ctx);
+  }
+  assert.deepEqual(server.errors, []);
 });

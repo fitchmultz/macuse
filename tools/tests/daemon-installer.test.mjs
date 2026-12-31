@@ -5,10 +5,9 @@ import {
   copyFile,
   lstat,
   mkdir,
-  mkdtemp,
+  mkdtempDisposable,
   readFile,
   readdir,
-  rm,
   stat,
   writeFile,
 } from "node:fs/promises";
@@ -59,16 +58,12 @@ async function terminateChild(child, exited) {
     return;
   }
   child.kill("SIGTERM");
-  const timer = setTimeout(() => {
+  using _timer = setTimeout(() => {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill("SIGKILL");
     }
   }, 2_000);
-  try {
-    await settled;
-  } finally {
-    clearTimeout(timer);
-  }
+  await settled;
 }
 
 /**
@@ -112,8 +107,8 @@ async function runStdioRpc(binary, requests, env) {
  * @returns {Promise<import("node:net").Socket>}
  */
 async function waitForSocket(socketPath, child) {
-  const deadline = Date.now() + 8_000;
-  while (child.exitCode === null && child.signalCode === null && Date.now() < deadline) {
+  const deadline = performance.now() + 8_000;
+  while (child.exitCode === null && child.signalCode === null && performance.now() < deadline) {
     /** @type {import("node:net").Socket | undefined} */
     const socket = await new Promise((resolve, reject) => {
       const candidate = createConnection(socketPath);
@@ -199,8 +194,8 @@ async function exerciseDaemonOffline(binary, env) {
     assert.equal(error["code"], "invalid_argument");
   }
 
-  const socketDir = await mkdtemp("/tmp/macuse-daemon-");
-  const socketPath = join(socketDir, "helper.sock");
+  await using socketDir = await mkdtempDisposable("/tmp/macuse-daemon-");
+  const socketPath = join(socketDir.path, "helper.sock");
   const daemon = spawn(binary, ["--daemon-socket", socketPath], {
     env,
     timeout: 20_000,
@@ -261,7 +256,6 @@ async function exerciseDaemonOffline(binary, env) {
     first?.destroy();
     second?.destroy();
     await terminateChild(daemon, exited);
-    await rm(socketDir, { recursive: true, force: true });
   }
 }
 
@@ -291,6 +285,16 @@ async function createSignedDummyApp(bundleDir, executableSource, version) {
   });
 }
 
+/** @param {string} appPath */
+async function readBuildHash(appPath) {
+  const { stdout } = await exec("/usr/bin/xattr", [
+    "-p",
+    "com.fitchmultz.macuse.build-hash",
+    appPath,
+  ]);
+  return stdout.trim();
+}
+
 /**
  * @param {string} binary
  * @param {string} dir
@@ -299,18 +303,11 @@ async function createSignedDummyApp(bundleDir, executableSource, version) {
  */
 async function exerciseInstallerOffline(binary, dir, env, signal) {
   // Invalid arguments must exit cleanly with status 2 and usage output.
-  /** @type {{ code: number | null, stderr: string }} */
-  const usageExit = await new Promise((resolve, reject) => {
-    const child = spawn(binary, ["bad-arg"], { env, stdio: ["ignore", "pipe", "pipe"] });
-    let stderr = "";
-    child.stderr.setEncoding("utf8").on("data", (/** @type {string} */ chunk) => {
-      stderr += chunk;
-    });
-    child.once("error", reject);
-    child.once("close", (code) => resolve({ code, stderr }));
+  await assert.rejects(exec(binary, ["bad-arg"], { env, signal }), (error) => {
+    assert.ok(isObject(error) && error["code"] === 2 && typeof error["stderr"] === "string");
+    assert.match(error["stderr"], /Usage: helper-install/u);
+    return true;
   });
-  assert.equal(usageExit.code, 2);
-  assert.match(usageExit.stderr, /Usage: helper-install/u);
 
   const cacheV1 = join(dir, "cache-v1", "MacuseHelper.app");
   const cacheV2 = join(dir, "cache-v2", "MacuseHelper.app");
@@ -334,12 +331,7 @@ async function exerciseInstallerOffline(binary, dir, env, signal) {
   });
   await assert.rejects(stat(staleStage), { code: "ENOENT" });
   const firstInode = (await lstat(installedApp)).ino;
-  const { stdout: firstStamp } = await exec("/usr/bin/xattr", [
-    "-p",
-    "com.fitchmultz.macuse.build-hash",
-    installedApp,
-  ]);
-  assert.equal(firstStamp.trim(), hashV1);
+  assert.equal(await readBuildHash(installedApp), hashV1);
   assert.match(await readFile(join(installedApp, "Contents", "Info.plist"), "utf8"), />1\.0</u);
 
   // Idempotent install with matching hash keeps the exact inode without swapping.
@@ -356,12 +348,7 @@ async function exerciseInstallerOffline(binary, dir, env, signal) {
     env,
     signal,
   });
-  const { stdout: secondStamp } = await exec("/usr/bin/xattr", [
-    "-p",
-    "com.fitchmultz.macuse.build-hash",
-    installedApp,
-  ]);
-  assert.equal(secondStamp.trim(), hashV2);
+  assert.equal(await readBuildHash(installedApp), hashV2);
   assert.match(await readFile(join(installedApp, "Contents", "Info.plist"), "utf8"), />2\.0</u);
 }
 
@@ -391,15 +378,14 @@ nodeTest(
     ];
     for (const mode of MODES) {
       await t.test(mode.name, async (subtest) => {
-        const dir = await mkdtemp(join(tmpdir(), "macuse-daemon-sanitizer-"));
-        subtest.after(() => rm(dir, { recursive: true, force: true }));
-        const binary = join(dir, "MacuseHelper");
+        await using dir = await mkdtempDisposable(join(tmpdir(), "macuse-daemon-sanitizer-"));
+        const binary = join(dir.path, "MacuseHelper");
         await runSwiftCommand(
           "xcrun",
           [...swiftTestArgs(mode.options), ...compileArgs, "-o", binary],
           { timeoutMs: daemonCompileTimeoutMs, signal: subtest.signal },
         );
-        const env = { ...process.env, TMPDIR: dir, ...mode.env };
+        const env = { ...process.env, TMPDIR: dir.path, ...mode.env };
         await exerciseDaemonOffline(binary, env);
       });
     }
@@ -419,9 +405,8 @@ nodeTest(
     const installerSource = repoTestPath("../../lib/helper-install.swift");
     for (const mode of MODES) {
       await t.test(mode.name, async (subtest) => {
-        const dir = await mkdtemp(join(tmpdir(), "macuse-installer-sanitizer-"));
-        subtest.after(() => rm(dir, { recursive: true, force: true }));
-        const binary = join(dir, "helper-install");
+        await using dir = await mkdtempDisposable(join(tmpdir(), "macuse-installer-sanitizer-"));
+        const binary = join(dir.path, "helper-install");
         const compilerArgs = swiftTestArgs(mode.options).filter(
           (arg) => arg !== "-parse-as-library",
         );
@@ -429,8 +414,8 @@ nodeTest(
           timeoutMs: installerCompileTimeoutMs,
           signal: subtest.signal,
         });
-        const env = { ...process.env, TMPDIR: dir, ...mode.env };
-        await exerciseInstallerOffline(binary, dir, env, subtest.signal);
+        const env = { ...process.env, TMPDIR: dir.path, ...mode.env };
+        await exerciseInstallerOffline(binary, dir.path, env, subtest.signal);
       });
     }
   },

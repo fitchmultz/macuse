@@ -1,3 +1,11 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtempDisposable } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { connectDaemon as connectSocket, daemonSocketPath } from "../../lib/helper-bundle.mjs";
 import { registerHooks } from "node:module";
 import { PassThrough } from "node:stream";
 import { createInterface } from "node:readline";
@@ -56,17 +64,19 @@ export function resetFixture() {
   gates.clear();
   methods.length = 0;
 }
-export const ensureHelperBundle = async () => {
+export { daemonSocketPath };
+
+const fixtureBundle = async () => {
   await sessions.bundleGate;
   return {
     appPath: "/fixture.app",
     bundleId: "fixture",
-    signingMode: "configured",
+    signingMode: /** @type {const} */ ("configured"),
     buildTag: "fixture",
   };
 };
-/** @param {string} _appPath @param {{promptOnFirstUse: boolean}} options @returns {Promise<import('../../lib/helper-bundle.mjs').HelperSession>} */
-export async function launchHelperSession(_appPath, options) {
+/** @param {string} _appPath @param {{promptOnFirstUse: boolean}} options  */
+export async function fixtureLaunch(_appPath, options) {
   const input = new PassThrough(),
     output = new PassThrough();
   const requests = createInterface({ input: output });
@@ -147,8 +157,8 @@ export async function launchHelperSession(_appPath, options) {
   return {
     input,
     output,
-    transport: "stdio",
-    setPid(pid) {
+    transport: /** @type {const} */ ("stdio"),
+    setPid(/** @type {number} */ pid) {
       sessions.recordedPid = pid;
     },
     setReferenced() {
@@ -157,4 +167,135 @@ export async function launchHelperSession(_appPath, options) {
     [Symbol.asyncDispose]: close,
     close,
   };
+}
+
+export const controls = {
+  /** @type {typeof import("../../lib/helper-bundle.mjs").ensureHelperBundle} */
+  bundle: fixtureBundle,
+  /** @type {typeof import("../../lib/helper-bundle.mjs").launchHelperSession} */
+  launch: (appPath, options) =>
+    fixtureLaunch(appPath, { promptOnFirstUse: options?.promptOnFirstUse ?? false }),
+  /** @type {typeof connectSocket} */
+  connect: async () => undefined,
+  /** @type {typeof import("../../lib/helper-bundle.mjs").terminateHelperPid} */
+  terminate: async (/** @type {number | undefined} */ pid) => {
+    methods.push(`terminate:${String(pid)}`);
+  },
+};
+/** @type {typeof controls.bundle} */
+export const ensureHelperBundle = (signal) => controls.bundle(signal);
+/** @type {typeof controls.launch} */
+export const launchHelperSession = (appPath, options) => controls.launch(appPath, options);
+/** @type {typeof controls.connect} */
+export const connectDaemon = (path, signal) => controls.connect(path, signal);
+/** @type {typeof controls.terminate} */
+export const terminateHelperPid = (pid, signal) => controls.terminate(pid, signal);
+
+/** @param {import("node:test").TestContext} t */
+export async function nativeFixture(t) {
+  // NativeClient and MacuseSession's lazy import share only this test's fixture.
+  const query = `?case=${randomUUID()}`;
+  const fixtureURL = new URL(query, import.meta.url).href;
+  const nativeURL = new URL(`../../lib/native-client.mjs${query}`, import.meta.url).href;
+  const sessionURL = new URL(`../../lib/macuse-session.mjs${query}`, import.meta.url).href;
+  const pagesURL = new URL(`../../lib/browser-pages.mjs${query}`, import.meta.url).href;
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL === nativeURL && specifier === "./helper-bundle.mjs") {
+        return { url: fixtureURL, shortCircuit: true };
+      }
+      if (
+        (context.parentURL === sessionURL || context.parentURL === pagesURL) &&
+        specifier === "./native-client.mjs"
+      ) {
+        return { url: nativeURL, shortCircuit: true };
+      }
+      if (context.parentURL === sessionURL && specifier === "./browser-pages.mjs") {
+        return { url: pagesURL, shortCircuit: true };
+      }
+      return next(specifier, context);
+    },
+  });
+  t.after(() => hooks.deregister());
+  /** @returns {Promise<typeof import("./native-stream-fixture.mjs")>} */
+  const loadFixture = () => import(fixtureURL);
+  /** @returns {Promise<typeof import("../../lib/native-client.mjs")>} */
+  const loadNative = () => import(nativeURL);
+  /** @returns {Promise<typeof import("../../lib/macuse-session.mjs")>} */
+  const loadSession = () => import(sessionURL);
+  return { ...(await loadFixture()), ...(await loadNative()), loadSession };
+}
+
+/** @param {import("node:test").TestContext} t @param {Map<string, Promise<void>>} barriers @param {string} method */
+export function hold(t, barriers, method) {
+  /** @type {PromiseWithResolvers<void>} */
+  const gate = Promise.withResolvers();
+  barriers.set(method, gate.promise);
+  t.after(() => {
+    barriers.delete(method);
+    gate.resolve();
+  });
+  return gate.resolve;
+}
+/** @param {import("node:test").TestContext} t @param {{ensureHelperBundle: typeof ensureHelperBundle, controls: typeof controls, methods: string[]}} f @param {(socket:import("node:net").Socket) => void} [handle] */
+export async function listeningDaemon(t, f, handle) {
+  const dir = await mkdtempDisposable(join(tmpdir(), "mu-rpc-"));
+  const bundle = { ...(await f.ensureHelperBundle()), appPath: join(dir.path, "MacuseHelper.app") };
+  f.controls.bundle = async () => bundle;
+  f.controls.connect = connectSocket;
+  /** @type {Set<import("node:net").Socket>} */
+  const sockets = new Set();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    socket.write(JSON.stringify({ hello: true, pid: 4242, buildTag: bundle.buildTag }) + "\n");
+    if (handle !== undefined) {
+      handle(socket);
+      return;
+    }
+    createInterface({ input: socket }).on("line", (line) => {
+      const request = /** @type {unknown} */ (JSON.parse(line));
+      assert.ok(isObject(request) && typeof request["method"] === "string");
+      f.methods.push(request["method"]);
+      socket.write(
+        JSON.stringify({ id: request["id"], ok: true, result: request["params"] }) + "\n",
+      );
+    });
+  });
+  t.after(async () => {
+    for (const socket of sockets) {
+      socket.destroy();
+    }
+    await server[Symbol.asyncDispose]();
+    await dir.remove();
+  });
+  const path = daemonSocketPath(bundle.appPath);
+  assert.ok(path !== undefined);
+  server.listen(path);
+  await once(server, "listening");
+}
+
+/** @param {string} appPath */
+export async function openDaemon(appPath) {
+  const path = daemonSocketPath(appPath);
+  assert.ok(path !== undefined);
+  const socket = await connectSocket(path, new AbortController().signal);
+  assert.ok(socket);
+  return socket;
+}
+
+/** @param {import("node:test").TestContext} t */
+export async function sharedFixture(t) {
+  const f = await nativeFixture(t);
+  const socket = async (/** @type {Record<string, unknown> | null} */ hello = {}) => {
+    const session = await f.fixtureLaunch("/fixture.app", { promptOnFirstUse: false });
+    if (hello !== null) {
+      session.input.push(
+        JSON.stringify({ hello: true, pid: 123, buildTag: "fixture", ...hello }) + "\n",
+      );
+    }
+    return { ...session, transport: /** @type {const} */ ("socket"), sharedDaemon: true };
+  };
+  f.controls.launch = async () => socket();
+  return { ...f, socket };
 }

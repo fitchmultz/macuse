@@ -147,21 +147,33 @@ jobs:
       - run: xcrun swiftc --version
       - run: node tools/check-compat.mjs vision
 
-  # A conditional job still reports the required check on docs-only changes.
-  native-hosts:
-    name: Native and Pi hosts (macOS)
-    needs: [scope, vision]
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.docs-only != 'true') }}
+  observation:
+    name: Native observation (macOS)
+    needs: scope
+    if: ${{ needs.scope.outputs.docs-only != 'true' }}
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
     timeout-minutes: 12
     steps:
-      - name: Require successful classification and Vision tests
-        if: ${{ needs.scope.result != 'success' || needs.vision.result != 'success' }}
-        run: |
-          echo "::error::Change classification or Vision tests did not succeed."
-          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+      - run: xcrun swiftc --version
+      - run: node tools/check-compat.mjs observation
+
+  helper:
+    name: Native helper (macOS)
+    needs: scope
+    if: ${{ needs.scope.outputs.docs-only != 'true' }}
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+    timeout-minutes: 12
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -184,3 +196,19 @@ jobs:
       - name: Verify engineering policy on macOS
         run: node tools/check-engineering-policy.mjs
       - run: node tools/check-compat.mjs helper
+
+  # A conditional job still reports the required check on docs-only changes.
+  native-hosts:
+    name: Native and Pi hosts (macOS)
+    needs: [scope, vision, observation, helper]
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.docs-only != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Require successful classification and native shards
+        if: >-
+          ${{ needs.scope.result != 'success' || needs.vision.result != 'success' ||
+              needs.observation.result != 'success' || needs.helper.result != 'success' }}
+        run: |
+          echo "::error::Change classification or a native shard did not succeed."
+          exit 1

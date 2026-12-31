@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { Script } from "node:vm";
 
 const workerURL = new URL("../../browser/worker.js", import.meta.url).href;
 
-function createEvent() {
+export function createEvent() {
   /** @type {Set<(...args: unknown[]) => void>} */
   const listeners = new Set();
   return {
-    listeners,
     addListener: listeners.add.bind(listeners),
     removeListener: listeners.delete.bind(listeners),
     /** @param {...unknown} args */
@@ -20,8 +20,8 @@ function createEvent() {
   };
 }
 
-/** @param {string} caseName @param {{lastError?: {message?: string}, userScriptsDescriptor?: PropertyDescriptor, session?:Map<string,unknown>}} [options] */
-export async function loadWorkerFixture(caseName, options = {}) {
+/** @param {string | import("node:test").TestContext} test @param {{lastError?: {message?: string}, initialConnectError?: Error, userScriptsDescriptor?: PropertyDescriptor, session?:Map<string,unknown>, url?: URL, version?: string}} [options] */
+export async function loadWorkerFixture(test, options = {}) {
   const onStartup = createEvent();
   const onInstalled = createEvent();
   const onConnect = createEvent();
@@ -37,11 +37,15 @@ export async function loadWorkerFixture(caseName, options = {}) {
   const posted = [];
   const runtime = {
     lastError: options.lastError,
-    getManifest: () => ({ version: "9.8.7" }),
+    connectError: options.initialConnectError,
+    getManifest: () => ({ version: options.version ?? "9.8.7" }),
     onStartup,
     onInstalled,
     onConnect,
     connectNative() {
+      if (runtime.connectError !== undefined) {
+        throw runtime.connectError;
+      }
       const port = {
         onMessage: createEvent(),
         onDisconnect: createEvent(),
@@ -94,7 +98,7 @@ export async function loadWorkerFixture(caseName, options = {}) {
   const chromeMock = {
     runtime,
     storage: {
-      local: { get: async () => ({ enabled: true }) },
+      local: { get: async () => ({ enabled: /** @type {boolean | undefined} */ (true) }) },
       session: {
         get: async (/** @type {string} */ key) => ({ [key]: session.get(key) }),
         set: async (/** @type {Record<string,unknown>} */ entries) => {
@@ -150,17 +154,20 @@ export async function loadWorkerFixture(caseName, options = {}) {
     });
   }
   Object.defineProperty(globalThis, "chrome", { configurable: true, value: chromeMock });
-  await import(`${workerURL}?case=${caseName}`);
-  const flush = async () => {
-    await nextTurn();
-    await nextTurn();
-    await nextTurn();
-  };
+  if (typeof test !== "string") {
+    test.after(() => {
+      Reflect.deleteProperty(globalThis, "chrome");
+    });
+  }
+  const url = new URL(options.url ?? workerURL);
+  url.searchParams.set("test", randomUUID());
+  await import(url.href);
   return {
     ports,
     posted,
     tabs: chromeMock.tabs,
     windows: chromeMock.windows,
+    localStorage: chromeMock.storage.local,
     sessionStorage: chromeMock.storage.session,
     session,
     tabMap,
@@ -180,7 +187,7 @@ export async function loadWorkerFixture(caseName, options = {}) {
     setEvalImpl: (/** @type {(args: {js:[{code:string}]}) => Promise<unknown[]>} */ fn) => {
       evalImpl = fn;
     },
-    flush,
+    flush: nextTurn,
   };
 }
 

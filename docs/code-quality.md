@@ -18,4 +18,6 @@ The bridge test forces an exception and checks that the caller gets `nil` and th
 
 ## Vision on Apple Silicon
 
-`npm run check:native` runs the helper and Vision suites together. In CI the [Xcode 27 VM fails accurate OCR](https://github.com/fitchmultz/macuse/actions/runs/53017995261/job/164164142562) on generated images in all three modes, while the same tests pass on a physical Mac with Xcode 27.3. The required native check runs the raster suite on `macos-26` and the other suites on `xcode-27`. Reunite them when the Xcode 27 image passes all three raster modes without changing Vision's recognition level.
+`npm run check:native` runs all native gates locally. In CI, native observation and the remaining helper gates run in parallel on `xcode-27`, alongside the Vision raster suite on `macos-26`. The required **Native and Pi hosts (macOS)** check requires all three jobs to succeed on changes that are not docs-only.
+
+The [Xcode 27 VM fails accurate OCR](https://github.com/fitchmultz/macuse/actions/runs/53017995261/job/164164142562) on generated images in all three modes, while the same tests pass on a physical Mac with Xcode 27.3. Move the Vision suite back to `xcode-27` when that image passes all three raster modes without changing Vision's recognition level.

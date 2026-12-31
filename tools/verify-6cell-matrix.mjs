@@ -8,6 +8,7 @@ import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { isObject } from "../lib/guards.mjs";
+import { piLifecycleTestFiles } from "./compat-gates.mjs";
 import { expectSame } from "./validate-assert.mjs";
 
 if (process.platform !== "darwin" || process.arch !== "arm64") {
@@ -210,7 +211,7 @@ function baseline(cell, root, env) {
     assert.equal(probe["host"], root);
     assert.equal(probe["version"], expectedVersion);
   }
-  const lifecycle = node(["--test", "--test-reporter=tap", "tools/tests/pi-lifecycle.test.mjs"], {
+  const lifecycle = node(["--test", "--test-reporter=tap", ...piLifecycleTestFiles], {
     ...env,
     MACUSE_TEST_PI_ROOT: root,
   });

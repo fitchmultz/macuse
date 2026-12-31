@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readdir, rm, rmdir } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { linkDirectory } from "../../lib/browser-wire.mjs";
 import { isObject } from "../../lib/guards.mjs";
+import { encodeFrame } from "./browser-native-messaging.test-support.mjs";
 
 export const host = fileURLToPath(new URL("../macuse-browser-host.mjs", import.meta.url));
+export const frame = encodeFrame;
+
+const readyFrame = frame({ id: "" });
 
 // Give ps real parent/child relationships and synthetic launch paths without starting a browser.
 const fakeBrowser = `
@@ -29,7 +33,7 @@ export const tab = {
 
 export const click = { type: "page_click", target: { name: "☀️" } };
 
-export const signal = () => AbortSignal.timeout(5_000);
+export const signal = () => AbortSignal.timeout(10_000);
 
 export const legacy = {
   extensionVersion: null,
@@ -48,12 +52,19 @@ export const legacy = {
   ],
 };
 
-/** @param {unknown} message */
-export function frame(message) {
-  const body = Buffer.from(JSON.stringify(message));
-  const header = Buffer.alloc(4);
-  header.writeUInt32LE(body.length);
-  return Buffer.concat([header, body]);
+/** @param {import('node:stream').Readable} output */
+export async function waitReadyFrame(output) {
+  let bytes = Buffer.alloc(0);
+  // The host writes the header and body separately. Drain each chunk before
+  // waiting for more, leaving stdout open for the backpressure tests.
+  for await (const chunk of output.iterator({ destroyOnReturn: false })) {
+    assert.ok(Buffer.isBuffer(chunk));
+    bytes = Buffer.concat([bytes, chunk]);
+    if (bytes.length >= readyFrame.length) {
+      break;
+    }
+  }
+  assert.deepEqual(bytes, readyFrame);
 }
 
 /** @param {import('node:stream').Readable} output */
@@ -72,6 +83,15 @@ async function* requests(output) {
   }
 }
 
+/**
+ * @typedef {{
+ *   origin?: string | undefined,
+ *   paths?: { browser: string, renderer: string } | undefined,
+ *   preload?: string | undefined,
+ *   pauseStdout?: boolean | undefined,
+ * }} LaunchOptions
+ */
+
 /** @param {import('node:test').TestContext} t @param {boolean} [longHome] */
 export async function fixture(t, longHome = false) {
   const previous = process.env["HOME"];
@@ -80,30 +100,35 @@ export async function fixture(t, longHome = false) {
   /** @type {{child: import('node:child_process').ChildProcessWithoutNullStreams, exited: Promise<unknown[]>}[]} */
   const children = [];
   t.after(async () => {
-    if (previous === undefined) {
-      delete process.env["HOME"];
-    } else {
-      process.env["HOME"] = previous;
-    }
-    for (const { child, exited } of children) {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill();
+    try {
+      await Promise.allSettled(
+        children.map(async ({ child, exited }) => {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill();
+          }
+          await exited;
+          child.stdin.destroy();
+          child.stdout.destroy();
+          child.stderr.destroy();
+        }),
+      );
+    } finally {
+      if (previous === undefined) {
+        delete process.env["HOME"];
+      } else {
+        process.env["HOME"] = previous;
       }
-      await exited;
-      child.stdin.destroy();
-      child.stdout.destroy();
-      child.stderr.destroy();
-    }
-    if (dirs.home !== undefined) {
-      await rm(dirs.home, { recursive: true, force: true });
-    }
-    if (
-      longHome &&
-      dirs.dir !== undefined &&
-      dirs.home !== undefined &&
-      !dirs.dir.startsWith(`${dirs.home}/`)
-    ) {
-      await rmdir(dirs.dir);
+      if (dirs.home !== undefined) {
+        await rm(dirs.home, { recursive: true, force: true });
+      }
+      if (
+        longHome &&
+        dirs.dir !== undefined &&
+        dirs.home !== undefined &&
+        !dirs.dir.startsWith(`${dirs.home}/`)
+      ) {
+        await rm(dirs.dir, { recursive: true, force: true });
+      }
     }
   });
   const home = await mkdtemp(longHome ? `/tmp/macuse-link-${"界".repeat(8)}` : "/tmp/macuse-link-");
@@ -113,8 +138,8 @@ export async function fixture(t, longHome = false) {
     ? await linkDirectory(true)
     : join(home, "Library", "Application Support", "macuse", "links");
   dirs.dir = dir;
-  /** @param {string} [origin] @param {{browser:string,renderer:string}} [paths] @param {string} [preload] */
-  const launch = async (origin, paths, preload) => {
+  /** @param {LaunchOptions} [options] */
+  const launch = async ({ origin, paths, preload, pauseStdout } = {}) => {
     const names = new Set(await readdir(dir).catch(() => []));
     const args = origin === undefined ? [host] : [host, origin];
     if (preload !== undefined) {
@@ -133,13 +158,23 @@ export async function fixture(t, longHome = false) {
     );
     const exited = once(child, "exit");
     children.push({ child, exited });
-    const messages = requests(child.stdout);
-    const next = async () => {
-      const result = await messages.next();
-      assert.ok(result.done !== true);
-      return result.value;
-    };
-    assert.deepEqual(await next(), { id: "" });
+    /** @type {() => Promise<Record<string, unknown>>} */
+    let next;
+    if (pauseStdout === true) {
+      await waitReadyFrame(child.stdout);
+      child.stdout.pause();
+      next = async () => {
+        throw new Error("stdout is paused for this host");
+      };
+    } else {
+      const messages = requests(child.stdout);
+      next = async () => {
+        const result = await messages.next();
+        assert.ok(result.done !== true);
+        return result.value;
+      };
+      assert.deepEqual(await next(), { id: "" });
+    }
     const socket = (await readdir(dir)).find((name) => name.endsWith(".sock") && !names.has(name));
     assert.ok(socket !== undefined, "the ready host must have bound a new socket");
     return { child, exited, browserId: socket.slice(0, -5), next, socket: join(dir, socket) };

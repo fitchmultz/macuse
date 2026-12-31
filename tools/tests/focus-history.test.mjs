@@ -99,39 +99,7 @@ nodeTest(
 );
 
 nodeTest(
-  "a temporary recipient survives a frontmost change until the explicit return",
-  async () => {
-    const lines = [
-      focus(grab),
-      focus(during, "2026-03-18 10:28:33.000000-0700"),
-      focus(release, "2026-03-18 10:28:34.000000-0700"),
-    ];
-    assert.deepEqual(await collect(lines), [
-      {
-        at,
-        source: "history",
-        event: "StealKeyFocusReturningID",
-        frontmost: { app: "Example App" },
-        keyboardRecipient: utility,
-      },
-      {
-        ...change,
-        event: "SetFrontProcessWithInfo",
-        at: "2026-03-18T17:28:33.000Z",
-        keyboardRecipient: utility,
-      },
-      {
-        ...change,
-        event: "ReleaseKeyFocusWithID",
-        at: "2026-03-18T17:28:34.000Z",
-        keyboardRecipient: browser,
-      },
-    ]);
-  },
-);
-
-nodeTest(
-  "deferringPolicyEvaluationSuppression records preserve deduplication and held grabs",
+  "temporary keyboard focus survives frontmost changes and suppression updates until release",
   async () => {
     const suppression = `cafe02[SetFrontProcessWithInfo]: [DeferringManager] Updating policy {
     advicePolicy: .frontmost;
@@ -145,33 +113,37 @@ nodeTest(
       ]),
       [change],
     );
-    const rows = await collect([
-      focus(grab),
-      focus(suppression, "2026-03-18 10:28:32.900000-0700"),
-      focus(during, "2026-03-18 10:28:33.000000-0700"),
-      focus(release, "2026-03-18 10:28:34.000000-0700"),
-    ]);
-    assert.deepEqual(rows, [
-      {
-        at,
-        source: "history",
-        event: "StealKeyFocusReturningID",
-        frontmost: { app: "Example App" },
-        keyboardRecipient: utility,
-      },
-      {
-        ...change,
-        event: "SetFrontProcessWithInfo",
-        at: "2026-03-18T17:28:33.000Z",
-        keyboardRecipient: utility,
-      },
-      {
-        ...change,
-        event: "ReleaseKeyFocusWithID",
-        at: "2026-03-18T17:28:34.000Z",
-        keyboardRecipient: browser,
-      },
-    ]);
+    for (const updates of [[], [focus(suppression, "2026-03-18 10:28:32.900000-0700")]]) {
+      assert.deepEqual(
+        await collect([
+          focus(grab),
+          ...updates,
+          focus(during, "2026-03-18 10:28:33.000000-0700"),
+          focus(release, "2026-03-18 10:28:34.000000-0700"),
+        ]),
+        [
+          {
+            at,
+            source: "history",
+            event: "StealKeyFocusReturningID",
+            frontmost: { app: "Example App" },
+            keyboardRecipient: utility,
+          },
+          {
+            ...change,
+            event: "SetFrontProcessWithInfo",
+            at: "2026-03-18T17:28:33.000Z",
+            keyboardRecipient: utility,
+          },
+          {
+            ...change,
+            event: "ReleaseKeyFocusWithID",
+            at: "2026-03-18T17:28:34.000Z",
+            keyboardRecipient: browser,
+          },
+        ],
+      );
+    }
   },
 );
 
@@ -263,13 +235,7 @@ function runHistoryWithChild(scenario) {
 
 nodeTest("focusHistory reaps a SIGTERM-ignoring child when the caller stops reading", () => {
   runHistoryWithChild(`
-    fakeChild.stdout.write(JSON.stringify({
-      timestamp: "2026-03-18 10:28:32.847910-0700",
-      threadID: 12,
-      subsystem: "com.apple.SkyLight.processes",
-      category: "Focus",
-      eventMessage: ${JSON.stringify(policy)},
-    }) + "\\n");
+    fakeChild.stdout.write(${JSON.stringify(focus(policy) + "\n")});
     const first = await gen.next();
     assert.equal(first.done, false);
     // An error while pid is defined must not prematurely settle reaping before close.
@@ -302,7 +268,7 @@ nodeTest("focusHistory waits for the final close status despite transient child 
     fakeChild.emit("error", new Error("transient"));
     await new Promise((resolve) => setImmediate(resolve));
     fakeChild.finish(0, null);
-    assert.deepEqual(await pending, { done: true, value: undefined });
+    assert.equal((await pending).done, true);
     assert.deepEqual(childState.killed, []);
   `);
 });

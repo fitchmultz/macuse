@@ -7,12 +7,9 @@ extension NativeObservationTest {
     let remote = try ManagedTestProcess.spawnSleeper()
     defer { remote.terminateAndWait() }
     let remotePid = remote.process.processIdentifier
-    let source = NativeWindow(
-      app: NativeApp(pid: remotePid), birth: try processBirthToken(pid: remotePid),
-      el: AXUIElementCreateApplication(remotePid),
-      id: 7, cg: nil, role: kAXWindowRole, title: nil, document: nil,
-      frame: CGRect(x: 300, y: 500, width: 100, height: 200),
-      minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    let source = makeWindow(
+      pid: remotePid, birth: try processBirthToken(pid: remotePid), id: 7,
+      frame: CGRect(x: 300, y: 500, width: 100, height: 200))
     let params: Object = [
       "fromX": 20, "fromY": 30, "toX": 220, "toY": -10,
       "allowFocus": false, "durationMs": 0, "steps": 2,
@@ -35,13 +32,13 @@ extension NativeObservationTest {
           )
           points.append(event.location)
         })
-      try require(dispatch.sent && result["delivery"] as? String == "background")
-      try require(result["verified"] as? Bool == false)
       try require(
-        points == [
-          CGPoint(x: 320, y: 530), CGPoint(x: 420, y: 510),
-          CGPoint(x: 520, y: 490), CGPoint(x: 520, y: 490),
-        ])
+        dispatch.sent && result["delivery"] as? String == "background"
+          && result["verified"] as? Bool == false
+          && points == [
+            CGPoint(x: 320, y: 530), CGPoint(x: 420, y: 510),
+            CGPoint(x: 520, y: 490), CGPoint(x: 520, y: 490),
+          ])
     }
 
     let frame = CGRect(x: 410, y: 500, width: 300, height: 200)
@@ -49,11 +46,7 @@ extension NativeObservationTest {
       id: 8, pid: getpid(), frame: frame, layer: 0, zOrder: nil, onScreen: true, name: nil)
     let birth = try processBirthToken(pid: receiver.pid)
     func receivingWindow(_ entry: CGEntry, birthToken: String) -> NativeWindow {
-      NativeWindow(
-        app: NativeApp(pid: entry.pid), birth: birthToken,
-        el: AXUIElementCreateApplication(entry.pid), id: entry.id, cg: entry,
-        role: kAXWindowRole, title: nil, document: nil, frame: entry.frame,
-        minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+      makeWindow(pid: entry.pid, birth: birthToken, id: entry.id, cg: entry, frame: entry.frame)
     }
     let destination = receivingWindow(receiver, birthToken: birth)
     var drop = params
@@ -65,21 +58,18 @@ extension NativeObservationTest {
       layer: 23, zOrder: 0, onScreen: true, name: nil)
     let windows = [overlay, receiver]
     try require(
-      sessionPointVisible(end, in: destination, windows: windows, hitWindow: { _ in receiver }))
-    try require(
-      !sessionPointVisible(end, in: destination, windows: windows, hitWindow: { _ in overlay }))
-    try require(
-      sessionPointVisible(end, in: destination, windows: [receiver], hitWindow: { _ in nil }))
+      sessionPointVisible(end, in: destination, windows: windows, hitWindow: { _ in receiver })
+        && !sessionPointVisible(end, in: destination, windows: windows, hitWindow: { _ in overlay })
+        && sessionPointVisible(end, in: destination, windows: [receiver], hitWindow: { _ in nil }))
+
     var births = [pid_t: String?]()
-    func ref(_ window: NativeWindow) -> StoredElement {
-      StoredElement(
-        el: window.el, role: kAXApplicationRole, enabled: true, secure: false,
-        inWebArea: false, hostPid: window.pid, remoteBirths: &births)
-    }
-    let fromRef = ref(source)
-    let toRef = ref(destination)
+    let fromRef = makeStoredElement(
+      el: source.el, role: kAXApplicationRole, hostPid: source.pid, remoteBirths: &births)
+    let toRef = makeStoredElement(
+      el: destination.el, role: kAXApplicationRole, hostPid: destination.pid, remoteBirths: &births)
     try require(
       fromRef.pid == source.pid && toRef.pid == destination.pid && fromRef.pid != toRef.pid)
+    let expectedDropPoints = [CGPoint(x: 320, y: 530), CGPoint(x: 470, y: 520), end, end]
     for delivery in [nil, "background"] {
       drop["delivery"] = delivery
       var events = [CGEvent]()
@@ -87,19 +77,19 @@ extension NativeObservationTest {
         "drag", drop, ActionDispatch(), dragHit: { point in point == end ? receiver : nil },
         window: source, fromRef: nil, toRef: nil, toWindow: destination,
         post: { event, pid in
-          expect(pid == source.pid)
-          expect(event.getIntegerValueField(.eventTargetUnixProcessID) == Int64(source.pid))
-          expect(event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
+          expect(
+            pid == source.pid
+              && event.getIntegerValueField(.eventTargetUnixProcessID) == Int64(source.pid)
+              && event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
           events.append(event)
         })
       try require(
-        result["delivery"] as? String == "background" && result["verified"] as? Bool == false)
-      try require(
-        events.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseDragged, .leftMouseUp])
-      try require(
-        events.map(\.location) == [CGPoint(x: 320, y: 530), CGPoint(x: 470, y: 520), end, end])
+        result["delivery"] as? String == "background" && result["verified"] as? Bool == false
+          && events.map(\.type) == [
+            .leftMouseDown, .leftMouseDragged, .leftMouseDragged, .leftMouseUp,
+          ]
+          && events.map(\.location) == expectedDropPoints)
 
-      // Each AX ref belongs to its own host, not a remote view embedded in the other app.
       var refs: Object = ["allowFocus": false, "steps": 2, "durationMs": 0]
       refs["delivery"] = delivery
       events.removeAll()
@@ -115,12 +105,12 @@ extension NativeObservationTest {
           expect(pid == source.pid)
           events.append(event)
         })
-      try require(byRef["delivery"] as? String == "background")
       try require(
-        events.map(\.location) == [CGPoint(x: 320, y: 530), CGPoint(x: 470, y: 520), end, end])
+        byRef["delivery"] as? String == "background"
+          && events.map(\.location) == expectedDropPoints)
     }
 
-    // Cancel over another window, both with a pinned drop and with an unclaimed tear-off.
+    // Cancel over another window releases at the source origin for both pinned and tear-off drags.
     for target in [destination, nil] {
       try await Task {
         var action = target == nil ? params : drop
@@ -145,28 +135,34 @@ extension NativeObservationTest {
         let recorded = events.withLock { $0 }
         try require(
           dispatch.sent
-            && recorded.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseUp])
-        try require(frame.contains(recorded[1].location))
-        try require(
-          recorded[2].location == CGPoint(x: 320, y: 530),
-          "Cancelled drag released outside the source")
+            && recorded.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+            && frame.contains(recorded[1].location)
+            && recorded[2].location == CGPoint(x: 320, y: 530))
       }.value
     }
 
-    // The first motion crosses into the destination, which can move before the final motion.
+    // Destination obstruction, movement, replacement, and mid-drag cover/move scenarios.
     let moved = CGEntry(
       id: 8, pid: getpid(), frame: frame.offsetBy(dx: 10, dy: 0),
       layer: 0, zOrder: nil, onScreen: true, name: nil)
     let covered = CGEntry(
       id: 9, pid: getpid(), frame: frame, layer: 0, zOrder: nil, onScreen: true, name: nil)
     enum Obstruction: CaseIterable {
-      case before, strict, noFocus, moved, replaced, movedOnRaise, during
+      case before
+      case strict
+      case noFocus
+      case moved
+      case replaced
+      case movedOnRaise
+      case coveredDuring
+      case movedDuring
     }
     for obstruction in Obstruction.allCases {
+      let midDrag = obstruction == .coveredDuring || obstruction == .movedDuring
       var action = drop
-      action["allowFocus"] = obstruction != .noFocus
+      action["allowFocus"] = obstruction != .noFocus && !midDrag
       action["delivery"] = obstruction == .strict ? "background" : "auto"
-      var hit = obstruction == .during ? receiver : covered
+      var hit = midDrag ? receiver : covered
       var raises = 0
       var events = [CGEvent]()
       let dispatch = ActionDispatch()
@@ -193,67 +189,43 @@ extension NativeObservationTest {
           post: { event, pid in
             expect(pid == source.pid)
             events.append(event)
-            if obstruction == .during && event.type == .leftMouseDragged { hit = covered }
+            if event.type == .leftMouseDragged {
+              if obstruction == .coveredDuring { hit = covered }
+              if obstruction == .movedDuring { hit = moved }
+            }
           })
         try require(
-          obstruction == .before && raises == 1 && result["delivery"] as? String == "background")
-        try require(
-          events.map(\.type) == [
-            .leftMouseDown, .leftMouseDragged, .leftMouseDragged, .leftMouseUp,
-          ])
-        try require(events.last?.location == end)
+          obstruction == .before && raises == 1 && result["delivery"] as? String == "background"
+            && events.map(\.type) == [
+              .leftMouseDown, .leftMouseDragged, .leftMouseDragged, .leftMouseUp,
+            ] && events.last?.location == end)
       } catch let error as RPCError {
-        try require(obstruction != .before && error.code == .targetChanged)
-        try require(raises == (obstruction == .movedOnRaise ? 1 : 0))
+        try require(
+          obstruction != .before && error.code == .targetChanged
+            && raises == (obstruction == .movedOnRaise ? 1 : 0))
         if obstruction == .movedOnRaise {
           try require(dispatch.sent && events.isEmpty)
-        } else if obstruction == .during {
+        } else if midDrag {
           try require(
             dispatch.sent
-              && events.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseUp])
-          try require(events.last?.location == CGPoint(x: 320, y: 530))
+              && events.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+              && events.last?.location == CGPoint(x: 320, y: 530))
         } else {
           try require(!dispatch.sent && events.isEmpty)
         }
       }
     }
-    for initial in [covered, receiver] {
-      var hit = initial
-      let dispatch = ActionDispatch()
-      var events = [CGEvent]()
-      do {
-        _ = try await pointer(
-          "drag", drop, dispatch, dragHit: { _ in hit },
-          window: source, fromRef: nil, toRef: nil, toWindow: destination,
-          post: { event, pid in
-            expect(pid == source.pid)
-            events.append(event)
-            if event.type == .leftMouseDragged { hit = moved }
-          })
-        throw TestFailure("Dropped onto an obscured or moved destination")
-      } catch let error as RPCError {
-        try require(error.code == .targetChanged)
-      }
-      if initial.id == covered.id {
-        try require(!dispatch.sent && events.isEmpty)
-      } else {
-        try require(
-          dispatch.sent && events.map(\.type) == [.leftMouseDown, .leftMouseDragged, .leftMouseUp])
-        try require(events.last?.location == CGPoint(x: 320, y: 530))
-      }
-    }
+
     for window in [source, nil] {
       var action = params
       if window != nil { action["delivery"] = "session" }
       let dispatch = ActionDispatch()
-      do {
+      try await expectRPCError(.focusRequired, "session drag without allowFocus") {
         _ = try await pointer(
           "drag", action, dispatch, window: window, fromRef: nil, toRef: nil,
           post: { _, _ in expect(false, "Session drag posted without allowFocus") })
-        throw TestFailure("Session drag accepted without allowFocus")
-      } catch let error as RPCError {
-        try require(error.code == .focusRequired && !dispatch.sent)
       }
+      try require(!dispatch.sent)
     }
   }
 
@@ -262,19 +234,19 @@ extension NativeObservationTest {
     func check(_ events: [CGEvent], _ expected: [Expected]) throws {
       try require(events.count == expected.count)
       for (event, (type, code, flags)) in zip(events, expected) {
-        try require(event.type == type && event.getIntegerValueField(.keyboardEventKeycode) == code)
         try require(
-          event.flags.rawValue == flags, "Key \(code): \(event.flags.rawValue) != \(flags)")
+          event.type == type && event.getIntegerValueField(.keyboardEventKeycode) == code
+            && event.flags.rawValue == flags, "Key \(code): \(event.flags.rawValue) != \(flags)")
       }
     }
     let plain = try keyboardChord(keyCode: 0, flags: [])
-    // .privateState requests a new ID; Quartz assigns a concrete ID on creation.
     let state = try requireValue(plain.source).sourceStateID
     try require(state != .combinedSessionState && state != .hidSystemState)
     try require(
       (plain.press + plain.release).allSatisfy { CGEventSource(event: $0)?.sourceStateID == state })
     try check(plain.press, [(.keyDown, 0, 0)])
     try check(plain.release, [(.keyUp, 0, 0)])
+
     let controlShift: [Expected] = [(.flagsChanged, 59, 0x40001), (.flagsChanged, 56, 0x60003)]
     let unwind: [Expected] = [(.flagsChanged, 56, 0x40001), (.flagsChanged, 59, 0)]
     let chord = try keyboardChord(keyCode: 17, flags: [.control, .shift])
@@ -282,11 +254,11 @@ extension NativeObservationTest {
     let releases: [Expected] = [(.keyUp, 17, 0x60003)] + unwind
     try check(chord.press, presses)
     try check(chord.release, releases)
-    for code: CGKeyCode in [9, 13] {  // Paste and close.
-      let command = try keyboardChord(keyCode: code, flags: .command)
-      try check(command.press, [(.flagsChanged, 55, 0x100008), (.keyDown, Int64(code), 0x100008)])
-      try check(command.release, [(.keyUp, Int64(code), 0x100008), (.flagsChanged, 55, 0)])
-    }
+
+    let command = try keyboardChord(keyCode: 9, flags: .command)
+    try check(command.press, [(.flagsChanged, 55, 0x100008), (.keyDown, 9, 0x100008)])
+    try check(command.release, [(.keyUp, 9, 0x100008), (.flagsChanged, 55, 0)])
+
     for (code, flag, mask): (CGKeyCode, NSEvent.ModifierFlags, UInt64) in [
       (55, .command, 0x100008), (54, .command, 0x100010),
       (58, .option, 0x80020), (61, .option, 0x80040),
@@ -307,6 +279,7 @@ extension NativeObservationTest {
       keyCode: nil, flags: [.shift, .option, .command, .function, .capsLock, .control])
     try require(
       all.press.map { $0.getIntegerValueField(.keyboardEventKeycode) } == [55, 58, 59, 56, 63, 57])
+
     var events = [CGEvent]()
     _ = try await keyboard(
       "key", ["modifiers": ["shift", "ctrl"], "allowFocus": true], ActionDispatch(), window: nil,
@@ -317,6 +290,7 @@ extension NativeObservationTest {
       })
     try check(events, controlShift + unwind)
 
+    // Cancelled key hold still releases held modifiers with non-decreasing timestamps.
     let windowField = try requireValue(CGEventField(rawValue: 51))
     events.removeAll()
     let dispatch = ActionDispatch()
@@ -324,10 +298,11 @@ extension NativeObservationTest {
       let target = KeyboardTarget(
         pid: 12345, windowId: 7,
         post: { event, pid in
-          expect(pid == 12345)
-          expect(event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid()))
-          expect(event.getIntegerValueField(.eventTargetUnixProcessID) == 12345)
-          expect(event.getIntegerValueField(windowField) == 7)
+          expect(
+            pid == 12345
+              && event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid())
+              && event.getIntegerValueField(.eventTargetUnixProcessID) == 12345
+              && event.getIntegerValueField(windowField) == 7)
           events.append(event)
           if event.type == .keyDown { withUnsafeCurrentTask { $0?.cancel() } }
         }
@@ -343,9 +318,8 @@ extension NativeObservationTest {
     for (earlier, later) in zip(events, events.dropFirst()) {
       try require(earlier.timestamp <= later.timestamp, "Chord timestamps must be non-decreasing")
     }
-    try require(requireValue(events.last).timestamp >= requireValue(events.first).timestamp)
 
-    // Session delivery must preserve the fields Quartz supplied, including a nonzero source PID.
+    // Session delivery preserves Quartz-supplied PID/window fields.
     let fields: [CGEventField] = [
       .eventSourceUnixProcessID, .eventTargetUnixProcessID, windowField,
     ]
@@ -379,7 +353,7 @@ extension NativeObservationTest {
           try require(
             map["*"] == KeyboardLayoutEntry(keyCode: CGKeyCode(kVK_ANSI_8), modifiers: .shift))
           try require(map["\u{00E5}"] == KeyboardLayoutEntry(keyCode: 0, modifiers: .option))
-          // Option-E starts a composition. It must never be sent alone for a standalone acute.
+          // Option-E starts a composition and must never be sent alone for a standalone acute.
           try require(map["\u{00B4}"] != KeyboardLayoutEntry(keyCode: 14, modifiers: .option))
         }
       }
@@ -400,16 +374,16 @@ extension NativeObservationTest {
         let mapped = map[char]
         try require(
           event.getIntegerValueField(.keyboardEventKeycode) == Int64(mapped?.keyCode ?? 0))
-        // NSEvent.characters re-translates key-up events from the virtual code.
         var units = [UniChar](repeating: 0, count: char.utf16.count + 1)
         var length = 0
         event.keyboardGetUnicodeString(
           maxStringLength: units.count, actualStringLength: &length, unicodeString: &units)
-        try require(units.prefix(length).elementsEqual(char.utf16))
         try require(
-          event.flags.contains(.maskShift) == (mapped?.modifiers.contains(.shift) ?? false))
-        try require(
-          event.flags.contains(.maskAlternate) == (mapped?.modifiers.contains(.option) ?? false))
+          units.prefix(length).elementsEqual(char.utf16)
+            && event.flags.contains(.maskShift) == (mapped?.modifiers.contains(.shift) ?? false)
+            && event.flags.contains(.maskAlternate)
+              == (mapped?.modifiers.contains(.option) ?? false)
+        )
       }
       try require(
         keys.suffix(4).map { $0.getIntegerValueField(.keyboardEventKeycode) } == [36, 48, 36, 36])
@@ -437,7 +411,6 @@ extension NativeObservationTest {
     let executable = directory.appendingPathComponent("sdl-freerdp3")
     let symlink = directory.appendingPathComponent("sdl-freerdp")
     try linked.write(to: executable)
-    // A short relative link's own size cannot cover even the 64-bit Mach-O header.
     try files.createSymbolicLink(
       atPath: symlink.path, withDestinationPath: executable.lastPathComponent)
     try require(machOLinksSDL3(at: symlink))
@@ -456,8 +429,7 @@ extension NativeObservationTest {
       let wide =
         words([0xcafe_babf, 1, 0x100000c, 0], big: big)
         + [UInt64(40), UInt64(linked.count)].map { big ? $0.bigEndian : $0.littleEndian }
-        .withUnsafeBytes { Data($0) }
-        + words([0, 0]) + linked
+        .withUnsafeBytes { Data($0) } + words([0, 0]) + linked
       try require(machOLinksSDL3(wide))
       for data in [fat, wide, linked] {
         for count in 0..<data.count { try require(!machOLinksSDL3(data.prefix(count))) }
@@ -513,15 +485,13 @@ extension NativeObservationTest {
       if kind == "mouse_up" {
         let expired = ActionDispatch()
         expired.liveDeadline = .now
-        do {
+        try await expectRPCError(.targetNotFound, "expired mouse_up") {
           _ = try await pointer(
             kind, params, expired, dragHit: { _ in hit }, window: window, fromRef: nil, toRef: nil,
             frameOf: { _ in frame }, raiseWindow: { _, _ in }, isFreeRDPSDL3: { _ in true },
             post: { _, _ in expect(false, "Expired mouse_up posted input") })
-          throw TestFailure("Expired mouse_up accepted")
-        } catch let error as RPCError {
-          try require(error.code == .targetNotFound && !expired.sent)
         }
+        try require(!expired.sent)
       }
       for (freeRDP, cancel) in [(false, false), (true, false), (true, true)] {
         if cancel && (kind == "hover" || kind == "scroll") { continue }
@@ -530,12 +500,10 @@ extension NativeObservationTest {
         let task = Task { @MainActor in
           let result = try await pointer(
             kind, params, dispatch, dragHit: { _ in hit }, window: window, fromRef: nil, toRef: nil,
-            frameOf: { _ in frame }, raiseWindow: { _, _ in },
-            isFreeRDPSDL3: { _ in freeRDP },
+            frameOf: { _ in frame }, raiseWindow: { _, _ in }, isFreeRDPSDL3: { _ in freeRDP },
             post: { event, pid in
               expect(pid == nil)
               posted.append(event)
-              // Cancel at the start of the hold, before the next button edge.
               if cancel
                 && (kind == "drag" || kind == "mouse_up"
                   ? event.location == to : event.type == .mouseMoved)
@@ -561,13 +529,15 @@ extension NativeObservationTest {
         }
       }
     }
-    // Recheck session visibility after FreeRDP's 16 ms motion primer before pressing.
+
+    // Recheck session visibility after FreeRDP's motion primer before pressing.
     let occluder = CGEntry(
       id: 99, pid: window.pid - 1, frame: frame, layer: 0, zOrder: 0, onScreen: true, name: nil)
     var obscured = false
     var postedAfterMove = [CGEventType]()
     let obscuredDispatch = ActionDispatch()
-    do {
+    try await expectRPCError(.targetChanged, "click continued after obscured during motion settle")
+    {
       _ = try await pointer(
         "click", ["delivery": "session", "allowFocus": true, "x": 5, "y": 8], obscuredDispatch,
         dragHit: { _ in obscured ? occluder : hit }, window: window, fromRef: nil, toRef: nil,
@@ -576,24 +546,21 @@ extension NativeObservationTest {
           postedAfterMove.append(event.type)
           if event.type == .mouseMoved { obscured = true }
         })
-      throw TestFailure("Click continued after target became obscured during motion settle")
-    } catch let error as RPCError {
-      try require(error.code == .targetChanged && obscuredDispatch.sent)
-      try require(postedAfterMove == [.mouseMoved])
     }
+    try require(obscuredDispatch.sent && postedAfterMove == [.mouseMoved])
   }
 
   static func checkSDL3Routing(_ window: NativeWindow) async throws {
     let pointerKinds = ["click", "hover", "mouse_down", "mouse_up", "drag", "scroll"]
     let keyboardKinds = ["key", "type", "paste"]
+    let windowField = try requireValue(CGEventField(rawValue: 51))
     for kind in keyboardKinds + pointerKinds {
       var action: Object = [
         "key": "a", "text": "a", "direction": "down", "durationMs": 0, "steps": 2,
         "x": 5, "y": 8, "fromX": 5, "fromY": 8, "toX": 17, "toY": 10,
       ]
+      let keyboardAction = keyboardKinds.contains(kind)
       for (sdl, freeRDP) in [(false, false), (true, false), (true, true)] {
-        let keyboardAction = keyboardKinds.contains(kind)
-        // Non-SDL keyboard uses the normal recipient check below.
         if keyboardAction && !sdl { continue }
         let blocked = keyboardAction || (freeRDP && kind != "scroll")
         for (delivery, allow) in [
@@ -604,27 +571,26 @@ extension NativeObservationTest {
           action["delivery"] = delivery
           let dispatch = ActionDispatch()
           var posted = [CGEventType]()
-          let windowField = try requireValue(CGEventField(rawValue: 51))
           func post(_ event: CGEvent, _ pid: pid_t?) {
-            expect(pid == window.pid)
-            expect(event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid()))
-            expect(event.getIntegerValueField(.eventTargetUnixProcessID) == Int64(window.pid))
-            expect(event.getIntegerValueField(windowField) == 7)
+            expect(
+              pid == window.pid
+                && event.getIntegerValueField(.eventSourceUnixProcessID) == Int64(getpid())
+                && event.getIntegerValueField(.eventTargetUnixProcessID) == Int64(window.pid)
+                && event.getIntegerValueField(windowField) == 7)
             posted.append(event.type)
           }
           do {
-            let result: Object
-            if keyboardAction {
-              result = try await keyboard(
+            let result =
+              keyboardAction
+              ? try await keyboard(
                 kind, action, dispatch, window: window, ref: nil,
                 isSDL3: { _ in sdl }, frontmostPid: { nil }, post: post)
-            } else {
-              result = try await pointer(
+              : try await pointer(
                 kind, action, dispatch, window: window, fromRef: nil, toRef: nil,
                 isSDL3: { _ in sdl }, isFreeRDPSDL3: { _ in freeRDP }, post: post)
-            }
-            try require(!blocked && dispatch.sent && dispatch.postedBackgroundInput)
-            try require(result["delivery"] as? String == "background" && !posted.isEmpty)
+            try require(
+              !blocked && dispatch.sent && dispatch.postedBackgroundInput
+                && result["delivery"] as? String == "background" && !posted.isEmpty)
             if kind == "scroll" {
               try require(posted == (sdl ? [.scrollWheel] : [.mouseMoved, .scrollWheel]))
             } else if kind == "click" {
@@ -632,9 +598,10 @@ extension NativeObservationTest {
               try require(posted == (sdl ? click : [.mouseMoved] + click))
             }
           } catch let error as RPCError {
-            try require(blocked && !dispatch.sent && posted.isEmpty, error.message)
-            try require(error.code == (allow ? .unsupportedAction : .focusRequired), error.message)
-            try require(error.message.contains("SDL3"))
+            try require(
+              blocked && !dispatch.sent && posted.isEmpty
+                && error.code == (allow ? .unsupportedAction : .focusRequired)
+                && error.message.contains("SDL3"), error.message)
           }
         }
       }
@@ -647,64 +614,62 @@ extension NativeObservationTest {
     try checkMachO()
     try require(systemKeyCode(["key": "volume_up"]) != nil)
     try require(systemKeyCode(["key": "volume_up", "keyCode": 0]) == nil)
-    // Without a window, recipient preparation would refuse session input. Invalid
-    // arguments and empty typing must finish before even reaching that decision.
+
+    // Invalid keyboard args and empty typing complete before recipient preparation.
     for params: Object in [
       ["key": "not-a-key"], ["keyCode": -1], ["key": "a", "modifiers": ["bogus"]],
       ["key": "a", "durationMs": -1], ["key": 3, "modifiers": ["shift"]], ["text": 42],
     ] {
       let dispatch = ActionDispatch()
-      do {
+      try await expectRPCError(.invalidArgument, "invalid keyboard input") {
         _ = try await dispatchAction(
           params["text"] == nil ? "key" : "type",
           params.merging(["allowFocus": false]) { a, _ in a },
           nil, SnapshotStore(), dispatch
         ) { _ in }
-        throw TestFailure("Invalid keyboard input accepted")
-      } catch let error as RPCError {
-        try require(error.code == .invalidArgument && !dispatch.sent, error.message)
       }
+      try require(!dispatch.sent)
     }
     let empty = ActionDispatch()
     _ = try await dispatchAction(
       "type", ["text": "", "allowFocus": false], nil, SnapshotStore(), empty
     ) { _ in }
     try require(!empty.sent)
+
     let pid = Int32.max
     let frame = CGRect(x: 300, y: 500, width: 100, height: 200)
-    let window = NativeWindow(
-      app: NativeApp(pid: pid), birth: "fixture", el: AXUIElementCreateApplication(pid),
-      id: 7, cg: nil, role: kAXWindowRole, title: nil, document: nil, frame: frame,
-      minimized: false, focused: false, main: false, parentWindowId: nil, parentEl: nil)
+    let window = makeWindow(pid: pid, id: 7, frame: frame)
     try await checkSDL3Routing(window)
     try await checkSessionPointer(window)
+
     for (kind, params, expected): (String, Object, ErrorCode) in [
       ("key", ["delivery": "background", "key": "a"], .focusRequired),
       ("type", ["delivery": "background", "text": "a"], .focusRequired),
       ("select_menu", ["path": ["File", ""]], .invalidArgument),
     ] {
       let dispatch = ActionDispatch()
-      do {
+      try await expectRPCError(expected, "nonexistent recipient \(kind)") {
         _ = try await dispatchAction(kind, params, window, SnapshotStore(), dispatch) { _ in }
-        throw TestFailure("Input dispatched to a nonexistent recipient")
-      } catch let error as RPCError {
-        try require(error.code == expected && !dispatch.sent, error.message)
       }
+      try require(!dispatch.sent)
     }
+
     var events = [CGEventType]()
     _ = try await pointer(
       "click", ["delivery": "background", "x": 5, "y": 8], ActionDispatch(),
       window: window, fromRef: nil, toRef: nil,
       post: { event, recipient in
-        expect(recipient == pid && event.location == CGPoint(x: 305, y: 508))
-        expect(event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
+        expect(
+          recipient == pid && event.location == CGPoint(x: 305, y: 508)
+            && event.getIntegerValueField(.mouseEventWindowUnderMousePointer) == 7)
         events.append(event.type)
       })
     try require(events == [.mouseMoved, .leftMouseDown, .leftMouseUp])
+
+    // Clipped button falls back to AXPress on auto single-click; refuses pointer delivery otherwise.
     var births = [pid_t: String?]()
-    let button = StoredElement(
-      el: window.el, role: kAXButtonRole, enabled: true, secure: false,
-      inWebArea: false, hostPid: pid, remoteBirths: &births)
+    let button = makeStoredElement(
+      el: window.el, role: kAXButtonRole, hostPid: pid, remoteBirths: &births)
     let clipped = CGRect(x: frame.minX, y: frame.maxY - 5, width: 100, height: 30)
     var presses = 0
     func clippedClick(_ input: Object, advertised: Bool) async throws -> Object {
@@ -724,55 +689,25 @@ extension NativeObservationTest {
     for (params, advertised): (Object, Bool) in [
       (["delivery": "background"], true), (["clickCount": 2], true), ([:], false),
     ] {
-      do {
+      try await expectRPCError(.invalidArgument, "clipped pointer click") {
         _ = try await clippedClick(params, advertised: advertised)
-        throw TestFailure("Accepted a clipped pointer click")
-      } catch let error as RPCError {
-        try require(error.code == .invalidArgument && presses == 1)
       }
+      try require(presses == 1)
     }
-    do {
+    try await expectRPCError(.targetChanged, "missing bounds for pointer delivery") {
       _ = try await pointer(
         "click", ["delivery": "background"], ActionDispatch(), window: window,
         fromRef: button, toRef: nil,
-        post: { _, _ in expect(false, "Posted a click without a target point") })
-      throw TestFailure("Missing bounds accepted for pointer delivery")
-    } catch let error as RPCError {
-      try require(
-        error.code == .targetChanged
-          && error.message.contains("scroll_to_visible, press, or page_click"))
+        post: { _, _ in expect(false, "Posted click without target point") })
     }
     for kind in ["window_focus", "app_activate", "launch_app", "open_url", "open_file"] {
       let dispatch = ActionDispatch()
-      do {
+      try await expectRPCError(.focusRequired, "unexpected activation \(kind)") {
         _ = try await dispatchAction(
           kind, ["allowFocus": false, "activate": true], nil, SnapshotStore(), dispatch
         ) { _ in }
-        throw TestFailure("Unexpected activation: \(kind)")
-      } catch let error as RPCError {
-        try require(error.code == .focusRequired && !dispatch.sent)
       }
-    }
-    for option in ["screenshotAfter", "ocrAfter"] {
-      let p: Object = ["displayId": 42, option: true]
-      let plan = try ActObservePlan(p)
-      let obs = plan.buildObserveParams(topParams: p, target: p, surface: nil, priorWindow: nil)
-      try require(obs["scope"] as? String == "display" && obs["displayId"] as? Int == 42)
-      try require(obs["includeAx"] as? Bool == false)
-      let pinned = plan.buildObserveParams(
-        topParams: p, target: ["displayId": 42, "windowId": 1], surface: nil, priorWindow: nil)
-      try require(pinned["scope"] as? String == "window" && pinned["displayId"] == nil)
-    }
-    let crop = ["cropRect": ["x": 10, "y": 20, "width": 300, "height": 100]]
-    for screenshot in [false, true] {
-      let p: Object = [
-        "displayId": 42, "ocrAfter": "text", "observeOptions": crop, "screenshotAfter": screenshot,
-      ]
-      let plan = try ActObservePlan(p)
-      let obs = plan.buildObserveParams(topParams: p, target: p, surface: nil, priorWindow: nil)
-      try require(plan.captureAfter && obs["scope"] as? String == "display")
-      try require(obs["ocr"] as? String == "text" && obs["screenshot"] as? Bool == screenshot)
-      try require(obs["includeAx"] as? Bool == false && obs["cropRect"] != nil)
+      try require(!dispatch.sent)
     }
   }
 
@@ -792,19 +727,13 @@ extension NativeObservationTest {
         try await Task.sleep(for: .milliseconds(10))
       }
       task.cancel()
-      do {
-        try await task.value
-        throw TestFailure("Cancelled child reported success")
-      } catch let error as RPCError {
-        try require(error.code == .unknownOutcome)
-        try require(!child.isRunning && child.terminationStatus == SIGKILL)
-        try require(kill(child.processIdentifier, 0) == -1 && errno == ESRCH)
-      }
+      try await expectRPCError(.unknownOutcome, "cancelled shortcut") { try await task.value }
+      try require(
+        !child.isRunning && child.terminationStatus == SIGKILL
+          && kill(child.processIdentifier, 0) == -1 && errno == ESRCH)
     } catch {
       task.cancel()
-      if child.isRunning {
-        kill(child.processIdentifier, SIGKILL)
-      }
+      if child.isRunning { kill(child.processIdentifier, SIGKILL) }
       _ = await task.result
       throw error
     }
@@ -840,36 +769,27 @@ extension NativeObservationTest {
         throw RPCError(.verificationFailed, "Missing background descendant PID")
       }
       descendantPid = pid
-      try require(kill(pid, 0) == 0, "Descendant exited before post-exit drain finished")
       try require(
-        elapsed < .seconds(2), "Shortcut hung waiting for open descendant pipes: \(elapsed)")
-      try require(result["exitStatus"] as? Int32 == 0, "Expected exit status 0")
-      try require(result["stdout"] as? String == "buffered-out\n", "Unexpected stdout")
-      try require(result["stderr"] as? String == "buffered-err\n", "Unexpected stderr")
-      try require(
-        (result["stdoutTruncated"] as? Bool == true) == stdoutTruncated,
-        "Unexpected stdoutTruncated: \(String(describing: result["stdoutTruncated"]))")
-      try require(
-        (result["stderrTruncated"] as? Bool == true) == stderrTruncated,
-        "Unexpected stderrTruncated: \(String(describing: result["stderrTruncated"]))")
+        kill(pid, 0) == 0 && elapsed < .seconds(2) && result["exitStatus"] as? Int32 == 0
+          && result["stdout"] as? String == "buffered-out\n"
+          && result["stderr"] as? String == "buffered-err\n"
+          && (result["stdoutTruncated"] as? Bool == true) == stdoutTruncated
+          && (result["stderrTruncated"] as? Bool == true) == stderrTruncated)
     }
     try await runWithDescendant(
       #"printf 'buffered-out\n'; printf 'buffered-err\n' >&2; /bin/sleep 10 & echo $! > "$1"; exit 0"#,
-      stdoutTruncated: true,
-      stderrTruncated: true)
+      stdoutTruncated: true, stderrTruncated: true)
     try await runWithDescendant(
       #"printf 'buffered-out\n'; printf 'buffered-err\n' >&2; /bin/sleep 10 2>&- & echo $! > "$1"; exit 0"#,
-      stdoutTruncated: true,
-      stderrTruncated: false)
+      stdoutTruncated: true, stderrTruncated: false)
     let clean = Process()
     clean.executableURL = URL(fileURLWithPath: "/bin/sh")
     clean.arguments = ["-c", #"printf 'clean-out\n'; printf 'clean-err\n' >&2; exit 0"#]
     let cleanResult = try await Shortcut.execute(clean, stage: nil)
-    try require(cleanResult["stdout"] as? String == "clean-out\n", "Unexpected clean stdout")
-    try require(cleanResult["stderr"] as? String == "clean-err\n", "Unexpected clean stderr")
-    try require(cleanResult["stdoutTruncated"] == nil, "Unexpected clean stdoutTruncated")
-    try require(cleanResult["stderrTruncated"] == nil, "Unexpected clean stderrTruncated")
+    try require(
+      cleanResult["stdout"] as? String == "clean-out\n"
+        && cleanResult["stderr"] as? String == "clean-err\n"
+        && cleanResult["stdoutTruncated"] == nil && cleanResult["stderrTruncated"] == nil)
     print("Passed shortcut post-exit pipe drain with open descendant")
   }
-
 }

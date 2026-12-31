@@ -3,10 +3,9 @@ import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
+  mkdtempDisposableSync,
   readFileSync,
   realpathSync,
-  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -205,182 +204,170 @@ function runNodeScript(scriptPath, args, cwd) {
 }
 
 nodeTest("packed tarball works in an external consumer with and without Durable", async (t) => {
-  const tempRoot = mkdtempSync(resolve(tmpdir(), "macuse-packed-consumer-"));
-  try {
-    const packDir = resolve(tempRoot, "pack");
-    const consumerDir = resolve(tempRoot, "consumer");
-    const consumerNodeModules = resolve(consumerDir, "node_modules");
-    const pkgDir = resolve(consumerNodeModules, "@fitchmultz", "macuse");
-    mkdirSync(packDir, { recursive: true });
-    mkdirSync(pkgDir, { recursive: true });
+  using tempRoot = mkdtempDisposableSync(resolve(tmpdir(), "macuse-packed-consumer-"));
+  const packDir = resolve(tempRoot.path, "pack");
+  const consumerDir = resolve(tempRoot.path, "consumer");
+  const consumerNodeModules = resolve(consumerDir, "node_modules");
+  const pkgDir = resolve(consumerNodeModules, "@fitchmultz", "macuse");
+  mkdirSync(packDir, { recursive: true });
+  mkdirSync(pkgDir, { recursive: true });
 
-    const tarballPath = packTarball(packDir);
-    const extractResult = spawnSync(
-      "tar",
-      ["-xzf", tarballPath, "--strip-components=1", "-C", pkgDir],
-      { encoding: "utf8" },
+  const tarballPath = packTarball(packDir);
+  const extractResult = spawnSync(
+    "tar",
+    ["-xzf", tarballPath, "--strip-components=1", "-C", pkgDir],
+    { encoding: "utf8" },
+  );
+  assert.equal(
+    extractResult.status,
+    0,
+    `tar extract failed (exit ${String(extractResult.status)}):\n${extractResult.stderr}`,
+  );
+
+  const unpackedPkg = readJsonObject(resolve(pkgDir, "package.json"));
+  const runtimeDeps = collectRuntimeDependencies(unpackedPkg);
+  for (const depName of [...runtimeDeps, "@types/node", "typescript"]) {
+    linkRepoPackage(consumerNodeModules, depName);
+  }
+
+  const peerDeps = unpackedPkg["peerDependencies"];
+  if (isObject(peerDeps)) {
+    for (const peerName of Object.keys(peerDeps)) {
+      assert.equal(
+        existsSync(resolve(consumerNodeModules, peerName)),
+        false,
+        `Optional peer "${peerName}" must not be installed in bare consumer`,
+      );
+    }
+  }
+
+  writeFileSync(
+    resolve(consumerDir, "package.json"),
+    `${JSON.stringify({ name: "macuse-packed-consumer", private: true, type: "module" }, null, 2)}\n`,
+  );
+  writeFileSync(
+    resolve(consumerDir, "tsconfig.json"),
+    `${JSON.stringify(
+      {
+        compilerOptions: {
+          target: "ES2025",
+          lib: ["ES2025", "ESNext.Disposable"],
+          module: "NodeNext",
+          moduleResolution: "NodeNext",
+          strict: true,
+          skipLibCheck: false,
+          exactOptionalPropertyTypes: true,
+          noPropertyAccessFromIndexSignature: true,
+          noEmit: true,
+          types: ["node"],
+        },
+        include: ["*.ts"],
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  writeFileSync(resolve(consumerDir, "consumer.ts"), CONSUMER_TS_SOURCE);
+  writeFileSync(resolve(consumerDir, "runtime-check.mjs"), RUNTIME_CHECK_SOURCE);
+
+  function checkConsumerTypes() {
+    const tscBin = resolve(consumerNodeModules, "typescript", "bin", "tsc");
+    const result = runNodeScript(
+      tscBin,
+      ["--noEmit", "-p", resolve(consumerDir, "tsconfig.json")],
+      consumerDir,
     );
     assert.equal(
-      extractResult.status,
+      result.status,
       0,
-      `tar extract failed (exit ${String(extractResult.status)}):\n${extractResult.stderr}`,
+      `Consumer tsc --noEmit failed:\n${result.stdout}${result.stderr}`,
     );
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr, "");
+  }
 
-    const unpackedPkg = readJsonObject(resolve(pkgDir, "package.json"));
-    const runtimeDeps = collectRuntimeDependencies(unpackedPkg);
-    for (const depName of [...runtimeDeps, "@types/node", "typescript"]) {
-      linkRepoPackage(consumerNodeModules, depName);
-    }
+  await t.test("typechecks without optional peers or DOM lib", checkConsumerTypes);
 
-    const peerDeps = unpackedPkg["peerDependencies"];
-    if (isObject(peerDeps)) {
-      for (const peerName of Object.keys(peerDeps)) {
-        assert.equal(
-          existsSync(resolve(consumerNodeModules, peerName)),
-          false,
-          `Optional peer "${peerName}" must not be installed in bare consumer`,
-        );
-      }
-    }
-
-    writeFileSync(
-      resolve(consumerDir, "package.json"),
-      `${JSON.stringify({ name: "macuse-packed-consumer", private: true, type: "module" }, null, 2)}\n`,
-    );
-    writeFileSync(
-      resolve(consumerDir, "tsconfig.json"),
-      `${JSON.stringify(
-        {
-          compilerOptions: {
-            target: "ES2025",
-            lib: ["ES2025", "ESNext.Disposable"],
-            module: "NodeNext",
-            moduleResolution: "NodeNext",
-            strict: true,
-            skipLibCheck: false,
-            exactOptionalPropertyTypes: true,
-            noPropertyAccessFromIndexSignature: true,
-            noEmit: true,
-            types: ["node"],
-          },
-          include: ["consumer.ts"],
-        },
-        null,
-        2,
-      )}\n`,
-    );
-    writeFileSync(resolve(consumerDir, "consumer.ts"), CONSUMER_TS_SOURCE);
-    writeFileSync(resolve(consumerDir, "runtime-check.mjs"), RUNTIME_CHECK_SOURCE);
-
-    function checkConsumerTypes() {
-      const tscBin = resolve(consumerNodeModules, "typescript", "bin", "tsc");
-      const result = runNodeScript(
-        tscBin,
-        ["--noEmit", "-p", resolve(consumerDir, "tsconfig.json")],
-        consumerDir,
-      );
-      assert.equal(
-        result.status,
-        0,
-        `Consumer tsc --noEmit failed:\n${result.stdout}${result.stderr}`,
-      );
-      assert.equal(result.stdout, "");
+  await t.test(
+    "imports all 9 @fitchmultz/macuse/durable exports at runtime from the unpacked tarball",
+    () => {
+      const result = runNodeScript(resolve(consumerDir, "runtime-check.mjs"), [], consumerDir);
+      assert.equal(result.status, 0, `Runtime import failed:\n${result.stderr}`);
       assert.equal(result.stderr, "");
-    }
 
-    await t.test("typechecks without optional peers or DOM lib", checkConsumerTypes);
+      const payload = /** @type {unknown} */ (JSON.parse(result.stdout));
+      assert.ok(isObject(payload), "Runtime check must emit a JSON object");
+      assert.equal(payload["emptyHostAccepted"], false);
 
-    await t.test(
-      "imports all 9 @fitchmultz/macuse/durable exports at runtime from the unpacked tarball",
-      () => {
-        const result = runNodeScript(resolve(consumerDir, "runtime-check.mjs"), [], consumerDir);
-        assert.equal(result.status, 0, `Runtime import failed:\n${result.stderr}`);
-        assert.equal(result.stderr, "");
+      const rawEntries = payload["entries"];
+      assert.ok(Array.isArray(rawEntries), "Runtime check entries must be an array");
+      const expectedEntries = Object.entries(EXPECTED_DURABLE_EXPORTS)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([name, spec]) => [name, spec.type, "value" in spec ? spec.value : null]);
+      assert.equal(expectedEntries.length, 9);
+      assert.deepEqual(rawEntries, expectedEntries);
+    },
+  );
 
-        const payload = /** @type {unknown} */ (JSON.parse(result.stdout));
-        assert.ok(isObject(payload), "Runtime check must emit a JSON object");
-        assert.equal(payload["emptyHostAccepted"], false);
-
-        const rawEntries = payload["entries"];
-        assert.ok(Array.isArray(rawEntries), "Runtime check entries must be an array");
-        const expectedEntries = Object.entries(EXPECTED_DURABLE_EXPORTS)
-          .sort(([left], [right]) => left.localeCompare(right))
-          .map(([name, spec]) => [name, spec.type, "value" in spec ? spec.value : null]);
-        assert.equal(expectedEntries.length, 9);
-        assert.deepEqual(rawEntries, expectedEntries);
-      },
-    );
-
-    await t.test(
-      "runs shipped CLI bins from the unpacked tarball with exit code 0 and clean stdout/stderr",
-      () => {
-        const macuseHelp = runNodeScript(
-          resolve(pkgDir, "tools/macuse.mjs"),
-          ["--help"],
-          consumerDir,
-        );
-        assert.equal(macuseHelp.status, 0, macuseHelp.stderr);
-        assert.equal(macuseHelp.stderr, "");
-        assert.match(macuseHelp.stdout, /\bUsage:/u);
-
-        const configResult = runNodeScript(
-          resolve(pkgDir, "tools/macuse-config.mjs"),
+  await t.test(
+    "runs shipped CLI bins from the unpacked tarball with exit code 0 and clean stdout/stderr",
+    () => {
+      const bins = unpackedPkg["bin"];
+      assert.ok(isObject(bins), "Unpacked package.json must declare bin");
+      /** @type {Array<[string, readonly string[], (stdout: string) => void]>} */
+      const checks = [
+        ["macuse", ["--help"], (stdout) => assert.match(stdout, /\bUsage:/u)],
+        [
+          "macuse-config",
           ["generic"],
-          consumerDir,
-        );
-        assert.equal(configResult.status, 0, configResult.stderr);
-        assert.equal(configResult.stderr, "");
-        const configJson = /** @type {unknown} */ (JSON.parse(configResult.stdout));
-        assert.ok(isObject(configJson), "macuse-config generic must output a JSON object");
-        const servers = configJson["mcpServers"];
-        assert.ok(isObject(servers), "macuse-config output must include mcpServers");
-        const macuseServer = servers["macuse"];
-        assert.ok(isObject(macuseServer), "macuse-config output must include mcpServers.macuse");
-        assert.equal(macuseServer["command"], process.execPath);
-        const serverArgs = macuseServer["args"];
-        assert.ok(Array.isArray(serverArgs) && typeof serverArgs[0] === "string");
-        assert.equal(
-          realpathSync(serverArgs[0]),
-          realpathSync(resolve(pkgDir, "tools/macuse-mcp.mjs")),
-        );
+          (stdout) => {
+            const configJson = /** @type {unknown} */ (JSON.parse(stdout));
+            assert.ok(
+              isObject(configJson) &&
+                isObject(configJson["mcpServers"]) &&
+                isObject(configJson["mcpServers"]["macuse"]),
+            );
+            const server = configJson["mcpServers"]["macuse"];
+            assert.equal(server["command"], process.execPath);
+            assert.ok(Array.isArray(server["args"]) && typeof server["args"][0] === "string");
+            assert.equal(
+              realpathSync(server["args"][0]),
+              realpathSync(resolve(pkgDir, "tools/macuse-mcp.mjs")),
+            );
+          },
+        ],
+        ["macuse-doctor", ["--help"], (stdout) => assert.match(stdout, /\bUsage:/u)],
+        ["macuse-mcp", ["--help"], (stdout) => assert.equal(stdout, "")],
+      ];
+      assert.deepEqual(
+        Object.keys(bins).sort((left, right) => left.localeCompare(right)),
+        checks.map(([name]) => name).sort((left, right) => left.localeCompare(right)),
+      );
+      for (const [name, args, verify] of checks) {
+        const relPath = bins[name];
+        assert.ok(typeof relPath === "string", `bin.${name} must be a string path`);
+        const result = runNodeScript(resolve(pkgDir, relPath), args, consumerDir);
+        assert.equal(result.status, 0, `${name} failed:\n${result.stderr}`);
+        assert.equal(result.stderr, "", `${name} wrote unexpected stderr`);
+        verify(result.stdout);
+      }
+    },
+  );
 
-        const doctorHelp = runNodeScript(
-          resolve(pkgDir, "tools/macuse-doctor.mjs"),
-          ["--help"],
-          consumerDir,
-        );
-        assert.equal(doctorHelp.status, 0, doctorHelp.stderr);
-        assert.equal(doctorHelp.stderr, "");
-        assert.match(doctorHelp.stdout, /\bUsage:/u);
-
-        const mcpHelp = runNodeScript(
-          resolve(pkgDir, "tools/macuse-mcp.mjs"),
-          ["--help"],
-          consumerDir,
-        );
-        assert.equal(mcpHelp.status, 0, mcpHelp.stderr);
-        assert.equal(mcpHelp.stderr, "");
-        assert.equal(mcpHelp.stdout, "");
-      },
-    );
-
-    await t.test("binds the packed extension to the installed Durable peer", () => {
-      linkRepoPackage(consumerNodeModules, "@earendil-works/pi-durable");
-      // Exercise the public loader, which resolves the optional SDK at runtime.
-      const consumer = resolve(consumerDir, "consumer.ts");
-      writeFileSync(
-        consumer,
-        `import { loadMacuseDurableExtension } from "@fitchmultz/macuse/durable";
+  await t.test("binds the packed extension to the installed Durable peer", () => {
+    linkRepoPackage(consumerNodeModules, "@earendil-works/pi-durable");
+    // Exercise the public loader, which resolves the optional SDK at runtime.
+    const loader = resolve(consumerDir, "consumer-durable.ts");
+    writeFileSync(
+      loader,
+      `import { loadMacuseDurableExtension } from "@fitchmultz/macuse/durable";
 const extension = await loadMacuseDurableExtension({ platform: "darwin", arch: "arm64" });
 process.stdout.write(JSON.stringify({ name: extension.name, tools: extension.tools.length }));
 `,
-      );
-      checkConsumerTypes();
-      const result = runNodeScript(consumer, [], consumerDir);
-      assert.equal(result.status, 0, result.stderr);
-      assert.deepEqual(JSON.parse(result.stdout), { name: "fitchmultz.macuse", tools: 8 });
-    });
-  } finally {
-    rmSync(tempRoot, { recursive: true, force: true });
-  }
+    );
+    checkConsumerTypes();
+    const result = runNodeScript(loader, [], consumerDir);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), { name: "fitchmultz.macuse", tools: 8 });
+  });
 });

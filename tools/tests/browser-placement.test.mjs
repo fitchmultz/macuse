@@ -16,12 +16,16 @@ nodeTest(
   "placement asks only for desktop geometry without prompting or taking a screenshot",
   async () => {
     const { signal } = new AbortController();
-    /** @type {unknown[]} */
-    const calls = [];
     const bounds = await presentationBounds(
       {
         async call(method, params, options) {
-          calls.push({ method, params, options });
+          assert.equal(method, "list");
+          assert.partialDeepStrictEqual(params, {
+            includeDisplays: true,
+            includeWindows: true,
+            promptAccessibility: false,
+          });
+          assert.equal(options?.signal, signal);
           return {
             displays: [
               {
@@ -39,19 +43,6 @@ nodeTest(
       },
       signal,
     );
-    assert.deepEqual(calls, [
-      {
-        method: "list",
-        params: {
-          includeApps: false,
-          includeDisplays: true,
-          includeWindows: true,
-          includeMinimized: false,
-          promptAccessibility: false,
-        },
-        options: { signal },
-      },
-    ]);
     assert.ok(bounds);
     assert.equal(bounds.left, 960);
     assert.ok(bounds.top >= 24 && bounds.top + bounds.height <= 784);

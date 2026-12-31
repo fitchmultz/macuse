@@ -71,6 +71,6 @@ Follow the [Agentic Engineering Baseline](https://fitchhub.com/standards/agent-b
 ### Offline tests and live capture
 
 - Offline tests must use uniquely named pasteboards instead of `NSPasteboard.general`. Never open real apps, URLs or personal shortcuts in offline tests.
-- Run `MACUSE_TEST_RECORDING_LIVE=1 node --test tools/tests/recorder-live.test.mjs` only with explicit authorization.
+- Run `MACUSE_TEST_RECORDING_LIVE=1 node --test tools/tests/recorder-live.mjs` only with explicit authorization.
 - `npm run validate:live-fixture` skips screenshots and OCR by default. Use `-- --with-capture` only on a dedicated test desktop with one stable, signed development installation. Replace builds in place one at a time. For process isolation, set `MACUSE_ISOLATED_HELPER=1` instead of changing `MACUSE_HELPER_DIR`.
 - Never test live capture on an active desktop or from temporary, versioned, per-run or per-worktree helper paths. macOS can show a separate private window picker alert for each path even with Screen Recording granted and `MACUSE_NO_PERMISSION_PROMPT=1`.

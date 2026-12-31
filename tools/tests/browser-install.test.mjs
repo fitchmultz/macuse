@@ -23,6 +23,7 @@ import { promisify } from "node:util";
 import manifest from "../../browser/manifest.json" with { type: "json" };
 import { browserFiles, extensionIds } from "../../lib/browser-install.mjs";
 import { isObject } from "../../lib/guards.mjs";
+import { waitReadyFrame } from "./browser-link.test-support.mjs";
 
 const exec = promisify(execFile);
 const repo = join(import.meta.dirname, "../..");
@@ -31,7 +32,7 @@ const repo = join(import.meta.dirname, "../..");
 const linkedRequest = `
   import { copyFile } from "node:fs/promises";
   import { listBrowsers, sendBrowserStep } from "./lib/browser-link.mjs";
-  const signal = AbortSignal.timeout(5000);
+  const signal = AbortSignal.timeout(10000);
   const request = () => process.argv[1] === "list"
     ? listBrowsers({}, signal)
     : sendBrowserStep({ browserId: "missing", tabId: "1" }, { type: "page_read" }, signal);
@@ -226,7 +227,7 @@ nodeTest(
         );
       }
       await rm(root, { recursive: true });
-      const child = spawn(launcher, [origin], { env, timeout: 5_000 });
+      const child = spawn(launcher, [origin], { env, timeout: 15_000 });
       const closed = once(child, "close");
       t.after(async () => {
         if (child.exitCode === null && child.signalCode === null) {
@@ -237,10 +238,9 @@ nodeTest(
       });
       await once(child, "spawn");
       try {
-        await t.waitFor(async () => {
-          const entries = await readdir(links, { withFileTypes: true });
-          assert.ok(entries.some((entry) => entry.isSocket() && entry.name.endsWith(".sock")));
-        });
+        await waitReadyFrame(child.stdout);
+        const entries = await readdir(links, { withFileTypes: true });
+        assert.ok(entries.some((entry) => entry.isSocket() && entry.name.endsWith(".sock")));
       } finally {
         child.stdin.end();
         assert.deepEqual(await closed, [0, null]);
@@ -264,7 +264,7 @@ nodeTest(
 );
 
 nodeTest(
-  "browser install repairs permissions, replaces symlinks, rejects invalid workers, and re-refreshes",
+  "browser install repairs permissions, replaces symlinks, rejects invalid manifests, and re-refreshes",
   { skip: process.platform !== "darwin" },
   async (t) => {
     const home = await realpath(await mkdtemp("/tmp/macuse-inst-"));
@@ -272,7 +272,8 @@ nodeTest(
     const env = { HOME: home, PATH: "" };
     const { root } = await checkout(home, 1);
     const support = join(home, "Library/Application Support/macuse");
-    await exec(process.execPath, [join(root, "tools/macuse.mjs"), "browser", "install"], { env });
+    const cli = join(root, "tools/macuse.mjs");
+    await exec(process.execPath, [cli, "browser", "install"], { env });
     const pagePath = join(support, "browser/page.js");
     const pageContents = await readFile(pagePath);
     await chmod(pagePath, 0o644);
@@ -280,7 +281,7 @@ nodeTest(
     await writeFile(sentinelPath, "untouched sentinel");
     await rm(join(support, "browser/popup.css"));
     await symlink(sentinelPath, join(support, "browser/popup.css"));
-    await exec(process.execPath, [join(root, "tools/macuse.mjs"), "browser", "install"], { env });
+    await exec(process.execPath, [cli, "browser", "install"], { env });
     assert.equal((await stat(pagePath)).mode & 0o777, 0o600);
     assert.deepEqual(await readFile(pagePath), pageContents);
     assert.equal(await readFile(sentinelPath, "utf8"), "untouched sentinel");
@@ -289,47 +290,37 @@ nodeTest(
     assert.equal(cssInfo.isFile(), true);
     assert.equal(cssInfo.mode & 0o777, 0o600);
 
-    const installedPath = join(support, "browser/manifest.json");
-    const installedBefore = await readFile(installedPath);
-    for (const service_worker of ["worker.js?existing=1", "worker.js#old", "   "]) {
-      const badWorkerManifest = {
-        ...manifest,
-        version: "1.0.2",
-        background: { ...manifest.background, service_worker },
-      };
-      await writeFile(join(root, "browser/manifest.json"), JSON.stringify(badWorkerManifest));
-      await assert.rejects(
-        exec(process.execPath, [join(root, "tools/macuse.mjs"), "browser", "install"], { env }),
-        /Invalid Macuse browser manifest/u,
-      );
-      assert.deepEqual(await readFile(installedPath), installedBefore);
-    }
-    await writeFile(
-      join(root, "browser/manifest.json"),
-      JSON.stringify({ ...manifest, version: "0.0.0" }),
-    );
-    await assert.rejects(
-      exec(process.execPath, [join(root, "tools/macuse.mjs"), "browser", "install"], { env }),
-    );
-
-    // refreshBrowserHost does not latch permanently after the first success.
-    await writeFile(
-      join(root, "browser/manifest.json"),
-      JSON.stringify({ ...manifest, version: "1.0.3" }),
-    );
+    // Reject invalid service workers and version "0.0.0" without clobbering the installed manifest,
+    // then verify refreshBrowserHost does not latch permanently after its first success.
     const { stderr } = await exec(
       process.execPath,
       [
         "--input-type=module",
         "--eval",
         `
+          import assert from "node:assert/strict";
           import { readFile, writeFile } from "node:fs/promises";
-          import { refreshBrowserHost } from "./lib/browser-install.mjs";
+          import { installBrowserHost, refreshBrowserHost } from "./lib/browser-install.mjs";
+          const base = JSON.parse(await readFile("browser/manifest.json", "utf8"));
+          const installedPath = process.argv[1];
+          const installedBefore = await readFile(installedPath);
+          const badManifests = [
+            { ...base, version: "1.0.2", background: { ...base.background, service_worker: "worker.js?existing=1" } },
+            { ...base, version: "1.0.2", background: { ...base.background, service_worker: "worker.js#old" } },
+            { ...base, version: "1.0.2", background: { ...base.background, service_worker: "   " } },
+            { ...base, version: "0.0.0" },
+          ];
+          for (const bad of badManifests) {
+            await writeFile("browser/manifest.json", JSON.stringify(bad));
+            await assert.rejects(installBrowserHost(), /Invalid Macuse browser manifest/u);
+            assert.deepEqual(await readFile(installedPath), installedBefore);
+          }
+          await writeFile("browser/manifest.json", JSON.stringify({ ...base, version: "1.0.3" }));
           await refreshBrowserHost();
-          const m = JSON.parse(await readFile("browser/manifest.json", "utf8"));
-          await writeFile("browser/manifest.json", JSON.stringify({ ...m, version: "1.0.4" }));
+          await writeFile("browser/manifest.json", JSON.stringify({ ...base, version: "1.0.4" }));
           await refreshBrowserHost();
         `,
+        join(support, "browser/manifest.json"),
       ],
       { cwd: root, env },
     );

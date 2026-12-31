@@ -24,7 +24,7 @@ import { isRecord, pick } from "./pi-test-values.test-support.mjs";
  *   },
  *   getActiveTools: () => string[],
  *   getAllTools: () => { name: string, reachesTools?: unknown, deactivated?: true }[],
- *   getSettings: () => unknown,
+ *   getSettings?: () => unknown,
  *   setActiveTools: (names: string[]) => void,
  * }} PiApiMock
  */
@@ -45,7 +45,7 @@ if (!isRecord(extensionModule) || !isExtensionFactory(extensionModule["default"]
   assert.fail("macuse extension default export missing");
 }
 
-export const extension = extensionModule["default"];
+const extension = extensionModule["default"];
 
 /** macuse registers its Pi surface only on macOS; the macOS CI job runs these. */
 export const mac = { skip: process.platform !== "darwin" };
@@ -53,8 +53,9 @@ export const mac = { skip: process.platform !== "darwin" };
 /**
  * @param {ReturnType<PiApiMock["getAllTools"]>} [availableTools]
  * @param {unknown} [settings]
+ * @param {string} [hostId]
  */
-export function extensionFixture(availableTools = [], settings) {
+export function extensionFixture(availableTools = [], settings, hostId = "macuse-test") {
   /** @type {{ type: "custom"; customType: string; data: unknown }[]} */
   const entries = [];
   /** @type {string[]} */
@@ -107,13 +108,32 @@ export function extensionFixture(availableTools = [], settings) {
     events,
     getActiveTools: () => active,
     getAllTools: () => availableTools,
-    getSettings: () => settings,
+    ...(settings === undefined ? {} : { getSettings: () => settings }),
     setActiveTools(names) {
       active = names;
     },
   };
-  extension(pi);
+  const previousHost = process.env["MACUSE_HOST_ID"];
+  process.env["MACUSE_HOST_ID"] = hostId;
+  try {
+    extension(pi);
+  } finally {
+    if (previousHost === undefined) {
+      delete process.env["MACUSE_HOST_ID"];
+    } else {
+      process.env["MACUSE_HOST_ID"] = previousHost;
+    }
+  }
   return { tools, handlers, commands, events, entries, getActiveTools: pi.getActiveTools };
+}
+
+/** @param {import("node:test").TestContext} t @param {string} [hostId] */
+export function runtimeFixture(t, hostId) {
+  const fixture = extensionFixture([], undefined, hostId);
+  t.after(async () => {
+    await fixture.handlers.get("session_shutdown")?.();
+  });
+  return fixture;
 }
 
 /**
