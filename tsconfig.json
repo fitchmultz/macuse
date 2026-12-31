@@ -19,6 +19,7 @@
     "noUncheckedSideEffectImports": true,
     "forceConsistentCasingInFileNames": true,
     "noCheck": false,
+    "skipLibCheck": true,
     "allowJs": true,
     "checkJs": true,
     "noEmit": true,

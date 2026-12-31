@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempDisposableSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,31 +12,50 @@ const deploymentTarget = targetFlagIndex === -1 ? undefined : helperSwiftArgs[ta
 if (deploymentTarget === undefined || deploymentTarget === "") {
   throw new Error("helperSwiftArgs is missing a -target deployment triple.");
 }
+const targetFlags = ["-target", deploymentTarget];
 const warningFlags = objcBridgeFlags.filter((flag) => flag !== "-Xcc");
 if (warningFlags.length === 0) {
   throw new Error("objcBridgeFlags must declare clang warning flags.");
 }
-const baseFlags = [
-  "-x",
-  "objective-c",
-  "-target",
-  deploymentTarget,
-  "-fobjc-arc",
-  ...warningFlags,
-  "-Wconversion",
-  "-Wsign-conversion",
-  "-Wundef",
-  "-Wpedantic",
-];
+// This translation unit catches AppKit exceptions before they can reach Swift.
+const baseFlags = [...targetFlags, "-fobjc-arc", "-fobjc-exceptions", ...warningFlags];
 const sanitizers = "address,undefined,float-divide-by-zero";
 
 const probeSource = `#import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <dispatch/dispatch.h>
+#include <stdio.h>
 #import "ApplicationName.h"
+
+@interface ThrowingWorkspace : NSWorkspace
+@property(nonatomic) BOOL didThrow;
+@property(nonatomic, weak, nullable) NSObject *pendingRelease;
+@end
+
+@implementation ThrowingWorkspace
+- (NSString * _Nullable)fullPathForApplication:(NSString * _Nonnull)name {
+  // Leave a release in the bridge's autorelease pool before the vendor call throws.
+  NSObject * __autoreleasing token = [NSObject new];
+  self.pendingRelease = token;
+  self.didThrow = YES;
+  @throw [NSException exceptionWithName:NSGenericException reason:name userInfo:nil];
+}
+@end
 
 int main(void) {
   @autoreleasepool {
+    ThrowingWorkspace *throwingWorkspace = [ThrowingWorkspace new];
+    NSString *thrown = MacuseApplicationPath(throwingWorkspace, @"Throw from workspace");
+    if (!throwingWorkspace.didThrow || thrown != nil) {
+      fputs("vendor exception did not become nil\\n", stderr);
+      return 1;
+    }
+    // The caller's pool is still active, so it cannot mask a missing bridge pool.
+    if (throwingWorkspace.pendingRelease != nil) {
+      fputs("bridge did not drain its autorelease pool after the vendor exception\\n", stderr);
+      return 4;
+    }
+
     NSWorkspace *workspace = [NSWorkspace sharedWorkspace];
     NSString *finder = MacuseApplicationPath(workspace, @"Finder");
     NSString *missing = MacuseApplicationPath(workspace, @"com.fitchmultz.macuse.nonexistent.probe");
@@ -144,22 +163,10 @@ function runBinary(label, binary, cwd, env) {
 /** @param {string} nativeDir @param {string} dir */
 function checkNegativeControl(nativeDir, dir) {
   const source = join(dir, "negative.m");
-  const output = join(dir, "negative");
   writeFileSync(source, negativeSource);
   const result = spawnSync(
     "/usr/bin/xcrun",
-    [
-      "clang",
-      ...baseFlags,
-      `-I${nativeDir}`,
-      "-framework",
-      "AppKit",
-      "-framework",
-      "Foundation",
-      source,
-      "-o",
-      output,
-    ],
+    ["clang", ...baseFlags, `-I${nativeDir}`, "-c", source, "-o", join(dir, "negative.o")],
     { cwd: dir, encoding: "utf8", timeout: 60_000 },
   );
   if (
@@ -181,86 +188,79 @@ export function runObjcBridgeCheck(nativeDir = defaultNativeDir) {
     throw new Error("check-objc-bridge requires Apple Silicon macOS (darwin/arm64).");
   }
   const includeDir = resolve(nativeDir);
-  const dir = mkdtempSync(join(tmpdir(), "macuse-objc-bridge-"));
-  try {
-    const probe = join(dir, "probe.m");
-    writeFileSync(probe, probeSource);
-    const frameworks = ["-framework", "AppKit", "-framework", "Foundation"];
+  using temp = mkdtempDisposableSync(join(tmpdir(), "macuse-objc-bridge-"));
+  const dir = temp.path;
+  const probe = join(dir, "probe.m");
+  writeFileSync(probe, probeSource);
+  const frameworks = ["-framework", "AppKit", "-framework", "Foundation"];
+  const compileFlags = [...baseFlags, `-I${includeDir}`];
 
-    const releaseBin = join(dir, "probe-release");
-    runClang(
-      "release compile",
-      [...baseFlags, "-O2", `-I${includeDir}`, ...frameworks, probe, "-o", releaseBin],
-      dir,
-    );
-    runBinary("release", releaseBin, dir, process.env);
+  const releaseObject = join(dir, "probe-release.o");
+  const releaseBin = join(dir, "probe-release");
+  runClang("release compile", [...compileFlags, "-O2", "-c", probe, "-o", releaseObject], dir);
+  runClang("release link", [...targetFlags, releaseObject, ...frameworks, "-o", releaseBin], dir);
+  runBinary("release", releaseBin, dir, process.env);
 
-    runClang(
-      "static analyzer",
-      [
-        "--analyze",
-        "-Xanalyzer",
-        "-analyzer-output=text",
-        "-Xanalyzer",
-        "-analyzer-werror",
-        ...baseFlags,
-        `-I${includeDir}`,
-        probe,
-        "-o",
-        "/dev/null",
-      ],
-      dir,
-    );
+  runClang(
+    "static analyzer",
+    [
+      "--analyze",
+      "-Xanalyzer",
+      "-analyzer-output=text",
+      "-Xanalyzer",
+      "-analyzer-werror",
+      ...compileFlags,
+      probe,
+      "-o",
+      "/dev/null",
+    ],
+    dir,
+  );
 
-    const asanBin = join(dir, "probe-asan");
-    runClang(
-      `${sanitizers} sanitizer compile`,
-      [
-        ...baseFlags,
-        "-O1",
-        "-g",
-        `-fsanitize=${sanitizers}`,
-        "-fno-sanitize-recover=all",
-        `-I${includeDir}`,
-        ...frameworks,
-        probe,
-        "-o",
-        asanBin,
-      ],
-      dir,
-    );
-    runBinary(`${sanitizers} sanitizer`, asanBin, dir, {
-      ...process.env,
-      ASAN_OPTIONS: "halt_on_error=1:detect_leaks=0",
-      UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1",
-    });
+  const asanBin = join(dir, "probe-asan");
+  runClang(
+    `${sanitizers} sanitizer compile`,
+    [
+      ...compileFlags,
+      "-O1",
+      "-g",
+      `-fsanitize=${sanitizers}`,
+      "-fno-sanitize-recover=all",
+      ...frameworks,
+      probe,
+      "-o",
+      asanBin,
+    ],
+    dir,
+  );
+  runBinary(`${sanitizers} sanitizer`, asanBin, dir, {
+    ...process.env,
+    ASAN_OPTIONS: "halt_on_error=1",
+    UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1",
+  });
 
-    const tsanBin = join(dir, "probe-tsan");
-    runClang(
-      "TSan compile",
-      [
-        ...baseFlags,
-        "-O1",
-        "-g",
-        "-fsanitize=thread",
-        "-fno-sanitize-recover=all",
-        `-I${includeDir}`,
-        ...frameworks,
-        probe,
-        "-o",
-        tsanBin,
-      ],
-      dir,
-    );
-    runBinary("TSan", tsanBin, dir, {
-      ...process.env,
-      TSAN_OPTIONS: "halt_on_error=1",
-    });
+  const tsanBin = join(dir, "probe-tsan");
+  runClang(
+    "TSan compile",
+    [
+      ...compileFlags,
+      "-O1",
+      "-g",
+      "-fsanitize=thread",
+      "-fno-sanitize-recover=all",
+      ...frameworks,
+      probe,
+      "-o",
+      tsanBin,
+    ],
+    dir,
+  );
+  runBinary("TSan", tsanBin, dir, {
+    ...process.env,
+    TSAN_OPTIONS: "halt_on_error=1",
+  });
 
-    checkNegativeControl(includeDir, dir);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  checkNegativeControl(includeDir, dir);
 }
 
 if (import.meta.main) {

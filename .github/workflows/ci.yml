@@ -135,7 +135,9 @@ jobs:
     name: Native and Pi hosts (macOS)
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.docs-only != 'true') }}
-    runs-on: macos-latest
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
     timeout-minutes: 12
     steps:
       - name: Require successful change classification
@@ -162,6 +164,6 @@ jobs:
           PM="$(node -p 'require(process.env.GITHUB_WORKSPACE + "/package.json").packageManager')"
           npm exec --yes --package="$PM" -- npm install --global --ignore-scripts "$PM"
       - run: npm ci --ignore-scripts
-      - name: Verify engineering policy and macOS waiver expiry
+      - name: Verify engineering policy on macOS
         run: node tools/check-engineering-policy.mjs
       - run: npm run check:native

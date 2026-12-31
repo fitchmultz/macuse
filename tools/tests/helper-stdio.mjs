@@ -1,17 +1,15 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
-import { promisify } from "node:util";
 import { isObject } from "../../lib/guards.mjs";
-import { swiftTestArgs } from "../../lib/helper-build.mjs";
+import { compileSwift, swiftTestArgs } from "../../lib/helper-build.mjs";
 import { MAX_RPC_FRAME_BYTES } from "../../lib/native-client.mjs";
 
-const exec = promisify(execFile);
 const ONE_MIB_CHUNK = Buffer.alloc(1024 * 1024, 0x61);
 const SIXTY_FOUR_KIB_CHUNK = Buffer.alloc(64 * 1024, 0x61);
 
@@ -331,9 +329,9 @@ async function compileFlockHelper(dir) {
       "",
     ].join("\n"),
   );
-  await exec("xcrun", [...swiftTestArgs({ optimize: true }), source, "-o", binary], {
-    timeout: 60_000,
-    killSignal: "SIGKILL",
+  await compileSwift([...swiftTestArgs({ optimize: true }), source, "-o", binary], {
+    timeoutMs: 60_000,
+    label: "Compile flock test helper",
   });
   return binary;
 }

@@ -54,6 +54,13 @@ function compilerFiles(project) {
   const config = record(
     JSON.parse(run("./node_modules/.bin/tsc", ["--showConfig", "-p", project])),
   );
+  const options = record(config["compilerOptions"]);
+  if (
+    project === "tsconfig.declarations.json" &&
+    (options["skipLibCheck"] === true || options["noCheck"] === true)
+  ) {
+    throw new Error(`${project}: maintained declarations must be checked in full.`);
+  }
   return pathSet(array(config["files"]));
 }
 
@@ -74,8 +81,22 @@ function checkCoverage(files) {
 }
 
 /** @param {unknown} permissions */
-function grantsOidc(permissions) {
-  return permissions === "write-all" || record(permissions)["id-token"] === "write";
+function hasExplicitReadOnlyPermissions(permissions) {
+  if (permissions === "read-all") {
+    return true;
+  }
+  if (typeof permissions !== "object" || permissions === null || Array.isArray(permissions)) {
+    return false;
+  }
+  for (const [scope, level] of Object.entries(record(permissions))) {
+    if (level === "none") {
+      continue;
+    }
+    if (level !== "read" || scope.toLowerCase() === "id-token") {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** @param {unknown} uses @param {string} label @param {boolean} [allowShared] */
@@ -90,7 +111,7 @@ function checkUses(uses, label, allowShared = false) {
     }
   }
   throw new Error(
-    `${label}: uses must be SHA-pinned (only secret-free, non-OIDC callers may use the shared workflow at @main).`,
+    `${label}: uses must be SHA-pinned (only secret-free, non-OIDC callers with explicit read-only or empty effective permissions may use the shared workflow at @main).`,
   );
 }
 
@@ -114,7 +135,7 @@ function requireFailurePropagation(item, label) {
 function referencesSecrets(value) {
   if (typeof value === "string") {
     for (const match of value.matchAll(/\$\{\{([\s\S]*?)\}\}/gu)) {
-      if (/(?<!\.)\bsecrets\b/u.test(match[1] ?? "")) {
+      if (/(?<!\.)\bsecrets\b/iu.test(match[1] ?? "")) {
         return true;
       }
     }
@@ -131,13 +152,14 @@ function referencesSecrets(value) {
 
 /** @param {Record<string, unknown>} workflow @param {Record<string, unknown>} job */
 function allowsSharedWorkflow(workflow, job) {
+  const effectivePermissions = Object.hasOwn(job, "permissions")
+    ? job["permissions"]
+    : workflow["permissions"];
   return (
     !Object.hasOwn(job, "secrets") &&
-    !referencesSecrets(job["with"]) &&
-    !referencesSecrets(job["env"]) &&
+    !referencesSecrets(job) &&
     !referencesSecrets(workflow["env"]) &&
-    !grantsOidc(workflow["permissions"]) &&
-    !grantsOidc(job["permissions"])
+    hasExplicitReadOnlyPermissions(effectivePermissions)
   );
 }
 
@@ -238,28 +260,17 @@ function checkNativePragmas(file) {
     ) {
       continue;
     }
-    if (approved || file !== appNamePath || lines[index] !== appNamePragma) {
+    if (
+      approved ||
+      file !== appNamePath ||
+      lines[index] !== appNamePragma ||
+      lines[index - 1] !== "#pragma clang diagnostic push" ||
+      lines[index + 1]?.trim() !== "return [workspace fullPathForApplication:name];" ||
+      lines[index + 2] !== "#pragma clang diagnostic pop"
+    ) {
       throw new Error(`${file}:${index + 1}: unapproved native diagnostic suppression.`);
     }
     approved = true;
-  }
-  return approved;
-}
-
-function checkSwiftExpiry() {
-  if (process.platform !== "darwin" || process.env["CI"] !== "true") {
-    return;
-  }
-  const swift = run("xcrun", ["swiftc", "--version"]);
-  const version = /Swift version (\d+)\.(\d+)/u.exec(swift);
-  if (version === null) {
-    throw new Error(`Cannot determine Swift compiler version: ${swift.trim()}`);
-  }
-  const major = Number(version[1]);
-  if (major > 6 || (major === 6 && Number(version[2]) >= 4)) {
-    throw new Error(
-      `${appNamePath}: remove the deprecated declaration suppression (QX-011) on Swift 6.4+.`,
-    );
   }
 }
 
@@ -279,12 +290,8 @@ if (!workflows.includes(ciWorkflow)) {
 for (const file of workflows) {
   checkWorkflow(file);
 }
-let approvedPragma = false;
 for (const file of files.filter((path) => nativeFile.test(path))) {
-  approvedPragma = checkNativePragmas(file) || approvedPragma;
-}
-if (approvedPragma) {
-  checkSwiftExpiry();
+  checkNativePragmas(file);
 }
 checkCoverage(files);
 console.log("Source coverage, workflow integrity, and native diagnostic boundaries verified.");

@@ -641,6 +641,7 @@ async function verifyWeb(root, evaluate, built, plugin) {
   assert.ok(hostFunction(renderedRecording["item"]));
   assert.ok(hostFunction(renderedRecording["detail"]));
   for (const RecordingCard of [renderedRecording["item"], renderedRecording["detail"]]) {
+    /** @type {string} */
     const html = String(renderToStaticMarkup(createElement(RecordingCard, { call: summaryCall })));
     assert.ok(html.includes(germanRecordingHandoffMessage));
   }

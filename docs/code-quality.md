@@ -1,6 +1,6 @@
 # Code quality
 
-The [engineering standard record](reference/engineering-standard-records.md) links to Macuse's pinned standards and machine-checked waivers. These native interoperability boundaries are audited under [Baseline v1.8 §7](https://fitchhub.com/standards/agent-baseline/v1.8.md#7-swift-6-and-c23-bridges).
+The [engineering standard record](reference/engineering-standard-records.md) links to Macuse's pinned standards. These native interoperability boundaries are audited under [Baseline v1.9 §7](https://fitchhub.com/standards/agent-baseline/v1.9.md#7-swift-6-and-c23-bridges).
 
 ## Swift interop boundaries
 
@@ -12,4 +12,6 @@ The [engineering standard record](reference/engineering-standard-records.md) lin
 
 [`native/ApplicationName.h`](../native/ApplicationName.h) uses `NSWorkspace.fullPathForApplication:` to resolve registered names and aliases after bundle-ID lookup. The replacement API takes a bundle ID. The `-Wdeprecated-declarations` pragma covers only that call, and the `@try/@catch` boundary returns `nil` if AppKit raises an Objective-C exception before returning to Swift. The [bridge check](../tools/check-objc-bridge.mjs) checks the isolated boundary with strict Clang warnings and sanitizers; the [native observation tests](../tools/tests/NativeObservationTests.swift) cover names, bundle IDs, and paths.
 
-The [repo guard](../tools/check-engineering-policy.mjs) rejects additional native diagnostic suppressions and fails on macOS CI once Swift reaches 6.4. At that point, migrate the isolated lookup to Swift's scoped `@diagnose` and verify that supported application names and aliases still resolve.
+The [repo guard](../tools/check-engineering-policy.mjs) limits the pragma to the lookup statement. Swift's `@diagnose` cannot catch an `NSException` or silence a diagnostic while Clang imports the header. Remove the pragma when a supported API can resolve names and aliases without losing this boundary.
+
+The bridge test forces an exception and checks that the caller gets `nil` and the local autorelease pool drains. It runs an optimized build, Clang Static Analyzer, fatal ASan and UBSan with floating-point division checks, and separate TSan. Apple Clang on arm64 does not instrument the function sanitizer. The Swift suites run optimized, ASan, and TSan binaries separately. The compiler runners check both output streams for `ActorIsolatedCall` even on a successful exit.

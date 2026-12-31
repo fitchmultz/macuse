@@ -1,29 +1,84 @@
+import { definePlugin } from "@oxlint/plugins";
+
+/** @typedef {import("@oxlint/plugins").Comment} Comment */
 /** @typedef {import("@oxlint/plugins").Context} Context */
 /** @typedef {Context["sourceCode"]} SourceCode */
+/** @typedef {ReturnType<SourceCode["getDisableDirectives"]>["directives"][number]} DisableDirective */
 /** @typedef {NonNullable<ReturnType<SourceCode["getNodeByRangeIndex"]>>} Node */
 
-const lintDirective = /^[\s/*]*(?:eslint-disable|oxlint-(?:disable|enable))\b/mu;
-const singleRule = /^\s*oxlint-disable-next-line\s+([\w/-]+)\s+--\s+\S/u;
+const lintDirective = /^[\s/*]*(?:eslint|oxlint)-(?:disable|enable)\b/mu;
+const singleRule = /^[^\S\r\n\u2028\u2029\ufeff]*oxlint-disable-next-line\s+([\w/-]+)\s+--\s+\S/u;
 const bannedCompilerDirective = /^[\s/*]*@ts-(?:ignore|nocheck)/imu;
 const expectError = /^[\s/*]*@ts-expect-error/imu;
-const jsFile = /\.(?:[cm]?js|jsx)$/iu;
+const expectErrorWithFeff =
+  /^(?:[^\S\r\n\u2028\u2029\ufeff]|[/*])*\ufeff(?:[^\S\r\n\u2028\u2029]|[/*])*@ts-expect-error/imu;
+const jsFile = /\.[cm]?jsx?$/iu;
 const testVariants = new Set(["only", "skip", "todo"]);
 const callHelpers = new Set(["call", "apply", "bind"]);
 
+/** @param {string} rule */
+function isForbiddenRule(rule) {
+  const normalized = rule.toLowerCase();
+  return (
+    normalized.startsWith("repo-policy") ||
+    normalized === "no-disables" ||
+    normalized === "no-nested-node-test" ||
+    normalized === "ban-ts-comment" ||
+    normalized.endsWith("/ban-ts-comment")
+  );
+}
+
+/** @param {DisableDirective} directive */
+function isAllowedDirective(directive) {
+  if (
+    directive.node.type !== "Line" ||
+    directive.type !== "disable-next-line" ||
+    directive.justification.length === 0
+  ) {
+    return false;
+  }
+  const rules = directive.value.split(/[,\s]+/u).filter((entry) => entry.length > 0);
+  if (rules.length !== 1) {
+    return false;
+  }
+  const [rule] = rules;
+  if (rule === undefined || isForbiddenRule(rule)) {
+    return false;
+  }
+  return singleRule.exec(directive.node.value)?.[1] === rule;
+}
+
+/** @param {Context} context @param {Comment} node @returns {never} */
+function throwForbiddenDirective(context, node) {
+  // Throw so a blanket or self-targeted directive cannot hide this violation.
+  throw new Error(
+    `${context.filename}:${node.loc.start.line}: Only // oxlint-disable-next-line <rule> -- <reason> is allowed; blanket, repo-policy, and ban-ts-comment suppressions are forbidden.`,
+  );
+}
+
 /** @param {Context} context */
 function checkComments(context) {
-  const js = jsFile.test(context.filename);
-  for (const node of context.sourceCode.getAllComments()) {
-    if (lintDirective.test(node.value)) {
-      const rule = singleRule.exec(node.value)?.[1];
-      if (node.type !== "Line" || rule === undefined || rule.startsWith("repo-policy")) {
-        // Throw so a blanket or self-targeted directive cannot hide this violation.
-        throw new Error(
-          `${context.filename}:${node.loc.start.line}: Only // oxlint-disable-next-line <rule> -- <reason> is allowed; blanket and repo-policy suppressions are forbidden.`,
-        );
-      }
+  const { sourceCode } = context;
+  /** @type {Set<number>} */
+  const allowedDirectives = new Set();
+  for (const directive of sourceCode.getDisableDirectives().directives) {
+    if (!isAllowedDirective(directive)) {
+      throwForbiddenDirective(context, directive.node);
     }
-    if (bannedCompilerDirective.test(node.value) || (js && expectError.test(node.value))) {
+    allowedDirectives.add(directive.node.range[0]);
+  }
+  const js = jsFile.test(context.filename);
+  for (const node of sourceCode.getAllComments()) {
+    if (node.type === "Shebang") {
+      continue;
+    }
+    if (lintDirective.test(node.value) && !allowedDirectives.has(node.range[0])) {
+      throwForbiddenDirective(context, node);
+    }
+    if (
+      bannedCompilerDirective.test(node.value) ||
+      (js ? expectError.test(node.value) : expectErrorWithFeff.test(node.value))
+    ) {
       context.report({ node, message: "TypeScript suppression comments are forbidden here." });
     }
   }
@@ -95,16 +150,28 @@ function hasType(node) {
   return "type" in node;
 }
 
-/** @satisfies {import("@oxlint/plugins").Plugin} */
-const plugin = {
+export default definePlugin({
   meta: { name: "repo-policy" },
   rules: {
     "no-disables": {
+      meta: {
+        type: "problem",
+        docs: {
+          description:
+            "Enforce single-rule oxlint-disable-next-line directives and reject banned TypeScript suppression comments.",
+        },
+      },
       create(context) {
         return { Program: () => checkComments(context) };
       },
     },
     "no-nested-node-test": {
+      meta: {
+        type: "problem",
+        docs: {
+          description: "Reject nested nodeTest registrations; use awaited or returned t.test().",
+        },
+      },
       create(context) {
         const { sourceCode } = context;
         return {
@@ -128,6 +195,4 @@ const plugin = {
       },
     },
   },
-};
-
-export default plugin;
+});

@@ -204,7 +204,7 @@ function runNodeScript(scriptPath, args, cwd) {
   };
 }
 
-nodeTest("packed tarball works in a bare consumer without optional peers or DOM lib", async (t) => {
+nodeTest("packed tarball works in an external consumer with and without Durable", async (t) => {
   const tempRoot = mkdtempSync(resolve(tmpdir(), "macuse-packed-consumer-"));
   try {
     const packDir = resolve(tempRoot, "pack");
@@ -272,7 +272,7 @@ nodeTest("packed tarball works in a bare consumer without optional peers or DOM 
     writeFileSync(resolve(consumerDir, "consumer.ts"), CONSUMER_TS_SOURCE);
     writeFileSync(resolve(consumerDir, "runtime-check.mjs"), RUNTIME_CHECK_SOURCE);
 
-    await t.test("typechecks @fitchmultz/macuse/durable without optional peers or DOM lib", () => {
+    function checkConsumerTypes() {
       const tscBin = resolve(consumerNodeModules, "typescript", "bin", "tsc");
       const result = runNodeScript(
         tscBin,
@@ -286,7 +286,9 @@ nodeTest("packed tarball works in a bare consumer without optional peers or DOM 
       );
       assert.equal(result.stdout, "");
       assert.equal(result.stderr, "");
-    });
+    }
+
+    await t.test("typechecks without optional peers or DOM lib", checkConsumerTypes);
 
     await t.test(
       "imports all 9 @fitchmultz/macuse/durable exports at runtime from the unpacked tarball",
@@ -361,6 +363,23 @@ nodeTest("packed tarball works in a bare consumer without optional peers or DOM 
         assert.equal(mcpHelp.stdout, "");
       },
     );
+
+    await t.test("binds the packed extension to the installed Durable peer", () => {
+      linkRepoPackage(consumerNodeModules, "@earendil-works/pi-durable");
+      // Exercise the public loader, which resolves the optional SDK at runtime.
+      const consumer = resolve(consumerDir, "consumer.ts");
+      writeFileSync(
+        consumer,
+        `import { loadMacuseDurableExtension } from "@fitchmultz/macuse/durable";
+const extension = await loadMacuseDurableExtension({ platform: "darwin", arch: "arm64" });
+process.stdout.write(JSON.stringify({ name: extension.name, tools: extension.tools.length }));
+`,
+      );
+      checkConsumerTypes();
+      const result = runNodeScript(consumer, [], consumerDir);
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout), { name: "fitchmultz.macuse", tools: 8 });
+    });
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }
