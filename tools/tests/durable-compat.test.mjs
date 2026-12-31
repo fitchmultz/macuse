@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { resolve } from "node:path";
 import nodeTest from "node:test";
@@ -619,21 +619,12 @@ nodeTest(
   },
 );
 
-const hostsDir =
-  process.env["MACUSE_MATRIX_HOSTS_DIR"] ?? "/Volumes/Scratch/pi-subagents-6cell-hosts";
-
-const durableEntry = resolve(
-  hostsDir,
-  "official/node_modules/@earendil-works/pi-durable/dist/index.js",
-);
-
-nodeTest(
-  "loadMacuseDurableExtension resolves the official Durable runtime",
-  {
-    skip: process.env["MACUSE_MATRIX_HOSTS_DIR"] === undefined && !existsSync(durableEntry),
-  },
-  async (t) => {
-    const url = pathToFileURL(durableEntry).href;
+nodeTest("loadMacuseDurableExtension resolves the official Durable runtime", async (t) => {
+  const hostsDir = process.env["MACUSE_MATRIX_HOSTS_DIR"];
+  if (hostsDir !== undefined) {
+    const url = pathToFileURL(
+      resolve(hostsDir, "official/node_modules/@earendil-works/pi-durable/dist/index.js"),
+    ).href;
     const hooks = registerHooks({
       resolve(specifier, context, next) {
         return specifier === "@earendil-works/pi-durable"
@@ -642,21 +633,21 @@ nodeTest(
       },
     });
     t.after(() => hooks.deregister());
-    const runtime = /** @type {unknown} */ (await import(url));
-    assert.ok(isDurableHost(runtime));
-    const extension = await loadMacuseDurableExtension({
-      platform: "darwin",
-      arch: "arm64",
-      hostId: "official",
-    });
-    assert.equal(extension.name, MACUSE_DURABLE_EXTENSION_NAME);
-    assert.deepEqual(
-      extension.tools.map(({ name }) => name),
-      toolSpecs.map(({ name }) => name),
-    );
-    assert.equal(extension.sections[0]?.key, "macos");
-  },
-);
+  }
+  const runtime = await import("@earendil-works/pi-durable");
+  assert.ok(isDurableHost(runtime));
+  const extension = await loadMacuseDurableExtension({
+    platform: "darwin",
+    arch: "arm64",
+    hostId: "official",
+  });
+  assert.equal(extension.name, MACUSE_DURABLE_EXTENSION_NAME);
+  assert.deepEqual(
+    extension.tools.map(({ name }) => name),
+    toolSpecs.map(({ name }) => name),
+  );
+  assert.equal(extension.sections[0]?.key, "macos");
+});
 
 nodeTest("loadMacuseDurableExtension rejects host roam cleanly", async () => {
   await assert.rejects(

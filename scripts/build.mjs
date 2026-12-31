@@ -7,6 +7,11 @@ import {
   statSync,
 } from "node:fs";
 import { resolve } from "node:path";
+import tsconfig from "../tsconfig.json" with { type: "json" };
+
+// Git installs build these non-JSX bundles without the optional Roam SDK.
+// Use the project's emit settings without resolving its host-only base config.
+const tsconfigRaw = JSON.stringify({ compilerOptions: tsconfig.compilerOptions });
 
 /** @param {{ build: (options: import("esbuild").BuildOptions) => Promise<unknown> }} esbuild @param {string} [root] */
 export async function buildPackage(esbuild, root = resolve(import.meta.dirname, "..")) {
@@ -18,6 +23,7 @@ export async function buildPackage(esbuild, root = resolve(import.meta.dirname, 
   const output = staging.path;
   await esbuild.build({
     absWorkingDir: root,
+    tsconfigRaw,
     entryPoints: { macuse: "extensions/entry.ts", "macuse-darwin": "extensions/macuse.ts" },
     outdir: output,
     splitting: true,
@@ -38,6 +44,7 @@ export async function buildPackage(esbuild, root = resolve(import.meta.dirname, 
   const durableStaging = durable.path;
   await esbuild.build({
     absWorkingDir: root,
+    tsconfigRaw,
     entryPoints: { index: "lib/durable/index.mjs" },
     outdir: durableStaging,
     bundle: true,

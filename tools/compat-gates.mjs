@@ -12,7 +12,14 @@ const helperTests = [
   "recorder",
 ];
 const visionTests = ["screenshot-raster"];
-const macOnlyRuntimeTests = ["pi-lifecycle"];
+// These files test both portable behavior and Mac-only browser and Roam paths.
+const platformTests = [
+  "browser-install",
+  "browser-link",
+  "browser-link-page-actions",
+  "roam-remote",
+  "roam-settings",
+];
 const runtimeTests = [
   "native-client",
   "pi-extension",
@@ -20,7 +27,7 @@ const runtimeTests = [
   "pi-extension-locality",
   "pi-action-cards",
   "pi-observation-cards",
-  ...(process.platform === "darwin" ? macOnlyRuntimeTests : []),
+  ...(process.platform === "darwin" ? ["pi-lifecycle"] : []),
 ];
 const portableTests = readdirSync(new URL("./tests/", import.meta.url))
   .filter((file) => file.endsWith(".test.mjs"))
@@ -31,8 +38,8 @@ const portableTests = readdirSync(new URL("./tests/", import.meta.url))
       name !== "recorder-live" &&
       !helperTests.includes(name) &&
       !visionTests.includes(name) &&
-      !runtimeTests.includes(name) &&
-      !macOnlyRuntimeTests.includes(name),
+      !platformTests.includes(name) &&
+      !runtimeTests.includes(name),
   );
 
 const defaultTestTimeoutMs = 60_000;
@@ -59,6 +66,7 @@ function testGate(name, tests, timeoutMs = defaultTestTimeoutMs) {
 
 const build = { name: "build", command: "npm", args: ["run", "build"] };
 const typecheck = { name: "typecheck", command: "npm", args: ["run", "typecheck"] };
+const platform = testGate("platform", platformTests);
 
 /** @type {Gate[]} */
 export const staticGates = [
@@ -66,6 +74,7 @@ export const staticGates = [
   { name: "lint", command: "npm", args: ["run", "lint"] },
   typecheck,
   testGate("portable", portableTests),
+  platform,
   { name: "format", command: "npm", args: ["run", "format:check"] },
   { name: "size", command: "sh", args: ["tools/check-size.sh"] },
   { name: "waivers", command: "node", args: ["tools/check-waivers.mjs", "--probe"] },
@@ -105,6 +114,7 @@ export const nativeGates = [
       ]
     : []),
   testGate("helper", helperTests, nativeTestTimeoutMs),
+  platform,
   testGate("vision", visionTests, nativeTestTimeoutMs),
 ];
 
