@@ -133,10 +133,14 @@ nodeTest("prepare falls back to a temporary install when local esbuild's entry i
   using temp = mkdtempDisposableSync(join(tmpdir(), "macuse-prepare-"));
   const scripts = join(temp.path, "scripts");
   mkdirSync(scripts);
-  for (const name of ["build.mjs", "prepare.mjs"]) {
-    copyFileSync(join(import.meta.dirname, "../../scripts", name), join(scripts, name));
+  for (const name of [
+    "scripts/build.mjs",
+    "scripts/prepare.mjs",
+    "package.json",
+    "tsconfig.json",
+  ]) {
+    copyFileSync(join(import.meta.dirname, "../..", name), join(temp.path, name));
   }
-  copyFileSync(join(import.meta.dirname, "../../package.json"), join(temp.path, "package.json"));
   const local = join(temp.path, "node_modules", "esbuild");
   mkdirSync(local, { recursive: true });
   const manifest = '{"name":"esbuild","type":"module","main":"index.js"}';
