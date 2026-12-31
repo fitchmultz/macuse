@@ -225,7 +225,10 @@ nodeTest(
     await delay(150);
     /** @type {Buffer[]} */
     const chunks = [];
-    client.on("data", (chunk) => chunks.push(chunk));
+    client.on("data", (chunk) => {
+      assert.ok(Buffer.isBuffer(chunk));
+      chunks.push(chunk);
+    });
     const closed = once(client, "end");
     client.resume();
     await closed;

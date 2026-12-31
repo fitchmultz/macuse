@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { swiftTestArgs } from "../../lib/helper-build.mjs";
+import { swiftTestArgs, watchSwiftActorDiagnostics } from "../../lib/helper-build.mjs";
 
 const MAX_STDOUT_CHARS = 262_144;
 const MAX_STDERR_CHARS = 65_536;
@@ -47,7 +47,7 @@ export const MODES = Object.freeze([
   {
     name: "ASan",
     options: { sanitize: "address" },
-    env: { ASAN_OPTIONS: "halt_on_error=1:abort_on_error=1:detect_leaks=0" },
+    env: { ASAN_OPTIONS: "halt_on_error=1:abort_on_error=1" },
   },
   {
     name: "TSan",
@@ -160,6 +160,10 @@ export async function runSwiftCommand(command, args, options) {
     env,
     stdio: ["ignore", "pipe", "pipe"],
   });
+  const readActorDiagnostic =
+    (command === "xcrun" || command === "/usr/bin/xcrun") && args[0] === "swiftc"
+      ? watchSwiftActorDiagnostics(child)
+      : undefined;
   let stdout = "";
   let stderr = "";
   child.stdout.setEncoding("utf8").on("data", (/** @type {string} */ chunk) => {
@@ -198,8 +202,6 @@ export async function runSwiftCommand(command, args, options) {
   for (const signal of signals) {
     process.on(signal, onSignal);
   }
-  const isSwiftCompile =
-    (command === "xcrun" || command === "/usr/bin/xcrun") && args[0] === "swiftc";
   try {
     const result = await waitForChildClose(child);
     if (state.signal !== undefined) {
@@ -217,15 +219,9 @@ export async function runSwiftCommand(command, args, options) {
       [0, null],
       withStderrTail(`${command} failed (${String(result[0])}/${String(result[1])})`, stderr),
     );
-    if (isSwiftCompile) {
-      assert.doesNotMatch(
-        `${stdout}\n${stderr}`,
-        /ActorIsolatedCall/u,
-        withStderrTail(
-          `${command} emitted Swift ActorIsolatedCall diagnostic (not promoted by -warnings-as-errors)`,
-          `${stdout}\n${stderr}`,
-        ),
-      );
+    const actorDiagnostic = readActorDiagnostic?.();
+    if (actorDiagnostic !== undefined) {
+      assert.fail(`${command} emitted Swift ActorIsolatedCall diagnostic:\n${actorDiagnostic}`);
     }
     return stdout;
   } finally {

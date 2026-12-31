@@ -250,6 +250,19 @@ nodeTest(
   },
 );
 
+nodeTest("the popup template is covered by the web size limits", (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "macuse-size-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q"], { cwd });
+  writeFileSync(join(cwd, "popup.html"), "x".repeat(49_153));
+  const result = spawnSync("sh", [join(repoRoot, "tools/check-size.sh")], {
+    cwd,
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /popup\.html: 49153 bytes \(limit 49152\)/u);
+});
+
 nodeTest("repo guards reject ignored sources and unsafe added workflows or native pragmas", (t) => {
   const cwd = mkdtempSync(join(tmpdir(), "macuse-repo-guards-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -269,6 +282,13 @@ nodeTest("repo guards reject ignored sources and unsafe added workflows or nativ
   const check = () => spawnSync(process.execPath, [checker], { cwd, encoding: "utf8" });
   const clean = check();
   assert.equal(clean.status, 0, clean.stderr);
+  const declarations = join(cwd, "tsconfig.declarations.json");
+  const originalDeclarations = readFileSync(declarations, "utf8");
+  writeFileSync(declarations, '{"compilerOptions":{"skipLibCheck":true},"files":["types.d.mts"]}');
+  const skipped = check();
+  assert.equal(skipped.status, 1);
+  assert.match(skipped.stderr, /maintained declarations must be checked in full/u);
+  writeFileSync(declarations, originalDeclarations);
   execFileSync("git", ["add", "source.mjs"], { cwd });
   const ignore = join(cwd, ".gitignore");
   writeFileSync(ignore, "node_modules/\nsource.mjs\n");
@@ -285,6 +305,15 @@ nodeTest("repo guards reject ignored sources and unsafe added workflows or nativ
     rmSync(path);
     assert.equal(result.status, 1, result.stdout);
     assert.match(result.stderr, expected);
+  }
+
+  /** @param {string} file @param {string} contents */
+  function accept(file, contents) {
+    const path = join(cwd, file);
+    writeFileSync(path, contents);
+    const result = check();
+    rmSync(path);
+    assert.equal(result.status, 0, result.stderr);
   }
 
   reject("uncovered.mjs", "export const missing = 1;", /Compiler root missing .*uncovered\.mjs/u);
@@ -324,19 +353,51 @@ nodeTest("repo guards reject ignored sources and unsafe added workflows or nativ
     `${runner}    steps:\n      - continue-on-error: true\n        run: npm test\n`,
     /continue-on-error can hide/u,
   );
-  const caller = "jobs:\n  call:\n    uses: fitchmultz/.github/.github/workflows/shared.yml@main\n";
-  reject(other, `${caller}    secrets: inherit\n`, /only secret-free, non-OIDC/u);
-  reject(
-    other,
-    `${caller}    with:\n      token: \${{ secrets.FOO }}\n`,
-    /only secret-free, non-OIDC/u,
-  );
-  reject(
-    other,
-    `${caller}    env:\n      TOKEN: \${{ secrets.BAR }}\n`,
-    /only secret-free, non-OIDC/u,
-  );
-  reject(other, `permissions:\n  id-token: write\n${caller}`, /only secret-free, non-OIDC/u);
+  const sharedRef = "fitchmultz/.github/.github/workflows/shared.yml";
+  const caller = `jobs:\n  call:\n    uses: ${sharedRef}@main\n`;
+  const pinnedSha = "0123456789abcdef0123456789abcdef01234567";
+  const pinnedCaller = `jobs:\n  call:\n    uses: ${sharedRef}@${pinnedSha}\n`;
+  const readOnly = "permissions:\n  contents: read\n";
+  const sharedPinError = /explicit read-only or empty effective permissions/u;
+  const acceptedCallers = [
+    `${readOnly}${caller}`,
+    `permissions: {}\n${caller}`,
+    `permissions: read-all\n${caller}`,
+    `permissions:\n  contents: read\n  id-token: none\n${caller}`,
+    `${caller}    permissions: {}\n`,
+    `${caller}    permissions:\n      contents: read\n`,
+    `permissions: write-all\n${caller}    permissions: {}\n`,
+    `permissions:\n  contents: write\n${caller}    permissions:\n      contents: read\n`,
+    `permissions: write-all\n${pinnedCaller}    secrets: inherit\n`,
+  ];
+  for (const contents of acceptedCallers) {
+    accept(other, contents);
+  }
+
+  const rejectedCallers = [
+    caller,
+    `permissions:\n${caller}`,
+    `permissions: write-all\n${caller}`,
+    `permissions:\n  contents: write\n${caller}`,
+    `permissions:\n  id-token: write\n${caller}`,
+    `permissions:\n  id-token: read\n${caller}`,
+    `${readOnly}${caller}    permissions:\n      contents: write\n`,
+    `${readOnly}${caller}    permissions:\n      actions: write\n`,
+    `${readOnly}${caller}    permissions:\n      id-token: write\n`,
+    `${readOnly}${caller}    permissions: write-all\n`,
+    `${readOnly}${caller}    permissions:\n`,
+    `${readOnly}${caller}    secrets: inherit\n`,
+    `${readOnly}${caller}    secrets:\n      token: \${{ secrets.FOO }}\n`,
+    `${readOnly}${caller}    with:\n      token: \${{ secrets.FOO }}\n`,
+    `${readOnly}${caller}    with:\n      token: \${{ SECRETS.FOO }}\n`,
+    `${readOnly}${caller}    env:\n      TOKEN: \${{ secrets.BAR }}\n`,
+    `${readOnly}env:\n  TOKEN: \${{ secrets.BAZ }}\n${caller}`,
+    `${readOnly}env:\n  TOKEN: \${{ format('{0}', '}}') && secrets.BAZ }}\n${caller}`,
+    `${readOnly}${caller}    if: \${{ secrets.ENABLE == '1' }}\n`,
+  ];
+  for (const contents of rejectedCallers) {
+    reject(other, contents, sharedPinError);
+  }
 
   const ciPath = join(cwd, ".github/workflows/ci.yml");
   const originalCi = readFileSync(ciPath, "utf8");
@@ -363,37 +424,47 @@ nodeTest("repo guards reject ignored sources and unsafe added workflows or nativ
     /required gate "npm run check:workflows" must not override shell/u,
   );
   rejectCiMutation(
-    "      - run: npm run check:native\n",
-    "      - working-directory: /tmp\n        run: npm run check:native\n",
-    /required gate "npm run check:native" must not override working-directory/u,
+    "      - run: node tools/check-compat.mjs helper\n",
+    "      - working-directory: /tmp\n        run: node tools/check-compat.mjs helper\n",
+    /required gate "node tools\/check-compat\.mjs helper" must not override working-directory/u,
+  );
+  rejectCiMutation(
+    "      - run: node tools/check-compat.mjs vision\n",
+    "",
+    /missing required command node tools\/check-compat\.mjs vision/u,
   );
 });
 
-nodeTest("waiver probes distinguish an active, removable, or expired waiver", (t) => {
+nodeTest("waiver probes distinguish an active, removable, broken, or expired waiver", (t) => {
   const cwd = mkdtempSync(join(tmpdir(), "macuse-waiver-probe-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   execFileSync("git", ["init", "-q"], { cwd });
   writeFileSync(join(cwd, "tsconfig.json"), "{}");
   execFileSync("git", ["add", "tsconfig.json"], { cwd });
   const file = join(cwd, "record.json");
-  const removalCommand = "test ! -f repaired || exit 0; exit 1";
+  const removalCommand = "test ! -f broken || exit 2; test ! -f repaired || exit 0; exit 1";
   writeFileSync(
     file,
     JSON.stringify({
       standards: [
         {
+          slug: "agent-baseline",
+          version: "v1.9",
+          url: "https://fitchhub.com/standards/agent-baseline/v1.9.md",
+        },
+        {
           slug: "oxlint-oxfmt",
-          version: "v6.4",
-          url: "https://fitchhub.com/standards/oxlint-oxfmt/v6.4.md",
+          version: "v6.5",
+          url: "https://fitchhub.com/standards/oxlint-oxfmt/v6.5.md",
         },
       ],
       waivers: [
         {
           id: "fixture",
-          rule: "oxlint-oxfmt:4.2/skipLibCheck",
+          rule: "oxlint-oxfmt/skip-lib-check",
           scope: "tsconfig.json",
           approvedBy: "fixture",
-          approvedAt: "2026-12-30",
+          approvedAt: "2026-12-31",
           expiresOn: "2027-06-30",
           reason: "A fixture dependency still needs a waiver.",
           compensatingCheck: "A declaration project runs full library checks.",
@@ -409,13 +480,118 @@ nodeTest("waiver probes distinguish an active, removable, or expired waiver", (t
       cwd,
       encoding: "utf8",
     });
-  const active = check("2026-12-30");
+  const active = check("2026-12-31");
   assert.equal(active.status, 0, active.stderr);
   const expired = check("2027-07-01");
   assert.equal(expired.status, 1);
   assert.match(expired.stderr, /expired/u);
+  writeFileSync(join(cwd, "broken"), "");
+  const broken = check("2026-12-31");
+  assert.equal(broken.status, 1);
+  assert.match(broken.stderr, /broken removalCommand exited 2/u);
+  rmSync(join(cwd, "broken"));
   writeFileSync(join(cwd, "repaired"), "");
-  const removable = check("2026-12-30");
+  const removable = check("2026-12-31");
   assert.equal(removable.status, 1);
   assert.match(removable.stderr, /removalCommand/u);
+});
+
+nodeTest("check-waivers enforces exact workflow scopes and decision metadata", (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "macuse-waiver-meta-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q"], { cwd });
+  mkdirSync(join(cwd, ".github/workflows"), { recursive: true });
+  writeFileSync(join(cwd, ".github/workflows/release.yml"), "name: Release\n");
+  writeFileSync(join(cwd, ".github/workflows/untracked.yml"), "name: Untracked\n");
+  writeFileSync(join(cwd, "scripts-gen.mjs"), "export {};\n");
+  execFileSync("git", ["add", ".github/workflows/release.yml", "scripts-gen.mjs"], { cwd });
+
+  const file = join(cwd, "record.json");
+  const script = join(repoRoot, "tools/check-waivers.mjs");
+  const standards = [
+    {
+      slug: "agent-baseline",
+      version: "v1.9",
+      url: "https://fitchhub.com/standards/agent-baseline/v1.9.md",
+    },
+    {
+      slug: "oxlint-oxfmt",
+      version: "v6.5",
+      url: "https://fitchhub.com/standards/oxlint-oxfmt/v6.5.md",
+    },
+  ];
+  const baseWaiver = {
+    id: "workflow-pin-release",
+    rule: "agent-baseline/workflow-pin",
+    scope: ".github/workflows/release.yml",
+    approvedBy: "repo-owner",
+    approvedAt: "2026-12-31",
+    expiresOn: "2027-06-30",
+    reason: "Fixture reusable workflow waiver.",
+    compensatingCheck: "CI verifies resolved automation SHAs.",
+  };
+
+  /** @param {Record<string, unknown>} waiver */
+  const runRecord = (waiver) => {
+    writeFileSync(file, JSON.stringify({ standards, waivers: [waiver] }));
+    return spawnSync(process.execPath, [script, "--file", file, "--today", "2026-12-31"], {
+      cwd,
+      encoding: "utf8",
+    });
+  };
+  /** @param {Record<string, unknown>} waiver */
+  const acceptWaiver = (waiver) => {
+    const result = runRecord(waiver);
+    assert.equal(result.status, 0, result.stderr);
+  };
+  /** @param {Record<string, unknown>} waiver @param {RegExp} expected */
+  const rejectWaiver = (waiver, expected) => {
+    const result = runRecord(waiver);
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, expected);
+  };
+
+  acceptWaiver(baseWaiver);
+  acceptWaiver({ ...baseWaiver, decisionRef: "fixture", decidedBy: "delegate-reviewer" });
+  acceptWaiver({
+    ...baseWaiver,
+    id: "generated-skip-lib-check",
+    rule: "oxlint-oxfmt/skip-lib-check",
+    scope: "scripts-gen.mjs",
+    program: "generated-host-app",
+    decisionRef: "https://example.com/decisions/1",
+  });
+  acceptWaiver({
+    ...baseWaiver,
+    id: "native-exec-gap",
+    rule: "agent-baseline/native-execution",
+    scope: ".",
+  });
+
+  const exactWorkflowError = /agent-baseline\/workflow-pin requires an exact/u;
+  rejectWaiver(
+    { ...baseWaiver, scope: ".github/workflows" },
+    /agent-baseline\/workflow-pin requires an exact \.github\/workflows\/<filename>\.yml or \.yaml path/u,
+  );
+  rejectWaiver({ ...baseWaiver, scope: "." }, exactWorkflowError);
+  rejectWaiver({ ...baseWaiver, scope: ".github/workflows/sub/a.yml" }, exactWorkflowError);
+  rejectWaiver(
+    { ...baseWaiver, scope: ".github/workflows/untracked.yml" },
+    /is not a Git-tracked workflow file/u,
+  );
+  rejectWaiver(
+    { ...baseWaiver, decidedBy: "delegate-reviewer" },
+    /decisionRef: required when decidedBy is present/u,
+  );
+  rejectWaiver({ ...baseWaiver, decisionRef: "   " }, /decisionRef: must be a non-empty/u);
+  rejectWaiver(
+    { ...baseWaiver, decisionRef: "fixture", decidedBy: "" },
+    /decidedBy: must be a non-empty string/u,
+  );
+  rejectWaiver({ ...baseWaiver, program: " " }, /program: must be a non-empty/u);
+
+  const [baseline] = standards;
+  assert.ok(baseline);
+  baseline.url = "https:example.com";
+  rejectWaiver(baseWaiver, /standards\[0\]\.url: must be a valid https:/u);
 });

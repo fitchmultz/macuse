@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { isObject, isUnknownArray } from "../lib/guards.mjs";
+import { compileSwift, helperSwiftArgs } from "../lib/helper-build.mjs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { firstText, monitorChild, withCleanup } from "./macuse-utils.mjs";
@@ -215,76 +216,18 @@ async function readFixtureState(stateFile) {
  * @returns {Promise<void>}
  */
 function compileFixture(binary, signal) {
-  signal?.throwIfAborted();
-  return new Promise((resolve, reject) => {
-    const compiler = spawn(
-      "/usr/bin/xcrun",
-      [
-        "swiftc",
-        "-swift-version",
-        "6",
-        "-default-isolation",
-        "MainActor",
-        "-parse-as-library",
-        "-warnings-as-errors",
-        "-target",
-        "arm64-apple-macosx14.0",
-        fileURLToPath(new URL("./fixtures/actuator-app.swift", import.meta.url)),
-        fileURLToPath(new URL("./fixtures/actuator-views.swift", import.meta.url)),
-        "-o",
-        binary,
-      ],
-      { stdio: ["ignore", "pipe", "pipe"], signal, killSignal: "SIGKILL" },
-    );
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      compiler.kill("SIGKILL");
-    }, 60_000);
-    compiler.stdout.setEncoding("utf8");
-    compiler.stdout.on("data", (/** @type {string} */ chunk) => {
-      stdout = (stdout + chunk).slice(-8000);
-    });
-    compiler.stderr.setEncoding("utf8");
-    compiler.stderr.on("data", (/** @type {string} */ chunk) => {
-      stderr = (stderr + chunk).slice(-8000);
-    });
-    /** @type {Error | undefined} */
-    let failure;
-    compiler.once("error", (error) => {
-      failure = error;
-    });
-    compiler.once("close", (code, closeSignal) => {
-      clearTimeout(timer);
-      if (failure !== undefined) {
-        reject(failure);
-      } else if (code === 0) {
-        if (/ActorIsolatedCall/u.test(stdout) || /ActorIsolatedCall/u.test(stderr)) {
-          const detail = (stderr !== "" ? stderr : stdout).trim();
-          reject(new Error(`Fixture compilation emitted ActorIsolatedCall: ${detail}`));
-          return;
-        }
-        resolve();
-      } else {
-        let status = `exit code ${code === null ? "unknown" : String(code)}`;
-        if (timedOut) {
-          status = "timed out after 60000ms";
-        } else if (closeSignal !== null) {
-          status = `signal ${closeSignal}`;
-        }
-        const detail = stderr.trim();
-        reject(
-          new Error(
-            detail === ""
-              ? `Fixture compilation failed (${status})`
-              : `Fixture compilation failed (${status}): ${detail}`,
-          ),
-        );
-      }
-    });
-  });
+  return compileSwift(
+    [
+      ...helperSwiftArgs,
+      "-default-isolation",
+      "MainActor",
+      fileURLToPath(new URL("./fixtures/actuator-app.swift", import.meta.url)),
+      fileURLToPath(new URL("./fixtures/actuator-views.swift", import.meta.url)),
+      "-o",
+      binary,
+    ],
+    { signal, timeoutMs: 60_000, label: "Compile actuator fixture" },
+  );
 }
 
 /**

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempDisposableSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
@@ -14,17 +14,13 @@ const headerPath = fileURLToPath(new URL("../../native/ApplicationName.h", impor
  * @param {(dir: string) => void} fn
  */
 function withTempHeader(headerContent, fn) {
-  const dir = mkdtempSync(join(tmpdir(), "macuse-objc-neg-"));
-  try {
-    writeFileSync(join(dir, "ApplicationName.h"), headerContent);
-    fn(dir);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  using dir = mkdtempDisposableSync(join(tmpdir(), "macuse-objc-neg-"));
+  writeFileSync(join(dir.path, "ApplicationName.h"), headerContent);
+  fn(dir.path);
 }
 
 nodeTest(
-  "ApplicationName.h passes strict ARC, Clang Static Analyzer, ASan/UBSan/function, TSan, and negative control",
+  "ApplicationName.h catches vendor exceptions, drains its pool, and passes strict Clang checks",
   { skip: !appleSilicon },
   () => {
     assert.doesNotThrow(() => runObjcBridgeCheck());
@@ -32,10 +28,29 @@ nodeTest(
 );
 
 nodeTest(
-  "runObjcBridgeCheck rejects leaking pragmas, -Wshadow violations, and broken headers",
+  "runObjcBridgeCheck rejects broken exception handling, cleanup, and compiler controls",
   { skip: !appleSilicon },
   async (t) => {
     const validHeader = readFileSync(headerPath, "utf8");
+
+    await t.test("rejects returning a path after catching the vendor exception", () => {
+      const invalid = validHeader.replace("return nil;", 'return @"unexpected path";');
+      assert.notEqual(invalid, validHeader);
+      withTempHeader(invalid, (dir) => {
+        assert.throws(() => runObjcBridgeCheck(dir), /vendor exception did not become nil/);
+      });
+    });
+
+    await t.test("rejects leaving autoreleased objects for the caller to drain", () => {
+      const invalid = validHeader.replace("@autoreleasepool {", "{");
+      assert.notEqual(invalid, validHeader);
+      withTempHeader(invalid, (dir) => {
+        assert.throws(
+          () => runObjcBridgeCheck(dir),
+          /bridge did not drain its autorelease pool after the vendor exception/,
+        );
+      });
+    });
 
     await t.test("rejects leaking pragma without diagnostic pop", () => {
       const leaking = validHeader.replace("#pragma clang diagnostic pop\n", "");

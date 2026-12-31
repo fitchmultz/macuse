@@ -649,7 +649,9 @@ nodeTest(
     for (const verb of MACUSE_VERB_KEYS) {
       for (const object of ["", "Save"]) {
         for (const running of [true, false]) {
+          /** @type {string} */
           const enText = String(enHeadlineFn(object, verb, running, 1));
+          /** @type {string} */
           const deText = String(deHeadlineFn(object, verb, running, 1));
           assert.ok(enText.trim() !== "", `Empty en headline for ${verb}`);
           assert.ok(deText.trim() !== "", `Empty de headline for ${verb}`);

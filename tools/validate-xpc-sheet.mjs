@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { helperSwiftArgs, objcBridgeFlags } from "../lib/helper-build.mjs";
+import { compileSwift, helperSwiftArgs, objcBridgeFlags } from "../lib/helper-build.mjs";
 import { monitorChild, validationSession, withCleanup, withSignals } from "./macuse-utils.mjs";
-import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -72,29 +72,41 @@ async function buildFixture(dir, signal) {
     </dict></plist>`,
   );
   const native = join(root, "native");
+  const report = join(root, "tools/fixtures/xpc-report.swift");
   const excludedNative = new Set(["Main.swift", "ActBatch.swift"]);
   const sources = (await readdir(native))
     .filter(
       (name) => name.endsWith(".swift") && !excludedNative.has(name) && !name.startsWith("Daemon"),
     )
     .sort();
-  await exec(
-    "/usr/bin/xcrun",
+  await compileSwift(
     [
       ...helperSwiftArgs,
       ...objcBridgeFlags,
       "-import-objc-header",
       join(native, "ApplicationName.h"),
       ...sources.map((name) => join(native, name)),
-      // The fixture owns @main. Use the offline observation stub for Wait.swift.
+      // The inspector uses the helper's isolation and the offline observation stub for Wait.swift.
       join(root, "tools/tests/WaitConditionsTests.swift"),
-      join(root, "tools/fixtures/xpc-sheet.swift"),
+      report,
+      join(root, "tools/fixtures/xpc-inspect.swift"),
       "-o",
       probe,
     ],
-    { signal, timeout: execTimeoutMs },
+    { signal, timeoutMs: execTimeoutMs, label: "Compile XPC sheet inspector" },
   );
-  await copyFile(probe, binary);
+  await compileSwift(
+    [
+      ...helperSwiftArgs,
+      "-default-isolation",
+      "MainActor",
+      report,
+      join(root, "tools/fixtures/xpc-sheet.swift"),
+      "-o",
+      binary,
+    ],
+    { signal, timeoutMs: execTimeoutMs, label: "Compile XPC sheet fixture" },
+  );
   await exec("/usr/bin/codesign", ["--force", "--sign", "-", "--entitlements", entitlements, app], {
     signal,
     timeout: execTimeoutMs,
@@ -104,7 +116,7 @@ async function buildFixture(dir, signal) {
 
 /** @param {string} probe @param {AbortSignal} signal @param {...(string | number)} args */
 async function inspect(probe, signal, ...args) {
-  const { stdout } = await exec(probe, ["--inspect", ...args.map(String)], {
+  const { stdout } = await exec(probe, args.map(String), {
     signal,
     timeout: execTimeoutMs,
   });

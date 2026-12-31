@@ -1214,7 +1214,8 @@ nodeTest(
       (open) => open?.objects !== undefined,
       within("initial harness objects", context),
     );
-    const sessionObjects = openBeforeReload?.objects;
+    assert.ok(openBeforeReload !== undefined);
+    const sessionObjects = openBeforeReload.objects;
     assert.ok(sessionObjects !== undefined);
     const worker = await pluginFacet(join(pluginRoot, "roam"), "worker", context, { root });
     const harness = await testHarness(server, { plugins: [TEST_MODEL_PROVIDER] }, context);
@@ -1274,6 +1275,7 @@ nodeTest(
         const active = self.writable(false);
         /** @type {import("@earendil-works/pi-roam/v1/worker/harness").OpenHarness} */
         const fakeOpen = {
+          ...openBeforeReload,
           durable,
           closing: false,
           deadline,
@@ -1915,6 +1917,7 @@ nodeTest(
         const active = self.writable(false);
         /** @type {import("@earendil-works/pi-roam/v1/worker/harness").OpenHarness} */
         const replacementOpen = {
+          ...openBeforeReload,
           durable,
           closing: false,
           deadline,

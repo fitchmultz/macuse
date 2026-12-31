@@ -77,16 +77,19 @@ function assertTestGateValid(gate) {
 
 /** @param {string} phase @returns {import("./compat-gates.mjs").Gate[]} */
 function selectPhaseGates(phase) {
-  if (phase !== "compat" && phase !== "static" && phase !== "native" && phase !== "runtime") {
+  const native = phase === "native" || phase === "helper" || phase === "vision";
+  if (!native && phase !== "compat" && phase !== "static" && phase !== "runtime") {
     throw new Error(`Unknown acceptance phase: ${phase}`);
   }
-  if (phase === "native" && (process.platform !== "darwin" || process.arch !== "arm64")) {
+  if (native && (process.platform !== "darwin" || process.arch !== "arm64")) {
     throw new Error("check:native requires Apple Silicon macOS (darwin/arm64).");
   }
   const byPhase = {
     compat: compatGates,
     static: staticGates,
     native: nativeGates,
+    helper: nativeGates.filter((gate) => gate.name !== "vision"),
+    vision: nativeGates.filter((gate) => gate.name === "vision"),
     runtime: runtimeGates,
   };
   const selected = byPhase[phase];

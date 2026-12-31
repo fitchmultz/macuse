@@ -1,0 +1,4 @@
+# GitHub's Apple Silicon label is missing in actionlint 1.7.12.
+# Remove when actionlint recognizes it. Keep runs-on a single label.
+self-hosted-runner:
+  labels: [xcode-27]

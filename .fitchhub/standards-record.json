@@ -3,28 +3,16 @@
   "standards": [
     {
       "slug": "agent-baseline",
-      "version": "v1.8",
-      "url": "https://fitchhub.com/standards/agent-baseline/v1.8.md"
+      "version": "v1.9",
+      "url": "https://fitchhub.com/standards/agent-baseline/v1.9.md"
     },
     {
       "slug": "oxlint-oxfmt",
-      "version": "v6.4",
-      "url": "https://fitchhub.com/standards/oxlint-oxfmt/v6.4.md"
+      "version": "v6.5",
+      "url": "https://fitchhub.com/standards/oxlint-oxfmt/v6.5.md"
     }
   ],
-  "waivers": [
-    {
-      "id": "tsconfig-root-skip-lib-check",
-      "rule": "oxlint-oxfmt:4.2/skipLibCheck",
-      "scope": "tsconfig.json",
-      "approvedBy": "standards-audit-primitives-update",
-      "approvedAt": "2026-12-30",
-      "expiresOn": "2027-06-30",
-      "reason": "@earendil-works/pi-roam@1.12.0 (150 TS2344) and @earendil-works/chord@1.12.0 (17 TS2344 in dist/contracts/evolve.d.ts) fail under exactOptionalPropertyTypes: true; both are already at npm latest 1.12.0 and disabling exactOptionalPropertyTypes would weaken Macuse checks. happy-dom@21.0.4 also reports TS2694 in BrowserWindow.d.ts:692 under @types/node@24.19.5.",
-      "compensatingCheck": "tsconfig.declarations.json enforces skipLibCheck: false across all owned .d.mts files, and tools/tests/packed-consumer.test.mjs verifies the packed tarball in a bare Node consumer with skipLibCheck: false and exactOptionalPropertyTypes: true.",
-      "removalCommand": "test -x ./node_modules/.bin/tsc || exit 2; if ./node_modules/.bin/tsc --noEmit --skipLibCheck false >/dev/null 2>&1; then exit 0; else exit 1; fi"
-    }
-  ],
+  "waivers": [],
   "sizeOverrides": [
     {
       "path": "browser/page.js",

@@ -15,6 +15,15 @@ const pluginPath = fileURLToPath(new URL("../oxlint-suppressions-plugin.mjs", im
 const compilerMessage = /TypeScript suppression comments are forbidden here/;
 const lintMessage = /Only \/\/ oxlint-disable-next-line <rule> -- <reason> is allowed/;
 
+/** @param {string} name @returns {import("@oxlint/plugins").Rule} */
+function pluginRule(name) {
+  const rule = plugin.rules[name];
+  if (rule === undefined) {
+    throw new Error(`Missing plugin rule: ${name}`);
+  }
+  return rule;
+}
+
 /** @returns {NodeJS.ProcessEnv} */
 function plainOxlintEnv() {
   /** @type {NodeJS.ProcessEnv} */
@@ -31,12 +40,13 @@ nodeTest(
   () => {
     new RuleTester({ languageOptions: { sourceType: "module" } }).run(
       "no-disables",
-      plugin.rules["no-disables"],
+      pluginRule("no-disables"),
       {
         valid: [
           {
             filename: "tools/clean.mjs",
             code: [
+              "#!/usr/bin/env node",
               "// @ts-check",
               "// Mentions @ts-ignore and eslint-disable in prose.",
               'export const text = "// oxlint-disable";',
@@ -44,25 +54,55 @@ nodeTest(
             ].join("\n"),
           },
           {
+            filename: "tools/clean.ts",
+            code: "// Mentions \ufeff@ts-expect-error in prose.\nexport const ok = 1;",
+          },
+          {
             filename: "tools/fixture.test-d.ts",
             code: "// @ts-expect-error Invalid input must remain an error.\nexport const n: number = '';",
+          },
+          {
+            filename: "tools/fixture-block.test-d.ts",
+            code: "/*\n * @ts-expect-error Invalid input must remain an error.\n */\nexport const n: number = '';",
           },
         ],
         invalid: [
           ...["mjs", "ts"].flatMap((extension) =>
-            ["// @TS-IGNORE", "/// @TS-NOCHECK", "/*\n * @ts-ignore\n */", "/* @ts-nocheck */"].map(
-              (comment) => ({
-                filename: `tools/reject.${extension}`,
-                code: `${comment}\nexport const x = 1;`,
-                errors: [{ message: compilerMessage }],
-              }),
-            ),
+            [
+              "// @TS-IGNORE",
+              "/// @TS-NOCHECK",
+              "// \ufeff@ts-ignore",
+              "/// \ufeff@ts-nocheck",
+              "/*\n * @ts-ignore\n */",
+              "/* @ts-nocheck */",
+            ].map((comment) => ({
+              filename: `tools/reject.${extension}`,
+              code: `${comment}\nexport const x = 1;`,
+              errors: [{ message: compilerMessage }],
+            })),
           ),
           ...["mjs", "cjs", "js", "jsx"].map((extension) => ({
             filename: `tools/checked.${extension}`,
             code: "// @ts-expect-error A JavaScript error.\nexport const x = 1;",
             errors: [{ message: compilerMessage }],
           })),
+          ...["ts", "tsx", "mts", "cts", "test-d.ts"].flatMap((extension) =>
+            [
+              "//\ufeff@ts-expect-error Hidden directive.",
+              "// \ufeff@ts-expect-error Hidden directive.",
+              "/// \ufeff@ts-expect-error Hidden directive.",
+              "/* \ufeff@ts-expect-error Hidden directive. */",
+              "/** \ufeff@ts-expect-error Hidden directive. */",
+              "/*\n * \ufeff@ts-expect-error Hidden directive.\n */",
+              "/*\n\ufeff * @ts-expect-error Hidden directive.\n */",
+              "/*\u2028 * \ufeff@ts-expect-error Hidden directive. */",
+              "/*\n * @ts-expect-error First line.\n * \ufeff@ts-expect-error Second line.\n */",
+            ].map((comment) => ({
+              filename: `tools/feff.${extension}`,
+              code: `${comment}\nexport const x = 1;`,
+              errors: [{ message: compilerMessage }],
+            })),
+          ),
         ],
       },
     );
@@ -77,15 +117,28 @@ nodeTest(
     writeFileSync(
       join(cwd, ".oxlintrc.json"),
       JSON.stringify({
+        plugins: ["eslint", "typescript"],
         jsPlugins: [pluginPath],
         options: { respectEslintDisableDirectives: false, reportUnusedDisableDirectives: "error" },
-        rules: { "no-var": "error", "repo-policy/no-disables": "error" },
+        rules: {
+          "no-var": "error",
+          "typescript/ban-ts-comment": [
+            "error",
+            {
+              "ts-check": false,
+              "ts-expect-error": true,
+              "ts-ignore": true,
+              "ts-nocheck": true,
+            },
+          ],
+          "repo-policy/no-disables": "error",
+        },
       }),
     );
-    /** @param {string} code */
-    function lint(code) {
-      writeFileSync(join(cwd, "fixture.mjs"), `${code}\n`);
-      const { status, stdout, stderr } = spawnSync(oxlint, ["--format=default", "fixture.mjs"], {
+    /** @param {string} code @param {string} [filename] */
+    function lint(code, filename = "fixture.mjs") {
+      writeFileSync(join(cwd, filename), `${code}\n`);
+      const { status, stdout, stderr } = spawnSync(oxlint, ["--format=default", filename], {
         cwd,
         encoding: "utf8",
         env: plainOxlintEnv(),
@@ -105,6 +158,31 @@ nodeTest(
     );
     assert.notEqual(selfTargeted.status, 0, selfTargeted.output);
     assert.match(selfTargeted.output, lintMessage);
+
+    const plainTsExpectError = lint(
+      "// @ts-expect-error Plain suppression.\nexport const x: number = 1;",
+      "fixture.ts",
+    );
+    assert.equal(plainTsExpectError.status, 1, plainTsExpectError.output);
+    assert.match(plainTsExpectError.output, /typescript\(ban-ts-comment\)/u);
+
+    for (const bypass of [
+      "// oxlint-disable-next-line typescript/ban-ts-comment -- Bypass.\n// @ts-expect-error Hidden type error.\nexport const x: number = 1;",
+      "// oxlint-disable-next-line @typescript-eslint/ban-ts-comment -- Bypass.\n// @ts-expect-error Hidden type error.\nexport const x: number = 1;",
+      "// oxlint-disable-next-line ban-ts-comment -- Bypass.\n// @ts-expect-error Hidden type error.\nexport const x: number = 1;",
+      "// oxlint-disable-next-line typescript/ban-ts-comment-- -- Bypass.\n// @ts-expect-error Hidden type error.\nexport const x: number = 1;",
+    ]) {
+      const result = lint(bypass, "fixture.ts");
+      assert.notEqual(result.status, 0, result.output);
+      assert.match(result.output, lintMessage);
+    }
+
+    const feffTsExpectError = lint(
+      "// \ufeff@ts-expect-error Hidden with FEFF.\nexport const x: number = 1;",
+      "fixture.ts",
+    );
+    assert.equal(feffTsExpectError.status, 1, feffTsExpectError.output);
+    assert.match(feffTsExpectError.output, compilerMessage);
   },
 );
 
@@ -114,6 +192,8 @@ nodeTest("suppression rule rejects unsupported directives and missing reasons", 
     "// eslint-disable no-var",
     "// eslint-disable-next-line no-var -- Reason.",
     "// eslint-disable-line no-var -- Reason.",
+    "// eslint-enable",
+    "// eslint-enable no-var",
     "// oxlint-disable no-var -- Reason.",
     "// oxlint-enable no-var",
     "// oxlint-disable-line no-var -- Reason.",
@@ -123,16 +203,26 @@ nodeTest("suppression rule rejects unsupported directives and missing reasons", 
     "// oxlint-disable-next-line no-var no-debugger -- Reason.",
     "// oxlint-disable-next-line no-var, -- Reason.",
     "// oxlint-disable-next-line no-var --- Reason.",
+    "// oxlint-disable-next-line no-var-- -- Malformed separator suffix.",
     "// oxlint-disable-next-line no-var",
     "// oxlint-disable-next-line no-var --   ",
     "// oxlint-disable-next-line",
+    "// oxlint-disable-next-line -- Blanket with reason.",
     "// oxlint-disable-next-line * -- Blanket exception.",
     "// oxlint-disable-next-line repo-policy/no-disables -- Self-targeted exception.",
     "// oxlint-disable-next-line repo-policy/no-nested-node-test -- Policy exception.",
+    "// oxlint-disable-next-line no-disables -- Unqualified self-disable.",
+    "// oxlint-disable-next-line no-nested-node-test -- Unqualified policy disable.",
+    "// oxlint-disable-next-line ban-ts-comment -- Compiler comment bypass.",
+    "// oxlint-disable-next-line typescript/ban-ts-comment -- Compiler comment bypass.",
+    "// oxlint-disable-next-line @typescript-eslint/ban-ts-comment -- Compiler comment bypass.",
+    "// oxlint-disable-next-line compiler-comments/ban-ts-comment -- Compiler comment bypass.",
+    "// oxlint-disable-next-line typescript/ban-ts-comment-- -- Separator spoof.",
+    "// \ufeffoxlint-disable-next-line no-var -- Leading FEFF.",
   ]) {
     assert.throws(
       () =>
-        tester.run("no-disables", plugin.rules["no-disables"], {
+        tester.run("no-disables", pluginRule("no-disables"), {
           valid: [{ filename: "tools/fixture.mjs", code: `${comment}\nexport const x = 1;` }],
           invalid: [],
         }),
@@ -146,7 +236,7 @@ nodeTest("nodeTest permits module registrations and requires t.test for subtests
   const filename = "tools/tests/example.test.mjs";
   new RuleTester({ languageOptions: { sourceType: "module" } }).run(
     "no-nested-node-test",
-    plugin.rules["no-nested-node-test"],
+    pluginRule("no-nested-node-test"),
     {
       valid: [
         'nodeTest("outer", (t) => { return t.test("child", () => 1); });',
