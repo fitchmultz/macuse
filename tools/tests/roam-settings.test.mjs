@@ -12,14 +12,17 @@ import {
   contribute,
   defineFacet,
   idOf,
+  sessionOf,
+  sleep,
   until,
   withAbortSignal,
   withTicks,
   Workspace,
 } from "@earendil-works/pi-roam/v1";
 import { AgentTools } from "@earendil-works/pi-roam/v1/harness";
-import { Machine } from "@earendil-works/pi-roam/v1/environments";
+import { Machine, ThisDevice } from "@earendil-works/pi-roam/v1/environments";
 import { makeThing, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
+import { SessionControl, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import {
   builtInPlugin,
   ids,
@@ -30,6 +33,7 @@ import {
   TEST_MODEL_PROVIDER,
   testHarness,
   testServer,
+  thingsStore,
   within,
 } from "@earendil-works/pi-roam/v1/testing";
 import { createRegistry, Harness, NodeExecutionEnv } from "@earendil-works/pi-roam/v1/worker";
@@ -374,6 +378,54 @@ nodeTest(
     assert.equal(settleIdleTimeoutDraft(undefined, "60000"), undefined);
   },
 );
+
+nodeTest("Roam worker exits cleanly on idle with Macuse location tracking active", async (t) => {
+  const ctx = withAbortSignal(AbortSignal.timeout(25_000), context);
+  const pluginRoot = stagePluginWithSpy("macuse.roam.worker.idle");
+  t.after(() => rmSync(pluginRoot, { recursive: true, force: true }));
+  const server = await testServer({ plugins: [pluginRoot, TEST_MODEL_PROVIDER] }, ctx);
+  t.after(() => server.close(context));
+  const machine = await server.host.root(async (root) => {
+    const device = await root.get(OneThing, { kind: ThisDevice.name });
+    return ids.thing(await until(device.thing, (id) => id !== "", root), ThisDevice);
+  }, ctx);
+  const by = await owner(server, ctx);
+  const store = await thingsStore(server.host, ctx);
+  const session = sessionOf(
+    await store.makeWorkspace(
+      {
+        kind: SessionWorkspace.name,
+        workspace: store.pi,
+        name: "Macuse idle worker",
+        input: {
+          model: null,
+          location: { kind: "folder", location: { machine, folder: ids.folder(server.home) } },
+        },
+        by: { kind: "person", person: by.person },
+      },
+      ctx,
+    ),
+  );
+
+  const control = await server.host.get(SessionControl, { session }, ctx);
+  try {
+    assert.equal((await control.answer({}, ctx)).state, "idle");
+    assert.equal((await server.workers(ctx))[session]?.status, "running");
+  } finally {
+    control.release();
+  }
+
+  // The real runner removes a cleanly exited worker but retains a failed exit.
+  for (;;) {
+    const worker = (await server.workers(ctx))[session];
+    if (worker === undefined) {
+      break;
+    }
+    assert.notEqual(worker.status, "failed", JSON.stringify(worker));
+    await sleep(50, ctx);
+  }
+  assert.deepEqual(server.errors, []);
+});
 
 nodeTest(
   "Roam server persists Macuse settings across restarts, enforces roles, and supports pi.json policy locks",

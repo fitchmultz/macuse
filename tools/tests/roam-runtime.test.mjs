@@ -9,6 +9,7 @@ import {
   NO_THING,
   ShareList,
   until,
+  withAbortSignal,
 } from "@earendil-works/pi-roam/v1";
 import { Machine } from "@earendil-works/pi-roam/v1/environments";
 import { ids } from "@earendil-works/pi-roam/v1/testing";
@@ -343,6 +344,8 @@ nodeTest(
     let part;
     /** @type {(() => Promise<void>) | undefined} */
     let dispose;
+    const owner = new AbortController();
+    const routineContext = withAbortSignal(owner.signal, context);
     /** @typedef {ReturnType<typeof signalValue<readonly import("@earendil-works/pi-roam/v1/worker").Extension[]>>} ExtensionSignal */
     factory(
       {},
@@ -357,11 +360,13 @@ nodeTest(
           }
           return registry === HarnessPlugins ? plugins : undefined;
         },
-        on(
-          /** @type {{ subscribe: (listener: unknown) => unknown }} */ source,
-          /** @type {unknown} */ listener,
-        ) {
-          source.subscribe(listener);
+        /**
+         * @template T
+         * @param {ReturnType<typeof signalValue<T>>} source
+         * @param {(event: {kind: "value"; value: T}, ctx: typeof context) => unknown} listener
+         */
+        on(source, listener) {
+          source.subscribe((event) => listener(event, routineContext));
         },
         contribute(
           /** @type {unknown} */ registry,
@@ -382,6 +387,8 @@ nodeTest(
     /** @type {{ watchStopped?: Promise<void> }} */
     const cleanup = {};
     t.after(async () => {
+      // Chord aborts the routine at the seal, before calling the native closer.
+      owner.abort();
       await stop();
       await cleanup.watchStopped;
     });

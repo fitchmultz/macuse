@@ -4,7 +4,6 @@ import { dirname, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pluginFile } from "@earendil-works/chord/plugins";
 import {
-  BACKGROUND_CONTEXT,
   type Context,
   contribute,
   defineFacet,
@@ -312,26 +311,19 @@ export default defineFacet((host, facet) => {
         settled = pendingStop;
       }
     };
-    let locationWatch: { open: OpenHarness; controller: AbortController } | undefined;
-    let locationWatchSettled = Promise.resolve();
-    const stopLocationWatch = (): Promise<void> => {
-      const watch = locationWatch;
-      locationWatch = undefined;
-      watch?.controller.abort();
-      return locationWatchSettled;
-    };
     self.open(
       () => Promise.resolve(controller),
       async () => {
         disposed = true;
-        const watchStopped = stopLocationWatch();
         allowedTools = new Set();
         queueStop();
-        await watchStopped;
         await awaitPendingStop();
       },
     );
 
+    const locationWatch = self.writable<
+      { open: OpenHarness; controller: AbortController } | undefined
+    >(undefined);
     let hostCompatible = false;
     const hostReady = self.writable<boolean>(true);
     let probeGeneration = 0;
@@ -503,8 +495,7 @@ export default defineFacet((host, facet) => {
       );
     };
 
-    const watchHarnessLocations = async (open: OpenHarness, signal: AbortSignal): Promise<void> => {
-      const ctx = withAbortSignal(signal, BACKGROUND_CONTEXT);
+    const watchHarnessLocations = async (open: OpenHarness, ctx: Context): Promise<void> => {
       const pending = new Set<Promise<boolean>>();
       const watchLocationChange = async (): Promise<void> => {
         const attempt = new AbortController();
@@ -540,7 +531,7 @@ export default defineFacet((host, facet) => {
           reportError("Macuse could not watch Roam conversation locations", failure.error, ctx);
           hostReady.set(true);
           // Keep the same supervisor so a harness change or disposal can cancel the retry.
-          await delay(backoff, undefined, { signal, ref: false });
+          await delay(backoff, undefined, { signal: ctx.abortSignal, ref: false });
           backoff = Math.min(backoff * 2, 30_000);
         }
       } finally {
@@ -554,38 +545,41 @@ export default defineFacet((host, facet) => {
       }
     });
 
+    // Chord cancels this routine when it seals the object, before native close runs.
+    self.on(locationWatch, async ({ value: watch }, ctx) => {
+      if (watch === undefined) {
+        return;
+      }
+      const watchCtx = withAbortSignal(watch.controller.signal, ctx);
+      try {
+        await watchHarnessLocations(watch.open, watchCtx);
+      } catch (error) {
+        if (!isAborted(watchCtx)) {
+          locationWatch.set(undefined);
+          hostReady.set(true);
+          reportError("Macuse location tracking stopped", error, watchCtx);
+        }
+      }
+    });
+
     const reconcileLocationWatch = (open: OpenHarness | undefined): void => {
-      const previous = stopLocationWatch();
+      locationWatch.value?.controller.abort();
       verifiedHosts = new Map();
       localDefault = false;
       hostCompatible = false;
       const enabled = allowedTools.size > 0;
       hostReady.set(!enabled);
       installed.set([emptyExtension]);
-      if (enabled && open !== undefined) {
-        const watchController = new AbortController();
-        locationWatch = { open, controller: watchController };
-        locationWatchSettled = previous
-          .then(() =>
-            watchController.signal.aborted
-              ? undefined
-              : watchHarnessLocations(open, watchController.signal),
-          )
-          .catch((error: unknown) => {
-            if (locationWatch?.controller === watchController) {
-              locationWatch = undefined;
-              hostReady.set(true);
-              reportError("Macuse location tracking stopped", error);
-            }
-          });
-      }
+      locationWatch.set(
+        enabled && open !== undefined ? { open, controller: new AbortController() } : undefined,
+      );
     };
 
-    self.on(harness, ({ value: open }) => {
-      if (disposed || (locationWatch !== undefined && locationWatch.open === open)) {
+    self.on(harness, ({ value: open }, ctx) => {
+      if (isAborted(ctx) || (open !== undefined && locationWatch.value?.open === open)) {
         return;
       }
-      if (locationWatch !== undefined) {
+      if (locationWatch.value !== undefined) {
         queueStop();
       }
       reconcileLocationWatch(open);
