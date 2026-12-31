@@ -119,7 +119,7 @@ extension SetValueTest {
     try require(!d4.sent)
   }
 
-  static func checkSetCheckedPreflight() async throws {
+  static func checkSetCheckedPreflight() throws {
     func preflight(_ checked: Any?) throws {
       let press: Object = ["type": "press", "ref": ["role": kAXButtonRole]]
       var toggle: Object = ["type": "set_checked", "ref": ["role": kAXCheckBoxRole]]
@@ -129,7 +129,7 @@ extension SetValueTest {
         for: request.actions.get(), baseTarget: request.params, store: SnapshotStore())
     }
     for invalid: Any? in [nil, NSNull(), 0, 1, "false"] {
-      try await expectRPCError(
+      try expectRPCError(
         .invalidArgument, "invalid set_checked must reject the batch before press"
       ) {
         try preflight(invalid)
@@ -138,7 +138,7 @@ extension SetValueTest {
     try preflight(false)
   }
 
-  static func checkSetValuePreflight() async throws {
+  static func checkSetValuePreflight() throws {
     func preflight(_ value: Any?, verify: Any? = nil) throws {
       let press: Object = ["type": "press", "ref": ["role": kAXButtonRole]]
       var setValue: Object = ["type": "set_value", "ref": ["role": kAXTextFieldRole]]
@@ -149,14 +149,14 @@ extension SetValueTest {
         for: request.actions.get(), baseTarget: request.params, store: SnapshotStore())
     }
     for invalid: Any? in [nil, NSNull(), ["nested"], ["key": "value"]] {
-      try await expectRPCError(
+      try expectRPCError(
         .invalidArgument, "invalid set_value scalar must reject the batch before press"
       ) {
         try preflight(invalid)
       }
     }
     for invalidVerify: Any in ["bogus", "", 123, true, ["exact"]] {
-      try await expectRPCError(
+      try expectRPCError(
         .invalidArgument, "invalid set_value verify must reject the batch before press"
       ) {
         try preflight("text", verify: invalidVerify)
@@ -293,7 +293,7 @@ extension SetValueTest {
       nil, el, NSNumber(value: Double.infinity), NSNumber(value: Double.nan),
     ] {
       value = invalid
-      try await expectRPCError(.unsupportedAction, "missing, composite or nonfinite AXValue") {
+      try expectRPCError(.unsupportedAction, "missing, composite or nonfinite AXValue") {
         _ = try readScalarValue(ref, readAttribute: attribute)
       }
     }
@@ -312,7 +312,7 @@ extension SetValueTest {
     }
     reads = 0
     subrole = "AXSecureTextField"
-    try await expectRPCError(.permissionDenied, "live secure subrole") {
+    try expectRPCError(.permissionDenied, "live secure subrole") {
       _ = try readScalarValue(ref, readAttribute: attribute)
     }
     try await expectRPCError(.permissionDenied, "secure control") {

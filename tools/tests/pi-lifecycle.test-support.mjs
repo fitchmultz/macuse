@@ -42,7 +42,8 @@ export const builtEntry = fileURLToPath(
   new URL("../../dist/extensions/macuse.js", import.meta.url),
 );
 const repo = fileURLToPath(new URL("../../", import.meta.url));
-const nativeClient = new URL("../../lib/native-client.mjs", import.meta.url).href;
+const nativeClientPath = new URL("../../lib/native-client.mjs", import.meta.url).pathname;
+const helperBundlePath = new URL("../../lib/helper-bundle.mjs", import.meta.url).pathname;
 
 /**
  * @param {import("node:test").TestContext} t
@@ -54,6 +55,7 @@ export async function fixture(t, options = {}) {
     ...process.env,
     HOME: temp.path,
     MACUSE_HOST_ID: "0123456789abcdef",
+    MACUSE_NO_PERMISSION_PROMPT: "1",
     PI_PACKAGE_DIR: root,
     TMPDIR: temp.path,
   });
@@ -61,17 +63,29 @@ export async function fixture(t, options = {}) {
     throw new Error("Unexpected network in offline lifecycle test");
   });
 
-  // Each test gets its own mock transport bindings, even after Pi reloads the package.
-  const tag = `?fixture=${encodeURIComponent(temp.path)}`;
+  // Keep one transport per test while Fitch Pi reloads the client on each generation.
+  const fixtureUrl = new URL("./native-stream-fixture.mjs", import.meta.url);
+  fixtureUrl.searchParams.set("fixture", temp.path);
+  fixtureUrl.searchParams.set("piReload", "fixture");
   /** @returns {Promise<typeof import("./native-stream-fixture.mjs")>} */
-  const loadNative = () =>
-    import(new URL(`./native-stream-fixture.mjs${tag}`, import.meta.url).href);
+  const loadNative = () => import(fixtureUrl.href);
   const native = await loadNative();
   const transportHook = native.mockHelperBundle();
   const clientHook = registerHooks({
     resolve(specifier, context, next) {
       const resolved = next(specifier, context);
-      return resolved.url === nativeClient ? { ...resolved, url: resolved.url + tag } : resolved;
+      if (!resolved.url.startsWith("file:")) {
+        return resolved;
+      }
+      const parsed = new URL(resolved.url);
+      if (parsed.pathname === helperBundlePath && context.parentURL !== fixtureUrl.href) {
+        throw new Error("Unexpected unmocked helper-bundle import in offline lifecycle test");
+      }
+      if (parsed.pathname === nativeClientPath) {
+        parsed.searchParams.set("fixture", temp.path);
+        return { ...resolved, url: parsed.href };
+      }
+      return resolved;
     },
   });
   /** @type {Array<Awaited<ReturnType<PiPublic["createAgentSession"]>>["session"]>} */

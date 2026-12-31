@@ -543,6 +543,7 @@ extension NativeObservationTest {
     let composite = c.node(kAXCellRole, [kAXChildrenAttribute: [c.live, c.secret, region]])
     let numeric = c.node(kAXCellRole, [kAXValueAttribute: 42])
     c.set(c.rowB, "AXCells", [composite, numeric])
+    c.set(c.rowC, kAXTitleAttribute, nil)
     c.set(c.rowC, kAXValueAttribute, 7)
     let displayed = try requireRows(c.reader.read(["start": 1]))
     let labels = try requireValue(displayed[0]["cells"] as? [String])

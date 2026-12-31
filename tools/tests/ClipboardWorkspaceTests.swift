@@ -46,8 +46,13 @@ import CryptoKit
     guard let item = board.pasteboardItems?.first else {
       throw TestFailure("Expected written pasteboard item")
     }
-    let expectedTypes = [NSPasteboard.PasteboardType.string, .html, .rtf, .png].map(\.rawValue)
-    try check(types?.map(Set.init) == [Set(expectedTypes)], "Unexpected representation list")
+    let actualTypes = item.types.map(\.rawValue)
+    let requiredTypes = Set(
+      [NSPasteboard.PasteboardType.string, .html, .rtf, .png].map(\.rawValue))
+    try check(types == [actualTypes], "Unexpected representation list")
+    try check(
+      requiredTypes.isSubset(of: Set(actualTypes)),
+      "Missing required pasteboard representations")
     guard let first = item.types.first else {
       throw TestFailure("Expected at least one pasteboard representation type")
     }

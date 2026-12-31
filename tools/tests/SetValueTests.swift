@@ -16,8 +16,8 @@ import Foundation
     try checkReadbackResponses()
     try checkSecureFieldVerificationAndRedaction()
     try await checkPerformSetValuePreDispatchValidation()
-    try await checkSetCheckedPreflight()
-    try await checkSetValuePreflight()
+    try checkSetCheckedPreflight()
+    try checkSetValuePreflight()
     try checkAXErrorDescriptions()
     try await checkControlValues()
     try await checkWriteAndVerifyAXAsyncNativeFormatter()
@@ -40,7 +40,7 @@ import Foundation
     let cases: [(SetValueVerifyMode, Bool, Any, Any, SetValueMatchKind?)] = [
       (.exact, false, "Verified Ω🦊", "Verified Ω🦊", .exact),
       (.exact, false, NSNumber(value: 42), NSNumber(value: 42), .exact),
-      (.exact, false, kCFBooleanTrue, NSNumber(value: 1), nil),
+      (.exact, false, kCFBooleanTrue as NSNumber, NSNumber(value: 1), nil),
       (.exact, false, webExpected, webActual, nil),
       (.exact, false, "a\r\nb", "a\nb", nil),
       (.exact, true, webExpected, webActual, .normalized),
@@ -48,9 +48,9 @@ import Foundation
       (.exact, true, "hello", "hello ", nil),
       (.normalized, false, "hello\r\nworld", "\u{FEFF}  hello\nworld \u{200B}\n", .normalized),
       (.normalized, false, "100", "$100", nil),
-      (.normalized, false, kCFBooleanTrue, NSNumber(value: 1), .normalized),
-      (.normalized, false, NSNumber(value: 0), kCFBooleanFalse, .normalized),
-      (.normalized, false, kCFBooleanTrue, NSNumber(value: 2), nil),
+      (.normalized, false, kCFBooleanTrue as NSNumber, NSNumber(value: 1), .normalized),
+      (.normalized, false, NSNumber(value: 0), kCFBooleanFalse as NSNumber, .normalized),
+      (.normalized, false, kCFBooleanTrue as NSNumber, NSNumber(value: 2), nil),
     ]
     for (mode, inWebArea, expected, actual, match) in cases {
       try require(
@@ -145,8 +145,8 @@ import Foundation
       _ = try JSONSerialization.data(withJSONObject: result)
     }
     let boolean = setValueVerificationError(
-      mode: .exact, sample: .scalar(kCFBooleanFalse), dispatched: true)
-    try require(sameValue((boolean.details as? Object)?["actual"], kCFBooleanFalse))
+      mode: .exact, sample: .scalar(kCFBooleanFalse as NSNumber), dispatched: true)
+    try require(sameValue((boolean.details as? Object)?["actual"], kCFBooleanFalse as NSNumber))
 
     let baseline = setValueVerificationError(
       mode: .changed, sample: .unreadable(.attributeUnsupported), dispatched: false,

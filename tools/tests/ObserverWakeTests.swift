@@ -103,13 +103,13 @@ func AXObserverAddNotification(
   }
 
   @MainActor private static func checkAXObserverTeardown() async throws {
+    let pid = getpid()
+    let subject = AXUIElementCreateApplication(pid)
+    let first = AXWatch.on(pid, subject, ["one"])
+    let both = AXWatch.on(pid, subject, ["one", "other"])
+
     let fixture = ObserverFixture(unsupportedFirstAdd: true)
     try await ObserverFixture.$current.withValue(fixture) {
-      let pid = getpid()
-      let subject = AXUIElementCreateApplication(pid)
-      let first = AXWatch.on(pid, subject, ["one"])
-      let both = AXWatch.on(pid, subject, ["one", "other"])
-
       let wake = AXWake()
       defer { wake.invalidate() }
       var notifications: [String] = []
@@ -154,14 +154,17 @@ func AXObserverAddNotification(
       try check(!wake.setWatches(first), "Invalidated AXWake accepted watches")
       wake.signal()
       try check(wake.revision == 1, "Invalidated AXWake mutated revision on signal")
+    }
 
+    let deinitFixture = ObserverFixture()
+    try ObserverFixture.$current.withValue(deinitFixture) {
       weak var dead: AXWake?
       do {
         let automatic = AXWake()
         dead = automatic
         try check(automatic.setWatches(first), "Could not install deinit fixture watch")
       }
-      let stale = try fixture.observer(for: pid)
+      let stale = try deinitFixture.observer(for: pid)
       try check(dead == nil, "AXWake leaked via observer context")
       try check(stale.removed == ["one"], "isolated deinit did not remove installed watch")
       try check(!CFRunLoopSourceIsValid(stale.source), "isolated deinit left run loop source valid")

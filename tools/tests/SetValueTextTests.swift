@@ -43,10 +43,10 @@ extension SetValueTest {
     }
     for value: CFTypeRef in [kCFNull, NSNumber(value: 42)] {
       attrs.merge([kAXValueAttribute], [value])
-      try await expectRPCError(.unsupportedAction, "no string AXValue") { _ = try read() }
+      try expectRPCError(.unsupportedAction, "no string AXValue") { _ = try read() }
     }
     attrs.merge([kAXValueAttribute], nil, status: .cannotComplete)
-    try await expectRPCError(.actionFailed, "unavailable AXValue") { _ = try read() }
+    try expectRPCError(.actionFailed, "unavailable AXValue") { _ = try read() }
     func query(_ kind: String, _ action: Object) throws -> Object {
       try TextRead(kind, action).read(ref) { _, key in try attrs.checked(key) }
     }
@@ -63,7 +63,7 @@ extension SetValueTest {
     let empty = try query("read_text", ["range": ["location": 17, "length": 0]])
     try require(empty["text"] as? String == "")
     for (location, length) in [(0, 2), (4, 0), (5, 2), (11, 1), (17, 1)] {
-      try await expectRPCError(.invalidArgument, "split or out of bounds") {
+      try expectRPCError(.invalidArgument, "split or out of bounds") {
         _ = try query("read_text", ["range": ["location": location, "length": length]])
       }
     }
@@ -83,7 +83,7 @@ extension SetValueTest {
         missing["matchCount"] as? Int == 0 && (missing["ranges"] as? [Object])?.isEmpty == true)
       try require(missing["hasMore"] as? Bool == false)
     }
-    try await checkFindPages(ref, attrs)
+    try checkFindPages(ref, attrs)
     let selection = TextSelection(value: "🦊 🦊", range: NSRange(location: 3, length: 2))
     func verify(_ selected: String?, moveDuringRead: Bool = false) throws {
       var range = CFRange(location: 3, length: 2)
@@ -100,27 +100,27 @@ extension SetValueTest {
     }
     try verify("🦊")
     try verify(nil)
-    try await expectRPCError(
+    try expectRPCError(
       .targetChanged, "selection moved to an identical occurrence during value read"
     ) {
       try verify("🦊", moveDuringRead: true)
     }
-    try await expectRPCError(.verificationFailed, "stale selected text at the requested range") {
+    try expectRPCError(.verificationFailed, "stale selected text at the requested range") {
       try verify("🦉")
     }
     attrs.merge([kAXSubroleAttribute], ["AXSecureTextArea" as CFString])
-    try await expectRPCError(.permissionDenied, "secure selection readback") { try verify("🦊") }
-    try await expectRPCError(.permissionDenied, "live secure subrole before value access") {
+    try expectRPCError(.permissionDenied, "secure selection readback") { try verify("🦊") }
+    try expectRPCError(.permissionDenied, "live secure subrole before value access") {
       _ = try read()
     }
-    try await expectRPCError(.permissionDenied, "secure selection") {
+    try expectRPCError(.permissionDenied, "secure selection") {
       _ = try query("read_text", ["selectionOnly": true])
     }
-    try await expectRPCError(.permissionDenied, "secure search") {
+    try expectRPCError(.permissionDenied, "secure search") {
       _ = try query("find_text", ["text": "aba"])
     }
     attrs.merge([kAXSubroleAttribute], nil, status: .apiDisabled)
-    try await expectRPCError(.permissionDenied, "unavailable security metadata") { _ = try read() }
+    try expectRPCError(.permissionDenied, "unavailable security metadata") { _ = try read() }
 
     let window = NativeWindow(
       app: NativeApp(pid: pid), birth: "fixture", el: el, id: 42, cg: nil,
@@ -140,7 +140,7 @@ extension SetValueTest {
     try require(!dispatch.sent)
   }
 
-  static func checkFindPages(_ ref: StoredElement, _ attrs: AXBatch) async throws {
+  static func checkFindPages(_ ref: StoredElement, _ attrs: AXBatch) throws {
     func find(_ value: String, _ action: Object) throws -> Object {
       try TextRead("find_text", action).read(ref) { _, key in
         if key == kAXValueAttribute { return value as CFString }
@@ -165,7 +165,7 @@ extension SetValueTest {
     let total = try find(String(repeating: " ", count: 100_000), ["text": " ", "count": 0])
     try require(total["matchCount"] as? Int == 100_000 && total["hasMore"] as? Bool == true)
     try require((total["ranges"] as? [Object])?.isEmpty == true)
-    try await expectRPCError(.actionFailed, "expired find_text scan") {
+    try expectRPCError(.actionFailed, "expired find_text scan") {
       _ = try TextRead("find_text", ["text": "a"]).read(ref, deadline: .now()) { _, key in
         try attrs.checked(key)
       }
@@ -173,7 +173,7 @@ extension SetValueTest {
 
     for key in ["start", "count"] {
       for invalid: Any in [-1, 1.5, true, "1", NSNull()] {
-        try await expectRPCError(.invalidArgument, "invalid find_text \(key)") {
+        try expectRPCError(.invalidArgument, "invalid find_text \(key)") {
           _ = try TextRead("find_text", ["text": "x", key: invalid])
         }
       }
@@ -224,7 +224,7 @@ extension SetValueTest {
       ("replace_text", ["oldText": "x", "newText": "", "occurrence": 0]),
     ]
     for (kind, args) in invalid {
-      try await expectRPCError(.invalidArgument, "preflight \(kind)") {
+      try expectRPCError(.invalidArgument, "preflight \(kind)") {
         var action = args
         action["ref"] = ["role": kAXTextAreaRole]
         _ = try GlobalAction.preflightTarget(
@@ -243,7 +243,7 @@ extension SetValueTest {
     }
     let last = try replace("last").ranges(in: text)
     try require(last == [NSRange(location: 4, length: 2)])
-    try await expectRPCError(.targetNotFound, "missing occurrence") {
+    try expectRPCError(.targetNotFound, "missing occurrence") {
       _ = try replace(3).ranges(in: text)
     }
     let edit = try replace("all", with: "aa🦊")

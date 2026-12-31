@@ -55,14 +55,14 @@ export const legacy = {
 /** @param {import('node:stream').Readable} output */
 export async function waitReadyFrame(output) {
   let bytes = Buffer.alloc(0);
-  while (bytes.length < readyFrame.length) {
-    const chunk = /** @type {unknown} */ (output.read(readyFrame.length - bytes.length));
-    if (Buffer.isBuffer(chunk)) {
-      bytes = Buffer.concat([bytes, chunk]);
-      continue;
+  // The host writes the header and body separately. Drain each chunk before
+  // waiting for more, leaving stdout open for the backpressure tests.
+  for await (const chunk of output.iterator({ destroyOnReturn: false })) {
+    assert.ok(Buffer.isBuffer(chunk));
+    bytes = Buffer.concat([bytes, chunk]);
+    if (bytes.length >= readyFrame.length) {
+      break;
     }
-    assert.equal(output.readableEnded, false, "host exited before emitting readiness frame");
-    await Promise.race([once(output, "readable"), once(output, "end")]);
   }
   assert.deepEqual(bytes, readyFrame);
 }

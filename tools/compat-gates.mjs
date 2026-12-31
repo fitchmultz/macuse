@@ -131,6 +131,8 @@ export const nativeGates = [
     : []),
   testGate("helper", helperTests, nativeTestTimeoutMs),
   testGate("observation", observationTests, nativeTestTimeoutMs),
+  // Roam validates the package's built exports before exercising worker teardown.
+  build,
   platform,
   testGate("vision", visionTests, nativeTestTimeoutMs),
 ];
