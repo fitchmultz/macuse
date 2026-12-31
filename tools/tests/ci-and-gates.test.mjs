@@ -392,6 +392,7 @@ nodeTest("repo guards reject ignored sources and unsafe added workflows or nativ
     `${readOnly}${caller}    with:\n      token: \${{ SECRETS.FOO }}\n`,
     `${readOnly}${caller}    env:\n      TOKEN: \${{ secrets.BAR }}\n`,
     `${readOnly}env:\n  TOKEN: \${{ secrets.BAZ }}\n${caller}`,
+    `${readOnly}env:\n  TOKEN: \${{ format('{0}', '}}') && secrets.BAZ }}\n${caller}`,
     `${readOnly}${caller}    if: \${{ secrets.ENABLE == '1' }}\n`,
   ];
   for (const contents of rejectedCallers) {
@@ -546,8 +547,7 @@ nodeTest("check-waivers enforces exact workflow scopes and decision metadata", (
   };
 
   acceptWaiver(baseWaiver);
-  acceptWaiver({ ...baseWaiver, decisionRef: "MAC-276" });
-  acceptWaiver({ ...baseWaiver, decisionRef: "MAC-276", decidedBy: "delegate-reviewer" });
+  acceptWaiver({ ...baseWaiver, decisionRef: "fixture", decidedBy: "delegate-reviewer" });
   acceptWaiver({
     ...baseWaiver,
     id: "generated-skip-lib-check",
@@ -580,8 +580,13 @@ nodeTest("check-waivers enforces exact workflow scopes and decision metadata", (
   );
   rejectWaiver({ ...baseWaiver, decisionRef: "   " }, /decisionRef: must be a non-empty/u);
   rejectWaiver(
-    { ...baseWaiver, decisionRef: "MAC-276", decidedBy: "" },
+    { ...baseWaiver, decisionRef: "fixture", decidedBy: "" },
     /decidedBy: must be a non-empty string/u,
   );
   rejectWaiver({ ...baseWaiver, program: " " }, /program: must be a non-empty/u);
+
+  const [baseline] = standards;
+  assert.ok(baseline);
+  baseline.url = "https:example.com";
+  rejectWaiver(baseWaiver, /standards\[0\]\.url: must be a valid https:/u);
 });

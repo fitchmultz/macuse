@@ -134,7 +134,8 @@ function requireFailurePropagation(item, label) {
 /** @param {unknown} value @returns {boolean} */
 function referencesSecrets(value) {
   if (typeof value === "string") {
-    for (const match of value.matchAll(/\$\{\{([\s\S]*?)\}\}/gu)) {
+    // A quoted string (including doubled apostrophes) can contain the closing delimiter.
+    for (const match of value.matchAll(/\$\{\{((?:'[^']*'|[^'}]|\}(?!\}))*)\}\}/gu)) {
       if (/(?<!\.)\bsecrets\b/iu.test(match[1] ?? "")) {
         return true;
       }
