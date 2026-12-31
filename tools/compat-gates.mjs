@@ -1,46 +1,69 @@
-import { existsSync, readdirSync } from "node:fs";
+import { readdirSync } from "node:fs";
 
 /** @typedef {{ name: string, command: string, args: string[] }} Gate */
 
-const helperTests = [
+const testDir = "tools/tests/";
+const testSuffix = ".test.mjs";
+const testFiles = readdirSync(new URL("./tests/", import.meta.url), { withFileTypes: true })
+  .filter((entry) => entry.isFile() && entry.name.endsWith(testSuffix))
+  .map((entry) => `${testDir}${entry.name}`)
+  .sort();
+
+/** @param {string} file @param {string} family */
+function matchesTestFamily(file, family) {
+  const prefix = `${testDir}${family}`;
+  return file === `${prefix}${testSuffix}` || file.startsWith(`${prefix}-`);
+}
+
+/** @param {string[]} families */
+function discoverTestFiles(...families) {
+  return families.flatMap((family) => {
+    const files = testFiles.filter((file) => matchesTestFamily(file, family));
+    if (files.length === 0) {
+      throw new Error(`Test family ${family} discovered no test files`);
+    }
+    return files;
+  });
+}
+
+const helperTests = discoverTestFiles(
   "clipboard-workspace",
   "daemon-installer",
   "helper-bundle",
-  "native-observation",
   "objc-bridge",
   "observer-wake",
   "recorder",
-];
-const visionTests = ["screenshot-raster"];
-// These files test both portable behavior and Mac-only browser and Roam paths.
-const platformTests = [
+);
+const observationTests = discoverTestFiles("native-observation");
+const visionTests = discoverTestFiles("screenshot-raster");
+// These families cover portable and Mac-only paths, except browser-link inventory, which is portable.
+const platformTests = discoverTestFiles(
   "browser-install",
   "browser-link",
-  "browser-link-page-actions",
   "roam-remote",
   "roam-settings",
-];
-const runtimeTests = [
-  "native-client",
+  "roam-web-host",
+).filter((file) => !matchesTestFamily(file, "browser-link-inventory"));
+const piExtensionTests = discoverTestFiles(
   "pi-extension",
-  "pi-extension-images",
-  "pi-extension-locality",
   "pi-action-cards",
   "pi-observation-cards",
-  ...(process.platform === "darwin" ? ["pi-lifecycle"] : []),
+);
+export const piLifecycleTestFiles = discoverTestFiles("pi-lifecycle");
+export const piValidationTestFiles = [...piExtensionTests, ...piLifecycleTestFiles];
+const runtimeTests = [
+  ...discoverTestFiles("native-client"),
+  ...piExtensionTests,
+  ...(process.platform === "darwin" ? piLifecycleTestFiles : []),
 ];
-const portableTests = readdirSync(new URL("./tests/", import.meta.url))
-  .filter((file) => file.endsWith(".test.mjs"))
-  .sort()
-  .map((file) => file.slice(0, -".test.mjs".length))
-  .filter(
-    (name) =>
-      name !== "recorder-live" &&
-      !helperTests.includes(name) &&
-      !visionTests.includes(name) &&
-      !platformTests.includes(name) &&
-      !runtimeTests.includes(name),
-  );
+const nonPortableTests = new Set([
+  ...helperTests,
+  ...observationTests,
+  ...visionTests,
+  ...platformTests,
+  ...runtimeTests,
+]);
+const portableTests = testFiles.filter((file) => !nonPortableTests.has(file));
 
 const defaultTestTimeoutMs = 60_000;
 const nativeTestTimeoutMs = 600_000;
@@ -50,17 +73,10 @@ function testGate(name, tests, timeoutMs = defaultTestTimeoutMs) {
   if (tests.length === 0) {
     throw new Error(`Test gate ${name} discovered no test files`);
   }
-  const files = tests.map((test) => {
-    const file = `tools/tests/${test}.test.mjs`;
-    if (!existsSync(new URL(`./tests/${test}.test.mjs`, import.meta.url))) {
-      throw new Error(`Test gate ${name} references missing file ${file}`);
-    }
-    return file;
-  });
   return {
     name,
     command: "node",
-    args: ["--test", `--test-timeout=${timeoutMs}`, ...files],
+    args: ["--test", `--test-timeout=${timeoutMs}`, ...tests],
   };
 }
 
@@ -114,6 +130,7 @@ export const nativeGates = [
       ]
     : []),
   testGate("helper", helperTests, nativeTestTimeoutMs),
+  testGate("observation", observationTests, nativeTestTimeoutMs),
   platform,
   testGate("vision", visionTests, nativeTestTimeoutMs),
 ];

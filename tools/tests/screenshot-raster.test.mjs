@@ -29,12 +29,10 @@ nodeTest(
         repoTestPath("../../native/ScreenshotRaster.swift"),
         repoTestPath("./test-helpers.swift"),
         repoTestPath("./ScreenshotRasterTests.swift"),
+        repoTestPath("./ScreenshotRasterOCRTests.swift"),
       ],
       checkOutput(stdout) {
-        assert.match(
-          stdout,
-          /Passed crop sampling, PNG\/JPEG encoding, mark placement, and Vision OCR/u,
-        );
+        assert.match(stdout, /Passed native screenshot raster and offline OCR/u);
       },
     });
   },

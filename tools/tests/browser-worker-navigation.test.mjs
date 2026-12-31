@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import nodeTest from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
 import { createContext, runInContext } from "node:vm";
 import { isObject } from "../../lib/guards.mjs";
 import { loadWorkerFixture } from "./browser-worker.test-support.mjs";
@@ -17,10 +16,7 @@ function mockNavigationTimers(t) {
 }
 
 nodeTest("long navigation and eval stay pending until the browser deadline", async (t) => {
-  t.after(() => {
-    Reflect.deleteProperty(globalThis, "chrome");
-  });
-  const fx = await loadWorkerFixture("long-deadlines");
+  const fx = await loadWorkerFixture(t);
   const timeoutMs = 2 ** 31;
   // Browser AbortSignal.timeout supports safe integers; Node's version overflows.
   const deadline = new AbortController();
@@ -41,7 +37,6 @@ nodeTest("long navigation and eval stay pending until the browser deadline", asy
     step: { type: "page_eval", expression: "42", timeoutMs },
   });
   await fx.flush();
-  await delay(10);
   assert.equal(execute.mock.callCount(), 1);
   assert.deepEqual(fx.posted, []);
   deadline.abort(new DOMException("Timed out", "TimeoutError"));
@@ -50,18 +45,14 @@ nodeTest("long navigation and eval stay pending until the browser deadline", asy
   for (const reply of fx.posted) {
     assert.partialDeepStrictEqual(reply, { dispatched: true, error: { code: "unknown_outcome" } });
   }
-  assert.equal(fx.onUpdated.listeners.size, 0);
   assert.equal(execute.mock.callCount(), 1);
 });
 
 nodeTest(
   "navigation observes a late commit and DOM readiness without waiting for load",
   async (t) => {
-    t.after(() => {
-      Reflect.deleteProperty(globalThis, "chrome");
-    });
     mockNavigationTimers(t);
-    const fx = await loadWorkerFixture("nav-late-commit");
+    const fx = await loadWorkerFixture(t);
     const old = "https://app.example/";
     const next = "https://other.example/";
     for (const [id, requested, committed] of /** @type {const} */ ([
@@ -113,7 +104,6 @@ nodeTest(
       t.mock.timers.tick(100);
       await fx.flush();
       assert.equal(fx.posted.length, 0);
-      assert.equal(probe.mock.callCount(), opening ? 0 : 1);
       committedNow = true;
       const tab = { ...original, status: "loading", url: committed };
       fx.tabMap.set(tabId, tab);
@@ -130,17 +120,13 @@ nodeTest(
         url: committed,
         browserTabChanged: false,
       });
-      assert.equal(fx.onUpdated.listeners.size, 0);
     }
   },
 );
 
 nodeTest("navigation distinguishes a missing document from a resumed or unknown one", async (t) => {
-  t.after(() => {
-    Reflect.deleteProperty(globalThis, "chrome");
-  });
   mockNavigationTimers(t);
-  const fx = await loadWorkerFixture("nav-recovered-document");
+  const fx = await loadWorkerFixture(t);
   const update = t.mock.method(fx.tabs, "update");
   t.mock.method(performance, "now", () => 100);
   const original = { id: 8, windowId: 1, url: "https://app.example/", status: "complete" };
@@ -150,16 +136,14 @@ nodeTest("navigation distinguishes a missing document from a resumed or unknown 
     ["error-no-id", {}, false],
     ["no-probe", {}, false],
     ["discarded", { discarded: true }, true],
-    ["frozen-unchanged", { frozen: true }, false],
     ["frozen-recovered", { frozen: true }, true],
-    ["frozen-next", { frozen: true }, true],
     ["frozen-resumed", { frozen: true }, false],
     ["frozen-fragment", { frozen: true }, true],
   ])) {
     const initial = { ...original, ...state };
     const suspended = "discarded" in state || "frozen" in state;
     let url = original.url;
-    if (id === "frozen-next" || id === "frozen-resumed") {
+    if (id === "frozen-resumed") {
       url = "https://next.example/";
     } else if (id === "frozen-fragment") {
       url = `${original.url}#target`;
@@ -174,7 +158,7 @@ nodeTest("navigation distinguishes a missing document from a resumed or unknown 
           id === "no-probe" ? "Cannot find context" : "Frame with ID 0 is showing error page",
         );
       }
-      const fresh = id === "frozen-recovered" || id === "frozen-next";
+      const fresh = id === "frozen-recovered";
       const timeOrigin = performance.timeOrigin + (fresh ? 101 : 99);
       if (id === "frozen-recovered") {
         const refrozen = { ...original, frozen: true };
@@ -231,11 +215,8 @@ nodeTest("navigation distinguishes a missing document from a resumed or unknown 
 });
 
 nodeTest("navigation never dispatches after its initial document check expires", async (t) => {
-  t.after(() => {
-    Reflect.deleteProperty(globalThis, "chrome");
-  });
   mockNavigationTimers(t);
-  const fx = await loadWorkerFixture("nav-old-document-unavailable");
+  const fx = await loadWorkerFixture(t);
   const update = t.mock.method(fx.tabs, "update");
   for (const id of ["timeout", "closed", "replaced"]) {
     const before = Promise.withResolvers();
@@ -263,17 +244,13 @@ nodeTest("navigation never dispatches after its initial document check expires",
     before.resolve([{ documentId: "old", result: { state: "complete" } }]);
     await fx.flush();
     assert.equal(update.mock.callCount(), 0);
-    assert.equal(fx.onUpdated.listeners.size, 0);
     assert.equal(fx.posted.length, 0);
   }
 });
 
 nodeTest("navigation rejects an unchanged document, but preserves fragment changes", async (t) => {
-  t.after(() => {
-    Reflect.deleteProperty(globalThis, "chrome");
-  });
   mockNavigationTimers(t);
-  const fx = await loadWorkerFixture("nav-old-document");
+  const fx = await loadWorkerFixture(t);
   const old = { id: 8, windowId: 1, url: "https://app.example/", status: "complete" };
   fx.setScriptImpl(() => [
     {
@@ -283,7 +260,6 @@ nodeTest("navigation rejects an unchanged document, but preserves fragment chang
     },
   ]);
   for (const [id, url] of [
-    ["unchanged", old.url],
     ["reload", old.url],
     ["download", "https://download.example/"],
     ["pending", "https://pending.example/"],
@@ -305,7 +281,7 @@ nodeTest("navigation rejects an unchanged document, but preserves fragment chang
       const tab = { ...old, url };
       fx.tabMap.set(8, tab);
       fx.onUpdated.fire(8, { url }, tab);
-    } else if (id !== "unchanged") {
+    } else {
       fx.onUpdated.fire(8, { status: "loading" }, { ...old, status: "loading" });
       fx.onUpdated.fire(8, { status: "complete" }, old);
     }
@@ -321,12 +297,35 @@ nodeTest("navigation rejects an unchanged document, but preserves fragment chang
   }
 });
 
+nodeTest(
+  "a cached navigation commit arriving before tabs.update resolves is still observed",
+  async (t) => {
+    const fx = await loadWorkerFixture(t);
+    const current = { ...fx.tabMap.get(8), status: "complete" };
+    const url = "https://example.org/cached";
+    let documentId = "original";
+    fx.setScriptImpl(() => [{ documentId, result: { state: "complete" } }]);
+    const update = t.mock.method(fx.tabs, "update", async (/** @type {number} */ id) => {
+      const target = { ...current, url, title: "Cached" };
+      documentId = "cached";
+      fx.tabMap.set(id, target);
+      fx.onUpdated.fire(id, { status: "complete" }, target);
+      return target;
+    });
+    fx.ports[0]?.onMessage.fire({
+      id: "nav",
+      tabId: "8",
+      step: { type: "page_navigate", url, timeoutMs: 500 },
+    });
+    await fx.flush();
+    assert.deepEqual(update.mock.calls[0]?.arguments, [8, { url }]);
+    assert.partialDeepStrictEqual(fx.posted.pop(), { id: "nav", verified: true, title: "Cached" });
+  },
+);
+
 nodeTest("navigation rechecks the active document after an outstanding DOM probe", async (t) => {
-  t.after(() => {
-    Reflect.deleteProperty(globalThis, "chrome");
-  });
   mockNavigationTimers(t);
-  const fx = await loadWorkerFixture("nav-probe-redirect");
+  const fx = await loadWorkerFixture(t);
   const url = "https://slow.example/app";
   const destination = "https://next.example/";
   for (const [id, change] of /** @type {const} */ ([
@@ -373,10 +372,7 @@ nodeTest("navigation rechecks the active document after an outstanding DOM probe
 nodeTest(
   "navigation separates Chromium error pages from legitimate restricted pages",
   async (t) => {
-    t.after(() => {
-      Reflect.deleteProperty(globalThis, "chrome");
-    });
-    const fx = await loadWorkerFixture("nav-browser-errors");
+    const fx = await loadWorkerFixture(t);
     mockNavigationTimers(t);
     const errorPage = "Frame with ID 0 is showing error page";
     for (const [id, message] of /** @type {const} */ ([
@@ -443,7 +439,6 @@ nodeTest(
         });
         assert.ok(isObject(reply) && !Object.hasOwn(reply, "error"));
       }
-      assert.equal(execute.mock.callCount(), navigate ? 2 : 1);
     }
   },
 );

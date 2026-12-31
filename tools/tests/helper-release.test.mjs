@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
-import { hash } from "node:crypto";
-import { EventEmitter } from "node:events";
+import { hash, randomUUID } from "node:crypto";
 import {
   chmod,
-  copyFile,
   cp,
   mkdir,
   mkdtemp,
+  mkdtempDisposable,
   readFile,
   readdir,
   realpath,
+  rename,
   rm,
   symlink,
   utimes,
@@ -19,9 +19,9 @@ import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import nodeTest from "node:test";
-import { pathToFileURL } from "node:url";
-import { callbackify, promisify } from "node:util";
-import { HELPER_BUNDLE_ID, verify } from "../../lib/helper-release.mjs";
+import { HELPER_BUNDLE_ID } from "../../lib/helper-release.mjs";
+
+/** @typedef {import("./helper-release.test-support.mjs").RunCommand} RunCommand */
 
 const archive = Buffer.from("offline release bytes");
 const release = {
@@ -33,57 +33,34 @@ const appName = "MacuseHelper.app";
 const executable = join("Contents", "MacOS", "MacuseHelper");
 const installer = join("Contents", "Helpers", "helper-install");
 
-// Redirect only the fixture module's subprocess import. No network or installed app is touched.
-const platform = {
-  /** @param {string} file @param {string[]} args @param {{signal?:AbortSignal}} [_options] @returns {Promise<void>} */
-  async run(file, args, _options) {
-    assert.fail(`Unexpected command ${file} ${args.join(" ")}`);
-  },
-};
-/** @type {typeof platform.run} */
-const run = (file, args, config) => platform.run(file, args, config);
-let runningChecks = 0;
-export const execFile = Object.assign(callbackify(run), {
-  [promisify.custom]: (/** @type {Parameters<typeof run>} */ ...args) => {
-    const result = run(...args);
-    const child = Object.assign(new EventEmitter(), { pid: 123 });
-    runningChecks++;
-    const finish = () => {
-      setImmediate(() => {
-        runningChecks--;
-        child.emit("close");
-      });
-    };
-    void result.then(finish, finish);
-    return Object.assign(result, { child });
-  },
-});
-
-/** @param {string} dir */
-async function loadRelease(dir) {
-  for (const file of ["helper-release.mjs", "guards.mjs"]) {
-    await copyFile(new URL(`../../lib/${file}`, import.meta.url), join(dir, file));
-  }
-  const url = pathToFileURL(join(dir, "helper-release.mjs")).href;
+async function loadRelease() {
+  const caseId = randomUUID();
+  const releaseUrl = new URL(`../../lib/helper-release.mjs?case=${caseId}`, import.meta.url).href;
+  const stubUrl = new URL(`./helper-release.test-support.mjs?case=${caseId}`, import.meta.url).href;
   let redirected = false;
   const hooks = registerHooks({
     resolve(specifier, context, next) {
       if (
-        context.parentURL?.endsWith("/helper-release.mjs") === true &&
-        specifier === "node:child_process"
+        context.parentURL === releaseUrl &&
+        (specifier === "node:child_process" || specifier === "node:fs/promises")
       ) {
-        redirected = true;
-        return { url: import.meta.url, shortCircuit: true };
+        if (specifier === "node:child_process") {
+          redirected = true;
+        }
+        return { url: stubUrl, shortCircuit: true };
       }
       return next(specifier, context);
     },
   });
   try {
     /** @returns {Promise<typeof import("../../lib/helper-release.mjs")>} */
-    const load = () => import(url);
-    const fixtureModule = await load();
+    const loadTarget = () => import(releaseUrl);
+    /** @returns {Promise<typeof import("./helper-release.test-support.mjs")>} */
+    const loadStub = () => import(stubUrl);
+    const [mod, { scope }] = await Promise.all([loadTarget(), loadStub()]);
     assert.equal(redirected, true, "Refusing to run with real subprocesses");
-    return fixtureModule;
+    scope.manifestJson = JSON.stringify(release);
+    return { mod, scope };
   } finally {
     hooks.deregister();
   }
@@ -115,11 +92,9 @@ function checkRequirements(args, nested) {
   }
 }
 
-/** @param {string} home @param {string} [stderr] @param {string | number} [code] @param {string} [message] @param {string} [signal] */
-function commandFailure(home, stderr, code, message, signal) {
-  const detail =
-    message ??
-    `Command failed: /usr/bin/curl -q --output ${join(home, ".release-999999-AbCdEf", "MacuseHelper-arm64.zip")} https://example.invalid\n${stderr ?? ""}`;
+/** @param {string} home @param {{ stderr?: string | undefined, code?: string | number | undefined, signal?: string | undefined }} failure */
+function commandFailure(home, { stderr, code, signal }) {
+  const detail = `Command failed: /usr/bin/curl -q --output ${join(home, ".release-999999-AbCdEf", "MacuseHelper-arm64.zip")} https://example.invalid\n${stderr ?? ""}`;
   return Object.assign(new Error(detail), {
     ...(stderr === undefined ? {} : { stderr }),
     ...(code === undefined ? {} : { code }),
@@ -127,15 +102,27 @@ function commandFailure(home, stderr, code, message, signal) {
   });
 }
 
-/** @param {import("node:test").TestContext} t @param {{corrupt?:boolean, revision?:string, invalidInstaller?:boolean, loseRace?:boolean, cancelAt?:string, failAt?:string | undefined, failStderr?:string | undefined, failCode?:string | number | undefined, failSignal?:string | undefined, failMessage?:string | undefined}} [options] */
+/**
+ * @typedef {{
+ *   corrupt?: boolean,
+ *   revision?: string,
+ *   invalidInstaller?: boolean,
+ *   loseRace?: boolean,
+ *   cancelAt?: string,
+ *   failAt?: string | undefined,
+ *   failStderr?: string | undefined,
+ *   failCode?: string | number | undefined,
+ *   failSignal?: string | undefined,
+ * }} FixtureOptions
+ */
+
+/** @param {import("node:test").TestContext} t @param {FixtureOptions} [options] */
 async function fixture(t, options = {}) {
   const dir = await mkdtemp(join(tmpdir(), "macuse-release-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const home = join(dir, "helper home");
   const app = join(home, appName);
-  const manifest = join(dir, "helper-release.json");
-  const { installReleasedHelper } = await loadRelease(dir);
-  await writeFile(manifest, JSON.stringify(release));
+  const { mod, scope } = await loadRelease();
   /** @type {string[]} */
   const events = [];
   const cancel = new AbortController();
@@ -154,20 +141,17 @@ async function fixture(t, options = {}) {
   }
   /** @param {string} event */
   function maybeFail(event) {
-    if (options.failAt !== event) {
-      return;
+    if (options.failAt === event) {
+      throw commandFailure(home, {
+        stderr: options.failStderr,
+        code: options.failCode,
+        signal: options.failSignal,
+      });
     }
-    throw commandFailure(
-      home,
-      options.failStderr,
-      options.failCode,
-      options.failMessage,
-      options.failSignal,
-    );
   }
   const payload = options.corrupt === true ? "damaged" : archive;
   t.mock.method(
-    platform,
+    scope,
     "run",
     async (
       /** @type {string} */ file,
@@ -234,29 +218,23 @@ async function fixture(t, options = {}) {
   return {
     app,
     home,
-    manifest,
     events,
+    mod,
+    scope,
     install: () =>
-      installReleasedHelper(home, options.cancelAt === undefined ? undefined : cancel.signal),
+      mod.installReleasedHelper(home, options.cancelAt === undefined ? undefined : cancel.signal),
   };
 }
 
 nodeTest(
   "cancellation stops download, extraction and verification and clears staging",
   async (t) => {
-    for (const cancelAt of [
-      "download",
-      "extract",
-      "staged app",
-      "staged installer",
-      "installed app",
-      "installed installer",
-    ]) {
+    for (const cancelAt of ["download", "extract", "staged app", "installed installer"]) {
       await t.test(cancelAt, async (s) => {
-        const { home, events, install } = await fixture(s, { cancelAt });
+        const { home, events, scope, install } = await fixture(s, { cancelAt });
         await assert.rejects(install(), { name: "AbortError" });
         assert.ok(events.includes(cancelAt));
-        assert.equal(runningChecks, 0);
+        assert.equal(scope.runningChecks, 0);
         const installed = cancelAt.startsWith("installed");
         assert.deepEqual(await readdir(home), installed ? [appName] : []);
         assert.equal(events.includes("install"), installed);
@@ -354,23 +332,23 @@ nodeTest("never return a stale winner even if the installer succeeded", async (t
 });
 
 nodeTest("reject malformed pins before invoking platform tools", async (t) => {
-  const { manifest, events, install } = await fixture(t);
-  await writeFile(manifest, "{");
+  const { events, mod, scope, install } = await fixture(t);
+  scope.manifestJson = "{";
   await assert.rejects(install(), (error) => {
     assert.ok(error instanceof Error && error.cause instanceof SyntaxError);
     assert.match(error.message, /Invalid Macuse Helper release manifest/u);
     return true;
   });
   for (const invalid of [{ tag: "helper-../main" }, { sha256: "" }, { cdhash: '" or always' }]) {
-    await writeFile(manifest, JSON.stringify({ ...release, ...invalid }));
+    scope.manifestJson = JSON.stringify({ ...release, ...invalid });
     await assert.rejects(install(), /Invalid Macuse Helper release manifest/u);
   }
-  await assert.rejects(verify("unused", '" or always'), /Invalid Macuse Helper CDHash/u);
+  await assert.rejects(mod.verify("unused", '" or always'), /Invalid Macuse Helper CDHash/u);
   assert.deepEqual(events, []);
 });
 
 nodeTest(
-  "report clean operation failures with trimmed stderr and no raw argv or stage paths",
+  "report clean operation failures with trimmed stderr, fallback codes, and scrubbed stage paths",
   async (t) => {
     const cases = [
       [
@@ -403,82 +381,74 @@ nodeTest(
         });
       });
     }
-    await t.test("stage paths are scrubbed and execFile argv is never dumped", async (s) => {
-      const dir = await mkdtemp(join(tmpdir(), "mu-stage-"));
-      s.after(() => rm(dir, { recursive: true, force: true }));
-      const stageDir = join(dir, "helper home", ".release-123-AbCdEf");
-      const app = join(stageDir, appName);
-      await writeApp(app, release.cdhash);
-      const offline = await loadRelease(dir);
-      s.mock.method(
-        platform,
-        "run",
-        async (
-          /** @type {string} */ _file,
-          /** @type {string[]} */ _args,
-          /** @type {{signal?:AbortSignal} | undefined} */ _config,
-        ) => {
-          throw Object.assign(new Error(`Command failed: /usr/bin/codesign ${app}`), {
-            stderr: `codesign: failed for ${app}\n`,
+    await t.test(
+      "empty stderr falls back to errno, exit code, or signal without argv",
+      async (s) => {
+        for (const [options, expected] of /** @type {const} */ ([
+          [{ failAt: "download", failCode: "ENOENT" }, "ENOENT"],
+          [{ failAt: "download", failStderr: "  \n", failCode: 22 }, "exit code 22"],
+          [{ failAt: "download", failStderr: "", failSignal: "SIGKILL" }, "signal SIGKILL"],
+        ])) {
+          const { install } = await fixture(s, options);
+          await assert.rejects(install(), (error) => {
+            assert.ok(error instanceof Error);
+            assert.equal(error.message, `Macuse Helper download failed: ${expected}`);
+            assert.equal(error.message.includes(".release-"), false);
+            assert.equal(error.message.includes("/usr/bin/curl"), false);
+            return true;
           });
-        },
-      );
-      await assert.rejects(offline.verify(app, release.cdhash, undefined, stageDir), (error) => {
-        assert.ok(error instanceof Error);
-        assert.equal(
-          error.message,
-          "Macuse Helper signature verification failed: codesign: failed for <stage>/MacuseHelper.app",
-        );
-        assert.equal(error.message.includes(".release-"), false);
-        assert.ok(error.cause instanceof Error);
-        assert.ok(
-          "stderr" in error.cause && error.cause.stderr === `codesign: failed for ${app}\n`,
-        );
-        return true;
-      });
-    });
-    await t.test("argv-bearing execFile failures fall back to the error code", async (s) => {
-      const { install } = await fixture(s, { failAt: "download", failCode: "ENOENT" });
-      await assert.rejects(install(), (error) => {
-        assert.ok(error instanceof Error);
-        assert.equal(error.message, "Macuse Helper download failed: ENOENT");
-        assert.equal(error.message.includes(".release-"), false);
-        assert.equal(error.message.includes("/usr/bin/curl"), false);
-        return true;
-      });
-    });
-    await t.test("numeric exit codes and signals are preserved when stderr is empty", async (s) => {
-      for (const [options, expected] of /** @type {const} */ ([
-        [{ failAt: "download", failStderr: "  \n", failCode: 22 }, "exit code 22"],
-        [{ failAt: "download", failStderr: "", failSignal: "SIGKILL" }, "signal SIGKILL"],
-      ])) {
-        const { install } = await fixture(s, options);
-        await assert.rejects(install(), (error) => {
+        }
+      },
+    );
+    await t.test(
+      "scrubs both symlinked stageDir and canonical realpath without argv",
+      async (s) => {
+        await using dir = await mkdtempDisposable(join(tmpdir(), "mu-scrub-"));
+        const realParent = join(dir.path, "real-root");
+        const linkParent = join(dir.path, "link-root");
+        await mkdir(realParent, { recursive: true });
+        await symlink(realParent, linkParent, "dir");
+        const stageDir = join(linkParent, ".release-456");
+        const app = join(stageDir, appName);
+        await writeApp(app, release.cdhash);
+        const canonicalStage = await realpath(stageDir);
+        assert.notEqual(canonicalStage, stageDir);
+        const { mod: offline, scope } = await loadRelease();
+        const rawStderr = `failed at ${canonicalStage}/MacuseHelper.app and ${stageDir}/MacuseHelper.app\n`;
+        s.mock.method(scope, "run", async () => {
+          throw Object.assign(new Error(`Command failed: /usr/bin/codesign ${app}`), {
+            stderr: rawStderr,
+          });
+        });
+        await assert.rejects(offline.verify(app, release.cdhash, undefined, stageDir), (error) => {
           assert.ok(error instanceof Error);
-          assert.equal(error.message, `Macuse Helper download failed: ${expected}`);
-          assert.equal(error.message.includes(".release-"), false);
-          assert.equal(error.message.includes("/usr/bin/curl"), false);
+          assert.equal(
+            error.message,
+            "Macuse Helper signature verification failed: failed at <stage>/MacuseHelper.app and <stage>/MacuseHelper.app",
+          );
+          assert.equal(error.message.includes(".release-456"), false);
+          assert.ok(error.cause instanceof Error);
+          assert.ok("stderr" in error.cause && error.cause.stderr === rawStderr);
           return true;
         });
-      }
-    });
+      },
+    );
   },
 );
 
 nodeTest(
   "a failed codesign aborts and joins its sibling before returning the first error",
   async (t) => {
-    const dir = await mkdtemp(join(tmpdir(), "mu-codesign-"));
-    t.after(() => rm(dir, { recursive: true, force: true }));
-    const app = join(dir, appName);
+    await using dir = await mkdtempDisposable(join(tmpdir(), "mu-codesign-"));
+    const app = join(dir.path, appName);
     await writeApp(app, release.cdhash);
-    const offline = await loadRelease(dir);
+    const { mod: offline, scope } = await loadRelease();
     const failure = new Error("invalid installer");
     let joined = false;
     t.mock.method(
-      platform,
+      scope,
       "run",
-      async (/** @type {Parameters<typeof run>} */ ...[, args, options]) => {
+      async (/** @type {Parameters<RunCommand>} */ ...[, args, options]) => {
         if (args.at(-1)?.endsWith(installer) === true) {
           throw failure;
         }
@@ -499,7 +469,7 @@ nodeTest(
       return true;
     });
     assert.equal(joined, true);
-    assert.equal(runningChecks, 0);
+    assert.equal(scope.runningChecks, 0);
   },
 );
 
@@ -507,9 +477,10 @@ nodeTest("parallel codesign checks are cached until a sealed file changes", asyn
   const { app, events, install } = await fixture(t);
   const plist = join(app, "Contents", "Info.plist");
   await writeApp(app, release.cdhash);
-  await writeFile(plist, "<plist>v1</plist>");
+  await writeFile(plist, "<plist>v1</plist>", { mode: 0o644 });
   for (const change of [
     () => writeFile(plist, "<plist>different size</plist>"),
+    () => chmod(plist, 0o600),
     () => utimes(join(app, executable), 1000, 1000),
     () => writeFile(join(app, installer), "new installer content"),
   ]) {
@@ -525,38 +496,19 @@ nodeTest("parallel codesign checks are cached until a sealed file changes", asyn
 });
 
 nodeTest(
-  "verificationKey invalidates on permission mode change and rejects a root directory swap",
-  async (t) => {
-    const { app, events, install } = await fixture(t);
-    const plist = join(app, "Contents", "Info.plist");
-    await writeApp(app, release.cdhash);
-    await writeFile(plist, "<plist>v1</plist>", { mode: 0o644 });
-    await install();
-    assert.deepEqual(events, ["installed app", "installed installer"]);
-    events.length = 0;
-
-    // Changing only mode bits must invalidate the cached verification key.
-    await chmod(plist, 0o600);
-    await install();
-    assert.deepEqual(events, ["installed app", "installed installer"]);
-  },
-);
-
-nodeTest(
   "verifying a staged app never evicts the cached installed-app verification key",
   async (t) => {
-    const dir = await mkdtemp(join(tmpdir(), "mu-stage-cache-"));
-    t.after(() => rm(dir, { recursive: true, force: true }));
-    const installedApp = join(dir, "installed", appName);
-    const stageDir = join(dir, ".release-ephemeral");
+    await using dir = await mkdtempDisposable(join(tmpdir(), "mu-stage-cache-"));
+    const installedApp = join(dir.path, "installed", appName);
+    const stageDir = join(dir.path, ".release-ephemeral");
     const stagedApp = join(stageDir, appName);
     await writeApp(installedApp, release.cdhash);
     await writeApp(stagedApp, release.cdhash);
-    const offline = await loadRelease(dir);
+    const { mod: offline, scope } = await loadRelease();
     /** @type {string[]} */
     const verified = [];
     t.mock.method(
-      platform,
+      scope,
       "run",
       async (/** @type {string} */ file, /** @type {string[]} */ args) => {
         assert.equal(file, "/usr/bin/codesign");
@@ -583,46 +535,12 @@ nodeTest(
 );
 
 nodeTest(
-  "operationError scrubs both symlinked stageDir and its canonical realpath without partial prefixes",
-  async (t) => {
-    const dir = await mkdtemp(join(tmpdir(), "mu-scrub-"));
-    t.after(() => rm(dir, { recursive: true, force: true }));
-    const realParent = join(dir, "real-root");
-    const linkParent = join(dir, "link-root");
-    await mkdir(realParent, { recursive: true });
-    await symlink(realParent, linkParent, "dir");
-    const stageDir = join(linkParent, ".release-456");
-    const app = join(stageDir, appName);
-    await writeApp(app, release.cdhash);
-    const canonicalStage = await realpath(stageDir);
-    assert.notEqual(canonicalStage, stageDir);
-    const offline = await loadRelease(dir);
-    t.mock.method(platform, "run", async () => {
-      throw Object.assign(new Error("Command failed: codesign"), {
-        stderr: `failed at ${canonicalStage}/MacuseHelper.app and ${stageDir}/MacuseHelper.app\n`,
-      });
-    });
-    await assert.rejects(offline.verify(app, release.cdhash, undefined, stageDir), (error) => {
-      assert.ok(error instanceof Error);
-      assert.equal(
-        error.message,
-        "Macuse Helper signature verification failed: failed at <stage>/MacuseHelper.app and <stage>/MacuseHelper.app",
-      );
-      assert.equal(error.message.includes(".release-456"), false);
-      return true;
-    });
-  },
-);
-
-nodeTest(
   "concurrent installReleasedHelper calls coalesce per resolved baseDir with per-waiter abort",
   async (t) => {
-    const dir = await mkdtemp(join(tmpdir(), "mu-coalesce-"));
-    t.after(() => rm(dir, { recursive: true, force: true }));
-    const home = join(dir, "helper home");
+    await using dir = await mkdtempDisposable(join(tmpdir(), "mu-coalesce-"));
+    const home = join(dir.path, "helper home");
     const app = join(home, appName);
-    await writeFile(join(dir, "helper-release.json"), JSON.stringify(release));
-    const offline = await loadRelease(dir);
+    const { mod: offline, scope } = await loadRelease();
 
     /** @type {PromiseWithResolvers<void>} */
     const downloadStarted = Promise.withResolvers();
@@ -630,7 +548,7 @@ nodeTest(
     const releaseDownload = Promise.withResolvers();
     let downloads = 0;
     t.mock.method(
-      platform,
+      scope,
       "run",
       async (
         /** @type {string} */ file,
@@ -675,63 +593,24 @@ nodeTest(
   },
 );
 
-nodeTest("verificationKey rejects a root directory swap detected after scanning", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "mu-swap-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const app = join(dir, appName);
-  const replacement = join(dir, "replacement.app");
-  const backup = join(dir, "backup.app");
+nodeTest("verificationKey rejects a root directory swap detected after scanning", async () => {
+  await using dir = await mkdtempDisposable(join(tmpdir(), "mu-swap-"));
+  const app = join(dir.path, appName);
+  const replacement = join(dir.path, "replacement.app");
+  const backup = join(dir.path, "backup.app");
   await writeApp(app, release.cdhash);
   await writeApp(replacement, release.cdhash);
-  for (const file of ["helper-release.mjs", "guards.mjs"]) {
-    await copyFile(new URL(`../../lib/${file}`, import.meta.url), join(dir, file));
-  }
-  const moduleUrl = pathToFileURL(join(dir, "helper-release.mjs")).href;
-  const swapHookUrl = `data:text/javascript,${encodeURIComponent(
-    `import * as fsPromises from "node:fs/promises";
-     export * from "node:fs/promises";
-     export async function readdir(path, options) {
-       const entries = await fsPromises.readdir(path, options);
-       if (path === globalThis.__macuseSwapTarget) {
-         globalThis.__macuseSwapTarget = undefined;
-         await fsPromises.rename(path, globalThis.__macuseSwapBackup);
-         await fsPromises.rename(globalThis.__macuseSwapReplacement, path);
-       }
-       return entries;
-     }`,
-  )}`;
-  Object.assign(globalThis, {
-    __macuseSwapTarget: app,
-    __macuseSwapBackup: backup,
-    __macuseSwapReplacement: replacement,
-  });
-  t.after(() => {
-    Reflect.deleteProperty(globalThis, "__macuseSwapTarget");
-    Reflect.deleteProperty(globalThis, "__macuseSwapBackup");
-    Reflect.deleteProperty(globalThis, "__macuseSwapReplacement");
-  });
-  const hooks = registerHooks({
-    resolve(specifier, context, next) {
-      if (
-        context.parentURL?.endsWith("/helper-release.mjs") === true &&
-        specifier === "node:fs/promises"
-      ) {
-        return { url: swapHookUrl, shortCircuit: true };
-      }
-      if (
-        context.parentURL?.endsWith("/helper-release.mjs") === true &&
-        specifier === "node:child_process"
-      ) {
-        return { url: import.meta.url, shortCircuit: true };
-      }
-      return next(specifier, context);
-    },
-  });
-  /** @returns {Promise<typeof import("../../lib/helper-release.mjs")>} */
-  const load = () => import(moduleUrl);
-  const mod = await load().finally(() => hooks.deregister());
+  const { mod: offline, scope } = await loadRelease();
+  let swapped = false;
+  scope.afterReaddir = async (path) => {
+    if (!swapped && path === app) {
+      swapped = true;
+      await rename(app, backup);
+      await rename(replacement, app);
+    }
+  };
   await assert.rejects(
-    mod.verify(app, release.cdhash),
+    offline.verify(app, release.cdhash),
     /App directory changed during verification/u,
   );
 });

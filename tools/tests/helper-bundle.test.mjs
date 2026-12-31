@@ -1,14 +1,23 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  cp,
+  lstat,
+  mkdir,
+  mkdtempDisposable,
+  readFile,
+  readdir,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import nodeTest from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { isObject } from "../../lib/guards.mjs";
 import { helperInputs } from "../../lib/helper-build.mjs";
+import { ensureHelperBundle } from "../../lib/helper-bundle.mjs";
 import { releaseManifest } from "../../lib/helper-release.mjs";
-import { parseValidationArgs } from "../validate-macuse.mjs";
 import { checkStdio } from "./helper-stdio.mjs";
 
 const execute = promisify(execFile);
@@ -39,17 +48,24 @@ nodeTest(
   "builds stay cached and replace one signed helper at a stable path",
   { skip: process.platform !== "darwin" },
   async (t) => {
-    const dir = await mkdtemp(join(tmpdir(), "macuse-helper-test-"));
-    t.after(() => rm(dir, { recursive: true, force: true }));
-    const lib = join(dir, "lib");
-    const native = join(dir, "native");
+    await using dir = await mkdtempDisposable(join(tmpdir(), "macuse-helper-test-"));
+    const lib = join(dir.path, "lib");
+    const native = join(dir.path, "native");
     const source = join(native, "Main.swift");
-    const root = join(dir, "helper home");
+    const root = join(dir.path, "helper home");
     const appPath = join(root, appName);
     await cp(new URL("../../lib/", import.meta.url), lib, { recursive: true });
     /** @returns {Promise<typeof import("../../lib/helper-build.mjs")>} */
     const loadBuild = () => import(pathToFileURL(join(lib, "helper-build.mjs")).href);
-    const { helperInputs: fixtureInputs } = await loadBuild();
+    /** @returns {Promise<typeof import("../../lib/helper-bundle.mjs")>} */
+    const loadBundle = () => import(pathToFileURL(join(lib, "helper-bundle.mjs")).href);
+    const [{ helperInputs: fixtureInputs }, { ensureHelperBundle: ensureFixtureBundle }] =
+      await Promise.all([loadBuild(), loadBundle()]);
+    t.mock.property(process, "env", {
+      ...process.env,
+      MACUSE_HELPER_DIR: root,
+      MACUSE_HELPER_SIGN_IDENTITY: "-",
+    });
     await mkdir(native);
 
     // Changing only the imported header must invalidate the cached binary.
@@ -61,36 +77,17 @@ nodeTest(
     const writeRevision = (revision) =>
       writeFile(join(native, "ApplicationName.h"), `#define MACUSE_REVISION ${revision}\n`);
     const ensure = async () => {
-      const { stdout } = await execute(
-        process.execPath,
-        [
-          "--input-type=module",
-          "--eval",
-          "const { ensureHelperBundle } = await import(process.argv[1]); console.log(JSON.stringify(await ensureHelperBundle()));",
-          pathToFileURL(join(lib, "helper-bundle.mjs")).href,
-        ],
-        { env: { ...process.env, MACUSE_HELPER_DIR: root, MACUSE_HELPER_SIGN_IDENTITY: "-" } },
-      );
-      const parsed = /** @type {unknown} */ (JSON.parse(stdout));
-      assert.ok(
-        typeof parsed === "object" &&
-          parsed !== null &&
-          "appPath" in parsed &&
-          "bundleId" in parsed &&
-          "signingMode" in parsed &&
-          "buildTag" in parsed &&
-          parsed.appPath === appPath &&
-          parsed.bundleId === bundleId &&
-          parsed.signingMode === "configured" &&
-          typeof parsed.buildTag === "string" &&
-          /^[a-f0-9]{64}$/u.test(parsed.buildTag),
-      );
+      const built = await ensureFixtureBundle();
+      assert.equal(built.appPath, appPath);
+      assert.equal(built.bundleId, bundleId);
+      assert.equal(built.signingMode, "configured");
+      assert.match(built.buildTag, /^[a-f0-9]{64}$/u);
       const { stdout: stamp } = await execute("/usr/bin/xattr", [
         "-p",
         "com.fitchmultz.macuse.build-hash",
         appPath,
       ]);
-      assert.equal(parsed.buildTag, stamp.trim(), "Source build tag must match the daemon hello");
+      assert.equal(built.buildTag, stamp.trim(), "Source build tag must match the daemon hello");
       const { digest } = await fixtureInputs();
       await execute("/usr/bin/codesign", [
         "--verify",
@@ -111,36 +108,26 @@ nodeTest(
     const firstBuild = join(root, "bundles", firstHash, appName);
     const cachedInode = (await lstat(firstBuild)).ino;
     assert.notEqual(firstInode, cachedInode);
-    const { stdout: lsui } = await execute("/usr/bin/plutil", [
-      "-extract",
-      "LSUIElement",
-      "raw",
+    const { stdout: plistJson } = await execute("/usr/bin/plutil", [
+      "-convert",
+      "json",
       "-o",
       "-",
       join(appPath, "Contents", "Info.plist"),
     ]);
-    assert.equal(lsui.trim(), "true", "MacuseHelper.app must declare LSUIElement = true");
-    const { stdout: description } = await execute("/usr/bin/plutil", [
-      "-extract",
-      "NSScreenCaptureUsageDescription",
-      "raw",
-      "-o",
-      "-",
-      join(appPath, "Contents", "Info.plist"),
-    ]);
-    assert.match(description, /screenshots.*Vision OCR/u);
-    const { stdout: automationDescription } = await execute("/usr/bin/plutil", [
-      "-extract",
-      "NSAppleEventsUsageDescription",
-      "raw",
-      "-o",
-      "-",
-      join(appPath, "Contents", "Info.plist"),
-    ]);
-    assert.match(
-      automationDescription,
-      /reads browser tabs and navigates the specific browser window/u,
-    );
+    const plist = /** @type {unknown} */ (JSON.parse(plistJson));
+    assert.ok(isObject(plist));
+    assert.equal(plist["LSUIElement"], true, "MacuseHelper.app must declare LSUIElement = true");
+    for (const [key, topics] of /** @type {const} */ ([
+      ["NSScreenCaptureUsageDescription", [/screenshot/iu, /\bocr\b/iu]],
+      ["NSAppleEventsUsageDescription", [/browser\s+tabs?/iu, /navigat/iu]],
+    ])) {
+      const value = plist[key];
+      assert.ok(typeof value === "string", `Missing ${key}`);
+      for (const topic of topics) {
+        assert.match(value, topic, `${key} must describe its purpose`);
+      }
+    }
     const { stdout: entitlements } = await execute("/usr/bin/codesign", [
       "--display",
       "--entitlements",
@@ -181,27 +168,14 @@ nodeTest(
   "optimized MacuseHelper satisfies symbol and stdio contracts",
   { skip: process.platform !== "darwin" },
   async (t) => {
-    const root = await mkdtemp(join(tmpdir(), "macuse-helper-symbols-"));
-    t.after(() => rm(root, { recursive: true, force: true }));
-    const { stdout } = await execute(
-      process.execPath,
-      [
-        "--input-type=module",
-        "--eval",
-        "const { ensureHelperBundle } = await import(process.argv[1]); console.log(JSON.stringify(await ensureHelperBundle()));",
-        new URL("../../lib/helper-bundle.mjs", import.meta.url).href,
-      ],
-      { env: { ...process.env, MACUSE_HELPER_DIR: root, MACUSE_HELPER_SIGN_IDENTITY: "-" } },
-    );
-    const built = /** @type {unknown} */ (JSON.parse(stdout));
-    assert.ok(
-      typeof built === "object" &&
-        built !== null &&
-        "appPath" in built &&
-        typeof built.appPath === "string" &&
-        "bundleId" in built &&
-        built.bundleId === bundleId,
-    );
+    await using root = await mkdtempDisposable(join(tmpdir(), "macuse-helper-symbols-"));
+    t.mock.property(process, "env", {
+      ...process.env,
+      MACUSE_HELPER_DIR: root.path,
+      MACUSE_HELPER_SIGN_IDENTITY: "-",
+    });
+    const built = await ensureHelperBundle();
+    assert.equal(built.bundleId, bundleId);
     const binary = join(built.appPath, executable);
     await t.test("validates observeOptions and targetless settleMs before dispatch", () =>
       checkStdio(binary),
@@ -227,11 +201,3 @@ nodeTest(
     });
   },
 );
-
-nodeTest("live fixture capture requires an explicit opt-in", () => {
-  assert.equal(parseValidationArgs(["live-fixture"]).withCapture, false);
-  assert.equal(parseValidationArgs(["live-fixture", "--skip-capture"]).withCapture, false);
-  assert.equal(parseValidationArgs(["live-fixture", "--with-capture"]).withCapture, true);
-  assert.throws(() => parseValidationArgs(["live-fixture", "--with-capture", "--skip-capture"]));
-  assert.throws(() => parseValidationArgs(["quick", "--with-capture"]));
-});

@@ -14,10 +14,10 @@ nodeTest(
         repoTestPath("../../native/Observer.swift"),
         repoTestPath("./test-helpers.swift"),
         repoTestPath("./ObserverWakeTests.swift"),
+        repoTestPath("./ObserverWakeRPCTests.swift"),
       ],
       checkOutput(stdout) {
-        assert.match(stdout, /Passed AXObserver teardown/u);
-        assert.match(stdout, /Passed AX wake/u);
+        assert.match(stdout, /Passed native observer wake and RPC/u);
       },
     });
   },

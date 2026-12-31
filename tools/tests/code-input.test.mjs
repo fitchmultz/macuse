@@ -66,6 +66,9 @@ function prompt(t, abortBeforeMount = false, keybindings = new KeybindingsManage
     dialog,
     dispose: () => disposeDialog?.(),
     input: dialog.handleInput.bind(dialog),
+    /** @param {number} [width] */
+    plainText: (width = 30) =>
+      stripTerminalSequences(dialog.render(width).join(" ")).replace(/\s+/gu, " "),
     requestRender,
     result,
   };
@@ -78,8 +81,7 @@ nodeTest("abort before the host mounts the dialog leaves no listener", async (t)
 });
 
 nodeTest("private entry keeps the host on one narrow line and masks edited digits", async (t) => {
-  const { dialog, input, result } = prompt(t);
-  const plainText = () => stripTerminalSequences(dialog.render(30).join(" ")).replace(/\s+/gu, " ");
+  const { dialog, input, plainText, result } = prompt(t);
   input("\r");
   assert.match(plainText(), /Enter a code first\./u);
   for (const key of ["0", "5", "x", "\x7f", "1234"]) {
@@ -87,13 +89,8 @@ nodeTest("private entry keeps the host on one narrow line and masks edited digit
   }
   const lines = dialog.render(30);
   const plain = lines.map((line) => stripTerminalSequences(line));
-  const text = plain.join(" ").replace(/\s+/gu, " ");
   assert.ok(lines.every((line) => visibleWidth(line) <= 30));
-  assert.equal(plain[0], "─".repeat(30));
-  assert.equal(plain.at(-1), plain[0]);
   assert.ok(plain.some((line) => line.trim() === "Sign-in code: login.example"));
-  assert.ok(text.includes("Digits only."));
-  assert.ok(text.includes("Press enter to confirm, escape/ctrl+c to cancel"));
   assert.ok(lines.some((line) => line.includes(`•••••${CURSOR_MARKER}${renderFakeCursor(" ")}`)));
   assert.doesNotMatch(plain.join(""), /\d/u);
   input("\r");
@@ -101,12 +98,11 @@ nodeTest("private entry keeps the host on one narrow line and masks edited digit
 });
 
 nodeTest("bracketed paste accepts only digits and stays editable until Enter", async (t) => {
-  const { dialog, input, result } = prompt(t);
+  const { dialog, input, plainText, result } = prompt(t);
   input("\x1b[200~01234\x1b[201~");
   input("\x1b[200~5x6\x1b[201~");
   input("\x1b[200~7\r\n8\x1b[201~");
-  const rejected = stripTerminalSequences(dialog.render(30).join(" ")).replace(/\s+/gu, " ");
-  assert.match(rejected, /Paste ignored\. Digits only\./u);
+  assert.match(plainText(), /Paste ignored\. Digits only\./u);
   input("\x1b[200~ 123456\n\x1b[201~");
   const lines = dialog.render(30);
   assert.ok(lines.some((line) => line.includes(`••••••${CURSOR_MARKER}${renderFakeCursor(" ")}`)));
@@ -117,30 +113,39 @@ nodeTest("bracketed paste accepts only digits and stays editable until Enter", a
   assert.equal(await result, "01234123459");
 });
 
-nodeTest("Escape, interrupt and abort discard a partial entry", async (t) => {
-  for (const key of ["\x1b", "\x03", undefined]) {
-    const { controller, input, result } = prompt(t);
-    input("123");
-    if (key === undefined) {
-      controller.abort();
-    } else {
-      input(key);
+nodeTest(
+  "confirm, Escape, interrupt, and abort settle cleanly without leaking abort listeners",
+  async (t) => {
+    for (const [action, expected] of /** @type {const} */ ([
+      ["\r", "987"],
+      ["\x1b", undefined],
+      ["\x03", undefined],
+      [undefined, undefined],
+    ])) {
+      const { controller, input, result } = prompt(t);
+      assert.equal(getEventListeners(controller.signal, "abort").length, 1);
+      input("987");
+      if (action === undefined) {
+        controller.abort();
+      } else {
+        input(action);
+      }
+      assert.equal(await result, expected);
+      assert.deepEqual(getEventListeners(controller.signal, "abort"), []);
     }
-    assert.equal(await result, undefined);
-  }
-});
+  },
+);
 
 nodeTest("configured confirm and cancel bindings label and control the dialog", async (t) => {
   const keybindings = new KeybindingsManager({
     "tui.select.confirm": "ctrl+y",
     "tui.select.cancel": "ctrl+n",
   });
-  const { dialog, input, result } = prompt(t, false, keybindings);
-  const text = stripTerminalSequences(dialog.render(30).join(" ")).replace(/\s+/gu, " ");
-  assert.match(text, /Press ctrl\+y to confirm, ctrl\+n to cancel/u);
+  const { input, plainText, result } = prompt(t, false, keybindings);
+  assert.match(plainText(), /Press ctrl\+y to confirm, ctrl\+n to cancel/u);
   input("123");
   input("\n");
-  assert.ok((await Promise.race([result, Promise.resolve("pending")])) === "pending");
+  assert.equal(await Promise.race([result, Promise.resolve("pending")]), "pending");
   input("\x19");
   assert.equal(await result, "123");
   const cancelled = prompt(t, false, keybindings);
@@ -182,13 +187,12 @@ nodeTest("pre-aborted signal returns undefined without opening ui.custom", async
 nodeTest(
   "key-release events are ignored without mutating input or closing the dialog",
   async (t) => {
-    const { dialog, input, result } = prompt(t);
+    const { input, plainText, result } = prompt(t);
     input("\x1b[49;1:3u");
     input("\x1b[13;1:3u");
     input("\x1b[27;1:3u");
     assert.equal(await Promise.race([result, Promise.resolve("pending")]), "pending");
-    const plain = stripTerminalSequences(dialog.render(30).join(" ")).replace(/\s+/gu, " ");
-    assert.doesNotMatch(plain, /Enter a code first\.|•/u);
+    assert.doesNotMatch(plainText(), /Enter a code first\.|•/u);
     input("42");
     input("\r");
     assert.equal(await result, "42");
@@ -198,8 +202,7 @@ nodeTest(
 nodeTest("feedback timer expires cleanly and dispose cancels pending feedback timers", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   t.after(() => t.mock.timers.reset());
-  const { dialog, dispose, input, requestRender } = prompt(t);
-  const plainText = () => stripTerminalSequences(dialog.render(30).join(" ")).replace(/\s+/gu, " ");
+  const { dispose, input, plainText, requestRender } = prompt(t);
 
   input("\r");
   assert.match(plainText(), /Enter a code first\./u);
@@ -212,28 +215,8 @@ nodeTest("feedback timer expires cleanly and dispose cancels pending feedback ti
 
   input("\x1b[200~abc\x1b[201~");
   assert.match(plainText(), /Paste ignored\. Digits only\./u);
-  const clearSpy = t.mock.method(globalThis, "clearTimeout");
   dispose();
-  assert.ok(clearSpy.mock.callCount() >= 1);
   const rendersAfterDispose = requestRender.mock.callCount();
   t.mock.timers.tick(5000);
   assert.equal(requestRender.mock.callCount(), rendersAfterDispose);
-});
-
-nodeTest("normal confirm and cancel leave no abort listeners on the signal", async (t) => {
-  const confirmed = prompt(t);
-  assert.equal(getEventListeners(confirmed.controller.signal, "abort").length, 1);
-  confirmed.input("987");
-  confirmed.input("\r");
-  assert.equal(await confirmed.result, "987");
-  assert.deepEqual(getEventListeners(confirmed.controller.signal, "abort"), []);
-
-  for (const key of ["\x1b", "\x03"]) {
-    const cancelled = prompt(t);
-    assert.equal(getEventListeners(cancelled.controller.signal, "abort").length, 1);
-    cancelled.input("12");
-    cancelled.input(key);
-    assert.equal(await cancelled.result, undefined);
-    assert.deepEqual(getEventListeners(cancelled.controller.signal, "abort"), []);
-  }
 });

@@ -14,13 +14,10 @@ nodeTest(
         repoTestPath("../../native/RecorderArtifacts.swift"),
         repoTestPath("./test-helpers.swift"),
         repoTestPath("./RecorderTests.swift"),
+        repoTestPath("./RecorderArtifactTests.swift"),
       ],
       checkOutput(stdout) {
-        assert.match(stdout, /Passed RecorderArtifacts partial-init cleanup/u);
-        assert.match(
-          stdout,
-          /Passed recorder coalescing, secure redaction, synthetic filtering, and private export/u,
-        );
+        assert.match(stdout, /Passed native recorder/u);
       },
     });
   },

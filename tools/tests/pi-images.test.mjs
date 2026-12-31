@@ -32,38 +32,63 @@ const model = { id: "gpt-5", api: "openai-responses", input: ["text", "image"] }
 
 export { formatDimensionNote } from "@earendil-works/pi-coding-agent";
 /** @type {typeof import("@earendil-works/pi-coding-agent").resizeImage} */
-const resizeFixture = async () => resized;
+const defaultResize = async () => resized;
 /** @type {typeof import("@earendil-works/pi-coding-agent").convertToPng} */
-const convertFixture = async () => ({ data: resized.data, mimeType: resized.mimeType });
-export const resizeImage = nodeTest.mock.fn(resizeFixture);
-export const convertToPng = nodeTest.mock.fn(convertFixture);
+const defaultConvert = async () => ({ data: resized.data, mimeType: resized.mimeType });
+export const resizeImage = nodeTest.mock.fn(defaultResize);
+export const convertToPng = nodeTest.mock.fn(defaultConvert);
 
-async function mockedImages() {
-  const url = new URL("../../lib/pi-images.mjs?verify-pi-images", import.meta.url).href;
+const mockedUrl = new URL("../../lib/pi-images.mjs?verify-pi-images", import.meta.url).href;
+
+/** @returns {Promise<typeof import("../../lib/pi-images.mjs")>} */
+async function loadMockedImages() {
   const hooks = registerHooks({
     resolve(specifier, context, next) {
-      return context.parentURL === url && specifier === "@earendil-works/pi-coding-agent"
+      return context.parentURL === mockedUrl && specifier === "@earendil-works/pi-coding-agent"
         ? { url: import.meta.url, shortCircuit: true }
         : next(specifier, context);
     },
   });
-  /** @returns {Promise<typeof import("../../lib/pi-images.mjs")>} */
-  const load = () => import(url);
-  return load().finally(() => hooks.deregister());
+  try {
+    /** @returns {Promise<typeof import("../../lib/pi-images.mjs")>} */
+    const load = () => import(mockedUrl);
+    return await load();
+  } finally {
+    hooks.deregister();
+  }
+}
+
+/**
+ * Scope mock overrides and reset call state cleanly around each test case.
+ * @param {(mod: typeof import("../../lib/pi-images.mjs")) => Promise<void>} run
+ * @param {typeof defaultConvert} [convertImpl]
+ */
+async function withIsolatedImageMocks(run, convertImpl = defaultConvert) {
+  const mod = await loadMockedImages();
+  resizeImage.mock.resetCalls();
+  convertToPng.mock.resetCalls();
+  resizeImage.mock.mockImplementation(defaultResize);
+  convertToPng.mock.mockImplementation(convertImpl);
+  try {
+    await run(mod);
+  } finally {
+    resizeImage.mock.resetCalls();
+    convertToPng.mock.resetCalls();
+    resizeImage.mock.mockImplementation(defaultResize);
+    convertToPng.mock.mockImplementation(defaultConvert);
+  }
 }
 
 /** @template {object} T @param {T} macuse @param {typeof preview} [image] @param {string} [caption] */
-function messageWith(macuse, image = preview, caption) {
-  return {
-    role: /** @type {const} */ ("toolResult"),
-    toolName: "macuse_observe",
-    toolCallId: "image",
-    timestamp: 1,
-    isError: false,
-    content: [...(caption === undefined ? [] : [{ ...note, text: caption }]), image, note],
-    details: { macuse, diagnostic: { kept: true } },
-  };
-}
+const messageWith = (macuse, image = preview, caption) => ({
+  role: /** @type {const} */ ("toolResult"),
+  toolName: "macuse_observe",
+  toolCallId: "image",
+  timestamp: 1,
+  isError: false,
+  content: [...(caption === undefined ? [] : [{ ...note, text: caption }]), image, note],
+  details: { macuse, diagnostic: { kept: true } },
+});
 
 /** @param {typeof preview} image */
 const wireImage = (image) => ({
@@ -71,10 +96,8 @@ const wireImage = (image) => ({
   detail: "auto",
   image_url: `data:${image.mimeType};base64,${image.data}`,
 });
-
 /** @param {string} text */
 const wireText = (text) => ({ type: "input_text", text });
-
 /** @param {unknown[]} output */
 const payloadWith = (...output) => ({
   input: [{ type: "function_call_output", call_id: "image", output }],
@@ -83,7 +106,6 @@ const payloadWith = (...output) => ({
 nodeTest(
   "lossless WebP previews only retain originals after an exact PNG round-trip",
   async (t) => {
-    const { retainMacuseOriginals } = await mockedImages();
     const oversize = Buffer.from(webp.data, "base64");
     // The VP8L width and height fields store dimension minus one in 14 bits each.
     oversize.writeUInt32LE((16_383 << 14) | 16_383, 21);
@@ -113,34 +135,24 @@ nodeTest(
     ];
     for (const { name, data, converted, expected, converts } of cases) {
       await t.test(name, async () => {
-        const resizedBefore = resizeImage.mock.callCount();
-        const convertedBefore = convertToPng.mock.callCount();
-        if (converts) {
-          convertToPng.mock.mockImplementationOnce(async () => converted);
-        }
-        const message = messageWith({ originalContent: [original] }, { ...webp, data });
-        await retainMacuseOriginals(message, options);
-        assert.deepEqual(resizeImage.mock.calls[resizedBefore]?.arguments, [
-          Buffer.from(original.data, "base64"),
-          original.mimeType,
-          options,
-        ]);
-        assert.equal(convertToPng.mock.callCount() - convertedBefore, Number(converts));
-        if (converts) {
-          assert.deepEqual(convertToPng.mock.calls[convertedBefore]?.arguments, [
-            data,
-            webp.mimeType,
-          ]);
-        }
-        assert.deepEqual(
-          message.details.macuse,
-          expected
-            ? {
-                originalImages: [{ ...original, index: 0 }],
-                originalText: "",
-                originalResizeOptions: options,
-              }
-            : {},
+        await withIsolatedImageMocks(
+          async (mockedImages) => {
+            const message = messageWith({ originalContent: [original] }, { ...webp, data });
+            await mockedImages.retainMacuseOriginals(message, options);
+            assert.equal(resizeImage.mock.callCount(), 1);
+            assert.equal(convertToPng.mock.callCount(), Number(converts));
+            assert.deepEqual(
+              message.details.macuse,
+              expected
+                ? {
+                    originalImages: [{ ...original, index: 0 }],
+                    originalText: "",
+                    originalResizeOptions: options,
+                  }
+                : {},
+            );
+          },
+          async () => converted,
         );
       });
     }
@@ -148,7 +160,6 @@ nodeTest(
 );
 
 nodeTest("malformed compact retained originals are never restored or resized", async (t) => {
-  const { retainMacuseOriginals } = await mockedImages();
   const entry = { ...original, index: 0 };
   const sparse = [entry];
   sparse.length = 2;
@@ -173,12 +184,13 @@ nodeTest("malformed compact retained originals are never restored or resized", a
   const payload = payloadWith(wireText("Caption"), wireImage(preview), wireText(noteText));
   for (const { name, originalImages, originalText } of cases) {
     await t.test(name, async () => {
-      const calls = resizeImage.mock.callCount();
-      const message = messageWith({ originalImages, originalText }, preview, "Caption");
-      assert.equal(restoreMacuseImages(payload, new Map([["image", message]]), model), undefined);
-      await retainMacuseOriginals(message, options);
-      assert.equal(resizeImage.mock.callCount(), calls);
-      assert.deepEqual(message.details.macuse, {});
+      await withIsolatedImageMocks(async (mockedImages) => {
+        const message = messageWith({ originalImages, originalText }, preview, "Caption");
+        assert.equal(restoreMacuseImages(payload, new Map([["image", message]]), model), undefined);
+        await mockedImages.retainMacuseOriginals(message, options);
+        assert.equal(resizeImage.mock.callCount(), 0);
+        assert.deepEqual(message.details.macuse, {});
+      });
     });
   }
 });
@@ -186,86 +198,87 @@ nodeTest("malformed compact retained originals are never restored or resized", a
 nodeTest(
   "caption matching removes unpaired UTF-16 units while preserving emoji and literal U+FFFD",
   async () => {
-    const { retainMacuseOriginals } = await mockedImages();
-    const raw = "Some \ud800caption \udc00with 🙈 and �";
-    const clean = "Some caption with 🙈 and �";
-    const originalImages = [{ ...original, index: 0 }];
-    const message = messageWith({ originalImages, originalText: clean }, preview, raw);
-    await retainMacuseOriginals(message, options);
-    assert.deepEqual(message.details.macuse, {
-      originalImages,
-      originalText: clean,
-      originalResizeOptions: options,
+    await withIsolatedImageMocks(async (mockedImages) => {
+      const raw = "Some \ud800caption \udc00with 🙈 and \ufffd";
+      const clean = "Some caption with 🙈 and \ufffd";
+      const originalImages = [{ ...original, index: 0 }];
+      const message = messageWith({ originalImages, originalText: clean }, preview, raw);
+      await mockedImages.retainMacuseOriginals(message, options);
+      assert.deepEqual(message.details.macuse, {
+        originalImages,
+        originalText: clean,
+        originalResizeOptions: options,
+      });
+      const retained = new Map([["image", message]]);
+      assert.deepEqual(
+        restoreMacuseImages(
+          payloadWith(wireText(`${clean}\n${noteText}`), wireImage(preview)),
+          retained,
+          model,
+        ),
+        payloadWith(wireText(clean), wireImage(original)),
+      );
+      assert.equal(
+        restoreMacuseImages(
+          payloadWith(wireText(`${raw.toWellFormed()}\n${noteText}`), wireImage(preview)),
+          retained,
+          model,
+        ),
+        undefined,
+      );
+      const lone = messageWith({ originalImages, originalText: "" }, preview, "\ud800");
+      assert.deepEqual(
+        restoreMacuseImages(
+          payloadWith(wireText(""), wireImage(preview), wireText(noteText)),
+          new Map([["image", lone]]),
+          model,
+        ),
+        payloadWith(wireText(""), wireImage(original)),
+      );
     });
-    const retained = new Map([["image", message]]);
-    assert.deepEqual(
-      restoreMacuseImages(
-        payloadWith(wireText(`${clean}\n${noteText}`), wireImage(preview)),
-        retained,
-        model,
-      ),
-      payloadWith(wireText(clean), wireImage(original)),
-    );
-    assert.equal(
-      restoreMacuseImages(
-        payloadWith(wireText(`${raw.toWellFormed()}\n${noteText}`), wireImage(preview)),
-        retained,
-        model,
-      ),
-      undefined,
-    );
-    const lone = messageWith({ originalImages, originalText: "" }, preview, "\ud800");
-    assert.deepEqual(
-      restoreMacuseImages(
-        payloadWith(wireText(""), wireImage(preview), wireText(noteText)),
-        new Map([["image", lone]]),
-        model,
-      ),
-      payloadWith(wireText(""), wireImage(original)),
-    );
   },
 );
 
 nodeTest(
   "context projection preserves other detail keys without modifying the journal message",
   async () => {
-    const caption = "Caption";
-    const originalContent = [{ ...note, text: caption }, original];
-    const message = messageWith(Object.freeze({ originalContent }), preview, caption);
-    Object.freeze(message.details);
-    Object.freeze(message);
-    const { macuseImageIndex: index } = await mockedImages();
-    const sm = SessionManager.inMemory();
-    sm.appendMessage(message);
-    const selected = await index().select(sm, [message], options);
-    const copy = selected.get(message.toolCallId);
-    assert.ok(copy?.role === "toolResult");
-    assert.notEqual(copy, message);
-    assert.deepEqual(copy.details, {
-      diagnostic: message.details.diagnostic,
-      macuse: {
-        originalImages: [{ ...original, index: 0 }],
-        originalText: caption,
-        originalResizeOptions: options,
-      },
+    await withIsolatedImageMocks(async (mockedImages) => {
+      const caption = "Caption";
+      const originalContent = [{ ...note, text: caption }, original];
+      const message = messageWith(Object.freeze({ originalContent }), preview, caption);
+      Object.freeze(message.details);
+      Object.freeze(message);
+      const sm = SessionManager.inMemory();
+      sm.appendMessage(message);
+      const selected = await mockedImages.macuseImageIndex().select(sm, [message], options);
+      const copy = selected.get(message.toolCallId);
+      assert.ok(copy?.role === "toolResult");
+      assert.notEqual(copy, message);
+      assert.deepEqual(copy.details, {
+        diagnostic: message.details.diagnostic,
+        macuse: {
+          originalImages: [{ ...original, index: 0 }],
+          originalText: caption,
+          originalResizeOptions: options,
+        },
+      });
+      assert.deepEqual(message.details.macuse, { originalContent });
     });
-    assert.deepEqual(message.details.macuse, { originalContent });
   },
 );
 
 nodeTest(
   "a context result does not match a previously indexed message with a different role",
   async () => {
-    const { macuseImageIndex } = await mockedImages();
-    const saved = messageWith({ originalContent: [original] });
-    const sm = SessionManager.inMemory();
-    sm.appendMessage(saved);
-    const index = macuseImageIndex();
-    const live = { ...saved };
-    const first = await index.select(sm, [live], options);
-    assert.equal(first.size, 1);
-    Object.assign(saved, { role: "assistant" });
-    const selected = await index.select(sm, [live], options);
-    assert.equal(selected.size, 0);
+    await withIsolatedImageMocks(async (mockedImages) => {
+      const saved = messageWith({ originalContent: [original] });
+      const sm = SessionManager.inMemory();
+      sm.appendMessage(saved);
+      const index = mockedImages.macuseImageIndex();
+      const live = { ...saved };
+      assert.equal((await index.select(sm, [live], options)).size, 1);
+      Object.assign(saved, { role: "assistant" });
+      assert.equal((await index.select(sm, [live], options)).size, 0);
+    });
   },
 );

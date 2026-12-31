@@ -4,62 +4,31 @@ import { renderersForTool } from "../../extensions/macuse-renderers.ts";
 
 /** @typedef {import("@earendil-works/pi-coding-agent").ToolRenderers} ToolRenderers */
 
+const noop = () => {};
+const asyncNoop = async () => {};
+
 /** @returns {import("@earendil-works/pi-tui").Terminal} */
-function createTestTerminal() {
-  return {
-    start() {
-      /* No-op terminal for headless rendering tests. */
-    },
-    stop() {
-      /* No-op terminal for headless rendering tests. */
-    },
-    async drainInput() {
-      /* No-op terminal for headless rendering tests. */
-    },
-    write() {
-      /* No-op terminal for headless rendering tests. */
-    },
-    get columns() {
-      return 80;
-    },
-    get rows() {
-      return 24;
-    },
-    get kittyProtocolActive() {
-      return false;
-    },
-    moveBy() {
-      /* No-op. */
-    },
-    hideCursor() {
-      /* No-op. */
-    },
-    showCursor() {
-      /* No-op. */
-    },
-    clearLine() {
-      /* No-op. */
-    },
-    clearFromCursor() {
-      /* No-op. */
-    },
-    clearScreen() {
-      /* No-op. */
-    },
-    setTitle() {
-      /* No-op. */
-    },
-    setProgress() {
-      /* No-op. */
-    },
-    setProgramStatus() {
-      /* No-op. */
-    },
-  };
-}
+const createTestTerminal = () => ({
+  start: noop,
+  stop: noop,
+  drainInput: asyncNoop,
+  write: noop,
+  columns: 80,
+  rows: 24,
+  kittyProtocolActive: false,
+  moveBy: noop,
+  hideCursor: noop,
+  showCursor: noop,
+  clearLine: noop,
+  clearFromCursor: noop,
+  clearScreen: noop,
+  setTitle: noop,
+  setProgress: noop,
+  setProgramStatus: noop,
+});
 
 /**
- * Render lines through Pi's real ToolExecutionComponent and strip Pi's own styling ANSI codes.
+ * Render lines through Pi's real ToolExecutionComponent.
  * @param {import("../../lib/tools.mjs").ToolSpec["name"]} toolName
  * @param {unknown} args
  * @param {{ content: Array<{ type: string, text?: string }>, details?: unknown, isError: boolean } | undefined} result

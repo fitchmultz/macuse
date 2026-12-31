@@ -39,25 +39,29 @@ export async function spawnHost(t) {
   /** @type {{home?: string, child?: import('node:child_process').ChildProcessWithoutNullStreams, exited?: Promise<unknown[]>}} */
   const state = {};
   t.after(async () => {
-    if (prevHome === undefined) {
-      delete process.env["HOME"];
-    } else {
-      process.env["HOME"] = prevHome;
-    }
-    if (
-      state.child !== undefined &&
-      state.child.exitCode === null &&
-      state.child.signalCode === null
-    ) {
-      state.child.stdin.destroy();
-      state.child.stdout.destroy();
-      state.child.kill("SIGKILL");
-    }
-    if (state.exited !== undefined) {
-      await state.exited;
-    }
-    if (state.home !== undefined) {
-      await rm(state.home, { recursive: true, force: true });
+    try {
+      if (
+        state.child !== undefined &&
+        state.child.exitCode === null &&
+        state.child.signalCode === null
+      ) {
+        state.child.stdin.destroy();
+        state.child.stdout.destroy();
+        state.child.stderr.destroy();
+        state.child.kill("SIGKILL");
+      }
+      if (state.exited !== undefined) {
+        await state.exited;
+      }
+    } finally {
+      if (prevHome === undefined) {
+        delete process.env["HOME"];
+      } else {
+        process.env["HOME"] = prevHome;
+      }
+      if (state.home !== undefined) {
+        await rm(state.home, { recursive: true, force: true });
+      }
     }
   });
   const home = await mkdtemp("/tmp/macuse-chunk-");
@@ -70,11 +74,6 @@ export async function spawnHost(t) {
   });
   state.child = child;
   state.exited = once(child, "exit");
-  const sock = await t.waitFor(async () => {
-    const entry = (await readdir(dir)).find((name) => name.endsWith(".sock"));
-    assert.ok(entry !== undefined);
-    return join(dir, entry);
-  });
   const frames = readNativeFrames(child.stdout);
   const next = async () => {
     const item = await frames.next();
@@ -82,5 +81,7 @@ export async function spawnHost(t) {
     return item.value;
   };
   assert.deepEqual((await next()).message, { id: "" });
-  return { child, sock, next };
+  const entry = (await readdir(dir)).find((name) => name.endsWith(".sock"));
+  assert.ok(entry !== undefined, "the ready host must have bound a socket");
+  return { child, sock: join(dir, entry), next };
 }

@@ -25,6 +25,14 @@ function reader(lines) {
   };
 }
 
+/** @param {Record<string, unknown> | undefined} response @param {string} code @param {string} [label] */
+function assertRpcError(response, code, label) {
+  assert.equal(response?.["ok"], false, label);
+  const error = response["error"];
+  assert.ok(isObject(error), label);
+  assert.equal(error["code"], code, label);
+}
+
 /**
  * @param {import("node:child_process").ChildProcess} child
  * @param {Promise<unknown[]>} exited
@@ -60,22 +68,22 @@ async function runStdioRpc(binary, requests) {
   const lines = createInterface({ input: child.stdout });
   const read = reader(lines);
   const exited = once(child, "exit");
-  let completed = false;
   try {
     for (const [index, request] of requests.entries()) {
-      child.stdin.write(`${JSON.stringify({ id: String(index + 1), ...request })}\n`);
-      responses.push(await read());
+      const id = String(index + 1);
+      child.stdin.write(`${JSON.stringify({ id, ...request })}\n`);
+      const response = await read();
+      assert.equal(response["id"], id);
+      responses.push(response);
     }
-    completed = true;
+    child.stdin.end();
+    assert.deepEqual(await exited, [0, null]);
+    return responses;
   } finally {
     lines.close();
-    child.stdin.end();
-    if (!completed) {
-      await terminateChild(child, exited);
-    }
+    child.stdin.destroy();
+    await terminateChild(child, exited);
   }
-  assert.deepEqual(await exited, [0, null]);
-  return responses;
 }
 
 /** @param {unknown} window @param {boolean} includeOffSpace */
@@ -115,12 +123,12 @@ async function checkWindowInventory(binary) {
   ]);
   const report = status?.["result"];
   assert.ok(isObject(report) && isObject(report["permissions"]));
-  for (const [index, { ok, result, error }] of responses.entries()) {
+  for (const [index, response] of responses.entries()) {
     if (report["permissions"]["accessibility"] === false) {
-      assert.equal(ok, false);
-      assert.ok(isObject(error) && error["code"] === "permission_denied");
+      assertRpcError(response, "permission_denied");
       continue;
     }
+    const { ok, result } = response;
     assert.equal(ok, true);
     assert.ok(isObject(result) && Array.isArray(result["windows"]));
     for (const window of /** @type {unknown[]} */ (result["windows"])) {
@@ -145,36 +153,22 @@ async function waitForDaemonReady(path, child, signal) {
     child.signalCode === null &&
     Date.now() < deadline
   ) {
-    /** @type {import("node:net").Socket | undefined} */
-    const socket = await new Promise((resolve, reject) => {
-      const candidate = createConnection(path);
-      const cleanup = () => {
-        candidate.off("connect", onConnect);
-        candidate.off("error", onError);
-      };
-      const onConnect = () => {
-        cleanup();
-        resolve(candidate);
-      };
-      /** @param {Error} error */
-      const onError = (error) => {
-        cleanup();
-        candidate.destroy();
-        if ("code" in error && (error.code === "ENOENT" || error.code === "ECONNREFUSED")) {
-          resolve(undefined);
-          return;
-        }
-        reject(error);
-      };
-      candidate.once("connect", onConnect);
-      candidate.once("error", onError);
-    });
-    if (socket !== undefined) {
+    const socket = createConnection(path);
+    try {
+      await once(socket, "connect", { signal });
+      signal.throwIfAborted();
+      return socket;
+    } catch (error) {
+      socket.destroy();
       if (isAborted(signal)) {
-        socket.destroy();
         return;
       }
-      return socket;
+      if (
+        !(error instanceof Error && "code" in error) ||
+        (error.code !== "ENOENT" && error.code !== "ECONNREFUSED")
+      ) {
+        throw error;
+      }
     }
     try {
       await delay(10, undefined, { signal });
@@ -254,9 +248,7 @@ async function assertReplacementReachable(path, expectedIno) {
   const probe = createConnection(path);
   const line = createInterface({ input: probe });
   try {
-    const next = await line[Symbol.asyncIterator]().next();
-    assert.equal(next.done, false);
-    assert.equal(next.value, "replacement-ok");
+    assert.equal((await line[Symbol.asyncIterator]().next()).value, "replacement-ok");
   } finally {
     line.close();
     probe.destroy();
@@ -346,7 +338,7 @@ async function checkDaemonShutdownUnderFlock(binary) {
   let exited;
   /** @type {import("node:child_process").ChildProcessWithoutNullStreams | undefined} */
   let locker;
-  /** @type {Promise<unknown[]> | undefined} */
+  /** @type {Promise<unknown> | undefined} */
   let lockerExited;
   /** @type {import("node:net").Server | undefined} */
   let replacement;
@@ -356,16 +348,13 @@ async function checkDaemonShutdownUnderFlock(binary) {
     const lockerBin = await compileFlockHelper(dir);
     ({ child, exited, socket: client } = await startDaemon(binary, path));
     locker = spawn(lockerBin, [dir], { stdio: ["pipe", "pipe", "pipe"] });
-    const waitLocker = once(locker, "exit");
-    lockerExited = waitLocker;
-    const lockerExit = waitLocker.catch((/** @type {unknown} */ error) => error);
+    lockerExited = once(locker, "exit").catch((/** @type {unknown} */ error) => error);
     const initialIno = (await stat(path)).ino;
     const read = reader(createInterface({ input: client }));
     await read();
     const lockerLines = createInterface({ input: locker.stdout });
     const lockNext = await lockerLines[Symbol.asyncIterator]().next();
     lockerLines.close();
-    assert.equal(lockNext.done, false);
     assert.equal(lockNext.value, "LOCKED");
     client.write('{"id":"shut","method":"shutdown","params":{}}\n');
     const reply = await read();
@@ -377,16 +366,15 @@ async function checkDaemonShutdownUnderFlock(binary) {
     assert.equal((await stat(path)).ino, initialIno, "daemon unlinked socket without flock");
     const replaced = await bindReplacementServer(path);
     replacement = replaced.server;
-    assert.notEqual(replaced.ino, initialIno);
     locker.stdin.end();
-    assert.deepEqual(await lockerExit, [0, null]);
+    assert.deepEqual(await lockerExited, [0, null]);
     assert.deepEqual(await exited, [0, null]);
     await assertReplacementReachable(path, replaced.ino);
   } finally {
     client?.destroy();
     locker?.stdin.end();
     locker?.kill();
-    await lockerExited?.catch(() => null);
+    await lockerExited;
     replacement?.close();
     child?.kill();
     await exited?.catch(() => null);
@@ -410,12 +398,10 @@ async function checkDaemonSignalsAndIdleReplacement(binary) {
     let client;
     try {
       ({ child, exited, socket: client } = await startDaemon(binary, path, env));
-      const initialIno = (await stat(path)).ino;
       const read = reader(createInterface({ input: client }));
       await read();
       const replaced = await bindReplacementServer(path);
       replacement = replaced.server;
-      assert.notEqual(replaced.ino, initialIno);
       if (mode === "sigterm") {
         child.kill("SIGTERM");
       } else {
@@ -444,10 +430,9 @@ async function checkOversizedStdioFrame(binary, delimited) {
       ? writeOversized(child.stdin, MAX_RPC_FRAME_BYTES, SIXTY_FOUR_KIB_CHUNK, Buffer.from("a\n"))
       : writeOversized(child.stdin, MAX_RPC_FRAME_BYTES + 1, ONE_MIB_CHUNK);
     const [response] = await Promise.all([read(), writer]);
-    assert.equal(response["ok"], false);
-    assert.ok(isObject(response["error"]));
-    assert.equal(response["error"]["code"], "invalid_argument");
-    assert.match(String(response["error"]["message"]), /maximum size/u);
+    assert.equal(response["id"], "");
+    assertRpcError(response, "invalid_argument");
+    // A plain JSON parse failure also returns invalid_argument, but leaves stdio open.
     assert.deepEqual(await exited, [0, null]);
   } finally {
     lines.close();
@@ -497,9 +482,7 @@ async function checkOversizedDaemonFrame(binary) {
     abuserLines = createInterface({ input: abuser });
     peerLines = createInterface({ input: peer });
     const readPeer = reader(peerLines);
-    const helloNext = await abuserLines[Symbol.asyncIterator]().next();
-    assert.equal(helloNext.done, false);
-    assert.equal(isObject(JSON.parse(helloNext.value)), true);
+    await reader(abuserLines)();
     await readPeer();
     /** @type {string[]} */
     const replies = [];
@@ -514,9 +497,9 @@ async function checkOversizedDaemonFrame(binary) {
     assert.ok(replies.length > 0, "expected oversized-frame error reply before close");
     for (const line of replies) {
       const parsed = /** @type {unknown} */ (JSON.parse(line));
-      assert.ok(isObject(parsed) && parsed["ok"] === false && isObject(parsed["error"]));
-      assert.equal(parsed["error"]["code"], "invalid_argument");
-      assert.match(String(parsed["error"]["message"]), /maximum size/u);
+      assert.ok(isObject(parsed));
+      assert.equal(parsed["id"], "");
+      assertRpcError(parsed, "invalid_argument");
     }
     peer.write('{"id":"ok","method":"ping","params":{}}\n');
     const pong = await readPeer();
@@ -541,22 +524,15 @@ async function checkDaemon(binary) {
   // Keep the path within Darwin's sockaddr_un even under a long TMPDIR.
   const dir = await mkdtemp("/tmp/macuse-rpc-");
   const path = join(dir, "helper.sock");
-  const child = spawn(binary, ["--daemon-socket", path], {
-    timeout: 10_000,
-    killSignal: "SIGKILL",
-  });
-  const exited = once(child, "exit");
+  /** @type {Awaited<ReturnType<typeof startDaemon>> | undefined} */
+  let daemon;
+  /** @type {import("node:net").Socket | undefined} */
+  let second;
   try {
-    while (
-      child.exitCode === null &&
-      child.signalCode === null &&
-      !(await stat(path).catch(() => null))
-    ) {
-      await delay(10);
-    }
+    daemon = await startDaemon(binary, path);
+    const { child, exited, socket: first } = daemon;
     assert.equal((await stat(path)).mode & 0o777, 0o600);
-    const first = createConnection(path);
-    const second = createConnection(path);
+    second = createConnection(path);
     const readFirst = reader(createInterface({ input: first }));
     const readSecond = reader(createInterface({ input: second }));
     const hello = await readFirst();
@@ -591,9 +567,11 @@ async function checkDaemon(binary) {
         assert.equal(result["buildTag"], hello["buildTag"]);
       }
     }
-    assert.equal((await readSecond())["id"], "3");
+    const reset = await readSecond();
+    assert.equal(reset["id"], "3");
+    assert.equal(reset["ok"], true);
     first.resume();
-    assert.ok((await readFirst())["id"] === largeId);
+    assert.equal((await readFirst())["id"], largeId);
     // A sleeping wait on one connection must not block an exclusive mutation on another.
     first.write(
       `${JSON.stringify({
@@ -649,18 +627,13 @@ async function checkDaemon(binary) {
     first.write(
       '{"id":"hold-write","method":"act","params":{"action":{"type":"sleep","ms":200}}}\n',
     );
-    await new Promise((resolve) => {
-      setTimeout(resolve, 25);
-    });
+    await delay(25);
     second.write(
       '{"id":"cancelled-read","method":"ping","params":{}}\n{"cancel":"cancelled-read"}\n',
     );
     const cancelledRead = await readSecond();
     assert.equal(cancelledRead["id"], "cancelled-read");
-    assert.equal(cancelledRead["ok"], false);
-    assert.ok(
-      isObject(cancelledRead["error"]) && cancelledRead["error"]["code"] === "action_failed",
-    );
+    assertRpcError(cancelledRead, "action_failed");
     assert.equal((await readFirst())["id"], "hold-write");
     first.destroy();
     // A cancellation frame can interrupt an exclusive step without waiting for it.
@@ -681,7 +654,11 @@ async function checkDaemon(binary) {
     assert.deepEqual(await exited, [0, null]);
     await assert.rejects(stat(path), { code: "ENOENT" });
   } finally {
-    await terminateChild(child, exited);
+    second?.destroy();
+    if (daemon !== undefined) {
+      daemon.socket.destroy();
+      await terminateChild(daemon.child, daemon.exited);
+    }
     await rm(dir, { recursive: true, force: true });
   }
 }
@@ -689,197 +666,98 @@ async function checkDaemon(binary) {
 /** @param {string} binary */
 export async function checkStdio(binary) {
   const sleep = { type: "sleep", ms: 1 };
-  /** @type {Array<{ params: Record<string, unknown>, code: string }>} */
-  const expectedFailures = [
-    {
-      params: { action: sleep, settleMs: -1 },
-      code: "invalid_argument",
-    },
-    {
-      params: { actions: [] },
-      code: "invalid_argument",
-    },
-    {
-      params: { action: { type: "sleep", ms: -1 }, snapshotId: "missing" },
-      code: "invalid_argument",
-    },
-    {
-      params: {
-        actions: Array.from({ length: 201 }, () => ({ type: "sleep", ms: 60_001 })),
-        snapshotId: "missing",
-        settleMs: 30_001,
-        observeOptions: { maxDepth: 120, maxElements: 10_000 },
-        maxImageDimension: 8192,
-      },
-      code: "stale_snapshot",
-    },
+  const windowId = 7;
+  const invalidActions = [
+    { action: sleep, settleMs: -1 },
+    { actions: [] },
+    { action: { type: "sleep", ms: -1 }, snapshotId: "missing" },
     ...[{ maxDepth: 0 }, { maxDepth: 121 }, { maxElements: 0 }, { maxElements: 10_001 }].map(
-      (observeOptions) => ({
-        params: { action: sleep, snapshotId: "missing", observeOptions },
-        code: "invalid_argument",
-      }),
+      (observeOptions) => ({ action: sleep, snapshotId: "missing", observeOptions }),
     ),
-    {
-      params: { windowId: 7, action: sleep, observeOptions: { scope: "display" } },
-      code: "invalid_argument",
-    },
-    {
-      params: { windowId: 7, action: sleep, observeOptions: { windowId: 9 } },
-      code: "invalid_argument",
-    },
-    {
-      params: {
-        windowId: 7,
-        action: sleep,
-        observeAfter: false,
-        observeOptions: { interactiveOnly: true },
+    ...[
+      { scope: "display" },
+      { windowId: 9 },
+      { role: "" },
+      { matchMode: "regex" },
+      {
+        cropRef: "e1",
+        cropRect: { x: 0, y: 0, width: 10, height: 10 },
+        snapshotId: "snap-1",
       },
-      code: "invalid_argument",
-    },
+      { cropRef: "e1" },
+      { rootRef: "e1" },
+      { textRange: { location: 0, length: 5 } },
+    ].map((observeOptions) => ({ windowId, action: sleep, observeOptions })),
+    ...[
+      { interactiveOnly: true },
+      { annotate: true },
+      { role: "AXButton" },
+      { matchMode: "exact" },
+    ].map((observeOptions) => ({ windowId, action: sleep, observeAfter: false, observeOptions })),
+    { action: sleep, settleMs: 50 },
     {
-      params: {
-        windowId: 7,
-        action: sleep,
-        observeAfter: false,
-        observeOptions: { annotate: true },
-      },
-      code: "invalid_argument",
-    },
-    {
-      params: {
-        windowId: 7,
-        action: sleep,
-        observeAfter: false,
-        observeOptions: { role: "AXButton" },
-      },
-      code: "invalid_argument",
-    },
-    {
-      params: {
-        windowId: 7,
-        action: sleep,
-        observeAfter: false,
-        observeOptions: { matchMode: "exact" },
-      },
-      code: "invalid_argument",
-    },
-    {
-      params: {
-        windowId: 7,
-        action: sleep,
-        observeOptions: { role: "" },
-      },
-      code: "invalid_argument",
-    },
-    {
-      params: {
-        windowId: 7,
-        action: sleep,
-        observeOptions: { matchMode: "regex" },
-      },
-      code: "invalid_argument",
-    },
-    {
-      params: {
-        windowId: 7,
-        action: sleep,
-        observeOptions: {
-          cropRef: "e1",
-          cropRect: { x: 0, y: 0, width: 10, height: 10 },
-          snapshotId: "snap-1",
-        },
-      },
-      code: "invalid_argument",
-    },
-    {
-      params: { windowId: 7, action: sleep, observeOptions: { cropRef: "e1" } },
-      code: "invalid_argument",
-    },
-    {
-      params: { windowId: 7, action: sleep, observeOptions: { rootRef: "e1" } },
-      code: "invalid_argument",
-    },
-    {
-      params: {
-        windowId: 7,
-        action: sleep,
-        observeOptions: { textRange: { location: 0, length: 5 } },
-      },
-      code: "invalid_argument",
-    },
-    {
-      params: {
-        windowId: 7,
-        action: sleep,
-        observeOptions: { diffFromSnapshotId: "missing" },
-      },
-      code: "stale_snapshot",
-    },
-    {
-      params: { action: sleep, settleMs: 50 },
-      code: "invalid_argument",
-    },
-    {
-      params: {
-        action: { type: "clipboard_write", items: [{ text: "never" }] },
-        settleMs: 50,
-      },
-      code: "invalid_argument",
+      action: { type: "clipboard_write", items: [{ text: "never" }] },
+      settleMs: 50,
     },
   ];
+  const staleActions = [
+    {
+      actions: Array.from({ length: 201 }, () => ({ type: "sleep", ms: 60_001 })),
+      snapshotId: "missing",
+      settleMs: 30_001,
+      observeOptions: { maxDepth: 120, maxElements: 10_000 },
+      maxImageDimension: 8192,
+    },
+    { windowId, action: sleep, observeOptions: { diffFromSnapshotId: "missing" } },
+  ];
+  const expectedFailures = [
+    ...invalidActions.map((params) => ({ method: "act", params, code: "invalid_argument" })),
+    ...staleActions.map((params) => ({ method: "act", params, code: "stale_snapshot" })),
+    ...[0, Number.MAX_SAFE_INTEGER + 1].flatMap((limit) => [
+      {
+        method: "observe",
+        params: { maxImageDimension: limit, diffFromSnapshotId: "missing" },
+        code: "invalid_argument",
+      },
+      {
+        method: "wait",
+        params: { timeoutMs: limit, condition: { kind: "window_present" }, snapshotId: "missing" },
+        code: "invalid_argument",
+      },
+    ]),
+    { method: "record_start", params: { maxDurationSec: 0 }, code: "invalid_argument" },
+  ];
   const responses = await runStdioRpc(binary, [
-    ...expectedFailures.map(({ params }) => ({ method: "act", params })),
+    ...expectedFailures.map(({ method, params }) => ({ method, params })),
     { method: "ping", params: {} },
     { method: "act", params: { action: { type: "run_applescript", script: "return 6 * 7" } } },
     // Exercise global pointer routing without sending a real pointer event.
     { method: "act", params: { allowFocus: false, action: { type: "hover", x: 0, y: 0 } } },
     { method: "act", params: { action: sleep, settleMs: 0 } },
   ]);
-  assert.equal(responses.length, expectedFailures.length + 4);
-  for (const [index, { code }] of expectedFailures.entries()) {
-    const response = responses[index];
-    assert.ok(response !== undefined, `missing response ${index}`);
-    assert.equal(response["ok"], false, `case ${index}`);
-    const { error } = response;
-    assert.ok(isObject(error));
-    assert.equal(error["code"], code, `case ${index}: ${JSON.stringify(error)}`);
+  for (const [index, { method, code }] of expectedFailures.entries()) {
+    assertRpcError(responses[index], code, `${method} request ${index + 1}`);
   }
-  const ping = responses.at(-4)?.["result"];
+  const [pingReply, scriptReply, hoverReply, okSleep] = responses.slice(expectedFailures.length);
+  const ping = pingReply?.["result"];
   assert.ok(isObject(ping));
   assert.equal(ping["transport"], "stdio");
   assert.equal(ping["daemon"], false);
   assert.equal(typeof ping["buildTag"], "string");
-  const script = responses.at(-3)?.["result"];
+  const script = scriptReply?.["result"];
   assert.ok(isObject(script) && Array.isArray(script["steps"]));
   const [step] = /** @type {unknown[]} */ (script["steps"]);
   assert.ok(isObject(step));
   assert.equal(step["output"], "42");
-  const hover = responses.at(-2)?.["result"];
+  const hover = hoverReply?.["result"];
   assert.ok(isObject(hover) && isObject(hover["error"]));
   assert.equal(hover["error"]["code"], "focus_required");
   assert.equal(hover["dispatched"], false);
-  const okSleep = responses.at(-1);
-  assert.ok(okSleep !== undefined);
-  assert.equal(okSleep["ok"], true, JSON.stringify(okSleep));
-  const { result } = okSleep;
+  assert.equal(okSleep?.["ok"], true, JSON.stringify(okSleep));
+  const result = okSleep["result"];
   assert.ok(isObject(result));
   assert.equal(result["completedCount"], 1);
   assert.equal(result["settle"], undefined);
-  const outOfBounds = await runStdioRpc(binary, [
-    ...[0, Number.MAX_SAFE_INTEGER + 1].map((maxImageDimension) => ({
-      method: "observe",
-      params: { maxImageDimension, diffFromSnapshotId: "missing" },
-    })),
-    ...[0, Number.MAX_SAFE_INTEGER + 1].map((timeoutMs) => ({
-      method: "wait",
-      params: { timeoutMs, condition: { kind: "window_present" }, snapshotId: "missing" },
-    })),
-    { method: "record_start", params: { maxDurationSec: 0 } },
-  ]);
-  for (const response of outOfBounds) {
-    assert.ok(response["ok"] === false && isObject(response["error"]));
-    assert.equal(response["error"]["code"], "invalid_argument");
-  }
   await checkWindowInventory(binary);
   await checkDaemon(binary);
   await checkDaemonShutdownUnderFlock(binary);

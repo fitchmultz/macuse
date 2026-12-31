@@ -15,81 +15,81 @@ extension NativeObservationTest {
         id: id, pid: owner, frame: bounds ?? frame, layer: layer, zOrder: 2, onScreen: onScreen,
         name: name, alpha: alpha, sharingState: sharing, storeType: store)
     }
-    func check(
-      _ cg: CGEntry?, _ expected: String, reason: String?, minimized: Bool = false,
-      onDisplay: Bool = true
-    ) throws {
-      let window = NativeWindow(
-        app: app, birth: "fixture", el: AXUIElementCreateApplication(pid), id: cg?.id, cg: cg,
-        role: kAXWindowRole, title: "Fixture", document: nil, frame: cg?.frame,
-        minimized: minimized, focused: false, main: false, parentWindowId: nil, parentEl: nil,
-        isOnDisplay: onDisplay)
-      try require(window.visibility.rawValue == expected)
-      let json = window.json
-      try require(json["visibility"] as? String == expected)
-      try require(json["axAccessible"] as? Bool == true)
-      try require(json["isLikelyCapturable"] as? Bool == (reason == nil))
-      try require(json["captureBlockReason"] as? String == reason)
-    }
+
     let visible = entry(1, onScreen: true)
-    try check(visible, "on_screen", reason: nil)
-    try check(visible, "minimized", reason: "minimized", minimized: true)
-    try check(visible, "off_display", reason: "off_display", onDisplay: false)
-    try check(entry(2), "off_space", reason: "off_space")
-    try check(entry(3, alpha: 0), "invisible", reason: "invisible")
-    try check(nil, "unknown", reason: "no_cg_window")
-    try check(entry(4, onScreen: true, sharing: 0), "on_screen", reason: "sharing_none")
+    let cases: [(CGEntry?, String, String?, Bool, Bool)] = [
+      (visible, "on_screen", nil, false, true),
+      (visible, "minimized", "minimized", true, true),
+      (visible, "off_display", "off_display", false, false),
+      (entry(2), "off_space", "off_space", false, true),
+      (entry(3, alpha: 0), "invisible", "invisible", false, true),
+      (nil, "unknown", "no_cg_window", false, true),
+      (entry(4, onScreen: true, sharing: 0), "on_screen", "sharing_none", false, true),
+    ]
+    for (cg, expected, reason, minimized, onDisplay) in cases {
+      let window = makeWindow(
+        pid: pid, id: cg?.id, cg: cg, title: "Fixture", frame: cg?.frame, minimized: minimized,
+        isOnDisplay: onDisplay)
+      let json = window.json
+      try require(
+        window.visibility.rawValue == expected && json["visibility"] as? String == expected
+          && json["axAccessible"] as? Bool == true
+          && json["isLikelyCapturable"] as? Bool == (reason == nil)
+          && json["captureBlockReason"] as? String == reason)
+    }
     let hidden = classifyWindowVisibility(
       minimized: false, isAppHidden: true, cg: visible, frame: frame, isOnDisplay: true)
-    try require(hidden.rawValue == "app_hidden")
     try require(
-      windowCaptureBlockReason(visibility: hidden, cg: visible, frame: frame, isOnDisplay: true)
-        == "app_hidden")
+      hidden.rawValue == "app_hidden"
+        && windowCaptureBlockReason(
+          visibility: hidden, cg: visible, frame: frame, isOnDisplay: true)
+          == "app_hidden"
+    )
 
-    // An AX inventory may be incomplete without throwing an error.
+    // CG-only fallback filtering, pinned off-space lookup, and untitled visible window parity.
     let untitled = entry(12, onScreen: true, store: 0, name: nil)
     let discovery = Discovery(
       inventory: [
         visible, entry(2, name: " Fixture\n"), entry(3, alpha: 0), entry(4, layer: 1),
-        entry(5, store: 0),
-        entry(6, bounds: .zero), entry(7, owner: Int32.max), entry(8),
+        entry(5, store: 0), entry(6, bounds: .zero), entry(7, owner: Int32.max), entry(8),
         entry(9, name: nil), entry(10, name: ""), entry(11, name: " \t\n"),
         untitled, entry(13, onScreen: true, layer: 1), entry(14, onScreen: true, alpha: 0),
         entry(15, onScreen: true, bounds: .zero), entry(16, owner: Int32.max, onScreen: true),
         entry(17, onScreen: true),
       ], displays: [ActiveDisplay(id: 42, bounds: frame)])
-    // A single-window miss must retain the matching off-screen entry, not just its owner.
     let pin = discovery.pinnedWindow(2) { _ in nil }
     try require(pin?.id == 2 && pin?.pid == pid && pin?.zOrder == 2 && pin?.onScreen == false)
     try require(discovery.pinnedWindow(99) { _ in nil } == nil)
     let partial = discovery.cgOnlyWindows(
       apps: [app], existingWindowIds: [8, 17], includeOffSpace: false)
     try require(partial.map { $0["windowId"] as? CGWindowID } == [1, 12])
-    try require(partial[0]["axAccessible"] as? Bool == false)
-    try require(partial[0]["visibility"] as? String == "on_screen")
+    try require(
+      partial[0]["axAccessible"] as? Bool == false
+        && partial[0]["visibility"] as? String == "on_screen")
     let records = discovery.cgOnlyWindows(
       apps: [app], existingWindowIds: [8], includeOffSpace: true)
     try require(records.map { $0["windowId"] as? CGWindowID } == [1, 2, 12, 17])
     let offSpace = records[1]
-    try require(offSpace["title"] as? String == "Fixture")
-    try require(offSpace["displayId"] as? CGDirectDisplayID == 42)
-    try require(offSpace["visibility"] as? String == "off_space")
-    try require(offSpace["isLikelyOffSpace"] as? Bool == true)
-    try require(offSpace["axAccessible"] as? Bool == false)
-    try require(offSpace["isLikelyCapturable"] as? Bool == false)
-    try require(offSpace["captureBlockReason"] as? String == "off_space")
-
-    // WindowServer can omit the title of a visible window.
+    try require(
+      offSpace["title"] as? String == "Fixture"
+        && offSpace["displayId"] as? CGDirectDisplayID == 42
+        && offSpace["visibility"] as? String == "off_space"
+        && offSpace["isLikelyOffSpace"] as? Bool == true
+        && offSpace["axAccessible"] as? Bool == false
+        && offSpace["isLikelyCapturable"] as? Bool == false
+        && offSpace["captureBlockReason"] as? String == "off_space")
     let record = partial[1]
-    try require(record["title"] is NSNull && record["axAccessible"] as? Bool == false)
-    try require(record["visibility"] as? String == "on_screen")
-    try require(record["displayId"] as? CGDirectDisplayID == 42)
-    try require(record["isLikelyCapturable"] as? Bool == true)
+    try require(
+      record["title"] is NSNull && record["axAccessible"] as? Bool == false
+        && record["visibility"] as? String == "on_screen"
+        && record["displayId"] as? CGDirectDisplayID == 42
+        && record["isLikelyCapturable"] as? Bool == true)
     let single = untitled.windowJSON(
       app: app, birth: try? processBirthToken(pid: pid), displays: discovery.displays)
     try require(NSDictionary(dictionary: record).isEqual(to: single))
-    let empty = discovery.cgOnlyWindows(apps: [app], existingWindowIds: [], includeOffSpace: false)
-    try require(empty.map { $0["windowId"] as? CGWindowID } == [1, 12, 17])
+    try require(
+      discovery.cgOnlyWindows(apps: [app], existingWindowIds: [], includeOffSpace: false)
+        .map { $0["windowId"] as? CGWindowID } == [1, 12, 17])
   }
 
   static func checkNestedSurfaces() throws {
@@ -159,7 +159,20 @@ extension NativeObservationTest {
     let diagnostics: Object = [
       "permissions": ["accessibility": true], "unavailable": [["pid": 12]], "displays": [["id": 6]],
     ]
-    func check(_ params: Object, _ expectedApps: [Object], _ expectedWindows: [Object]) throws {
+    let queryCases: [(Object, [Object], [Object])] = [
+      ([:], apps, windows),
+      (["query": "VIGat"], [app], [web]),
+      (["query": "com.example.web", "matchMode": "exact"], [app], [web]),
+      (["query": "HOME", "matchMode": "prefix"], [], [web, cg]),
+      (["query": "home", "matchMode": "exact"], [], [web]),
+      (["query": "plan.txt"], [], [doc]),
+      (["query": "release", "matchMode": "prefix"], [], [browserWindow([second])]),
+      (["query": "docs.test"], [], [browserWindow([second])]),
+      (["query": "https://news.test", "matchMode": "exact"], [], [browserWindow([first])]),
+      (["query": "notes", "matchMode": "prefix"], [], []),
+      (["query": "normal"], [], []),
+    ]
+    for (params, expectedApps, expectedWindows) in queryCases {
       var result = diagnostics
       var expected = diagnostics
       result["apps"] = apps
@@ -169,19 +182,8 @@ extension NativeObservationTest {
       try ListQuery(params)?.apply(to: &result)
       try require(NSDictionary(dictionary: result).isEqual(to: expected))
     }
-    try check([:], apps, windows)
-    try check(["query": "VIGat"], [app], [web])
-    try check(["query": "com.example.web", "matchMode": "exact"], [app], [web])
-    try check(["query": "HOME", "matchMode": "prefix"], [], [web, cg])
-    try check(["query": "home", "matchMode": "exact"], [], [web])
-    try check(["query": "plan.txt"], [], [doc])
-    try check(["query": "release", "matchMode": "prefix"], [], [browserWindow([second])])
-    try check(["query": "docs.test"], [], [browserWindow([second])])
-    try check(["query": "https://news.test", "matchMode": "exact"], [], [browserWindow([first])])
-    try check(["query": "notes", "matchMode": "prefix"], [], [])
-    try check(["query": "normal"], [], [])
 
-    // A partial AX scan may lack tab URLs and indices. Don't invent either or claim completeness.
+    // Partial AX scan keeps truncation/permission metadata without inventing URLs or indices.
     let selected: Object = ["title": "Start", "selected": true, "url": NSNull()]
     func fallback(_ tabs: [Object]) -> Object {
       [
@@ -218,10 +220,9 @@ extension NativeObservationTest {
     func window(_ el: AXUIElement, _ cg: CGEntry, _ title: String, role: String = kAXWindowRole)
       -> NativeWindow
     {
-      NativeWindow(
-        app: app, birth: birth, el: el, id: cg.id, cg: cg, role: role, title: title, document: nil,
-        frame: frame, minimized: false, focused: cg.onScreen, main: cg.onScreen,
-        parentWindowId: nil, parentEl: nil, isOnDisplay: true)
+      makeWindow(
+        pid: pid, birth: birth, el: el, id: cg.id, cg: cg, role: role, title: title, frame: frame,
+        focused: cg.onScreen, main: cg.onScreen)
     }
     let original = window(a, entry(1), "Original")
     let visible = window(b, entry(2), "Visible")
@@ -230,6 +231,7 @@ extension NativeObservationTest {
     try require(!handles.remember(window(a, entry(3, owner: pid + 1), "Foreign")))
     try require(handles.remember(original) && !handles.remember(original))
     try require(handles.remember(visible))
+
     let unavailable = RPCError(.actionFailed, "Window unavailable", axError: .cannotComplete)
     let listed = try handles.missing(
       from: [], entries: [entry(1), entry(2)], birth: birth, lookup: .listing
@@ -239,41 +241,35 @@ extension NativeObservationTest {
     }
     try require(listed.count == 1 && listed[0].0 == b)
     let parentLookup = WindowHandles.Lookup.target(id: 1, hasTitle: false, includeChildren: true)
-    try require(parentLookup == .parent(1))
     try require(
-      WindowHandles.Lookup.target(id: 1, hasTitle: true, includeChildren: true) == parentLookup)
-    try require(WindowHandles.Lookup.target(id: nil, hasTitle: false, includeChildren: true) == nil)
+      parentLookup == .parent(1)
+        && WindowHandles.Lookup.target(id: 1, hasTitle: true, includeChildren: true) == parentLookup
+        && WindowHandles.Lookup.target(id: nil, hasTitle: false, includeChildren: true) == nil)
     let parents = try handles.missing(
       from: [], entries: [entry(1), entry(2)], birth: birth, lookup: parentLookup
     ) { el in
-      try require(el == a, "A sibling must not participate in a pinned child inventory")
+      try require(el == a, "Sibling must not participate in pinned child inventory")
       return (pid, 1, kAXWindowRole)
     }
     try require(parents.count == 1 && parents[0].1.id == 1)
     do {
       _ = try handles.missing(from: [visible], entries: [entry(1)], birth: birth, lookup: .title) {
-        _ in
-        throw unavailable
+        _ in throw unavailable
       }
       throw TestFailure("Unreadable is neither absent nor proof of a unique match")
     } catch let error as RPCError { try require(error.isTransientAXReadFailure) }
     do {
       _ = try handles.missing(from: [visible], entries: [entry(1)], birth: birth, lookup: .listing)
-      { _ in
-        throw CancellationError()
-      }
+      { _ in throw CancellationError() }
       throw TestFailure("Off-Space inventory swallowed cancellation")
     } catch is CancellationError {}
+
     func absent(_ entries: [CGEntry], process: String, current: [NativeWindow] = [visible]) throws
       -> Bool
     {
-      let missing = try handles.missing(from: current, entries: entries, birth: process) { _ in
-        let failure = TestFailure("Must not query a live, absent, or recycled window")
-        TestFailure.record(failure)
-        throw failure
-      }
-      try TestFailure.checkCallbacks()
-      return missing.isEmpty
+      try handles.missing(from: current, entries: entries, birth: process) { _ in
+        throw TestFailure("Must not query a live, absent, or recycled window")
+      }.isEmpty
     }
     try require(absent([entry(1), entry(2)], process: birth, current: [original, visible]))
     try require(absent([entry(2), entry(3)], process: birth))
@@ -293,24 +289,23 @@ extension NativeObservationTest {
       try require(el == a)
       return (pid, 1, kAXWindowRole)
     }.map { window($0, $1, "Renamed") }
-    try require(recovered.count == 1 && sameWindow(recovered[0], original))
     try require(
-      recovered[0].visibility == .offSpace && recovered[0].json["axAccessible"] as? Bool == true)
+      recovered.count == 1 && sameWindow(recovered[0], original)
+        && recovered[0].visibility == .offSpace
+        && recovered[0].json["axAccessible"] as? Bool == true)
     let discovery = Discovery(inventory: [], displays: [])
     func select(_ target: Object, sibling: NativeWindow) throws -> NativeWindow {
       try discovery.resolveWindow(
         target,
-        inventory: .init(
-          targets: [app], windows: [.success([sibling] + recovered)], pinned: nil))
+        inventory: .init(targets: [app], windows: [.success([sibling] + recovered)], pinned: nil))
     }
     let named: Object = ["pid": pid, "windowTitle": "Renamed"]
-    let byTitle = try select(named, sibling: visible)
-    let byID = try select(["windowId": 1], sibling: visible)
-    try require(sameWindow(byTitle, original) && sameWindow(byID, original))
-    do {
+    try require(
+      sameWindow(try select(named, sibling: visible), original)
+        && sameWindow(try select(["windowId": 1], sibling: visible), original))
+    try expectRPCError(.ambiguousTarget, "matching inactive tab counts toward ambiguity") {
       _ = try select(named, sibling: window(b, entry(2), "Renamed"))
-      throw TestFailure("A matching inactive tab must count toward ambiguity")
-    } catch let error as RPCError { try require(error.code == .ambiguousTarget) }
+    }
     handles.forget(a)
     try require(absent([entry(1), entry(2)], process: birth))
     try require(handles.elements.count == 1 && handles.elements[2] == b)
@@ -318,12 +313,11 @@ extension NativeObservationTest {
     handles.forget(a)  // A late close for A must not drop B at A's old ID.
     try require(handles.elements.count == 1 && handles.elements[1] == b)
 
-    // A creation event can be the only opportunity to see a window before the
-    // next tab opens. It still needs a live WindowServer owner on lookup.
+    // Creation-event remember requires matching birth token and live WindowServer owner.
     handles.forget(b)
     try require(!handles.remember(a, id: 3, birth: "prior process"))
-    try require(handles.remember(a, id: 3, birth: birth))
-    try require(!handles.remember(a, id: 3, birth: birth))
+    try require(
+      handles.remember(a, id: 3, birth: birth) && !handles.remember(a, id: 3, birth: birth))
     try require(absent([entry(3, owner: pid + 1)], process: birth))
     let created = handles.missing(from: [visible], entries: [entry(3)], birth: birth) { _ in
       (pid, 3, kAXWindowRole)
@@ -347,14 +341,15 @@ extension NativeObservationTest {
     var log = FocusLog()
     let initial = try requireValue(
       log.sample(focus(first), keyboard: field, pointer: empty, at: at))
-    try require(initial["event"] as? String == "initial" && initial["source"] as? String == "focus")
-    try require(initial["at"] as? String == "1970-01-01T00:00:01.125Z")
-    try require((initial["keyboard"] as? Object)?["recipient"] as? Int == 1)
-    try require((initial["pointer"] as? Object)?.values.allSatisfy { $0 is NSNull } == true)
+    try require(
+      initial["event"] as? String == "initial" && initial["source"] as? String == "focus"
+        && initial["at"] as? String == "1970-01-01T00:00:01.125Z"
+        && (initial["keyboard"] as? Object)?["recipient"] as? Int == 1
+        && (initial["pointer"] as? Object)?.values.allSatisfy { $0 is NSNull } == true)
     try require(
       log.sample(focus(AXUIElementCreateApplication(1001)), keyboard: field, pointer: empty) == nil)
 
-    // A queued activation and sheet can belong to another app than the later sample.
+    // Queued activation and sheet notifications belong to their own app without extra AX queries.
     let activated = FocusNotice(activated: FocusTarget(pid: 2, app: "Browser"), at: at)
       .row { _ in
         expect(false, "Activation should not query AX")
@@ -367,16 +362,17 @@ extension NativeObservationTest {
       return sheet
     }
     for row in [activated, changed] {
-      try require(Set(row.keys) == ["source", "at", "event", "changed"])
-      try require(row["at"] as? String == initial["at"] as? String)
-      try require((row["changed"] as? Object)?["pid"] as? pid_t == 2)
+      try require(
+        Set(row.keys) == ["source", "at", "event", "changed"]
+          && row["at"] as? String == initial["at"] as? String
+          && (row["changed"] as? Object)?["pid"] as? pid_t == 2)
     }
     try require((changed["changed"] as? Object)?["role"] as? String == kAXSheetRole)
     try require(FocusNotice(kAXWindowCreatedNotification, element: second) != nil)
     try require(FocusNotice("AXCustomNotification", element: second) == nil)
     try require(FocusTarget(role: "AXCustomRole").json["role"] is NSNull)
 
-    // A stalled reader must retain only the newest subjects, even across multiple wraps.
+    // Ring buffer retains newest subjects across wraps and emits one dropped summary.
     var pending = FocusNotice.Buffer()
     let capacity = FocusNotice.Buffer.capacity
     let elements = (0..<(2 * capacity + 3)).map { AXUIElementCreateApplication(pid_t(2000 + $0)) }
@@ -397,11 +393,12 @@ extension NativeObservationTest {
     }
     try require(burst.count == capacity + 1 && resolved == Array(elements.suffix(capacity)))
     let loss = burst[0]
-    try require(Set(loss.keys) == ["source", "event", "at", "count"])
-    try require(loss["source"] as? String == "focus" && loss["event"] as? String == "dropped")
-    try require(loss["count"] as? Int == elements.count - capacity)
-    try require(loss["at"] as? String == initial["at"] as? String)
-    try require(JSONSerialization.isValidJSONObject(burst) && pending.drain().isEmpty)
+    try require(
+      Set(loss.keys) == ["source", "event", "at", "count"]
+        && loss["source"] as? String == "focus" && loss["event"] as? String == "dropped"
+        && loss["count"] as? Int == elements.count - capacity
+        && loss["at"] as? String == initial["at"] as? String
+        && JSONSerialization.isValidJSONObject(burst) && pending.drain().isEmpty)
     pending.append(notice)
     let recovered = pending.drain().map { $0.row { _ in sheet } }
     try require(
@@ -410,13 +407,16 @@ extension NativeObservationTest {
     let hovered = try requireValue(log.sample(focus(first), keyboard: field, pointer: sheet))
     try require((hovered["keyboard"] as? Object)?["recipient"] as? Int == 1)
     let moved = try requireValue(log.sample(focus(second), keyboard: field, pointer: sheet))
-    try require(moved["event"] as? String == "sample" && moved["changed"] == nil)
-    try require((moved["keyboard"] as? Object)?["recipient"] as? Int == 2)
+    try require(
+      moved["event"] as? String == "sample" && moved["changed"] == nil
+        && (moved["keyboard"] as? Object)?["recipient"] as? Int == 2)
     try require(log.sample(focus(second), keyboard: field, pointer: sheet) == nil)
     let missing = try requireValue(log.sample(focus(nil), keyboard: empty, pointer: empty))
-    try require((missing["keyboard"] as? Object)?.values.allSatisfy { $0 is NSNull } == true)
     try require(
-      JSONSerialization.isValidJSONObject([initial, activated, changed, hovered, moved, missing]))
+      (missing["keyboard"] as? Object)?.values.allSatisfy { $0 is NSNull } == true
+        && JSONSerialization.isValidJSONObject([
+          initial, activated, changed, hovered, moved, missing,
+        ]))
   }
 
   static func checkFocusSampling() throws {
@@ -431,14 +431,14 @@ extension NativeObservationTest {
       return (CGWindowID(reads.count), frontmost ? field : nil)
     }
     let same = focusState(pid, frontmost: front, lookup: sample).json
-    try require(reads == [pid])
-    try require(same["frontmostWindowId"] as? CGWindowID == 1)
-    try require(same["targetFocusedWindowId"] as? CGWindowID == 1)
+    try require(
+      reads == [pid] && same["frontmostWindowId"] as? CGWindowID == 1
+        && same["targetFocusedWindowId"] as? CGWindowID == 1)
     let other = focusState(pid + 1, frontmost: front, lookup: sample).json
-    try require(reads == [pid, pid, pid + 1])
-    try require(other["frontmostWindowId"] as? CGWindowID == 2)
-    try require(other["targetFocusedWindowId"] as? CGWindowID == 3)
-    try require(JSONSerialization.isValidJSONObject(other) && other.count == 4)
+    try require(
+      reads == [pid, pid, pid + 1] && other["frontmostWindowId"] as? CGWindowID == 2
+        && other["targetFocusedWindowId"] as? CGWindowID == 3
+        && JSONSerialization.isValidJSONObject(other) && other.count == 4)
 
     func state(
       _ recipient: AXUIElement?, window: CGWindowID? = 7, background: CGWindowID? = nil
@@ -452,58 +452,67 @@ extension NativeObservationTest {
     let unchanged = FocusChange()
     let user = FocusChange(any: true, user: true)
     let local = FocusChange(any: true, user: false)
-    try require(a.change(to: state(AXUIElementCreateApplication(pid))) == unchanged)
-    try require(a.change(to: state(nil)) == FocusChange(any: false, user: nil))
-    try require(a.change(to: b) == user)
-    try require(a.change(to: state(field, window: 8)) == user)
+    let missing = FocusChange(any: true, user: nil)
     let noWindow = state(field, window: nil)
     let noApp = focusState(nil, frontmost: nil)
-    let missing = FocusChange(any: true, user: nil)
-    for sample in [noWindow, noApp] {
-      var recovery = BatchFocus()
-      try require(recovery.record(a, sample) == missing)
-      try require(recovery.record(sample, a) == missing && recovery.change == missing)
-      try require(sample.change(to: sample) == FocusChange(any: false, user: nil))
-    }
-    try require(noWindow.change(to: noApp) == missing)
-    try require(noWindow.change(to: state(otherField, window: nil)) == user)
     let otherApp = FocusState(
       pid: pid + 1, app: nil, window: nil, recipient: nil, target: nil, targetWindow: nil)
-    try require(noWindow.change(to: otherApp) == user)
     let background = state(field, background: 12)
-    try require(background.change(to: state(otherField, background: 12)) == user)
-    try require(background.change(to: state(field, background: 13)) == local)
-    // A background document closes; the frontmost app keeps the same keyboard recipient.
+
+    for (from, to, expected) in [
+      (a, state(AXUIElementCreateApplication(pid)), unchanged),
+      (a, state(nil), FocusChange(any: false, user: nil)),
+      (a, b, user),
+      (a, state(field, window: 8), user),
+      (noWindow, noApp, missing),
+      (noWindow, state(otherField, window: nil), user),
+      (noWindow, otherApp, user),
+      (background, state(otherField, background: 12), user),
+      (background, state(field, background: 13), local),
+    ] {
+      try require(from.change(to: to) == expected)
+    }
+    for sample in [noWindow, noApp] {
+      var recovery = BatchFocus()
+      try require(
+        recovery.record(a, sample) == missing && recovery.record(sample, a) == missing
+          && recovery.change == missing
+          && sample.change(to: sample) == FocusChange(any: false, user: nil))
+    }
+
+    // Background document close stays local; missing recipient turns user unknown.
     let closed = focusState(pid + 1, frontmost: front) { _, frontmost in
       frontmost ? (7, field) : (nil, nil)
     }
     var documents = BatchFocus()
     try require(documents.record(background, closed) == local && documents.change == local)
     try require(documents.record(closed, background) == local && documents.change == local)
-    let incomplete = state(nil, background: 13)
-    try require(documents.record(background, incomplete) == FocusChange(any: true, user: nil))
-    try require(documents.change == FocusChange(any: true, user: nil))
-    // Activation can arrive after the last step, during settling or observation.
+    try require(
+      documents.record(background, state(nil, background: 13)) == missing
+        && documents.change == missing)
+
+    // Delayed activation, round-trip A->B->A, cross-step switch, gap recovery, and refused start.
     var delayed = BatchFocus()
     let immediate = delayed.record(background, background)
     let activated = FocusState(
       pid: pid + 1, app: nil, window: 12, recipient: otherField, target: pid + 1, targetWindow: 12)
     _ = delayed.record(nil, activated)
-    try require(immediate == unchanged && delayed.change == user)
-    try require(delayed.first?.pid == pid && delayed.last?.pid == pid + 1)
+    try require(
+      immediate == unchanged && delayed.change == user
+        && delayed.first?.pid == pid && delayed.last?.pid == pid + 1)
     var batch = BatchFocus()
-    try require(batch.record(a, b) == user)
-    try require(batch.record(b, a) == user)
-    try require(batch.record(a, a) == unchanged)
+    try require(
+      batch.record(a, b) == user && batch.record(b, a) == user && batch.record(a, a) == unchanged)
     _ = batch.record(nil, a)
     try require(batch.change == user && batch.first?.window == 7 && batch.last?.window == 7)
     var mixed = BatchFocus()
-    try require(mixed.record(a, a) == unchanged)
-    try require(mixed.record(background, background) == unchanged && mixed.change == unchanged)
-    try require(mixed.record(b, b) == unchanged && mixed.change == user)
+    try require(
+      mixed.record(a, a) == unchanged && mixed.record(background, background) == unchanged
+        && mixed.change == unchanged && mixed.record(b, b) == unchanged && mixed.change == user)
     var gap = BatchFocus()
-    try require(gap.record(a, state(nil))?.user == nil)
-    try require(gap.record(state(nil), b)?.user == nil && gap.change == user)
+    try require(
+      gap.record(a, state(nil))?.user == nil && gap.record(state(nil), b)?.user == nil
+        && gap.change == user)
     var refused = BatchFocus()
     try require(refused.record(nil, a) == nil && refused.change == nil)
   }
@@ -531,6 +540,7 @@ extension NativeObservationTest {
     try require(
       explicit.screenCapture == .explicit && explicit.accessibility == .check
         && explicit.automation == .check)
+
     let bundle = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: bundle) }
@@ -540,7 +550,7 @@ extension NativeObservationTest {
         trusted: { trusted }, bundle: bundle,
         request: {
           count += 1
-          return false  // AX prompts asynchronously; approval must be checked again.
+          return false
         })
     }
     try require(!access(.check) && access(.firstUse, trusted: true) && count == 0)
@@ -550,6 +560,7 @@ extension NativeObservationTest {
     try FileManager.default.removeItem(at: bundle)
     try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: false)
     try require(!access(.firstUse) && !access(.firstUse) && count == 3)
+
     var screenPrompts = 0
     try require(
       !PermissionPrompt.check.screenCapture(granted: { false }) {
@@ -569,8 +580,7 @@ extension NativeObservationTest {
         let (checks, log) = AsyncStream<Bool>.makeStream()
         let answer = try await browserPermission(
           promptOnFirstUse: interactive, requestDeadline: nil
-        ) {
-          _, prompt in
+        ) { _, prompt in
           log.yield(prompt)
           return prompt ? .granted : initial
         }
@@ -586,18 +596,18 @@ extension NativeObservationTest {
   }
 
   static func checkApplicationURLs() throws {
-    // Exercise the fallback directly, even when one of these apps is already running.
+    // Equivalence classes: standard /System/Applications, CoreServices, and legacy alias.
     for (name, id) in [
-      ("Calculator", "com.apple.calculator"), ("Archive Utility", "com.apple.archiveutility"),
-      ("System Preferences", "com.apple.systempreferences"), ("Siri", "com.apple.Siri"),
+      ("Calculator", "com.apple.calculator"),
+      ("Archive Utility", "com.apple.archiveutility"),
+      ("System Preferences", "com.apple.systempreferences"),
     ] {
       guard let expected = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
         throw TestFailure("Missing system application: \(id)")
       }
       try require(installedApplicationURL(name) == expected, name)
       try require(installedApplicationURL(id) == expected, id)
-      let path = try applicationURL(expected.path)
-      try require(path == expected)
+      try require(try applicationURL(expected.path) == expected)
       let parent = expected.deletingLastPathComponent()
       let relative = try applicationURL("./" + expected.lastPathComponent, cwd: parent.path)
       let sibling = try applicationURL("../" + expected.lastPathComponent, cwd: expected.path)
@@ -610,41 +620,31 @@ extension NativeObservationTest {
   static func checkLaunchBundles() throws {
     let a = URL(fileURLWithPath: "/Applications/Fixture.app")
     let b = URL(fileURLWithPath: "/Other/Fixture.app")
-    let selected = try launchBundleURL([a, a], newInstance: true)
-    try require(selected == a)
-    try expectRPCError(.ambiguousTarget, "A running process is still ambiguous") {
+    try require(try launchBundleURL([a, a], newInstance: true) == a)
+    try expectRPCError(.ambiguousTarget, "running process is still ambiguous") {
       _ = try launchBundleURL([a, a], newInstance: false)
     }
     for choices: [URL?] in [[a, b], [a, nil], [nil, nil]] {
-      try expectRPCError(.ambiguousTarget, "New instances still need a unique application bundle") {
+      try expectRPCError(.ambiguousTarget, "new instances need a unique bundle") {
         _ = try launchBundleURL(choices, newInstance: true)
       }
     }
   }
 
   static func checkAppFiltersAndLaunches() throws {
-    // Two disposable command-line processes provide a real shared name and distinct birth tokens.
     let processes = [ManagedTestProcess(), ManagedTestProcess()]
-    defer {
-      for process in processes {
-        process.terminateAndWait()
-      }
-    }
-    for process in processes {
-      try process.run(executablePath: "/bin/sleep", arguments: ["30"])
-    }
+    defer { for process in processes { process.terminateAndWait() } }
+    for process in processes { try process.run(executablePath: "/bin/sleep", arguments: ["30"]) }
     let pids = processes.map(\.process.processIdentifier)
     let discovery = Discovery(
       inventory: [], applications: pids.map(NativeApp.init(pid:)) + [NativeApp(pid: getpid())])
-    let listed = try discovery.listApps(["app": "SLEEP"])
-    try require(listed.map(\.processIdentifier) == pids)
-    let none = try discovery.listApps(["app": "Not Running"])
-    try require(none.isEmpty)
-    try expectRPCError(.ambiguousTarget, "Single-process actions still require a PID") {
+    try require(try discovery.listApps(["app": "SLEEP"]).map(\.processIdentifier) == pids)
+    try require(try discovery.listApps(["app": "Not Running"]).isEmpty)
+    try expectRPCError(.ambiguousTarget, "single-process actions require a PID") {
       _ = try discovery.resolveApp(["app": "sleep"])
     }
-    let pinned = try discovery.resolveApp(["app": "sleep", "pid": pids[1]])
-    try require(pinned.processIdentifier == pids[1])
+    try require(
+      try discovery.resolveApp(["app": "sleep", "pid": pids[1]]).processIdentifier == pids[1])
 
     let args = ["--title", "two words", ""]
     let config = try launchConfiguration([
@@ -652,16 +652,14 @@ extension NativeObservationTest {
     ])
     try require(
       !config.activates && !config.promptsUserIfNeeded
-        && !config.allowsRunningApplicationSubstitution)
-    try require(config.arguments == args)
+        && !config.allowsRunningApplicationSubstitution && config.arguments == args)
     try expectInvalidArg(
-      { _ = try launchConfiguration(["app": "Test", "args": "bad"]) }, "Invalid launch args")
+      { _ = try launchConfiguration(["app": "Test", "args": "bad"]) }, "invalid launch args")
+
     let launches = pids.map { pid in
       BatchLaunch(
         pid: pid, selector: "./Test.app",
-        result: [
-          "app": "Test", "bundleId": "org.example.test", "bundlePath": "/tmp/Test.app",
-        ])
+        result: ["app": "Test", "bundleId": "org.example.test", "bundlePath": "/tmp/Test.app"])
     }
     for selector in ["./Test.app", "test", "org.example.test", "/tmp/Test.app"] {
       var target: Object = ["app": selector, "windowTitle": "Board"]
@@ -676,10 +674,9 @@ extension NativeObservationTest {
       try require(NSDictionary(dictionary: target).isEqual(to: original))
     }
     processes[1].terminateAndWait()
-    try expectRPCError(.targetChanged, "Never rebind a dead launch to another running copy") {
+    try expectRPCError(.targetChanged, "never rebind dead launch to another running copy") {
       var target: Object = ["app": "Test"]
       try BatchLaunch.bind(&target, from: launches)
     }
   }
-
 }

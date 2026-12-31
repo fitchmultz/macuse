@@ -21,30 +21,20 @@ struct TestFailure: Error, CustomStringConvertible {
     description = "\(file):\(line): \(message)"
   }
 
-  // Nonthrowing system callbacks cannot propagate a test failure directly.
-  private static let pending = OSAllocatedUnfairLock(initialState: TestFailure?.none)
-
-  static func record(_ failure: TestFailure) {
-    pending.withLock { if $0 == nil { $0 = failure } }
-  }
-
-  static func checkCallbacks() throws {
-    if let failure = pending.withLock({ $0 }) { throw failure }
-  }
 }
 
+// Nonthrowing callbacks must fail even if their caller never makes another assertion.
 func expect(
   _ condition: Bool, _ message: String = "Assertion failed",
   file: StaticString = #fileID, line: UInt = #line
 ) {
-  if !condition { TestFailure.record(TestFailure(message, file: file, line: line)) }
+  if !condition { fatalError(message, file: file, line: line) }
 }
 
 func require(
   _ condition: Bool, _ message: String = "Assertion failed",
   file: StaticString = #fileID, line: UInt = #line
 ) throws {
-  try TestFailure.checkCallbacks()
   guard condition else { throw TestFailure(message, file: file, line: line) }
 }
 

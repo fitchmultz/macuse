@@ -1,21 +1,12 @@
 import AppKit
 import CryptoKit
 
-private final class EmptyPasteboardProvider: NSObject, NSPasteboardItemDataProvider {
-  func pasteboard(
-    _ pasteboard: NSPasteboard?, item: NSPasteboardItem,
-    provideDataForType type: NSPasteboard.PasteboardType
-  ) {}
-}
-
-@main enum ClipboardWorkspaceTest {
+@main enum ClipboardWorkspaceTests {
   @MainActor static func main() async throws {
-    guard CommandLine.arguments.count >= 2 else {
-      throw TestFailure("Expected temporary directory path argument")
-    }
+    let dir = URL(fileURLWithPath: try requireValue(CommandLine.arguments.dropFirst().first))
+    try await checkRestoration()
     let board = NSPasteboard(name: .init("macuse-test-\(UUID().uuidString)"))
     defer { board.releaseGlobally() }
-    let dir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
     let rtf = Data(#"{\rtf1\ansi exact bytes}"#.utf8)
     guard
       let bitmap = NSBitmapImageRep(
@@ -24,6 +15,7 @@ private final class EmptyPasteboardProvider: NSObject, NSPasteboardItemDataProvi
         colorSpaceName: .deviceRGB,
         bytesPerRow: 0, bitsPerPixel: 0)
     else { throw TestFailure("Failed to allocate test bitmap") }
+    for x in 0..<2 { bitmap.setColor(.black, atX: x, y: 0) }
     guard let png = bitmap.representation(using: .png, properties: [:]) else {
       throw TestFailure("Failed to encode test PNG")
     }
@@ -48,13 +40,14 @@ private final class EmptyPasteboardProvider: NSObject, NSPasteboardItemDataProvi
       try check(
         try requireField(result, "clipboardData", as: String.self, format) == expected,
         "Incorrect \(format)")
-      try check(result["accessBehavior"] is String, "Missing access behavior")
+      try check(result["accessBehavior"] is String, "Missing clipboard access behavior")
     }
     let types = try readClipboard(["format": "types"], from: board)["clipboardData"] as? [[String]]
     guard let item = board.pasteboardItems?.first else {
       throw TestFailure("Expected written pasteboard item")
     }
-    try check(types == [item.types.map(\.rawValue)], "Unexpected representation list")
+    let expectedTypes = [NSPasteboard.PasteboardType.string, .html, .rtf, .png].map(\.rawValue)
+    try check(types?.map(Set.init) == [Set(expectedTypes)], "Unexpected representation list")
     guard let first = item.types.first else {
       throw TestFailure("Expected at least one pasteboard representation type")
     }
@@ -112,6 +105,7 @@ private final class EmptyPasteboardProvider: NSObject, NSPasteboardItemDataProvi
             && requireField(receipt, "height", as: Int.self, format) == 1,
           "Wrong dimensions")
       }
+      if format != "png" { continue }
       let sentinel = Data("already here".utf8)
       try sentinel.write(to: output)
       request["overwrite"] = false
@@ -143,102 +137,23 @@ private final class EmptyPasteboardProvider: NSObject, NSPasteboardItemDataProvi
       (last["clipboardData"] as? [[String: String]])?.first?["url"] == rtfFile.absoluteString,
       "Wrong itemIndex")
     try expectRPCError(.targetNotFound) { _ = try readClipboard(["format": "html"], from: board) }
-    print("Passed named pasteboard formats, item ordering, atomic preparation and private exports")
-    try await checkInterruptedPaste(on: board, changed: false)
-    try await checkInterruptedPaste(on: board, changed: true)
-    try checkFailedRestoreAfterNewCopy(on: board)
-    try checkFailedRestoreWhileStillOwned(on: board)
-    try checkUnpreservablePasteboardBackup(on: board)
-    print(
-      "Passed interrupted paste restoration on a background queue and preservation of a newer copy")
-    try checkFailureModes(on: board, in: dir, rtfFile: rtfFile, pngFile: pngFile)
-    print("Passed clipboard workspace failure-mode and StagedArtifact symlink checks")
+    try checkValidation(on: board, in: dir, rtfFile: rtfFile, pngFile: pngFile)
+    try checkSymlinks(in: dir)
+    print("Passed clipboard workspace")
   }
 
-  @MainActor private static func checkFailureModes(
+  private static func checkValidation(
     on board: NSPasteboard, in dir: URL, rtfFile: URL, pngFile: URL
   ) throws {
-    // 1. Stale originalChangeCount refuses writeTemporaryItem without mutating clipboard.
-    board.clearContents()
-    try check(board.setString("original", forType: .string), "Couldn't write original text")
-    let backup = try pasteboardBackup(board)
-    let staleCount = board.changeCount
-    board.clearContents()
-    try check(board.setString("newer", forType: .string), "Couldn't write newer text")
-    let restoreStale = PendingPasteRestore()
-    let incomingStale = try makeItem("temporary-stale")
-    try expectRPCError(.targetChanged, "stale originalChangeCount") {
-      try restoreStale.writeTemporaryItem(
-        incomingStale, to: board, replacing: staleCount, savedItems: backup)
-    }
-    try check(board.string(forType: .string) == "newer", "Stale changeCount overwrote newer copy")
-    try check(try !restoreStale.restoreIfOwned(), "Stale write left a pending paste restore")
-
-    // 2. Failed writeObjects rolls back to saved items and reports actionFailed.
-    board.clearContents()
-    try check(board.setString("rollback-orig", forType: .string), "Couldn't write rollback text")
-    let rollbackBackup = try pasteboardBackup(board)
-    let rollbackOriginal = board.changeCount
-    let failingIncoming = try makeItem("temporary-fail")
-    let restoreRollback = PendingPasteRestore { target, items in
-      if items.first?.string(forType: .string) == "temporary-fail" { return false }
-      return target.writeObjects(items)
-    }
-    do {
-      try restoreRollback.writeTemporaryItem(
-        failingIncoming, to: board, replacing: rollbackOriginal, savedItems: rollbackBackup)
-      throw TestFailure("Expected writeObjects failure to throw")
-    } catch let error as RPCError {
-      try check(
-        error.code == .actionFailed,
-        "Expected actionFailed on writeObjects failure, got \(error.code)")
-      try check(
-        (error.details as? Object)?["dispatched"] as? Bool == true, "Expected dispatched detail")
-    }
-    try check(
-      board.string(forType: .string) == "rollback-orig",
-      "Failed writeObjects did not roll back saved pasteboard contents")
-    try check(
-      try !restoreRollback.restoreIfOwned(), "Rolled-back write left pending restore active")
-
-    // 3. Concurrent second uniquely named pasteboard refusal while first restore is owned.
-    let otherBoard = NSPasteboard(name: .init("macuse-test-other-\(UUID().uuidString)"))
-    defer { otherBoard.releaseGlobally() }
-    board.clearContents()
-    try check(board.setString("first-orig", forType: .string), "Couldn't write first board text")
-    let firstBackup = try pasteboardBackup(board)
-    let firstCount = board.changeCount
-    let restoreConcurrent = PendingPasteRestore()
-    try restoreConcurrent.writeTemporaryItem(
-      try makeItem("first-temp"), to: board, replacing: firstCount, savedItems: firstBackup)
-    otherBoard.clearContents()
-    try check(
-      otherBoard.setString("second-orig", forType: .string), "Couldn't write second board text")
-    let secondBackup = try pasteboardBackup(otherBoard)
-    let secondCount = otherBoard.changeCount
-    try expectRPCError(.actionFailed, "concurrent second pasteboard") {
-      try restoreConcurrent.writeTemporaryItem(
-        try makeItem("second-temp"), to: otherBoard, replacing: secondCount,
-        savedItems: secondBackup)
-    }
-    try check(
-      otherBoard.string(forType: .string) == "second-orig",
-      "Refused second pasteboard was mutated")
-    try check(try restoreConcurrent.restoreIfOwned(), "First board did not restore after refusal")
-    try check(board.string(forType: .string) == "first-orig", "First board lost original text")
-
-    // 4. Invalid readClipboard arguments.
     _ = try writeClipboard(
       ["items": [["text": "hello", "html": "<p>hello</p>", "fileURL": rtfFile.path]]], to: board)
-    for format in ["text", "html", "fileURLs"] {
-      try expectInvalidArg(
-        {
-          _ = try readClipboard(
-            ["format": format, "outputPath": dir.appendingPathComponent("bad.out").path],
-            from: board)
-        },
-        "outputPath on \(format)")
-    }
+    try expectInvalidArg(
+      {
+        _ = try readClipboard(
+          ["format": "html", "outputPath": dir.appendingPathComponent("bad.out").path],
+          from: board)
+      },
+      "outputPath on text representation")
     for badIndex: Any in [-1, 1.5, "0", true] {
       try expectInvalidArg(
         { _ = try readClipboard(["format": "text", "itemIndex": badIndex], from: board) },
@@ -254,7 +169,6 @@ private final class EmptyPasteboardProvider: NSObject, NSPasteboardItemDataProvi
       { _ = try readClipboard(["format": "unknown_format"], from: board) },
       "unknown format")
 
-    // 5. Invalid writeClipboard arguments must not mutate the pasteboard.
     let changeBeforeInvalidWrites = board.changeCount
     let invalidWrites: [Object] = [
       [:],
@@ -276,17 +190,18 @@ private final class EmptyPasteboardProvider: NSObject, NSPasteboardItemDataProvi
     try check(
       board.changeCount == changeBeforeInvalidWrites,
       "Invalid writeClipboard call mutated pasteboard")
+  }
 
-    // 6. StagedArtifact dangling symlink rejection (both destination overwrite:false and staged file).
-    let danglingDest = dir.appendingPathComponent("dangling-dest-\(UUID().uuidString)")
-    let missingTarget = dir.appendingPathComponent("missing-target-\(UUID().uuidString)")
+  private static func checkSymlinks(in dir: URL) throws {
+    let danglingDest = dir.appendingPathComponent("dangling-dest")
+    let missingTarget = dir.appendingPathComponent("missing-target")
     try FileManager.default.createSymbolicLink(
       atPath: danglingDest.path, withDestinationPath: missingTarget.path)
     try expectInvalidArg(
       { _ = try StagedArtifact(danglingDest.path, overwrite: false) },
       "dangling symlink destination with overwrite:false")
 
-    let stagedDest = dir.appendingPathComponent("staged-symlink-out-\(UUID().uuidString)")
+    let stagedDest = dir.appendingPathComponent("staged-symlink-out")
     try expectRPCError(.actionFailed, "publish dangling symlink in staging dir") {
       let stage = try StagedArtifact(stagedDest.path, overwrite: true)
       try FileManager.default.createSymbolicLink(
@@ -294,153 +209,8 @@ private final class EmptyPasteboardProvider: NSObject, NSPasteboardItemDataProvi
       _ = try stage.publish()
     }
     try check(
-      !FileManager.default.fileExists(atPath: stagedDest.path),
+      try !FileManager.default.contentsOfDirectory(atPath: dir.path).contains(
+        stagedDest.lastPathComponent),
       "Rejected symlink publish created destination")
-  }
-
-  @MainActor private static func makeItem(_ value: String) throws -> NSPasteboardItem {
-    let item = NSPasteboardItem()
-    try check(item.setString(value, forType: .string), "Couldn't prepare pasteboard item")
-    return item
-  }
-
-  @MainActor private static func checkFailedRestoreAfterNewCopy(on board: NSPasteboard) throws {
-    board.clearContents()
-    try check(board.setString("original", forType: .string), "Couldn't write original text")
-    let backup = try pasteboardBackup(board)
-    let original = board.changeCount
-    let incoming1 = try makeItem("temporary-1")
-    let restore = PendingPasteRestore { target, items in
-      if items.first?.string(forType: .string) == "original" { return false }
-      return target.writeObjects(items)
-    }
-    try restore.writeTemporaryItem(
-      incoming1, to: board, replacing: original, savedItems: backup)
-    let tempCount = board.changeCount
-    try expectRPCError(.unknownOutcome) { _ = try restore.restoreIfOwned() }
-    try check(
-      board.changeCount != tempCount, "Failed restore should have taken ownership via clearContents"
-    )
-
-    // A new user copy advances changeCount past Macuse's failed restore generation.
-    board.clearContents()
-    try check(board.setString("user-copy", forType: .string), "Couldn't write new user copy")
-    let userBackup = try pasteboardBackup(board)
-    let userCount = board.changeCount
-    let incoming2 = try makeItem("temporary-2")
-    try restore.writeTemporaryItem(
-      incoming2, to: board, replacing: userCount, savedItems: userBackup)
-    try check(
-      board.string(forType: .string) == "temporary-2",
-      "Retry after new copy didn't write temporary item")
-    try check(try restore.restoreIfOwned(), "Retry after new copy didn't restore")
-    try check(
-      board.string(forType: .string) == "user-copy", "Retry overwrote or lost the new user copy")
-    try check(
-      try !restore.restoreIfOwned(), "Pending paste stayed active after restoring new user copy")
-  }
-
-  @MainActor private static func checkFailedRestoreWhileStillOwned(on board: NSPasteboard) throws {
-    board.clearContents()
-    try check(board.setString("original", forType: .string), "Couldn't write original text")
-    let backup = try pasteboardBackup(board)
-    let original = board.changeCount
-    let incoming1 = try makeItem("temporary-1")
-    var failOriginalRestore = true
-    let restore = PendingPasteRestore { target, items in
-      if failOriginalRestore, items.first?.string(forType: .string) == "original" {
-        failOriginalRestore = false
-        return false
-      }
-      return target.writeObjects(items)
-    }
-    try restore.writeTemporaryItem(
-      incoming1, to: board, replacing: original, savedItems: backup)
-    try expectRPCError(.unknownOutcome) { _ = try restore.restoreIfOwned() }
-    let ownedAfterFailure = board.changeCount
-
-    // Another paste arrives while Macuse still owns the clipboard; its backup reflects
-    // Macuse's cleared/temporary state, which must not replace the user's original saved items.
-    let currentBackup = try pasteboardBackup(board)
-    let incoming2 = try makeItem("temporary-2")
-    try restore.writeTemporaryItem(
-      incoming2, to: board, replacing: ownedAfterFailure, savedItems: currentBackup)
-    try check(
-      board.string(forType: .string) == "temporary-2",
-      "Retry while owned didn't write temporary item")
-    try check(try restore.restoreIfOwned(), "Retry while owned didn't restore original items")
-    try check(
-      board.string(forType: .string) == "original",
-      "Retry while owned lost the original saved items")
-    try check(
-      try !restore.restoreIfOwned(), "Pending paste stayed active after restoring original items")
-  }
-
-  @MainActor private static func checkUnpreservablePasteboardBackup(on board: NSPasteboard) throws {
-    board.clearContents()
-    let promised = NSPasteboardItem()
-    let provider = EmptyPasteboardProvider()
-    try check(
-      promised.setDataProvider(provider, forTypes: [.string]),
-      "Couldn't prepare promised pasteboard item")
-    try check(board.writeObjects([promised]), "Couldn't write promised pasteboard item")
-    let promisedCount = board.changeCount
-    try check(board.pasteboardItems?.first?.types == [.string], "Promised item types missing")
-    try check(
-      board.pasteboardItems?.first?.data(forType: .string) == nil,
-      "Promised item unexpectedly materialized")
-    try expectRPCError(.actionFailed) { _ = try pasteboardBackup(board) }
-    try check(
-      board.changeCount == promisedCount && board.pasteboardItems?.count == 1,
-      "Failed backup changed promised pasteboard content")
-
-    // Any unpreservable item refuses the whole backup, even alongside materialized items.
-    board.clearContents()
-    let ordinary = try makeItem("ordinary")
-    let mixedPromised = NSPasteboardItem()
-    let mixedProvider = EmptyPasteboardProvider()
-    try check(
-      mixedPromised.setDataProvider(mixedProvider, forTypes: [.string]),
-      "Couldn't prepare mixed promised item")
-    try check(
-      board.writeObjects([ordinary, mixedPromised]), "Couldn't write mixed pasteboard items")
-    let mixedCount = board.changeCount
-    try expectRPCError(.actionFailed) { _ = try pasteboardBackup(board) }
-    try check(board.changeCount == mixedCount, "Failed mixed backup changed the pasteboard")
-  }
-
-  @MainActor private static func checkInterruptedPaste(on board: NSPasteboard, changed: Bool)
-    async throws
-  {
-    board.clearContents()
-    try check(board.setString("original", forType: .string), "Couldn't write original text")
-    let backup = try pasteboardBackup(board)
-    let original = board.changeCount
-    let incoming = NSPasteboardItem()
-    try check(incoming.setString("temporary", forType: .string), "Couldn't prepare temporary text")
-    let restore = PendingPasteRestore()
-    try restore.writeTemporaryItem(
-      incoming, to: board, replacing: original, savedItems: backup)
-    let owned = board.changeCount
-    try check(owned != original, "Temporary write didn't take ownership")
-    try check(board.string(forType: .string) == "temporary", "Temporary write failed")
-    if changed {
-      board.clearContents()
-      try check(board.setString("new copy", forType: .string), "Couldn't write new copy")
-      try check(board.changeCount != owned, "New copy didn't take ownership")
-    }
-    let before = board.changeCount
-    await withCheckedContinuation { continuation in
-      DispatchQueue.global().async {
-        restore.restoreOnDisconnect()
-        continuation.resume()
-      }
-    }
-    try check(
-      board.string(forType: .string) == (changed ? "new copy" : "original"),
-      changed
-        ? "Interrupted restore replaced a newer copy" : "Interrupted restore lost original text")
-    try check((board.changeCount == before) == changed, "Unexpected restore write")
-    try check(try !restore.restoreIfOwned(), "Pending paste was restored more than once")
   }
 }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn as start } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { getEventListeners, once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -9,46 +10,71 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import nodeTest from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { daemonSocketPath, terminateHelperPid } from "../../lib/helper-bundle.mjs";
+import { HELPER_BUNDLE_ID } from "./helper-launch.test-support.mjs";
 
-// Replace only /usr/bin/open. Exercise real child cancellation and Unix sockets offline.
-const platform = {
-  /** @param {string} file @param {string[]} args @param {import("node:child_process").SpawnOptions} _options @returns {import("node:child_process").ChildProcess} */
-  launch(file, args, _options) {
-    assert.fail(`Unexpected launch ${file} ${args.join(" ")}`);
-  },
-};
-/** @type {typeof platform.launch} */
-export const spawn = (...args) => platform.launch(...args);
+/** @typedef {import("./helper-launch.test-support.mjs").LaunchScope} LaunchScope */
 
 async function loadBundle() {
-  const url = new URL("../../lib/helper-bundle.mjs?offline-launch", import.meta.url).href;
+  const caseId = randomUUID();
+  const bundleUrl = new URL(`../../lib/helper-bundle.mjs?case=${caseId}`, import.meta.url).href;
+  const stubUrl = new URL(`./helper-launch.test-support.mjs?case=${caseId}`, import.meta.url).href;
   let redirected = false;
   const hooks = registerHooks({
     resolve(specifier, context, next) {
-      if (context.parentURL === url && specifier === "node:child_process") {
-        redirected = true;
-        return { url: import.meta.url, shortCircuit: true };
+      if (
+        context.parentURL === bundleUrl &&
+        (specifier === "node:child_process" || specifier === "./helper-release.mjs")
+      ) {
+        if (specifier === "node:child_process") {
+          redirected = true;
+        }
+        return { url: stubUrl, shortCircuit: true };
       }
       return next(specifier, context);
     },
   });
   try {
     /** @returns {Promise<typeof import("../../lib/helper-bundle.mjs")>} */
-    const load = () => import(url);
-    const bundle = await load();
+    const loadTarget = () => import(bundleUrl);
+    /** @returns {Promise<typeof import("./helper-launch.test-support.mjs")>} */
+    const loadStub = () => import(stubUrl);
+    const [bundle, { scope }] = await Promise.all([loadTarget(), loadStub()]);
     assert.ok(redirected, "Refusing to launch real apps");
-    return bundle;
+    return { bundle, scope };
   } finally {
     hooks.deregister();
   }
 }
-/** @type {ReturnType<typeof loadBundle> | undefined} */
-let bundlePromise;
+
+/**
+ * @param {import("node:test").TestContext} t
+ * @param {string} code
+ * @param {import("node:child_process").SpawnOptions} [options]
+ */
+function spawnManaged(t, code, options) {
+  const child =
+    options === undefined
+      ? start(process.execPath, ["-e", code])
+      : start(process.execPath, ["-e", code], options);
+  const closed = new Promise((resolve) => {
+    child.once("close", resolve);
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+    }
+    await closed;
+  });
+  return child;
+}
 
 /** @param {import("node:test").TestContext} t @param {boolean} isolated */
 async function fixture(t, isolated) {
-  bundlePromise ??= loadBundle();
-  const { launchHelperSession } = await bundlePromise;
+  const {
+    bundle: { launchHelperSession },
+    scope,
+  } = await loadBundle();
   const dir = await mkdtemp(join(tmpdir(), "mu-test-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const app = join(dir, "Offline.app");
@@ -60,9 +86,9 @@ async function fixture(t, isolated) {
   /** @type {PromiseWithResolvers<{path:string, child:import("node:child_process").ChildProcess}>} */
   const opened = Promise.withResolvers();
   const wrapper = t.mock.method(
-    platform,
+    scope,
     "launch",
-    (/** @type {Parameters<typeof spawn>} */ ...[file, args, options]) => {
+    (/** @type {Parameters<LaunchScope["launch"]>} */ ...[file, args, options]) => {
       if (file !== "/usr/bin/open") {
         throw new Error("No stdio helper in fixture");
       }
@@ -70,20 +96,11 @@ async function fixture(t, isolated) {
       const path = args.at(-1);
       assert.ok(path !== undefined);
       const expected = args.includes(isolated ? "--socket" : "--daemon-socket");
-      const child = start(
-        process.execPath,
-        ["-e", expected ? "setInterval(() => {}, 1000)" : "process.exit(1)"],
+      const child = spawnManaged(
+        t,
+        expected ? "setInterval(() => {}, 1000)" : "process.exit(1)",
         options,
       );
-      const closed = new Promise((resolve) => {
-        child.once("close", resolve);
-      });
-      t.after(async () => {
-        if (child.exitCode === null && child.signalCode === null) {
-          child.kill("SIGKILL");
-        }
-        await closed;
-      });
       if (expected) {
         opened.resolve({ path, child });
       }
@@ -96,45 +113,38 @@ async function fixture(t, isolated) {
 }
 
 nodeTest("direct launches pass the first-use flag and dispose the child", async (t) => {
-  bundlePromise ??= loadBundle();
-  const { launchHelperSession } = await bundlePromise;
-  const wrapper = t.mock.method(platform, "launch", () =>
+  const {
+    bundle: { launchHelperSession },
+    scope,
+  } = await loadBundle();
+  const wrapper = t.mock.method(scope, "launch", () =>
     start(process.execPath, ["-e", "process.stdin.resume()"]),
   );
   for (const promptOnFirstUse of [false, true]) {
-    const session = await launchHelperSession("offline", { stdio: true, promptOnFirstUse });
-    try {
-      assert.deepEqual(
-        wrapper.mock.calls.at(-1)?.arguments[1],
-        promptOnFirstUse ? ["--stdio", "--prompt-on-first-use"] : ["--stdio"],
-      );
-    } finally {
-      await session.close();
-    }
-    assert.equal(session[Symbol.asyncDispose], session.close);
+    await using _session = await launchHelperSession("offline", { stdio: true, promptOnFirstUse });
+    assert.deepEqual(
+      wrapper.mock.calls.at(-1)?.arguments[1],
+      promptOnFirstUse ? ["--stdio", "--prompt-on-first-use"] : ["--stdio"],
+    );
   }
 });
 
 nodeTest(
   "stdio disposal signals only its owned child and waits for a stubborn process to exit",
   async (t) => {
-    bundlePromise ??= loadBundle();
-    const { launchHelperSession } = await bundlePromise;
-    const child = start(process.execPath, [
-      "-e",
+    const {
+      bundle: { launchHelperSession },
+      scope,
+    } = await loadBundle();
+    const child = spawnManaged(
+      t,
       'process.on("SIGTERM", () => {}); process.stdout.write("ready"); setInterval(() => {}, 60000);',
-    ]);
-    const exit = once(child, "exit");
-    t.after(async () => {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGKILL");
-      }
-      await exit;
-    });
-    t.mock.method(platform, "launch", () => child);
+    );
+    t.mock.method(scope, "launch", () => child);
     const raw = t.mock.method(process, "kill", () => {
       throw new Error("unexpected raw PID signal");
     });
+    assert.ok(child.stdout !== null);
     const ready = once(child.stdout, "data");
     const session = await launchHelperSession("offline", { stdio: true });
     await ready;
@@ -175,13 +185,15 @@ nodeTest("launch failures explain both LaunchServices and stdio errors", async (
 });
 
 nodeTest("a long helper directory falls back to an isolated socket", async (t) => {
-  bundlePromise ??= loadBundle();
-  const { launchHelperSession } = await bundlePromise;
+  const {
+    bundle: { launchHelperSession },
+    scope,
+  } = await loadBundle();
   const app = join(tmpdir(), "長".repeat(40), "Offline.app");
   const wrapper = t.mock.method(
-    platform,
+    scope,
     "launch",
-    (/** @type {Parameters<typeof spawn>} */ ...[file, args, options]) => {
+    (/** @type {Parameters<LaunchScope["launch"]>} */ ...[file, args, options]) => {
       assert.equal(file, "/usr/bin/open");
       assert.ok(args.includes("--socket"));
       const path = args.at(-1);
@@ -216,7 +228,7 @@ nodeTest(
 );
 
 nodeTest(
-  "isolated session disposal drains the accepted socket before removing its directory",
+  "isolated session disposal memoizes concurrent close calls and drains the socket before removing its directory",
   { timeout: 4000 },
   async (t) => {
     const { launch, wrapper } = await fixture(t, true);
@@ -240,7 +252,10 @@ nodeTest(
     session.input.once("close", () => {
       closed = true;
     });
-    await session[Symbol.asyncDispose]();
+    const firstClose = session[Symbol.asyncDispose]();
+    const secondClose = session.close();
+    assert.equal(firstClose, secondClose);
+    await firstClose;
     assert.equal(closed, true);
     assert.equal(existsSync(dirname(path)), false);
   },
@@ -339,9 +354,7 @@ for (const reason of ["abort", "timeout"]) {
   );
 }
 
-nodeTest("daemonSocketPath rejects paths containing NUL bytes", async () => {
-  bundlePromise ??= loadBundle();
-  const { daemonSocketPath } = await bundlePromise;
+nodeTest("daemonSocketPath rejects paths containing NUL bytes", () => {
   assert.equal(daemonSocketPath("/tmp/bad\0dir/MacuseHelper.app"), undefined);
   assert.equal(daemonSocketPath("/tmp/dir/Macuse\0Helper.app"), undefined);
   assert.equal(daemonSocketPath("/tmp/dir/MacuseHelper.app"), "/tmp/dir/helper.sock");
@@ -350,31 +363,21 @@ nodeTest("daemonSocketPath rejects paths containing NUL bytes", async () => {
 nodeTest(
   "ensureHelperBundle trims MACUSE_HELPER_DIR and falls back to default when blank",
   async (t) => {
+    const {
+      bundle: { ensureHelperBundle },
+      scope,
+    } = await loadBundle();
     /** @type {string[]} */
     const seenBaseDirs = [];
-    const url = new URL("../../lib/helper-bundle.mjs?env-dir-test", import.meta.url).href;
-    const stubUrl = `data:text/javascript,${encodeURIComponent(
-      `export const HELPER_BUNDLE_ID = "com.fitchmultz.macuse.helper";
-       export async function installReleasedHelper(baseDir) {
-         globalThis.__macuseTestBaseDirs.push(baseDir);
-         return { appPath: baseDir + "/MacuseHelper.app", bundleId: HELPER_BUNDLE_ID, signingMode: "release", buildTag: "tag" };
-       }`,
-    )}`;
-    Object.assign(globalThis, { __macuseTestBaseDirs: seenBaseDirs });
-    t.after(() => {
-      Reflect.deleteProperty(globalThis, "__macuseTestBaseDirs");
+    t.mock.method(scope, "installReleasedHelper", async (/** @type {string} */ baseDir) => {
+      seenBaseDirs.push(baseDir);
+      return {
+        appPath: join(baseDir, "MacuseHelper.app"),
+        bundleId: HELPER_BUNDLE_ID,
+        signingMode: "release",
+        buildTag: "tag",
+      };
     });
-    const hooks = registerHooks({
-      resolve(specifier, context, next) {
-        if (context.parentURL === url && specifier === "./helper-release.mjs") {
-          return { url: stubUrl, shortCircuit: true };
-        }
-        return next(specifier, context);
-      },
-    });
-    /** @returns {Promise<typeof import("../../lib/helper-bundle.mjs")>} */
-    const load = () => import(url);
-    const mod = await load().finally(() => hooks.deregister());
     const env = { ...process.env };
     delete env["MACUSE_HELPER_SIGN_IDENTITY"];
     t.mock.property(process, "platform", "darwin");
@@ -383,11 +386,11 @@ nodeTest(
     const defaultDir = resolvePath(join(homedir(), "Library", "Application Support", "macuse"));
     for (const raw of ["", "   "]) {
       env["MACUSE_HELPER_DIR"] = raw;
-      await mod.ensureHelperBundle();
+      await ensureHelperBundle();
       assert.equal(seenBaseDirs.at(-1), defaultDir);
     }
     env["MACUSE_HELPER_DIR"] = "  /tmp/custom-helper  ";
-    await mod.ensureHelperBundle();
+    await ensureHelperBundle();
     assert.equal(seenBaseDirs.at(-1), resolvePath("/tmp/custom-helper"));
   },
 );
@@ -395,12 +398,14 @@ nodeTest(
 nodeTest(
   "direct() detaches its exit listener on natural child exit and memoizes concurrent close calls",
   async (t) => {
-    bundlePromise ??= loadBundle();
-    const { launchHelperSession } = await bundlePromise;
+    const {
+      bundle: { launchHelperSession },
+      scope,
+    } = await loadBundle();
     const baseListeners = process.listenerCount("exit");
     const natural = start(process.execPath, ["-e", "process.exit(0)"]);
     const naturalClosed = once(natural, "close");
-    t.mock.method(platform, "launch", () => natural);
+    t.mock.method(scope, "launch", () => natural);
     const naturalSession = await launchHelperSession("offline", { stdio: true });
     await naturalClosed;
     await nextTurn();
@@ -414,31 +419,6 @@ nodeTest(
   },
 );
 
-nodeTest("isolatedSession() memoizes concurrent close calls", { timeout: 4000 }, async (t) => {
-  const { launch, wrapper } = await fixture(t, true);
-  /** @type {PromiseWithResolvers<string>} */
-  const launched = Promise.withResolvers();
-  wrapper.mock.mockImplementation((file, args, options) => {
-    assert.equal(file, "/usr/bin/open");
-    const path = args.at(-1);
-    assert.ok(path !== undefined);
-    launched.resolve(path);
-    return start(process.execPath, ["-e", "process.exit(0)"], options);
-  });
-  const pending = launch(new AbortController().signal);
-  const path = await launched.promise;
-  const peer = createConnection(path);
-  t.after(() => {
-    peer.destroy();
-  });
-  const session = await pending;
-  const c1 = session.close();
-  const c2 = session.close();
-  assert.equal(c1, c2);
-  await c1;
-  assert.equal(existsSync(dirname(path)), false);
-});
-
 nodeTest(
   "launchServices cleanup detaches exit listener and removes temp dir even when server listen fails",
   { timeout: 4000 },
@@ -448,7 +428,7 @@ nodeTest(
     const caller = new AbortController();
     /** @type {string | undefined} */
     let socketDir;
-    const patch = t.mock.method(
+    t.mock.method(
       Server.prototype,
       "listen",
       /** @param {unknown} path @this {import("node:net").Server} */
@@ -461,9 +441,6 @@ nodeTest(
         return this;
       },
     );
-    t.after(() => {
-      patch.mock.restore();
-    });
     await assert.rejects(launch(caller.signal), { name: "AbortError" });
     assert.ok(socketDir !== undefined);
     assert.equal(existsSync(socketDir), false);
@@ -496,17 +473,7 @@ nodeTest(
       const nextPath = args.at(-1);
       assert.ok(nextPath !== undefined);
       secondReady.resolve(nextPath);
-      const child = start(process.execPath, ["-e", "setInterval(() => {}, 1000)"], options);
-      const closed = new Promise((resolve) => {
-        child.once("close", resolve);
-      });
-      t.after(async () => {
-        if (child.exitCode === null && child.signalCode === null) {
-          child.kill("SIGKILL");
-        }
-        await closed;
-      });
-      return child;
+      return spawnManaged(t, "setInterval(() => {}, 1000)", options);
     });
     const second = launch(new AbortController().signal);
     const nextPath = await secondReady.promise;
@@ -520,33 +487,35 @@ nodeTest(
 );
 
 nodeTest(
-  "terminateHelperPid uses monotonic performance.now() rather than wall-clock Date.now()",
+  "terminateHelperPid escalates via monotonic performance.now() and ignores wall-clock jumps",
   async (t) => {
-    bundlePromise ??= loadBundle();
-    const { terminateHelperPid } = await bundlePromise;
     let monotonicNow = 1_000;
     t.mock.method(performance, "now", () => monotonicNow);
-    // Wall-clock jumps backwards/forwards must not affect waitForPidExit; monotonic advances must.
     let wallClock = 10_000;
     t.mock.method(Date, "now", () => {
       wallClock += 60_000;
       return wallClock;
     });
     let probes = 0;
+    /** @type {number | undefined} */
+    let probesBeforeSigterm;
     const kill = t.mock.method(
       process,
       "kill",
       (/** @type {number} */ _pid, /** @type {string | number | undefined} */ sig) => {
         if (sig === 0) {
           probes += 1;
-          if (probes >= 2) {
+          if (probes >= 3) {
             monotonicNow += 3_000;
           }
+        } else if (sig === "SIGTERM") {
+          probesBeforeSigterm = probes;
         }
         return true;
       },
     );
     await assert.rejects(terminateHelperPid(999_999), /still running after SIGKILL/u);
+    assert.equal(probesBeforeSigterm, 3);
     assert.deepEqual(kill.mock.calls.map(({ arguments: [, sig] }) => sig).filter(Boolean), [
       "SIGTERM",
       "SIGKILL",

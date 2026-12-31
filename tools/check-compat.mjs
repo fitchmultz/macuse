@@ -77,7 +77,8 @@ function assertTestGateValid(gate) {
 
 /** @param {string} phase @returns {import("./compat-gates.mjs").Gate[]} */
 function selectPhaseGates(phase) {
-  const native = phase === "native" || phase === "helper" || phase === "vision";
+  const native =
+    phase === "native" || phase === "helper" || phase === "observation" || phase === "vision";
   if (!native && phase !== "compat" && phase !== "static" && phase !== "runtime") {
     throw new Error(`Unknown acceptance phase: ${phase}`);
   }
@@ -88,7 +89,8 @@ function selectPhaseGates(phase) {
     compat: compatGates,
     static: staticGates,
     native: nativeGates,
-    helper: nativeGates.filter((gate) => gate.name !== "vision"),
+    helper: nativeGates.filter((gate) => gate.name !== "observation" && gate.name !== "vision"),
+    observation: nativeGates.filter((gate) => gate.name === "observation"),
     vision: nativeGates.filter((gate) => gate.name === "vision"),
     runtime: runtimeGates,
   };

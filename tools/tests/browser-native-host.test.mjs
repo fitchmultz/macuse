@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { lstat, mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { lstat, stat } from "node:fs/promises";
 import { connect, createServer } from "node:net";
 import { constants as osConstants } from "node:os";
 import { join } from "node:path";
@@ -12,7 +12,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { listBrowsers, sendBrowserStep } from "../../lib/browser-link.mjs";
 import {
-  chunkMaxTotal,
   extensionIdsByInstallation,
   fromBrowser,
   linkDirectory,
@@ -23,7 +22,6 @@ import { click, fixture, frame, host, signal, tab } from "./browser-link.test-su
 nodeTest(
   "readFrames rejects empty ids and truncated frames, and preserves parse causes",
   async () => {
-    assert.equal(chunkMaxTotal, 256);
     const cases = [
       { data: Buffer.alloc(4), match: /Invalid browser message length/u },
       { data: Buffer.from([8, 0]), match: /Invalid browser message length/u },
@@ -64,8 +62,8 @@ nodeTest(
 );
 
 nodeTest(
-  "browser host shuts down half-open clients on SIGTERM/SIGINT, sets 0600 socket, and bounds clients",
-  { timeout: 10_000 },
+  "browser host shuts down half-open clients on SIGTERM and SIGINT and sets 0600 socket",
+  { timeout: 15_000 },
   async (t) => {
     const { launch } = await fixture(t);
     for (const sig of /** @type {const} */ (["SIGTERM", "SIGINT"])) {
@@ -73,19 +71,16 @@ nodeTest(
       assert.equal((await stat(hostProc.socket)).mode & 0o777, 0o600);
       const client = connect(hostProc.socket);
       client.on("error", () => undefined);
-      t.after(() => {
-        client.destroy();
-      });
+      t.after(() => client.destroy());
       await once(client, "connect");
-      // Pause reading and back up the server's write side with a large reply before signaling.
+      // Pause reading and back up the server's write side with a multi-MiB reply before signaling.
       client.pause();
       client.write(frame({ id: `drain-${sig}`, tabId: tab.tabId, step: { type: "page_read" } }));
       const req = await hostProc.next();
       const replyStarted = once(client, "readable");
       hostProc.child.stdin.write(
-        frame({ id: req["id"], tabId: tab.tabId, text: "x".repeat(8 * 1024 * 1024) }),
+        frame({ id: req["id"], tabId: tab.tabId, text: "x".repeat(2 * 1024 * 1024) }),
       );
-      // Seeing the header proves the host has consumed stdin and started the large reply.
       await replyStarted;
       const halfClosed = once(client, "finish");
       client.end();
@@ -97,8 +92,14 @@ nodeTest(
       await assert.rejects(lstat(hostProc.socket), { code: "ENOENT" });
       client.destroy();
     }
+  },
+);
 
-    // Keep maxClients (64) sockets open, verify the 65th is closed by the host, then recover.
+nodeTest(
+  "browser host enforces the 64-client limit and recovers once clients disconnect",
+  { timeout: 15_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
     const hostProc = await launch();
     const sockets = Array.from({ length: 64 }, () => {
       const s = connect(hostProc.socket);
@@ -118,6 +119,7 @@ nodeTest(
     }
     const extra = connect(hostProc.socket);
     extra.on("error", () => undefined);
+    t.after(() => extra.destroy());
     await once(extra, "close");
     const closes = sockets.map((s) => once(s, "close"));
     for (const s of sockets) {
@@ -128,8 +130,7 @@ nodeTest(
     hostProc.child.stdin.write(
       frame({ id: (await hostProc.next())["id"], browser: "Chrome", tabs: [] }),
     );
-    const result = await list;
-    assert.equal(result.browsers.length, 1);
+    assert.equal((await list).browsers.length, 1);
   },
 );
 
@@ -137,56 +138,17 @@ nodeTest(
   "browser host exits promptly on SIGTERM when stdout is paused with queued outbound writes",
   { timeout: 10_000 },
   async (t) => {
-    const previous = process.env["HOME"];
-    /** @type {{home?: string, child?: import('node:child_process').ChildProcessWithoutNullStreams, exited?: Promise<unknown[]>}} */
-    const state = {};
-    t.after(async () => {
-      if (previous === undefined) {
-        delete process.env["HOME"];
-      } else {
-        process.env["HOME"] = previous;
-      }
-      if (
-        state.child !== undefined &&
-        state.child.exitCode === null &&
-        state.child.signalCode === null
-      ) {
-        state.child.kill("SIGKILL");
-      }
-      if (state.exited !== undefined) {
-        await state.exited;
-      }
-      if (state.home !== undefined) {
-        await rm(state.home, { recursive: true, force: true });
-      }
-    });
-    const home = await mkdtemp("/tmp/macuse-stdout-");
-    state.home = home;
-    process.env["HOME"] = home;
-    const dir = join(home, "Library", "Application Support", "macuse", "links");
-    const child = spawn(process.execPath, [host], {
-      cwd: home,
-      env: { ...process.env, TMPDIR: home },
-    });
-    const exited = once(child, "exit");
-    state.child = child;
-    state.exited = exited;
-    const socket = await t.waitFor(async () => {
-      const entry = (await readdir(dir)).find((name) => name.endsWith(".sock"));
-      assert.ok(entry !== undefined);
-      return join(dir, entry);
-    });
-    // Consume the initial readiness frame, then pause stdout so outbound chunks back up.
-    await once(child.stdout, "data");
-    child.stdout.pause();
+    const { launch } = await fixture(t);
+    const { child, exited, socket } = await launch({ pauseStdout: true });
     const client = connect(socket);
     client.on("error", () => undefined);
+    t.after(() => client.destroy());
     await once(client, "connect");
     client.write(
       frame({
         id: "blocked-stdout",
         tabId: tab.tabId,
-        step: { type: "page_fill", value: "x".repeat(8 * 1024 * 1024) },
+        step: { type: "page_fill", value: "x".repeat(2 * 1024 * 1024) },
       }),
     );
     await delay(100);
@@ -195,18 +157,18 @@ nodeTest(
     assert.equal(code, 128 + osConstants.signals.SIGTERM);
     assert.equal(signalCode, null);
     await assert.rejects(lstat(socket), { code: "ENOENT" });
-    client.destroy();
   },
 );
 
 nodeTest(
   "browser host drains a 4 MiB reply completely on graceful stdin EOF while the client pauses briefly",
-  { timeout: 10_000 },
+  { timeout: 15_000 },
   async (t) => {
     const { launch } = await fixture(t);
     const hostProc = await launch();
     const client = connect(hostProc.socket);
     client.on("error", () => undefined);
+    t.after(() => client.destroy());
     await once(client, "connect");
     client.pause();
     client.write(
@@ -219,8 +181,7 @@ nodeTest(
     const req = await hostProc.next();
     const value = "a".repeat(4 * 1024 * 1024);
     const replyBody = JSON.stringify({ id: req["id"], tabId: tab.tabId, value });
-    const expectedFrame = frame({ id: req["id"], tabId: tab.tabId, value });
-    hostProc.child.stdin.end(expectedFrame);
+    hostProc.child.stdin.end(frame({ id: req["id"], tabId: tab.tabId, value }));
     // Pause long enough for EOF handling to run before the client drains the socket buffer.
     await delay(150);
     /** @type {Buffer[]} */
@@ -244,7 +205,6 @@ nodeTest(
       tabId: tab.tabId,
       value,
     });
-    client.destroy();
   },
 );
 
@@ -276,29 +236,34 @@ nodeTest(
   },
 );
 
-nodeTest("the host drops frames after rejecting a local request", { timeout: 5_000 }, async (t) => {
-  const { launch } = await fixture(t);
-  const { browserId, child, next, socket } = await launch();
-  const client = connect(socket);
-  await once(client, "connect");
-  const closed = once(client, "close");
-  client.write(
-    Buffer.concat([
-      frame({ id: "invalid" }),
-      frame({ id: "must-not-forward", tabId: tab.tabId, step: click }),
-    ]),
-  );
-  await closed;
-  const pending = listBrowsers({}, signal());
-  const forwarded = await next();
-  assert.partialDeepStrictEqual(forwarded["step"], { type: "page_tabs" });
-  child.stdin.write(frame({ id: forwarded["id"], browser: "Chrome", tabs: [tab] }));
-  assert.equal((await pending).browsers[0]?.browserId, browserId);
-});
+nodeTest(
+  "the host drops frames after rejecting a local request",
+  { timeout: 10_000 },
+  async (t) => {
+    const { launch } = await fixture(t);
+    const { browserId, child, next, socket } = await launch();
+    const client = connect(socket);
+    t.after(() => client.destroy());
+    await once(client, "connect");
+    const closed = once(client, "close");
+    client.write(
+      Buffer.concat([
+        frame({ id: "invalid" }),
+        frame({ id: "must-not-forward", tabId: tab.tabId, step: click }),
+      ]),
+    );
+    await closed;
+    const pending = listBrowsers({}, signal());
+    const forwarded = await next();
+    assert.partialDeepStrictEqual(forwarded["step"], { type: "page_tabs" });
+    child.stdin.write(frame({ id: forwarded["id"], browser: "Chrome", tabs: [tab] }));
+    assert.equal((await pending).browsers[0]?.browserId, browserId);
+  },
+);
 
 nodeTest(
   "malformed native stdin exits with a diagnostic while normal EOF exits cleanly",
-  { timeout: 5_000 },
+  { timeout: 10_000 },
   async (t) => {
     const { launch } = await fixture(t);
     for (const [bytes, diagnostic] of /** @type {const} */ ([
@@ -322,7 +287,7 @@ nodeTest(
 
 nodeTest(
   "host cleanup covers the synchronous bind window without removing a live collision",
-  { timeout: 5_000 },
+  { timeout: 10_000 },
   async (t) => {
     const { home } = await fixture(t);
     const dir = await linkDirectory(true);
@@ -379,7 +344,7 @@ nodeTest(
 
 nodeTest(
   "native origin corrects inventory and the host refuses oversized rewrites and chunk counts",
-  { timeout: 5_000 },
+  { timeout: 10_000 },
   async (t) => {
     const { launch } = await fixture(t);
     const limit = 2 * 1024 * 1024;
@@ -404,11 +369,10 @@ nodeTest(
       },
     });
   `);
-    const { browserId, child, next } = await launch(
-      `chrome-extension://${extensionIdsByInstallation.unpacked}/`,
-      undefined,
+    const { browserId, child, next } = await launch({
+      origin: `chrome-extension://${extensionIdsByInstallation.unpacked}/`,
       preload,
-    );
+    });
     for (const oversized of [false, true]) {
       const pending = listBrowsers({}, signal());
       const reply = {

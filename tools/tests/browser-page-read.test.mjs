@@ -470,3 +470,91 @@ nodeTest(
     assert.ok(!content.includes("Hidden nested"));
   },
 );
+
+nodeTest(
+  "page visibility, control roles and targeting errors handle display:contents, tabindex, prototype tags and samples",
+  () => {
+    const { ctx, run } = createDomFixture();
+    runInContext(
+      `
+      const contentsWrap = new HTMLElement("div", { id: "contents" });
+      contentsWrap.style.display = "contents";
+      const contentsBtn = new HTMLButtonElement({ id: "contents-btn" });
+      contentsBtn.textContent = "Inside";
+      contentsWrap.append(contentsBtn);
+
+      const contentsText = new HTMLElement("span", { id: "contents-text" });
+      contentsText.style.display = "contents";
+      contentsText.append(new Text("Label"));
+
+      const contentsHidden = new HTMLElement("div", { id: "contents-hidden" });
+      contentsHidden.style.display = "contents";
+      const hiddenChild = new HTMLElement("span");
+      hiddenChild.style.display = "none";
+      contentsHidden.append(hiddenChild);
+
+      const negTab = new HTMLElement("div", { tabindex: "-1" });
+      negTab.textContent = "Focus guard";
+      const ctor = new HTMLElement("constructor", { tabindex: "0" });
+      const proto = new HTMLElement("__proto__", { tabindex: "0" });
+
+      const h1 = new HTMLElement("div", { class: "ghost" });
+      h1.style.display = "none";
+      const h2 = new HTMLElement("div", { class: "ghost" });
+      h2.style.display = "none";
+      const dups = ["First", "Second", "Third", "Fourth"].map((label) => {
+        const button = new HTMLButtonElement({ class: "dup" });
+        button.textContent = label;
+        return button;
+      });
+
+      document.body.append(
+        contentsWrap,
+        contentsText,
+        contentsHidden,
+        negTab,
+        ctor,
+        proto,
+        h1,
+        h2,
+        ...dups,
+      );
+      `,
+      ctx,
+    );
+
+    assert.equal(run({ type: "page_wait", target: { css: "#contents" } })["matched"], true);
+    assert.equal(run({ type: "page_wait", target: { css: "#contents-text" } })["matched"], true);
+    assert.equal(run({ type: "page_wait", target: { css: "#contents-hidden" } })["matched"], false);
+
+    const controls = run({ type: "page_read", format: "controls", count: 100 });
+    assert.ok(isUnknownArray(controls["items"]));
+    const items = controls["items"].filter(isObject);
+    assert.equal(
+      items.some((item) => item["name"] === "Focus guard"),
+      false,
+    );
+    assert.equal(
+      items.some((item) => item["role"] === "constructor"),
+      true,
+    );
+    assert.equal(
+      items.some((item) => item["role"] === "__proto__"),
+      true,
+    );
+
+    assert.partialDeepStrictEqual(run({ type: "page_click", target: { css: ".ghost" } }), {
+      error: {
+        code: "target_not_found",
+        message: "No matching visible element (2 hidden matches found).",
+      },
+    });
+    assert.partialDeepStrictEqual(run({ type: "page_click", target: { css: ".dup" } }), {
+      error: {
+        code: "ambiguous_target",
+        message:
+          'Multiple matching visible elements (4 found: button "First", button "Second", button "Third"). Narrow the selector.',
+      },
+    });
+  },
+);

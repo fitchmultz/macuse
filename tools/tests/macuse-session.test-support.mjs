@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/ajv";
 import { isObject } from "../../lib/guards.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
@@ -86,5 +87,56 @@ export function trackServerSockets(server) {
     const closed = once(server, "close");
     server.close();
     await closed;
+  };
+}
+
+/** @param {import("node:net").Socket} socket @param {unknown} payload */
+export function writeBrowserFrame(socket, payload) {
+  const body = Buffer.from(JSON.stringify(payload));
+  const header = Buffer.alloc(4);
+  header.writeUInt32LE(body.length);
+  socket.end(Buffer.concat([header, body]));
+}
+
+/** @param {import("node:test").TestContext} t @param {string} [prefix] */
+export async function isolatedHome(t, prefix = "macuse-session-") {
+  const previous = process.env["HOME"];
+  const home = await mkdtemp(`/tmp/${prefix}`);
+  /** @type {Array<() => unknown>} */
+  const cleanups = [];
+  process.env["HOME"] = home;
+  t.after(async () => {
+    /** @type {unknown[]} */
+    const errors = [];
+    try {
+      for (const cleanup of [...cleanups].reverse()) {
+        try {
+          await cleanup();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+    } finally {
+      if (previous === undefined) {
+        delete process.env["HOME"];
+      } else {
+        process.env["HOME"] = previous;
+      }
+      await rm(home, { recursive: true, force: true });
+    }
+    if (errors.length === 1) {
+      const [only] = errors;
+      throw only instanceof Error ? only : new Error(String(only));
+    }
+    if (errors.length > 1) {
+      throw new AggregateError(errors, "Test cleanup failed.");
+    }
+  });
+  return {
+    home,
+    /** @type {(cleanup: () => unknown) => void} */
+    trackCleanup: (cleanup) => {
+      cleanups.push(cleanup);
+    },
   };
 }

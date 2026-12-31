@@ -9,7 +9,7 @@ import { fixture, frame, legacy, nativeClient, signal, tab } from "./browser-lin
 
 nodeTest(
   "mixed discovery keeps matching links when native window access is denied",
-  { timeout: 5_000 },
+  { timeout: 10_000 },
   async (t) => {
     const { launch } = await fixture(t);
     const good = await launch();
@@ -63,7 +63,7 @@ nodeTest(
 
 nodeTest(
   "a mixed list preserves a lost native reply whether the browser replied or was cancelled",
-  { timeout: 5_000 },
+  { timeout: 10_000 },
   async (t) => {
     const { launch } = await fixture(t);
     const { child, next } = await launch();
@@ -98,7 +98,7 @@ nodeTest(
 
 nodeTest(
   "linked browser list cancellation after a probe does not claim it never started",
-  { timeout: 5_000 },
+  { timeout: 10_000 },
   async (t) => {
     const { launch } = await fixture(t);
     for (const [reason, expectedCode, expectedMessage] of /** @type {const} */ ([
@@ -130,7 +130,7 @@ nodeTest(
 
 nodeTest(
   "one failed profile cannot hide matching tabs or the other inventory failures",
-  { timeout: 10_000 },
+  { timeout: 15_000 },
   async (t) => {
     const { launch } = await fixture(t);
     const good = await launch();

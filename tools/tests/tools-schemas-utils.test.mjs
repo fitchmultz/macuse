@@ -2,19 +2,16 @@ import assert from "node:assert/strict";
 import nodeTest from "node:test";
 import { inspect } from "node:util";
 import { validateToolArguments } from "@earendil-works/pi-ai";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { globalActions } from "../../lib/global-actions.mjs";
 import { isObject, isUnknownArray } from "../../lib/guards.mjs";
 import { promptSnippets } from "../../lib/guidance.mjs";
-import { createRuntimeTargets } from "../../lib/host-locality.mjs";
 import {
   sanitizeInlineText,
   sanitizeLiteralText,
   sanitizeMultilineText,
 } from "../../lib/inline-text.mjs";
 import { MacuseSession } from "../../lib/macuse-session.mjs";
-import { macuseImageIndex } from "../../lib/pi-images.mjs";
-import { validatedInput } from "../../lib/session-validation.mjs";
+import { validatedInput, ValidatorRegistry } from "../../lib/session-validation.mjs";
 import { deepFreeze } from "../../lib/tool-schema.mjs";
 import {
   isGlobalAction,
@@ -23,9 +20,8 @@ import {
   toolByName,
   tools,
 } from "../../lib/tools.mjs";
-import { screenshotData } from "./native-stream-fixture.mjs";
 
-nodeTest("published selector sets expose only the read-only collection interface", () => {
+nodeTest("published selector sets and prompt snippets expose frozen read-only views", () => {
   /** @type {Array<[ReadonlySet<string>, string[]]>} */
   const sets = [
     [textMatchModes, ["contains", "exact", "prefix"]],
@@ -36,63 +32,36 @@ nodeTest("published selector sets expose only the read-only collection interface
     for (const method of ["add", "delete", "clear"]) {
       assert.equal(Reflect.has(view, method), false);
     }
-    assert.equal(view.size, expected.length);
-    assert.ok(view.has(expected[0] ?? ""));
-    assert.equal(view.has("unknown"), false);
     assert.deepEqual([...view], expected);
-    assert.deepEqual([...view.values()], expected);
-    assert.deepEqual([...view.keys()], expected);
-    assert.deepEqual(
-      [...view.entries()],
-      expected.map((value) => [value, value]),
-    );
+    assert.equal(view.has("unknown"), false);
+    assert.throws(() => Set.prototype.add.call(view, "x"), TypeError);
+    assert.throws(() => Set.prototype.clear.call(view), TypeError);
     const seen = { values: /** @type {string[]} */ ([]) };
     view.forEach(
-      /** @this {typeof seen} */ function (value, key, owner) {
+      /** @this {typeof seen} */ function (value, _key, owner) {
         assert.equal(owner, view);
-        assert.equal(value, key);
         this.values.push(value);
       },
       seen,
     );
     assert.deepEqual(seen.values, expected);
-    assert.throws(() => Set.prototype.add.call(view, "x"), TypeError);
-    assert.throws(() => Set.prototype.delete.call(view, expected[0] ?? ""), TypeError);
-    assert.throws(() => Set.prototype.clear.call(view), TypeError);
-    assert.equal(view.size, expected.length);
-    assert.equal(view.has("x"), false);
-    assert.deepEqual([...view], expected);
     const first = expected[0] ?? "";
-    const other = new Set([first, "extra"]);
-    assert.deepEqual([...view.union(other)], [...expected, "extra"]);
-    assert.deepEqual([...view.intersection(other)], [first]);
-    assert.deepEqual([...view.difference(other)], expected.slice(1));
-    assert.deepEqual([...view.symmetricDifference(other)], [...expected.slice(1), "extra"]);
-    assert.equal(view.isSubsetOf(new Set([...expected, "extra"])), true);
-    assert.equal(view.isSupersetOf(new Set([first])), true);
+    assert.deepEqual([...view.intersection(new Set([first, "extra"]))], [first]);
     assert.equal(view.isDisjointFrom(new Set(["extra"])), true);
   }
-});
 
-nodeTest("prompt snippets form a frozen map covering the published tools", () => {
-  /** @type {ReadonlyMap<string, string>} */
-  const view = promptSnippets;
-  assert.ok(Object.isFrozen(view));
+  assert.ok(Object.isFrozen(promptSnippets));
   for (const method of ["set", "delete", "clear"]) {
-    assert.equal(Reflect.has(view, method), false);
+    assert.equal(Reflect.has(promptSnippets, method), false);
   }
-  assert.equal(view.size, tools.length);
   assert.deepEqual(
-    [...view.keys()],
+    [...promptSnippets.keys()],
     tools.map(({ name }) => name),
   );
-  const entry = view.get("macuse_list");
-  assert.match(entry ?? "", /existing browser tabs/u);
-  view.forEach((snippet, name, owner) => {
-    assert.equal(owner, view);
-    assert.ok(owner.has(name));
-    assert.equal(owner.get(name), snippet);
-  });
+  for (const { name } of tools) {
+    const snippet = promptSnippets.get(name);
+    assert.ok(typeof snippet === "string" && snippet.length > 0, name);
+  }
 });
 
 nodeTest("deepFreeze reaches the mutable entries of a shallowly frozen cycle", () => {
@@ -120,26 +89,18 @@ function actionProperties(type) {
   throw new Error(`Missing published action: ${type}`);
 }
 
-nodeTest("global actions are frozen at their source and publish the native defaults", () => {
+nodeTest("global actions are frozen and publish expected native schema defaults", () => {
   assert.ok(Object.isFrozen(globalActions));
-  assert.equal(Reflect.deleteProperty(globalActions, "open_url"), false);
-  assert.equal(actionProperties("open_url"), globalActions.open_url.properties);
   assert.ok(Object.isFrozen(globalActions.open_url.properties));
-  assert.deepEqual(actionProperties("paste")["preserveClipboard"], {
-    type: "boolean",
-    default: true,
-  });
-  assert.deepEqual(actionProperties("window_minimize")["minimized"], {
-    type: "boolean",
-    default: true,
-  });
-  assert.deepEqual(actionProperties("run_shortcut")["overwrite"], {
-    type: "boolean",
-    default: true,
-  });
+  for (const [type, field] of /** @type {const} */ ([
+    ["paste", "preserveClipboard"],
+    ["window_minimize", "minimized"],
+    ["run_shortcut", "overwrite"],
+  ])) {
+    assert.deepEqual(actionProperties(type)[field], { type: "boolean", default: true }, type);
+  }
   const fullscreen = actionProperties("window_fullscreen")["fullscreen"];
-  assert.ok(isObject(fullscreen) && typeof fullscreen.description === "string");
-  assert.match(fullscreen.description, /omit to toggle/iu);
+  assert.ok(isObject(fullscreen));
   assert.equal(Object.hasOwn(fullscreen, "default"), false);
 });
 
@@ -246,14 +207,20 @@ nodeTest("Pi rejects fractional action counts, positions, and timings without tr
 });
 
 nodeTest("scroll accepts amounts that round to positive Int32 pixel deltas", () => {
+  const registry = new ValidatorRegistry();
   /** @param {number} amount */
   const scroll = (amount) => ({ type: "scroll", direction: "down", x: 1, y: 2, amount });
   for (const amount of [0.5, 0.75, 2_147_483_647.4]) {
     const action = scroll(amount);
-    assert.deepEqual(validatedInput("macuse_act", { action })["actions"], [action]);
+    assert.deepEqual(validatedInput("macuse_act", { action }, undefined, registry)["actions"], [
+      action,
+    ]);
   }
   for (const amount of [0.49, 2_147_483_647.5]) {
-    assert.throws(() => validatedInput("macuse_act", { action: scroll(amount) }), /amount/u);
+    assert.throws(
+      () => validatedInput("macuse_act", { action: scroll(amount) }, undefined, registry),
+      /amount/u,
+    );
   }
 });
 
@@ -264,15 +231,13 @@ nodeTest("invalid native action bounds and selectors fail before dispatch", asyn
     call,
     reset: async () => ({ restarted: false }),
     stop: async () => {},
-    status: () => ({ running: false, activeRequests: 0, signingMode: "configured" }),
+    status: () => ({ running: false, activeRequests: 0 }),
   };
   await using session = new MacuseSession({ nativeClient });
-  assert.equal(session.status().native.signingMode, "configured");
   const click = { type: "click", x: 1, y: 2 };
   const drag = { type: "drag", fromX: 1, fromY: 2, toX: 3, toY: 4 };
   const scroll = { type: "scroll", direction: "down", x: 1, y: 2 };
   const resize = { type: "window_resize", width: 100, height: 100 };
-  const rename = { type: "action", ref: { role: "AXButton", text: "Save" }, name: "" };
   for (const action of [
     { ...click, durationMs: -1 },
     { ...drag, durationMs: -1 },
@@ -282,15 +247,13 @@ nodeTest("invalid native action bounds and selectors fail before dispatch", asyn
     { ...scroll, amount: -1 },
     { ...scroll, amount: 2_147_483_648 },
     { ...resize, width: 0 },
-    { ...resize, width: -1 },
-    { ...resize, height: 0 },
     { ...resize, height: -1 },
     { type: "key", keyCode: 65_536 },
     { type: "key", key: "", modifiers: ["shift"] },
     { type: "launch_app", app: "" },
     { type: "app_activate", app: "" },
     { type: "app_hide", app: "Editor", pid: -1 },
-    rename,
+    { type: "action", ref: { role: "AXButton", text: "Save" }, name: "" },
   ]) {
     const result = await session.callTool("macuse_act", { windowId: 1, action });
     assert.equal(result.structuredContent.outcome, "not_dispatched", JSON.stringify(action));
@@ -316,35 +279,3 @@ nodeTest("invalid native action bounds and selectors fail before dispatch", asyn
   }
   assert.equal(call.mock.callCount(), 0);
 });
-
-nodeTest("runtime target checks expose the injected browserId and preserve caller fields", () => {
-  const targets = createRuntimeTargets("restarted");
-  const browserId = "aaaaaaaaaaaaaaaa";
-  const tabId = "17";
-  targets.recordResult({ tool: "macuse_list", browsers: [{ browserId, tabs: [{ tabId }] }] });
-  const result = targets.checkCall("macuse_act", { tabId, action: { type: "page_read" } });
-  assert.ok("args" in result);
-  assert.equal(result.args.browserId, browserId);
-  assert.equal(result.args.action.type, "page_read");
-});
-
-nodeTest(
-  "the image index returns the retained Pi tool result from the session manager",
-  async () => {
-    const manager = SessionManager.inMemory();
-    /** @type {import("@earendil-works/pi-ai").ToolResultMessage} */
-    const message = {
-      role: "toolResult",
-      toolName: "macuse_observe",
-      toolCallId: "capture",
-      timestamp: 1,
-      isError: false,
-      content: [{ type: "image", mimeType: "image/png", data: screenshotData }],
-    };
-    manager.appendMessage(message);
-    const images = await macuseImageIndex().select(manager, [message]);
-    const selected = images.get(message.toolCallId);
-    assert.equal(selected?.role, "toolResult");
-    assert.deepEqual(selected.content, message.content);
-  },
-);

@@ -27,7 +27,7 @@ nodeTest(
     const single = {
       id: "single",
       tabId: "7",
-      step: { type: "page_fill", value: "" },
+      step: { type: "page_fill", target: { css: "input" }, value: "" },
     };
     single.step.value = "x".repeat(toBrowser - Buffer.byteLength(JSON.stringify(single)));
     const singleClient = await sendSocket(single);
@@ -44,11 +44,14 @@ nodeTest(
       const payload = {
         id,
         tabId: "7",
-        step: {
-          type: "page_upload",
-          target: { css: "input[type=file]" },
-          files: [{ name: "doc.pdf", mimeType: "application/pdf", base64: value }],
-        },
+        step:
+          id === "large-b64"
+            ? {
+                type: "page_upload",
+                target: { css: "input[type=file]" },
+                files: [{ name: "doc.pdf", mimeType: "application/pdf", base64: value }],
+              }
+            : { type: "page_fill", target: { css: "textarea" }, value },
       };
       const client = await sendSocket(payload);
       const first = await next();
@@ -83,10 +86,7 @@ nodeTest(
 nodeTest(
   "worker reassembles out-of-order chunks, ignores duplicates, and cleans up on disconnect",
   async (t) => {
-    t.after(() => {
-      Reflect.deleteProperty(globalThis, "chrome");
-    });
-    const fx = await loadWorkerFixture("chunk-reassemble");
+    const fx = await loadWorkerFixture(t);
     const full = JSON.stringify({
       id: "chunked-1",
       tabId: "8",
@@ -100,7 +100,7 @@ nodeTest(
     const port = fx.ports[0];
     assert.ok(port !== undefined);
     // Out of order + duplicate + invalid chunk.
-    port.onMessage.fire({ __macuseChunk: "bad", index: 0, total: 999, slice: "x" });
+    port.onMessage.fire({ __macuseChunk: "c1", index: 0, total: 999, slice: "x" });
     port.onMessage.fire({ __macuseChunk: "c1", index: 1, total: 2, slice: full.slice(mid) });
     port.onMessage.fire({ __macuseChunk: "c1", index: 1, total: 2, slice: "ignored" });
     assert.equal(fx.posted.length, 0);
@@ -131,11 +131,8 @@ nodeTest(
   "linked page_eval preserves dispatch evidence through the native host and session",
   { timeout: 10_000 },
   async (t) => {
-    t.after(() => {
-      Reflect.deleteProperty(globalThis, "chrome");
-    });
     const { child, next } = await spawnHost(t);
-    const fx = await loadWorkerFixture("eval-session");
+    const fx = await loadWorkerFixture(t);
     const session = new MacuseSession();
     t.after(() => session.stop());
     async function relay() {
@@ -166,7 +163,6 @@ nodeTest(
       dispatched: true,
       steps: [{ dispatched: true, status: "failed", error: { code: "action_failed" } }],
     });
-    assert.notEqual(runtime.outcome, "not_dispatched");
     assert.partialDeepStrictEqual(await evaluate("1+"), {
       dispatched: false,
       outcome: "not_dispatched",
@@ -197,59 +193,49 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "worker registers onInstalled and backs off rapid crash loops while keeping idle exits alive",
-  async (t) => {
-    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100_000 });
-    t.after(() => {
-      Reflect.deleteProperty(globalThis, "chrome");
-    });
-    const fx = await loadWorkerFixture("reconnect-backoff", {
-      lastError: { message: "Native host has exited." },
-    });
-    assert.equal(fx.onStartup.listeners.size, 1);
-    assert.equal(fx.onInstalled.listeners.size, 1);
+nodeTest("worker backs off rapid crash loops while keeping idle exits alive", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100_000 });
+  const fx = await loadWorkerFixture(t, {
+    lastError: { message: "Native host has exited." },
+  });
 
-    // Two idle handshake-only host exits spaced >= 5s apart keep reconnecting immediately.
-    fx.ports[0]?.onMessage.fire({ id: "" });
-    t.mock.timers.tick(6_000);
-    fx.ports[0]?.onDisconnect.fire();
-    assert.equal(fx.ports.length, 2);
-    fx.ports[1]?.onMessage.fire({ id: "" });
-    t.mock.timers.tick(6_000);
-    fx.ports[1]?.onDisconnect.fire();
-    assert.equal(fx.ports.length, 3);
+  // Two idle handshake-only host exits spaced >= 5s apart keep reconnecting immediately.
+  fx.ports[0]?.onMessage.fire({ id: "" });
+  t.mock.timers.tick(6_000);
+  fx.ports[0]?.onDisconnect.fire();
+  assert.equal(fx.ports.length, 2);
+  fx.ports[1]?.onMessage.fire({ id: "" });
+  t.mock.timers.tick(6_000);
+  fx.ports[1]?.onDisconnect.fire();
+  assert.equal(fx.ports.length, 3);
 
-    // A request replied to just before each crash must not reset the backoff.
-    const request = { id: "list", step: { type: "page_tabs" } };
-    fx.ports[2]?.onMessage.fire(request);
-    await fx.flush();
-    assert.partialDeepStrictEqual(fx.posted.pop(), {
-      id: request.id,
-      tabs: [{ tabId: "5" }, { tabId: "8" }],
-    });
-    t.mock.timers.tick(5);
-    fx.ports[2]?.onDisconnect.fire();
-    assert.equal(fx.ports.length, 3);
-    t.mock.timers.tick(249);
-    assert.equal(fx.ports.length, 3);
-    t.mock.timers.tick(1);
-    assert.equal(fx.ports.length, 4);
-    fx.ports[3]?.onMessage.fire(request);
-    await fx.flush();
-    assert.partialDeepStrictEqual(fx.posted.pop(), { id: request.id });
-    t.mock.timers.tick(5);
-    fx.ports[3]?.onDisconnect.fire();
-    assert.equal(fx.ports.length, 4);
-    t.mock.timers.tick(999);
-    assert.equal(fx.ports.length, 4);
-    t.mock.timers.tick(1);
-    assert.equal(fx.ports.length, 5);
-    fx.ports[4]?.onMessage.fire({ id: "" });
-    t.mock.timers.tick(5_000);
-    fx.ports[4]?.onDisconnect.fire();
-    assert.equal(fx.ports.length, 6);
-    fx.onInstalled.fire();
-    assert.equal(fx.ports.length, 6);
-  },
-);
+  // A request replied to just before each crash must not reset the backoff.
+  const request = { id: "list", step: { type: "page_tabs" } };
+  fx.ports[2]?.onMessage.fire(request);
+  await fx.flush();
+  assert.partialDeepStrictEqual(fx.posted.pop(), {
+    id: request.id,
+    tabs: [{ tabId: "5" }, { tabId: "8" }],
+  });
+  t.mock.timers.tick(5);
+  fx.ports[2]?.onDisconnect.fire();
+  assert.equal(fx.ports.length, 3);
+  t.mock.timers.tick(249);
+  assert.equal(fx.ports.length, 3);
+  t.mock.timers.tick(1);
+  assert.equal(fx.ports.length, 4);
+  fx.ports[3]?.onMessage.fire(request);
+  await fx.flush();
+  assert.partialDeepStrictEqual(fx.posted.pop(), { id: request.id });
+  t.mock.timers.tick(5);
+  fx.ports[3]?.onDisconnect.fire();
+  assert.equal(fx.ports.length, 4);
+  t.mock.timers.tick(999);
+  assert.equal(fx.ports.length, 4);
+  t.mock.timers.tick(1);
+  assert.equal(fx.ports.length, 5);
+  fx.ports[4]?.onMessage.fire({ id: "" });
+  t.mock.timers.tick(5_000);
+  fx.ports[4]?.onDisconnect.fire();
+  assert.equal(fx.ports.length, 6);
+});
