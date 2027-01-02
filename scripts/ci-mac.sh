@@ -23,28 +23,6 @@ select_xcode_27() {
   fi
 }
 
-ensure_node() {
-  if command -v node >/dev/null 2>&1; then
-    return 0
-  fi
-  if [[ -x /opt/homebrew/bin/node ]]; then
-    export PATH="/opt/homebrew/bin:$PATH"
-    return 0
-  fi
-  if command -v brew >/dev/null 2>&1; then
-    brew install node
-    command -v node >/dev/null 2>&1 || export PATH="/opt/homebrew/bin:$PATH"
-    return 0
-  fi
-  if [[ -x /opt/homebrew/bin/brew ]]; then
-    /opt/homebrew/bin/brew install node
-    export PATH="/opt/homebrew/bin:$PATH"
-    return 0
-  fi
-  echo "node is required to run macOS CI suites" >&2
-  return 1
-}
-
 ensure_reviewed_npm() {
   local pm expected current
   pm="$(node -p 'require("./package.json").packageManager')"
@@ -70,21 +48,18 @@ ensure_reviewed_npm() {
 }
 
 run_vision() {
-  ensure_node
   xcrun swiftc --version
   node tools/check-compat.mjs vision
 }
 
 run_observation() {
   select_xcode_27
-  ensure_node
   xcrun swiftc --version
   node tools/check-compat.mjs observation
 }
 
 run_helper() {
   select_xcode_27
-  ensure_node
   xcodebuild -version
   xcrun swiftc --version
   ensure_reviewed_npm

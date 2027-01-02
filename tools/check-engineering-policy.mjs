@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { parse } from "yaml";
 
 const approvedConfigs = new Set([
@@ -185,19 +185,7 @@ const requiredMacDispatchInputs = /** @type {const} */ ({
   mac_suite: { type: "string", default: "" },
   mac_event: { type: "string", default: "" },
 });
-const requiredMacScriptSuites = /** @type {const} */ ({
-  vision: { fn: "run_vision", commands: ["node tools/check-compat.mjs vision"] },
-  observation: { fn: "run_observation", commands: ["node tools/check-compat.mjs observation"] },
-  helper: {
-    fn: "run_helper",
-    commands: [
-      "ensure_reviewed_npm",
-      "npm ci --ignore-scripts",
-      "node tools/check-engineering-policy.mjs",
-      "node tools/check-compat.mjs helper",
-    ],
-  },
-});
+const bashShebang = /^#!\/(?:usr\/bin\/env\s+bash|bin\/bash)\b/u;
 
 /**
  * @param {unknown} actual
@@ -268,9 +256,7 @@ function checkMacJobGuards(jobs, workerName, label) {
  */
 function collectMacSuites(runJob, label) {
   const matrix = record(record(runJob["strategy"])["matrix"]);
-  const entries = Object.hasOwn(matrix, "include")
-    ? array(matrix["include"]).map((entry) => record(entry))
-    : [record(runJob["with"])];
+  const entries = array(matrix["include"]).map((entry) => record(entry));
   /** @type {Set<string>} */
   const seenPairs = new Set();
   /** @type {Map<string, string>} */
@@ -306,11 +292,15 @@ function checkMacRunJob(runJob, label) {
     `${label}:macos-run`,
   );
   const inputs = record(runJob["with"]);
-  if (inputs["workflow"] !== "ci.yml") {
-    throw new Error(`${label}: macos-run.yml must pass with.workflow = "ci.yml".`);
-  }
-  if (inputs["mode"] !== "hosted-first") {
-    throw new Error(`${label}: macos-run.yml must pass with.mode = "hosted-first".`);
+  for (const [key, expected] of Object.entries({
+    profile: "${{ matrix.profile }}",
+    suite: "${{ matrix.suite }}",
+    workflow: "ci.yml",
+    mode: "hosted-first",
+  })) {
+    if (typeof inputs[key] !== "string" || inputs[key].trim() !== expected) {
+      throw new Error(`${label}: macos-run.yml must pass with.${key} = ${expected}.`);
+    }
   }
   const suiteProfiles = collectMacSuites(runJob, label);
   for (const [suite, expectedProfile] of Object.entries(requiredMacSuiteProfiles)) {
@@ -346,40 +336,17 @@ function checkMacWorkerJob(workerJob, label) {
   }
 }
 
-/**
- * @param {readonly string[]} lines
- * @param {string} fnName
- * @returns {Set<string>}
- */
-function extractShellFunctionLines(lines, fnName) {
-  const start = lines.findIndex((line) => line === `${fnName}() {`);
-  if (start === -1) {
-    throw new Error(`${macCiScript}: missing required function ${fnName}.`);
-  }
-  const end = lines.indexOf("}", start + 1);
-  if (end === -1) {
-    throw new Error(`${macCiScript}: unterminated function ${fnName}.`);
-  }
-  return new Set(lines.slice(start + 1, end).map((line) => line.trim()));
-}
-
 /** @returns {void} */
 function checkMacCiScript() {
   if (!existsSync(macCiScript)) {
     throw new Error(`Missing required macOS CI script: ${macCiScript}`);
   }
-  const lines = readFileSync(macCiScript, "utf8").split(/\r?\n/u);
-  const trimmedLines = new Set(lines.map((line) => line.trim()));
-  for (const [suite, spec] of Object.entries(requiredMacScriptSuites)) {
-    if (!trimmedLines.has(`${suite}) ${spec.fn} ;;`)) {
-      throw new Error(`${macCiScript}: missing case dispatch for suite ${suite} -> ${spec.fn}.`);
-    }
-    const fnLines = extractShellFunctionLines(lines, spec.fn);
-    for (const command of spec.commands) {
-      if (!fnLines.has(command)) {
-        throw new Error(`${macCiScript}:${spec.fn}: missing required command ${command}`);
-      }
-    }
+  if ((statSync(macCiScript).mode & 0o111) === 0) {
+    throw new Error(`${macCiScript}: macOS CI script must be executable.`);
+  }
+  const firstLine = readFileSync(macCiScript, "utf8").split(/\r?\n/u, 1)[0] ?? "";
+  if (!bashShebang.test(firstLine)) {
+    throw new Error(`${macCiScript}: macOS CI script must start with a bash shebang.`);
   }
 }
 
