@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
-  chmodSync,
   mkdirSync,
   mkdtempDisposableSync,
   readdirSync,
@@ -20,8 +19,8 @@ const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const ci = ".github/workflows/ci.yml";
 const macCiScript = "scripts/ci-mac.sh";
 
-/** @param {Record<string, string>} [changes] */
-function check(changes = {}) {
+/** @param {Record<string, string>} [changes] @param {number} [scriptMode] */
+function check(changes = {}, scriptMode = 0o755) {
   using repo = mkdtempDisposableSync(join(tmpdir(), "macuse-policy-"));
   const cwd = repo.path;
   execFileSync("git", ["init", "-q"], { cwd });
@@ -39,7 +38,11 @@ function check(changes = {}) {
   };
   for (const [file, contents] of Object.entries(files)) {
     if (file !== ".gitignore") {
-      writeFileSync(join(cwd, file), contents, file === macCiScript ? { mode: 0o755 } : undefined);
+      writeFileSync(
+        join(cwd, file),
+        contents,
+        file === macCiScript ? { mode: scriptMode } : undefined,
+      );
     }
   }
   execFileSync("git", ["add", "source.mjs"], { cwd });
@@ -249,32 +252,7 @@ nodeTest(
     assert.equal(badShebang.status, 1, badShebang.stdout);
     assert.match(badShebang.stderr, /must start with a bash shebang/u);
 
-    using nonExecRepo = mkdtempDisposableSync(join(tmpdir(), "macuse-policy-noexec-"));
-    const cwd = nonExecRepo.path;
-    execFileSync("git", ["init", "-q"], { cwd });
-    symlinkSync(join(repoRoot, "node_modules"), join(cwd, "node_modules"), "dir");
-    mkdirSync(join(cwd, ".github/workflows"), { recursive: true });
-    mkdirSync(join(cwd, "scripts"), { recursive: true });
-    writeFileSync(join(cwd, "source.mjs"), "export const safe = 1;\n");
-    writeFileSync(join(cwd, "types.d.mts"), "export declare const safe: number;\n");
-    writeFileSync(join(cwd, ci), workflow);
-    writeFileSync(join(cwd, macCiScript), readFileSync(join(repoRoot, macCiScript), "utf8"));
-    chmodSync(join(cwd, macCiScript), 0o644);
-    writeFileSync(
-      join(cwd, "tsconfig.json"),
-      '{"compilerOptions":{"allowJs":true},"files":["source.mjs"]}',
-    );
-    writeFileSync(join(cwd, "tsconfig.declarations.json"), '{"files":["types.d.mts"]}');
-    writeFileSync(join(cwd, ".gitignore"), "node_modules/\n");
-    execFileSync("git", ["add", "source.mjs"], { cwd });
-    const nonExec = spawnSync(
-      process.execPath,
-      [join(repoRoot, "tools/check-engineering-policy.mjs")],
-      {
-        cwd,
-        encoding: "utf8",
-      },
-    );
+    const nonExec = check({}, 0o644);
     assert.equal(nonExec.status, 1, nonExec.stdout);
     assert.match(nonExec.stderr, /must be executable/u);
   },
