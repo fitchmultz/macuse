@@ -6,11 +6,36 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      mac_worker:
+        description: Internal hosted macOS worker dispatch
+        type: boolean
+        default: false
+      mac_sha:
+        description: Commit SHA for hosted macOS worker dispatch
+        type: string
+        default: ""
+      mac_profile:
+        description: macOS runner profile for hosted worker dispatch
+        type: string
+        default: ""
+      mac_suite:
+        description: Comma-separated macOS suites for hosted worker dispatch
+        type: string
+        default: ""
+      mac_event:
+        description: Original event name for hosted macOS worker dispatch
+        type: string
+        default: ""
 
 concurrency:
   # Pushes share a group only at the same SHA. An older push may start later.
-  group: ci-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
-  cancel-in-progress: true
+  # Worker dispatches key on SHA, profile, and suite so parallel suites never cancel each other or regular runs.
+  group: >-
+    ${{ github.event_name == 'workflow_dispatch' && inputs.mac_worker
+      && format('ci-mac-worker-{0}-{1}-{2}-{3}', inputs.mac_worker, inputs.mac_sha, inputs.mac_profile, inputs.mac_suite)
+      || format('ci-{0}-{1}', github.event_name, github.event_name == 'push' && github.sha || github.ref) }}
+  cancel-in-progress: ${{ !(github.event_name == 'workflow_dispatch' && inputs.mac_worker) }}
 
 permissions:
   contents: read
@@ -19,7 +44,7 @@ jobs:
   contracts:
     name: Offline contracts (Linux)
     needs: scope
-    if: ${{ !cancelled() }}
+    if: ${{ !inputs.mac_worker && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
@@ -120,95 +145,67 @@ jobs:
           PI_OFFLINE: "1"
 
   scope:
+    if: ${{ !inputs.mac_worker }}
     uses: ./.github/workflows/ci-scope.yml
 
   prune:
     needs: scope
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.docs-only == 'false' }}
+    if: ${{ !inputs.mac_worker && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.docs-only == 'false' }}
     permissions:
       contents: read
       actions: write
     uses: ./.github/workflows/ci-prune.yml
 
-  # The xcode-27 VM cannot run accurate Vision OCR. Move this back into
-  # check:native on that image when all three raster modes pass there.
-  vision:
+  # The xcode-27 VM cannot run accurate Vision OCR. Move vision back into
+  # the xcode-27 lane when all three raster modes pass there.
+  macos:
+    name: Native (${{ matrix.name }})
     needs: scope
-    if: ${{ needs.scope.outputs.docs-only != 'true' }}
-    runs-on: macos-26
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "26"
-      - run: xcrun swiftc --version
-      - run: node tools/check-compat.mjs vision
-
-  observation:
-    name: Native observation (macOS)
-    needs: scope
-    if: ${{ needs.scope.outputs.docs-only != 'true' }}
-    runs-on: xcode-27
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "26"
-      - run: xcrun swiftc --version
-      - run: node tools/check-compat.mjs observation
-
-  helper:
-    name: Native helper (macOS)
-    needs: scope
-    if: ${{ needs.scope.outputs.docs-only != 'true' }}
-    runs-on: xcode-27
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "26"
-          cache: npm
-      - name: Report Xcode and Swift toolchain versions
-        run: |
-          set -euo pipefail
-          xcodebuild -version
-          xcrun swiftc --version
-      - name: Use the reviewed npm resolver
-        working-directory: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          PM="$(node -p 'require(process.env.GITHUB_WORKSPACE + "/package.json").packageManager')"
-          npm exec --yes --package="$PM" -- npm install --global --ignore-scripts "$PM"
-      - run: npm ci --ignore-scripts
-      - name: Verify engineering policy on macOS
-        run: node tools/check-engineering-policy.mjs
-      - run: node tools/check-compat.mjs helper
+    if: ${{ !inputs.mac_worker && needs.scope.outputs.docs-only != 'true' }}
+    permissions:
+      actions: write
+      contents: read
+      statuses: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: vision
+            profile: macos-26
+            suite: vision
+          - name: observation-helper
+            profile: xcode-27
+            suite: observation,helper
+    uses: fitchmultz/.github/.github/workflows/macos-run.yml@9934ef2573cc617a8cefc619c17aef2b9c35f901
+    with:
+      profile: ${{ matrix.profile }}
+      suite: ${{ matrix.suite }}
+      workflow: ci.yml
+      mode: hosted-first
+      timeout-minutes: 95
 
   # A conditional job still reports the required check on docs-only changes.
   native-hosts:
     name: Native and Pi hosts (macOS)
-    needs: [scope, vision, observation, helper]
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.docs-only != 'true') }}
+    needs: [scope, macos]
+    if: ${{ !inputs.mac_worker && !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.docs-only != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
       - name: Require successful classification and native shards
-        if: >-
-          ${{ needs.scope.result != 'success' || needs.vision.result != 'success' ||
-              needs.observation.result != 'success' || needs.helper.result != 'success' }}
+        if: ${{ needs.scope.result != 'success' || needs.macos.result != 'success' }}
         run: |
           echo "::error::Change classification or a native shard did not succeed."
           exit 1
+
+  macos-worker:
+    name: Hosted macOS worker
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mac_worker }}
+    permissions:
+      contents: read
+    uses: fitchmultz/.github/.github/workflows/macos-worker.yml@9934ef2573cc617a8cefc619c17aef2b9c35f901
+    with:
+      sha: ${{ inputs.mac_sha }}
+      profile: ${{ inputs.mac_profile }}
+      suite: ${{ inputs.mac_suite }}
+      event: ${{ inputs.mac_event }}

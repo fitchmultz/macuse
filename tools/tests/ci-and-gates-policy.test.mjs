@@ -15,6 +15,7 @@ import { parseDocument, visit } from "yaml";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const ci = ".github/workflows/ci.yml";
+const macCiScript = "scripts/ci-mac.sh";
 
 /** @param {Record<string, string>} [changes] */
 function check(changes = {}) {
@@ -23,10 +24,12 @@ function check(changes = {}) {
   execFileSync("git", ["init", "-q"], { cwd });
   symlinkSync(join(repoRoot, "node_modules"), join(cwd, "node_modules"), "dir");
   mkdirSync(join(cwd, ".github/workflows"), { recursive: true });
+  mkdirSync(join(cwd, "scripts"), { recursive: true });
   const files = {
     "source.mjs": "export const safe = 1;\n",
     "types.d.mts": "export declare const safe: number;\n",
     [ci]: readFileSync(join(repoRoot, ci), "utf8"),
+    [macCiScript]: readFileSync(join(repoRoot, macCiScript), "utf8"),
     "tsconfig.json": '{"compilerOptions":{"allowJs":true},"files":["source.mjs"]}',
     "tsconfig.declarations.json": '{"files":["types.d.mts"]}',
     ...changes,
@@ -129,23 +132,16 @@ nodeTest(
 
 nodeTest("required CI checks must be present and cannot override step execution", () => {
   const workflow = readFileSync(join(repoRoot, ci), "utf8");
-  const observation = "node tools/check-compat.mjs observation";
   for (const [command, override, value, expected] of /** @type {const} */ ([
     ["npm run check:static", "if", false, /required gate .* must not override if/u],
     ["npm run check:workflows", "shell", "bash", /required gate .* must not override shell/u],
     [
-      observation,
+      "npm audit --package-lock-only",
       "working-directory",
       "/tmp",
       /required gate .* must not override working-directory/u,
     ],
-    [observation, undefined, undefined, /missing required command .* observation/u],
-    [
-      "node tools/check-compat.mjs vision",
-      undefined,
-      undefined,
-      /missing required command .* vision/u,
-    ],
+    ["npm run check:static", undefined, undefined, /missing required command .* check:static/u],
   ])) {
     const doc = parseDocument(workflow);
     let found = false;
@@ -166,6 +162,123 @@ nodeTest("required CI checks must be present and cannot override step execution"
     });
     assert.ok(found, `expected ${command} in ${ci}`);
     const result = check({ [ci]: doc.toString() });
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, expected);
+  }
+});
+
+nodeTest("unified macOS CI call site, worker pin, suites, and script commands are enforced", () => {
+  const workflow = readFileSync(join(repoRoot, ci), "utf8");
+  const script = readFileSync(join(repoRoot, macCiScript), "utf8");
+
+  for (const [mutated, expected] of /** @type {const} */ ([
+    [workflow.replace("suite: vision", "suite: helper"), /missing required macOS suite vision/u],
+    [
+      workflow.replace("suite: observation,helper", "suite: helper"),
+      /missing required macOS suite observation/u,
+    ],
+    [
+      workflow.replace("profile: macos-26", "profile: xcode-27"),
+      /suite "vision" must run on profile "macos-26"/u,
+    ],
+    [
+      workflow.replace("profile: xcode-27", "profile: macos-26"),
+      /suite "observation" must run on profile "xcode-27"/u,
+    ],
+    [
+      workflow.replace(/macos-worker\.yml@[a-f\d]{40}/iu, "macos-worker.yml@main"),
+      /must be pinned to a 40-hex SHA/u,
+    ],
+    [
+      workflow.replace(
+        /macos-worker\.yml@[a-f\d]{40}/iu,
+        "macos-worker.yml@0123456789abcdef0123456789abcdef01234567",
+      ),
+      /must pin the same commit SHA/u,
+    ],
+    [
+      `${workflow}\n  extra-mac:\n    if: \${{ !inputs.mac_worker }}\n    permissions:\n      contents: read\n    uses: fitchmultz/.github/.github/workflows/macos-run.yml@main\n`,
+      /only one macos-run\.yml call site/u,
+    ],
+    [
+      workflow.replace("workflow: ci.yml", "workflow: other.yml"),
+      /must pass with\.workflow = "ci\.yml"/u,
+    ],
+    [
+      workflow.replace("mode: hosted-first", "mode: hosted-only"),
+      /must pass with\.mode = "hosted-first"/u,
+    ],
+    [workflow.replace("      statuses: read\n", ""), /macos-run: permissions do not match/u],
+    [
+      workflow.replace(
+        "  macos-worker:\n    name: Hosted macOS worker\n    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mac_worker }}\n    permissions:\n      contents: read",
+        "  macos-worker:\n    name: Hosted macOS worker\n    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mac_worker }}\n    permissions:\n      actions: write\n      contents: read",
+      ),
+      /macos-worker: permissions do not match/u,
+    ],
+    [
+      workflow.replace("      mac_suite:\n", "      mac_other:\n"),
+      /workflow_dispatch input "mac_suite"/u,
+    ],
+    [
+      workflow.replace(
+        "if: ${{ !inputs.mac_worker }}\n    uses: ./.github/workflows/ci-scope.yml",
+        "uses: ./.github/workflows/ci-scope.yml",
+      ),
+      /scope: missing required mac_worker guard/u,
+    ],
+  ])) {
+    const result = check({ [ci]: mutated });
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, expected);
+  }
+
+  for (const [mutatedScript, expected] of /** @type {const} */ ([
+    [
+      script.replace("node tools/check-compat.mjs vision", "# node tools/check-compat.mjs vision"),
+      /run_vision: missing required command .* vision/u,
+    ],
+    [
+      script.replace(
+        "node tools/check-compat.mjs observation",
+        "# node tools/check-compat.mjs observation",
+      ),
+      /run_observation: missing required command .* observation/u,
+    ],
+    [
+      script.replace("  ensure_reviewed_npm\n", "  # ensure_reviewed_npm\n"),
+      /run_helper: missing required command ensure_reviewed_npm/u,
+    ],
+    [
+      script.replace("npm ci --ignore-scripts", "# npm ci --ignore-scripts"),
+      /run_helper: missing required command npm ci --ignore-scripts/u,
+    ],
+    [
+      script.replace(
+        "node tools/check-engineering-policy.mjs",
+        "# node tools/check-engineering-policy.mjs",
+      ),
+      /run_helper: missing required command .*check-engineering-policy/u,
+    ],
+    [
+      script.replace("node tools/check-compat.mjs helper", "# node tools/check-compat.mjs helper"),
+      /run_helper: missing required command .* helper/u,
+    ],
+    [
+      script
+        .replace("node tools/check-compat.mjs helper", "")
+        .replace(
+          "node tools/check-compat.mjs vision",
+          "node tools/check-compat.mjs vision\n  node tools/check-compat.mjs helper",
+        ),
+      /run_helper: missing required command .* helper/u,
+    ],
+    [
+      script.replace("helper) run_helper ;;", "helper) run_vision ;;"),
+      /missing case dispatch for suite helper/u,
+    ],
+  ])) {
+    const result = check({ [macCiScript]: mutatedScript });
     assert.equal(result.status, 1, result.stdout);
     assert.match(result.stderr, expected);
   }
