@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { parse } from "yaml";
 
 const approvedConfigs = new Set([
@@ -17,9 +17,13 @@ const codeFile = /\.(?:[cm]?[jt]s|[jt]sx)$/u;
 const declarationFile = /\.d\.[cm]?ts$/u;
 const workflowFile = /^\.github\/workflows\/[^/]+\.ya?ml$/u;
 const ciWorkflow = ".github/workflows/ci.yml";
+const macCiScript = "scripts/ci-mac.sh";
 const pinnedAction = /^[^@\s]+@[a-f\d]{40}$/iu;
 const pinnedImage = /^[^@\s]+@sha256:[a-f\d]{64}$/iu;
 const sharedWorkflow = /^fitchmultz\/\.github\/\.github\/workflows\/[^/]+\.ya?ml@main$/u;
+const macosRunWorkflow = /^fitchmultz\/\.github\/\.github\/workflows\/macos-run\.yml@(.+)$/iu;
+const macosWorkerWorkflow = /^fitchmultz\/\.github\/\.github\/workflows\/macos-worker\.yml@(.+)$/iu;
+const sha40 = /^[a-f\d]{40}$/iu;
 const nativeFile = /\.(?:h|hh|hpp|hxx|c|cc|cpp|cxx|m|mm|metal)$/u;
 const appNamePath = "native/ApplicationName.h";
 const appNamePragma = '#pragma clang diagnostic ignored "-Wdeprecated-declarations"';
@@ -167,17 +171,238 @@ function allowsSharedWorkflow(workflow, job) {
 const requiredCiCommands = new Set([
   "npm run check:workflows",
   "npm run check:static",
-  "node tools/check-compat.mjs helper",
-  "node tools/check-compat.mjs observation",
-  "node tools/check-compat.mjs vision",
   "npm audit --package-lock-only",
 ]);
+const requiredMacSuiteProfiles = /** @type {const} */ ({
+  vision: "macos-26",
+  observation: "xcode-27",
+  helper: "xcode-27",
+});
+const requiredMacDispatchInputs = /** @type {const} */ ({
+  mac_worker: { type: "boolean", default: false },
+  mac_sha: { type: "string", default: "" },
+  mac_profile: { type: "string", default: "" },
+  mac_suite: { type: "string", default: "" },
+  mac_event: { type: "string", default: "" },
+});
+const bashShebang = /^#!\/(?:usr\/bin\/env\s+bash|bin\/bash)\b/u;
+
+/**
+ * @param {unknown} actual
+ * @param {Record<string, string>} expected
+ * @param {string} label
+ */
+function assertExactPermissions(actual, expected, label) {
+  if (typeof actual !== "object" || actual === null || Array.isArray(actual)) {
+    throw new Error(`${label}: permissions must be an explicit mapping.`);
+  }
+  const actualMap = record(actual);
+  const actualKeys = Object.keys(actualMap).sort();
+  const expectedKeys = Object.keys(expected).sort();
+  if (
+    actualKeys.length !== expectedKeys.length ||
+    expectedKeys.some((key, index) => actualKeys[index] !== key || actualMap[key] !== expected[key])
+  ) {
+    throw new Error(`${label}: permissions do not match the required least-privilege grant.`);
+  }
+}
+
+/**
+ * @param {Record<string, unknown>} workflow
+ * @param {string} label
+ */
+function checkMacDispatchInputs(workflow, label) {
+  const inputs = record(record(record(workflow["on"])["workflow_dispatch"])["inputs"]);
+  for (const [name, spec] of Object.entries(requiredMacDispatchInputs)) {
+    const input = record(inputs[name]);
+    if (input["type"] !== spec.type || input["default"] !== spec.default) {
+      throw new Error(
+        `${label}: workflow_dispatch input "${name}" must have type "${spec.type}" and default ${JSON.stringify(spec.default)}.`,
+      );
+    }
+  }
+}
+
+/**
+ * @param {Record<string, unknown>} jobs
+ * @param {string} workerName
+ * @param {string} label
+ */
+function checkMacJobGuards(jobs, workerName, label) {
+  for (const [name, raw] of Object.entries(jobs)) {
+    const condition = record(raw)["if"];
+    if (typeof condition !== "string") {
+      throw new Error(`${label}:${name}: missing required mac_worker guard in job if.`);
+    }
+    if (name === workerName) {
+      if (
+        !condition.includes("github.event_name == 'workflow_dispatch'") ||
+        !/(?<!!)inputs\.mac_worker\b/u.test(condition)
+      ) {
+        throw new Error(
+          `${label}:${name}: macos-worker must be gated on workflow_dispatch and inputs.mac_worker.`,
+        );
+      }
+    } else if (!/!inputs\.mac_worker\b/u.test(condition)) {
+      throw new Error(`${label}:${name}: regular CI job must be gated on !inputs.mac_worker.`);
+    }
+  }
+}
+
+/**
+ * @param {Record<string, unknown>} runJob
+ * @param {string} label
+ * @returns {Map<string, string>}
+ */
+function collectMacSuites(runJob, label) {
+  const matrix = record(record(runJob["strategy"])["matrix"]);
+  const entries = array(matrix["include"]).map((entry) => record(entry));
+  /** @type {Set<string>} */
+  const seenPairs = new Set();
+  /** @type {Map<string, string>} */
+  const suiteProfiles = new Map();
+  for (const entry of entries) {
+    const profile = typeof entry["profile"] === "string" ? entry["profile"].trim() : "";
+    const suiteList = typeof entry["suite"] === "string" ? entry["suite"].trim() : "";
+    if (profile === "" || suiteList === "") {
+      throw new Error(`${label}: macos-run.yml matrix entry must define profile and suite.`);
+    }
+    const pairKey = `${profile}:${suiteList}`;
+    if (seenPairs.has(pairKey)) {
+      throw new Error(`${label}: duplicate macos-run.yml (profile, suite) pair ${pairKey}.`);
+    }
+    seenPairs.add(pairKey);
+    for (const suite of suiteList.split(",")) {
+      if (suite !== "") {
+        suiteProfiles.set(suite, profile);
+      }
+    }
+  }
+  return suiteProfiles;
+}
+
+/**
+ * @param {Record<string, unknown>} runJob
+ * @param {string} label
+ */
+function checkMacRunJob(runJob, label) {
+  assertExactPermissions(
+    runJob["permissions"],
+    { actions: "write", contents: "read", statuses: "read" },
+    `${label}:macos-run`,
+  );
+  const inputs = record(runJob["with"]);
+  for (const [key, expected] of Object.entries({
+    profile: "${{ matrix.profile }}",
+    suite: "${{ matrix.suite }}",
+    workflow: "ci.yml",
+    mode: "hosted-first",
+  })) {
+    if (typeof inputs[key] !== "string" || inputs[key].trim() !== expected) {
+      throw new Error(`${label}: macos-run.yml must pass with.${key} = ${expected}.`);
+    }
+  }
+  const suiteProfiles = collectMacSuites(runJob, label);
+  for (const [suite, expectedProfile] of Object.entries(requiredMacSuiteProfiles)) {
+    const actualProfile = suiteProfiles.get(suite);
+    if (actualProfile === undefined) {
+      throw new Error(`${label}: missing required macOS suite ${suite}`);
+    }
+    if (actualProfile !== expectedProfile) {
+      throw new Error(
+        `${label}: macOS suite "${suite}" must run on profile "${expectedProfile}" (got "${actualProfile}").`,
+      );
+    }
+  }
+}
+
+/**
+ * @param {Record<string, unknown>} workerJob
+ * @param {string} label
+ */
+function checkMacWorkerJob(workerJob, label) {
+  assertExactPermissions(workerJob["permissions"], { contents: "read" }, `${label}:macos-worker`);
+  const inputs = record(workerJob["with"]);
+  const expected = {
+    sha: "${{ inputs.mac_sha }}",
+    profile: "${{ inputs.mac_profile }}",
+    suite: "${{ inputs.mac_suite }}",
+    event: "${{ inputs.mac_event }}",
+  };
+  for (const [key, value] of Object.entries(expected)) {
+    if (typeof inputs[key] !== "string" || inputs[key].trim() !== value) {
+      throw new Error(`${label}: macos-worker.yml must forward with.${key} = ${value}.`);
+    }
+  }
+}
+
+/** @returns {void} */
+function checkMacCiScript() {
+  if (!existsSync(macCiScript)) {
+    throw new Error(`Missing required macOS CI script: ${macCiScript}`);
+  }
+  if ((statSync(macCiScript).mode & 0o111) === 0) {
+    throw new Error(`${macCiScript}: macOS CI script must be executable.`);
+  }
+  const firstLine = readFileSync(macCiScript, "utf8").split(/\r?\n/u, 1)[0] ?? "";
+  if (!bashShebang.test(firstLine)) {
+    throw new Error(`${macCiScript}: macOS CI script must start with a bash shebang.`);
+  }
+}
+
+/**
+ * @param {Record<string, unknown>} workflow
+ * @param {Record<string, unknown>} jobs
+ * @param {string} label
+ */
+function checkMacCi(workflow, jobs, label) {
+  /** @type {Array<{ name: string; job: Record<string, unknown>; ref: string }>} */
+  const runCalls = [];
+  /** @type {Array<{ name: string; job: Record<string, unknown>; ref: string }>} */
+  const workerCalls = [];
+  for (const [name, raw] of Object.entries(jobs)) {
+    const job = record(raw);
+    const uses = typeof job["uses"] === "string" ? job["uses"] : "";
+    const runMatch = macosRunWorkflow.exec(uses);
+    if (runMatch?.[1] !== undefined) {
+      runCalls.push({ name, job, ref: runMatch[1] });
+    }
+    const workerMatch = macosWorkerWorkflow.exec(uses);
+    if (workerMatch?.[1] !== undefined) {
+      workerCalls.push({ name, job, ref: workerMatch[1] });
+    }
+  }
+  const [runCall] = runCalls;
+  if (runCall === undefined) {
+    throw new Error(`${label}: missing required macOS runner call (macos-run.yml).`);
+  }
+  if (runCalls.length > 1) {
+    throw new Error(`${label}: must have only one macos-run.yml call site.`);
+  }
+  const [workerCall] = workerCalls;
+  if (workerCall === undefined || workerCalls.length > 1) {
+    throw new Error(`${label}: must have exactly one macos-worker.yml call site.`);
+  }
+  if (!sha40.test(runCall.ref) || !sha40.test(workerCall.ref)) {
+    throw new Error(`${label}: macos-run.yml and macos-worker.yml must be pinned to a 40-hex SHA.`);
+  }
+  if (workerCall.ref.toLowerCase() !== runCall.ref.toLowerCase()) {
+    throw new Error(`${label}: macos-run.yml and macos-worker.yml must pin the same commit SHA.`);
+  }
+  checkMacDispatchInputs(workflow, label);
+  checkMacJobGuards(jobs, workerCall.name, label);
+  checkMacRunJob(runCall.job, label);
+  checkMacWorkerJob(workerCall.job, label);
+  checkMacCiScript();
+}
 
 /**
  * @param {Array<{ command: string; step: Record<string, unknown>; label: string }>} steps
+ * @param {Record<string, unknown>} workflow
+ * @param {Record<string, unknown>} jobs
  * @param {string} label
  */
-function checkCi(steps, label) {
+function checkCi(steps, workflow, jobs, label) {
   for (const { command, step, label: stepLabel } of steps) {
     if (!requiredCiCommands.has(command)) {
       continue;
@@ -204,6 +429,7 @@ function checkCi(steps, label) {
   ) {
     throw new Error(`${label}: shellcheck and actionlint archives must be checksum-verified.`);
   }
+  checkMacCi(workflow, jobs, label);
 }
 
 /** @param {string} file */
@@ -213,9 +439,10 @@ function checkWorkflow(file) {
   if (isCi && /\bPI_COMPAT_HOST\b/u.test(JSON.stringify(workflow))) {
     throw new Error(`${file}: PI_COMPAT_HOST must not be set in repository CI.`);
   }
+  const jobs = record(workflow["jobs"]);
   /** @type {Array<{ command: string; step: Record<string, unknown>; label: string }>} */
   const steps = [];
-  for (const [name, raw] of Object.entries(record(workflow["jobs"]))) {
+  for (const [name, raw] of Object.entries(jobs)) {
     const job = record(raw);
     const label = `${file}:${name}`;
     checkUses(job["uses"], label, allowsSharedWorkflow(workflow, job));
@@ -242,7 +469,7 @@ function checkWorkflow(file) {
     }
   }
   if (isCi) {
-    checkCi(steps, file);
+    checkCi(steps, workflow, jobs, file);
   }
 }
 
